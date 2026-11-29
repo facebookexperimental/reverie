@@ -288,6 +288,22 @@ static void fifo_and_packet(void) {
   CHECK(close(p[0]) == 0 && close(p[1]) == 0);
 }
 
+static int native_pidfd_fionread_succeeds(void) {
+  int fd = syscall(SYS_pidfd_open, getpid(), 0);
+  CHECK(fd >= 0);
+  int count = 12345;
+  errno = 0;
+  long result = syscall(SYS_ioctl, fd, FIONREAD, &count);
+  int saved = errno;
+  CHECK(close(fd) == 0);
+  if (result == 0) {
+    CHECK(count == 0);
+    return 1;
+  }
+  CHECK(result == -1 && saved == ENOTTY);
+  return 0;
+}
+
 static void excluded(int native) {
   int sockets[2], received[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -360,7 +376,16 @@ static void excluded(int native) {
   CHECK(close(fd) == 0);
   fd = syscall(SYS_pidfd_open, getpid(), 0);
   CHECK(fd >= 0);
-  refused(fd, ENOTTY);
+  if (native && native_pidfd_fionread_succeeds()) {
+    // Some kernels answer FIONREAD on pidfds natively (count 0);
+    // others refuse it with ENOTTY. The uncounted probe above
+    // measured this host first, so hold it to that exact behavior.
+    query(fd, 0);
+    reset();
+    query_at((unsigned)fd, FIONREAD, UINTPTR_MAX - 1, EFAULT, 0);
+  } else {
+    refused(fd, ENOTTY);
+  }
   CHECK(close(fd) == 0);
   errno = 0;
   fd = open("/proc", O_RDONLY | O_DIRECTORY);
