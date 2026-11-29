@@ -22807,6 +22807,19 @@ fn validate_direct_allocation_tls_evidence_in_image(
     )
 }
 
+/// Offsets of the reviewed Detcore allocation/TLS cohorts: the
+/// module and PLT RIP-reference fields, the TLS cell read, the
+/// callsite offset, and the FnOnce thunk extent with its fields.
+struct FixedTlsAllocShape {
+    module_at: (usize, usize),
+    plt_at: (usize, usize),
+    cell_at: usize,
+    call_offset: u64,
+    fn_once_len: usize,
+    fn_once_cell_at: usize,
+    fn_once_fields: [(usize, usize); 2],
+}
+
 fn qualify_allocator_tls_boundary_in_source_context(
     elf: &Elf<'_>,
     bytes: &[u8],
@@ -22840,25 +22853,42 @@ fn qualify_allocator_tls_boundary_in_source_context(
         // cell read at 66) and the Buck238 body (the candidate GD form:
         // push-rbp prologue shifts the same sequence to lea at 57, direct
         // call at 61, cell read at 69; FnOnce thunk 25 bytes, cell at 19).
-        let (module_at, plt_at, cell_at, call_offset, fn_once_len, fn_once_cell_at, fn_once_fields): (
-            (usize, usize),
-            (usize, usize),
-            usize,
-            u64,
-            usize,
-            usize,
-            [(usize, usize); 2],
-        ) = match allocation_bytes.len() {
-            241 => ((54, 58), (59, 63), 66, 58, 22, 16, [(4, 8), (9, 13)]),
-            238 => ((57, 61), (62, 66), 69, 61, 25, 19, [(7, 11), (12, 16)]),
+        let shape = match allocation_bytes.len() {
+            241 => FixedTlsAllocShape {
+                module_at: (54, 58),
+                plt_at: (59, 63),
+                cell_at: 66,
+                call_offset: 58,
+                fn_once_len: 22,
+                fn_once_cell_at: 16,
+                fn_once_fields: [(4, 8), (9, 13)],
+            },
+            238 => FixedTlsAllocShape {
+                module_at: (57, 61),
+                plt_at: (62, 66),
+                cell_at: 69,
+                call_offset: 61,
+                fn_once_len: 25,
+                fn_once_cell_at: 19,
+                fn_once_fields: [(7, 11), (12, 16)],
+            },
             _ => {
                 return Err(format!(
                     "Detcore validate allocation/TLS shape differs: allocation length {}, cell offset {:#x}",
                     allocation_bytes.len(),
                     cell.address
-                ))
+                ));
             }
         };
+        let FixedTlsAllocShape {
+            module_at,
+            plt_at,
+            cell_at,
+            call_offset,
+            fn_once_len,
+            fn_once_cell_at,
+            fn_once_fields,
+        } = shape;
         require(
             detcore_direct_tls_offset_accepted(cell.address),
             format!(
