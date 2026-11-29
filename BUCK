@@ -2954,18 +2954,19 @@ _LITEINST_TEST_TREE = glob([
 ]) + [
     "Cargo.toml",
     "scripts/m1_contract.rs",
-    # In its own Buck package (reverie-signal/BUCK), so the glob above
-    # does not stage its manifest; the workspace root Cargo.toml names
-    # it as a member, and the artifact tests read every member manifest.
-    "reverie-signal/Cargo.toml",
 ]
 
-# With every workspace member's manifest (experimental/ is its own package), as
+# With every workspace member's manifest (experimental/ and reverie-signal/
+# are their own packages), as
 # the artifact tests that read the workspace through the run-time
 # CARGO_MANIFEST_DIR expect.
 buck_filegroup(
     name = "liteinst-test-tree",
-    srcs = {"experimental": "//hermetic_infra/reverie/experimental:cargo-manifests"} | {src: src for src in _LITEINST_TEST_TREE},
+    srcs = {
+        "experimental": "//hermetic_infra/reverie/experimental:cargo-manifests",
+        "reverie-signal": "//hermetic_infra/reverie/reverie-signal:cargo-manifests",
+    }
+    | {src: src for src in _LITEINST_TEST_TREE},
 )
 
 _LITEINST_BIN_EXE = {
