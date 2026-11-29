@@ -236,6 +236,15 @@ static void die(const char* what) {
   _exit(99);
 }
 
+/* As die(), with the failed call's raw return value beside errno: a libc
+ * wrapper that returns nonzero without setting errno (a raw result outside
+ * the kernel's -errno range) is then distinguishable from a real -1. errno
+ * is still read as an argument here, before say() runs. */
+static void die_ret(const char* what, long ret) {
+  say("FATAL %s ret=%ld errno=%d\n", what, ret, errno);
+  _exit(99);
+}
+
 static const char* where(long rip) {
   static char buf[64];
   if (rip == (long)tp_site_end)
@@ -4083,8 +4092,9 @@ static void mode_sigtrap_int3_in_the_other_windows(void) {
       if (timer_create(CLOCK_MONOTONIC, &sev, &timer) != 0)
         die("timer_create");
       struct itimerspec spec = {{0, 0}, {0, 2000000}};
-      if (timer_settime(timer, 0, &spec, NULL) != 0)
-        die("timer_settime");
+      long settime_result = timer_settime(timer, 0, &spec, NULL);
+      if (settime_result != 0)
+        die_ret("timer_settime", settime_result);
       /* Waits without keeping a value in rax: an injection from a signal
        * callback leaves its return there when the signal stopped user code
        * (restore_context keeps the injection's rax outside a held-signal
@@ -4163,8 +4173,9 @@ static void mode_sigtrap_int3_after_callback_wait(void) {
     if (timer_create(CLOCK_MONOTONIC, &sev, &timer) != 0)
       die("timer_create");
     struct itimerspec spec = {{0, 0}, {0, 2000000}};
-    if (timer_settime(timer, 0, &spec, NULL) != 0)
-      die("timer_settime");
+    long settime_result = timer_settime(timer, 0, &spec, NULL);
+    if (settime_result != 0)
+      die_ret("timer_settime", settime_result);
     __asm__ volatile("1: pause\n\tcmpl $0, %0\n\tje 1b" : : "m"(window_callback_done) : "memory", "cc");
     _exit(0);
   }
@@ -5161,8 +5172,9 @@ static void mode_sigtrap_signal_callback(void) {
       if (timer_create(CLOCK_MONOTONIC, &sev, &timer) != 0)
         die("timer_create");
       struct itimerspec spec = {{0, 0}, {0, 2000000}};
-      if (timer_settime(timer, 0, &spec, NULL) != 0)
-        die("timer_settime");
+      long settime_result = timer_settime(timer, 0, &spec, NULL);
+      if (settime_result != 0)
+        die_ret("timer_settime", settime_result);
       while (callback_hits == 0)
         ;
       /* Long enough for a second delivery, had there been one. */
@@ -6584,8 +6596,9 @@ static void mode_sigtrap_self_queued_then_group_kill(void) {
   struct itimerspec its;
   memset(&its, 0, sizeof its);
   its.it_value.tv_nsec = 200000000;
-  if (timer_settime(timerid, 0, &its, NULL) != 0)
-    die("timer_settime SIGKILL");
+  long settime_result = timer_settime(timerid, 0, &its, NULL);
+  if (settime_result != 0)
+    die_ret("timer_settime SIGKILL", settime_result);
   /* Unique marker so the tracer-side test hold can tell this run's
    * queued trap from any concurrently running test's. */
   sigtrap_self_queued_as(1, 0, 4243);

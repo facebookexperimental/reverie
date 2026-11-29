@@ -19,6 +19,13 @@
 //! the no-exec guest does not close. Without mutual exclusion between the two:
 //!
 //! - F-1: B's guest inherits the status descriptor and keeps it for its run.
+//!   F-1 asserts this after an exec, as a real guest program would see it:
+//!   B's forked guest execs a shell that compares the descriptor's target.
+//!   The fork copy itself necessarily still holds close-on-exec descriptors
+//!   (no exec has happened yet), and a transient open that begins after B's
+//!   launch guard ends can still be open at the `fork`
+//!   (`launch_window`'s documented fork limit, #927); because the status
+//!   descriptor is close-on-exec, neither reaches an exec'd program.
 //! - F-2: under a soft `RLIMIT_NOFILE` that fits exactly the launch's four pipe
 //!   descriptors, the status descriptor takes one of their numbers and the
 //!   launch fails with EMFILE.
@@ -103,6 +110,16 @@ const WAIT_CONFIRM: Duration = Duration::from_millis(100);
 /// Exit code of B's guest when it finds A's status descriptor open.
 const INHERITED: i32 = 73;
 
+/// Exit code of B's guest when its post-exec check could not be set up (no
+/// held descriptor recorded, or the exec itself failed). Distinct from
+/// `INHERITED`, so a setup failure cannot read as a leak or as clean.
+const EXEC_SETUP_FAILED: i32 = 74;
+
+/// Status opens seen by the interposer since the running test reset it,
+/// held or not: a second open after the held one is the usual suspect when
+/// a descriptor with the held one's number reaches a launch.
+static STATUS_OPENS: AtomicUsize = AtomicUsize::new(0);
+
 /// The tests share the process's descriptor table and limits.
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -173,11 +190,11 @@ pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: libc::m
     // SAFETY: the caller's arguments, passed through.
     let fd = unsafe { real_open64(path, flags, mode) };
     // SAFETY: `path` is the caller's C string.
-    if fd >= 0
-        && unsafe { CStr::from_ptr(path) } == STATUS_PATH
-        && HOLD_NEXT_STATUS_OPEN.swap(false, Ordering::SeqCst)
-    {
-        hold(fd);
+    if fd >= 0 && unsafe { CStr::from_ptr(path) } == STATUS_PATH {
+        STATUS_OPENS.fetch_add(1, Ordering::SeqCst);
+        if HOLD_NEXT_STATUS_OPEN.swap(false, Ordering::SeqCst) {
+            hold(fd);
+        }
     }
     fd
 }
@@ -343,15 +360,51 @@ fn take_a_signal() {
     }
 }
 
-/// Guest of tracer B for F-1: exits `INHERITED` if A's status descriptor is
-/// open in it. The guest is a fork of this process, so it reads the held
-/// descriptor's number and target from the copied statics.
-fn check_not_inherited() {
-    if held_fd_open() {
+/// Guest of tracer B for F-1: execs a shell that exits `INHERITED` if A's
+/// status descriptor is still open in it after the exec, as a real guest
+/// program would find it. The fork copy before the exec necessarily still
+/// holds close-on-exec descriptors, so the check reads the descriptor's
+/// target in the exec'd shell instead of here. The held descriptor's number
+/// and target come from the copied statics. An exec that cannot be set up
+/// exits `EXEC_SETUP_FAILED`, never 0.
+fn check_not_inherited_after_exec() {
+    let fd = HELD_FD.load(Ordering::SeqCst);
+    let target = HELD_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(target) = target else {
         // SAFETY: ends the guest without running the test process's exit
         // handlers.
-        unsafe { libc::_exit(INHERITED) };
+        unsafe { libc::_exit(EXEC_SETUP_FAILED) };
+    };
+    if fd < 0 {
+        // SAFETY: as above.
+        unsafe { libc::_exit(EXEC_SETUP_FAILED) };
     }
+    let script = std::ffi::CString::new(format!(
+        "command -v readlink >/dev/null 2>&1 || exit {EXEC_SETUP_FAILED}; \
+         t=$(readlink /proc/self/fd/\"$1\" 2>/dev/null); \
+         [ -n \"$t\" ] && [ \"$t\" = \"$2\" ] && exit {INHERITED}; exit 0"
+    ))
+    .expect("the probe script has no NUL");
+    let fd_arg = std::ffi::CString::new(fd.to_string()).expect("a descriptor number has no NUL");
+    let sh = c"/bin/sh";
+    let dash_c = c"-c";
+    let argv: [*const c_char; 7] = [
+        sh.as_ptr(),
+        dash_c.as_ptr(),
+        script.as_ptr(),
+        sh.as_ptr(),
+        fd_arg.as_ptr(),
+        target.as_ptr(),
+        std::ptr::null(),
+    ];
+    // SAFETY: every argument is a valid C string that outlives the call, and
+    // the array is NUL-terminated. On success this does not return.
+    unsafe { libc::execv(sh.as_ptr(), argv.as_ptr()) };
+    // SAFETY: the exec failed; end the guest as above.
+    unsafe { libc::_exit(EXEC_SETUP_FAILED) };
 }
 
 /// Mangled-name fragment of the launch lock's futex word,
@@ -482,6 +535,7 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
     HELD_FD.store(-1, Ordering::SeqCst);
     *HELD_TARGET.lock().unwrap() = None;
     RELEASED.store(false, Ordering::SeqCst);
+    STATUS_OPENS.store(0, Ordering::SeqCst);
     FIRST_PIPE.store(PIPE_NOT_YET, Ordering::SeqCst);
     HOLD_NEXT_STATUS_OPEN.store(true, Ordering::SeqCst);
 
@@ -554,11 +608,12 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
     };
     eprintln!(
         "launch_descriptor_window: A held descriptor {} ({:?}), released {:?} after B \
-         entered its launch: {release:?} (launch lock at {:x?})",
+         entered its launch: {release:?} (launch lock at {:x?}, status opens so far {})",
         HELD_FD.load(Ordering::SeqCst),
         HELD_TARGET.lock().unwrap().as_deref().unwrap_or_default(),
         entered.elapsed(),
         launch_lock_address(),
+        STATUS_OPENS.load(Ordering::SeqCst),
     );
     RELEASED.store(true, Ordering::SeqCst);
     {
@@ -569,6 +624,12 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
 
     let launch = tracer_b.join().unwrap();
     let a = tracer_a.join().unwrap();
+    // Counted again after both joins: a post-release second open crossing
+    // the launch shows here, where the release-time count cannot.
+    eprintln!(
+        "launch_descriptor_window: status opens now that A and B have joined: {}",
+        STATUS_OPENS.load(Ordering::SeqCst)
+    );
     assert_eq!(a.map(|(status, ())| status).unwrap(), ExitStatus::Exited(0));
     Outcome {
         launch,
@@ -577,16 +638,63 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
     }
 }
 
-/// F-1: B's guest must not inherit A's transient descriptor.
+/// F-1: B's guest must not inherit A's transient descriptor across its
+/// exec. The fork copy before the exec still holds it (close-on-exec has
+/// not run yet); the exec'd program must not.
 #[test]
 fn a_launch_does_not_inherit_another_threads_transient_descriptor() {
-    let outcome = launch_during_status_read(check_not_inherited, false);
+    let outcome = launch_during_status_read(check_not_inherited_after_exec, false);
     assert_eq!(
         outcome.launch,
         Ok(ExitStatus::Exited(0)),
-        "B's guest exited {INHERITED} if it inherited A's status descriptor"
+        "B's guest exited {INHERITED} if A's status descriptor survived its exec, \
+         {EXEC_SETUP_FAILED} if the exec check could not be set up"
     );
     outcome.assert_launch_waited();
+}
+
+/// The post-exec check itself: a descriptor planted without close-on-exec,
+/// held open by this thread across B's launch, MUST be seen by the exec'd
+/// guest. If the check could not fail, this fails.
+#[test]
+fn an_exec_guest_sees_a_planted_non_cloexec_descriptor() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A prior test that panicked before its held open would otherwise leave
+    // the hold flag set in and let interposition overwrite HELD_FD/target
+    // mid-control.
+    HOLD_NEXT_STATUS_OPEN.store(false, Ordering::SeqCst);
+    STATUS_OPENS.store(0, Ordering::SeqCst);
+    let _filled = LowDescriptorsFilled::new();
+    // SAFETY: `STATUS_PATH` is a valid C string.
+    let planted = unsafe { libc::open(STATUS_PATH.as_ptr(), libc::O_RDONLY) };
+    assert!(
+        planted >= 256,
+        "planted descriptor {planted} must be >= 256"
+    );
+    HELD_FD.store(planted, Ordering::SeqCst);
+    *HELD_TARGET.lock().unwrap() =
+        Some(fd_target(planted).expect("planted descriptor has no target"));
+    let launch = run_tokio_test(async {
+        let launched =
+            spawn_fn_with_config::<(), _>(check_not_inherited_after_exec, (), false).await;
+        match launched {
+            Ok(tracer) => tracer
+                .wait()
+                .await
+                .map(|(status, ())| status)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    // SAFETY: `planted` was opened above and is still open.
+    unsafe { libc::close(planted) };
+    HELD_FD.store(-1, Ordering::SeqCst);
+    *HELD_TARGET.lock().unwrap() = None;
+    assert_eq!(
+        launch,
+        Ok(ExitStatus::Exited(INHERITED)),
+        "the exec'd guest must report a planted non-close-on-exec descriptor"
+    );
 }
 
 /// F-2: B's launch must not lose a pipe descriptor to A's transient one.
