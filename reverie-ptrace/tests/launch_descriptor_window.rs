@@ -53,7 +53,7 @@
 //! checks a flag that only the child handler sets, in the child. That
 //! transient open itself, which proceeded after the limit while the launch
 //! held the lock, still reaches the guest, as every open of another thread
-//! could before the lock (<https://github.com/rrnewton/reverie/issues/927>);
+//! could before the lock (<https://github.com/facebookexperimental/reverie/issues/186>);
 //! the test does not check it.
 //!
 //! A fifth test counts the allocator calls a thread makes while it holds the

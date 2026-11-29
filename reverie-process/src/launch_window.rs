@@ -102,7 +102,7 @@
 //!   allocator lock that thread holds (above), delays the `fork` by up to the
 //!   limit, and that thread's open then reaches the child, as every open of
 //!   another thread could before this lock
-//!   (<https://github.com/rrnewton/reverie/issues/927>).
+//!   (<https://github.com/facebookexperimental/reverie/issues/186>).
 //! - libc takes its own locks only inside its own functions, which never
 //!   wait for this lock.
 //! - Reverie registers no prepare or parent handler. A handler registered
@@ -131,6 +131,16 @@
 //!
 //! Descriptors held beyond one call (pidfds, perf counters, a gdb client's
 //! files) and forks outside Reverie are not covered.
+//!
+//! Nor is a descriptor opened without [`TransientOpen`]. If such an open
+//! overlaps another thread's launch, its descriptor can take a number from
+//! the launch or reach the child, as before this lock. A guarded open is
+//! excluded only from a launch that ends within [`OPEN_WAIT_LIMIT`]; a
+//! handler that waits for it makes the launch outlast the limit every time
+//! (above). A transient open on a thread that may run during another
+//! thread's launch belongs under [`TransientOpen`]. Not every such open in
+//! Reverie is guarded yet, and whether each unguarded one can overlap a
+//! launch has not been checked site by site.
 
 use std::cell::Cell;
 use std::cell::RefCell;
