@@ -35,7 +35,6 @@ reverie = { version = "0.5.7", path = "../reverie", package = "reverie-core" }
 reverie-kvm-core = { version = "0.5.7", path = "../reverie-kvm-core" }
 reverie-linuxemu = { version = "0.5.7", path = "../reverie-linuxemu" }
 serde = { version = "1.0.219", features = ["derive"] }
-thiserror = "2.0.18"
 tracing = "0.1.41"
 
 [dev-dependencies]

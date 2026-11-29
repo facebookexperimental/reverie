@@ -1373,7 +1373,6 @@ dependencies = [
  "reverie-linuxemu-ext-procfs",
  "reverie-ptrace",
  "serde",
- "thiserror",
  "tokio",
  "tracing",
 ]
