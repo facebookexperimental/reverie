@@ -450,7 +450,7 @@ rust_library(
     features = ["nightly"],
     named_deps = {"reverie": ":reverie"},
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
-    # Built by :reverie-ptrace-unittest below, on x86_64 only.
+    # Built by :reverie-ptrace-unittest below.
     unittests = False,
     deps = [
         "fbsource//third-party/libunwind:unwind-ptrace",  # Used for getting remote backtraces.
@@ -479,9 +479,8 @@ rust_library(
     ],
 )
 
-# The library's unit tests. Upstream runs them on x86_64 only: several use
-# x86_64-only syscalls (libc::SYS_pause has no aarch64 number), so they don't
-# build for aarch64. The library itself still builds everywhere.
+# The library's unit tests. Cases that need x86_64 are cfg-gated, so the
+# target builds and runs on aarch64 too.
 rust_unittest(
     name = "reverie-ptrace-unittest",
     srcs = glob([
@@ -518,7 +517,6 @@ rust_unittest(
     ]
     + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
-        "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
     deps = [

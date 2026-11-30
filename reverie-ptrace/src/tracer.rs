@@ -4241,6 +4241,14 @@ fn seccomp_filter(
     Ok(filter)
 }
 
+/// [`TracerBuilder::spawn`] refuses, on aarch64, a gdbserver beside a Tool
+/// that observes sigreturns: the gdbserver's signal-state handling
+/// (`GlobalState::gdb_traces_signal_state`) runs on x86_64 only, so the pair
+/// would run untested there.
+#[derive(Debug, thiserror::Error)]
+#[error("a gdbserver beside a sigreturn-observing Tool is refused on aarch64")]
+pub struct GdbserverSigreturnObserverRefusal;
+
 /// Specifies *how* the GDB server should listen for incoming connections.
 pub enum GdbConnection {
     /// The server shall bind to and listen on the given socket address.
@@ -4443,7 +4451,9 @@ impl<T: Tool + 'static> TracerBuilder<T> {
     /// Fails without starting the guest if an injected-syscall trap is
     /// configured on an architecture other than x86_64: the trap's ABI is
     /// x86_64's (`injected_syscall_trap`), nothing else handles it, and the
-    /// guest's traps would otherwise run as ordinary signals.
+    /// guest's traps would otherwise run as ordinary signals. Also fails
+    /// without starting the guest on aarch64 if a gdbserver is set beside a
+    /// Tool that observes sigreturns ([`GdbserverSigreturnObserverRefusal`]).
     pub async fn spawn(self) -> Result<Tracer<T::GlobalState>, Error> {
         #[cfg(not(target_arch = "x86_64"))]
         if self.injected_syscall_trap.is_some() {
@@ -4458,6 +4468,10 @@ impl<T: Tool + 'static> TracerBuilder<T> {
         let backend_stats = PtraceBackendStatsSource::from_request(self.backend_stats_request);
         let mut command = self.command;
         let config = self.config.unwrap_or_default();
+        #[cfg(target_arch = "aarch64")]
+        if self.gdbserver.is_some() && T::observes_sigreturns(&config) {
+            return Err(anyhow::Error::new(GdbserverSigreturnObserverRefusal).into());
+        }
         let ordinary_completion_supported = self.injected_syscall_trap.is_none();
 
         // Because this ptrace backend is CENTRALIZED, it can keep all the
@@ -4506,12 +4520,13 @@ impl<T: Tool + 'static> TracerBuilder<T> {
             });
         }
 
-        // As `GlobalState::reports_sigreturns`: x86-64 only, and not while a
-        // gdbserver is attached.
+        // As `GlobalState::reports_sigreturns`: the Tool's term on x86-64 and
+        // aarch64, and on x86-64 also while a gdbserver is attached.
         command.seccomp(seccomp_filter(
             &events,
-            cfg!(target_arch = "x86_64")
-                && (T::observes_sigreturns(&config) || self.gdbserver.is_some()),
+            ((cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
+                && T::observes_sigreturns(&config))
+                || (cfg!(target_arch = "x86_64") && self.gdbserver.is_some()),
             cfg!(target_arch = "x86_64") && self.gdbserver.is_some(),
         )?);
 
@@ -4792,7 +4807,8 @@ where
 
     let seccomp_filter = seccomp_filter(
         &events,
-        cfg!(target_arch = "x86_64") && L::observes_sigreturns(&config),
+        (cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
+            && L::observes_sigreturns(&config),
         false,
     )?;
 

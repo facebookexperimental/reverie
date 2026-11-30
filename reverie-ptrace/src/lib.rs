@@ -129,6 +129,7 @@ pub use tracer::CleanupAdmissionRefused;
 pub use tracer::CleanupLookupError;
 pub use tracer::CleanupUnconfirmed;
 pub use tracer::GdbConnection;
+pub use tracer::GdbserverSigreturnObserverRefusal;
 pub use tracer::InjectedCleanupUnconfirmed;
 pub use tracer::PendingPtraceCleanup;
 pub use tracer::PtraceCleanupResource;
