@@ -1572,11 +1572,16 @@ gated_test(
     },
     gates = {
         case: (
-            "writable:/dev/kvm+pmu",
-            "needs writable /dev/kvm and exact PMU branch counts: the case drives the KVM backend and observes retired-branch time, and this target requires KVM (REVERIE_REQUIRE_KVM=1). The upstream cases carry this same want in their #[ignore] reason under fbcode_build. The case runs wherever /dev/kvm opens for writing and the PMU probe measures an exact counter; this target passes require_gates, so anywhere else it fails by name",
+            "writable:/dev/kvm+pmu+guestclock",
+            {
+                "guestclock": "SKIP-ISSUE: minibeads dh-zvhlfe: needs a guest-only counter that stays at zero outside KVM_RUN (the GuestClock exclusion), which nested-KVM hosts' PMU virtualization does not provide. It runs wherever the guest-clock probe measures the exclusion holding; the upstream cases carry this same want in their #[ignore] reason under fbcode_build",
+                "pmu": "needs exact PMU branch counts: the case observes retired-branch time; it fails by name anywhere the PMU probe does not measure an exact counter, under require_gates",
+                "writable:/dev/kvm": "needs writable /dev/kvm: the case drives the KVM backend, and this target requires KVM (REVERIE_REQUIRE_KVM=1); it fails by name anywhere else under require_gates",
+            },
         )
         for case in _KVM_STATIC_ELF_IGNORED_CASES
     },
+    guest_clock_probe = True,
     only_cases = _KVM_STATIC_ELF_IGNORED_CASES,
     pmu_probe = True,
     require_gates = True,
