@@ -45,7 +45,6 @@ use reverie_rpc_transport::ConnectionAdmission;
 use reverie_rpc_transport::ConnectionMonitor;
 use reverie_rpc_transport::ExitReporter;
 use reverie_rpc_transport::RpcError;
-#[cfg(feature = "exec-private-init")]
 use reverie_rpc_transport::RpcIssueMonitor;
 use reverie_rpc_transport::RpcServer;
 
@@ -99,7 +98,7 @@ impl InitialImageStatsServer {
         let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
         let mut server = RpcServer::bind_exclusive(&endpoint, global.clone(), ())?;
         server.set_connection_admission(admission)?;
-        let issues = server.retain_connection_issues();
+        let issues = server.retain_connection_issues_with_backpressure();
         Ok((
             Self { server, issues },
             InitialImageStatsCollector { global },
@@ -131,7 +130,7 @@ impl InitialImageStatsServer {
         let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
         let mut server = RpcServer::from_prebound(listener, global.clone(), ())?;
         server.set_connection_admission(admission)?;
-        let issues = server.retain_connection_issues();
+        let issues = server.retain_connection_issues_with_backpressure();
         Ok((
             Self { server, issues },
             InitialImageStatsCollector { global },
@@ -1407,6 +1406,47 @@ async fn unwrap_global_after_connections<G>(mut global: Arc<G>) -> io::Result<G>
     ))
 }
 
+/// The statistics side of an ordinary preload launch, kept after its server
+/// moves into the serving task: the reports it aggregates and the connection
+/// failures it retains.
+struct PreloadStats {
+    global: Arc<crate::stats::LiteinstStatsGlobal>,
+    issues: RpcIssueMonitor,
+}
+
+impl PreloadStats {
+    /// Binds the statistics endpoint. Its server retains every connection
+    /// failure, so a report that does not decode, or a connection cut short,
+    /// cannot leave the run with a partial aggregate. The transport
+    /// dispatches at most 64 retained-issue connections at once and waits
+    /// for a free slot past that, so a burst of reports cannot stop serving;
+    /// a retained failure still refuses the run's statistics below.
+    fn bind(socket: &Path) -> io::Result<(Self, RpcServer<crate::stats::LiteinstStatsGlobal>)> {
+        let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
+        let mut server = RpcServer::bind(socket, global.clone(), ())
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let issues = server.retain_connection_issues_with_backpressure();
+        Ok((Self { global, issues }, server))
+    }
+
+    /// The run's statistics, once the serving task has joined. A retained
+    /// connection failure refuses them: some process's report is missing.
+    async fn into_source(self) -> io::Result<crate::stats::LiteinstBackendStatsSource> {
+        let issues = self.issues.snapshot();
+        if let Some(first) = issues.first() {
+            return Err(io::Error::other(format!(
+                "{} statistics connection(s) failed, so the run's statistics are \
+                 incomplete; the first: {:?}",
+                issues.len(),
+                first.failure
+            )));
+        }
+        Ok(unwrap_global_after_connections(self.global)
+            .await?
+            .into_source())
+    }
+}
+
 async fn launch<T>(
     mut command: Command,
     config: <T::GlobalState as GlobalTool>::Config,
@@ -1473,13 +1513,11 @@ where
         });
     });
     let mut connection_monitors = vec![server.connection_monitor()];
-    let (stats_global, stats_server, stats_socket) = if stats_request.is_enabled() {
+    let (stats, stats_server, stats_socket) = if stats_request.is_enabled() {
         let socket = directory.path().join("stats.sock");
-        let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
-        let server = RpcServer::bind(&socket, global.clone(), ())
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let (stats, server) = PreloadStats::bind(&socket)?;
         connection_monitors.push(server.connection_monitor());
-        (Some(global), Some(server), Some(socket))
+        (Some(stats), Some(server), Some(socket))
     } else {
         (None, None, None)
     };
@@ -1568,8 +1606,8 @@ where
         return Err(pre_connect_error(&wait).into());
     }
     let global = unwrap_global_after_connections(global).await?;
-    let stats = match stats_global {
-        Some(stats) => Some(unwrap_global_after_connections(stats).await?.into_source()),
+    let stats = match stats {
+        Some(stats) => Some(stats.into_source().await?),
         None => None,
     };
     Ok((wait, global, stats))
@@ -2120,6 +2158,302 @@ mod tests {
             .expect("the two-monitor coordinator drain hung")
             .unwrap();
         main_client.await.unwrap();
+    }
+
+    /// A statistics report that does not decode (here one from a guest that
+    /// predates the refused-creation field) refuses the run's statistics, even
+    /// though another report decodes and the root exits cleanly. Otherwise the
+    /// aggregate would silently lack that process.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_undecodable_stats_report_refuses_the_run_statistics() {
+        use reverie_rpc_transport::codec::DEFAULT_MAX_FRAME_LEN;
+        use reverie_rpc_transport::codec::read_message;
+
+        use crate::stats::InheritedEntries;
+        use crate::stats::LiteinstDispatchPath;
+        use crate::stats::LiteinstProcessSiteStats;
+
+        #[derive(serde::Serialize)]
+        struct ReportWithoutRefusals {
+            paths: reverie::CounterSnapshot<LiteinstDispatchPath>,
+            sites: Vec<LiteinstProcessSiteStats>,
+            inherited: InheritedEntries,
+        }
+
+        let directory = short_socket_tempdir();
+        let main_socket = directory.path().join("coordinator.sock");
+        let stats_socket = directory.path().join("stats.sock");
+        let main_server =
+            RpcServer::bind(&main_socket, Arc::new(MultiClientGlobal::default()), 41).unwrap();
+        let (stats, stats_server) = PreloadStats::bind(&stats_socket).unwrap();
+        let connection_monitors = vec![
+            main_server.connection_monitor(),
+            stats_server.connection_monitor(),
+        ];
+        let completion = async move {
+            // One process reports in the current shape.
+            let client =
+                reverie_rpc_transport::RpcClient::<crate::stats::LiteinstStatsGlobal>::connect(
+                    &stats_socket,
+                    Tid::from_raw(405),
+                )
+                .await
+                .unwrap();
+            client
+                .try_send_rpc(crate::stats::LiteinstProcessStats {
+                    paths: reverie::CounterSnapshot::new([(
+                        LiteinstDispatchPath::InGuestSigsys,
+                        1,
+                    )]),
+                    sites: Vec::new(),
+                    inherited: InheritedEntries::default(),
+                    refused_creations: crate::guest::protect::RefusedProcessCreations::default(),
+                })
+                .await
+                .unwrap();
+            drop(client);
+
+            // Another sends the old shape, one field short.
+            let mut stream = tokio::net::UnixStream::connect(&stats_socket)
+                .await
+                .unwrap();
+            let request =
+                reverie_rpc_transport::codec::encode(&reverie_rpc_transport::RequestEnvelope {
+                    from: Tid::from_raw(406),
+                    request: ReportWithoutRefusals {
+                        paths: reverie::CounterSnapshot::new([(
+                            LiteinstDispatchPath::InGuestSigsys,
+                            1,
+                        )]),
+                        sites: Vec::new(),
+                        inherited: InheritedEntries::default(),
+                    },
+                })
+                .unwrap();
+            reverie_rpc_transport::codec::write_message(&mut stream, &request)
+                .await
+                .unwrap();
+            // The server's config frame, then its close once the report fails
+            // to decode: the server accepted this connection before the root
+            // completes, so the drain waits for it.
+            read_message(&mut stream, DEFAULT_MAX_FRAME_LEN)
+                .await
+                .unwrap();
+            assert!(
+                read_message(&mut stream, DEFAULT_MAX_FRAME_LEN)
+                    .await
+                    .is_err()
+            );
+            Ok::<(), io::Error>(())
+        };
+        serve_rpc_until_with_timeout(
+            main_server,
+            Some(stats_server),
+            connection_monitors,
+            completion,
+            std::future::pending(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let issues = stats.issues.snapshot();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(
+            matches!(
+                &issues[0].failure,
+                reverie_rpc_transport::ConnectionFailure::Transport(error)
+                    if matches!(
+                        **error,
+                        RpcError::Decode(bincode::error::DecodeError::UnexpectedEnd { .. })
+                    )
+            ),
+            "{issues:?}"
+        );
+        let error = match stats.into_source().await {
+            Err(error) => error,
+            Ok(source) => panic!("a partial aggregate escaped: {source}"),
+        };
+        assert!(
+            error.to_string().contains("statistics are incomplete"),
+            "{error}"
+        );
+    }
+
+    /// More processes report at exit than the transport dispatches at
+    /// once (64 retained-issue slots): every report must still land.
+    /// The harness opens all 128 connections before any report is
+    /// sent, so the burst does not depend on host load. With the old
+    /// stop-on-full reservation the 65th accept ended serving and
+    /// this failed by name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn more_than_sixty_four_simultaneous_stats_reporters_all_land() {
+        use reverie_rpc_transport::codec::DEFAULT_MAX_FRAME_LEN;
+        use reverie_rpc_transport::codec::read_message;
+        use reverie_rpc_transport::codec::write_message;
+
+        use crate::stats::InheritedEntries;
+        use crate::stats::LiteinstDispatchPath;
+
+        const REPORTERS: i32 = 128;
+        let directory = short_socket_tempdir();
+        let stats_socket = directory.path().join("stats.sock");
+        let (stats, stats_server) = PreloadStats::bind(&stats_socket).unwrap();
+        let stats_monitor = stats_server.connection_monitor();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(stats_server.serve_until(async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        // All connections opened before any report is sent.
+        let mut streams = Vec::with_capacity(REPORTERS as usize);
+        for _ in 0..REPORTERS {
+            streams.push(
+                tokio::net::UnixStream::connect(&stats_socket)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut reporters = tokio::task::JoinSet::new();
+        for (index, mut stream) in streams.into_iter().enumerate() {
+            reporters.spawn(async move {
+                read_message(&mut stream, DEFAULT_MAX_FRAME_LEN)
+                    .await
+                    .unwrap();
+                let request =
+                    reverie_rpc_transport::codec::encode(&reverie_rpc_transport::RequestEnvelope {
+                        from: Tid::from_raw(20_000 + index as i32),
+                        request: crate::stats::LiteinstProcessStats {
+                            paths: reverie::CounterSnapshot::new([(
+                                LiteinstDispatchPath::InGuestSigsys,
+                                1,
+                            )]),
+                            sites: Vec::new(),
+                            inherited: InheritedEntries::default(),
+                            refused_creations:
+                                crate::guest::protect::RefusedProcessCreations::default(),
+                        },
+                    })
+                    .unwrap();
+                write_message(&mut stream, &request).await.unwrap();
+                let response = read_message(&mut stream, DEFAULT_MAX_FRAME_LEN)
+                    .await
+                    .unwrap();
+                reverie_rpc_transport::codec::decode::<()>(&response).unwrap();
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(reporter) = reporters.join_next().await {
+                reporter.unwrap();
+            }
+        })
+        .await
+        .expect("simultaneous statistics reporters did not all complete");
+        assert!(
+            !serving.is_finished(),
+            "statistics server stopped under a simultaneous report burst"
+        );
+
+        // Every reporter has read its reply, but the server's task for
+        // its connection can still be counted until it reads the
+        // reporter's close. As the launcher's drain does before it stops
+        // the statistics server, wait for idle first: shutdown records a
+        // connection still counted as incomplete statistics.
+        tokio::time::timeout(Duration::from_secs(2), stats_monitor.wait_for_idle())
+            .await
+            .expect("statistics connections stayed open after every reply");
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let source = stats
+            .into_source()
+            .await
+            .expect("every simultaneous report must land in the aggregate");
+        assert_eq!(source.snapshot().process_reports(), REPORTERS as u64);
+    }
+
+    /// A statistics reporter still live after the root's completion
+    /// (its process outlived the root's wait and has not reported) is
+    /// refused by name as incomplete statistics, through the real
+    /// serve/drain/shutdown path: the drain times out, shutdown
+    /// records the named outcome, and the source refuses on it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_reporter_after_root_completion_is_refused_as_incomplete() {
+        let directory = short_socket_tempdir();
+        let socket = directory.path().join("coordinator.sock");
+        let server = RpcServer::bind(&socket, Arc::new(MultiClientGlobal::default()), 41).unwrap();
+        let stats_socket = directory.path().join("stats.sock");
+        let (stats, stats_server) = PreloadStats::bind(&stats_socket).unwrap();
+        let stats_monitor = stats_server.connection_monitor();
+        let connection_monitors = vec![server.connection_monitor(), stats_monitor.clone()];
+
+        // Serving runs concurrently so the reporter can be accepted;
+        // the root completes only once it is counted live.
+        let (complete_tx, complete_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_rpc_until_with_timeout(
+            server,
+            Some(stats_server),
+            connection_monitors,
+            async move {
+                complete_rx
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))
+            },
+            std::future::pending(),
+            Duration::from_millis(300),
+        ));
+
+        // The reporter connects and holds its connection without ever
+        // sending its report.
+        let reporter = tokio::spawn(async move {
+            let _client =
+                reverie_rpc_transport::RpcClient::<crate::stats::LiteinstStatsGlobal>::connect(
+                    &stats_socket,
+                    Tid::from_raw(606),
+                )
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stats_monitor.active_connections() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the late reporter was not accepted");
+
+        // The root completes while the reporter is still live; the
+        // drain cannot prove completeness, so it times out and the
+        // bounded shutdown records the named incomplete outcome.
+        complete_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the bounded drain and shutdown hung")
+            .unwrap();
+        let drain_error = result.expect_err("the bounded drain must refuse by name");
+        assert_eq!(drain_error.kind(), io::ErrorKind::TimedOut, "{drain_error}");
+        assert_eq!(
+            drain_error.to_string(),
+            "LiteInst coordinator retained 1 active RPC connection(s) for 300ms after guest exit",
+            "{drain_error}"
+        );
+
+        let error = stats
+            .into_source()
+            .await
+            .expect_err("incomplete statistics must refuse the source");
+        assert!(
+            error
+                .to_string()
+                .contains("statistics incomplete: reporter(s) unaccepted at shutdown"),
+            "{error}"
+        );
+        reporter.abort();
+        let _ = reporter.await;
     }
 
     #[tokio::test(flavor = "current_thread")]

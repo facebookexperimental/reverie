@@ -777,6 +777,14 @@ fn record_refused_signal_control(event: &SyscallEvent) {
 /// The kinds of fork-like call [`protect_runtime_control`] refused since the
 /// last [`take_refused_process_creations`], one `REFUSED_*` bit per kind.
 static REFUSED_PROCESS_CREATIONS: AtomicU32 = AtomicU32::new(0);
+
+/// The same refused kinds accumulated separately for the process's
+/// required statistics exit report. The public take above is a Tool
+/// reporting channel and can run in a Tool exit callback, before the
+/// runtime submits that report; it must not be able to erase the
+/// report's evidence. Each channel therefore has its own
+/// exactly-once accumulation, and recording sets both.
+static STATS_REFUSED_PROCESS_CREATIONS: AtomicU32 = AtomicU32::new(0);
 const REFUSED_CLONE_THREAD: u32 = 1 << 0;
 const REFUSED_CLONE_PROCESS: u32 = 1 << 1;
 const REFUSED_CLONE3: u32 = 1 << 2;
@@ -787,7 +795,14 @@ const REFUSED_VFORK: u32 = 1 << 4;
 /// `ENOTSUP` because process forks are not allowed; the Tool never sees these
 /// calls. It records which of five kinds were refused, not how many times or
 /// in what order: repeats of a kind between two takes merge into one.
+///
+/// With `coordinator-rpc` it is also wire data: each process's statistics
+/// report carries the set it took at exit (`stats::LiteinstProcessStats`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "coordinator-rpc",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct RefusedProcessCreations {
     /// A `clone` whose flags held `CLONE_THREAD` (a thread). Of `clone`'s
     /// flags only that bit is kept.
@@ -811,17 +826,7 @@ impl RefusedProcessCreations {
     }
 }
 
-/// Takes the set of fork-like call kinds refused in this process since the
-/// last take, so that a Tool can report them; taking clears the set, so each
-/// kind is reported once per take. A forked child starts with its parent's
-/// set. Nothing calls this yet; a Tool that reports refusals is its first
-/// caller.
-pub fn take_refused_process_creations() -> RefusedProcessCreations {
-    // A caller may ask often; almost always nothing was refused.
-    if REFUSED_PROCESS_CREATIONS.load(Ordering::Acquire) == 0 {
-        return RefusedProcessCreations::default();
-    }
-    let bits = REFUSED_PROCESS_CREATIONS.swap(0, Ordering::AcqRel);
+fn refused_process_creations_from_bits(bits: u32) -> RefusedProcessCreations {
     RefusedProcessCreations {
         clone_thread: bits & REFUSED_CLONE_THREAD != 0,
         clone_process: bits & REFUSED_CLONE_PROCESS != 0,
@@ -829,6 +834,37 @@ pub fn take_refused_process_creations() -> RefusedProcessCreations {
         fork: bits & REFUSED_FORK != 0,
         vfork: bits & REFUSED_VFORK != 0,
     }
+}
+
+/// Takes the set of fork-like call kinds refused in this process image since
+/// the last take; taking clears the set. A forked child starts with its
+/// parent's set. An `execve` replaces the image and loses a set not yet taken.
+///
+/// This is the Tool's reporting channel. With `coordinator-rpc`, the
+/// statistics exit report does NOT read this set: it has its own
+/// accumulation (`take_refused_process_creations_for_stats`), so a Tool
+/// taking this set in an exit callback cannot erase the set the required
+/// report carries.
+pub fn take_refused_process_creations() -> RefusedProcessCreations {
+    // A caller may ask often; almost always nothing was refused.
+    if REFUSED_PROCESS_CREATIONS.load(Ordering::Acquire) == 0 {
+        return RefusedProcessCreations::default();
+    }
+    let bits = REFUSED_PROCESS_CREATIONS.swap(0, Ordering::AcqRel);
+    refused_process_creations_from_bits(bits)
+}
+
+/// Takes the statistics channel's refused set: every kind refused in this
+/// process image since its last take, whether or not the Tool already
+/// took the public set. Reserved for the process's statistics exit
+/// report, its one required consumer; taking clears only this channel.
+#[cfg(any(feature = "coordinator-rpc", test))]
+pub(crate) fn take_refused_process_creations_for_stats() -> RefusedProcessCreations {
+    if STATS_REFUSED_PROCESS_CREATIONS.load(Ordering::Acquire) == 0 {
+        return RefusedProcessCreations::default();
+    }
+    let bits = STATS_REFUSED_PROCESS_CREATIONS.swap(0, Ordering::AcqRel);
+    refused_process_creations_from_bits(bits)
 }
 
 /// Adds the kind of the fork-like call `event` asked for to the refused set.
@@ -851,6 +887,7 @@ fn record_refused_process_creation(event: &SyscallEvent) {
         return;
     };
     REFUSED_PROCESS_CREATIONS.fetch_or(bit, Ordering::AcqRel);
+    STATS_REFUSED_PROCESS_CREATIONS.fetch_or(bit, Ordering::AcqRel);
 }
 
 // TODO-HUMAN-REVIEW(PR-127): Review process-global preload safety guards.
@@ -1855,6 +1892,17 @@ pub(crate) mod tests {
 
     fn lock_signal_record() -> std::sync::MutexGuard<'static, ()> {
         SIGNAL_RECORD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Held by the tests here that record or take refused process
+    /// creations (either channel), whose state is process-global
+    /// atomics parallel libtest could otherwise share between them.
+    static REFUSAL_RECORD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_refusal_record() -> std::sync::MutexGuard<'static, ()> {
+        REFUSAL_RECORD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -4983,6 +5031,7 @@ pub(crate) mod tests {
     /// before one take merge into one set.
     #[test]
     fn refused_process_creations_are_recorded_for_the_tool_once() {
+        let _record = lock_refusal_record();
         let _ = take_refused_process_creations();
         let none = RefusedProcessCreations::default();
         let thread = (libc::CLONE_VM
@@ -5073,6 +5122,44 @@ pub(crate) mod tests {
                 vfork: SYS_VFORK.is_some(),
             }
         );
+    }
+
+    /// The statistics channel keeps its own accumulation: a Tool taking
+    /// the public set in an exit callback (which runs before the
+    /// runtime submits the process's statistics report) must not erase
+    /// the set that report reads, and either take order reports each
+    /// refusal once per channel.
+    #[test]
+    fn stats_refusals_survive_a_public_take() {
+        let _record = lock_refusal_record();
+        let _ = take_refused_process_creations();
+        let _ = take_refused_process_creations_for_stats();
+        let none = RefusedProcessCreations::default();
+        let glibc_fork =
+            (libc::CLONE_CHILD_CLEARTID | libc::CLONE_CHILD_SETTID) as u64 | libc::SIGCHLD as u64;
+        let forked = RefusedProcessCreations {
+            clone_process: true,
+            ..none
+        };
+        let mut refused = event(libc::SYS_clone, [glibc_fork, 0, 0, 0, 0, 0]);
+        assert!(refuse_runtime_control(&mut refused, false));
+        // The Tool's exit-callback take comes first.
+        assert_eq!(take_refused_process_creations(), forked);
+        assert_eq!(take_refused_process_creations_for_stats(), forked);
+        assert_eq!(take_refused_process_creations(), none);
+        assert_eq!(take_refused_process_creations_for_stats(), none);
+
+        // The reverse order (statistics first) reports the same way.
+        let mut refused = event(libc::SYS_clone3, [0, 88, 0, 0, 0, 0]);
+        assert!(refuse_runtime_control(&mut refused, false));
+        let clone3 = RefusedProcessCreations {
+            clone3: true,
+            ..none
+        };
+        assert_eq!(take_refused_process_creations_for_stats(), clone3);
+        assert_eq!(take_refused_process_creations(), clone3);
+        assert_eq!(take_refused_process_creations(), none);
+        assert_eq!(take_refused_process_creations_for_stats(), none);
     }
 
     /// The Tool's own signal controls are refused on their own path, before

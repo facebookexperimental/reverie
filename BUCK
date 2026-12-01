@@ -2220,6 +2220,48 @@ rust_unittest(
     ],
 )
 
+# The launcher unit tests (serve-until, drain, statistics capture and burst
+# regressions) live behind the `launcher` feature, which the slim unittest
+# above does not enable, so fbsource CI never ran them. This target builds
+# the same crate with that feature so those tests run in CI.
+rust_unittest(
+    name = "reverie-inguest-unittest-launcher",
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_inguest",
+    crate_root = "reverie-inguest/src/lib.rs",
+    features = [
+        "coordinator-rpc",
+        "launcher",
+        "rcb-clock",
+    ],
+    # A dev-mode shared link maps hundreds of libraries, more than the
+    # tool-region tests' bounded /proc/self/maps buffer holds.
+    link_style = "static",
+    named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        "fbsource//third-party/rust:tracing-subscriber",
+        ":reverie-loader",
+        ":reverie-ptrace",
+        ":reverie-rpc-transport",
+        ":reverie-syscalls",
+    ],
+)
+
 # reverie-inguest with the features its Cargo integration tests are built with:
 # the default `preload-constructor` and the package's stable features
 # (scripts/stable-features.sh), except `allocator-fixture`, whose variants stay

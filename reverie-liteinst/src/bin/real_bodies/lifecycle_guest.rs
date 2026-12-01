@@ -87,6 +87,9 @@ static ABANDONED_EFFECTS: AtomicBool = AtomicBool::new(false);
 /// Set by the `exit-observations` mode: the exit callbacks report every
 /// exit, not only signal deaths.
 static REPORT_ALL_EXITS: AtomicBool = AtomicBool::new(false);
+/// The exit callback drains the public refused-creation set first, as
+/// a Tool reporting through that channel would, then reports the exit.
+static DRAIN_REFUSED_ON_EXIT: AtomicBool = AtomicBool::new(false);
 /// The `raise-sigbus` case's page, mapped shared before the child forks, so
 /// the parent sees what the child's Tool wrote: word 0 is what the SIGBUS
 /// callback wrote through guest memory, and words 1 and 2 the errno of its
@@ -677,6 +680,24 @@ impl Tool for LifecycleTool {
         global_state: &G,
         exit_status: ExitStatus,
     ) -> Result<(), Error> {
+        if DRAIN_REFUSED_ON_EXIT.load(Ordering::Relaxed) {
+            // The real exit callback takes the public set here, before
+            // the runtime submits the statistics report through its
+            // own channel; the observation below proves it ran.
+            let taken = reverie_inguest::guest::protect::take_refused_process_creations();
+            assert!(
+                taken.fork,
+                "the draining exit callback must observe the refused fork: {taken:?}"
+            );
+            global_state
+                .send_rpc(lifecycle_event(
+                    EVENT_EXIT_PROCESS,
+                    pid.as_raw(),
+                    exit_status.into_raw() as u64,
+                ))
+                .await;
+            return Ok(());
+        }
         if REPORT_ALL_EXITS.load(Ordering::Relaxed)
             || matches!(
                 exit_status,
@@ -1557,6 +1578,33 @@ fn nested_hook() {
     let (traps, hooks) = site_counts(site);
     println!("nested getppid traps={traps} hooks={hooks}");
     assert_eq!((traps, hooks), (1, 2));
+}
+
+/// Run with process forks refused (the launcher sets the fork switch off):
+/// the runtime answers `fork` itself with `ENOTSUP`, so no child exists, and
+/// the process's exit report must name the refused kind.
+fn refused_fork_stats() {
+    // SAFETY: `SYS_fork` takes no arguments and no pointers, so the call
+    // itself cannot form an invalid reference. This mode runs only with
+    // the runtime's fork refusal installed (the launcher sets the fork
+    // switch off), so the expected result is -1/ENOTSUP and no child is
+    // created. If that invariant is broken and a child is created, it
+    // reaches only the async-signal-safe `_exit` below before touching
+    // any Rust runtime state; the parent then fails the refusal assert.
+    let child = unsafe { libc::syscall(libc::SYS_fork) };
+    if child == 0 {
+        // SAFETY: `_exit` is async-signal-safe and is the forked child's
+        // first and only call; it runs no destructors or stdio flush.
+        unsafe { libc::_exit(101) };
+    }
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!(child, -1, "fork was not refused: {child}");
+    assert_eq!(
+        errno,
+        Some(libc::ENOTSUP),
+        "fork refused with another errno"
+    );
+    println!("refused fork stats: fork=ENOTSUP");
 }
 
 fn hooked_fork_stats() {
@@ -3043,6 +3091,11 @@ pub fn main() {
         Some("restart-read") => restart_read(),
         Some("nested-hook") => nested_hook(),
         Some("hooked-fork-stats") => hooked_fork_stats(),
+        Some("refused-fork-stats") => refused_fork_stats(),
+        Some("refused-fork-drain-stats") => {
+            DRAIN_REFUSED_ON_EXIT.store(true, Ordering::Relaxed);
+            refused_fork_stats()
+        }
         Some("address-randomization") => address_randomization(),
         _ => panic!("unknown lifecycle fixture mode {mode:?}"),
     }

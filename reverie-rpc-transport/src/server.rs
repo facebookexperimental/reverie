@@ -34,6 +34,8 @@ use tokio::io::AsyncWrite;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 
 use crate::codec::DEFAULT_MAX_FRAME_LEN;
 use crate::codec::decode;
@@ -497,30 +499,96 @@ pub struct ConnectionIssue {
     pub failure: ConnectionFailure,
 }
 
-#[derive(Clone, Default)]
+/// How many issue-retaining connections may be dispatched at once. The
+/// server waits for a slot when this many are already outstanding; retained
+/// failures themselves do not consume a dispatch slot once recorded.
+const MAX_OUTSTANDING_ISSUE_CONNECTIONS: usize = 64;
+
+/// How many retained failure causes are kept verbatim, independently of
+/// the dispatch slots. Past this bound, retention ends in a named
+/// terminal marker and a count of the causes not retained
+/// ([`RpcIssueMonitor::unretained_issues`]); causes are never dropped
+/// silently and never consume live dispatch slots again. The first
+/// thousand causes are ample evidence for any run this refuses, and the
+/// bound keeps a long-lived server's failure state finite no matter how
+/// many connection lifecycles fail.
+const MAX_RETAINED_ISSUES: usize = 1024;
+
+#[derive(Clone)]
 pub struct RpcIssueMonitor {
     issues: Arc<Mutex<Vec<ConnectionIssue>>>,
+    unretained: Arc<AtomicUsize>,
     changed: Arc<Notify>,
     planned: Arc<AtomicBool>,
-    reserved: Arc<AtomicUsize>,
+    slots: Arc<Semaphore>,
+    /// Whether exhausting the dispatch slots waits (backpressure)
+    /// instead of refusing. Only the statistics endpoints opt in:
+    /// their clients send one report and wait for the reply. The
+    /// long-lived coordinator servers stay fail-closed, because
+    /// waiting there could hang a guest whose live threads depend on
+    /// the connection that cannot dispatch.
+    backpressure: Arc<AtomicBool>,
+}
+
+impl Default for RpcIssueMonitor {
+    fn default() -> Self {
+        Self {
+            issues: Arc::default(),
+            unretained: Arc::default(),
+            changed: Arc::default(),
+            planned: Arc::default(),
+            slots: Arc::new(Semaphore::new(MAX_OUTSTANDING_ISSUE_CONNECTIONS)),
+            backpressure: Arc::default(),
+        }
+    }
 }
 
 impl RpcIssueMonitor {
-    fn reserve(&self) -> Result<(), RpcError> {
-        self.reserved
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < 64).then_some(count + 1)
-            })
-            .map(|_| ())
-            .map_err(|_| {
-                std::io::Error::other(
-                    "retained RPC issue capacity exhausted before connection dispatch",
-                )
-                .into()
-            })
+    /// Wait for a dispatch slot (backpressure mode only; the accepted
+    /// connection's own task waits here before dispatch, so queued
+    /// connections are accepted and counted, never invisible in the
+    /// listener backlog).
+    async fn reserve_wait(&self) -> OwnedSemaphorePermit {
+        self.slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("RPC issue slot semaphore is never closed")
+    }
+
+    /// Take a dispatch slot only if one is free now (fail-closed
+    /// mode; callers try after accepting, so 64 live connections
+    /// run and a real 65th gets the named capacity refusal).
+    fn try_reserve(&self) -> std::io::Result<OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().map_err(|_| {
+            std::io::Error::other(
+                "retained RPC issue capacity exhausted before connection dispatch",
+            )
+        })
+    }
+
+    /// A single connection's slot, by this monitor's mode. Used
+    /// where the connection already exists (`serve_one`).
+    async fn reserve(&self) -> std::io::Result<OwnedSemaphorePermit> {
+        if self.backpressure.load(Ordering::Acquire) {
+            Ok(self.reserve_wait().await)
+        } else {
+            self.try_reserve()
+        }
+    }
+
+    fn backpressure(&self) -> bool {
+        self.backpressure.load(Ordering::Acquire)
     }
     pub fn snapshot(&self) -> Vec<ConnectionIssue> {
         self.issues.lock().unwrap().clone()
+    }
+    /// Causes past [`MAX_RETAINED_ISSUES`] that were counted, not
+    /// retained verbatim. Nonzero exactly when the snapshot ends in
+    /// the named retention-exhausted marker, so incomplete evidence
+    /// is itself named, never silent.
+    pub fn unretained_issues(&self) -> usize {
+        self.unretained.load(Ordering::Acquire)
     }
     pub fn planned_shutdown(&self) {
         self.planned.store(true, Ordering::Release);
@@ -537,10 +605,29 @@ impl RpcIssueMonitor {
         }
     }
     fn record(&self, connection: usize, failure: ConnectionFailure) {
-        self.issues.lock().unwrap().push(ConnectionIssue {
-            connection,
-            failure,
-        });
+        let mut issues = self.issues.lock().unwrap();
+        if issues.len() < MAX_RETAINED_ISSUES {
+            issues.push(ConnectionIssue {
+                connection,
+                failure,
+            });
+        } else {
+            // The independent retention bound: the first overflow adds
+            // one named terminal marker (so a snapshot cannot read as
+            // complete evidence), and every overflow is counted.
+            if self.unretained.fetch_add(1, Ordering::AcqRel) == 0 {
+                issues.push(ConnectionIssue {
+                    connection,
+                    failure: ConnectionFailure::Transport(Arc::new(RpcError::Io(
+                        std::io::Error::other(
+                            "retained RPC issue retention exhausted; further causes are \
+                             counted, not retained (see unretained_issues)",
+                        ),
+                    ))),
+                });
+            }
+        }
+        drop(issues);
         self.changed.notify_waiters();
     }
 }
@@ -549,17 +636,20 @@ struct IssueGuard {
     monitor: Option<RpcIssueMonitor>,
     connection: usize,
     completed: bool,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl IssueGuard {
+    fn release_slot(&mut self) {
+        drop(self.slot.take());
+    }
+
     fn cancelled(&mut self, outcome: CancelledConnection) -> CancelledConnection {
         // Distinct error completion, not normal reply success. Its typed value
         // is retained only when the sole serving owner actually joins this task.
         // Other connection issues already recorded are never cleared here.
         self.completed = true;
-        if let Some(monitor) = &self.monitor {
-            monitor.reserved.fetch_sub(1, Ordering::Release);
-        }
+        self.release_slot();
         outcome
     }
 
@@ -571,6 +661,7 @@ impl IssueGuard {
                 ConnectionFailure::Panicked(Arc::new(PanicPayload(Mutex::new(payload)))),
             );
         }
+        self.release_slot();
     }
     fn complete(&mut self, result: Result<(), RpcError>) {
         self.completed = true;
@@ -581,16 +672,13 @@ impl IssueGuard {
                         self.connection,
                         ConnectionFailure::Transport(Arc::new(error)),
                     );
-                    return;
                 } else {
                     tracing_disconnect(&error);
                 }
             }
             _ => {}
         }
-        if let Some(monitor) = &self.monitor {
-            monitor.reserved.fetch_sub(1, Ordering::Release);
-        }
+        self.release_slot();
     }
 }
 
@@ -608,9 +696,9 @@ impl Drop for IssueGuard {
                         ConnectionFailure::Interrupted
                     },
                 );
-            } else if !self.completed {
-                monitor.reserved.fetch_sub(1, Ordering::Release);
             }
+            // If this connection neither completed nor had a failure recorded
+            // above, dropping this guard after Drop returns its slot.
         }
     }
 }
@@ -1050,13 +1138,34 @@ where
         self.connections.clone()
     }
 
-    /// Opt-in for `serve`: reserves evidence before dispatch (64 outstanding or
-    /// failed connections). Clean completion releases capacity; failures retain
-    /// their original cause. Exhaustion ends serving rather than losing an issue.
+    /// Opt-in for `serve`: retain the cause of every connection failure.
+    /// At most 64 retained-issue connections are dispatched at once; a
+    /// 65th live connection refuses serving with the named capacity
+    /// error (fail-closed), because coordinator connections are
+    /// long-lived and their threads may depend on each other. A
+    /// recorded failure returns its dispatch slot.
+    ///
+    /// Statistics endpoints, whose clients send one report and wait
+    /// for its reply, use
+    /// [`retain_connection_issues_with_backpressure`](Self::retain_connection_issues_with_backpressure)
+    /// instead: accepting another connection waits for a free slot.
     pub fn retain_connection_issues(&mut self) -> RpcIssueMonitor {
         self.issues
             .get_or_insert_with(RpcIssueMonitor::default)
             .clone()
+    }
+
+    /// Like [`retain_connection_issues`](Self::retain_connection_issues),
+    /// but slot exhaustion waits for a free dispatch slot instead of
+    /// refusing. Only for endpoints whose clients each send one
+    /// report and wait for its reply (the preload statistics
+    /// endpoints): a queued report still completes. Never use it
+    /// for a coordinator whose long-lived connections can depend on
+    /// each other; there the named fail-closed limit is the check.
+    pub fn retain_connection_issues_with_backpressure(&mut self) -> RpcIssueMonitor {
+        let monitor = self.retain_connection_issues();
+        monitor.backpressure.store(true, Ordering::Release);
+        monitor
     }
 
     /// Accept connections forever, spawning one task per connection. Returns
@@ -1114,7 +1223,7 @@ where
                 {
                     cancellation.drained();
                 }
-                let (stream, _addr) = tokio::select! {
+                let (issue_slot, (stream, _addr)) = tokio::select! {
                     biased;
                     () = &mut shutdown => return Ok(()),
                     () = async {
@@ -1125,7 +1234,34 @@ where
                         accepting = false;
                         continue;
                     },
-                    result = self.listener.accept(), if accepting => result?,
+                    accepted = async {
+                        // Backpressure only bounds dispatched connections. It
+                        // must not turn a 65th reporter into a server-ending
+                        // capacity failure: retained causes live in the issue
+                        // monitor after this slot is returned, below. Both
+                        // modes therefore accept first, so every queued
+                        // connection is counted by the connection monitor
+                        // and a drain that waits for idle proves every
+                        // accepted reporter completed; shutdown then
+                        // records any still-unaccepted reporter as a
+                        // named incomplete outcome (below).
+                        // The opt-in's slot is
+                        // then waited for inside the connection task,
+                        // before dispatch; the fail-closed default tries
+                        // after accept here, so 64 live connections run
+                        // and only a real 65th is refused, by name.
+                        let accepted = self.listener.accept().await?;
+                        let backpressure = self
+                            .issues
+                            .as_ref()
+                            .is_some_and(|issues| issues.backpressure());
+                        let issue_slot = match &self.issues {
+                            Some(_) if backpressure => None,
+                            Some(issues) => Some(issues.try_reserve()?),
+                            None => None,
+                        };
+                        std::io::Result::Ok((issue_slot, accepted))
+                    }, if accepting => accepted?,
                     joined = connections.join_next(), if !connections.is_empty() => {
                         if let (Some(Ok(Some(outcome))), Some(cancellation)) =
                             (joined, &cancellation)
@@ -1143,13 +1279,11 @@ where
                 let readiness = self.readiness.clone();
                 let connection_readiness = self.connection_readiness.clone();
                 let connection_guard = self.connections.connected();
-                if let Some(issues) = &self.issues {
-                    issues.reserve()?;
-                }
                 let mut issue_guard = IssueGuard {
                     monitor: self.issues.clone(),
                     connection,
                     completed: false,
+                    slot: issue_slot,
                 };
                 let retain_issues = self.issues.is_some();
                 let admission = self.admission.clone();
@@ -1162,6 +1296,16 @@ where
                 let activation_run = self.tool_activation.clone();
                 connections.spawn(async move {
                     let _connection_guard = connection_guard;
+                    // Backpressure dispatch bound: this accepted, counted
+                    // connection waits for its slot here, before any
+                    // dispatch work, so a drain's idle wait covers it.
+                    if issue_guard.slot.is_none() {
+                        if let Some(monitor) = &issue_guard.monitor {
+                            if monitor.backpressure() {
+                                issue_guard.slot = Some(monitor.reserve_wait().await);
+                            }
+                        }
+                    }
                     let future = async move {
                         let mut stream = stream;
                         let tool_activation = tool_activation_peer(activation_run.as_ref(), &stream)?;
@@ -1251,6 +1395,54 @@ where
             }
         }
         .await;
+        // Statistics completeness at the shutdown boundary, checked
+        // before the abort below so live accepted connections count:
+        // a reporter still live or still unaccepted in the listener
+        // backlog was never drained, so record the named incomplete
+        // outcome in the issue monitor, where the statistics consumer
+        // refuses on it. Only backpressure (statistics) serving makes
+        // this promise; other servers keep their existing shutdown
+        // semantics, and shutdown itself stays bounded (abort, never
+        // an unbounded join).
+        if let Some(monitor) = &self.issues {
+            if monitor.backpressure() {
+                // A direct non-blocking accept, not tokio's poll_accept:
+                // the reactor can report Pending from cached readiness
+                // without calling accept(2), exactly when a backlog
+                // connection arrived after its last turn. EAGAIN proves
+                // empty; any other error is uncertainty and refuses.
+                let unaccepted = {
+                    // SAFETY: accept4 on the listening descriptor with
+                    // null address out-parameters; an accepted
+                    // descriptor is closed without being read.
+                    let accepted = unsafe {
+                        libc::accept4(
+                            self.listener.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if accepted >= 0 {
+                        // SAFETY: the descriptor accept4 just returned.
+                        unsafe { libc::close(accepted) };
+                        true
+                    } else {
+                        std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
+                    }
+                };
+                if unaccepted || self.connections.active_connections() > 0 {
+                    monitor.record(
+                        0,
+                        ConnectionFailure::Transport(Arc::new(RpcError::Io(
+                            std::io::Error::other(
+                                "statistics incomplete: reporter(s) unaccepted at shutdown",
+                            ),
+                        ))),
+                    );
+                }
+            }
+        }
         connections.abort_all();
         while let Some(joined) = connections.join_next().await {
             if let (Ok(Some(outcome)), Some(cancellation)) = (joined, &cancellation) {
@@ -1274,13 +1466,15 @@ where
         // explicit InitialImage path also retains every admission/redemption
         // failure independently of this task, including missing redemption EOF.
         let monitor = self.initial_image.as_ref().and(self.issues.clone());
-        if let Some(monitor) = &monitor {
-            monitor.reserve()?;
-        }
+        let slot = match &monitor {
+            Some(monitor) => Some(monitor.reserve().await?),
+            None => None,
+        };
         let mut guard = IssueGuard {
             monitor,
             connection: 1,
             completed: false,
+            slot,
         };
         let result = async {
             let tool_activation = tool_activation_peer(self.tool_activation.as_ref(), &stream)?;
