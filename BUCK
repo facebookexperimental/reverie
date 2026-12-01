@@ -555,6 +555,7 @@ gated_test(
         "CARGO_MANIFEST_DIR": "$(location :ptrace-test-fixtures)",
     },
     labels = ["buck2_run_from_project_root"],
+    pmu_probe = True,
     test = "//hermetic_infra/reverie:reverie-ptrace-unittest",
 )
 
