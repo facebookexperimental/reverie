@@ -1,0 +1,62 @@
+# The ledger for environment ubuntu-24.04-glibc2.39 (run.sh names this host's: os id, os version, glibc).
+# Measured on the GitHub-hosted ubuntu-24.04 runner by the E2E compare workflow (.github/workflows/e2e-compare.yml:
+# run.sh --backends ptrace,liteinst,in-guest-trap --require-compared ptrace,liteinst,in-guest-trap --write-ledger),
+# dispatched twice at Reverie dad45e565e63 on 2026-12-01:
+# https://github.com/rrnewton/reverie/actions/runs/46605369543 and
+# https://github.com/rrnewton/reverie/actions/runs/46605539647. The two runs wrote byte-identical rows (69 of 69
+# required comparisons made; with no ledger yet, nothing was judged). A row names a program's first difference only.
+# cell<TAB>backend<TAB>verdict<TAB>signature<TAB>issue (full URL). Each row links its own defect's issue. Every
+# program runs with LC_ALL=C (compare.rs, LOCALE; README.md, Locale). Here /bin/sh is dash and coreutils is newer
+# than on CentOS Stream 9, so some first differences are not centos-9-glibc2.34.tsv's. Measure again after a runner
+# image update that changes the libraries or tools.
+#
+# ptrace: the tool never sees the rt_sigreturn that ends a signal handler, as in centos-9-glibc2.34.tsv (dash's
+# next call differs from bash's; facebookexperimental/reverie#188).
+sh-fork	ptrace	mismatch	rt_sigreturn=ok -> wait4=ECHILD	https://github.com/facebookexperimental/reverie/issues/188
+sh-pipe	ptrace	mismatch	rt_sigreturn=ok -> wait4=ok	https://github.com/facebookexperimental/reverie/issues/188
+# ptrace: a first read of /proc/self/maps returns 82 bytes more than natively (facebookexperimental/reverie#189). In
+# centos-9-glibc2.34.tsv the cause is noted as reverie-ptrace's two private pages, listed first, 41 bytes each. Here
+# awk reads the listing twice: natively 4000 then 1823 bytes, and later 4000, 1823 and 0; under ptrace 4082 bytes
+# with no second read, and later 4082, 1823 and 0. The counts follow the libraries each program maps and the
+# kernel's special mappings.
+grep-passwd	ptrace	mismatch	read=2868 -> read=2950	https://github.com/facebookexperimental/reverie/issues/189
+awk	ptrace	mismatch	read=4000 -> read=4082	https://github.com/facebookexperimental/reverie/issues/189
+# liteinst and in-guest-trap, every group below: the tool lives in the example preload and starts after the
+# loader's calls (compare.rs, LATE_START), as in centos-9-glibc2.34.tsv.
+# awk's fcntl(F_GETFL) lacks O_LARGEFILE (facebookexperimental/reverie#190; centos-9-glibc2.34.tsv's signature).
+awk	liteinst	mismatch	fcntl=32769 -> fcntl=1	https://github.com/facebookexperimental/reverie/issues/190
+awk	in-guest-trap	mismatch	fcntl=32769 -> fcntl=1	https://github.com/facebookexperimental/reverie/issues/190
+# The record lacks the early getrandom and brk calls, and in dash and dd two rt_sigaction calls
+# (facebookexperimental/reverie#191). With dash as /bin/sh the first difference is at the rt_sigaction dash makes right after
+# getpid (sh-builtin records 5 of the native 7 rt_sigaction calls), not at bash's getrandom as in
+# centos-9-glibc2.34.tsv. For dd and perl the gap falls between the record's first two calls, so it cannot be
+# placed in the native record: no aligned start (centos-9-glibc2.34.tsv's signatures). The records carry no
+# arguments, so whether the missing rt_sigaction calls are unseen queries (NULL new action), like sort's, is not yet
+# established.
+sh-builtin	liteinst	mismatch	rt_sigaction=ok -> geteuid=ok	https://github.com/facebookexperimental/reverie/issues/191
+sh-builtin	in-guest-trap	mismatch	rt_sigaction=ok -> geteuid=ok	https://github.com/facebookexperimental/reverie/issues/191
+sh-fork	liteinst	mismatch	rt_sigaction=ok -> geteuid=ok	https://github.com/facebookexperimental/reverie/issues/191
+sh-fork	in-guest-trap	mismatch	rt_sigaction=ok -> geteuid=ok	https://github.com/facebookexperimental/reverie/issues/191
+sh-pipe	liteinst	mismatch	rt_sigaction=ok -> geteuid=ok	https://github.com/facebookexperimental/reverie/issues/191
+sh-pipe	in-guest-trap	mismatch	rt_sigaction=ok -> geteuid=ok	https://github.com/facebookexperimental/reverie/issues/191
+dd-zero	liteinst	mismatch	(no aligned start) -> rt_sigaction=ok	https://github.com/facebookexperimental/reverie/issues/191
+dd-zero	in-guest-trap	mismatch	(no aligned start) -> rt_sigaction=ok	https://github.com/facebookexperimental/reverie/issues/191
+perl	liteinst	mismatch	(no aligned start) -> rt_sigaction=ok	https://github.com/facebookexperimental/reverie/issues/191
+perl	in-guest-trap	mismatch	(no aligned start) -> rt_sigaction=ok	https://github.com/facebookexperimental/reverie/issues/191
+# grep's first read of /proc/self/maps returns more, and more reads follow, because the runtime's mappings are
+# listed (facebookexperimental/hermit#241; centos-9-glibc2.34.tsv's defect; the native count follows the libraries grep maps).
+grep-passwd	liteinst	mismatch	read=2868 -> read=4056	https://github.com/facebookexperimental/hermit/issues/241
+grep-passwd	in-guest-trap	mismatch	read=2868 -> read=4056	https://github.com/facebookexperimental/hermit/issues/241
+# sort's rt_sigaction queries (NULL new action) never reach the tool (facebookexperimental/reverie#62; centos-9-glibc2.34.tsv's
+# signature).
+sort-passwd	liteinst	mismatch	rt_sigaction=ok -> newfstatat=ok	https://github.com/facebookexperimental/reverie/issues/62
+sort-passwd	in-guest-trap	mismatch	rt_sigaction=ok -> newfstatat=ok	https://github.com/facebookexperimental/reverie/issues/62
+# A guest's own execve is refused with EOPNOTSUPP, the in-guest runtime not forwarding it, so python3 (run through
+# env) cannot be aligned (facebookexperimental/hermit#415; centos-9-glibc2.34.tsv's signature).
+python3	liteinst	mismatch	(no aligned start) -> execve=EOPNOTSUPP	https://github.com/facebookexperimental/hermit/issues/415
+python3	in-guest-trap	mismatch	(no aligned start) -> execve=EOPNOTSUPP	https://github.com/facebookexperimental/hermit/issues/415
+# cat (newer coreutils) natively calls uname and then copies with copy_file_range; under these backends neither call
+# is in the record, and cat copies with mmap, read and write (facebookexperimental/reverie#192). The cause is not yet established.
+# CentOS Stream 9's cat copies with read and write natively, so centos-9-glibc2.34.tsv has no cat row.
+cat-hostname	liteinst	mismatch	uname=ok -> mmap=ok	https://github.com/facebookexperimental/reverie/issues/192
+cat-hostname	in-guest-trap	mismatch	uname=ok -> mmap=ok	https://github.com/facebookexperimental/reverie/issues/192
