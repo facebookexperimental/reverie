@@ -21,7 +21,7 @@ use std::process::Command;
 const CELL: &str = "one";
 
 /// The tracking issue measured ledger rows link (compare.rs).
-const ISSUE: &str = "https://github.com/rrnewton/hermit/issues/4485";
+const ISSUE: &str = "https://github.com/facebookexperimental/reverie/issues/193";
 
 /// The stand-in recorder, called as `--backend BACKEND --output RECORD --
 /// PROGRAM ARGS...`. STUB_MODE picks a behaviour: `refuse-liteinst` refuses

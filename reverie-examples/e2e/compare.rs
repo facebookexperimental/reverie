@@ -383,7 +383,7 @@ fn row_matches(row: &Row, cell: &str, backend: &str, outcome: &Outcome) -> bool 
 }
 
 /// The issue a measured row links until its own issue is filed.
-const TRACKING_ISSUE: &str = "https://github.com/rrnewton/hermit/issues/4485";
+const TRACKING_ISSUE: &str = "https://github.com/facebookexperimental/reverie/issues/193";
 
 /// The required comparisons that did not happen, each `(cell, backend,
 /// why)`: every cell of `cells` must have a `match` or `mismatch` verdict on
