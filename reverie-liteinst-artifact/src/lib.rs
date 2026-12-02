@@ -104,7 +104,7 @@ fn require(condition: bool, message: impl Into<String>) -> Result<()> {
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Hash the exact lib.rs root compiled into this host proof library/module.
@@ -129,7 +129,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }
 
 pub fn real_file(path: &Path) -> Result<PathBuf> {
@@ -2055,8 +2055,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-        48972,
-        "dbff8fe036562ceae35eb3d7c5c39f83d679698a3ce4c368a55a0c60cb49dc54",
+        51563,
+        "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
     ),
     (
         "Cargo.toml",
@@ -2065,8 +2065,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/Cargo.toml",
-        502,
-        "fad4de089d2d6c7ec95a425a37277bd5e0d93f0ec874ddbee9f8fa45d78f752e",
+        514,
+        "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
@@ -2180,8 +2180,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/Cargo.toml",
-        6700,
-        "963157dfe127c39634f3047e3e21cd7ae6e5e37814be5bc3a763057f6a9f330e",
+        6710,
+        "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
     ),
     (
         "reverie-inguest/src/lib.rs",
@@ -2215,8 +2215,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst/Cargo.toml",
-        7152,
-        "8a15a457251b10933a8d76b55b6582359058e8be301037098bff77789f227656",
+        7150,
+        "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
     ),
     (
         "reverie-liteinst/src/lib.rs",
@@ -44965,6 +44965,26 @@ mod tests {
             138998,
             "1cee90c1842b26182d6b79c42dcb0b34d6eca7eb59f53ec5f00ee0d5d74ce4a3",
         ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            51563,
+            "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            514,
+            "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6710,
+            "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7150,
+            "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45098,6 +45118,10 @@ mod tests {
         (
             145,
             "d0df458f03386919cbdca19389398b788d5a1bd1dfa5a2bda0ea60b44f05a68a",
+        ),
+        (
+            149,
+            "2f5c1356fd5826a87b7e20cb5b3c3073f01f2ab4162abbd58d97db2027acac0f",
         ),
     ];
 
@@ -47453,6 +47477,26 @@ mod tests {
                 "reverie-rpc-transport/src/server.rs",
                 129308,
                 "bb28ab47adcb8b52ec950dac8b0de058b88b7d3228758e678d2ae9a0a57d9acd",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                48972,
+                "dbff8fe036562ceae35eb3d7c5c39f83d679698a3ce4c368a55a0c60cb49dc54",
+            ),
+            (
+                "reverie-liteinst-artifact/Cargo.toml",
+                502,
+                "fad4de089d2d6c7ec95a425a37277bd5e0d93f0ec874ddbee9f8fa45d78f752e",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6700,
+                "963157dfe127c39634f3047e3e21cd7ae6e5e37814be5bc3a763057f6a9f330e",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7152,
+                "8a15a457251b10933a8d76b55b6582359058e8be301037098bff77789f227656",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

@@ -125,7 +125,7 @@ fn read_bound(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn exact_file(input: &Value, field: &str, max: usize) -> Result<Vec<u8>> {
     let path = input[field]["path"].as_str().ok_or("missing input path")?;
