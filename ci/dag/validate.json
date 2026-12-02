@@ -184,8 +184,8 @@
       "cmd": "source scripts/stable-features.sh && mkdir -p target/validate && cargo nextest list --workspace --features \"$STABLE_FEATURES\" --list-type binaries-only --message-format json > target/validate/binaries-metadata.json && cargo nextest list --binaries-metadata target/validate/binaries-metadata.json --message-format json --list-type full > target/validate/list-full.json",
       "deps": [],
       "env": {},
-      "timeout": 600,
-      "cpu_timeout": 6700,
+      "timeout": 1800,
+      "cpu_timeout": 6900,
       "priority": 90,
       "hint": {
         "resources": {
