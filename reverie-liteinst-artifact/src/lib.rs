@@ -103,8 +103,19 @@ fn require(condition: bool, message: impl Into<String>) -> Result<()> {
     }
 }
 
+/// Lowercase hex, two digits per byte, as `hex::encode` writes it. Test targets
+/// and scripts also #[path]-include this file, so it uses no crate that every
+/// includer would have to declare.
+fn lower_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    bytes.as_ref().iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
 pub fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 /// Hash the exact lib.rs root compiled into this host proof library/module.
@@ -129,7 +140,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(lower_hex(hash.finalize()))
 }
 
 pub fn real_file(path: &Path) -> Result<PathBuf> {
