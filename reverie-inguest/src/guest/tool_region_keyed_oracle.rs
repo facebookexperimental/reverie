@@ -426,8 +426,7 @@ fn native_body(report: *mut Report, output: Span, desired: bool) -> ! {
     }
     // Only non-Control payloads get distinct sentinels. Never corrupt held or
     // other typed metadata to make a control store look more impressive.
-    for role in 1..4 {
-        let span = owner.interiors[role];
+    for (role, span) in owner.interiors.iter().enumerate().skip(1) {
         unsafe {
             core::ptr::write_volatile(span.bottom as *mut u8, 0x60 + role as u8);
             core::ptr::write_volatile((span.top - 1) as *mut u8, 0xa0 + role as u8);
@@ -447,8 +446,7 @@ fn native_body(report: *mut Report, output: Span, desired: bool) -> ! {
     let allow = entry & !(3 << (2 * owner.key));
     let deny = allow | (3 << (2 * owner.key));
     let mut index = 0;
-    for role in 0..4 {
-        let span = owner.interiors[role];
+    for span in &owner.interiors {
         for target in [span.bottom, span.top - 1] {
             // Actual valid owner bytes are sampled only with the key open.
             let original = unsafe { core::ptr::read_volatile(target as *const u8) };

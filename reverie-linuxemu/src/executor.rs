@@ -14202,8 +14202,8 @@ mod tests {
             assert_eq!(observed.sun_family, libc::AF_UNIX as libc::sa_family_t);
             assert_eq!(observed_length, expected_length, "type {socket_type}");
             assert_eq!(observed.sun_path[0], 0, "abstract name must lead with NUL");
-            for index in 1..6 {
-                let byte = observed.sun_path[index] as u8;
+            for (index, &path_byte) in observed.sun_path.iter().enumerate().take(6).skip(1) {
+                let byte = path_byte as u8;
                 assert!(
                     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
                     "autobind hex byte {index} = {byte} for type {socket_type}"

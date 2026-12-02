@@ -377,13 +377,13 @@ impl BootstrapFdLease {
                 ],
             )?;
             let identity = FdIdentity::read(source)?;
-            for index in 0..BOOTSTRAP_FD_COUNT {
+            for (index, slot) in self.current.iter_mut().enumerate() {
                 let fd = FIRST + index as i32;
                 call(
                     libc::SYS_dup3,
                     [source as u64, fd as u64, libc::O_CLOEXEC as u64, 0, 0, 0],
                 )?;
-                self.current[index] = Some(identity);
+                *slot = Some(identity);
             }
             self.revalidate()
         })();
@@ -511,13 +511,13 @@ impl BootstrapFdLease {
             sockets.revalidate_original()?;
             self.sockets = None;
         }
-        for index in 0..BOOTSTRAP_FD_COUNT {
-            if self.current[index].is_some() {
+        for (index, slot) in self.current.iter_mut().enumerate() {
+            if slot.is_some() {
                 call(
                     libc::SYS_close,
                     [(FIRST + index as i32) as u64, 0, 0, 0, 0, 0],
                 )?;
-                self.current[index] = None;
+                *slot = None;
             }
         }
         self.armed = false;

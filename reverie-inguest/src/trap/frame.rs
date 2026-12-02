@@ -588,9 +588,8 @@ unsafe fn decode_fp(fp: *const u8, layout: &Layout) -> Result<FpKind, FrameError
     {
         return Err(FrameError);
     }
-    for index in 2..64 {
+    for (index, component) in layout.components.iter().enumerate().skip(2) {
         if features & (1 << index) != 0 {
-            let component = layout.components[index];
             if component.size == 0
                 || component
                     .offset
