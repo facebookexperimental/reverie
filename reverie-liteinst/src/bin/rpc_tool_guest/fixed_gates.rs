@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 
 use reverie::Error;
 use reverie::Guest;
+use reverie::Pid;
 use reverie::Subscription;
 use reverie::Tool;
 use reverie::syscalls::Syscall;
@@ -203,11 +204,66 @@ pub fn invalid_straddler_ticks(path: &Path) {
     );
 }
 
+/// A Tool that asks for in-guest signal delivery: with site patching on,
+/// installation refuses it after fixed-gate publication and Tool
+/// construction, so the guard must terminate the process silently.
+#[derive(Default)]
+struct FixedGateDeliversTool;
+
+#[reverie::tool]
+impl Tool for FixedGateDeliversTool {
+    type GlobalState = super::CounterGlobal;
+    type ThreadState = ();
+
+    fn subscriptions(_: &()) -> Subscription {
+        // No unpublished witness here: a panic at selection would unwind
+        // into the guard and end silent 127, masking the regression. The
+        // unit plant and the connect-failure case prove pre-publication
+        // ordering; construction below witnesses publication.
+        [Sysno::getpid].into_iter().collect()
+    }
+
+    fn in_guest_signal_delivery(_: &()) -> bool {
+        true
+    }
+
+    fn new(_pid: Pid, _: &()) -> Self {
+        assert!(reverie_inguest::trap::fixed_gates_published());
+        Self
+    }
+
+    async fn handle_syscall_event<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Syscall,
+    ) -> Result<i64, Error> {
+        Ok(guest.inject(syscall).await?)
+    }
+}
+
 pub fn install_failure(path: &Path) {
-    // The caller supplies a path with no server. Preparation succeeds, then
-    // the real coordinator connection fails after irreversible publication.
-    let _ = unsafe { reverie_liteinst::install_tool::<FixedGateTool>(path) };
+    // The caller supplies a live coordinator. With site patching on, the
+    // signal-delivery Tool is refused only after irreversible publication
+    // and construction, so the failed installation must terminate through
+    // the fixed gate without resuming the caller or writing diagnostics.
+    unsafe {
+        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "1");
+    }
+    let _ = unsafe { reverie_liteinst::install_tool::<FixedGateDeliversTool>(path) };
     panic!("a failed published installation resumed the caller");
+}
+
+pub fn connect_failure(path: &Path) {
+    // No server listens at the path: the coordinator connection refuses
+    // before any publication, so the failure returns by name with no page
+    // and no dispatcher, like the selector refusals above.
+    let error = unsafe { reverie_liteinst::install_tool::<FixedGateTool>(path) }.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+    assert!(!reverie_inguest::trap::fixed_gates_published());
+    assert!(!reverie_inguest::trap::has_dispatcher());
+    println!(
+        "fixed gate connect failure: refused before publication page=absent dispatcher=absent"
+    );
 }
 
 pub fn run(path: &Path) {

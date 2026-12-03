@@ -1,5 +1,6 @@
 //! Actual FullTool installation in a disposable guest and coordinator.
 
+use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
@@ -86,15 +87,11 @@ fn bounded_output(mut command: Command) -> std::process::Output {
     }
 }
 
-#[test]
-fn full_tool_uses_fixed_gates_and_protects_them_across_fork() {
-    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
-    let directory = tempfile::tempdir().unwrap();
-    let socket = directory.path().join("coordinator.sock");
+fn start_coordinator(binary: &str, socket: &Path) -> Coordinator {
     let mut coordinator = Coordinator(
         Command::new(binary)
             .arg("coordinator")
-            .arg(&socket)
+            .arg(socket)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -109,6 +106,15 @@ fn full_tool_uses_fixed_gates_and_protects_them_across_fork() {
         assert!(Instant::now() < deadline, "coordinator did not bind");
         std::thread::sleep(Duration::from_millis(10));
     }
+    coordinator
+}
+
+#[test]
+fn full_tool_uses_fixed_gates_and_protects_them_across_fork() {
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
     let mut command = Command::new(binary);
     command.arg("fixed-gates").arg(&socket);
     let output = bounded_output(command);
@@ -138,10 +144,26 @@ fn fixed_gate_installation_refuses_collisions_and_inherited_filters() {
             "fixed gate invalid straddler ticks: refused before publication page=absent \
              dispatcher=absent\n",
         ),
+        (
+            "fixed-gate-connect-failure",
+            "fixed gate connect failure: refused before publication page=absent \
+             dispatcher=absent\n",
+        ),
     ] {
+        let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
         let directory = tempfile::tempdir().unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest"));
-        command.arg(mode).arg(directory.path().join("no-server"));
+        // Collision is detected at publication, after the coordinator
+        // connect and faulting admission, so only it gets a live server;
+        // every other case refuses before connecting.
+        let (socket, _coordinator) = if mode == "fixed-gate-collision" {
+            let socket = directory.path().join("coordinator.sock");
+            let coordinator = start_coordinator(binary, &socket);
+            (socket, Some(coordinator))
+        } else {
+            (directory.path().join("no-server"), None)
+        };
+        let mut command = Command::new(binary);
+        command.arg(mode).arg(&socket);
         let output = bounded_output(command);
         assert!(output.status.success(), "{mode}: {output:?}");
         assert_eq!(output.stdout, expected.as_bytes());
@@ -182,11 +204,12 @@ fn preflight_refusal_never_connects() {
 
 #[test]
 fn failed_installation_after_publication_terminates_through_fixed_gate() {
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
     let directory = tempfile::tempdir().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest"));
-    command
-        .arg("fixed-gate-install-failure")
-        .arg(directory.path().join("no-server"));
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let mut command = Command::new(binary);
+    command.arg("fixed-gate-install-failure").arg(&socket);
     let output = bounded_output(command);
     assert_eq!(output.status.code(), Some(127), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -221,11 +244,14 @@ fn failed_published_installation_exits_even_with_saturated_stderr() {
         unsafe { libc::fcntl(descriptors[1], libc::F_SETFL, flags & !libc::O_NONBLOCK) },
         0
     );
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
     let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
     let mut child = Coordinator(
-        Command::new(env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest"))
+        Command::new(binary)
             .arg("fixed-gate-install-failure")
-            .arg(directory.path().join("no-server"))
+            .arg(&socket)
             .stdout(Stdio::null())
             .stderr(writer)
             .spawn()

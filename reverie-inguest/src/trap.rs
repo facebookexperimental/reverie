@@ -145,8 +145,9 @@ pub fn is_runtime_text(addr: u64) -> bool {
 ///
 /// # Safety
 /// The owner must call at its single FullTool installation boundary, before
-/// ANY runtime handler/action/filter is published and while no other thread
-/// can prepare or alter the mapping. No inherited/foreign filter is admitted.
+/// any kernel-visible runtime signal action or filter is installed and
+/// before any patched site can be reached, while no other thread can
+/// prepare or alter the mapping. No inherited/foreign filter is admitted.
 /// Later installation failure must terminate through the selected gate; the
 /// page must never be unmapped or reverted after successful publication.
 pub unsafe fn prepare_fixed_gates() -> io::Result<()> {

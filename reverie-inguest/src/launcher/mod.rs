@@ -17,6 +17,7 @@ pub mod native_frontend;
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::future::Future;
 use std::io;
 use std::io::Read as _;
@@ -1113,13 +1114,62 @@ enum ChildWait {
 /// Bytes of captured guest stderr a pre-connect error carries.
 const PRE_CONNECT_STDERR_LIMIT: usize = 2048;
 
+/// A guest exit before it connected to the coordinator, extracted from a
+/// launch [`Error`] with [`pre_connect_exit`]: the exit status plus the
+/// complete captured output (lossy), so callers match a named pre-connect
+/// refusal (for example exit 77) structurally instead of by message text
+/// and judge the same complete output a connected run would return.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreConnectExit {
+    /// The guest's exit status.
+    pub status: std::process::ExitStatus,
+    /// Complete captured guest stdout, lossy (empty when not captured).
+    pub stdout: String,
+    /// Complete captured guest stderr, lossy (empty when not captured).
+    pub stderr: String,
+}
+
+#[derive(Debug)]
+struct PreConnectError {
+    exit: PreConnectExit,
+    message: String,
+}
+
+impl Display for PreConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PreConnectError {}
+
+/// Extracts the typed pre-connect exit from a launch error, when the guest
+/// exited before connecting. Any other error returns `None`.
+pub fn pre_connect_exit(error: &Error) -> Option<PreConnectExit> {
+    let Error::Io(io_error) = error else {
+        return None;
+    };
+    io_error
+        .get_ref()?
+        .downcast_ref::<PreConnectError>()
+        .map(|error| error.exit.clone())
+}
+
+fn lossy_complete(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// The error for a guest that exited before connecting: the exit status
 /// always, plus the tail of captured stderr when the launch captured
 /// output, so a pre-connect refusal keeps its own diagnostic.
 fn pre_connect_error(wait: &ChildWait) -> io::Error {
-    let (status, stderr) = match wait {
-        ChildWait::Status(status) => (*status, None),
-        ChildWait::Output(output) => (output.status, Some(output.stderr.as_slice())),
+    let (status, stdout, stderr) = match wait {
+        ChildWait::Status(status) => (*status, None, None),
+        ChildWait::Output(output) => (
+            output.status,
+            Some(output.stdout.as_slice()),
+            Some(output.stderr.as_slice()),
+        ),
     };
     let mut message = format!(
         "LiteInst guest exited before connecting to the coordinator; \
@@ -1144,7 +1194,15 @@ fn pre_connect_error(wait: &ChildWait) -> io::Error {
             message.push_str(&format!("; guest stderr: {excerpt}"));
         }
     }
-    io::Error::new(io::ErrorKind::ConnectionAborted, message)
+    let exit = PreConnectExit {
+        status,
+        stdout: stdout.map(lossy_complete).unwrap_or_default(),
+        stderr: stderr.map(lossy_complete).unwrap_or_default(),
+    };
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        PreConnectError { exit, message },
+    )
 }
 
 async fn serve_rpc_until<G, F, T, B>(
@@ -1940,6 +1998,52 @@ mod tests {
         let message = pre_connect_error(&output(42, at_limit)).to_string();
         assert!(message.contains("; guest stderr: "), "{message}");
         assert!(!message.contains("last"), "{message}");
+    }
+
+    #[test]
+    fn pre_connect_error_carries_typed_exit_status() {
+        fn exited(code: i32) -> std::process::ExitStatus {
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+        let wait = ChildWait::Output(Output {
+            status: exited(77),
+            stdout: b"pkey hardware unmeasured: OSPKE unavailable\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        let error: Error = pre_connect_error(&wait).into();
+        let exit = pre_connect_exit(&error).expect("typed pre-connect exit");
+        assert_eq!(exit.status.code(), Some(77));
+        assert!(exit.stdout.contains("OSPKE unavailable"), "{exit:?}");
+        assert!(exit.stderr.is_empty(), "{exit:?}");
+
+        // Output past the message excerpt limit is carried whole in the
+        // typed exit, prefix included, so no caller judges a truncated tail.
+        let mut long_stdout = b"unexpected extra row\n".to_vec();
+        long_stdout.extend(std::iter::repeat_n(b'x', PRE_CONNECT_STDERR_LIMIT));
+        long_stdout.extend_from_slice(b"\npkey hardware unmeasured: OSPKE unavailable\n");
+        let long_len = long_stdout.len();
+        let long_wait = ChildWait::Output(Output {
+            status: exited(77),
+            stdout: long_stdout,
+            stderr: Vec::new(),
+        });
+        let long_error: Error = pre_connect_error(&long_wait).into();
+        let long_exit = pre_connect_exit(&long_error).expect("typed long exit");
+        assert_eq!(long_exit.stdout.len(), long_len, "{long_exit:?}");
+        assert!(
+            long_exit.stdout.starts_with("unexpected extra row\n"),
+            "{long_exit:?}"
+        );
+
+        // A different exit stays distinct, and unrelated errors carry none.
+        let other: Error =
+            pre_connect_error(&ChildWait::Status(exited(101))).into();
+        assert_eq!(
+            pre_connect_exit(&other).map(|exit| exit.status.code()),
+            Some(Some(101))
+        );
+        let unrelated: Error = io::Error::other("unrelated").into();
+        assert_eq!(pre_connect_exit(&unrelated), None);
     }
 
     #[derive(Default)]

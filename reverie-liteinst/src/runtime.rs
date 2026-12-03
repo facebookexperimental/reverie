@@ -975,12 +975,11 @@ unsafe impl PatchHost for LiteinstPatchHost {
 
     fn preflight(&self) -> io::Result<()> {
         crate::patch_alloc::preflight_allocator()?;
-        // The shared installer publishes the irreversible fixed gate page
-        // right after this step; a selector syntax error found later would
-        // terminate through the gate without its diagnostic. Snapshot every
-        // selector's validated value now; the later steps reuse the
-        // snapshot, so no selector syntax is re-read after publication
-        // (including across Tool construction, which may mutate the env).
+        // Validate every selector now, before the coordinator connect and
+        // fixed-gate publication, so a syntax refusal returns by name and
+        // no selector is re-read later. Snapshot the validated values; the
+        // later steps reuse the snapshot, including across Tool
+        // construction, which may mutate the env.
         #[cfg(feature = "fixed-syscall-gates")]
         {
             let selectors = EnvSelectors {

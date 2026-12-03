@@ -59,9 +59,11 @@ pub use backend::InitialImageStatsCollector;
 #[cfg(feature = "exec-private-init")]
 pub use backend::InitialImageStatsServer;
 pub use backend::LiteinstBackend;
+pub use backend::PreConnectExit;
 pub use backend::PreloadBootstrap;
 pub use backend::STATS_COORDINATOR_ENV;
 pub use backend::TOOL_PRELOAD_ENV;
+pub use backend::pre_connect_exit;
 pub use backend::take_preload_bootstrap;
 pub use stats::InheritedEntries;
 pub use stats::LiteinstBackendStatsSnapshot;
