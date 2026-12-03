@@ -589,15 +589,14 @@ unsafe fn decode_fp(fp: *const u8, layout: &Layout) -> Result<FpKind, FrameError
         return Err(FrameError);
     }
     for (index, component) in layout.components.iter().enumerate().skip(2) {
-        if features & (1 << index) != 0 {
-            if component.size == 0
+        if features & (1 << index) != 0
+            && (component.size == 0
                 || component
                     .offset
                     .checked_add(component.size)
-                    .is_none_or(|end| end > bytes)
-            {
-                return Err(FrameError);
-            }
+                    .is_none_or(|end| end > bytes))
+        {
+            return Err(FrameError);
         }
     }
     let present = read64(HEADER_OFFSET);
