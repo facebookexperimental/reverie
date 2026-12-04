@@ -1429,6 +1429,14 @@ rust_library(
     srcs = glob(["reverie-kvm-core/src/**/*.rs"]),
     autocargo = {
         "cargo_toml_config": {
+            "lints": {
+                "rust": {
+                    "unexpected_cfgs": {
+                        "check-cfg": ["cfg(reverie_asan)"],
+                        "level": "warn",
+                    },
+                },
+            },
             "package": {
                 "description": "Lowest layer of the Reverie KVM backend: its error type and guest address map.",
             },
@@ -1441,6 +1449,7 @@ rust_library(
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
+    test_rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # src/lib.rs path-includes tests/support/alias_failure.rs in its tests.
     test_srcs = glob(["reverie-kvm-core/tests/**"]),
     deps = [

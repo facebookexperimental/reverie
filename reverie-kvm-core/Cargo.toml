@@ -13,7 +13,7 @@ keywords = ["linux", "instrumentation", "hermit"]
 categories = ["development-tools::debugging", "os::linux-apis"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reverie_kvm_scratch_probe)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(reverie_asan)', 'cfg(reverie_kvm_scratch_probe)'] }
 
 [features]
 default = []
