@@ -1,6 +1,6 @@
 [package]
 name = "reverie-signal"
-version = "0.5.7"
+version = "0.5.8"
 authors = ["Meta Platforms"]
 edition = "2024"
 description = "Shared Linux x86-64 signal frame construction and rt_sigreturn restore for Reverie backends."

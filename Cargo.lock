@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "linux-ns-model"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
 ]
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "nostd-print"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "syscalls",
 ]
@@ -1284,7 +1284,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reverie-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "addr2line",
  "anyhow",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-examples"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-inguest"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode 2.0.1",
  "hex",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-kvm"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "futures 0.3.34",
  "goblin",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-kvm-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "futures 0.3.34",
  "goblin",
@@ -1398,14 +1398,14 @@ dependencies = [
 
 [[package]]
 name = "reverie-linux-provider"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "reverie-core",
 ]
 
 [[package]]
 name = "reverie-linuxemu"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "cc",
  "futures 0.3.34",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-linuxemu-ext-procfs"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "reverie-linuxemu",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-liteinst"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode 2.0.1",
  "goblin",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-liteinst-artifact"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "goblin",
  "hex",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-liteinst-preload"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "reverie-core",
@@ -1480,11 +1480,11 @@ dependencies = [
 
 [[package]]
 name = "reverie-loader"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "reverie-memory"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "syscalls",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-proc-grammar"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "quickcheck",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-process"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode 2.0.1",
  "bitflags 2.13.2",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-ptrace"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-rpc"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-trait",
  "bincode 1.3.3",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-rpc-macros"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "darling",
  "heck 0.3.3",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-rpc-transport"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-trait",
  "bincode 2.0.1",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-signal"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "kvm-bindings",
  "libc",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-syscalls"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitflags 2.13.2",
  "derive_more",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-test-support"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "close-err",
  "libc",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-util"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "riptrace-rpc"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "reverie-rpc",
  "serde",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "safeptrace"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitflags 2.13.2",
  "futures 0.3.34",

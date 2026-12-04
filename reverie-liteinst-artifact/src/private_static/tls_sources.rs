@@ -854,6 +854,63 @@ const SHARED_INPUTS_060: &[SourceRow] = &[
     ),
 ];
 
+// Reverie 0.5.8 release cut: only the package and internal dependency
+// versions in reverie-inguest/Cargo.toml and reverie-loader/Cargo.toml
+// change (rows 0, 6). Every other row is exactly SHARED_INPUTS_060;
+// no TLS source, feature the runtime build selects, or crate root changes.
+const SHARED_INPUTS_061: &[SourceRow] = &[
+    (
+        "reverie-inguest/Cargo.toml",
+        6710,
+        "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
+    ),
+    (
+        "reverie-inguest/src/lib.rs",
+        13478,
+        "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
+    ),
+    (
+        "reverie-inguest/src/private_runtime/mod.rs",
+        2093,
+        "f6764939d2016bd3c9414b17b35f21f8cf7217f128135b83cfb5459aa3ae5e1e",
+    ),
+    (
+        "reverie-inguest/src/private_runtime/tls/mod.rs",
+        5001,
+        "ba3a02d320c26c283acde7dfc0e0273ff7b04e68b4b5daa7a4f72619758f9f98",
+    ),
+    (
+        "reverie-inguest/src/private_runtime/tls/abi.rs",
+        23707,
+        "216dd2050bec7f6611bfa51b9de9e308bf1e23d2831b46b2da9a8901a226dbaf",
+    ),
+    (
+        "reverie-inguest/src/private_runtime/tls/layout.rs",
+        743,
+        "8ee91d78869426196e2f4542dcffb2cf8be3b1372647bd407d9a28ca5b7d20c0",
+    ),
+    (
+        "reverie-loader/Cargo.toml",
+        327,
+        "547a4b63fd9a6385d4edefa34a4327f1716b25b3209253f3e2eedf69caebd186",
+    ),
+    (
+        "reverie-loader/src/lib.rs",
+        2486,
+        "02aa2dae7b6eec327a0dcf68b92a66f512162d2fdd3a7f9ac89a3e8a51b1f5bf",
+    ),
+    (
+        "reverie-loader/src/musl_tls.rs",
+        17178,
+        "18ca3aec385c4dd8ec79ee5f45e8a30863e28e8a49422cf6c1ae90eb2743696d",
+    ),
+    (
+        "reverie-loader/src/mapped_inputs.rs",
+        17803,
+        "81cd7474215ff617fb1bc16b236461d4deb33697c7d559130f4bdb98b0f0e2c2",
+    ),
+];
+
 fn classify(observed: &[(String, u64, String)]) -> Result<Variant> {
     let same = |expected: &[SourceRow]| {
         observed.len() == expected.len()
@@ -880,6 +937,7 @@ fn classify(observed: &[(String, u64, String)]) -> Result<Variant> {
         same(SHARED_INPUTS_058),
         same(SHARED_INPUTS_059),
         same(SHARED_INPUTS_060),
+        same(SHARED_INPUTS_061),
     ];
     match matched.iter().filter(|matched| **matched).count() {
         1 if matched[0] => Ok(Variant::LegacyInguest),
@@ -1258,6 +1316,21 @@ mod tests {
         // and 6, each single-row swap matches no complete cohort.
         refuse_mixed_versions(SHARED_INPUTS_060, SHARED_INPUTS_057, &[0, 4, 6]);
     }
+    // 0.5.8: only rows 0, 6 (the manifests) differ from SHARED_INPUTS_060.
+    #[test]
+    fn tls_source_declarations_select_complete_061() {
+        refuse_each_missing_changed_extra_or_duplicate_row(SHARED_INPUTS_061);
+        assert_eq!(SHARED_INPUTS_061.len(), SHARED_INPUTS_060.len());
+        for (index, (new, prior)) in SHARED_INPUTS_061.iter().zip(SHARED_INPUTS_060).enumerate() {
+            assert_eq!(new.0, prior.0, "row {index} path");
+            assert_eq!(
+                new != prior,
+                index == 0 || index == 6,
+                "row {index} change set"
+            );
+        }
+        refuse_mixed_versions(SHARED_INPUTS_061, SHARED_INPUTS_060, &[0, 6]);
+    }
     #[test]
     fn tls_source_declarations_are_pairwise_distinct() {
         let lists = [
@@ -1276,6 +1349,7 @@ mod tests {
             SHARED_INPUTS_058,
             SHARED_INPUTS_059,
             SHARED_INPUTS_060,
+            SHARED_INPUTS_061,
         ];
         for (index, first) in lists.iter().enumerate() {
             for second in &lists[index + 1..] {

@@ -1,7 +1,7 @@
 [package]
 name = "linux-ns-model"
 description = "Pure model of Linux mount namespaces and mount tables: bind and unmount admission, propagation, and rendering, with identity, time, presentation, and host performance injected by the consumer."
-version = "0.5.7"
+version = "0.5.8"
 authors = ["Meta Platforms"]
 edition = "2024"
 repository = "https://github.com/facebookexperimental/reverie"

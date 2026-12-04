@@ -1986,7 +1986,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-artifact/src/preparation_identity.rs",
         54917,
-        "93a27a389f3995ce27daae2fdd812c95e2eef77d343e9f8b511d92be1b901988",
+        "64cc4dd0049d6c50a9c216371592c0590a3577063c2874e42125488c4fb7aa35",
     ),
     // Bind the signal-mask gate and every changed native-source premise of it.
     (
@@ -2066,8 +2066,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-        51563,
-        "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
+        54161,
+        "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
     ),
     (
         "Cargo.toml",
@@ -2077,7 +2077,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-artifact/Cargo.toml",
         514,
-        "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
+        "33c210408b65cfeb7577fa2ad201f7bc8eacd3e44295cefb315e10cf3e2f1d09",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
@@ -2097,7 +2097,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
         294744,
-        "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
+        "df5c995ba799d63ed5828626a52e3a1f9ceca4655da2c8f41f5aa72abc7a2372",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
@@ -2192,7 +2192,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-inguest/Cargo.toml",
         6710,
-        "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
+        "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
     ),
     (
         "reverie-inguest/src/lib.rs",
@@ -2202,7 +2202,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-syscalls/Cargo.toml",
         1218,
-        "586434630c0c530dad5e0c8e7703e5569018315d09a64927eaf87a42c91a5a99",
+        "8f3141b6c76d332ee341eac20561b1884704eb5d41d9bdf4d28377381269a6eb",
     ),
     (
         "reverie-syscalls/src/lib.rs",
@@ -2227,7 +2227,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst/Cargo.toml",
         7150,
-        "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+        "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
     ),
     (
         "reverie-liteinst/src/lib.rs",
@@ -2237,7 +2237,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-preload/Cargo.toml",
         980,
-        "4853e2f273fa7a60306bc5aea84987325778b923d64219c7bbf8b57098b62f1d",
+        "361ea95977cc0a6c9dfc06142603692ba5d3f5f9c0c767da32584ce1fad561fb",
     ),
     (
         "reverie-liteinst-preload/src/lib.rs",
@@ -2307,7 +2307,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie/Cargo.toml",
         2307,
-        "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+        "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
     ),
     (
         "reverie/src/tool_configuration.rs",
@@ -3364,18 +3364,18 @@ fn compiled_library_package(
         "compiled metadata source differs from full pin",
     )?;
     require(
-        p["version"] == "0.5.7",
+        p["version"] == "0.5.8",
         "compiled Reverie package version differs",
     )?;
     let id = match source {
         Some(source) => format!(
-            "{}#{name}@0.5.7",
+            "{}#{name}@0.5.8",
             source
                 .rsplit_once('#')
                 .ok_or("compiled Git source lacks revision")?
                 .0
         ),
-        None => format!("path+file://{}#0.5.7", root.join(name).display()),
+        None => format!("path+file://{}#0.5.8", root.join(name).display()),
     };
     require(
         p["id"] == id,
@@ -3421,7 +3421,7 @@ fn compiled_leaf_package(
             "reverie_liteinst_preload",
             rv_root.join("reverie-liteinst-preload/Cargo.toml"),
             source,
-            "0.5.7",
+            "0.5.8",
         ),
         FixedImageKind::Detcore => {
             let leaf =
@@ -3475,10 +3475,10 @@ fn compiled_leaf_package(
     let expected_id = match image_kind {
         FixedImageKind::Standalone => match source {
             Some(source) => format!(
-                "{}#reverie-liteinst-preload@0.5.7",
+                "{}#reverie-liteinst-preload@0.5.8",
                 source.rsplit_once('#').unwrap().0
             ),
-            None => format!("path+file://{}#0.5.7", rv_root.join(name).display()),
+            None => format!("path+file://{}#0.5.8", rv_root.join(name).display()),
         },
         FixedImageKind::Detcore => format!(
             "path+file://{}#{leaf_version}",
@@ -3530,12 +3530,12 @@ fn content_package(
     let git_form = raw["source"].as_str() == Some(source);
     let path_form = raw["source"].is_null();
     require(
-        (git_form || path_form) && raw["version"] == "0.5.7",
+        (git_form || path_form) && raw["version"] == "0.5.8",
         "content metadata source/version differs from full pin",
     )?;
     let id = if git_form {
         format!(
-            "{}#{name}@0.5.7",
+            "{}#{name}@0.5.8",
             source
                 .rsplit_once('#')
                 .ok_or("content Git source lacks revision")?
@@ -3547,9 +3547,9 @@ fn content_package(
         // else `#<name>@<version>`.
         let directory = binding.logical_root.join(name);
         let fragment = if directory.file_name().and_then(|n| n.to_str()) == Some(name) {
-            "0.5.7".to_owned()
+            "0.5.8".to_owned()
         } else {
-            format!("{name}@0.5.7")
+            format!("{name}@0.5.8")
         };
         format!("path+file://{}#{fragment}", directory.display())
     };
@@ -3632,11 +3632,11 @@ fn content_package_path(
         "content metadata manifest differs from exact compiler spelling",
     )?;
     require(
-        raw.get("source") == Some(&Value::Null) && raw["version"] == "0.5.7",
+        raw.get("source") == Some(&Value::Null) && raw["version"] == "0.5.8",
         "content metadata source/version differs from path package",
     )?;
     let id = format!(
-        "path+file://{}#0.5.7",
+        "path+file://{}#0.5.8",
         binding.logical_root.join(name).display()
     );
     require(
@@ -4160,7 +4160,7 @@ fn content_leaf_manifest_and_lock_pin(
                     .lines()
                     .filter(|line| line.starts_with("version = "))
                     .collect::<Vec<_>>()
-                    == ["version = \"0.5.7\""],
+                    == ["version = \"0.5.8\""],
             format!("content leaf lock source/version differs: {name}"),
         )?;
     }
@@ -4267,7 +4267,7 @@ fn content_leaf_manifest_and_lock_pin_path(
                     .lines()
                     .filter(|line| line.starts_with("version = "))
                     .collect::<Vec<_>>()
-                    == ["version = \"0.5.7\""],
+                    == ["version = \"0.5.8\""],
             format!("content leaf lock source/version differs: {name}"),
         )?;
     }
@@ -43737,7 +43737,7 @@ mod tests {
                 name: "detcore-liteinst",
                 target: "detcore_liteinst",
                 manifest_relative: "detcore-liteinst/Cargo.toml",
-                version: "0.5.7",
+                version: "0.5.8",
             }),
             runtime_packages: &[
                 DeclaredRuntimePackage {
@@ -43767,7 +43767,7 @@ mod tests {
             name: "detcore-liteinst",
             target: "detcore_liteinst",
             manifest_relative: "detcore-liteinst/Cargo.toml",
-            version: "0.5.7",
+            version: "0.5.8",
         }
     }
     fn resolve_content_image(
@@ -45056,6 +45056,51 @@ mod tests {
             41842,
             "2d6abfd4f6e25175547230fe814d2b867d6f1f053fd28e6d2bbadf08ba2847bd",
         ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            54917,
+            "64cc4dd0049d6c50a9c216371592c0590a3577063c2874e42125488c4fb7aa35",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            54161,
+            "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            514,
+            "33c210408b65cfeb7577fa2ad201f7bc8eacd3e44295cefb315e10cf3e2f1d09",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            294744,
+            "df5c995ba799d63ed5828626a52e3a1f9ceca4655da2c8f41f5aa72abc7a2372",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6710,
+            "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1218,
+            "8f3141b6c76d332ee341eac20561b1884704eb5d41d9bdf4d28377381269a6eb",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7150,
+            "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
+        ),
+        (
+            "reverie-liteinst-preload/Cargo.toml",
+            980,
+            "361ea95977cc0a6c9dfc06142603692ba5d3f5f9c0c767da32584ce1fad561fb",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2307,
+            "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45201,6 +45246,10 @@ mod tests {
         (
             161,
             "f47a69ba99a91b039ae3d422b7be7658daaae74562ecb00c24ef2dc9925515cf",
+        ),
+        (
+            170,
+            "7fc7248b77e87a648579eaa2d493bf7d2ca7204cdceb6b8c526ca25b8f7e771d",
         ),
     ];
 
@@ -47637,6 +47686,51 @@ mod tests {
                 41738,
                 "58a79bacbba2daa0f7a26bc147555e4cb95a24fd7c69d7ae62e67905387e5c44",
             ),
+            (
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                54917,
+                "93a27a389f3995ce27daae2fdd812c95e2eef77d343e9f8b511d92be1b901988",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                51563,
+                "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
+            ),
+            (
+                "reverie-liteinst-artifact/Cargo.toml",
+                514,
+                "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                294744,
+                "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6710,
+                "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
+            ),
+            (
+                "reverie-syscalls/Cargo.toml",
+                1218,
+                "586434630c0c530dad5e0c8e7703e5569018315d09a64927eaf87a42c91a5a99",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7150,
+                "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+            ),
+            (
+                "reverie-liteinst-preload/Cargo.toml",
+                980,
+                "4853e2f273fa7a60306bc5aea84987325778b923d64219c7bbf8b57098b62f1d",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2307,
+                "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+            ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
         // Catalogue-rebind enforcement runs here, inside content_source_identity_controls,
@@ -47888,8 +47982,8 @@ mod tests {
             };
             let raw_manifest = logical_root.join(name).join("Cargo.toml");
             let raw_target = logical_root.join(&relative_target);
-            let valid = serde_json::json!({"packages": [{"name":name, "version":"0.5.7",
-                "id":format!("{}#{name}@0.5.7", source.rsplit_once('#').unwrap().0), "source":source,
+            let valid = serde_json::json!({"packages": [{"name":name, "version":"0.5.8",
+                "id":format!("{}#{name}@0.5.8", source.rsplit_once('#').unwrap().0), "source":source,
                 "manifest_path":raw_manifest, "targets":[{"name":target, "kind":kind, "crate_types":kind, "src_path":raw_target}]}]});
             let selected = content_package(&valid, name, target, kind, &binding, &source).unwrap();
             assert_eq!(
@@ -47903,13 +47997,14 @@ mod tests {
                 ("version", serde_json::json!("0.5.4")),
                 ("version", serde_json::json!("0.5.5")),
                 ("version", serde_json::json!("0.5.6")),
+                ("version", serde_json::json!("0.5.7")),
                 (
                     "id",
                     serde_json::json!(
                         valid["packages"][0]["id"]
                             .as_str()
                             .unwrap()
-                            .replace("@0.5.7", "@0.5.1")
+                            .replace("@0.5.8", "@0.5.1")
                     ),
                 ),
                 (
@@ -47918,7 +48013,7 @@ mod tests {
                         valid["packages"][0]["id"]
                             .as_str()
                             .unwrap()
-                            .replace("@0.5.7", "@0.5.4")
+                            .replace("@0.5.8", "@0.5.4")
                     ),
                 ),
                 (
@@ -47927,7 +48022,7 @@ mod tests {
                         valid["packages"][0]["id"]
                             .as_str()
                             .unwrap()
-                            .replace("@0.5.7", "@0.5.5")
+                            .replace("@0.5.8", "@0.5.5")
                     ),
                 ),
                 (
@@ -47936,7 +48031,16 @@ mod tests {
                         valid["packages"][0]["id"]
                             .as_str()
                             .unwrap()
-                            .replace("@0.5.7", "@0.5.6")
+                            .replace("@0.5.8", "@0.5.6")
+                    ),
+                ),
+                (
+                    "id",
+                    serde_json::json!(
+                        valid["packages"][0]["id"]
+                            .as_str()
+                            .unwrap()
+                            .replace("@0.5.8", "@0.5.7")
                     ),
                 ),
                 ("id", serde_json::json!("wrong-package-id")),
@@ -48526,8 +48630,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
             serde_json::json!({"workspace_root": root, "packages": [{
-                "name": "detcore-liteinst", "version": "0.5.7",
-                "id": format!("path+file://{}#0.5.7", root.join("detcore-liteinst").display()),
+                "name": "detcore-liteinst", "version": "0.5.8",
+                "id": format!("path+file://{}#0.5.8", root.join("detcore-liteinst").display()),
                 "source": null, "manifest_path": root.join("detcore-liteinst/Cargo.toml"),
                 "dependencies": dependencies,
                 "targets": [{"name": "detcore_liteinst", "kind": ["cdylib"],
@@ -48545,11 +48649,11 @@ mod tests {
         .into_iter()
         .map(|name| {
             format!(
-                "[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\nsource = \"{moved_source}\"\n"
+                "[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\nsource = \"{moved_source}\"\n"
             )
         })
         .collect::<String>();
-        let lock = lock + "[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.7\"\n";
+        let lock = lock + "[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.8\"\n";
         fs::write(root.join("Cargo.lock"), &lock).unwrap();
         content_leaf_manifest_and_lock_pin(
             &build(&moved_source),
@@ -48685,10 +48789,10 @@ mod tests {
         .into_iter()
         .map(|name| {
             format!(
-                "[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\nsource = \"{moved_source}\"\n"
+                "[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\nsource = \"{moved_source}\"\n"
             )
         })
-        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.7\"\n".to_string()])
+        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.8\"\n".to_string()])
         .collect::<String>();
         fs::write(hermit.join("Cargo.lock"), &lock).unwrap();
         fs::write(hermit.join("liteinst-runtime-build/Cargo.lock"), &lock).unwrap();
@@ -48718,8 +48822,8 @@ mod tests {
         // Stand-in cargo: one merged metadata document for every call.
         let pkg = |name: &str, manifest: PathBuf, git_pkg: bool, kind: &[&str], target: &str| {
             serde_json::json!({
-                "name": name, "version": "0.5.7",
-                "id": if git_pkg { format!("{}#{name}@0.5.7", moved_source.rsplit_once('#').unwrap().0) } else { format!("path+file://{}#0.5.7", manifest.parent().unwrap().display()) },
+                "name": name, "version": "0.5.8",
+                "id": if git_pkg { format!("{}#{name}@0.5.8", moved_source.rsplit_once('#').unwrap().0) } else { format!("path+file://{}#0.5.8", manifest.parent().unwrap().display()) },
                 "source": if git_pkg { Some(moved_source.as_str()) } else { None },
                 "manifest_path": manifest,
                 "targets": [{"name": target, "kind": kind, "crate_types": kind,
@@ -49300,8 +49404,8 @@ mod tests {
                 &["lib"][..],
             ),
         ] {
-            let id = format!("path+file://{}#0.5.7", logical.join(name).display());
-            let valid = serde_json::json!({"packages": [{"name": name, "version": "0.5.7",
+            let id = format!("path+file://{}#0.5.8", logical.join(name).display());
+            let valid = serde_json::json!({"packages": [{"name": name, "version": "0.5.8",
                 "id": id, "source": null,
                 "manifest_path": logical.join(name).join("Cargo.toml"),
                 "targets": [{"name": target, "kind": kind, "crate_types": kind,
@@ -49319,7 +49423,7 @@ mod tests {
             // form when its manifest is the exact spelling under the
             // verified compiler root. For this path package it returns
             // the same identity the path predicate binds: `source:
-            // None` and the `path+file://...#0.5.7` ID.
+            // None` and the `path+file://...#0.5.8` ID.
             let via_content =
                 content_package(&valid, name, target, kind, &binding, &git_source).unwrap();
             assert_eq!(via_content.source, None, "{name}");
@@ -49333,7 +49437,7 @@ mod tests {
             outside_meta["packages"][0]["manifest_path"] =
                 serde_json::json!(outside.join("Cargo.toml"));
             outside_meta["packages"][0]["id"] =
-                serde_json::json!(format!("path+file://{}#0.5.7", outside.display()));
+                serde_json::json!(format!("path+file://{}#0.5.8", outside.display()));
             assert_eq!(
                 content_package(&outside_meta, name, target, kind, &binding, &git_source)
                     .unwrap_err(),
@@ -49350,14 +49454,14 @@ mod tests {
                 (
                     "id",
                     serde_json::json!(format!(
-                        "{}#{name}@0.5.7",
+                        "{}#{name}@0.5.8",
                         git_source.rsplit_once('#').unwrap().0
                     )),
                 ),
                 (
                     "id",
                     serde_json::json!(format!(
-                        "path+file://{}#{name}@0.5.7",
+                        "path+file://{}#{name}@0.5.8",
                         logical.join(name).display()
                     )),
                 ),
@@ -49368,7 +49472,15 @@ mod tests {
                         logical.join(name).display()
                     )),
                 ),
+                (
+                    "id",
+                    serde_json::json!(format!(
+                        "path+file://{}#0.5.7",
+                        logical.join(name).display()
+                    )),
+                ),
                 ("version", serde_json::json!("0.5.6")),
+                ("version", serde_json::json!("0.5.7")),
                 (
                     "manifest_path",
                     serde_json::json!(canonical.join(name).join("Cargo.toml")),
@@ -49395,7 +49507,7 @@ mod tests {
         ];
         let standalone_lock = standalone_names
             .into_iter()
-            .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\n"))
+            .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\n"))
             .collect::<String>();
         let standalone_lock_path = workspace.join("liteinst-runtime-build/Cargo.lock");
         fs::write(&standalone_lock_path, &standalone_lock).unwrap();
@@ -49468,12 +49580,12 @@ mod tests {
         }
         for wrong in [
             format!(
-                "{standalone_lock}[[package]]\nname = \"reverie-inguest\"\nversion = \"0.5.7\"\n"
+                "{standalone_lock}[[package]]\nname = \"reverie-inguest\"\nversion = \"0.5.8\"\n"
             ),
             standalone_lock.replacen(
-                "name = \"reverie-inguest\"\nversion = \"0.5.7\"",
+                "name = \"reverie-inguest\"\nversion = \"0.5.8\"",
                 &format!(
-                    "name = \"reverie-inguest\"\nversion = \"0.5.7\"\nsource = \"{git_source}\""
+                    "name = \"reverie-inguest\"\nversion = \"0.5.8\"\nsource = \"{git_source}\""
                 ),
                 1,
             ),
@@ -49514,8 +49626,8 @@ mod tests {
             "reverie-rpc-transport",
         ]
         .into_iter()
-        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\n"))
-        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.7\"\n".into()])
+        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\n"))
+        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.8\"\n".into()])
         .collect::<String>();
         let leaf_lock_path = workspace.join("Cargo.lock");
         fs::write(&leaf_lock_path, &leaf_lock).unwrap();
@@ -49533,8 +49645,8 @@ mod tests {
         })
         .collect::<Vec<_>>();
         let runtime = serde_json::json!({"workspace_root": workspace, "packages": [
-            {"name": "detcore-liteinst", "version": "0.5.7",
-             "id": format!("path+file://{}#0.5.7", workspace.join("detcore-liteinst").display()),
+            {"name": "detcore-liteinst", "version": "0.5.8",
+             "id": format!("path+file://{}#0.5.8", workspace.join("detcore-liteinst").display()),
              "source": null,
              "manifest_path": workspace.join("detcore-liteinst/Cargo.toml"),
              "dependencies": leaf_deps,
@@ -49609,8 +49721,8 @@ mod tests {
         fs::write(
             &leaf_lock_path,
             leaf_lock.replacen(
-                "name = \"reverie-core\"\nversion = \"0.5.7\"",
-                &format!("name = \"reverie-core\"\nversion = \"0.5.7\"\nsource = \"{git_source}\""),
+                "name = \"reverie-core\"\nversion = \"0.5.8\"",
+                &format!("name = \"reverie-core\"\nversion = \"0.5.8\"\nsource = \"{git_source}\""),
                 1,
             ),
         )
@@ -49975,8 +50087,8 @@ mod tests {
             "reverie-rpc-transport",
         ]
         .into_iter()
-        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\n"))
-        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.7\"\n".to_string()])
+        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\n"))
+        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.8\"\n".to_string()])
         .collect::<String>();
         fs::write(consumer_ws.join("Cargo.lock"), &lock).unwrap();
         fs::write(consumer_ws.join("liteinst-runtime-build/Cargo.lock"), &lock).unwrap();
@@ -49987,12 +50099,12 @@ mod tests {
         let rv_pkg = |name: &str, dir: &str, kind: &[&str], target: &str| {
             let manifest = logical.join(dir).join("Cargo.toml");
             let id = if dir == name {
-                format!("path+file://{}#0.5.7", logical.join(dir).display())
+                format!("path+file://{}#0.5.8", logical.join(dir).display())
             } else {
-                format!("path+file://{}#{name}@0.5.7", logical.join(dir).display())
+                format!("path+file://{}#{name}@0.5.8", logical.join(dir).display())
             };
             serde_json::json!({
-                "name": name, "version": "0.5.7", "id": id, "source": null,
+                "name": name, "version": "0.5.8", "id": id, "source": null,
                 "manifest_path": manifest,
                 "targets": [{"name": target, "kind": kind, "crate_types": kind,
                     "src_path": logical.join(dir).join("src/lib.rs")}],
@@ -50005,8 +50117,8 @@ mod tests {
                 "optional": optional})
         };
         let mut leaf_pkg = serde_json::json!({
-            "name": "detcore-liteinst", "version": "0.5.7",
-            "id": format!("path+file://{}#0.5.7", consumer_ws.join("detcore-liteinst").display()),
+            "name": "detcore-liteinst", "version": "0.5.8",
+            "id": format!("path+file://{}#0.5.8", consumer_ws.join("detcore-liteinst").display()),
             "source": null,
             "manifest_path": consumer_ws.join("detcore-liteinst/Cargo.toml"),
             "targets": [{"name": "detcore_liteinst", "kind": ["cdylib"],
@@ -50022,8 +50134,8 @@ mod tests {
         ]);
         let ws_pkg = |name: &str, manifest: PathBuf, target: &str, deps: Value| {
             serde_json::json!({
-                "name": name, "version": "0.5.7",
-                "id": format!("path+file://{}#0.5.7", manifest.parent().unwrap().display()),
+                "name": name, "version": "0.5.8",
+                "id": format!("path+file://{}#0.5.8", manifest.parent().unwrap().display()),
                 "source": null, "manifest_path": manifest,
                 "targets": [{"name": target, "kind": ["lib"], "crate_types": ["lib"],
                     "src_path": manifest.parent().unwrap().join("src/lib.rs")}],
@@ -50080,7 +50192,7 @@ mod tests {
         assert_eq!(
             standalone.record.leaf.id,
             format!(
-                "path+file://{}#0.5.7",
+                "path+file://{}#0.5.8",
                 logical.join("reverie-liteinst-preload").display()
             )
         );
@@ -50255,10 +50367,10 @@ mod tests {
             "reverie-rpc-transport",
         ]
         .into_iter()
-        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\n"))
+        .map(|name| format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\n"))
         .collect::<String>();
         lock.push_str(&format!(
-            "[[package]]\nname = \"{}\"\nversion = \"0.5.7\"\n",
+            "[[package]]\nname = \"{}\"\nversion = \"0.5.8\"\n",
             leaf_decl.name
         ));
         fs::write(consumer_ws.join("Cargo.lock"), &lock).unwrap();
@@ -50296,12 +50408,12 @@ mod tests {
             .expect("the leaf manifest names its package directory");
         let rv_pkg = |name: &str, dir: &str, kind: &[&str], target: &str| {
             let id = if dir == name {
-                format!("path+file://{}#0.5.7", logical.join(dir).display())
+                format!("path+file://{}#0.5.8", logical.join(dir).display())
             } else {
-                format!("path+file://{}#{name}@0.5.7", logical.join(dir).display())
+                format!("path+file://{}#{name}@0.5.8", logical.join(dir).display())
             };
             serde_json::json!({
-                "name": name, "version": "0.5.7", "id": id, "source": null,
+                "name": name, "version": "0.5.8", "id": id, "source": null,
                 "manifest_path": logical.join(dir).join("Cargo.toml"),
                 "targets": [{"name": target, "kind": kind, "crate_types": kind,
                     "src_path": logical.join(dir).join("src/lib.rs")}],
@@ -50314,8 +50426,8 @@ mod tests {
                 "optional": optional})
         };
         let mut leaf_pkg = serde_json::json!({
-            "name": leaf_decl.name, "version": "0.5.7",
-            "id": format!("path+file://{}#0.5.7", consumer_ws.join(leaf_dir).display()),
+            "name": leaf_decl.name, "version": "0.5.8",
+            "id": format!("path+file://{}#0.5.8", consumer_ws.join(leaf_dir).display()),
             "source": null,
             "manifest_path": consumer_ws.join(leaf_decl.manifest_relative),
             "targets": [{"name": leaf_decl.target, "kind": ["cdylib"],
@@ -50331,8 +50443,8 @@ mod tests {
         ]);
         let ws_pkg = |name: &str, manifest: PathBuf, target: &str, deps: Value| {
             serde_json::json!({
-                "name": name, "version": "0.5.7",
-                "id": format!("path+file://{}#0.5.7", manifest.parent().unwrap().display()),
+                "name": name, "version": "0.5.8",
+                "id": format!("path+file://{}#0.5.8", manifest.parent().unwrap().display()),
                 "source": null, "manifest_path": manifest,
                 "targets": [{"name": target, "kind": ["lib"], "crate_types": ["lib"],
                     "src_path": manifest.parent().unwrap().join("src/lib.rs")}],
@@ -50487,8 +50599,8 @@ mod tests {
         let logical = consumer_ws.join(test_consumer_declaration().reverie_relative);
         let source = private_static::cargo_git_source(compiled_default_repository(), pin);
         let metadata = serde_json::json!({"workspace_root": consumer_ws, "packages": [{
-            "name": "reverie-inguest", "version": "0.5.7",
-            "id": format!("{}#reverie-inguest@0.5.7", source.rsplit_once('#').unwrap().0),
+            "name": "reverie-inguest", "version": "0.5.8",
+            "id": format!("{}#reverie-inguest@0.5.8", source.rsplit_once('#').unwrap().0),
             "source": source,
             "manifest_path": logical.join("reverie-inguest/Cargo.toml"),
             "targets": [], "dependencies": []
@@ -50572,9 +50684,9 @@ mod tests {
         ]
         .into_iter()
         .map(|name| {
-            format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.7\"\nsource = \"{source}\"\n")
+            format!("[[package]]\nname = \"{name}\"\nversion = \"0.5.8\"\nsource = \"{source}\"\n")
         })
-        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.7\"\n".into()])
+        .chain(["[[package]]\nname = \"detcore-liteinst\"\nversion = \"0.5.8\"\n".into()])
         .collect::<String>();
         fs::write(&lock, &lock_bytes).unwrap();
         let dependencies = [
@@ -50592,8 +50704,8 @@ mod tests {
         })
         .collect::<Vec<_>>();
         let runtime = serde_json::json!({"workspace_root":root,"packages":[{
-            "name":"detcore-liteinst", "version":"0.5.7",
-            "id":format!("path+file://{}#0.5.7",root.join("detcore-liteinst").display()),
+            "name":"detcore-liteinst", "version":"0.5.8",
+            "id":format!("path+file://{}#0.5.8",root.join("detcore-liteinst").display()),
             "source":null,"manifest_path":root.join("detcore-liteinst/Cargo.toml"),
             "dependencies":dependencies,"targets":[{"name":"detcore_liteinst","kind":["cdylib"],
                 "crate_types":["cdylib"],"src_path":root.join("detcore-liteinst/src/lib.rs")}]
@@ -50707,6 +50819,7 @@ mod tests {
             ("version", serde_json::json!("0.5.4")),
             ("version", serde_json::json!("0.5.5")),
             ("version", serde_json::json!("0.5.6")),
+            ("version", serde_json::json!("0.5.7")),
             ("source", serde_json::json!(source)),
             (
                 "manifest_path",
@@ -50726,7 +50839,7 @@ mod tests {
             (
                 "id",
                 serde_json::json!(format!(
-                    "path+file://{}#0.5.7",
+                    "path+file://{}#0.5.8",
                     root.join("elsewhere/detcore-liteinst").display()
                 )),
             ),
@@ -50807,35 +50920,41 @@ mod tests {
             lock_bytes.replacen("name = \"reverie-core\"", "name = \"lookalike\"", 1),
             lock_bytes.replacen("?rev=", "?rev=wrong", 1),
             lock_bytes.replacen('#', "#wrong", 1),
-            lock_bytes.replacen("version = \"0.5.7\"", "version = \"0.4.0\"", 1),
-            lock_bytes.replacen("version = \"0.5.7\"", "version = \"0.5.1\"", 1),
-            lock_bytes.replacen("version = \"0.5.7\"", "version = \"0.5.4\"", 1),
-            lock_bytes.replacen("version = \"0.5.7\"", "version = \"0.5.5\"", 1),
-            lock_bytes.replacen("version = \"0.5.7\"", "version = \"0.5.6\"", 1),
+            lock_bytes.replacen("version = \"0.5.8\"", "version = \"0.4.0\"", 1),
+            lock_bytes.replacen("version = \"0.5.8\"", "version = \"0.5.1\"", 1),
+            lock_bytes.replacen("version = \"0.5.8\"", "version = \"0.5.4\"", 1),
+            lock_bytes.replacen("version = \"0.5.8\"", "version = \"0.5.5\"", 1),
+            lock_bytes.replacen("version = \"0.5.8\"", "version = \"0.5.6\"", 1),
+            lock_bytes.replacen("version = \"0.5.8\"", "version = \"0.5.7\"", 1),
             lock_bytes.replacen("name = \"detcore-liteinst\"", "name = \"lookalike\"", 1),
             lock_bytes.replacen(
-                "name = \"detcore-liteinst\"\nversion = \"0.5.7\"",
+                "name = \"detcore-liteinst\"\nversion = \"0.5.8\"",
                 "name = \"detcore-liteinst\"\nversion = \"0.4.1\"",
                 1,
             ),
             lock_bytes.replacen(
-                "name = \"detcore-liteinst\"\nversion = \"0.5.7\"",
+                "name = \"detcore-liteinst\"\nversion = \"0.5.8\"",
                 "name = \"detcore-liteinst\"\nversion = \"0.5.1\"",
                 1,
             ),
             lock_bytes.replacen(
-                "name = \"detcore-liteinst\"\nversion = \"0.5.7\"",
+                "name = \"detcore-liteinst\"\nversion = \"0.5.8\"",
                 "name = \"detcore-liteinst\"\nversion = \"0.5.4\"",
                 1,
             ),
             lock_bytes.replacen(
-                "name = \"detcore-liteinst\"\nversion = \"0.5.7\"",
+                "name = \"detcore-liteinst\"\nversion = \"0.5.8\"",
                 "name = \"detcore-liteinst\"\nversion = \"0.5.5\"",
                 1,
             ),
             lock_bytes.replacen(
-                "name = \"detcore-liteinst\"\nversion = \"0.5.7\"",
+                "name = \"detcore-liteinst\"\nversion = \"0.5.8\"",
                 "name = \"detcore-liteinst\"\nversion = \"0.5.6\"",
+                1,
+            ),
+            lock_bytes.replacen(
+                "name = \"detcore-liteinst\"\nversion = \"0.5.8\"",
+                "name = \"detcore-liteinst\"\nversion = \"0.5.7\"",
                 1,
             ),
             format!("{lock_bytes}{lock_bytes}"),
@@ -51027,7 +51146,7 @@ mod tests {
         assert!(runner.commands.is_empty());
         let source = format!("git+https://github.com/rrnewton/reverie.git?rev={pin}#{pin}");
         let git_id = |name: &str| {
-            format!("git+https://github.com/rrnewton/reverie.git?rev={pin}#{name}@0.5.7")
+            format!("git+https://github.com/rrnewton/reverie.git?rev={pin}#{name}@0.5.8")
         };
         let package = |name: &str, target: &str, kind: &[&str], git: bool, version: &str| {
             serde_json::json!({
@@ -51050,7 +51169,7 @@ mod tests {
         ] {
             for git in [false, true] {
                 let valid =
-                    serde_json::json!({"packages": [package(name, target, kind, git, "0.5.7")]});
+                    serde_json::json!({"packages": [package(name, target, kind, git, "0.5.8")]});
                 let expected_source = git.then_some(source.as_str());
                 compiled_library_package(&valid, name, target, kind, &root, expected_source)
                     .unwrap();
@@ -51070,13 +51189,14 @@ mod tests {
                     ("version", serde_json::json!("0.5.4")),
                     ("version", serde_json::json!("0.5.5")),
                     ("version", serde_json::json!("0.5.6")),
+                    ("version", serde_json::json!("0.5.7")),
                     (
                         "id",
                         serde_json::json!(
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.1")
+                                .replace("0.5.8", "0.5.1")
                         ),
                     ),
                     (
@@ -51085,7 +51205,7 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.4")
+                                .replace("0.5.8", "0.5.4")
                         ),
                     ),
                     (
@@ -51094,7 +51214,7 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.5")
+                                .replace("0.5.8", "0.5.5")
                         ),
                     ),
                     (
@@ -51103,7 +51223,16 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.6")
+                                .replace("0.5.8", "0.5.6")
+                        ),
+                    ),
+                    (
+                        "id",
+                        serde_json::json!(
+                            valid["packages"][0]["id"]
+                                .as_str()
+                                .unwrap()
+                                .replace("0.5.8", "0.5.7")
                         ),
                     ),
                     ("id", serde_json::json!("same-name-wrong-source")),
@@ -51195,13 +51324,13 @@ mod tests {
                 FixedImageKind::Standalone,
                 "reverie-liteinst-preload",
                 "reverie_liteinst_preload",
-                "0.5.7",
+                "0.5.8",
             ),
             (
                 FixedImageKind::Detcore,
                 "detcore-liteinst",
                 "detcore_liteinst",
-                "0.5.7",
+                "0.5.8",
             ),
         ] {
             for git in [false, true] {
@@ -51223,7 +51352,7 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.1")
+                                .replace("0.5.8", "0.5.1")
                         ),
                     ),
                     (
@@ -51232,7 +51361,7 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.4")
+                                .replace("0.5.8", "0.5.4")
                         ),
                     ),
                     (
@@ -51241,7 +51370,7 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.5")
+                                .replace("0.5.8", "0.5.5")
                         ),
                     ),
                     (
@@ -51250,7 +51379,16 @@ mod tests {
                             valid["packages"][0]["id"]
                                 .as_str()
                                 .unwrap()
-                                .replace("0.5.7", "0.5.6")
+                                .replace("0.5.8", "0.5.6")
+                        ),
+                    ),
+                    (
+                        "id",
+                        serde_json::json!(
+                            valid["packages"][0]["id"]
+                                .as_str()
+                                .unwrap()
+                                .replace("0.5.8", "0.5.7")
                         ),
                     ),
                     ("id", serde_json::json!("wrong-leaf-id")),

@@ -1,7 +1,7 @@
 [package]
 name = "nostd-print"
 description = "Minimal no_std printing support for experimental Reverie instrumentation runtimes."
-version = "0.5.7"
+version = "0.5.8"
 authors = ["Meta Platforms"]
 edition = "2021"
 repository = "https://github.com/facebookexperimental/reverie"

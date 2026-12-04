@@ -1,7 +1,7 @@
 [package]
 name = "reverie-kvm"
 description = "KVM-based execution backend for the Reverie instrumentation framework."
-version = "0.5.7"
+version = "0.5.8"
 authors = ["Meta Platforms"]
 edition = "2024"
 repository = "https://github.com/facebookexperimental/reverie"
@@ -31,19 +31,19 @@ kvm-bindings = "0.14.1"
 kvm-ioctls = "0.25.0"
 libc = "0.2.186"
 perf-event-open-sys = "5.0"
-reverie = { version = "0.5.7", path = "../reverie", package = "reverie-core" }
-reverie-kvm-core = { version = "0.5.7", path = "../reverie-kvm-core" }
-reverie-linuxemu = { version = "0.5.7", path = "../reverie-linuxemu" }
+reverie = { version = "0.5.8", path = "../reverie", package = "reverie-core" }
+reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core" }
+reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu" }
 serde = { version = "1.0.219", features = ["derive"] }
 tracing = "0.1.41"
 
 [dev-dependencies]
 io-uring = "0.7.11"
-reverie-kvm-core = { version = "0.5.7", path = "../reverie-kvm-core", features = ["test-support"] }
-reverie-linuxemu = { version = "0.5.7", path = "../reverie-linuxemu", features = ["test-support"] }
-reverie-linuxemu-ext-procfs = { version = "0.5.7", path = "../reverie-linuxemu-ext-procfs" }
+reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core", features = ["test-support"] }
+reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu", features = ["test-support"] }
+reverie-linuxemu-ext-procfs = { version = "0.5.8", path = "../reverie-linuxemu-ext-procfs" }
 # The reference backend of the timer tests' ptrace comparison (tests/timer_events.rs).
-reverie-ptrace = { version = "0.5.7", path = "../reverie-ptrace" }
+reverie-ptrace = { version = "0.5.8", path = "../reverie-ptrace" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 
 # Ordinary-main startup for explicitly broker-routed integration tests.
