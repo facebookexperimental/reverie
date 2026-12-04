@@ -2041,23 +2041,23 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
-        20712,
-        "f29f4ce995093779f8af596e9dd0fba76f60f73da9e46230a4f2c38fef40b9a1",
+        20764,
+        "1ad5f851da20ba46764d13b5733fbfbda9bd291f1c794382b8cba6c6d3884d04",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
-        34149,
-        "74c4491bab5e935d555d9306718dfbb01597c4771d9ba7454b813232570f3a89",
+        34281,
+        "9103057bf0e1fa576f53879c2bd024edbea79b20d08e4d5857facc367ac7326a",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
-        9427,
-        "c9203a45dde54743969d6ff79ef5d53138738e894cf613ae650e3f4f6339099e",
+        9479,
+        "5c4f70a869780640de8d9433b689acc68ba67e27acb4e7ead48bd3645c85cf7b",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
-        18097,
-        "32d4f8bc715befaeea69c124f54b14f5e396e9eac6188fce0a04c88d3c8d80bc",
+        18149,
+        "b92b6ed72253894cf5537da2ab38ebd0e7dbe5654ebdd47752728b0530f1e9dc",
     ),
     (
         "reverie-loader/src/mapped_inputs.rs",
@@ -2081,8 +2081,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
-        53114,
-        "7a7ed42c8051003e24f342c8e47ccc328cafb91f43e833c20b7edc8d4949ea23",
+        53218,
+        "c55131224befed91a87aa8967b5d02955a8a53e9db9827a2e5ae30650a3e063a",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site/caller.rs",
@@ -2091,13 +2091,13 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
-        41738,
-        "58a79bacbba2daa0f7a26bc147555e4cb95a24fd7c69d7ae62e67905387e5c44",
+        41842,
+        "2d6abfd4f6e25175547230fe814d2b867d6f1f053fd28e6d2bbadf08ba2847bd",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-        293891,
-        "6c6b1aeef3813be229e541f4aba807c9f6e27f799c2d02067c8ef26760cfe89b",
+        294744,
+        "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
@@ -45021,6 +45021,41 @@ mod tests {
             86819,
             "3c0edf0e8e0717124d34160c9f4e0bad268430c23dfafbfe1945352504aecdd3",
         ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            294744,
+            "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+            34281,
+            "9103057bf0e1fa576f53879c2bd024edbea79b20d08e4d5857facc367ac7326a",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+            20764,
+            "1ad5f851da20ba46764d13b5733fbfbda9bd291f1c794382b8cba6c6d3884d04",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+            9479,
+            "5c4f70a869780640de8d9433b689acc68ba67e27acb4e7ead48bd3645c85cf7b",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+            18149,
+            "b92b6ed72253894cf5537da2ab38ebd0e7dbe5654ebdd47752728b0530f1e9dc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+            53218,
+            "c55131224befed91a87aa8967b5d02955a8a53e9db9827a2e5ae30650a3e063a",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+            41842,
+            "2d6abfd4f6e25175547230fe814d2b867d6f1f053fd28e6d2bbadf08ba2847bd",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45162,6 +45197,10 @@ mod tests {
         (
             154,
             "94c9822c935a7ed0c4af9d06b4f78c006e30127411b768b047ea83f9c1b99848",
+        ),
+        (
+            161,
+            "f47a69ba99a91b039ae3d422b7be7658daaae74562ecb00c24ef2dc9925515cf",
         ),
     ];
 
@@ -47562,6 +47601,41 @@ mod tests {
                 "reverie-liteinst/src/tool_host.rs",
                 85905,
                 "ea92693acc4953306e7a19579f9965eaa3f2cfd36d963b372b66d53bd4b08141",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                293891,
+                "6c6b1aeef3813be229e541f4aba807c9f6e27f799c2d02067c8ef26760cfe89b",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+                34149,
+                "74c4491bab5e935d555d9306718dfbb01597c4771d9ba7454b813232570f3a89",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+                20712,
+                "f29f4ce995093779f8af596e9dd0fba76f60f73da9e46230a4f2c38fef40b9a1",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+                9427,
+                "c9203a45dde54743969d6ff79ef5d53138738e894cf613ae650e3f4f6339099e",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+                18097,
+                "32d4f8bc715befaeea69c124f54b14f5e396e9eac6188fce0a04c88d3c8d80bc",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+                53114,
+                "7a7ed42c8051003e24f342c8e47ccc328cafb91f43e833c20b7edc8d4949ea23",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+                41738,
+                "58a79bacbba2daa0f7a26bc147555e4cb95a24fd7c69d7ae62e67905387e5c44",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

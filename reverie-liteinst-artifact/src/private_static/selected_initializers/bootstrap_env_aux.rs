@@ -65,7 +65,8 @@ pub(super) fn source_symbol(digest: &str) -> Result<&'static str> {
         digest == SOURCE_SHA
             || digest == HANDOFF_ROUTE_RULE_SOURCE_SHA
             || digest == HANDOFF_MAX_BYTES_SOURCE_SHA
-            || digest == HANDOFF_ENTRY_PREDICATE_SOURCE_SHA,
+            || digest == HANDOFF_ENTRY_PREDICATE_SOURCE_SHA
+            || digest == HANDOFF_LEN_DIV_SOURCE_SHA,
         "Bootstrap::env_aux_words complete source differs",
     )?;
     Ok(SYMBOL)
