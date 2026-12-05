@@ -2036,8 +2036,7 @@ mod tests {
         );
 
         // A different exit stays distinct, and unrelated errors carry none.
-        let other: Error =
-            pre_connect_error(&ChildWait::Status(exited(101))).into();
+        let other: Error = pre_connect_error(&ChildWait::Status(exited(101))).into();
         assert_eq!(
             pre_connect_exit(&other).map(|exit| exit.status.code()),
             Some(Some(101))

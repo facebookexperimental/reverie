@@ -2416,8 +2416,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     // spawn, and only regular files the exec loads are inspected.
     (
         "reverie-inguest/src/launcher/mod.rs",
-        162574,
-        "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
+        162562,
+        "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
     ),
     (
         "reverie/src/native_syscall.rs",
@@ -45101,6 +45101,11 @@ mod tests {
             2307,
             "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
         ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            162562,
+            "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45250,6 +45255,10 @@ mod tests {
         (
             170,
             "7fc7248b77e87a648579eaa2d493bf7d2ca7204cdceb6b8c526ca25b8f7e771d",
+        ),
+        (
+            171,
+            "0cc831d21d01523cd8f3137fb182c941609bd8ec830f4c51bcd64ea5383d0cd9",
         ),
     ];
 
@@ -47730,6 +47739,11 @@ mod tests {
                 "reverie/Cargo.toml",
                 2307,
                 "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                162574,
+                "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

@@ -104,7 +104,10 @@ fn in_guest_backends_host_the_recorder_in_the_example_preload() {
                 "{backend} {program:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(output.stdout.is_empty(), "{backend} {program:?}: {output:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "{backend} {program:?}: {output:?}"
+            );
             let got = std::fs::read_to_string(&path).unwrap();
             // The loader's calls come before the preload's constructor, so
             // the backend's record is the end of the native one.
@@ -125,8 +128,7 @@ fn in_guest_backends_host_the_recorder_in_the_example_preload() {
 
 fn compile_recorder_guest() -> (tempfile::TempDir, std::path::PathBuf) {
     let directory = tempfile::tempdir().unwrap();
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder_guest.c");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder_guest.c");
     let guest = directory.path().join("recorder-guest");
     let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .args([
@@ -162,8 +164,8 @@ fn compile_recorder_guest() -> (tempfile::TempDir, std::path::PathBuf) {
 
 fn compile_recorder_guest_dynamic() -> (tempfile::TempDir, std::path::PathBuf) {
     let directory = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/recorder_guest_dynamic.c");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder_guest_dynamic.c");
     let guest = directory.path().join("recorder-guest-dynamic");
     let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .args([

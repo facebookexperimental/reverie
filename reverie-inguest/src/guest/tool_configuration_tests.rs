@@ -397,9 +397,8 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
         );
     }
     // SAFETY: one fresh subprocess, fixture refuses before any runtime activation.
-    let result = unsafe {
-        install_tool_with::<Probe, _>(&path, false, RefusingHost { early, denied })
-    };
+    let result =
+        unsafe { install_tool_with::<Probe, _>(&path, false, RefusingHost { early, denied }) };
     let expected_error = if denied {
         "instruction faulting is unavailable: forced by test"
     } else {
