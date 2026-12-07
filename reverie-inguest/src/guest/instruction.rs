@@ -412,10 +412,11 @@ pub unsafe fn install_instruction_signal_handler(
         // installed before SIGSYS; the latter's discovery would be too late.
         super::exec_private::signal_entry(true, crate::trap::prepare_private_signal_features()?)
     } else {
-        instruction_sigsegv_handler
+        crate::trap::instruction_fault_entry(instruction_sigsegv_handler)
     };
+    // With the paused guest clock, its prefix pauses the counter first.
     #[cfg(not(feature = "exec-private-init"))]
-    let handler = instruction_sigsegv_handler;
+    let handler = crate::trap::instruction_fault_entry(instruction_sigsegv_handler);
     // Through the runtime's private restorer, like the SIGSYS handler, and
     // with the same mask (`guest::runtime_mask`).
     unsafe {

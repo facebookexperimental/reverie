@@ -62,13 +62,59 @@ reverie_inguest_signal_restorer_return_ip:
 "#
 );
 
+// The paused guest clock's restorer (`crate::trap::paused_clock`). After the
+// handler's `ret` pops `pretcode`, RSP points at the frame's ucontext, and
+// the siginfo follows it. A frame the handler marked as returning to guest
+// code (`crate::trap::resume_guest_counting`) resumes the thread's
+// performance counters through the trusted gate. The compare and branch run
+// while the counters are still paused; between the resuming syscall and
+// `rt_sigreturn` no conditional branch runs, so the counters see none of the
+// runtime's.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .global reverie_inguest_paused_signal_restorer
+    .hidden reverie_inguest_paused_signal_restorer
+    .type reverie_inguest_paused_signal_restorer,@function
+reverie_inguest_paused_signal_restorer:
+    cmp qword ptr [rsp + {resume_word}], 0
+    je .Lreverie_inguest_paused_signal_return
+    mov eax, {prctl}
+    mov edi, {resume}
+    lea r12, [rip + .Lreverie_inguest_paused_signal_return]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_paused_signal_return:
+    endbr64
+    mov eax, 15
+    syscall
+    .global reverie_inguest_paused_signal_restorer_return_ip
+    .hidden reverie_inguest_paused_signal_restorer_return_ip
+reverie_inguest_paused_signal_restorer_return_ip:
+    ud2
+    .size reverie_inguest_paused_signal_restorer, .-reverie_inguest_paused_signal_restorer
+"#,
+    resume_word = const crate::trap::SIGFRAME_UCONTEXT_BYTES + crate::trap::RESUME_COUNTING_OFFSET,
+    prctl = const libc::SYS_prctl,
+    resume = const libc::PR_TASK_PERF_EVENTS_ENABLE,
+);
+
 unsafe extern "C" {
     fn reverie_inguest_signal_restorer();
     fn reverie_inguest_signal_restorer_return_ip();
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn reverie_inguest_paused_signal_restorer();
+    fn reverie_inguest_paused_signal_restorer_return_ip();
+}
+
 /// The runtime's private signal restorer: `rt_sigreturn`, then a trap
-/// instruction (`ud2` on x86-64, `brk` on aarch64) if it ever returns.
+/// instruction (`ud2` on x86-64, `brk` on aarch64) if it ever returns. With
+/// the paused guest clock (`crate::trap::paused_clock`) it first resumes the
+/// thread's performance counters when the frame returns to guest code.
 ///
 /// Every runtime signal handler returns through it (`SA_RESTORER`), so a
 /// syscall filter can admit `rt_sigreturn` only at
@@ -77,6 +123,10 @@ pub fn signal_restorer() -> u64 {
     #[cfg(feature = "fixed-syscall-gates")]
     if crate::trap::fixed_gates_published() {
         return crate::trap::FIXED_SIGNAL_RESTORER_ENTRY;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::trap::paused_clock() {
+        return reverie_inguest_paused_signal_restorer as *const () as u64;
     }
     reverie_inguest_signal_restorer as *const () as u64
 }
@@ -87,6 +137,10 @@ pub fn signal_restorer_return_ip() -> u64 {
     #[cfg(feature = "fixed-syscall-gates")]
     if crate::trap::fixed_gates_published() {
         return crate::trap::FIXED_SIGNAL_RESTORER_RETURN_IP;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::trap::paused_clock() {
+        return reverie_inguest_paused_signal_restorer_return_ip as *const () as u64;
     }
     reverie_inguest_signal_restorer_return_ip as *const () as u64
 }

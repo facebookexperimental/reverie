@@ -1375,6 +1375,9 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
         unsafe { exit_now(125) };
     }
     IN_HANDLER.set(true);
+    // A trap made while a Tool callback runs interrupted runtime code, and
+    // its frame returns there; every other trap interrupted guest code.
+    let interrupted_runtime = crate::guest::support::tool_callback_active();
 
     let mut frame = match unsafe { frame::SignalFrame::from_raw(context, info) } {
         Ok(frame) => frame,
@@ -1386,6 +1389,8 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
         unsafe { refuse_guest_signal_return() };
     }
     if dispatcher().is_some_and(|dispatcher| dispatcher.dispatch_private_signal(&mut frame)) {
+        // A completion: the frame now holds the guest's image.
+        unsafe { resume_guest_counting(info) };
         IN_HANDLER.set(false);
         return;
     }
@@ -1423,8 +1428,306 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
         if frame.set_pkru(event.guest_pkru()).is_err() {
             unsafe { exit_now(126) };
         }
+        if !interrupted_runtime {
+            // Answered here: the frame resumes the guest after its syscall.
+            unsafe { resume_guest_counting(info) };
+        }
     }
     IN_HANDLER.set(false);
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(paused-guest-clock): Review the paused-clock boundaries.
+//
+// The paused guest clock (x86-64).
+//
+// In this mode the thread's performance counters count only while guest code
+// runs, so the guest clock is the counter's own cumulative value, with no
+// runtime or Tool branch in it and nothing deducted afterwards. Every signal
+// the runtime handles is entered through an assembly prefix that pauses the
+// counter before any conditional branch runs, and every handler returns
+// through one restorer that resumes it, when its frame returns to guest code,
+// after the restorer's last conditional branch and just before `rt_sigreturn`.
+//
+// Both use `prctl(PR_TASK_PERF_EVENTS_DISABLE)` and `_ENABLE`, which act on
+// every perf event the calling thread owns (`current->perf_event_list`,
+// kernel/events/core.c `perf_event_task_disable`/`_enable`): no descriptor or
+// TLS lookup and no memory access, so the prefix is safe before protection
+// keys are opened. A fork child owns no perf event until it creates its own
+// clock, so its prctls cannot reach its parent's counter. The prctls go
+// through the trusted gate (which returns to R12), the only syscall
+// instructions the filter admits for them, reached by an unconditional jump
+// to `reverie_inguest_paused_gate`: the legacy gate in this image, or the
+// fixed gate page's native entry where fixed gates are compiled (tool
+// installation then always publishes them).
+//
+// The mode is chosen once, at installation, before any runtime signal action
+// or filter exists ([`select_paused_clock`]). It needs every runtime entry
+// from guest code to be one of the prefixed handlers: guest signal handlers
+// must not be installed in the kernel directly (only the runtime's SIGALRM
+// trampoline is), and no patched site may jump between guest code and the
+// runtime, so it is chosen only with site patching off and without the
+// signal-delivery gate. It is not chosen yet where fixed gates are compiled:
+// there the restorer every action names is the fixed page's, which does not
+// resume the counter.
+
+// The gate the paused clock's stubs jump to, selected at build time: with
+// fixed gates compiled, tool installation publishes them before it selects
+// the paused clock, so the filter admits only the fixed page's gate.
+#[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .global reverie_inguest_paused_gate
+    .hidden reverie_inguest_paused_gate
+    .type reverie_inguest_paused_gate,@function
+reverie_inguest_paused_gate:
+    jmp reverie_inguest_trusted_syscall_ip
+    .size reverie_inguest_paused_gate, .-reverie_inguest_paused_gate
+    "#
+);
+#[cfg(all(target_arch = "x86_64", feature = "fixed-syscall-gates"))]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .global reverie_inguest_paused_gate
+    .hidden reverie_inguest_paused_gate
+    .type reverie_inguest_paused_gate,@function
+reverie_inguest_paused_gate:
+    // SYSCALL clobbers R11 anyway. The native entry is `endbr64; syscall;
+    // jmp r12`.
+    movabs r11, {native}
+    jmp r11
+    .size reverie_inguest_paused_gate, .-reverie_inguest_paused_gate
+    "#,
+    native = const FIXED_NATIVE_ENTRY,
+);
+
+/// Offset, in the `siginfo` of a kernel `rt_sigframe`, of the word that tells
+/// the paused-clock restorer to resume counting. Linux copies the 48-byte
+/// `kernel_siginfo` there and zeroes the rest of the 128 bytes
+/// (kernel/signal.c `copy_siginfo_to_user`), so the word is 0, stay paused,
+/// in every frame the kernel builds; only a handler whose frame returns to
+/// guest code sets it ([`resume_guest_counting`]).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const RESUME_COUNTING_OFFSET: usize = 120;
+
+/// The size of the kernel's x86-64 `struct ucontext`: when a handler returns
+/// to its restorer, RSP points at the frame's `uc`, and `info` follows it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SIGFRAME_UCONTEXT_BYTES: usize = 304;
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    // Inside the zeroed tail of the 128-byte siginfo, past kernel_siginfo.
+    assert!(RESUME_COUNTING_OFFSET >= 48 && RESUME_COUNTING_OFFSET + 8 <= 128);
+};
+
+static PAUSED_CLOCK: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process runs the paused guest clock: its runtime signal
+/// entries pause the thread's performance counters and its restorer resumes
+/// them on the way back to guest code. A fork child inherits the choice.
+pub fn paused_clock() -> bool {
+    PAUSED_CLOCK.load(Ordering::Acquire)
+}
+
+/// Chooses the paused guest clock for this process.
+///
+/// # Safety
+/// Once, on the installing thread, before any runtime signal action or
+/// syscall filter is installed (they select the paused entries and restorer
+/// from this), and only for a runtime that meets the mode's requirements
+/// (see the section comment above).
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) unsafe fn select_paused_clock() {
+    PAUSED_CLOCK.store(true, Ordering::Release);
+}
+
+/// Marks the frame of the signal being handled as returning to guest code,
+/// so the paused-clock restorer resumes counting just before `rt_sigreturn`.
+/// Without the paused clock it changes nothing.
+///
+/// # Safety
+/// `info` must be the siginfo of this invocation's kernel-created
+/// `SA_SIGINFO` frame, and the frame must already hold the guest image it
+/// resumes: call it as the handler's last change to the frame.
+pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
+    #[cfg(target_arch = "x86_64")]
+    if paused_clock() {
+        unsafe {
+            info.cast::<u8>()
+                .add(RESUME_COUNTING_OFFSET)
+                .cast::<u64>()
+                .write_unaligned(1)
+        };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = info;
+}
+
+/// Starts the guest clock at the end of installation: resumes this thread's
+/// performance counters through the trusted gate, with no conditional branch
+/// between the syscall and the return.
+///
+/// # Safety
+/// Only on the installing thread, as installation's last act, with the
+/// paused clock selected.
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) unsafe fn start_paused_clock() {
+    unsafe { reverie_inguest_paused_clock_start() }
+}
+
+/// Defines a signal entry for the paused clock: pauses the calling thread's
+/// performance counters through the trusted gate before any conditional
+/// branch, then enters `$target` with the kernel's three `SA_SIGINFO`
+/// arguments. It touches no memory, so it may run before protection keys are
+/// opened. It uses R12 to R15 freely: the kernel saved the interrupted
+/// values in the frame, and the restorer's `rt_sigreturn` reloads them.
+#[cfg(target_arch = "x86_64")]
+macro_rules! paused_clock_entry {
+    ($symbol:literal, $target:path) => {
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 4",
+            concat!(".global ", $symbol),
+            concat!(".hidden ", $symbol),
+            concat!(".type ", $symbol, ",@function"),
+            concat!($symbol, ":"),
+            "mov r13, rdi",
+            "mov r14, rsi",
+            "mov r15, rdx",
+            "mov eax, {prctl}",
+            "mov edi, {pause}",
+            concat!("lea r12, [rip + .L", $symbol, "_paused]"),
+            "jmp reverie_inguest_paused_gate",
+            concat!(".L", $symbol, "_paused:"),
+            "endbr64",
+            "mov rdi, r13",
+            "mov rsi, r14",
+            "mov rdx, r15",
+            "jmp {target}",
+            concat!(".size ", $symbol, ", .-", $symbol),
+            prctl = const libc::SYS_prctl,
+            pause = const libc::PR_TASK_PERF_EVENTS_DISABLE,
+            target = sym $target,
+        );
+    };
+}
+#[cfg(target_arch = "x86_64")]
+pub(crate) use paused_clock_entry;
+
+#[cfg(target_arch = "x86_64")]
+paused_clock_entry!("reverie_inguest_paused_sigsys", sigsys_handler);
+
+// The OSPKE entry pauses first (it needs no memory access) and then takes the
+// existing permission bridge, which opens every key and enters the handler.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .global reverie_inguest_paused_sigsys_pkru
+    .hidden reverie_inguest_paused_sigsys_pkru
+    .type reverie_inguest_paused_sigsys_pkru,@function
+reverie_inguest_paused_sigsys_pkru:
+    mov r13, rdi
+    mov r14, rsi
+    mov r15, rdx
+    mov eax, {prctl}
+    mov edi, {pause}
+    lea r12, [rip + .Lreverie_inguest_paused_sigsys_pkru_paused]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_paused_sigsys_pkru_paused:
+    endbr64
+    mov rdi, r13
+    mov rsi, r14
+    mov rdx, r15
+    jmp reverie_inguest_sigsys_pkru
+    .size reverie_inguest_paused_sigsys_pkru, .-reverie_inguest_paused_sigsys_pkru
+    "#,
+    prctl = const libc::SYS_prctl,
+    pause = const libc::PR_TASK_PERF_EVENTS_DISABLE,
+);
+#[cfg(target_arch = "x86_64")]
+paused_clock_entry!(
+    "reverie_inguest_paused_sigsegv",
+    crate::guest::instruction::instruction_sigsegv_handler
+);
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .global reverie_inguest_paused_clock_start
+    .hidden reverie_inguest_paused_clock_start
+    .type reverie_inguest_paused_clock_start,@function
+reverie_inguest_paused_clock_start:
+    push r12
+    mov eax, {prctl}
+    mov edi, {resume}
+    lea r12, [rip + .Lreverie_inguest_paused_clock_started]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_paused_clock_started:
+    endbr64
+    pop r12
+    ret
+    .size reverie_inguest_paused_clock_start, .-reverie_inguest_paused_clock_start
+    "#,
+    prctl = const libc::SYS_prctl,
+    resume = const libc::PR_TASK_PERF_EVENTS_ENABLE,
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn reverie_inguest_paused_sigsys(
+        signal_number: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
+    );
+    fn reverie_inguest_paused_sigsys_pkru(
+        signal_number: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
+    );
+    fn reverie_inguest_paused_sigsegv(
+        signal_number: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
+    );
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+unsafe extern "C" {
+    fn reverie_inguest_paused_clock_start();
+}
+
+/// The `SIGSEGV` entry for instruction faults: the paused-clock prefix
+/// before `default` while the paused clock is selected, else `default`
+/// (always [`crate::guest::instruction::instruction_sigsegv_handler`]).
+pub(crate) fn instruction_fault_entry(
+    default: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void),
+) -> unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) {
+    #[cfg(target_arch = "x86_64")]
+    if paused_clock() {
+        return reverie_inguest_paused_sigsegv;
+    }
+    default
 }
 
 /// Fixed-VL admission envelope decision, pure over the kernel-effective
@@ -1709,10 +2012,13 @@ pub(crate) fn prepare_handler() -> io::Result<PreparedHandler> {
     panic_report::install();
     frame::initialize()?;
     let ospke = pkru::initialize()?;
-    let handler = if ospke {
-        reverie_inguest_sigsys_pkru
-    } else {
-        sigsys_handler
+    let handler = match (ospke, paused_clock()) {
+        (true, false) => reverie_inguest_sigsys_pkru,
+        (false, false) => sigsys_handler,
+        // The paused clock's prefix pauses the counter, then takes the
+        // same entry (`paused_clock_entry`).
+        (true, true) => reverie_inguest_paused_sigsys_pkru,
+        (false, true) => reverie_inguest_paused_sigsys,
     };
     #[cfg(feature = "exec-private-init")]
     let handler = if crate::guest::exec_private::active() {
@@ -1814,6 +2120,56 @@ mod tests {
         assert!(is_runtime_text(crate::signal::signal_restorer()));
         assert!(is_runtime_text(crate::signal::signal_restorer_return_ip()));
         assert!(!is_runtime_text(0x1000));
+    }
+
+    /// The paused clock's resume word, checked on a real kernel frame: the
+    /// siginfo follows the 304-byte ucontext, so the restorer, entered with
+    /// RSP at the ucontext, reads the word at `SIGFRAME_UCONTEXT_BYTES +
+    /// RESUME_COUNTING_OFFSET`; and Linux delivers the word as zero (stay
+    /// paused). In a forked child, whose signal action nothing else shares.
+    #[test]
+    fn the_paused_clock_resume_word_lies_in_the_zeroed_siginfo_tail() {
+        use core::sync::atomic::AtomicU64;
+        static OFFSET: AtomicU64 = AtomicU64::new(u64::MAX);
+        static WORD: AtomicU64 = AtomicU64::new(u64::MAX);
+        unsafe extern "C" fn note_frame(
+            _signal: libc::c_int,
+            info: *mut libc::siginfo_t,
+            context: *mut libc::c_void,
+        ) {
+            OFFSET.store((info as u64).wrapping_sub(context as u64), Ordering::SeqCst);
+            WORD.store(
+                unsafe {
+                    info.cast::<u8>()
+                        .add(RESUME_COUNTING_OFFSET)
+                        .cast::<u64>()
+                        .read_unaligned()
+                },
+                Ordering::SeqCst,
+            );
+        }
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // No panic or allocation in the child: report by exit status.
+            let status = if unsafe { signal::install_runtime_handler(libc::SIGURG, note_frame, 0) }
+                .is_err()
+                || unsafe { signal::raw_raise(libc::SIGURG) }.is_err()
+            {
+                2
+            } else if OFFSET.load(Ordering::SeqCst) != SIGFRAME_UCONTEXT_BYTES as u64 {
+                3
+            } else if WORD.load(Ordering::SeqCst) != 0 {
+                4
+            } else {
+                0
+            };
+            unsafe { libc::_exit(status) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "2 setup, 3 offset, 4 word");
     }
 
     #[test]

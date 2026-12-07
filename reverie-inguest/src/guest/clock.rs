@@ -10,6 +10,14 @@
 //! performance counter read in-process, with the branches retired inside Tool
 //! callbacks subtracted, so a Tool reads the guest's own progress. A forked or
 //! cloned thread binds a fresh counter on first use.
+//!
+//! With the paused guest clock (`crate::trap::paused_clock`) nothing is
+//! subtracted: the counter counts only while guest code runs, because every
+//! runtime signal entry pauses it before any conditional branch and the
+//! restorer resumes it only on the way back to guest code. The clock is then
+//! the paused counter's own cumulative value, read with one trusted syscall,
+//! less its origin, plus a restored offset; the handler accounting below keeps
+//! only its depth.
 
 use core::cell::Cell;
 use core::ptr;
@@ -56,11 +64,83 @@ pub struct RcbClockSnapshot {
 /// Install the current thread's in-guest RCB clock before seccomp is active.
 /// A host without a usable branch counter leaves the clock unavailable, which
 /// is not an error; [`read_guest_rcb_clock`] then reports `Unsupported`.
+///
+/// With the paused guest clock (a fork child binding its own clock) the
+/// counter is created paused, at zero: the restorer's resume on the child's
+/// first return to guest code starts it.
 pub fn initialize_rcb_clock() -> io::Result<()> {
     initialize_rcb_clock_with(
-        || unsafe { reverie::InGuestRcbCounter::current_thread_with_syscall_gate(raw_syscall6) },
+        || unsafe {
+            if paused() {
+                reverie::InGuestRcbCounter::current_thread_disabled_with_syscall_gate(raw_syscall6)
+            } else {
+                reverie::InGuestRcbCounter::current_thread_with_syscall_gate(raw_syscall6)
+            }
+        },
         true,
     )
+}
+
+/// Whether this process runs the paused guest clock.
+fn paused() -> bool {
+    crate::trap::paused_clock()
+}
+
+/// Bounded retries of a paused read whose metadata page changed under it
+/// (EAGAIN). Nothing counts while the counter is paused, so a retry reads
+/// the same count.
+const PAUSED_READ_ATTEMPTS: u32 = 8;
+
+/// The paused counter's cumulative count, through its trusted gate.
+fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
+    let mut attempts = 0;
+    loop {
+        // SAFETY: the paused clock's counter is paused whenever runtime code
+        // runs on this thread (every runtime entry pauses it first), and no
+        // control of it can interleave with this read: the runtime's signals
+        // are entered only from guest code or a callback's trapped syscall,
+        // which do not read the clock while this read is in progress.
+        match unsafe { clock.read_paused_once() } {
+            Err(error) if error == reverie::Errno::EAGAIN && attempts < PAUSED_READ_ATTEMPTS => {
+                attempts += 1;
+            }
+            result => {
+                return result.map_err(|error| io::Error::from_raw_os_error(error.into_raw()));
+            }
+        }
+    }
+}
+
+/// Switches the installing thread's clock to the paused guest clock: pauses
+/// the thread's performance counters and takes the count reached as the
+/// clock's origin, so the guest clock starts at zero when installation
+/// resumes counting. Without a usable counter it only pauses (nothing).
+///
+/// # Safety
+/// Once, on the installing thread, after [`initialize_rcb_clock`] and before
+/// the paused clock is selected (`crate::trap::select_paused_clock`), with
+/// no Tool callback active.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) unsafe fn pause_rcb_clock_for_installation() -> io::Result<()> {
+    let result = unsafe {
+        raw_syscall6(
+            libc::SYS_prctl,
+            [libc::PR_TASK_PERF_EVENTS_DISABLE as u64, 0, 0, 0, 0, 0],
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(-result as i32));
+    }
+    let current = RCB_CLOCK.get();
+    if current.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the installing thread's own bound counter, now paused.
+    let origin = read_paused(unsafe { &*current })?;
+    RCB_COUNTER_ORIGIN.set(origin);
+    RCB_HANDLER_ENTRY.set(0);
+    RCB_HANDLER_DEDUCTION.set(0);
+    Ok(())
 }
 
 /// Bind an explicitly disabled clock for the authenticated no-RCB private image.
@@ -188,7 +268,8 @@ fn initialize_rcb_clock_with(
     } else {
         crate::guest::protect::record_runtime_fd(clock.descriptor())?;
     }
-    let active_entry = if active_depth == 0 {
+    // The paused clock subtracts nothing, so it records no entry sample.
+    let active_entry = if active_depth == 0 || paused() {
         0
     } else {
         clock
@@ -268,12 +349,16 @@ pub fn restore_rcb_clock(snapshot: RcbClockSnapshot) -> io::Result<()> {
             "LiteInst RCB clock was already restored for this binding",
         ));
     }
-    let sample = clock
-        .read()
-        .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;
+    let sample = if paused() {
+        read_paused(clock)?
+    } else {
+        clock
+            .read()
+            .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?
+    };
     RCB_COUNTER_ORIGIN.set(sample);
     RCB_CLOCK_OFFSET.set(snapshot.guest_count);
-    RCB_HANDLER_ENTRY.set(if RCB_HANDLER_DEPTH.get() == 0 {
+    RCB_HANDLER_ENTRY.set(if RCB_HANDLER_DEPTH.get() == 0 || paused() {
         0
     } else {
         sample
@@ -342,6 +427,11 @@ pub fn enter_rcb_handler() -> io::Result<()> {
         RCB_HANDLER_DEPTH.set(RCB_HANDLER_DEPTH.get().saturating_add(1));
         return Ok(());
     };
+    if paused() {
+        // The paused counter already excludes the callback.
+        RCB_HANDLER_DEPTH.set(RCB_HANDLER_DEPTH.get().saturating_add(1));
+        return Ok(());
+    }
     let sample = clock
         .read()
         .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;
@@ -362,9 +452,14 @@ pub fn leave_rcb_handler() -> io::Result<()> {
     if depth != 1 {
         return Ok(());
     }
+    // Still looked up with the paused clock: in a fork child this is where
+    // the child binds its own counter before it first runs guest code.
     let Some(clock) = rcb_clock()? else {
         return Ok(());
     };
+    if paused() {
+        return Ok(());
+    }
     let sample = clock
         .read()
         .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;
@@ -383,6 +478,12 @@ pub fn read_guest_rcb_clock() -> io::Result<u64> {
     let Some(clock) = rcb_clock()? else {
         return Err(unavailable_clock());
     };
+    if paused() {
+        return read_paused(clock)?
+            .saturating_sub(RCB_COUNTER_ORIGIN.get())
+            .checked_add(RCB_CLOCK_OFFSET.get())
+            .ok_or_else(|| io::Error::other("LiteInst continued RCB clock overflow"));
+    }
     let sample = clock
         .read()
         .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;

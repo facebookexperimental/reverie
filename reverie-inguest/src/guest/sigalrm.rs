@@ -576,8 +576,15 @@ fn change_action(
     {
         return Err(libc::EOPNOTSUPP);
     }
+    // With the paused guest clock, the trampoline is entered through the
+    // prefix that pauses the counter first: the queued instance arrives as a
+    // completion returns to guest code, with the counter already resumed.
     #[cfg(target_arch = "x86_64")]
-    let trampoline = sigalrm_trampoline as *const () as u64;
+    let trampoline = if crate::trap::paused_clock() {
+        reverie_inguest_paused_sigalrm_trampoline as *const () as u64
+    } else {
+        sigalrm_trampoline as *const () as u64
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let trampoline = 0_u64;
     let physical = physical_action(&new, trampoline, policy.reserved);
@@ -997,6 +1004,72 @@ reverie_inguest_sigalrm_call_handler:
 );
 
 #[cfg(target_arch = "x86_64")]
+// The paused guest clock's form of the call above: the guest's handler is
+// guest code, so the thread's performance counters are resumed through the
+// trusted gate immediately before `call` and paused immediately after it
+// returns, with no conditional branch in between on either side. The pause
+// touches no memory, so it is safe under whatever rights the handler left;
+// the rights are then restored exactly as above.
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .type reverie_inguest_sigalrm_call_handler_paused, @function
+    .hidden reverie_inguest_sigalrm_call_handler_paused
+reverie_inguest_sigalrm_call_handler_paused:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov ebx, r8d
+    mov r13, r9
+    mov r14, rcx
+    mov r15, rdi
+    mov eax, {prctl}
+    mov edi, {resume}
+    lea r12, [rip + .Lreverie_inguest_sigalrm_resumed]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_sigalrm_resumed:
+    endbr64
+    mov rdi, r15
+    call r14
+    mov eax, {prctl}
+    mov edi, {pause}
+    lea r12, [rip + .Lreverie_inguest_sigalrm_paused]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_sigalrm_paused:
+    endbr64
+    test r13, r13
+    jz .Lreverie_inguest_sigalrm_rights
+    mov eax, ebx
+    xor ecx, ecx
+    xor edx, edx
+    wrpkru
+    lfence
+.Lreverie_inguest_sigalrm_rights:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+    .size reverie_inguest_sigalrm_call_handler_paused, .-reverie_inguest_sigalrm_call_handler_paused
+"#,
+    prctl = const libc::SYS_prctl,
+    resume = const libc::PR_TASK_PERF_EVENTS_ENABLE,
+    pause = const libc::PR_TASK_PERF_EVENTS_DISABLE,
+);
+
+// The physical SIGALRM entry with the paused guest clock: pauses the counter
+// before any conditional branch, then enters the trampoline.
+#[cfg(target_arch = "x86_64")]
+crate::trap::paused_clock_entry!(
+    "reverie_inguest_paused_sigalrm_trampoline",
+    sigalrm_trampoline
+);
+
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn reverie_inguest_sigalrm_call_handler(
         signal: libc::c_int,
@@ -1005,6 +1078,19 @@ unsafe extern "C" {
         handler: u64,
         rights: u32,
         ospke: u64,
+    );
+    fn reverie_inguest_sigalrm_call_handler_paused(
+        signal: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
+        handler: u64,
+        rights: u32,
+        ospke: u64,
+    );
+    fn reverie_inguest_paused_sigalrm_trampoline(
+        signal: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
     );
 }
 
@@ -1112,8 +1198,13 @@ unsafe extern "C" fn sigalrm_trampoline(
         // Linux copies siginfo to the frame only for SA_SIGINFO.
         unsafe { core::ptr::write_bytes(info.cast::<u8>(), 0, 128) };
     }
+    let call = if crate::trap::paused_clock() {
+        reverie_inguest_sigalrm_call_handler_paused
+    } else {
+        reverie_inguest_sigalrm_call_handler
+    };
     unsafe {
-        reverie_inguest_sigalrm_call_handler(
+        call(
             libc::SIGALRM,
             info,
             context.cast(),
@@ -1154,6 +1245,8 @@ not support; the process ends\n",
             .add(UC_OLDMASK_OFFSET)
             .cast::<u64>()
             .write_unaligned(physical_oldmask);
+        // The frame returns to the guest code the delivery interrupted.
+        crate::trap::resume_guest_counting(info);
     }
 }
 

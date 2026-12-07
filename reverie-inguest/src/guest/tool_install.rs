@@ -402,6 +402,22 @@ where
             "in-guest signal delivery refuses a runtime with site patching on",
         ));
     }
+    let paused = paused_clock_route(site_patching, delivers);
+    if paused {
+        // From here the counter is paused; installation resumes it as its
+        // last act, so the guest clock starts at zero at the guest's first
+        // instruction after installation. Chosen before any runtime signal
+        // action or filter exists: they select the paused entries.
+        // SAFETY: the installing thread, after initialize_rcb_clock, before
+        // activation and with no callback active.
+        unsafe { crate::guest::clock::pause_rcb_clock_for_installation()? };
+        // SAFETY: as above; the route meets the mode's requirements
+        // (`paused_clock_route`).
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::trap::select_paused_clock()
+        };
+    }
     // SAFETY: the one installing thread publishes the one host, before any
     // dispatch or controller activation.
     unsafe { installed_tool::publish_tool(tool_host)? };
@@ -434,6 +450,13 @@ where
                 io::ErrorKind::Unsupported,
                 "in-guest signal delivery refuses a runtime with a signal routing handler",
             ))
+        } else if paused && crate::guest::signal::routed_signal() != 0 {
+            // A routing handler's entry does not pause the counter, so the
+            // clock would count the runtime's branches inside it.
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the paused guest clock refuses a runtime with a signal routing handler",
+            ))
         } else {
             Ok(())
         }
@@ -442,7 +465,37 @@ where
     {
         fixed_install.complete = result.is_ok();
     }
+    if paused && result.is_ok() {
+        // Installation's own state goes first, so as little runtime code as
+        // possible runs after the counter resumes: the remaining epilogue up
+        // to the caller is a fixed sequence of the runtime's instructions.
+        drop(vdso_sites);
+        drop(_signal_state);
+        drop(_private_allocations);
+        // SAFETY: the installing thread, as installation's last act, with
+        // the paused clock selected above.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::trap::start_paused_clock()
+        };
+    }
     result
+}
+
+/// Whether installation runs the paused guest clock
+/// (`crate::trap::paused_clock`): on x86-64 without fixed gates compiled
+/// (with them, every runtime action names the fixed page's restorer, which
+/// does not resume the counter; the stubs' gate is ready for them), site
+/// patching off (no patched site jumps between guest code and the runtime
+/// outside a signal frame) and without the signal-delivery gate (which
+/// delivers guest signals to guest handlers through frames the runtime does
+/// not mark). Every other route keeps the sampled clock, which subtracts each
+/// callback's branches.
+fn paused_clock_route(site_patching: bool, delivers: bool) -> bool {
+    cfg!(target_arch = "x86_64")
+        && !cfg!(feature = "fixed-syscall-gates")
+        && !site_patching
+        && !delivers
 }
 
 /// The runtime's activation once the Tool is published: option selection,

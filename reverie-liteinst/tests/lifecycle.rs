@@ -2221,6 +2221,215 @@ async fn in_guest_timer_requests_fail_closed_with_enosys() {
     assert_eq!(global.getpid.load(Ordering::Relaxed), 1);
 }
 
+/// Runs the lifecycle guest in one of its clock modes with LiteInst site
+/// patching off (the paused guest clock) or on (the sampled clock), while two
+/// threads keep this host's CPUs busy, and returns the run and its `clock`
+/// lines (see the guest's `clock_batch`).
+async fn run_clock_mode(mode: &str, patching: bool) -> (std::process::Output, Vec<ClockBatch>) {
+    let (_preload_directory, preload) = compile_noop_preload();
+    let mut command = guest_command(mode);
+    command.env(SITE_PATCHING_ENV, if patching { "1" } else { "0" });
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let busy: Vec<_> = (0..2)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut spin = 0_u64;
+                while !stop.load(Ordering::Relaxed) {
+                    spin = std::hint::black_box(spin.wrapping_add(1));
+                }
+            })
+        })
+        .collect();
+    let run = tokio::time::timeout(
+        Duration::from_secs(60),
+        LiteinstBackend::run_with_output_and_preload::<CoordinatorOnlyTool>(command, (), preload),
+    )
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    for thread in busy {
+        thread.join().unwrap();
+    }
+    let (output, _global) = run.expect("clock mode run hung").unwrap();
+    let batches = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(ClockBatch::parse)
+        .collect();
+    (output, batches)
+}
+
+/// One `clock` line of the lifecycle guest: a counted batch of getpid calls
+/// with `branches + 1` guest branches between consecutive calls, and how many
+/// of the deltas between consecutive clock samples were exactly that.
+#[derive(Debug)]
+struct ClockBatch {
+    line: String,
+    label: String,
+    branches: u64,
+    calls: u64,
+    exact: u64,
+    deltas: u64,
+    failures: u64,
+    prctl: Option<(i32, i32)>,
+}
+
+impl ClockBatch {
+    fn parse(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("clock ")?.split(' ');
+        let label = words.next()?.to_owned();
+        let mut batch = ClockBatch {
+            line: line.to_owned(),
+            label,
+            branches: 0,
+            calls: 0,
+            exact: 0,
+            deltas: 0,
+            failures: u64::MAX,
+            prctl: None,
+        };
+        for word in words {
+            let (key, value) = word.split_once('=')?;
+            match key {
+                "branches" => batch.branches = value.parse().ok()?,
+                "calls" => batch.calls = value.parse().ok()?,
+                "exact" => {
+                    let (exact, deltas) = value.split_once('/')?;
+                    batch.exact = exact.parse().ok()?;
+                    batch.deltas = deltas.parse().ok()?;
+                }
+                "failures" => batch.failures = value.parse().ok()?,
+                "prctl" => {
+                    let (disable, enable) = value.split_once(',')?;
+                    batch.prctl = Some((disable.parse().ok()?, enable.parse().ok()?));
+                }
+                "min" | "max" => {}
+                _ => return None,
+            }
+        }
+        Some(batch)
+    }
+
+    /// Every delta between consecutive samples is exactly the guest's own
+    /// `branches + 1`, with every sample read.
+    fn assert_exact(&self, calls: u64, output: &std::process::Output) {
+        assert_eq!(self.failures, 0, "{}: {output:?}", self.line);
+        assert_eq!(self.calls, calls, "{}: {output:?}", self.line);
+        assert_eq!(self.deltas, calls - 1, "{}: {output:?}", self.line);
+        assert_eq!(
+            self.exact, self.deltas,
+            "every clock delta must be the guest's own branches + 1: {}",
+            self.line
+        );
+    }
+}
+
+/// The paused guest clock (site patching off): a Tool reading the clock at
+/// each of a guest's raw getpid calls sees, between consecutive calls,
+/// exactly the conditional branches the guest retired there (its counted
+/// loop's, plus one), and none of the runtime's or the Tool's, for 2000
+/// calls at each of five loop sizes, with the host's CPUs kept busy.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_guest_clock_counts_exactly_the_guests_branches() {
+    let (output, batches) = run_clock_mode("clock-exact", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| (batch.label.as_str(), batch.branches))
+            .collect::<Vec<_>>(),
+        [
+            ("exact", 1),
+            ("exact", 2),
+            ("exact", 17),
+            ("exact", 1000),
+            ("exact", 100_000)
+        ],
+        "{output:?}"
+    );
+    for batch in &batches {
+        batch.assert_exact(2000, &output);
+        println!("{}", batch.line);
+    }
+}
+
+/// The twin of `paused_guest_clock_counts_exactly_the_guests_branches` on the
+/// patched route, which keeps the sampled clock: it subtracts each Tool
+/// callback's branches but not the runtime's around them, so the same deltas
+/// are not the guest's alone. This shows the exactness check can fail, and
+/// that the paused clock is chosen only where its requirements hold.
+#[tokio::test(flavor = "current_thread")]
+async fn patched_route_keeps_the_sampled_clock() {
+    let (output, batches) = run_clock_mode("clock-exact", true).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(batches.len(), 5, "{output:?}");
+    for batch in &batches {
+        assert_eq!(batch.failures, 0, "{}", batch.line);
+        assert_eq!(batch.calls, 2000, "{}", batch.line);
+        println!("{}", batch.line);
+    }
+    assert!(
+        batches.iter().any(|batch| batch.exact < batch.deltas),
+        "the sampled clock carries runtime branches: {batches:?}"
+    );
+}
+
+/// The paused guest clock across a fork: the parent's clock before and after
+/// it, and the child's own clock (from its own counter, created before it
+/// first runs guest code), are each exact.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_guest_clock_is_exact_in_parent_and_child_after_fork() {
+    let (output, batches) = run_clock_mode("clock-exact-fork", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| (batch.label.as_str(), batch.branches))
+            .collect::<Vec<_>>(),
+        [
+            ("parent-before", 17),
+            ("child", 3),
+            ("child", 1000),
+            ("parent-after", 3),
+            ("parent-after", 1000)
+        ],
+        "{output:?}"
+    );
+    for batch in &batches {
+        batch.assert_exact(
+            if batch.label == "parent-before" {
+                500
+            } else {
+                1000
+            },
+            &output,
+        );
+        println!("{}", batch.line);
+    }
+}
+
+/// The guest's own `prctl(PR_TASK_PERF_EVENTS_DISABLE)` and `_ENABLE`
+/// between the counted loops neither stop nor start the paused clock: the
+/// runtime refuses both by name (`EOPNOTSUPP`), and every delta stays exact.
+#[tokio::test(flavor = "current_thread")]
+async fn guest_perf_events_prctls_neither_stop_nor_start_the_paused_clock() {
+    let (output, batches) = run_clock_mode("clock-exact-prctl", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(batches.len(), 2, "{output:?}");
+    for batch in &batches {
+        batch.assert_exact(1000, &output);
+        assert_eq!(
+            batch.prctl,
+            Some((-libc::EOPNOTSUPP, -libc::EOPNOTSUPP)),
+            "{}",
+            batch.line
+        );
+        println!("{}", batch.line);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn fallback_fork_reports_both_process_dispatch_paths() {
     let (_preload_directory, preload) = compile_noop_preload();

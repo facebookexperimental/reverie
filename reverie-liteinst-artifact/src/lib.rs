@@ -1996,8 +1996,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/instruction.rs",
-        26491,
-        "4c1dcc8b83d6ab9088774ca75761a63e0e24cc0ac7dc1578d60d85c4c6258fe1",
+        26640,
+        "10fd91ca3a2ccc6927952ac40e0fc18f0ce27751e6e6690e73410653c6b1ef0b",
     ),
     (
         "reverie-inguest/src/guest/isa.rs",
@@ -2021,8 +2021,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/sigalrm.rs",
-        55729,
-        "85ca6bb23aca2309a91524aea5e7dab733ab0be384ed155fcc4f822d92eb1cd4",
+        58690,
+        "85cb489fc8108d9f1d50db8b669b4e1ef6df8ca93a311a32ac8dc17cb1330acd",
     ),
     (
         "reverie-inguest/src/guest/signal.rs",
@@ -2031,13 +2031,13 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/tool_install.rs",
-        32284,
-        "528db8efdb6a6b4d4196439f35de53dd4fcc60714befaa11805724320aa8a065",
+        34884,
+        "7f10f2e821388b6bb20267a2573d88081b634a90a7120e522a10bd08783df8e8",
     ),
     (
         "reverie-inguest/src/signal.rs",
-        13338,
-        "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
+        15576,
+        "4c18763f8dc440f7355c032f6da3e3b0cfc39cb9f32b23a00819ce4fd50e3b90",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
@@ -2351,8 +2351,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/clock.rs",
-        26432,
-        "a58f4388809fc4998398b77ac4952cd31a1ab67c1e134dfc6fef253fa630925d",
+        30513,
+        "bf4342d4921bad08c70c825c844af8c8d6f947f766cf90da340da9bbc730038d",
     ),
     (
         "reverie-inguest/src/lifecycle.rs",
@@ -45118,6 +45118,31 @@ mod tests {
             150635,
             "97af0150751d63dafad9e418a5ca3bad6e5ee37fcdc217d64470820fd194fedd",
         ),
+        (
+            "reverie-inguest/src/guest/instruction.rs",
+            26640,
+            "10fd91ca3a2ccc6927952ac40e0fc18f0ce27751e6e6690e73410653c6b1ef0b",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            58690,
+            "85cb489fc8108d9f1d50db8b669b4e1ef6df8ca93a311a32ac8dc17cb1330acd",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            34884,
+            "7f10f2e821388b6bb20267a2573d88081b634a90a7120e522a10bd08783df8e8",
+        ),
+        (
+            "reverie-inguest/src/signal.rs",
+            15576,
+            "4c18763f8dc440f7355c032f6da3e3b0cfc39cb9f32b23a00819ce4fd50e3b90",
+        ),
+        (
+            "reverie-inguest/src/guest/clock.rs",
+            30513,
+            "bf4342d4921bad08c70c825c844af8c8d6f947f766cf90da340da9bbc730038d",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45275,6 +45300,10 @@ mod tests {
         (
             173,
             "869b9bc6ec4c764bd2c1862fa05b0f0a962c25b93966f0ac0ce6a8138590a752",
+        ),
+        (
+            178,
+            "e71ddd212aa5685fba8fb054e74ebfeff1f15e6412acd9c321eb85c1a9784d58",
         ),
     ];
 
@@ -47770,6 +47799,31 @@ mod tests {
                 "reverie-inguest/src/launcher/mod.rs",
                 150635,
                 "97af0150751d63dafad9e418a5ca3bad6e5ee37fcdc217d64470820fd194fedd",
+            ),
+            (
+                "reverie-inguest/src/guest/instruction.rs",
+                26491,
+                "4c1dcc8b83d6ab9088774ca75761a63e0e24cc0ac7dc1578d60d85c4c6258fe1",
+            ),
+            (
+                "reverie-inguest/src/guest/sigalrm.rs",
+                55729,
+                "85ca6bb23aca2309a91524aea5e7dab733ab0be384ed155fcc4f822d92eb1cd4",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                32284,
+                "528db8efdb6a6b4d4196439f35de53dd4fcc60714befaa11805724320aa8a065",
+            ),
+            (
+                "reverie-inguest/src/signal.rs",
+                13338,
+                "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
+            ),
+            (
+                "reverie-inguest/src/guest/clock.rs",
+                26432,
+                "a58f4388809fc4998398b77ac4952cd31a1ab67c1e134dfc6fef253fa630925d",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
