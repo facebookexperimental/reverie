@@ -410,10 +410,10 @@ where
         // action or filter exists: they select the paused entries.
         // SAFETY: the installing thread, after initialize_rcb_clock, before
         // activation and with no callback active.
-        unsafe { crate::guest::clock::pause_rcb_clock_for_installation()? };
+        unsafe { crate::guest::clock::pause_rcb_clock_for_installation() };
         // SAFETY: as above; the route meets the mode's requirements
         // (`paused_clock_route`).
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
         unsafe {
             crate::trap::select_paused_clock()
         };
@@ -467,8 +467,15 @@ where
     }
     if paused && result.is_ok() {
         // Installation's own state goes first, so as little runtime code as
-        // possible runs after the counter resumes: the remaining epilogue up
-        // to the caller is a fixed sequence of the runtime's instructions.
+        // possible runs after the counter resumes. What still runs before the
+        // guest's own code is counted as the guest's: this function's
+        // epilogue, its callers' returns, and the caller's code after
+        // installation (a constructor's tail, then the byte-pinned
+        // constructor entry's return, `tool_region_constructor.rs`). This is
+        // the last point every installer reaches; the constructor entry and
+        // bodies are pinned by layout elsewhere, so the start is not moved
+        // into them. The lifecycle tests require that offset to be the same
+        // in every run (`paused_guest_clock_starts_at_the_same_count_in_every_run`).
         drop(vdso_sites);
         drop(_signal_state);
         drop(_private_allocations);
@@ -485,18 +492,23 @@ where
 /// Whether installation runs the paused guest clock
 /// (`crate::trap::paused_clock`): on x86-64 without fixed gates compiled
 /// (with them, every runtime action names the fixed page's restorer, which
-/// does not resume the counter; the stubs' gate is ready for them), site
-/// patching off (no patched site jumps between guest code and the runtime
-/// outside a signal frame) and without the signal-delivery gate (which
-/// delivers guest signals to guest handlers through frames the runtime does
-/// not mark). Every other route keeps the sampled clock, which subtracts each
-/// callback's branches.
+/// does not resume the counter, and `trap::select_paused_clock` does not
+/// exist), site patching off (no patched
+/// site jumps between guest code and the runtime outside a signal frame) and
+/// without the signal-delivery gate (which delivers guest signals to guest
+/// handlers through frames the runtime does not mark). Thread admission is
+/// off on these routes, and a thread birth refuses under the paused clock
+/// (`trap::thread_clone`). Every other route keeps the sampled clock, which
+/// subtracts each callback's branches.
 fn paused_clock_route(site_patching: bool, delivers: bool) -> bool {
-    cfg!(target_arch = "x86_64")
-        && !cfg!(feature = "fixed-syscall-gates")
-        && !site_patching
-        && !delivers
+    PAUSED_CLOCK_COMPILED && !site_patching && !delivers
 }
+
+/// Whether this build can select the paused guest clock at all: x86-64
+/// without fixed gates (`trap.rs` asserts it is false where they are
+/// compiled).
+pub(crate) const PAUSED_CLOCK_COMPILED: bool =
+    cfg!(target_arch = "x86_64") && !cfg!(feature = "fixed-syscall-gates");
 
 /// The runtime's activation once the Tool is published: option selection,
 /// SIGALRM admission, the patcher's preparation, the instruction handler, the

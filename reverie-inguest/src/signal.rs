@@ -65,11 +65,11 @@ reverie_inguest_signal_restorer_return_ip:
 // The paused guest clock's restorer (`crate::trap::paused_clock`). After the
 // handler's `ret` pops `pretcode`, RSP points at the frame's ucontext, and
 // the siginfo follows it. A frame the handler marked as returning to guest
-// code (`crate::trap::resume_guest_counting`) resumes the thread's
-// performance counters through the trusted gate. The compare and branch run
-// while the counters are still paused; between the resuming syscall and
-// `rt_sigreturn` no conditional branch runs, so the counters see none of the
-// runtime's.
+// code (`crate::trap::resume_guest_counting`) resumes the runtime's counter,
+// `ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_ENABLE, 0)` through the trusted gate.
+// The compare and branch run while the counter is still paused; between the
+// resuming syscall and `rt_sigreturn` no conditional branch runs, so the
+// counter sees none of the runtime's.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
@@ -81,8 +81,10 @@ core::arch::global_asm!(
 reverie_inguest_paused_signal_restorer:
     cmp qword ptr [rsp + {resume_word}], 0
     je .Lreverie_inguest_paused_signal_return
-    mov eax, {prctl}
-    mov edi, {resume}
+    mov edi, dword ptr [rip + {fd}]
+    mov esi, {resume}
+    xor edx, edx
+    mov eax, {ioctl}
     lea r12, [rip + .Lreverie_inguest_paused_signal_return]
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_paused_signal_return:
@@ -96,8 +98,9 @@ reverie_inguest_paused_signal_restorer_return_ip:
     .size reverie_inguest_paused_signal_restorer, .-reverie_inguest_paused_signal_restorer
 "#,
     resume_word = const crate::trap::SIGFRAME_UCONTEXT_BYTES + crate::trap::RESUME_COUNTING_OFFSET,
-    prctl = const libc::SYS_prctl,
-    resume = const libc::PR_TASK_PERF_EVENTS_ENABLE,
+    fd = sym crate::trap::PAUSED_CLOCK_FD,
+    ioctl = const libc::SYS_ioctl,
+    resume = const crate::trap::PERF_EVENT_IOC_ENABLE,
 );
 
 unsafe extern "C" {

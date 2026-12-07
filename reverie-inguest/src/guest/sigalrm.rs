@@ -1005,11 +1005,14 @@ reverie_inguest_sigalrm_call_handler:
 
 #[cfg(target_arch = "x86_64")]
 // The paused guest clock's form of the call above: the guest's handler is
-// guest code, so the thread's performance counters are resumed through the
-// trusted gate immediately before `call` and paused immediately after it
-// returns, with no conditional branch in between on either side. The pause
-// touches no memory, so it is safe under whatever rights the handler left;
-// the rights are then restored exactly as above.
+// guest code, so the runtime's counter is resumed
+// (`ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_ENABLE, 0)` through the trusted
+// gate) immediately before `call` and paused immediately after it returns,
+// with no conditional branch in between on either side. The descriptor and
+// the handler's two pointer arguments are kept in this frame's own slots,
+// written before the handler runs; after it returns they are only read, as
+// the pops read, so nothing is written under whatever rights the handler
+// left until they are restored exactly as above.
 core::arch::global_asm!(
     r#"
     .text
@@ -1022,20 +1025,31 @@ reverie_inguest_sigalrm_call_handler_paused:
     push r13
     push r14
     push r15
+    sub rsp, 32
+    mov [rsp], rsi
+    mov [rsp + 8], rdx
+    mov eax, dword ptr [rip + {fd}]
+    mov [rsp + 16], rax
     mov ebx, r8d
     mov r13, r9
     mov r14, rcx
     mov r15, rdi
-    mov eax, {prctl}
-    mov edi, {resume}
+    mov edi, eax
+    mov esi, {resume}
+    xor edx, edx
+    mov eax, {ioctl}
     lea r12, [rip + .Lreverie_inguest_sigalrm_resumed]
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_sigalrm_resumed:
     endbr64
     mov rdi, r15
+    mov rsi, [rsp]
+    mov rdx, [rsp + 8]
     call r14
-    mov eax, {prctl}
-    mov edi, {pause}
+    mov edi, dword ptr [rsp + 16]
+    mov esi, {pause}
+    xor edx, edx
+    mov eax, {ioctl}
     lea r12, [rip + .Lreverie_inguest_sigalrm_paused]
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_sigalrm_paused:
@@ -1048,6 +1062,7 @@ reverie_inguest_sigalrm_call_handler_paused:
     wrpkru
     lfence
 .Lreverie_inguest_sigalrm_rights:
+    add rsp, 32
     pop r15
     pop r14
     pop r13
@@ -1056,9 +1071,10 @@ reverie_inguest_sigalrm_call_handler_paused:
     ret
     .size reverie_inguest_sigalrm_call_handler_paused, .-reverie_inguest_sigalrm_call_handler_paused
 "#,
-    prctl = const libc::SYS_prctl,
-    resume = const libc::PR_TASK_PERF_EVENTS_ENABLE,
-    pause = const libc::PR_TASK_PERF_EVENTS_DISABLE,
+    fd = sym crate::trap::PAUSED_CLOCK_FD,
+    ioctl = const libc::SYS_ioctl,
+    resume = const crate::trap::PERF_EVENT_IOC_ENABLE,
+    pause = const crate::trap::PERF_EVENT_IOC_DISABLE,
 );
 
 // The physical SIGALRM entry with the paused guest clock: pauses the counter

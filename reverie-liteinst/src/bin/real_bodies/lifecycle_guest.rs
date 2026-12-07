@@ -292,58 +292,178 @@ reverie_liteinst_lifecycle_clock_spin_prctl:
     pop rbx
     ret
     .size reverie_liteinst_lifecycle_clock_spin_prctl, .-reverie_liteinst_lifecycle_clock_spin_prctl
+
+    // The CPUID form: the same loops with a CPUID (leaf 0) in place of each
+    // getpid, so each sample comes from the subscribed instruction's
+    // callback (CPUID faulting, the instruction-fault entry).
+    .p2align 4
+    .type reverie_liteinst_lifecycle_clock_spin_cpuid,@function
+    .hidden reverie_liteinst_lifecycle_clock_spin_cpuid
+reverie_liteinst_lifecycle_clock_spin_cpuid:
+    push rbx
+    mov r8, rsi
+    mov r10, rdi
+2:
+    mov r9, r10
+3:
+    dec r9
+    jnz 3b
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    dec r8
+    jnz 2b
+    pop rbx
+    ret
+    .size reverie_liteinst_lifecycle_clock_spin_cpuid, .-reverie_liteinst_lifecycle_clock_spin_cpuid
+
+    // The SIGALRM form: each iteration makes a getpid (whose callback
+    // commits a SIGALRM, delivered as the call completes, so the guest
+    // handler below runs before the next instruction), then the counted loop
+    // and a second getpid. The handler retires exactly {alarm} conditional
+    // branches and makes its own getpid. So consecutive samples differ by
+    // {alarm} (the handler), then `branches` (the loop; the handler's `ret`
+    // and the delivery's return retire none), then 1 (the outer `jnz`).
+    .p2align 4
+    .type reverie_liteinst_lifecycle_clock_alarm,@function
+    .hidden reverie_liteinst_lifecycle_clock_alarm
+reverie_liteinst_lifecycle_clock_alarm:
+    push rbx
+    push r12
+    mov r12, rsi
+    mov rbx, rdi
+2:
+    mov eax, {getpid}
+    syscall
+    mov r9, rbx
+3:
+    dec r9
+    jnz 3b
+    mov eax, {getpid}
+    syscall
+    dec r12
+    jnz 2b
+    pop r12
+    pop rbx
+    ret
+    .size reverie_liteinst_lifecycle_clock_alarm, .-reverie_liteinst_lifecycle_clock_alarm
+
+    // The guest's SIGALRM handler for the SIGALRM form: caller-saved
+    // registers only, as a C handler.
+    .p2align 4
+    .type reverie_liteinst_lifecycle_clock_alarm_handler,@function
+    .hidden reverie_liteinst_lifecycle_clock_alarm_handler
+reverie_liteinst_lifecycle_clock_alarm_handler:
+    mov r8, {alarm}
+2:
+    dec r8
+    jnz 2b
+    mov eax, {getpid}
+    syscall
+    ret
+    .size reverie_liteinst_lifecycle_clock_alarm_handler, .-reverie_liteinst_lifecycle_clock_alarm_handler
 "#,
     getpid = const libc::SYS_getpid,
     prctl = const libc::SYS_prctl,
     disable = const libc::PR_TASK_PERF_EVENTS_DISABLE,
     enable = const libc::PR_TASK_PERF_EVENTS_ENABLE,
+    alarm = const CLOCK_ALARM_HANDLER_BRANCHES,
 );
 
 unsafe extern "C" {
     fn reverie_liteinst_lifecycle_clock_spin(branches: u64, calls: u64);
     fn reverie_liteinst_lifecycle_clock_spin_prctl(branches: u64, calls: u64) -> u64;
+    fn reverie_liteinst_lifecycle_clock_spin_cpuid(branches: u64, calls: u64);
+    fn reverie_liteinst_lifecycle_clock_alarm(branches: u64, iterations: u64);
+    fn reverie_liteinst_lifecycle_clock_alarm_handler(signal: libc::c_int);
 }
 
-/// The clock modes: while `CLOCK_RECORDING` is set, the getpid callback
-/// records `Guest::read_clock` here (in this process's memory, which the
-/// guest then reads) and answers 0, instead of its usual work.
+/// The conditional branches the SIGALRM form's guest handler retires.
+const CLOCK_ALARM_HANDLER_BRANCHES: u64 = 300;
+
+/// The clock modes: while `CLOCK_RECORDING` is set, the getpid callback (and
+/// the CPUID callback) records `Guest::read_clock` here (in this process's
+/// memory, which the guest then reads) and answers 0 (or the processor's own
+/// CPUID), instead of its usual work. With `CLOCK_DELIVER_SIGALRM` set, every
+/// third getpid sample (0, 3, 6, ...) also commits a SIGALRM for the guest.
 const CLOCK_SAMPLE_CAPACITY: usize = 4096;
 static CLOCK_RECORDING: AtomicBool = AtomicBool::new(false);
+static CLOCK_DELIVER_SIGALRM: AtomicBool = AtomicBool::new(false);
 static CLOCK_SAMPLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CLOCK_READ_FAILURES: AtomicU64 = AtomicU64::new(0);
 static CLOCK_SAMPLES: [AtomicU64; CLOCK_SAMPLE_CAPACITY] =
     [const { AtomicU64::new(0) }; CLOCK_SAMPLE_CAPACITY];
 
-/// Records one clock sample from the getpid callback.
-fn record_clock_sample(clock: Result<u64, Error>) {
+/// Records one clock sample from a callback, and returns its index.
+fn record_clock_sample(clock: Result<u64, Error>) -> Option<usize> {
     match clock {
         Ok(clock) => {
             let index = CLOCK_SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed);
             if let Some(slot) = CLOCK_SAMPLES.get(index) {
                 slot.store(clock, Ordering::Relaxed);
             }
+            Some(index)
         }
         Err(_) => {
             CLOCK_READ_FAILURES.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 }
 
-/// Runs one counted batch (`prctl` selects the prctl form) and prints its
-/// deltas: `clock <label> branches=<b> calls=<n> exact=<e>/<d> min=<m>
-/// max=<x> failures=<f>[ prctl=<disable>,<enable>]`, where `exact` counts the
-/// deltas between consecutive samples that equal `branches + 1`.
-fn clock_batch(label: &str, branches: u64, calls: u64, prctl: bool) {
+/// The counted loop a clock batch runs.
+#[derive(Clone, Copy)]
+enum ClockLoop {
+    /// A raw getpid after each loop.
+    Getpid,
+    /// A raw getpid and the guest's own perf-events prctls after each loop.
+    Prctl,
+    /// A CPUID after each loop, sampled by the CPUID callback.
+    Cpuid,
+}
+
+/// Runs one counted batch and prints its deltas: `clock <label>
+/// branches=<b> calls=<n> exact=<e>/<d> min=<m> max=<x> first=<s>
+/// failures=<f>[ prctl=<disable>,<enable>]`, where `exact` counts the deltas
+/// between consecutive samples that equal `branches + 1` and `first` is the
+/// first sample itself.
+fn clock_batch(label: &str, branches: u64, calls: u64, form: ClockLoop) {
+    start_clock_recording();
+    let prctl_results = match form {
+        ClockLoop::Getpid => {
+            unsafe { reverie_liteinst_lifecycle_clock_spin(branches, calls) };
+            None
+        }
+        ClockLoop::Prctl => {
+            Some(unsafe { reverie_liteinst_lifecycle_clock_spin_prctl(branches, calls) })
+        }
+        ClockLoop::Cpuid => {
+            unsafe { reverie_liteinst_lifecycle_clock_spin_cpuid(branches, calls) };
+            None
+        }
+    };
+    CLOCK_RECORDING.store(false, Ordering::Relaxed);
+    let prctl_label = prctl_results
+        .map(|packed| {
+            format!(
+                " prctl={},{}",
+                (packed >> 32) as u32 as i32,
+                packed as u32 as i32
+            )
+        })
+        .unwrap_or_default();
+    report_clock_batch(label, branches, |_| branches + 1, &prctl_label);
+}
+
+fn start_clock_recording() {
     CLOCK_SAMPLE_COUNT.store(0, Ordering::Relaxed);
     CLOCK_READ_FAILURES.store(0, Ordering::Relaxed);
     CLOCK_RECORDING.store(true, Ordering::Relaxed);
-    let prctl_results = if prctl {
-        Some(unsafe { reverie_liteinst_lifecycle_clock_spin_prctl(branches, calls) })
-    } else {
-        unsafe { reverie_liteinst_lifecycle_clock_spin(branches, calls) };
-        None
-    };
-    CLOCK_RECORDING.store(false, Ordering::Relaxed);
+}
+
+/// Prints the `clock` line for the samples just recorded; `expected(i)` is
+/// the exact delta between samples `i` and `i + 1`.
+fn report_clock_batch(label: &str, branches: u64, expected: impl Fn(usize) -> u64, extra: &str) {
     let count = CLOCK_SAMPLE_COUNT
         .load(Ordering::Relaxed)
         .min(CLOCK_SAMPLE_CAPACITY);
@@ -357,24 +477,133 @@ fn clock_batch(label: &str, branches: u64, calls: u64, prctl: bool) {
         .collect();
     let exact = deltas
         .iter()
-        .filter(|delta| **delta == branches + 1)
+        .enumerate()
+        .filter(|(index, delta)| **delta == expected(*index))
         .count();
     let min = deltas.iter().min().copied().unwrap_or(0);
     let max = deltas.iter().max().copied().unwrap_or(0);
+    let first = samples.first().copied().unwrap_or(0);
     let failures = CLOCK_READ_FAILURES.load(Ordering::Relaxed);
-    let prctl_label = prctl_results
-        .map(|packed| {
-            format!(
-                " prctl={},{}",
-                (packed >> 32) as u32 as i32,
-                packed as u32 as i32
-            )
-        })
-        .unwrap_or_default();
     println!(
         "clock {label} branches={branches} calls={count} exact={exact}/{} min={min} max={max} \
-         failures={failures}{prctl_label}",
+         first={first} failures={failures}{extra}",
         deltas.len()
+    );
+}
+
+/// `clock-first`: the first clock sample after installation, at a fixed
+/// point (the first raw getpid after `install_tool` returns), for the test
+/// that requires it to be the same in every run.
+fn clock_first() {
+    clock_batch("first", 1, 2, ClockLoop::Getpid);
+}
+
+/// `clock-cpuid`: the counted loops sampled by the CPUID callback.
+fn clock_cpuid() {
+    for branches in [1, 17, 1000] {
+        clock_batch("cpuid", branches, 1000, ClockLoop::Cpuid);
+    }
+}
+
+/// `clock-sigalrm`: the counted loops with a guest SIGALRM handler of known
+/// branch count delivered in between (see the SIGALRM form's comment).
+fn clock_sigalrm() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = reverie_liteinst_lifecycle_clock_alarm_handler as *const () as usize;
+    // glibc's sigaction adds SA_RESTORER with its own `__restore_rt`.
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    for branches in [7, 1000] {
+        start_clock_recording();
+        CLOCK_DELIVER_SIGALRM.store(true, Ordering::Relaxed);
+        unsafe { reverie_liteinst_lifecycle_clock_alarm(branches, 300) };
+        CLOCK_DELIVER_SIGALRM.store(false, Ordering::Relaxed);
+        CLOCK_RECORDING.store(false, Ordering::Relaxed);
+        let pattern = [CLOCK_ALARM_HANDLER_BRANCHES, branches, 1];
+        report_clock_batch(
+            "sigalrm",
+            branches,
+            |index| pattern[index % 3],
+            &format!(" handler={CLOCK_ALARM_HANDLER_BRANCHES}"),
+        );
+    }
+}
+
+/// Opens a perf event of the guest's own (user-mode instructions of this
+/// thread), created disabled; the descriptor, or the negative errno.
+fn open_guest_perf_event() -> i64 {
+    // perf_event_attr at PERF_ATTR_SIZE_VER0 (64 bytes): type, size, config,
+    // then the flag word at byte 40 (disabled bit 0, exclude_kernel bit 5,
+    // exclude_hv bit 6).
+    let mut attr = [0_u8; 64];
+    attr[0..4].copy_from_slice(&0_u32.to_ne_bytes()); // PERF_TYPE_HARDWARE
+    attr[4..8].copy_from_slice(&64_u32.to_ne_bytes());
+    attr[8..16].copy_from_slice(&1_u64.to_ne_bytes()); // PERF_COUNT_HW_INSTRUCTIONS
+    attr[40..48].copy_from_slice(&(1_u64 | (1 << 5) | (1 << 6)).to_ne_bytes());
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            attr.as_ptr(),
+            0,
+            -1,
+            -1,
+            8_u64, // PERF_FLAG_FD_CLOEXEC
+        )
+    };
+    if fd < 0 {
+        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        fd
+    }
+}
+
+/// The guest event's count, read with `readv` (this fixture's Tool answers
+/// `read` itself).
+fn guest_perf_event_count(fd: i64) -> u64 {
+    let mut count = 0_u64;
+    let vector = libc::iovec {
+        iov_base: (&raw mut count).cast(),
+        iov_len: 8,
+    };
+    let read = unsafe { libc::readv(fd as libc::c_int, &vector, 1) };
+    assert_eq!(read, 8, "{}", std::io::Error::last_os_error());
+    count
+}
+
+/// `clock-guest-event`: a perf event of the guest's own across the paused
+/// clock's boundaries. It stays at 0 while the guest keeps it disabled, counts
+/// while the guest enables it, and stops again when the guest disables it,
+/// across hundreds of runtime entries and returns: the runtime's pause and
+/// resume reach only its own counter. Prints `guest-event open=<fd or errno>
+/// disabled=<count> enabled-delta=<delta> disabled-again-delta=<delta>`.
+fn clock_guest_event() {
+    let fd = open_guest_perf_event();
+    if fd < 0 {
+        println!("guest-event open={fd}");
+        return;
+    }
+    clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
+    let disabled = guest_perf_event_count(fd);
+    assert_eq!(
+        unsafe { libc::ioctl(fd as libc::c_int, 0x2400 as _, 0) }, // PERF_EVENT_IOC_ENABLE
+        0
+    );
+    clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
+    assert_eq!(
+        unsafe { libc::ioctl(fd as libc::c_int, 0x2401 as _, 0) }, // PERF_EVENT_IOC_DISABLE
+        0
+    );
+    let enabled = guest_perf_event_count(fd);
+    clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
+    let again = guest_perf_event_count(fd);
+    println!(
+        "guest-event open=ok disabled={disabled} enabled-delta={} disabled-again-delta={}",
+        enabled - disabled,
+        again - enabled
     );
 }
 
@@ -385,7 +614,7 @@ const CLOCK_CALLS: u64 = 2000;
 /// `clock-exact`: every delta of every size must be exact.
 fn clock_exact() {
     for branches in CLOCK_BRANCHES {
-        clock_batch("exact", branches, CLOCK_CALLS, false);
+        clock_batch("exact", branches, CLOCK_CALLS, ClockLoop::Getpid);
     }
 }
 
@@ -393,11 +622,11 @@ fn clock_exact() {
 /// (its own clock, from its own counter) and, once it has exited, in the
 /// parent.
 fn clock_exact_fork() {
-    clock_batch("parent-before", 17, 500, false);
+    clock_batch("parent-before", 17, 500, ClockLoop::Getpid);
     let child = fork_or_panic();
     if child == 0 {
         for branches in [3, 1000] {
-            clock_batch("child", branches, 1000, false);
+            clock_batch("child", branches, 1000, ClockLoop::Getpid);
         }
         unsafe { libc::_exit(0) };
     }
@@ -409,7 +638,7 @@ fn clock_exact_fork() {
     );
     assert_eq!(unsafe { info.si_status() }, 0);
     for branches in [3, 1000] {
-        clock_batch("parent-after", branches, 1000, false);
+        clock_batch("parent-after", branches, 1000, ClockLoop::Getpid);
     }
 }
 
@@ -417,7 +646,7 @@ fn clock_exact_fork() {
 /// counted loops; neither may stop or start the runtime's clock.
 fn clock_exact_prctl() {
     for branches in [5, 1000] {
-        clock_batch("prctl", branches, 1000, true);
+        clock_batch("prctl", branches, 1000, ClockLoop::Prctl);
     }
 }
 
@@ -524,6 +753,9 @@ impl Tool for LifecycleTool {
         eax: u32,
         ecx: u32,
     ) -> Result<CpuIdResult, Errno> {
+        if CLOCK_RECORDING.load(Ordering::Relaxed) {
+            record_clock_sample(guest.read_clock());
+        }
         if FATAL_CPUID.swap(false, Ordering::Relaxed) {
             send_self(guest, libc::SIGTERM).await;
         }
@@ -544,7 +776,24 @@ impl Tool for LifecycleTool {
     ) -> Result<i64, Error> {
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
         if syscall.number() == Sysno::getpid && CLOCK_RECORDING.load(Ordering::Relaxed) {
-            record_clock_sample(guest.read_clock());
+            let index = record_clock_sample(guest.read_clock());
+            if CLOCK_DELIVER_SIGALRM.load(Ordering::Relaxed) && index.is_some_and(|i| i % 3 == 0) {
+                // Delivered as this getpid completes, before the guest's next
+                // instruction (the SIGALRM form).
+                let mut info = [0_u8; 128];
+                info[0..4].copy_from_slice(&libc::SIGALRM.to_ne_bytes());
+                info[8..12].copy_from_slice(&0x80_i32.to_ne_bytes());
+                let event = reverie::SignalEvent::new(
+                    libc::SIGALRM,
+                    info,
+                    reverie::SignalTarget::Process { pid: guest.pid() },
+                )
+                .expect("a SIGALRM event");
+                guest
+                    .defer_signal_delivery(event)
+                    .await
+                    .expect("the SIGALRM form's delivery");
+            }
             return Ok(0);
         }
         let filter_context = FILTER_PROBE_CONTEXT.load(Ordering::Relaxed);
@@ -3190,6 +3439,19 @@ pub fn main() {
         fallback_fork_stats();
         return;
     }
+    if mode == "clock-first" {
+        // The first sample right after installation: nothing of main's own
+        // runs between install_tool's return and the counted getpid.
+        install_tool();
+        clock_first();
+        return;
+    }
+    if mode == "clock-cpuid" {
+        SUBSCRIBE_CPUID.store(true, Ordering::Relaxed);
+        install_tool();
+        clock_cpuid();
+        return;
+    }
     if mode == "creation-hook-fails" {
         install_tool();
         if !register_creation_hook(fail_after_creation) {
@@ -3290,6 +3552,8 @@ pub fn main() {
         Some("clock-exact") => clock_exact(),
         Some("clock-exact-fork") => clock_exact_fork(),
         Some("clock-exact-prctl") => clock_exact_prctl(),
+        Some("clock-sigalrm") => clock_sigalrm(),
+        Some("clock-guest-event") => clock_guest_event(),
         Some("restart-wait4") => restart_wait4(),
         Some("restart-read") => restart_read(),
         Some("nested-hook") => nested_hook(),

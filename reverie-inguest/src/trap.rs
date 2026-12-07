@@ -25,6 +25,8 @@
 )]
 
 use core::sync::atomic::AtomicBool;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicI32;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering;
 use std::cell::Cell;
@@ -497,6 +499,16 @@ unsafe extern "C" {
 /// The syscall runs with the caller's current PKRU (no guest-permission
 /// switch), matching the ordinary raw gate.
 pub unsafe fn thread_clone(number: i64, args: [u64; 6], context: *mut ThreadBirthContext) -> i64 {
+    // The paused guest clock controls one counter per process through one
+    // descriptor word (`PAUSED_CLOCK_FD`), and a thread born here would return
+    // to guest code through `resume_guest_context`, not the restorer, with no
+    // counter of its own bound or resumed: its branches would go uncounted and
+    // its runtime entries would pause its creator's counter. Refused before
+    // anything is created, until the word is per thread. Thread admission is
+    // off on every route that selects the paused clock today.
+    if paused_clock() {
+        return -i64::from(libc::EOPNOTSUPP);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         unsafe { reverie_inguest_thread_clone(number, args.as_ptr(), context) }
@@ -1441,25 +1453,37 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 //
 // The paused guest clock (x86-64).
 //
-// In this mode the thread's performance counters count only while guest code
-// runs, so the guest clock is the counter's own cumulative value, with no
-// runtime or Tool branch in it and nothing deducted afterwards. Every signal
-// the runtime handles is entered through an assembly prefix that pauses the
-// counter before any conditional branch runs, and every handler returns
-// through one restorer that resumes it, when its frame returns to guest code,
-// after the restorer's last conditional branch and just before `rt_sigreturn`.
+// In this mode the runtime's counter counts only while guest code runs, so
+// the guest clock is the counter's own cumulative value, with no runtime or
+// Tool branch in it and nothing deducted afterwards. Every signal the runtime
+// handles is entered through an assembly prefix that pauses the counter
+// before any conditional branch runs, and every handler returns through one
+// restorer that resumes it, when its frame returns to guest code, after the
+// restorer's last conditional branch and just before `rt_sigreturn`.
 //
-// Both use `prctl(PR_TASK_PERF_EVENTS_DISABLE)` and `_ENABLE`, which act on
-// every perf event the calling thread owns (`current->perf_event_list`,
-// kernel/events/core.c `perf_event_task_disable`/`_enable`): no descriptor or
-// TLS lookup and no memory access, so the prefix is safe before protection
-// keys are opened. A fork child owns no perf event until it creates its own
-// clock, so its prctls cannot reach its parent's counter. The prctls go
-// through the trusted gate (which returns to R12), the only syscall
-// instructions the filter admits for them, reached by an unconditional jump
-// to `reverie_inguest_paused_gate`: the legacy gate in this image, or the
-// fixed gate page's native entry where fixed gates are compiled (tool
-// installation then always publishes them).
+// Both are `ioctl(fd, PERF_EVENT_IOC_DISABLE or _ENABLE, 0)` on the counter's
+// own descriptor, which act on that event alone (kernel/events/core.c
+// `_perf_ioctl`, without PERF_IOC_FLAG_GROUP), so a perf event the guest opened
+// itself is never paused or resumed by the runtime. (The task-wide
+// `prctl(PR_TASK_PERF_EVENTS_DISABLE/_ENABLE)` would reach every event the
+// guest thread owns.) The prefix loads the descriptor from one word,
+// [`PAUSED_CLOCK_FD`], with a plain load: no conditional branch and no TLS
+// lookup. The word is per process because guest threads are refused while
+// the paused clock is selected ([`thread_clone`]); threads need one word per
+// thread at a fixed thread-pointer offset, loaded the same way. The word is
+// -1 while no counter is bound (an unavailable clock, or a fork child before
+// it binds its own: the child's copy of the descriptor names its parent's
+// event, so the fork sets the child's word to -1 at once), and an ioctl on -1
+// fails with EBADF and changes nothing. The ioctls go through the trusted gate
+// (which returns to R12), the only syscall instructions the filter admits
+// for them, reached by an unconditional jump to `reverie_inguest_paused_gate`:
+// the legacy gate (where fixed gates are compiled the paused clock is never
+// selected and the target is a trap; see `reverie_inguest_paused_gate`).
+//
+// The word is runtime memory, so the protection-key entry opens every key
+// before it loads it; the other entries run where Linux's signal-entry rights
+// (key 0 open) already reach the runtime's data, as their Rust handlers'
+// first statements do.
 //
 // The mode is chosen once, at installation, before any runtime signal action
 // or filter exists ([`select_paused_clock`]). It needs every runtime entry
@@ -1467,13 +1491,46 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 // must not be installed in the kernel directly (only the runtime's SIGALRM
 // trampoline is), and no patched site may jump between guest code and the
 // runtime, so it is chosen only with site patching off and without the
-// signal-delivery gate. It is not chosen yet where fixed gates are compiled:
-// there the restorer every action names is the fixed page's, which does not
-// resume the counter.
+// signal-delivery gate. It is never chosen where fixed gates are compiled
+// (`select_paused_clock` does not exist there): every action then names the
+// fixed page's restorer, which does not resume the counter.
+//
+// A pinned counter the PMU could not schedule enters Linux's error state,
+// which accrues neither enabled nor running time and reads as end of file;
+// the restorer's enable would clear it (`_perf_event_enable`) and hide the
+// lost branches. So every frame marked to resume the guest first reads the
+// counter once, still paused ([`resume_guest_counting`]), and a read that
+// does not return the count marks the clock lost for good
+// ([`paused_clock_lost`]): every interval the counter ran in ends at a
+// runtime entry and is followed by such a read before the next resume.
 
-// The gate the paused clock's stubs jump to, selected at build time: with
-// fixed gates compiled, tool installation publishes them before it selects
-// the paused clock, so the filter admits only the fixed page's gate.
+/// `PERF_EVENT_IOC_ENABLE` and `_DISABLE`: `_IO('$', 0)` and `_IO('$', 1)`
+/// (include/uapi/linux/perf_event.h).
+pub(crate) const PERF_EVENT_IOC_ENABLE: u32 = 0x2400;
+/// See [`PERF_EVENT_IOC_ENABLE`].
+pub(crate) const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
+
+/// The descriptor of this process's paused-clock counter, which every paused
+/// boundary controls, or -1 (see the section comment above).
+#[cfg(target_arch = "x86_64")]
+pub(crate) static PAUSED_CLOCK_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Records `fd` as the counter the paused boundaries control (-1 for none).
+/// Call with signals that could reach a runtime entry excluded or before any
+/// is installed, on the counter's own thread.
+pub(crate) fn set_paused_clock_descriptor(fd: libc::c_int) {
+    #[cfg(target_arch = "x86_64")]
+    PAUSED_CLOCK_FD.store(fd, Ordering::Release);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = fd;
+}
+
+// The gate the paused clock's stubs jump to. Without fixed gates it is the
+// legacy gate. Where fixed gates are compiled the paused clock is never
+// selected (`select_paused_clock` does not exist there), so the stubs never
+// run and the target is a trap; selecting it with fixed gates needs the fixed
+// page's native entry here (`movabs r11, FIXED_NATIVE_ENTRY; jmp r11`) and a
+// restorer that resumes the counter, built and tested together.
 #[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
 core::arch::global_asm!(
     r#"
@@ -1496,14 +1553,19 @@ core::arch::global_asm!(
     .hidden reverie_inguest_paused_gate
     .type reverie_inguest_paused_gate,@function
 reverie_inguest_paused_gate:
-    // SYSCALL clobbers R11 anyway. The native entry is `endbr64; syscall;
-    // jmp r12`.
-    movabs r11, {native}
-    jmp r11
+    ud2
     .size reverie_inguest_paused_gate, .-reverie_inguest_paused_gate
-    "#,
-    native = const FIXED_NATIVE_ENTRY,
+    "#
 );
+// The static half of the rule above: no paused clock where fixed gates are
+// compiled (`guest::tool_install::paused_clock_route` agrees).
+#[cfg(all(
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock",
+    feature = "fixed-syscall-gates"
+))]
+const _: () = assert!(!crate::guest::tool_install::PAUSED_CLOCK_COMPILED);
 
 /// Offset, in the `siginfo` of a kernel `rt_sigframe`, of the word that tells
 /// the paused-clock restorer to resume counting. Linux copies the 48-byte
@@ -1540,11 +1602,13 @@ pub fn paused_clock() -> bool {
 /// Once, on the installing thread, before any runtime signal action or
 /// syscall filter is installed (they select the paused entries and restorer
 /// from this), and only for a runtime that meets the mode's requirements
-/// (see the section comment above).
+/// (see the section comment above). It does not exist where fixed gates are
+/// compiled, so the paused clock can never be selected there.
 #[cfg(all(
     target_arch = "x86_64",
     feature = "coordinator-rpc",
-    feature = "rcb-clock"
+    feature = "rcb-clock",
+    not(feature = "fixed-syscall-gates")
 ))]
 pub(crate) unsafe fn select_paused_clock() {
     PAUSED_CLOCK.store(true, Ordering::Release);
@@ -1552,7 +1616,10 @@ pub(crate) unsafe fn select_paused_clock() {
 
 /// Marks the frame of the signal being handled as returning to guest code,
 /// so the paused-clock restorer resumes counting just before `rt_sigreturn`.
-/// Without the paused clock it changes nothing.
+/// First reads the bound counter once, still paused: a read that does not
+/// return its count (a pinned event in Linux's error state reads as end of
+/// file) marks the clock lost ([`paused_clock_lost`]). Without the paused
+/// clock it changes nothing.
 ///
 /// # Safety
 /// `info` must be the siginfo of this invocation's kernel-created
@@ -1561,6 +1628,19 @@ pub(crate) unsafe fn select_paused_clock() {
 pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
     #[cfg(target_arch = "x86_64")]
     if paused_clock() {
+        let fd = PAUSED_CLOCK_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let mut count = 0_u64;
+            let read = unsafe {
+                raw_syscall6(
+                    libc::SYS_read,
+                    [fd as u64, (&raw mut count) as u64, 8, 0, 0, 0],
+                )
+            };
+            if read != 8 {
+                PAUSED_CLOCK_LOST.store(true, Ordering::Release);
+            }
+        }
         unsafe {
             info.cast::<u8>()
                 .add(RESUME_COUNTING_OFFSET)
@@ -1570,6 +1650,21 @@ pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = info;
+}
+
+static PAUSED_CLOCK_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the paused clock's counter was found unable to count (a read
+/// before a resume did not return its count): the guest branches of at least
+/// one interval are missing, so every later clock read fails. Process-wide,
+/// like the descriptor word; a fork child starts its own clock and clears it.
+pub fn paused_clock_lost() -> bool {
+    PAUSED_CLOCK_LOST.load(Ordering::Acquire)
+}
+
+/// Forgets an inherited loss: a fork child binds a fresh counter.
+pub(crate) fn clear_paused_clock_lost() {
+    PAUSED_CLOCK_LOST.store(false, Ordering::Release);
 }
 
 /// Starts the guest clock at the end of installation: resumes this thread's
@@ -1588,12 +1683,14 @@ pub(crate) unsafe fn start_paused_clock() {
     unsafe { reverie_inguest_paused_clock_start() }
 }
 
-/// Defines a signal entry for the paused clock: pauses the calling thread's
-/// performance counters through the trusted gate before any conditional
-/// branch, then enters `$target` with the kernel's three `SA_SIGINFO`
-/// arguments. It touches no memory, so it may run before protection keys are
-/// opened. It uses R12 to R15 freely: the kernel saved the interrupted
-/// values in the frame, and the restorer's `rt_sigreturn` reloads them.
+/// Defines a signal entry for the paused clock: pauses the runtime's counter
+/// (`ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_DISABLE, 0)` through the trusted
+/// gate) before any conditional branch, then enters `$target` with the
+/// kernel's three `SA_SIGINFO` arguments. Its one memory access is the load
+/// of the descriptor word, so it serves only entries where Linux's
+/// signal-entry rights reach runtime data. It uses R12 to R15 freely: the
+/// kernel saved the interrupted values in the frame, and the restorer's
+/// `rt_sigreturn` reloads them.
 #[cfg(target_arch = "x86_64")]
 macro_rules! paused_clock_entry {
     ($symbol:literal, $target:path) => {
@@ -1607,8 +1704,10 @@ macro_rules! paused_clock_entry {
             "mov r13, rdi",
             "mov r14, rsi",
             "mov r15, rdx",
-            "mov eax, {prctl}",
-            "mov edi, {pause}",
+            "mov edi, dword ptr [rip + {fd}]",
+            "mov esi, {pause}",
+            "xor edx, edx",
+            "mov eax, {ioctl}",
             concat!("lea r12, [rip + .L", $symbol, "_paused]"),
             "jmp reverie_inguest_paused_gate",
             concat!(".L", $symbol, "_paused:"),
@@ -1618,8 +1717,9 @@ macro_rules! paused_clock_entry {
             "mov rdx, r15",
             "jmp {target}",
             concat!(".size ", $symbol, ", .-", $symbol),
-            prctl = const libc::SYS_prctl,
-            pause = const libc::PR_TASK_PERF_EVENTS_DISABLE,
+            fd = sym crate::trap::PAUSED_CLOCK_FD,
+            ioctl = const libc::SYS_ioctl,
+            pause = const crate::trap::PERF_EVENT_IOC_DISABLE,
             target = sym $target,
         );
     };
@@ -1630,8 +1730,10 @@ pub(crate) use paused_clock_entry;
 #[cfg(target_arch = "x86_64")]
 paused_clock_entry!("reverie_inguest_paused_sigsys", sigsys_handler);
 
-// The OSPKE entry pauses first (it needs no memory access) and then takes the
-// existing permission bridge, which opens every key and enters the handler.
+// The OSPKE entry: Linux enters with its default rights, which may deny the
+// descriptor word, so it opens every key first, exactly as the permission
+// bridge does (`reverie_inguest_sigsys_pkru`; WRPKRU is no branch), then
+// pauses the counter and enters the handler.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
@@ -1641,11 +1743,19 @@ core::arch::global_asm!(
     .hidden reverie_inguest_paused_sigsys_pkru
     .type reverie_inguest_paused_sigsys_pkru,@function
 reverie_inguest_paused_sigsys_pkru:
+    mov r8, rdx
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    wrpkru
+    lfence
     mov r13, rdi
     mov r14, rsi
-    mov r15, rdx
-    mov eax, {prctl}
-    mov edi, {pause}
+    mov r15, r8
+    mov edi, dword ptr [rip + {fd}]
+    mov esi, {pause}
+    xor edx, edx
+    mov eax, {ioctl}
     lea r12, [rip + .Lreverie_inguest_paused_sigsys_pkru_paused]
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_paused_sigsys_pkru_paused:
@@ -1653,11 +1763,13 @@ reverie_inguest_paused_sigsys_pkru:
     mov rdi, r13
     mov rsi, r14
     mov rdx, r15
-    jmp reverie_inguest_sigsys_pkru
+    jmp {handler}
     .size reverie_inguest_paused_sigsys_pkru, .-reverie_inguest_paused_sigsys_pkru
     "#,
-    prctl = const libc::SYS_prctl,
-    pause = const libc::PR_TASK_PERF_EVENTS_DISABLE,
+    fd = sym PAUSED_CLOCK_FD,
+    ioctl = const libc::SYS_ioctl,
+    pause = const PERF_EVENT_IOC_DISABLE,
+    handler = sym sigsys_handler,
 );
 #[cfg(target_arch = "x86_64")]
 paused_clock_entry!(
@@ -1675,8 +1787,10 @@ core::arch::global_asm!(
     .type reverie_inguest_paused_clock_start,@function
 reverie_inguest_paused_clock_start:
     push r12
-    mov eax, {prctl}
-    mov edi, {resume}
+    mov edi, dword ptr [rip + {fd}]
+    mov esi, {resume}
+    xor edx, edx
+    mov eax, {ioctl}
     lea r12, [rip + .Lreverie_inguest_paused_clock_started]
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_paused_clock_started:
@@ -1685,8 +1799,9 @@ reverie_inguest_paused_clock_start:
     ret
     .size reverie_inguest_paused_clock_start, .-reverie_inguest_paused_clock_start
     "#,
-    prctl = const libc::SYS_prctl,
-    resume = const libc::PR_TASK_PERF_EVENTS_ENABLE,
+    fd = sym PAUSED_CLOCK_FD,
+    ioctl = const libc::SYS_ioctl,
+    resume = const PERF_EVENT_IOC_ENABLE,
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -2170,6 +2285,48 @@ mod tests {
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(libc::WIFEXITED(status), "{status:#x}");
         assert_eq!(libc::WEXITSTATUS(status), 0, "2 setup, 3 offset, 4 word");
+    }
+
+    /// Under the paused clock a thread birth is refused before anything is
+    /// created (its thread would return to guest code with no counter of its
+    /// own resumed). In a forked child, since the choice is process-wide.
+    #[test]
+    #[cfg(all(
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        not(feature = "fixed-syscall-gates")
+    ))]
+    fn a_thread_birth_is_refused_under_the_paused_clock() {
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // No panic or allocation in the child: report by exit status.
+            unsafe { select_paused_clock() };
+            let flags = (libc::CLONE_VM
+                | libc::CLONE_FS
+                | libc::CLONE_FILES
+                | libc::CLONE_SIGHAND
+                | libc::CLONE_THREAD
+                | libc::CLONE_SYSVSEM) as u64;
+            let refused = unsafe {
+                thread_clone(
+                    libc::SYS_clone,
+                    [flags, 0, 0, 0, 0, 0],
+                    core::ptr::null_mut(),
+                )
+            };
+            unsafe {
+                libc::_exit(if refused == -i64::from(libc::EOPNOTSUPP) {
+                    0
+                } else {
+                    1
+                })
+            };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "the birth was not refused");
     }
 
     #[test]

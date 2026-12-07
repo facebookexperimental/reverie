@@ -91,8 +91,12 @@ fn paused() -> bool {
 /// the same count.
 const PAUSED_READ_ATTEMPTS: u32 = 8;
 
-/// The paused counter's cumulative count, through its trusted gate.
+/// The paused counter's cumulative count, through its trusted gate; an error
+/// for good once a read before a resume found the counter unable to count.
 fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
+    if crate::trap::paused_clock_lost() {
+        return Err(lost_clock());
+    }
     let mut attempts = 0;
     loop {
         // SAFETY: the paused clock's counter is paused whenever runtime code
@@ -112,35 +116,68 @@ fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
 }
 
 /// Switches the installing thread's clock to the paused guest clock: pauses
-/// the thread's performance counters and takes the count reached as the
-/// clock's origin, so the guest clock starts at zero when installation
-/// resumes counting. Without a usable counter it only pauses (nothing).
+/// the bound counter (an ioctl on its own descriptor, which no guest event
+/// shares), takes the count reached as the clock's origin, so the guest clock
+/// starts at zero when installation resumes counting, and records the
+/// descriptor for the paused boundaries (`crate::trap::PAUSED_CLOCK_FD`).
+///
+/// The clock stays optional, as [`initialize_rcb_clock`] keeps it: a counter
+/// that cannot be paused or read here (a pinned event the PMU could not
+/// schedule reads as end of file; a busy or changing one) leaves the clock
+/// unavailable, not the installation failed, so a Tool that never reads the
+/// clock still runs. The counter is then left open and unbound, and the
+/// boundaries control no descriptor.
 ///
 /// # Safety
 /// Once, on the installing thread, after [`initialize_rcb_clock`] and before
 /// the paused clock is selected (`crate::trap::select_paused_clock`), with
 /// no Tool callback active.
 #[cfg(feature = "coordinator-rpc")]
-pub(crate) unsafe fn pause_rcb_clock_for_installation() -> io::Result<()> {
-    let result = unsafe {
-        raw_syscall6(
-            libc::SYS_prctl,
-            [libc::PR_TASK_PERF_EVENTS_DISABLE as u64, 0, 0, 0, 0, 0],
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::from_raw_os_error(-result as i32));
-    }
+pub(crate) unsafe fn pause_rcb_clock_for_installation() {
+    crate::trap::set_paused_clock_descriptor(-1);
     let current = RCB_CLOCK.get();
     if current.is_null() {
-        return Ok(());
+        return;
     }
-    // SAFETY: the installing thread's own bound counter, now paused.
-    let origin = read_paused(unsafe { &*current })?;
+    // SAFETY: the installing thread's own bound counter.
+    let clock = unsafe { &*current };
+    let paused = unsafe {
+        raw_syscall6(
+            libc::SYS_ioctl,
+            [
+                clock.descriptor() as u64,
+                u64::from(crate::trap::PERF_EVENT_IOC_DISABLE),
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    let origin = if paused == 0 {
+        read_paused(clock).ok()
+    } else {
+        None
+    };
+    let Some(origin) = origin else {
+        // Unbound, not freed: its descriptor stays recorded as the runtime's.
+        RCB_CLOCK.set(ptr::null_mut());
+        RCB_CLOCK_AVAILABILITY.set(ClockAvailability::Unavailable);
+        return;
+    };
     RCB_COUNTER_ORIGIN.set(origin);
     RCB_HANDLER_ENTRY.set(0);
     RCB_HANDLER_DEDUCTION.set(0);
-    Ok(())
+    crate::trap::set_paused_clock_descriptor(clock.descriptor());
+}
+
+/// The error every read of a paused clock returns once its counter was found
+/// unable to count (`crate::trap::paused_clock_lost`).
+fn lost_clock() -> io::Error {
+    io::Error::other(
+        "the paused RCB counter stopped counting while guest code ran (a pinned perf event \
+         the PMU could not schedule), so guest branches are missing from the clock",
+    )
 }
 
 /// Bind an explicitly disabled clock for the authenticated no-RCB private image.
@@ -233,6 +270,13 @@ fn initialize_rcb_clock_with(
     RCB_COUNTER_ORIGIN.set(0);
     RCB_CLOCK_OFFSET.set(0);
     RCB_CLOCK_RESTORED.set(false);
+    if paused() {
+        // A fork child binding its own counter: until it is bound the
+        // boundaries control nothing (the fork already cleared the word), and
+        // a loss its parent recorded is not this counter's.
+        crate::trap::set_paused_clock_descriptor(-1);
+        crate::trap::clear_paused_clock_lost();
+    }
     let mut clock = match create() {
         Ok(clock) => clock,
         // The in-guest clock is optional. CPU discovery, perf-event setup,
@@ -276,6 +320,11 @@ fn initialize_rcb_clock_with(
             .read()
             .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?
     };
+    if paused() {
+        // Created paused: the restorer's resume on this thread's next return
+        // to guest code starts it, through this descriptor.
+        crate::trap::set_paused_clock_descriptor(clock.descriptor());
+    }
     RCB_CLOCK.set(Box::into_raw(Box::new(clock)));
     RCB_CLOCK_OWNER.set(owner);
     RCB_CLOCK_AVAILABILITY.set(ClockAvailability::Available);
@@ -318,6 +367,12 @@ pub fn relocate_rcb_counter(fd: libc::c_int) -> io::Result<Option<libc::c_int>> 
     let moved = clock.descriptor();
     if moved == fd {
         return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    }
+    if paused() {
+        // Before the caller lets signals in again: the old number is about to
+        // be the guest's, and the boundaries must control the counter, never
+        // whatever the guest puts there.
+        crate::trap::set_paused_clock_descriptor(moved);
     }
     crate::guest::protect::replace_recorded_fd(fd, moved)?;
     Ok(Some(moved))

@@ -4822,6 +4822,14 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         }
         physical.result
     };
+    if result == 0 {
+        // The child, a copy-on-write fork: its copy of the paused clock's
+        // descriptor names its parent's counter, which a runtime entry here
+        // would pause. Its boundaries control nothing until it binds its own
+        // counter (`clock::initialize_rcb_clock`), before its first return
+        // to guest code.
+        crate::trap::set_paused_clock_descriptor(-1);
+    }
     if Some(number) == crate::arch::SYS_VFORK && result > 0 {
         let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         loop {
