@@ -1008,11 +1008,14 @@ reverie_inguest_sigalrm_call_handler:
 // guest code, so the runtime's counter is resumed
 // (`ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_ENABLE, 0)` through the trusted
 // gate) immediately before `call` and paused immediately after it returns,
-// with no conditional branch in between on either side. The descriptor and
-// the handler's two pointer arguments are kept in this frame's own slots,
-// written before the handler runs; after it returns they are only read, as
-// the pops read, so nothing is written under whatever rights the handler
-// left until they are restored exactly as above.
+// with no conditional branch in between on either side. The handler's two
+// pointer arguments are kept in this frame's own slots, written before the
+// handler runs and only read after it returns, as the pops read, so nothing
+// is written under whatever rights the handler left until they are restored
+// exactly as above. The pause loads the descriptor word afresh, a read of
+// runtime data like those: a `dup2`, `dup3` or `F_DUPFD` the handler makes
+// onto the counter's number moves the counter and the word with it
+// (`clock::relocate_rcb_counter`), and the old number is then the guest's.
 core::arch::global_asm!(
     r#"
     .text
@@ -1029,7 +1032,6 @@ reverie_inguest_sigalrm_call_handler_paused:
     mov [rsp], rsi
     mov [rsp + 8], rdx
     mov eax, dword ptr [rip + {fd}]
-    mov [rsp + 16], rax
     mov ebx, r8d
     mov r13, r9
     mov r14, rcx
@@ -1046,7 +1048,7 @@ reverie_inguest_sigalrm_call_handler_paused:
     mov rsi, [rsp]
     mov rdx, [rsp + 8]
     call r14
-    mov edi, dword ptr [rsp + 16]
+    mov edi, dword ptr [rip + {fd}]
     mov esi, {pause}
     xor edx, edx
     mov eax, {ioctl}
