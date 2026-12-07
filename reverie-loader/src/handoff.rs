@@ -258,7 +258,7 @@ impl<'a> Records<'a> {
 
     /// Actual record count.
     pub fn len(self) -> usize {
-        self.bytes.len() / self.stride.get()
+        self.bytes.len() / self.stride
     }
     /// Whether no records exist.
     pub fn is_empty(self) -> bool {

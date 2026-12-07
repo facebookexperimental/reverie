@@ -61,6 +61,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -134,8 +140,9 @@ dependencies = [
 
 [[package]]
 name = "reverie-inguest"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
+ "hex",
  "libc",
  "reverie-syscalls",
  "syscalls",
@@ -143,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-memory"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "syscalls",
  "zerocopy",
@@ -151,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-syscalls"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitflags",
  "derive_more",

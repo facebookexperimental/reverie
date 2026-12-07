@@ -59,7 +59,19 @@ impl Tool for Probe {
             .lock()
             .unwrap()
             .push((-1, config as *const u64 as usize));
-        Subscription::from_iter([Sysno::write])
+        let subscriptions = Subscription::from_iter([Sysno::write]);
+        #[cfg(feature = "rcb-clock")]
+        let subscriptions = {
+            let mut subscriptions = subscriptions;
+            if matches!(
+                std::env::var(PREFLIGHT_CHILD),
+                Ok(phase) if phase == "instruction-denied"
+            ) {
+                subscriptions.cpuid();
+            }
+            subscriptions
+        };
+        subscriptions
     }
     fn new(pid: Pid, config: &u64) -> Self {
         #[cfg(feature = "rcb-clock")]
@@ -233,7 +245,7 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
     use crate::stats::GuestStatsHooks;
     const TEST: &str = "guest::host::tool_configuration_tests::retained_configuration_preflight_failure_never_constructs_the_tool";
     let Some(phase) = std::env::var_os(PREFLIGHT_CHILD) else {
-        for phase in ["before-selection", "after-selection"] {
+        for phase in ["before-selection", "after-selection", "instruction-denied"] {
             let (mut witness, child_witness) = UnixStream::pair().unwrap();
             witness
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -268,10 +280,13 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
             }
             let mut events = Vec::new();
             witness.read_to_end(&mut events).unwrap();
-            let expected: &[u8] = if phase == "before-selection" {
-                b""
-            } else {
-                b"S"
+            let expected: &[u8] = match phase {
+                "before-selection" => b"",
+                // Denial returns by name and the child survives to witness
+                // it; swallowed by gate publication it would die at 127
+                // with no witness byte.
+                "instruction-denied" => b"D",
+                _ => b"S",
             };
             assert_eq!(
                 events,
@@ -304,6 +319,7 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
     };
     struct RefusingHost {
         early: bool,
+        denied: bool,
     }
     // SAFETY: this fixture refuses before vDSO/signal/filter activation and
     // never supplies a patcher or runs application code.
@@ -323,6 +339,9 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
             Ok(())
         }
         fn site_patching(&self) -> io::Result<bool> {
+            if self.denied {
+                panic!("instruction denial must precede site patching")
+            }
             let events = EVENTS.lock().unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].0, -1);
@@ -351,6 +370,7 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
         }
     }
     let early = phase == "before-selection";
+    let denied = phase == "instruction-denied";
     let directory =
         std::env::temp_dir().join(format!("reverie-config-preflight-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
@@ -369,9 +389,29 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
         }))
     };
     EVENTS.lock().unwrap().clear();
+    if denied {
+        crate::guest::instruction::force_instruction_denial_for_test();
+        // Syscall-only tools are never refused by the forced denial.
+        assert!(
+            crate::guest::instruction::preflight_instruction_faulting(Default::default()).is_ok()
+        );
+    }
     // SAFETY: one fresh subprocess, fixture refuses before any runtime activation.
-    let result = unsafe { install_tool_with::<Probe, _>(&path, false, RefusingHost { early }) };
-    assert_eq!(result.unwrap_err().to_string(), phase.to_str().unwrap());
+    let result =
+        unsafe { install_tool_with::<Probe, _>(&path, false, RefusingHost { early, denied }) };
+    let expected_error = if denied {
+        "instruction faulting is unavailable: forced by test"
+    } else {
+        phase.to_str().unwrap()
+    };
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), expected_error);
+    if denied {
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        // Reaching this witness proves install returned the refusal
+        // instead of ending the process after gate publication.
+        preflight_witness(b'D');
+    }
     let events = EVENTS.lock().unwrap();
     assert_eq!(events.len(), usize::from(!early));
     assert!(events.iter().all(|(operation, _)| *operation == -1));

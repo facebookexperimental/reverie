@@ -692,8 +692,32 @@ mod tests {
             0,
             "inner stage must run as mapped root in the outer namespace"
         );
-        fn guest_sysfs_and_net(stage: &str, row: String, net: Vec<String>) {
+        let inner_netns = fs::read_link("/proc/self/ns/net")
+            .unwrap_or_else(|error| panic!("inner stage network namespace is unreadable: {error}"))
+            .to_string_lossy()
+            .into_owned();
+        println!("inner_stage_netns={inner_netns}");
+        fn guest_sysfs_and_net(
+            stage: &str,
+            row: String,
+            net: Vec<String>,
+            guest_netns: &str,
+            oracle_net: &[String],
+            oracle_netns: &str,
+            inner_netns: &str,
+        ) {
             println!("selected_sysfs_row[{stage}]={row}");
+            println!(
+                "netns[{stage}] inner_stage={inner_netns} oracle={oracle_netns} guest={guest_netns}"
+            );
+            assert_ne!(
+                oracle_netns, inner_netns,
+                "{stage}: native oracle must run in a fresh network namespace"
+            );
+            assert_ne!(
+                guest_netns, inner_netns,
+                "{stage}: guest must run in a fresh network namespace"
+            );
             let mut fields = row.split_whitespace();
             let _source = fields.next().unwrap();
             let _target = fields.next().unwrap();
@@ -703,12 +727,79 @@ mod tests {
                 options.split(',').any(|option| option == "ro"),
                 "{stage}: guest /sys must be read-only, got options {options}"
             );
+            // A fresh network namespace can carry kernel-created fallback
+            // tunnel devices besides loopback when the host has the
+            // tunnel modules loaded and permits them outside the initial
+            // namespace. Exact equality with a native fresh-netns oracle
+            // from this same run and host catches a real host-interface
+            // leak without assuming one fixed device list.
+            let guest_only: Vec<&String> = net
+                .iter()
+                .filter(|name| !oracle_net.contains(name))
+                .collect();
+            let oracle_only: Vec<&String> = oracle_net
+                .iter()
+                .filter(|name| !net.contains(name))
+                .collect();
+            assert!(
+                guest_only.is_empty() && oracle_only.is_empty(),
+                "{stage}: fresh sysfs net list differs from native oracle: \
+                 guest-only={guest_only:?} oracle-only={oracle_only:?} \
+                 guest={net:?} oracle={oracle_net:?}"
+            );
             assert_eq!(
-                net,
-                ["lo"],
-                "{stage}: a fresh sysfs must show only loopback"
+                net, oracle_net,
+                "{stage}: a fresh sysfs must exactly match the native oracle"
             );
             println!("nested_sysfs_options[{stage}]={options}");
+        }
+        fn native_oracle_net() -> (Vec<String>, String) {
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--net",
+                    "--propagation",
+                    "private",
+                    "sh",
+                    "-c",
+                    "mount -t sysfs -o ro sysfs /sys && ls -1 /sys/class/net && printf '__NETNS__ ' && readlink /proc/self/ns/net",
+                ])
+                .env("LC_ALL", "C")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("native oracle: spawning unshare failed: {error}")
+                });
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "native oracle: fresh-netns sysfs command failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            let mut net = Vec::new();
+            let mut netns = None;
+            for line in stdout.lines().map(str::trim) {
+                if let Some(value) = line.strip_prefix("__NETNS__ ") {
+                    netns = Some(value.to_owned());
+                } else if !line.is_empty() {
+                    net.push(line.to_owned());
+                }
+            }
+            net.sort();
+            let netns = netns.unwrap_or_else(|| {
+                panic!(
+                    "native oracle: fresh-netns identity is missing or unreadable\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                )
+            });
+            assert!(
+                !net.is_empty() && net.iter().any(|name| name == "lo"),
+                "native oracle: fresh-netns sysfs listing is empty or unreadable: {net:?}\nstderr:\n{stderr}"
+            );
+            println!("native_oracle_net={net:?} native_oracle_netns={netns}");
+            (net, netns)
         }
         let run_guest = || {
             Container::new().map_root().local_networking_only().run(|| {
@@ -733,13 +824,27 @@ mod tests {
                     .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
                     .collect();
                 net.sort();
-                (row, net)
+                let guest_netns = fs::read_link("/proc/self/ns/net")
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                (row, net, guest_netns)
             })
         };
         // Every-host half of the ruling: with the parent /sys still
         // writable, the fresh guest /sys is already read-only.
-        let (row, net) = run_guest().expect("fresh sysfs must start read-only on an open parent");
-        guest_sysfs_and_net("open parent", row, net);
+        let (oracle_net, oracle_netns) = native_oracle_net();
+        let (row, net, guest_netns) =
+            run_guest().expect("fresh sysfs must start read-only on an open parent");
+        guest_sysfs_and_net(
+            "open parent",
+            row,
+            net,
+            &guest_netns,
+            &oracle_net,
+            &oracle_netns,
+            &inner_netns,
+        );
 
         let sys = std::ffi::CString::new("/sys").unwrap();
         // Resupply the inherited locked flags: asking a remount in this
@@ -789,9 +894,18 @@ mod tests {
         assert_eq!(refused_mount.target(), std::path::Path::new("/sys"));
         assert_eq!(refused_mount.fstype_bytes(), Some(b"sysfs".as_slice()));
 
-        let (row, net) =
+        let (oracle_net, oracle_netns) = native_oracle_net();
+        let (row, net, guest_netns) =
             run_guest().expect("fresh sysfs must start read-only under a read-only parent");
-        guest_sysfs_and_net("masked parent", row, net);
+        guest_sysfs_and_net(
+            "masked parent",
+            row,
+            net,
+            &guest_netns,
+            &oracle_net,
+            &oracle_netns,
+            &inner_netns,
+        );
     }
 
     #[tokio::test]

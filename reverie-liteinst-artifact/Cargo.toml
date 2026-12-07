@@ -1,6 +1,6 @@
 [package]
 name = "reverie-liteinst-artifact"
-version = "0.5.7"
+version = "0.5.8"
 authors = ["Meta Platforms"]
 # The shared source is also included by Hermit's Rust 2021 script consumers.
 edition = "2021"
@@ -15,5 +15,6 @@ path = "src/lib.rs"
 goblin = "=0.10.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "=0.10.9"
+hex = "0.4"
+sha2 = "=0.11.1"
 libc = "0.2"

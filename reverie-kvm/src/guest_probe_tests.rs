@@ -577,6 +577,11 @@ const DONE_BLOB: [u8; 9] = [0xb8, 0x03, 0x58, 0x50, 0x00, 0x0f, 0x05, 0xeb, 0xfe
 /// the blob's DONE reaches user space with its full identity.
 #[test]
 fn a_real_probe_vm_has_the_pinned_syscall_entry_and_reaches_done() {
+    if skip_unless_hypercalls_counted_at_exit(
+        "a_real_probe_vm_has_the_pinned_syscall_entry_and_reaches_done",
+    ) {
+        return;
+    }
     let sites = [ExitSite {
         marker: PROBE_MARKER_DONE,
         return_offset: 7,
@@ -729,6 +734,132 @@ fn report_skip(test: &str, reason: &str) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HypercallStatCapability {
+    Counting,
+    CountedAtCompletion,
+}
+
+/// The pure schedule match, split out so its three states can be
+/// pinned by unit tests with no KVM and no host dependency:
+/// (1, 0) counts at the exit, (0, 1) counts only at exit
+/// completion, and every other pair -- (0, 0) included, which no
+/// host or kernel source supports -- panics naming the pair.
+fn classify_hypercall_counts(at_exit: u64, at_completion: u64) -> HypercallStatCapability {
+    match (at_exit, at_completion) {
+        (1, 0) => HypercallStatCapability::Counting,
+        (0, 1) => HypercallStatCapability::CountedAtCompletion,
+        other => panic!(
+            "capability probe saw hypercall count pair {other:?} for one \
+             userspace-exited hypercall"
+        ),
+    }
+}
+
+/// The one capability check for the vCPU `hypercalls` statistic.
+///
+/// The label is established by a dedicated DONE run plus one
+/// immediate-exit completion run, before any statistic-equality
+/// trial. The trampoline exit identity proves that one
+/// userspace-exited hypercall happened; the pair of binary
+/// counter deltas across the two runs then names this host's
+/// schedule exactly: (1, 0) counts at the exit and (0, 1)
+/// counts only when the next KVM_RUN completes the exit.
+/// Anything else -- (0, 0) included, which no host or kernel
+/// source supports -- panics, so an unobserved state can never
+/// turn a regression into a skip. Only the first schedule
+/// keeps the exact per-run equalities below.
+fn hypercall_stat_capability() -> HypercallStatCapability {
+    static LABEL: std::sync::OnceLock<HypercallStatCapability> = std::sync::OnceLock::new();
+    *LABEL.get_or_init(|| {
+        let sites = [ExitSite {
+            marker: PROBE_MARKER_DONE,
+            return_offset: 7,
+        }];
+        let context = [0xa5; 0x80];
+        let mut vm = ProbeVm::new(&DONE_BLOB, 0, &context, 0x3f_f000, &sites)
+            .expect("actual KVM is mandatory");
+        let record = vm.step(current_tid(), Some(PROBE_MARKER_DONE)).unwrap();
+        assert_eq!(
+            record.end,
+            RunEnd::Trampoline(TrampolineExit {
+                marker: u64::from(PROBE_MARKER_DONE),
+                return_rip: DEFAULT_LOAD_ADDRESS + 7,
+            })
+        );
+        let at_exit = record.before.stats.delta_to(&record.after.stats).unwrap();
+        assert_eq!(
+            at_exit.fpu_reload, 1,
+            "capability probe must bracket exactly one KVM_RUN: {at_exit:?}"
+        );
+        let completion = vm.step_immediate_exit(current_tid()).unwrap();
+        assert_eq!(completion.end, RunEnd::Failed(libc::EINTR));
+        let at_completion = completion
+            .before
+            .stats
+            .delta_to(&completion.after.stats)
+            .unwrap();
+        assert_eq!(
+            (
+                at_completion.exits,
+                at_completion.signal_exits,
+                at_completion.fpu_reload
+            ),
+            (0, 0, 1),
+            "capability completion run must complete the pending exit \
+             without entering: {at_completion:?}"
+        );
+        classify_hypercall_counts(at_exit.hypercalls, at_completion.hypercalls)
+    })
+}
+
+/// Pin the three schedule states with no KVM and no host
+/// dependency, so the count-at-completion arm is a tested claim
+/// on hosts that count at the exit too.
+#[test]
+fn hypercall_counts_at_exit_is_counting() {
+    assert_eq!(
+        classify_hypercall_counts(1, 0),
+        HypercallStatCapability::Counting
+    );
+}
+
+#[test]
+fn hypercall_counts_at_completion_is_counted_at_completion() {
+    assert_eq!(
+        classify_hypercall_counts(0, 1),
+        HypercallStatCapability::CountedAtCompletion
+    );
+}
+
+#[test]
+#[should_panic(expected = "hypercall count pair (0, 0)")]
+fn hypercall_counts_neither_panics() {
+    let _ = classify_hypercall_counts(0, 0);
+}
+
+#[test]
+#[should_panic(expected = "hypercall count pair (1, 1)")]
+fn hypercall_counts_twice_panics() {
+    let _ = classify_hypercall_counts(1, 1);
+}
+
+/// Returns true after reporting the counted named skip for a host
+/// whose capability check proved that it counts userspace-exited
+/// hypercalls only at exit completion, not at the exit.
+fn skip_unless_hypercalls_counted_at_exit(test: &str) -> bool {
+    if hypercall_stat_capability() == HypercallStatCapability::Counting {
+        return false;
+    }
+    report_skip(
+        test,
+        "UnsupportedHost: KVM counts userspace-exited hypercalls \
+         only at exit completion, not at the exit, in the \
+         hypercalls vCPU statistic on this host",
+    );
+    true
+}
+
 /// The exact CI signature tracked by issue 307: the host kept an
 /// unproven IA32_XSS and only the XSAVE image first differed, at
 /// the header's first byte (offset 512).
@@ -816,6 +947,9 @@ fn the_fixed_xstate_qualification_is_stable_on_this_host() {
 
 #[test]
 fn a_real_p1_trial_exits_at_force_then_done() {
+    if skip_unless_hypercalls_counted_at_exit("a_real_p1_trial_exits_at_force_then_done") {
+        return;
+    }
     let record = trial(
         &FORCE_DONE_BLOB,
         &force_done_sites(),
@@ -876,6 +1010,11 @@ fn a_real_p1_migrate_trial_runs_run_2_on_another_cpu() {
 
 #[test]
 fn a_real_p2_trial_takes_the_in_kernel_cpuid_exit_then_done() {
+    if skip_unless_hypercalls_counted_at_exit(
+        "a_real_p2_trial_takes_the_in_kernel_cpuid_exit_then_done",
+    ) {
+        return;
+    }
     let record = trial(
         &CPUID_DONE_BLOB,
         &[done_at(11)],
@@ -937,6 +1076,11 @@ fn a_real_p5_trial_is_kicked_after_the_marker_then_reaches_done() {
 
 #[test]
 fn a_real_p6_trial_completes_the_pending_exit_without_entering() {
+    if skip_unless_hypercalls_counted_at_exit(
+        "a_real_p6_trial_completes_the_pending_exit_without_entering",
+    ) {
+        return;
+    }
     let record = trial(
         &FORCE_DONE_BLOB,
         &force_done_sites(),

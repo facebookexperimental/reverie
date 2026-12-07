@@ -54,6 +54,17 @@ use super::regs::REGISTER_INFOS;
 use super::response::*;
 use super::signals::PassedSignals;
 
+/// Opens process `pid`'s auxv for a `qXfer:auxv:read`. Close-on-exec: this
+/// is a transient tracer descriptor, and a guest launched on another thread
+/// must never inherit it across its exec.
+fn open_auxv(pid: impl std::fmt::Display) -> nix::Result<std::os::fd::OwnedFd> {
+    fcntl::open(
+        format!("/proc/{pid}/auxv").as_str(),
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    )
+}
+
 type BoxWriter = Box<dyn AsyncWrite + Unpin + Send + Sync + 'static>;
 
 /// How often the session looks again for a thread that can take gdb's
@@ -600,12 +611,7 @@ impl Session {
                         let mut auxv: Vec<u8> = vec![0; buffer_size];
                         let read = {
                             let _open = crate::launch_window::TransientOpen::begin();
-                            fcntl::open(
-                                format!("/proc/{}/auxv", id.pid).as_str(),
-                                OFlag::O_RDONLY,
-                                Mode::from_bits_truncate(0o644),
-                            )
-                            .and_then(|fd| {
+                            open_auxv(id.pid).and_then(|fd| {
                                 let nb = uio::pread(&fd, &mut auxv, offset as libc::off_t)?;
                                 let _ = unistd::close(fd);
                                 Ok(nb)
@@ -852,7 +858,11 @@ impl Session {
                     writer.put_str("F0");
                 }
                 vFile::Open(fname, flags, mode) => {
-                    let oflag = OFlag::from_bits_truncate(flags);
+                    // The stub only ever uses this descriptor in-process
+                    // (pread/pwrite/close by number), so force close-on-exec
+                    // whatever the client asked for: no guest this process
+                    // execs may inherit a held hostio descriptor.
+                    let oflag = OFlag::from_bits_truncate(flags) | OFlag::O_CLOEXEC;
                     let mode = Mode::from_bits_truncate(mode);
                     writer.put_str("F");
                     match fcntl::open(&fname, oflag, mode) {
@@ -1471,5 +1481,38 @@ mod tests {
         .await
         .expect("must not block");
         assert!(matches!(read, Err(Error::ThreadRunning(_))), "{read:?}");
+    }
+
+    /// The auxv descriptor is close-on-exec: a child this process execs
+    /// must not see it, as for any transient tracer open. The probe
+    /// compares the descriptor's readlink target (not mere existence, so a
+    /// reused number cannot false-fail it): exit 0 means the target was
+    /// seen (leak), 1 means unseen, 74 means the probe itself could not
+    /// run. Without the flag the child sees the target and this fails;
+    /// on base (no `open_auxv`) it does not compile.
+    #[test]
+    fn an_execed_child_does_not_see_the_auxv_descriptor() {
+        use std::os::fd::AsRawFd;
+
+        let fd = open_auxv(std::process::id()).expect("open own auxv");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                "command -v readlink >/dev/null 2>&1 || exit 74; \
+                 t=$(readlink /proc/self/fd/\"$1\" 2>/dev/null); \
+                 [ -n \"$t\" ] && [ \"$t\" = \"$2\" ] && exit 0; exit 1",
+            )
+            .arg("sh")
+            .arg(fd.as_raw_fd().to_string())
+            .arg(format!("/proc/{}/auxv", std::process::id()))
+            .status()
+            .expect("run exec probe");
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "exec'd child must not see auxv descriptor {} (0 = target seen, \
+             74 = probe could not run)",
+            fd.as_raw_fd()
+        );
     }
 }

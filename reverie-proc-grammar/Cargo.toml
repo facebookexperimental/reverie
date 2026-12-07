@@ -1,7 +1,7 @@
 [package]
 name = "reverie-proc-grammar"
 description = "Pure, grammar-backed parsers and renderers for Linux /proc per-task files (stat, status, comm, fdinfo, io, sched, statm, mountinfo)."
-version = "0.5.7"
+version = "0.5.8"
 authors = ["Meta Platforms"]
 edition = "2024"
 repository = "https://github.com/facebookexperimental/reverie"

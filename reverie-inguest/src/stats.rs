@@ -620,7 +620,8 @@ impl GuestStatsHooks {
                 paths,
                 sites,
                 inherited,
-                refused_creations: crate::guest::protect::take_refused_process_creations(),
+                refused_creations: crate::guest::protect::take_refused_process_creations_for_stats(
+                ),
             })
             .map_err(|error| io::Error::other(describe_rpc_error(&error)))
     }

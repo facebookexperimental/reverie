@@ -3545,6 +3545,7 @@ pub fn main() {
             fixed_gates_guest::invalid_straddler_ticks(Path::new(&path))
         }
         Some("fixed-gate-install-failure") => fixed_gates_guest::install_failure(Path::new(&path)),
+        Some("fixed-gate-connect-failure") => fixed_gates_guest::connect_failure(Path::new(&path)),
         Some("guest") => guest(Path::new(&path)),
         Some("same-tool") => same_tool_guest::run(
             Path::new(&path),

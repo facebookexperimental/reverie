@@ -1517,21 +1517,22 @@ where
     let _private_allocations = reverie_inguest::guest::alloc::enter_dispatch();
     install_try!(crate::patch_alloc::preflight_allocator());
 
+    // The guard exists from here on, as in the shared installer: in a
+    // process whose page is already published, later failures must still
+    // terminate through it. Publication itself waits for faulting
+    // admission below; private-initial installs adopt their page instead.
     #[cfg(feature = "fixed-syscall-gates")]
     let mut fixed_install = FixedGateInstallation { complete: false };
+    // SAFETY: the installing thread, before application threads; the count
+    // issues raw syscalls through the trusted gate.
     #[cfg(feature = "fixed-syscall-gates")]
-    unsafe {
-        if !private_initial && reverie_inguest::guest::sigalrm::seccomp_filter_count() != Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-            ));
-        }
-        // All runtime signal actions and their filter must select the same
-        // fixed page. Prepare it before any callback or handler is published.
-        if !private_initial {
-            install_try!(reverie_inguest::trap::prepare_fixed_gates());
-        }
+    if !private_initial
+        && unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() } != Some(0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
+        ));
     }
     install_try!(crate::syscall_fallback::initialize());
     #[cfg(feature = "exec-private-init")]
@@ -1652,6 +1653,21 @@ where
     install_try!(runtime::preflight_instruction_faulting(
         instruction_subscriptions
     ));
+    // Publish only after faulting admission, re-checking the filter state
+    // Tool code in the window could have changed. Still before vDSO
+    // patching, signal-state preparation and every runtime signal action
+    // or filter, which must select this page.
+    #[cfg(feature = "fixed-syscall-gates")]
+    if !private_initial {
+        // SAFETY: as the early check above, on the installing thread.
+        if unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() } != Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
+            ));
+        }
+        install_try!(unsafe { reverie_inguest::trap::prepare_fixed_gates() });
+    }
     // A launcher that sends tool data puts the selection in the bootstrap,
     // which guest code cannot change; the environment is the selector for
     // launchers that do not.

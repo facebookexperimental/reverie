@@ -16,6 +16,8 @@
 //! (controls, decoding, native execution) lives behind [`Isa`].
 
 use core::ptr;
+#[cfg(all(test, feature = "coordinator-rpc", feature = "rcb-clock"))]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering;
@@ -92,7 +94,28 @@ pub fn decode_instruction(bytes: &[u8]) -> Option<(InstructionEventKind, &'stati
 /// CPU lacks the control. Ends the process with status 126 if a
 /// control that was changed for the probe cannot be restored.
 pub fn preflight_instruction_faulting(subscriptions: InstructionSubscriptions) -> io::Result<()> {
+    #[cfg(all(test, feature = "coordinator-rpc", feature = "rcb-clock"))]
+    if FORCE_INSTRUCTION_DENIAL.load(Ordering::Acquire)
+        && (subscriptions.cpuid || subscriptions.rdtsc)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "instruction faulting is unavailable: forced by test",
+        ));
+    }
     NativeIsa::admit_instruction_subscriptions(subscriptions)
+}
+
+#[cfg(all(test, feature = "coordinator-rpc", feature = "rcb-clock"))]
+static FORCE_INSTRUCTION_DENIAL: AtomicBool = AtomicBool::new(false);
+
+/// Test-only: make [`preflight_instruction_faulting`] refuse subscribed
+/// instructions with `Unsupported`, as a host without CPUID faulting does.
+/// The caller must be a fresh test subprocess: the flag is process-wide and
+/// is never cleared.
+#[cfg(all(test, feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn force_instruction_denial_for_test() {
+    FORCE_INSTRUCTION_DENIAL.store(true, Ordering::Release);
 }
 
 /// Turns on this thread's faulting controls for the subscribed

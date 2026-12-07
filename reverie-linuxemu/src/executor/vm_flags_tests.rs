@@ -2386,11 +2386,49 @@ fn no_list_or_mapping_reads_the_host_after_the_run_starts() {
     assert_eq!(super::vm_flags::host_fact_reads() - before, read);
 }
 
+/// Whether this process is the child [`in_its_own_process`] started for
+/// `test`, a test of this module. In the parent, runs exactly that test in a
+/// child process of this test binary, checks that it ran and passed, and
+/// answers false.
+fn in_its_own_process(test: &str) -> bool {
+    const TEST: &str = "REVERIE_LINUXEMU_VM_FLAGS_OWN_PROCESS_TEST";
+    if std::env::var(TEST).as_deref() == Ok(test) {
+        return true;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, path)| path);
+    let name = format!("{module}::{test}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(TEST, test)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} in its own process: {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 /// Each run logs its host facts at INFO once, under the subscriber current
 /// as the run starts, whatever else the run does, and a second run in the
 /// same process logs its own.
+///
+/// In a process of its own ([`in_its_own_process`]), because tracing decides
+/// once per process whether a callsite has a subscriber. A callsite first
+/// reached while this test's subscriber is the only one registered takes
+/// the answer of the thread that reached it (tracing-core's
+/// `Rebuilder::JustOne`). Another test's thread, which has none, answers
+/// never, for every thread, and the event of the run in progress is lost.
 #[test]
 fn each_run_logs_its_host_facts_once_under_its_own_subscriber() {
+    if !in_its_own_process("each_run_logs_its_host_facts_once_under_its_own_subscriber") {
+        return;
+    }
     let _host = inject_host_vm_facts(HOST);
     let directory = Directory::new();
     for run in 0..2 {

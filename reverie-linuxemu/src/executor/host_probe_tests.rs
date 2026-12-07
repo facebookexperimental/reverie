@@ -295,11 +295,17 @@ fn a_flag_the_address_space_adds_to_every_mapping_fails_the_probe() {
         shared: false,
         offset: 0,
     }];
-    // SAFETY: changes only this child process's future mappings.
-    assert_eq!(unsafe { libc::mlockall(libc::MCL_FUTURE) }, 0);
+    // SAFETY: changes only this child process's future mappings. The system
+    // calls themselves, not libc's mlockall and munlockall: AddressSanitizer's
+    // runtime, which an ASan build of this binary links, replaces those with
+    // calls that do nothing and return 0.
+    assert_eq!(
+        unsafe { libc::syscall(libc::SYS_mlockall, libc::MCL_FUTURE) },
+        0
+    );
     let locked = FileVmFacts::of(&file, &shapes);
     // SAFETY: as above.
-    assert_eq!(unsafe { libc::munlockall() }, 0);
+    assert_eq!(unsafe { libc::syscall(libc::SYS_munlockall) }, 0);
     assert_eq!(locked, None);
     assert!(FileVmFacts::of(&file, &shapes).is_some());
 }

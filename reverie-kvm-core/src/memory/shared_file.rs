@@ -3384,29 +3384,35 @@ mod tests {
         // A native VM_LOCKED error proves that the real libc call remains in
         // the successful wrapper route: hook counts alone cannot catch a
         // substituted `0` because shared page-cache bytes are already coherent.
-        memory.test_shared_sync = None;
-        let locked_address = std::ptr::with_exposed_provenance_mut::<libc::c_void>(base);
-        let rc = unsafe { libc::mlock(locked_address, PAGE_SIZE) };
-        assert_eq!(rc, 0, "native mlock setup: {}", io::Error::last_os_error());
-        struct Unlock(*mut libc::c_void);
-        impl Drop for Unlock {
-            fn drop(&mut self) {
-                assert_eq!(unsafe { libc::munlock(self.0, PAGE_SIZE) }, 0);
+        if cfg!(reverie_asan) {
+            println!(
+                "SKIPPED native mlock + MS_INVALIDATE block (cfg reverie_asan, AddressSanitizer build): the msync(MS_SYNC | MS_INVALIDATE) -1 / EBUSY assert and the product-path -EBUSY check on the same locked page and the unchanged-bytes check; ASan's mlock interceptor returns 0 without locking, so VM_LOCKED is never set and msync cannot give EBUSY; both run in non-sanitizer builds; not a product pass"
+            );
+        } else {
+            memory.test_shared_sync = None;
+            let locked_address = std::ptr::with_exposed_provenance_mut::<libc::c_void>(base);
+            let rc = unsafe { libc::mlock(locked_address, PAGE_SIZE) };
+            assert_eq!(rc, 0, "native mlock setup: {}", io::Error::last_os_error());
+            struct Unlock(*mut libc::c_void);
+            impl Drop for Unlock {
+                fn drop(&mut self) {
+                    assert_eq!(unsafe { libc::munlock(self.0, PAGE_SIZE) }, 0);
+                }
             }
+            let _locked = Unlock(locked_address);
+            let flags = libc::MS_SYNC | libc::MS_INVALIDATE;
+            let rc = unsafe { libc::msync(locked_address, PAGE_SIZE, flags) };
+            let errno = io::Error::last_os_error().raw_os_error();
+            assert_eq!((rc, errno), (-1, Some(libc::EBUSY)));
+            let before = bytes(&file, 0, PAGE_SIZE);
+            assert_eq!(
+                memory
+                    .sync_shared_file_range(BASE, PAGE_SIZE, flags)
+                    .unwrap(),
+                -(libc::EBUSY as i64)
+            );
+            assert_eq!(bytes(&file, 0, PAGE_SIZE), before);
         }
-        let _locked = Unlock(locked_address);
-        let flags = libc::MS_SYNC | libc::MS_INVALIDATE;
-        let rc = unsafe { libc::msync(locked_address, PAGE_SIZE, flags) };
-        let errno = io::Error::last_os_error().raw_os_error();
-        assert_eq!((rc, errno), (-1, Some(libc::EBUSY)));
-        let before = bytes(&file, 0, PAGE_SIZE);
-        assert_eq!(
-            memory
-                .sync_shared_file_range(BASE, PAGE_SIZE, flags)
-                .unwrap(),
-            -(libc::EBUSY as i64)
-        );
-        assert_eq!(bytes(&file, 0, PAGE_SIZE), before);
         assert!(memory.mapping.allocation.try_lock().is_ok());
         assert!(memory.mapping.address_space.try_lock().is_ok());
         assert!(memory.mapping.slice.backing.host_access.try_lock().is_ok());

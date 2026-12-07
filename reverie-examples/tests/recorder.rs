@@ -22,6 +22,7 @@ fn record(backend: &str, program: &[&str], output: &Path) -> std::process::Outpu
     Command::new(env!("CARGO_BIN_EXE_recorder"))
         .env("ASAN_OPTIONS", "detect_leaks=0")
         .env("LSAN_OPTIONS", "detect_leaks=0")
+        .env("LC_ALL", "C")
         .args(["--backend", backend, "--output"])
         .arg(output)
         .args(program)
@@ -31,15 +32,18 @@ fn record(backend: &str, program: &[&str], output: &Path) -> std::process::Outpu
 
 #[test]
 fn ptrace_records_what_native_linux_returns() {
+    let (_fixture, guest_path) = compile_recorder_guest();
+    let guest = guest_path.to_str().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    for program in [
-        &["/bin/true"][..],
-        &["/bin/false"],
-        &["/bin/echo", "hello"],
-        &["/bin/sh", "-c", "echo a; exit 3"],
+    for (mode, expected_exit, expected_stdout) in [
+        ("exit0", "exit 0", &b""[..]),
+        ("exit1", "exit 1", &b""[..]),
+        ("hello", "exit 0", &b"hello\n"[..]),
+        ("echo3", "exit 3", &b"a\n"[..]),
     ] {
-        let native = directory.path().join("native");
-        let ptrace = directory.path().join("ptrace");
+        let program = &[guest, mode][..];
+        let native = directory.path().join(format!("native-{mode}"));
+        let ptrace = directory.path().join(format!("ptrace-{mode}"));
         for (backend, path) in [("native", &native), ("ptrace", &ptrace)] {
             let output = record(backend, program, path);
             assert!(
@@ -47,11 +51,26 @@ fn ptrace_records_what_native_linux_returns() {
                 "{backend} {program:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            assert_eq!(
+                output.stdout.as_slice(),
+                expected_stdout,
+                "{backend} {program:?}"
+            );
         }
         let native = std::fs::read_to_string(&native).unwrap();
         let ptrace = std::fs::read_to_string(&ptrace).unwrap();
+        assert_eq!(
+            native.lines().next(),
+            Some(expected_exit),
+            "{program:?}: {native}"
+        );
+        assert_eq!(
+            ptrace.lines().next(),
+            Some(expected_exit),
+            "{program:?}: {ptrace}"
+        );
         assert!(
-            native.starts_with("exit ") && native.contains("\nthread 0\nexecve=ok\n"),
+            native.contains("\nthread 0\nexecve=ok\n"),
             "{program:?}: {native}"
         );
         assert_eq!(ptrace, native, "{program:?}");
@@ -62,24 +81,38 @@ fn ptrace_records_what_native_linux_returns() {
 /// whose calls all come after the loader records as natively.
 #[test]
 fn in_guest_backends_host_the_recorder_in_the_example_preload() {
+    let (_fixture, guest_path) = compile_recorder_guest_dynamic();
+    let guest = guest_path.to_str().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    for program in [&["/bin/true"][..], &["/bin/false"]] {
-        let native = directory.path().join("native");
+    for (mode, expected_exit) in [("exit0", "exit 0"), ("exit1", "exit 1")] {
+        let program = &[guest, mode][..];
+        let native = directory.path().join(format!("native-{mode}"));
         let output = record("native", program, &native);
         assert!(output.status.success(), "native {program:?}");
+        assert!(output.stdout.is_empty(), "native {program:?}: {output:?}");
         let native = std::fs::read_to_string(&native).unwrap();
+        assert_eq!(
+            native.lines().next(),
+            Some(expected_exit),
+            "{program:?}: {native}"
+        );
         for backend in ["liteinst", "in-guest-trap"] {
-            let path = directory.path().join(backend);
+            let path = directory.path().join(format!("{backend}-{mode}"));
             let output = record(backend, program, &path);
             assert!(
                 output.status.success(),
                 "{backend} {program:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            assert!(
+                output.stdout.is_empty(),
+                "{backend} {program:?}: {output:?}"
+            );
             let got = std::fs::read_to_string(&path).unwrap();
             // The loader's calls come before the preload's constructor, so
             // the backend's record is the end of the native one.
             let (exit, calls) = got.split_once("\nthread 0\n").unwrap();
+            assert_eq!(exit, expected_exit, "{backend} {program:?}");
             assert_eq!(
                 exit,
                 native.lines().next().unwrap(),
@@ -91,6 +124,71 @@ fn in_guest_backends_host_the_recorder_in_the_example_preload() {
             );
         }
     }
+}
+
+fn compile_recorder_guest() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder_guest.c");
+    let guest = directory.path().join("recorder-guest");
+    let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args([
+            "-std=c11",
+            "-O2",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-pie",
+            "-no-pie",
+            "-nostdlib",
+            "-static",
+            "-Wl,-e,_start",
+            "-Wl,--build-id=none",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("compile recorder guest");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        source.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (directory, guest)
+}
+
+fn compile_recorder_guest_dynamic() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder_guest_dynamic.c");
+    let guest = directory.path().join("recorder-guest-dynamic");
+    let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args([
+            "-std=c11",
+            "-O2",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,--build-id=none",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("compile dynamic recorder guest");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        source.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (directory, guest)
 }
 
 // These use the real recorder/GlobalState route, not scripted RPC responses.

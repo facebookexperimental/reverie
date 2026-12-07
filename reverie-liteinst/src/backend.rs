@@ -9,7 +9,9 @@ pub use reverie_inguest::bootstrap::take_preload_bootstrap;
 pub use reverie_inguest::launcher::InitialImageStatsCollector;
 #[cfg(feature = "exec-private-init")]
 pub use reverie_inguest::launcher::InitialImageStatsServer;
+pub use reverie_inguest::launcher::PreConnectExit;
 pub use reverie_inguest::launcher::PreloadBackend as LiteinstBackend;
+pub use reverie_inguest::launcher::pre_connect_exit;
 
 #[cfg(all(test, feature = "exec-private-init"))]
 mod initial_stats_tests {

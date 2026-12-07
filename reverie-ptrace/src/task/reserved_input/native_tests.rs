@@ -793,7 +793,20 @@ pub(super) fn debugger_requests(
         // A view with no watch state set aside (a parked thread) still
         // answers gdb's watchpoints through the shared list: set and
         // remove both hold for the process, and no byte is written.
-        request(&|tx| {
+        // Reverie has no arm64 watchpoints (`watch::aarch64::Unsupported`):
+        // there the view refuses both with EOPNOTSUPP and lists nothing.
+        let watches = cfg!(target_arch = "x86_64");
+        let watch_reply = |reply: Result<(), TraceError>| {
+            if watches {
+                reply.unwrap();
+            } else {
+                assert!(
+                    matches!(reply, Err(TraceError::Errno(Errno::EOPNOTSUPP))),
+                    "{reply:?}"
+                );
+            }
+        };
+        watch_reply(request(&|tx| {
             GdbRequest::SetBreakpoint(
                 Breakpoint {
                     ty: BreakpointType::WriteWatch,
@@ -803,10 +816,9 @@ pub(super) fn debugger_requests(
                 },
                 tx,
             )
-        })
-        .unwrap();
-        assert_eq!(gdb_watch_specs.snapshot().1.len(), 1);
-        request(&|tx| {
+        }));
+        assert_eq!(gdb_watch_specs.snapshot().1.len(), usize::from(watches));
+        watch_reply(request(&|tx| {
             GdbRequest::RemoveBreakpoint(
                 Breakpoint {
                     ty: BreakpointType::WriteWatch,
@@ -816,8 +828,7 @@ pub(super) fn debugger_requests(
                 },
                 tx,
             )
-        })
-        .unwrap();
+        }));
         assert!(gdb_watch_specs.snapshot().1.is_empty());
     }
     assert_eq!(view.task.read_value::<_, u64>(stack).unwrap(), saved);

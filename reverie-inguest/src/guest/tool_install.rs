@@ -18,8 +18,10 @@
 //! vDSO gets the trapping stubs, and CPUID/RDTSC are emulated, with no
 //! liteinst code in the process.
 //!
-//! The order of the steps below is LiteInst's installation order, which the
-//! corpus gate holds identical; a step a host does not need is a no-op.
+//! The order of the steps below is the shared installation order every
+//! host runs; a step a host does not need is a no-op. Fixed gates publish
+//! only after instruction-faulting admission (the guard exists from
+//! `preflight` on), before any kernel-visible signal action or filter.
 
 use std::io;
 use std::path::Path;
@@ -70,9 +72,13 @@ use crate::trap::raw_syscall6;
 ///
 /// [`Self::patcher`] must keep the [`crate::guest::patcher::Patcher`]
 /// contract. Every step runs before the runtime is active and must not run
-/// guest code or install a seccomp filter. A signal handler a step installs
-/// (such as LiteInst's SIGTRAP guard router) must use the runtime's raw
-/// signal operations and return through its private restorer.
+/// guest code or install a seccomp filter. No step before fixed-gate
+/// publication (through [`Self::prepare_entries`]) may install a
+/// kernel-visible signal action or publish a reachable patched site: every
+/// runtime action and filter must select the published page. A signal
+/// handler a later step installs (such as LiteInst's SIGTRAP guard router)
+/// must use the runtime's raw signal operations and return through its
+/// private restorer.
 pub unsafe trait PatchHost {
     /// The runtime services the Tool host uses.
     type Runtime: HostRuntime;
@@ -290,19 +296,19 @@ where
     // heap, never in the guest's own malloc heap; see LiteInst's installer.
     let _private_allocations = crate::guest::alloc::enter_dispatch();
     host.preflight()?;
+    // The guard exists from here on: in a process whose page an earlier
+    // install already published, every later failure must still terminate
+    // through it. In a fresh process it is inert until publication below.
     #[cfg(feature = "fixed-syscall-gates")]
     let mut fixed_install = FixedGateInstallation { complete: false };
+    // SAFETY: the installing thread, before application threads; the count
+    // issues raw syscalls through the trusted gate.
     #[cfg(feature = "fixed-syscall-gates")]
-    unsafe {
-        if crate::guest::sigalrm::seccomp_filter_count() != Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-            ));
-        }
-        // All runtime signal actions and their filter must select the same
-        // fixed page. Prepare it before any callback or handler is published.
-        crate::trap::prepare_fixed_gates()?;
+    if unsafe { crate::guest::sigalrm::seccomp_filter_count() } != Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
+        ));
     }
     host.initialize_continuation()?;
     let rpc = CoordinatorRpc::<T::GlobalState>::connect(
@@ -346,6 +352,22 @@ where
         rdtsc: subscriptions.has_rdtsc(),
     };
     crate::guest::instruction::preflight_instruction_faulting(instruction_subscriptions)?;
+    // Publish fixed gates only after faulting admission, so an Unsupported
+    // refusal in a fresh process returns by name instead of through the
+    // guard's silent exit. Still before signal-state preparation, Tool
+    // publication and every runtime signal action or filter, which must
+    // select this page. Re-check the filter state here: Tool code ran in
+    // the window since the early check, and publication admits no filter.
+    #[cfg(feature = "fixed-syscall-gates")]
+    unsafe {
+        if crate::guest::sigalrm::seccomp_filter_count() != Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
+            ));
+        }
+        crate::trap::prepare_fixed_gates()?;
+    }
     let site_patching = host.site_patching()?;
     let vdso_sites = NativeIsa::patch_current_vdso(subscriptions, site_patching)
         .map_err(|error| io::Error::other(crate::guest::host::describe_reverie_error(&error)))?;

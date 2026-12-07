@@ -6,17 +6,19 @@ of those execution paths.
 
 ## Unreleased
 
-- Toolchain: the pinned stable compiler moves from 1.97.1 to 1.99.1,
-  following the fbsource toolchain. The LiteInst artifact qualifier
-  enrolls the one in-guest body whose code generation changed under
-  1.99.1 (`fixed_setup_bitmap_range`: a 217-byte arena row for the
-  standalone release image and a 282-byte validate template, template
-  118, for the Detcore image), beside the retained rows for earlier
-  compilers. The template-118 native-syscall composition row is
-  bitmap-checked by hand only: its composition, allocator and TLS
-  witnesses have not been machine-observed on the native producer
-  under 1.99.1 yet, which is a stated landing precondition of the
-  Hermit pin move that follows.
+## 0.5.8
+
+Released 2026-12-04. It summarizes the commits since the 0.5.7 cut
+(`8143cbd8`), about 185 of them. No crates.io release is planned yet.
+
+- Toolchain: the pinned stable compiler moves from 1.97.1 to 1.99.1. The
+  LiteInst artifact qualifier enrolls the one in-guest body whose code
+  generation changed under 1.99.1 (`fixed_setup_bitmap_range`: a 217-byte
+  arena row for the standalone release image and a 282-byte validate
+  template, template 118, for the Detcore image), beside the retained rows
+  for earlier compilers. The template-118 native-syscall composition row is
+  bitmap-checked by hand only: its composition, allocator and TLS witnesses
+  have not been machine-observed on the native producer under 1.99.1 yet.
 
 - reverie-kvm: the vCPU's CPUID table (KVM_SET_CPUID2) no longer offers
   RDRAND, RDSEED, HLE or RTM, on every vendor. KVM keys its own handling of
@@ -33,11 +35,179 @@ of those execution paths.
   them the host advertises, so its answers can disagree with the instructions
   available to the guest (every Hermit table that runs under KVM hides all
   four) (https://github.com/rrnewton/hermit/issues/5478).
-- reverie-proc-grammar: an inotify watch line printed without a file handle
-  (`show_mark_fhandle` returns before printing one, fs/notify/fdinfo.c) now
-  parses and renders byte for byte instead of being refused. The
-  `fhandle_bytes`, `fhandle_type` and `f_handle` fields of `InotifyWatch`
-  move into `fhandle: Option<InotifyFileHandle>`.
+- Unknown syscalls: `Subscription` and `RawSyscall` take an
+  `UnknownSyscallPolicy` for a number that the `syscalls` table cannot name:
+  `AllowNative` (the default, and the old behaviour: on ptrace the host
+  kernel runs it), `Enosys`, `EnosysFast` or `TrapToTool`, with the new
+  `Tool::handle_unknown_syscall` (default `ENOSYS`).
+  - The ptrace backend builds its seccomp filter to match, and refuses at
+    build time a policy whose filter would exceed the BPF limit.
+  - On KVM such a number reaches the syscall executor, which answers
+    `ENOSYS`, instead of failing the run.
+  - The in-guest runtime answers an unsubscribed 335, 336 or 462 to 469
+    (numbers the new table names but nobody has reviewed for forwarding)
+    with `-ENOSYS` on both of its entry routes, and delivers a subscribed
+    one to the Tool.
+  - `InjectedSyscallFrame::raw_syscall_number()` keeps the guest's exact
+    number, and the frame's number conversion returns a `Result` where it
+    panicked.
+- Dependencies: syscalls 0.8.1, up from 0.6.18. Its x86-64 table names
+  numbers through 469 (462 `mseal`, 463 `setxattrat` and so on) and 335
+  `uretprobe` and 336 `uprobe`.
+- New crates:
+  - reverie-proc-grammar: parsers and byte-exact renderers for
+    `/proc/<pid>/stat`, `status`, `comm`, `fdinfo`, `io`, `sched`, `statm`
+    and `mountinfo`, each citing the kernel function that prints the file
+    (`no_std`, no dependencies). The `/proc` sanitizers now parse, rewrite
+    typed fields and render through it, where they edited text. A file they
+    cannot parse is refused by name and counted (`sanitize_refusals()`),
+    never served empty. A `mountinfo` row with an empty mount source parses,
+    and so does an inotify watch line printed without a file handle
+    (`show_mark_fhandle` returns before printing one, fs/notify/fdinfo.c).
+  - reverie-signal: LinuxEmu's x86-64 signal frame builder, moved into its
+    own crate. It now places an `rt_sigframe` where Linux's `get_sigframe`
+    does.
+  - linux-ns-model: a pure model of Linux mount namespaces and mount tables,
+    covering bind mounts and unmounts.
+- LinuxEmu composition: `reverie-procfs` is renamed
+  `reverie-linuxemu-ext-procfs`, with no alias. LinuxEmu gains extension
+  seams: an `ExtensionTable` fixed at composition, per-task extension slots,
+  and a dispatch fallback after every core syscall arm. Synthetic
+  `/proc/self/maps` moves into the renamed crate's extension, and a
+  composition that does not register it gets `EACCES` for a maps open. The
+  path, `stat` and `seq_file` mechanics move from the old crate into
+  LinuxEmu core.
+- LinuxEmu, the KVM backend's syscall executor, answers more as Linux does:
+  - `execve` finds its file as `do_open_execat` does: no `PATH` search, a
+    relative name from the working-directory handle, and Linux's errors for
+    a file without execute permission, a directory, a FIFO or a device. The
+    program interpreter (`PT_INTERP`) resolves in the guest's view, not the
+    supervisor's.
+  - A path below an fd link (`/proc/self/fd/<n>/...`) resolves below the
+    guest's descriptor, never the supervisor's.
+  - `getsockopt` forwards the options it does not model to the host, where
+    it refused all but ten with `ENOPROTOOPT`, and `socket` and `socketpair`
+    leave type and protocol checks to the host.
+  - `recvmmsg` with a timeout Linux cannot use fails with `EINVAL` at once,
+    where a polling caller waited forever.
+  - A signal frame gives an XSAVE component in its initial state its
+    architectural initial value (MXCSR 0x1f80, for example), as Linux's
+    frame does.
+  - The legacy `getdents` answers as Linux does, with `struct linux_dirent`
+    records, where it failed with `ENOSYS`.
+- reverie-kvm:
+  - An opt-in `VmTeardownSink` takes a dropped backend's vCPU and VM
+    descriptors, with a hold on guest memory, so the kernel's destroy (15 to
+    90 ms, measured on one host) runs off the dropping thread.
+  - A vCPU starts with XCR0 exactly 0x7 (x87, SSE, AVX), matching its CPUID
+    table, where higher bits could accumulate. The facts of a fixed
+    x86-64-v3 guest machine and a probe that qualifies a host for it are
+    added; nothing admits that machine yet.
+  - `guest_probe` runs a caller's position-independent code at CPL3 and
+    records KVM statistics around each exit.
+- Guest API: `Guest::memory_map_overlaps(tid, start, end)` asks whether a
+  mapping that `Guest::memory_map` lists overlaps a range, without reading
+  the whole list. The default method answers from `memory_map`, so existing
+  `Guest` implementations build and answer as before. The KVM backend
+  answers from an index of mapping runs, without walking guest pages.
+- Tool API: `BackendChildWaitEvent::forced` marks a child that the backend
+  killed with `SIGSEGV` because it could not build or restore a signal
+  frame, so a Tool can tell that death from a guest-sent or hardware one.
+- reverie-ptrace: a precise timer notification that finds the counter
+  already at its target is reported as a late delivery, where the event was
+  delivered wherever interrupt latency left the guest, with no report. A
+  bounded timer step waits for its stop without a round trip through the
+  async runtime. `tracees_started` counts the children that a Tool's
+  injected `fork`, `vfork` or `clone` creates. PMU: Intel client hybrid CPUs
+  (Alder Lake models 0x97 and 0x9A, Raptor Lake 0xB7, 0xBA and 0xBF) are
+  refused alike, where model 0x9A got a profile that could not be qualified.
+  A guest launched through libc's `fork` could keep a stray descriptor,
+  numbered 256 or above, for its whole run when another thread of the
+  tracer's process opened a file during the launch. The launch now holds
+  its descriptor guard through `fork`, and the tracer's read of
+  `/proc/thread-self/status` waits for a launch in flight. A
+  `pthread_atfork` handler that waits for a thread which is itself waiting
+  to begin a launch is not supported. The gdb stub opens the guest's `auxv`
+  file, and the files a debugger opens through `vFile:open`, close-on-exec,
+  so a program the tracer launches across `execve` no longer inherits them.
+- rpc-transport: on kernels before 6.16, a guest connection whose process
+  had exited and been reaped before the server accepted it was refused
+  with a bare "Invalid argument (os error 22)". It now gets the same named
+  refusal as on 6.16 and later.
+- aarch64 (ptrace): an injected call that swaps in a temporary signal mask
+  (`ppoll`, `pselect6`, `rt_sigsuspend`, `epoll_pwait`) runs between syscall
+  stops, as on x86-64, so the Tool gets the call's own result and an
+  interrupting signal reaches the Tool at its own stop. A restart code that
+  a Tool returns goes to the kernel's restart processing, where it reached
+  the guest as errno 512-516. Where the kernel's route is closed, the new
+  hooks `Tool::handle_unresolved_restart` and
+  `Tool::resolve_restart_under_pending_mask_restore` decide (the defaults
+  refuse), and the backend's own refusals are typed (`RestartRefusal`).
+- gdb server: stock GDB's `watch` and `awatch` set hardware watchpoints for
+  the whole inferior on the ptrace backend (packets `Z2` to `Z4`, with the
+  protocol's type numbers). Before, the server answered none of them, and
+  GDB fell back to software watchpoints or found none.
+- reverie-memory: `MemoryAccess::try_read_value` reads a type that has
+  invalid bit patterns (`bool`, an enum) and returns `EINVAL` for bytes that
+  are not a valid value. `read_value_unchecked`, `read_values_unchecked`,
+  `write_value_unchecked` and `write_values_unchecked` are `unsafe` forms
+  with a written safety contract. The safe typed methods are unchanged.
+- reverie-process: `Bind` gains `readonly` and parses a `:ro` or `:rw`
+  suffix. `Mount::optional()` skips a bind whose source has vanished.
+  `Command::spawn` no longer stalls behind a sibling child that inherited
+  its exec-status pipe. A guest forked by `spawn_fn_with_config` whose setup
+  fails writes an `ERROR:` line to its stderr and exits 127, where it hung.
+  A container with local networking only now mounts its fresh `/sys`
+  read-only on every host. On a host that locks `/sys` read-only, such a
+  container could not start; it now starts, and its guest sees the same
+  read-only `/sys` as on any other host. A mount failure during container
+  setup names the mount's target and filesystem type, where it said only
+  "mount failed".
+- In-guest runtime: a guest `sendmsg` or `sendmmsg` whose `SCM_RIGHTS`
+  names one of the runtime's reserved descriptors no longer hands that
+  descriptor to the peer: the runtime sends from its own copies of the
+  headers and control data. On aarch64 the LiteInst bootstrap installers run
+  with site patching off, serving every syscall by trap, where they refused.
+  `prctl(PR_TASK_PERF_EVENTS_DISABLE)` and `PR_TASK_PERF_EVENTS_ENABLE` are
+  refused by name, through the new `UnsupportedOperation::PerfEventsPrctl`,
+  where they reached the host and could switch off the counters the
+  instrumentation relies on.
+- LiteInst: a guest whose code has a `CPUID` followed five bytes later by an
+  `RDTSC`, a layout compilers emit, no longer dies. The `RDTSC` starts
+  inside the eight-byte window of the `CPUID` patch, and the neighbour check
+  refused it as a possible conflict. An instruction in the unmodified tail
+  of an active patch is now emulated through the continuation, with the same
+  tool callbacks and counts. An instruction inside the jump itself, a tail
+  that differs, or an incomplete patch still fails closed.
+- LiteInst artifact: a consumer may depend on its Reverie checkout by path.
+  The checkout is bound to the pinned commit's tree by content, at least as
+  strictly as the git form. Consumers declare their own compiled sources, a
+  consumer may name the Reverie repository it builds from (for example
+  facebookexperimental/reverie), and Buck builds get a declared-content
+  authority. `CommandEvidence` keeps its fields private behind accessors.
+- Packaging: reverie-loader and reverie-liteinst-artifact may be published
+  to crates.io. Both were marked unpublishable, though earlier versions are
+  there.
+- The other 129 commits changed tests, CI, validation tooling,
+  documentation, formatting, build plumbing, pins or internal code with no
+  effect a Tool author sees, or fixed changes made earlier in this cycle.
+
+Incompatible changes:
+
+- `reverie-procfs` is renamed `reverie-linuxemu-ext-procfs`, with no alias.
+  A LinuxEmu composition must register that crate's extension to keep
+  synthetic `/proc/self/maps`; without it a maps open fails with `EACCES`.
+- New public fields break struct literals: `reverie_process::Bind::readonly`
+  and `BackendChildWaitEvent::forced`.
+- reverie-process: `Error` is no longer `Copy`, and its conversions to and
+  from `[u8; 8]` are removed. It can now carry a `MountFailure`, read
+  through `Error::mount_failure()`.
+- reverie-liteinst-artifact: `CommandEvidence`'s fields are private. Read
+  them through its accessors (`program()`, `arguments()` and so on).
+- syscalls 0.8.1: `Sysno` names more numbers, so a call that reached a Tool
+  as an unnamed `RawSyscall` may now arrive named.
+- aarch64: where the kernel's restart route is closed, the default restart
+  hooks refuse, where the guest received errno 512-516.
 
 ## 0.5.7
 

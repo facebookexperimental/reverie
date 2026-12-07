@@ -65,7 +65,8 @@ pub(super) fn source_symbol(digest: &str) -> Result<&'static str> {
         digest == SOURCE_SHA
             || digest == HANDOFF_ROUTE_RULE_SOURCE_SHA
             || digest == HANDOFF_MAX_BYTES_SOURCE_SHA
-            || digest == HANDOFF_ENTRY_PREDICATE_SOURCE_SHA,
+            || digest == HANDOFF_ENTRY_PREDICATE_SOURCE_SHA
+            || digest == HANDOFF_LEN_DIV_SOURCE_SHA,
         "Bootstrap::descriptor complete source differs",
     )?;
     Ok(SYMBOL)
@@ -659,6 +660,7 @@ mod tests {
     #[test]
     fn descriptor_exact_source_and_role_do_not_admit_unknowns() {
         assert_eq!(source_symbol(SOURCE_SHA).unwrap(), SYMBOL);
+        assert_eq!(source_symbol(HANDOFF_LEN_DIV_SOURCE_SHA).unwrap(), SYMBOL);
         assert!(named(NAME, SYMBOL));
         for digest in [
             "0".repeat(64),

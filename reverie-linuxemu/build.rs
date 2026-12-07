@@ -14,6 +14,10 @@ fn main() {
     }
     cc::Build::new()
         .file("src/terminal_read.c")
+        // Hermit-owned C follows the same x86-64-v2 baseline as the
+        // owned Rust crates; this build script already returns on
+        // non-x86_64 targets above.
+        .flag("-march=x86-64-v2")
         .flag("-std=c11")
         .flag("-pthread")
         // glibc's public pthread_cleanup macros unwind only this C stack.

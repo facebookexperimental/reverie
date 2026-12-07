@@ -1,4 +1,5 @@
 load("@fbcode//hermetic_infra/reverie/constraints:liteinst-runtime-flags.bzl", "LITEINST_RUNTIME_FLAGS_CONSTRAINT", "LITEINST_RUNTIME_SELECT_RUSTC_FLAGS")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load(
     "@fbcode//hermetic_infra/reverie/fb-only:defs.bzl",
     "DOWNSTREAM_TEST_VISIBILITY",
@@ -21,6 +22,14 @@ load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
 load("@fbsource//tools/build_defs:selects.bzl", "selects")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
+HERMIT_X86_64_V2_COMPILER_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-march=x86-64-v2"],
+})
 oncall(REVERIE_ONCALL)
 
 # Fails if an upstream path that is never imported (see the list) is present.
@@ -102,14 +111,15 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_deps = [
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:tracing-subscriber",
     ],
     # Run by :reverie-unittest-gated (fb-only/gated_tests).
     test_labels = run_gated_only(),
-    test_rustc_flags = sanitized_feature,
+    test_rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:addr2line",
         "fbsource//third-party/rust:anyhow",
@@ -170,6 +180,7 @@ _REVERIE_TEST_SRCS = {
         autocargo = {"ignore_rule": True},
         crate = test,
         crate_root = "reverie/tests/{}.rs".format(test),
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         deps = [
             "fbsource//third-party/rust:libc",
             "fbsource//third-party/rust:object",
@@ -190,6 +201,7 @@ rust_library(
     crate = "reverie",
     crate_root = "reverie/src/lib.rs",
     features = ["perf-fixture"],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     unittests = False,
     visibility = [":reverie-ptrace-unittest"],
     deps = [
@@ -260,7 +272,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_deps = [
         "fbsource//third-party/rust:num_cpus",
         "fbsource//third-party/rust:raw-cpuid",
@@ -268,7 +281,7 @@ rust_library(
     ],
     # Run by :reverie-process-unittest-gated (fb-only/gated_tests).
     test_labels = run_gated_only(),
-    test_rustc_flags = sanitized_feature + reverie_asan_feature,
+    test_rustc_flags = sanitized_feature + reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:bitflags",
@@ -303,6 +316,7 @@ _PROCESS_TESTS = [f.removeprefix("reverie-process/tests/").removesuffix(".rs") f
         crate = test,
         crate_root = "reverie-process/tests/{}.rs".format(test),
         labels = run_gated_only(),
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -341,6 +355,7 @@ rust_library(
     },
     features = ["nightly"],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:nix",
@@ -361,6 +376,7 @@ rust_library(
         "cargo_toml_dir": "reverie-util",
     },
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:anyhow",
         "fbsource//third-party/rust:chrono",
@@ -433,7 +449,8 @@ rust_library(
     # forked function guests, so their stdout reaches the tracer.
     features = ["nightly"],
     named_deps = {"reverie": ":reverie"},
-    # Built by :reverie-ptrace-unittest below, on x86_64 only.
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    # Built by :reverie-ptrace-unittest below.
     unittests = False,
     deps = [
         "fbsource//third-party/libunwind:unwind-ptrace",  # Used for getting remote backtraces.
@@ -462,9 +479,8 @@ rust_library(
     ],
 )
 
-# The library's unit tests. Upstream runs them on x86_64 only: several use
-# x86_64-only syscalls (libc::SYS_pause has no aarch64 number), so they don't
-# build for aarch64. The library itself still builds everywhere.
+# The library's unit tests. Cases that need x86_64 are cfg-gated, so the
+# target builds and runs on aarch64 too.
 rust_unittest(
     name = "reverie-ptrace-unittest",
     srcs = glob([
@@ -498,9 +514,9 @@ rust_unittest(
     + reverie_asan_feature
     + [
         "--env-set=CARGO_MANIFEST_DIR=$(location :ptrace-test-fixtures)",
-    ],
+    ]
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
-        "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
     deps = [
@@ -539,6 +555,7 @@ gated_test(
         "CARGO_MANIFEST_DIR": "$(location :ptrace-test-fixtures)",
     },
     labels = ["buck2_run_from_project_root"],
+    pmu_probe = True,
     test = "//hermetic_infra/reverie:reverie-ptrace-unittest",
 )
 
@@ -602,7 +619,7 @@ _PTRACE_TEST_ENV = {
         named_deps = {"reverie": ":reverie"},
         resources = [":ptrace-test-fixtures"],
         # As :reverie-ptrace-unittest: keeps env! paths project-relative.
-        rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=$(location :ptrace-test-fixtures)"],
+        rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=$(location :ptrace-test-fixtures)"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -663,7 +680,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:bitflags",
         "fbsource//third-party/rust:derive_more",
@@ -691,7 +709,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_deps = ["fbsource//third-party/rust:libc"],
     deps = [
         "fbsource//third-party/rust:syscalls",
@@ -714,6 +733,7 @@ rust_library(
         },
         "cargo_toml_dir": "reverie-linuxemu-ext-procfs",
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # Depends on :reverie-linuxemu, which is x86_64-only; the pure
     # reverie-procfs it renames built on arm64, this extension does not.
     target_compatible_with = [
@@ -742,6 +762,7 @@ rust_library(
     autocargo = {"ignore_rule": True},
     crate = "reverie_linuxemu_ext_procfs",
     crate_root = "reverie-linuxemu-ext-procfs/src/lib.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -773,7 +794,7 @@ rust_unittest(
     # The test reads the compile-time CARGO_MANIFEST_DIR (env!). Keep it
     # project-relative across remote compilation, as :reverie-ptrace-unittest
     # does.
-    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=$(location :linuxemu-ext-procfs-sources)"],
+    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=$(location :linuxemu-ext-procfs-sources)"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = ["fbsource//third-party/rust:syn"],
 )
 
@@ -793,7 +814,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [],
 )
 
@@ -814,6 +836,7 @@ rust_unittest(
         "CARGO_MANIFEST_DIR": "$(location :proc-grammar-test-fixtures)",
     },
     resources = [":proc-grammar-test-fixtures"],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         ":reverie-proc-grammar",
     ],
@@ -825,6 +848,7 @@ rust_unittest(
     autocargo = {"ignore_rule": True},
     crate = "properties",
     crate_root = "reverie-proc-grammar/tests/properties.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:quickcheck",
         "fbsource//third-party/rust:quickcheck_macros",
@@ -842,6 +866,7 @@ rust_unittest(
     crate_root = "reverie-proc-grammar/tests/kernel_oracle.rs",
     # Run by :reverie-proc-grammar-kernel-oracle-test-gated (fb-only/gated_tests).
     labels = run_gated_only(),
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -874,6 +899,7 @@ rust_unittest(
         "CARGO_MANIFEST_DIR": "$(location :proc-grammar-sources)",
     },
     resources = [":proc-grammar-sources"],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = ["fbsource//third-party/rust:syn"],
 )
 
@@ -893,6 +919,7 @@ rust_library(
         },
         "cargo_toml_dir": "linux-ns-model",
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [],
 )
 
@@ -905,6 +932,7 @@ rust_unittest(
     autocargo = {"ignore_rule": True},
     crate = "bind_umount_cases",
     crate_root = "linux-ns-model/tests/bind_umount_cases.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         ":linux-ns-model",
     ],
@@ -919,6 +947,7 @@ rust_unittest(
     autocargo = {"ignore_rule": True},
     crate = "transition_contract",
     crate_root = "linux-ns-model/tests/transition_contract.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         ":linux-ns-model",
     ],
@@ -946,6 +975,7 @@ rust_unittest(
         "CARGO_MANIFEST_DIR": "$(location :linux-ns-model-sources)",
     },
     resources = [":linux-ns-model-sources"],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [],
 )
 
@@ -963,6 +993,7 @@ rust_unittest(
     crate_root = "linux-ns-model/tests/kernel_differential.rs",
     # Run by :linux-ns-model-kernel-differential-test-gated (fb-only/gated_tests).
     labels = run_gated_only(),
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1016,6 +1047,7 @@ rust_library(
         "notifier",
         "memory",
     ],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_deps = [
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:quickcheck",
@@ -1024,7 +1056,7 @@ rust_library(
     ],
     # Run by :safeptrace-unittest-gated (fb-only/gated_tests).
     test_labels = run_gated_only(),
-    test_rustc_flags = sanitized_feature,
+    test_rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:bitflags",
         "fbsource//third-party/rust:libc",
@@ -1060,6 +1092,7 @@ _SAFEPTRACE_TESTS = [f.removeprefix("safeptrace/tests/").removesuffix(".rs") for
             "memory",
         ],
         labels = run_gated_only(),
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -1085,7 +1118,7 @@ cpp_library(
     name = "reverie-linuxemu-terminal-read",
     srcs = ["reverie-linuxemu/src/terminal_read.c"],
     headers = ["reverie-linuxemu/src/terminal_read.h"],
-    compiler_flags = ["-std=c11", "-pthread", "-fexceptions"],
+    compiler_flags = ["-std=c11", "-pthread", "-fexceptions"] + HERMIT_X86_64_V2_COMPILER_FLAGS,
     exported_linker_flags = ["-pthread"],
 )
 
@@ -1118,6 +1151,7 @@ rust_library(
         "cargo_toml_dir": "reverie-linuxemu",
     },
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1183,6 +1217,7 @@ rust_library(
     },
     features = [],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1198,7 +1233,6 @@ rust_library(
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:perf-event-open-sys",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tracing",
         ":reverie-kvm-core",
         ":reverie-linuxemu",
@@ -1220,6 +1254,7 @@ rust_library(
     crate_root = "reverie-kvm-core/src/lib.rs",
     features = ["test-support"],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1246,6 +1281,7 @@ rust_library(
     crate_root = "reverie-linuxemu/src/lib.rs",
     features = ["test-support"],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1293,6 +1329,7 @@ rust_unittest(
         "REVERIE_KVM_TEST_BROKER_LAUNCHER": "$(location :reverie-kvm-broker-test-launcher)",
         "REVERIE_REQUIRE_KVM": "1",
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1307,7 +1344,6 @@ rust_unittest(
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:perf-event-open-sys",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tracing",
         ":reverie-kvm-core-test-support",  # @manual name:reverie_kvm_core
         ":reverie-linuxemu-ext-procfs-test-support",  # @manual name:reverie_linuxemu_ext_procfs
@@ -1351,7 +1387,7 @@ rust_unittest(
     # compile-time CARGO_MANIFEST_DIR. rustc_action applies --env-set after
     # canonicalizing path environment, so a remote compile keeps it relative,
     # as the run-time value is.
-    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=" + REVERIE_SOURCE_ROOT + "/reverie-linuxemu"],
+    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=" + REVERIE_SOURCE_ROOT + "/reverie-linuxemu"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1393,6 +1429,14 @@ rust_library(
     srcs = glob(["reverie-kvm-core/src/**/*.rs"]),
     autocargo = {
         "cargo_toml_config": {
+            "lints": {
+                "rust": {
+                    "unexpected_cfgs": {
+                        "check-cfg": ["cfg(reverie_asan)"],
+                        "level": "warn",
+                    },
+                },
+            },
             "package": {
                 "description": "Lowest layer of the Reverie KVM backend: its error type and guest address map.",
             },
@@ -1400,10 +1444,12 @@ rust_library(
         "cargo_toml_dir": "reverie-kvm-core",
     },
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
+    test_rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # src/lib.rs path-includes tests/support/alias_failure.rs in its tests.
     test_srcs = glob(["reverie-kvm-core/tests/**"]),
     deps = [
@@ -1424,6 +1470,7 @@ rust_library(
     srcs = glob(["reverie-linux-provider/src/**/*.rs"]),
     autocargo = {"ignore_rule": True},
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
 )
 
 # Cargo's reverie-kvm-broker-test-launcher bin: the ordinary-main launcher the
@@ -1433,6 +1480,7 @@ rust_binary(
     srcs = glob(["reverie-linuxemu/tests/support/**/*.rs"]),
     autocargo = {"ignore_rule": True},
     crate_root = "reverie-linuxemu/tests/support/broker_test_launcher.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1477,6 +1525,7 @@ rust_unittest(
         "REVERIE_KVM_TEST_BROKER_LAUNCHER": "$(location :reverie-kvm-broker-test-launcher)",
         "REVERIE_REQUIRE_KVM": "1",
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1531,11 +1580,16 @@ gated_test(
     },
     gates = {
         case: (
-            "writable:/dev/kvm+pmu",
-            "needs writable /dev/kvm and exact PMU branch counts: the case drives the KVM backend and observes retired-branch time, and this target requires KVM (REVERIE_REQUIRE_KVM=1). The upstream cases carry this same want in their #[ignore] reason under fbcode_build. The case runs wherever /dev/kvm opens for writing and the PMU probe measures an exact counter; this target passes require_gates, so anywhere else it fails by name",
+            "writable:/dev/kvm+pmu+guestclock",
+            {
+                "guestclock": "SKIP-ISSUE: minibeads dh-zvhlfe: needs a guest-only counter that stays at zero outside KVM_RUN (the GuestClock exclusion), which nested-KVM hosts' PMU virtualization does not provide. It runs wherever the guest-clock probe measures the exclusion holding; the upstream cases carry this same want in their #[ignore] reason under fbcode_build",
+                "pmu": "needs exact PMU branch counts: the case observes retired-branch time; it fails by name anywhere the PMU probe does not measure an exact counter, under require_gates",
+                "writable:/dev/kvm": "needs writable /dev/kvm: the case drives the KVM backend, and this target requires KVM (REVERIE_REQUIRE_KVM=1); it fails by name anywhere else under require_gates",
+            },
         )
         for case in _KVM_STATIC_ELF_IGNORED_CASES
     },
+    guest_clock_probe = True,
     only_cases = _KVM_STATIC_ELF_IGNORED_CASES,
     pmu_probe = True,
     require_gates = True,
@@ -1562,6 +1616,7 @@ rust_library(
         "test-support",
     ],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1591,6 +1646,7 @@ rust_library(
         "test-support",
     ],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1621,6 +1677,7 @@ rust_library(
     autocargo = {"ignore_rule": True},
     crate = "reverie_linuxemu_ext_procfs",
     crate_root = "reverie-linuxemu-ext-procfs/src/lib.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1646,6 +1703,7 @@ rust_library(
     crate_root = "reverie-kvm/src/lib.rs",
     features = ["native-test-support"],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1710,6 +1768,7 @@ _KVM_TESTS_WITH_PROCFS_EXTENSION = [
             "MALLOC_CONF": "background_thread:false",
             "REVERIE_REQUIRE_KVM": "1",
         },
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -1758,6 +1817,7 @@ rust_library(
         },
         "cargo_toml_dir": "reverie-loader",
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
 )
 
 rust_library(
@@ -1926,6 +1986,7 @@ rust_library(
         "rcb-clock",
     ],
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -1965,6 +2026,7 @@ rust_library(
     named_deps = {"reverie": ":reverie"},
     # As :reverie-inguest-liteinst: its per-image symbols need a static link.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2015,6 +2077,7 @@ rust_library(
     named_deps = {"reverie": ":reverie"},
     # As :reverie-inguest-liteinst: its per-image symbols need a static link.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2063,7 +2126,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     unittests = False,
     deps = [
         "fbsource//third-party/rust:bincode",
@@ -2108,6 +2172,7 @@ rust_library(
     # contracts (guest/tool_region_constructor.rs), so a shared object of this
     # library cannot provide them; link it statically into each final image.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2145,6 +2210,87 @@ rust_unittest(
     # tool-region tests' bounded /proc/self/maps buffer holds.
     link_style = "static",
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tokio",
+        ":reverie-loader",
+        ":reverie-ptrace",
+        ":reverie-rpc-transport",
+        ":reverie-syscalls",
+    ],
+)
+
+# The launcher unit tests (serve-until, drain, statistics capture and burst
+# regressions) live behind the `launcher` feature, which the slim unittest
+# above does not enable, so fbsource CI never ran them. This target builds
+# the same crate with that feature so those tests run in CI.
+rust_unittest(
+    name = "reverie-inguest-unittest-launcher",
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_inguest",
+    crate_root = "reverie-inguest/src/lib.rs",
+    features = [
+        "coordinator-rpc",
+        "launcher",
+        "rcb-clock",
+    ],
+    # A dev-mode shared link maps hundreds of libraries, more than the
+    # tool-region tests' bounded /proc/self/maps buffer holds.
+    link_style = "static",
+    named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        "fbsource//third-party/rust:tracing-subscriber",
+        ":reverie-loader",
+        ":reverie-ptrace",
+        ":reverie-rpc-transport",
+        ":reverie-syscalls",
+    ],
+)
+
+# The slim unit tests with fixed syscall gates: the retained-configuration
+# denial plant discriminates the gate-publication ordering only in this
+# configuration, which neither unittest above enables.
+rust_unittest(
+    name = "reverie-inguest-unittest-fixed-gates",
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_inguest",
+    crate_root = "reverie-inguest/src/lib.rs",
+    features = [
+        "coordinator-rpc",
+        "fixed-syscall-gates",
+        "rcb-clock",
+    ],
+    # A dev-mode shared link maps hundreds of libraries, more than the
+    # tool-region tests' bounded /proc/self/maps buffer holds.
+    link_style = "static",
+    named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2206,6 +2352,7 @@ rust_library(
     crate_root = "reverie-inguest/src/lib.rs",
     features = _INGUEST_TEST_FEATURES,
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # Its per-image symbols need a static link, as :reverie-inguest-liteinst's
     # do: every consumer below links statically, and smoke.rs preloads its
     # [cdylib].
@@ -2221,7 +2368,7 @@ rust_library(
         "fbsource//third-party/rust:nix",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:syscalls",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -2245,6 +2392,7 @@ rust_library(
         autocargo = {"ignore_rule": True},
         crate_root = "reverie-inguest/src/bin/{}".format(src),
         link_style = "static",
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -2267,16 +2415,18 @@ rust_binary(
     crate_root = "reverie-inguest/src/bin/stage1a_probe/main.rs",
     features = _INGUEST_TEST_FEATURES,
     link_style = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
     unittests = False,
     deps = [
+        "fbsource//third-party/rust:hex",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:nix",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         ":reverie-inguest-test-features",  # @manual name:reverie_inguest
         ":reverie-loader",
         ":reverie-memory",
@@ -2370,7 +2520,8 @@ _INGUEST_TESTS = [f.removeprefix("reverie-inguest/tests/").removesuffix(".rs") f
         rustc_flags = [
             "--env-set=CARGO_MANIFEST_DIR=$(location :inguest-test-fixtures)/reverie-inguest",
         ]
-        + ["--env-set={}={}".format(k, v) for k, v in _INGUEST_BIN_EXE.items()],
+        + ["--env-set={}={}".format(k, v) for k, v in _INGUEST_BIN_EXE.items()]
+        + HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -2470,7 +2621,8 @@ rpc_transport_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_deps = [
         "fbsource//third-party/rust:tokio",
     ],
@@ -2479,7 +2631,7 @@ rpc_transport_library(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tokio",
     ],
@@ -2499,6 +2651,7 @@ rust_binary(
     # (mapped_rpc_fork_fixture.rs:378); in a dev-mode shared link that
     # allocation does not reach it.
     link_style = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2523,6 +2676,7 @@ rust_binary(
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate_root = "reverie-rpc-transport/tests/fixtures/guest_log_lifecycle_fixture.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2582,7 +2736,7 @@ _RPC_TRANSPORT_TEST_ENV = {
             ":rpc-transport-test-fixtures",
         ],
         # Keep the env! paths project-relative across remote compilation.
-        rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _RPC_TRANSPORT_TEST_ENV.items()],
+        rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _RPC_TRANSPORT_TEST_ENV.items()] + HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -2591,7 +2745,7 @@ _RPC_TRANSPORT_TEST_ENV = {
             "fbsource//third-party/rust:async-trait",
             "fbsource//third-party/rust:libc",
             "fbsource//third-party/rust:serde",
-            "fbsource//third-party/rust:sha2-010",
+            "fbsource//third-party/rust:sha2",
             "fbsource//third-party/rust:tokio",
             ":reverie",
             ":reverie-rpc-transport",
@@ -2657,6 +2811,7 @@ rust_library(
     # with a declare_* macro; a shared link of this library alone cannot
     # resolve that per-image symbol, so link it statically into consumers.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # Built by :reverie-liteinst-unittest below, with the system allocator.
     unittests = False,
     deps = [
@@ -2704,7 +2859,7 @@ rust_unittest(
     },
     link_style = "static",
     resources = [":liteinst-workspace-manifests"],
-    rustc_flags = reverie_asan_feature,
+    rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2769,6 +2924,7 @@ rust_library(
     # is: its generic entry and installed-callback symbols are hidden
     # per-image contracts that a shared object cannot provide.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2778,7 +2934,7 @@ rust_library(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:syscalls",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -2800,6 +2956,7 @@ rust_library(
     # selected_backing() reads a hidden descriptor that the final image
     # defines, which a shared link of this library alone cannot resolve.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -2852,6 +3009,7 @@ _LITEINST_TEST_BINARIES = [
         # the allocator backing descriptor that the guests declaring no backing
         # lack (an undefined hidden reverie_liteinst_allocator_backing_v1).
         linker_flags = ["-Wl,--no-export-dynamic"],
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
@@ -2890,18 +3048,19 @@ _LITEINST_TEST_TREE = glob([
 ]) + [
     "Cargo.toml",
     "scripts/m1_contract.rs",
-    # In its own Buck package (reverie-signal/BUCK), so the glob above
-    # does not stage its manifest; the workspace root Cargo.toml names
-    # it as a member, and the artifact tests read every member manifest.
-    "reverie-signal/Cargo.toml",
 ]
 
-# With every workspace member's manifest (experimental/ is its own package), as
+# With every workspace member's manifest (experimental/ and reverie-signal/
+# are their own packages), as
 # the artifact tests that read the workspace through the run-time
 # CARGO_MANIFEST_DIR expect.
 buck_filegroup(
     name = "liteinst-test-tree",
-    srcs = {"experimental": "//hermetic_infra/reverie/experimental:cargo-manifests"} | {src: src for src in _LITEINST_TEST_TREE},
+    srcs = {
+        "experimental": "//hermetic_infra/reverie/experimental:cargo-manifests",
+        "reverie-signal": "//hermetic_infra/reverie/reverie-signal:cargo-manifests",
+    }
+    | {src: src for src in _LITEINST_TEST_TREE},
 )
 
 _LITEINST_BIN_EXE = {
@@ -2978,18 +3137,20 @@ _LITEINST_TESTS = [
             "--env-set=CARGO=cargo",
             "--env-set=CARGO_MANIFEST_DIR=$(location :liteinst-test-tree)/reverie-liteinst",
         ]
-        + ["--env-set={}={}".format(k, v) for k, v in _LITEINST_BIN_EXE.items()],
+        + ["--env-set={}={}".format(k, v) for k, v in _LITEINST_BIN_EXE.items()]
+        + HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
             "ovr_config//cpu:x86_64",
             "ovr_config//os:linux",
         ],
         deps = [
             "fbsource//third-party/rust:goblin",
+            "fbsource//third-party/rust:hex",
             "fbsource//third-party/rust:libc",
             "fbsource//third-party/rust:liteinst",
             "fbsource//third-party/rust:serde",
             "fbsource//third-party/rust:serde_json",
-            "fbsource//third-party/rust:sha2-010",
+            "fbsource//third-party/rust:sha2",
             "fbsource//third-party/rust:syscalls",
             "fbsource//third-party/rust:tempfile",
             "fbsource//third-party/rust:tokio",
@@ -3027,6 +3188,7 @@ rust_library(
     crate_root = "reverie-liteinst/src/lib.rs",
     # As :reverie-liteinst: selected_backing() needs the final image's link.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3060,6 +3222,7 @@ rust_library(
     crate_root = "reverie-liteinst/src/lib.rs",
     # As :reverie-liteinst: selected_backing() needs the final image's link.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3098,7 +3261,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3141,6 +3305,7 @@ rust_library(
     labels = [ci.skip_target()],
     # As :reverie-liteinst: selected_backing() needs the final image's link.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3185,7 +3350,7 @@ rust_library(
     preferred_linkage = "any",
     # Keep Cargo build.rs's static unwinder / no build-root RUNPATH policy
     # in the native output (reverie-liteinst-preload/build.rs).
-    rustc_flags = ["-lstatic:-bundle=gcc_eh"],
+    rustc_flags = ["-lstatic:-bundle=gcc_eh"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3218,6 +3383,7 @@ rust_binary(
         "-L$(location fbcode//third-party-buck/platform010/tools/gcc:lib/gcc/x86_64-redhat-linux-gnu/trunk)",
         "-lgcc_eh",
     ],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3242,7 +3408,7 @@ rust_unittest(
     crate_root = "reverie-liteinst-preload/tests/glibc_compat.rs",
     labels = run_gated_only(),
     resources = [":reverie-liteinst-glibc-compat-guest"],
-    rustc_flags = ["--env-set=CARGO_BIN_EXE_reverie-liteinst-glibc-compat-guest=$(location :reverie-liteinst-glibc-compat-guest)"],
+    rustc_flags = ["--env-set=CARGO_BIN_EXE_reverie-liteinst-glibc-compat-guest=$(location :reverie-liteinst-glibc-compat-guest)"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3276,6 +3442,7 @@ rust_binary(
     srcs = glob(["fb-only/preload-needed-strip/**/*.rs"]),
     autocargo = {"ignore_rule": True},
     crate_root = "fb-only/preload-needed-strip/main.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
     # The artifact qualifier's lib.rs is a test-only source so the
     # unit tests can include_str! it and fail if this tool's local
@@ -3337,7 +3504,7 @@ rust_library(
     preferred_linkage = "any",
     # Keep Cargo build.rs's static unwinder / no build-root RUNPATH policy
     # in the native output (reverie-liteinst-preload/build.rs).
-    rustc_flags = ["-lstatic:-bundle=gcc_eh"],
+    rustc_flags = ["-lstatic:-bundle=gcc_eh"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -3377,6 +3544,7 @@ rust_binary(
     autocargo = {"ignore_rule": True},
     crate_root = "fb-only/counter1_ptrace_smoke.rs",
     named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
     deps = [
         "fbsource//third-party/rust:clap",

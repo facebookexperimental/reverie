@@ -17,6 +17,7 @@ pub mod native_frontend;
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::future::Future;
 use std::io;
 use std::io::Read as _;
@@ -98,7 +99,7 @@ impl InitialImageStatsServer {
         let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
         let mut server = RpcServer::bind_exclusive(&endpoint, global.clone(), ())?;
         server.set_connection_admission(admission)?;
-        let issues = server.retain_connection_issues();
+        let issues = server.retain_connection_issues_with_backpressure();
         Ok((
             Self { server, issues },
             InitialImageStatsCollector { global },
@@ -130,7 +131,7 @@ impl InitialImageStatsServer {
         let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
         let mut server = RpcServer::from_prebound(listener, global.clone(), ())?;
         server.set_connection_admission(admission)?;
-        let issues = server.retain_connection_issues();
+        let issues = server.retain_connection_issues_with_backpressure();
         Ok((
             Self { server, issues },
             InitialImageStatsCollector { global },
@@ -1113,13 +1114,62 @@ enum ChildWait {
 /// Bytes of captured guest stderr a pre-connect error carries.
 const PRE_CONNECT_STDERR_LIMIT: usize = 2048;
 
+/// A guest exit before it connected to the coordinator, extracted from a
+/// launch [`Error`] with [`pre_connect_exit`]: the exit status plus the
+/// complete captured output (lossy), so callers match a named pre-connect
+/// refusal (for example exit 77) structurally instead of by message text
+/// and judge the same complete output a connected run would return.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreConnectExit {
+    /// The guest's exit status.
+    pub status: std::process::ExitStatus,
+    /// Complete captured guest stdout, lossy (empty when not captured).
+    pub stdout: String,
+    /// Complete captured guest stderr, lossy (empty when not captured).
+    pub stderr: String,
+}
+
+#[derive(Debug)]
+struct PreConnectError {
+    exit: PreConnectExit,
+    message: String,
+}
+
+impl Display for PreConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PreConnectError {}
+
+/// Extracts the typed pre-connect exit from a launch error, when the guest
+/// exited before connecting. Any other error returns `None`.
+pub fn pre_connect_exit(error: &Error) -> Option<PreConnectExit> {
+    let Error::Io(io_error) = error else {
+        return None;
+    };
+    io_error
+        .get_ref()?
+        .downcast_ref::<PreConnectError>()
+        .map(|error| error.exit.clone())
+}
+
+fn lossy_complete(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// The error for a guest that exited before connecting: the exit status
 /// always, plus the tail of captured stderr when the launch captured
 /// output, so a pre-connect refusal keeps its own diagnostic.
 fn pre_connect_error(wait: &ChildWait) -> io::Error {
-    let (status, stderr) = match wait {
-        ChildWait::Status(status) => (*status, None),
-        ChildWait::Output(output) => (output.status, Some(output.stderr.as_slice())),
+    let (status, stdout, stderr) = match wait {
+        ChildWait::Status(status) => (*status, None, None),
+        ChildWait::Output(output) => (
+            output.status,
+            Some(output.stdout.as_slice()),
+            Some(output.stderr.as_slice()),
+        ),
     };
     let mut message = format!(
         "LiteInst guest exited before connecting to the coordinator; \
@@ -1144,7 +1194,15 @@ fn pre_connect_error(wait: &ChildWait) -> io::Error {
             message.push_str(&format!("; guest stderr: {excerpt}"));
         }
     }
-    io::Error::new(io::ErrorKind::ConnectionAborted, message)
+    let exit = PreConnectExit {
+        status,
+        stdout: stdout.map(lossy_complete).unwrap_or_default(),
+        stderr: stderr.map(lossy_complete).unwrap_or_default(),
+    };
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        PreConnectError { exit, message },
+    )
 }
 
 async fn serve_rpc_until<G, F, T, B>(
@@ -1417,14 +1475,15 @@ struct PreloadStats {
 impl PreloadStats {
     /// Binds the statistics endpoint. Its server retains every connection
     /// failure, so a report that does not decode, or a connection cut short,
-    /// cannot leave the run with a partial aggregate. The transport retains at
-    /// most 64 outstanding or failed connections; past that it stops serving,
-    /// and the run fails.
+    /// cannot leave the run with a partial aggregate. The transport
+    /// dispatches at most 64 retained-issue connections at once and waits
+    /// for a free slot past that, so a burst of reports cannot stop serving;
+    /// a retained failure still refuses the run's statistics below.
     fn bind(socket: &Path) -> io::Result<(Self, RpcServer<crate::stats::LiteinstStatsGlobal>)> {
         let global = Arc::new(crate::stats::LiteinstStatsGlobal::default());
         let mut server = RpcServer::bind(socket, global.clone(), ())
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let issues = server.retain_connection_issues();
+        let issues = server.retain_connection_issues_with_backpressure();
         Ok((Self { global, issues }, server))
     }
 
@@ -1941,6 +2000,51 @@ mod tests {
         assert!(!message.contains("last"), "{message}");
     }
 
+    #[test]
+    fn pre_connect_error_carries_typed_exit_status() {
+        fn exited(code: i32) -> std::process::ExitStatus {
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+        let wait = ChildWait::Output(Output {
+            status: exited(77),
+            stdout: b"pkey hardware unmeasured: OSPKE unavailable\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        let error: Error = pre_connect_error(&wait).into();
+        let exit = pre_connect_exit(&error).expect("typed pre-connect exit");
+        assert_eq!(exit.status.code(), Some(77));
+        assert!(exit.stdout.contains("OSPKE unavailable"), "{exit:?}");
+        assert!(exit.stderr.is_empty(), "{exit:?}");
+
+        // Output past the message excerpt limit is carried whole in the
+        // typed exit, prefix included, so no caller judges a truncated tail.
+        let mut long_stdout = b"unexpected extra row\n".to_vec();
+        long_stdout.extend(std::iter::repeat_n(b'x', PRE_CONNECT_STDERR_LIMIT));
+        long_stdout.extend_from_slice(b"\npkey hardware unmeasured: OSPKE unavailable\n");
+        let long_len = long_stdout.len();
+        let long_wait = ChildWait::Output(Output {
+            status: exited(77),
+            stdout: long_stdout,
+            stderr: Vec::new(),
+        });
+        let long_error: Error = pre_connect_error(&long_wait).into();
+        let long_exit = pre_connect_exit(&long_error).expect("typed long exit");
+        assert_eq!(long_exit.stdout.len(), long_len, "{long_exit:?}");
+        assert!(
+            long_exit.stdout.starts_with("unexpected extra row\n"),
+            "{long_exit:?}"
+        );
+
+        // A different exit stays distinct, and unrelated errors carry none.
+        let other: Error = pre_connect_error(&ChildWait::Status(exited(101))).into();
+        assert_eq!(
+            pre_connect_exit(&other).map(|exit| exit.status.code()),
+            Some(Some(101))
+        );
+        let unrelated: Error = io::Error::other("unrelated").into();
+        assert_eq!(pre_connect_exit(&unrelated), None);
+    }
+
     #[derive(Default)]
     struct MultiClientGlobal {
         total: AtomicU64,
@@ -2277,6 +2381,182 @@ mod tests {
             error.to_string().contains("statistics are incomplete"),
             "{error}"
         );
+    }
+
+    /// More processes report at exit than the transport dispatches at
+    /// once (64 retained-issue slots): every report must still land.
+    /// The harness opens all 128 connections before any report is
+    /// sent, so the burst does not depend on host load. With the old
+    /// stop-on-full reservation the 65th accept ended serving and
+    /// this failed by name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn more_than_sixty_four_simultaneous_stats_reporters_all_land() {
+        use reverie_rpc_transport::codec::DEFAULT_MAX_FRAME_LEN;
+        use reverie_rpc_transport::codec::read_message;
+        use reverie_rpc_transport::codec::write_message;
+
+        use crate::stats::InheritedEntries;
+        use crate::stats::LiteinstDispatchPath;
+
+        const REPORTERS: i32 = 128;
+        let directory = short_socket_tempdir();
+        let stats_socket = directory.path().join("stats.sock");
+        let (stats, stats_server) = PreloadStats::bind(&stats_socket).unwrap();
+        let stats_monitor = stats_server.connection_monitor();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(stats_server.serve_until(async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        // All connections opened before any report is sent.
+        let mut streams = Vec::with_capacity(REPORTERS as usize);
+        for _ in 0..REPORTERS {
+            streams.push(
+                tokio::net::UnixStream::connect(&stats_socket)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut reporters = tokio::task::JoinSet::new();
+        for (index, mut stream) in streams.into_iter().enumerate() {
+            reporters.spawn(async move {
+                read_message(&mut stream, DEFAULT_MAX_FRAME_LEN)
+                    .await
+                    .unwrap();
+                let request =
+                    reverie_rpc_transport::codec::encode(&reverie_rpc_transport::RequestEnvelope {
+                        from: Tid::from_raw(20_000 + index as i32),
+                        request: crate::stats::LiteinstProcessStats {
+                            paths: reverie::CounterSnapshot::new([(
+                                LiteinstDispatchPath::InGuestSigsys,
+                                1,
+                            )]),
+                            sites: Vec::new(),
+                            inherited: InheritedEntries::default(),
+                            refused_creations:
+                                crate::guest::protect::RefusedProcessCreations::default(),
+                        },
+                    })
+                    .unwrap();
+                write_message(&mut stream, &request).await.unwrap();
+                let response = read_message(&mut stream, DEFAULT_MAX_FRAME_LEN)
+                    .await
+                    .unwrap();
+                reverie_rpc_transport::codec::decode::<()>(&response).unwrap();
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(reporter) = reporters.join_next().await {
+                reporter.unwrap();
+            }
+        })
+        .await
+        .expect("simultaneous statistics reporters did not all complete");
+        assert!(
+            !serving.is_finished(),
+            "statistics server stopped under a simultaneous report burst"
+        );
+
+        // Every reporter has read its reply, but the server's task for
+        // its connection can still be counted until it reads the
+        // reporter's close. As the launcher's drain does before it stops
+        // the statistics server, wait for idle first: shutdown records a
+        // connection still counted as incomplete statistics.
+        tokio::time::timeout(Duration::from_secs(2), stats_monitor.wait_for_idle())
+            .await
+            .expect("statistics connections stayed open after every reply");
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let source = stats
+            .into_source()
+            .await
+            .expect("every simultaneous report must land in the aggregate");
+        assert_eq!(source.snapshot().process_reports(), REPORTERS as u64);
+    }
+
+    /// A statistics reporter still live after the root's completion
+    /// (its process outlived the root's wait and has not reported) is
+    /// refused by name as incomplete statistics, through the real
+    /// serve/drain/shutdown path: the drain times out, shutdown
+    /// records the named outcome, and the source refuses on it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_reporter_after_root_completion_is_refused_as_incomplete() {
+        let directory = short_socket_tempdir();
+        let socket = directory.path().join("coordinator.sock");
+        let server = RpcServer::bind(&socket, Arc::new(MultiClientGlobal::default()), 41).unwrap();
+        let stats_socket = directory.path().join("stats.sock");
+        let (stats, stats_server) = PreloadStats::bind(&stats_socket).unwrap();
+        let stats_monitor = stats_server.connection_monitor();
+        let connection_monitors = vec![server.connection_monitor(), stats_monitor.clone()];
+
+        // Serving runs concurrently so the reporter can be accepted;
+        // the root completes only once it is counted live.
+        let (complete_tx, complete_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_rpc_until_with_timeout(
+            server,
+            Some(stats_server),
+            connection_monitors,
+            async move {
+                complete_rx
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))
+            },
+            std::future::pending(),
+            Duration::from_millis(300),
+        ));
+
+        // The reporter connects and holds its connection without ever
+        // sending its report.
+        let reporter = tokio::spawn(async move {
+            let _client =
+                reverie_rpc_transport::RpcClient::<crate::stats::LiteinstStatsGlobal>::connect(
+                    &stats_socket,
+                    Tid::from_raw(606),
+                )
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stats_monitor.active_connections() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the late reporter was not accepted");
+
+        // The root completes while the reporter is still live; the
+        // drain cannot prove completeness, so it times out and the
+        // bounded shutdown records the named incomplete outcome.
+        complete_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the bounded drain and shutdown hung")
+            .unwrap();
+        let drain_error = result.expect_err("the bounded drain must refuse by name");
+        assert_eq!(drain_error.kind(), io::ErrorKind::TimedOut, "{drain_error}");
+        assert_eq!(
+            drain_error.to_string(),
+            "LiteInst coordinator retained 1 active RPC connection(s) for 300ms after guest exit",
+            "{drain_error}"
+        );
+
+        let error = stats
+            .into_source()
+            .await
+            .expect_err("incomplete statistics must refuse the source");
+        assert!(
+            error
+                .to_string()
+                .contains("statistics incomplete: reporter(s) unaccepted at shutdown"),
+            "{error}"
+        );
+        reporter.abort();
+        let _ = reporter.await;
     }
 
     #[tokio::test(flavor = "current_thread")]

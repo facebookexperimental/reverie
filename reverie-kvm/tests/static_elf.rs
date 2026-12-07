@@ -24110,7 +24110,12 @@ fn shared_file_publications_kick_running_and_new_vcpus_as_natively() {
     // hosts. Its passes on an AMD EPYC 9D85 read 6.14-8.61 CPU-s, the most
     // at load average about 359. 1.5 x 11 rounds up to 17, and the wall
     // backstop stays 8x: 136.
-    if !leader_self_exec_bounded_capped(TEST, 17, 136) {
+    // Re-based again 2026-11-29, the final per-SKU reading over every
+    // uncensored pass and censored floor CI kept (393 passes across the
+    // four bounded cases): the worst pass is 14.22 CPU-s (user 11.77, sys
+    // 2.45), wall 15.8 s, on the 8321HC hosts, above the 11.50 floor.
+    // 1.5 x 14.22 rounds up to 22, and the wall backstop stays 8x: 176.
+    if !leader_self_exec_bounded_capped(TEST, 22, 176) {
         return;
     }
     let directory = TestDirectory::new();
@@ -24196,7 +24201,11 @@ fn shared_file_threads_that_exited_stop_counting_in_the_guests_order() {
     // internal CI's Xeon Gold 6450C hosts it passed at 16.38 CPU-s (user
     // 15.00, sys 1.38), wall 50.0 s. 1.5 x 16.38 rounds up to 25, and the
     // wall backstop stays 8x: 200.
-    if !leader_self_exec_bounded_capped(TEST, 25, 200) {
+    // Re-based again 2026-11-29, the final per-SKU reading over the same
+    // kept set: the worst pass is 24.81 CPU-s (user 21.87, sys 2.94),
+    // wall 36.3 s, on the 8321HC hosts, at 24.81 of the 25 cap above.
+    // 1.5 x 24.81 rounds up to 38, and the wall backstop stays 8x: 304.
+    if !leader_self_exec_bounded_capped(TEST, 38, 304) {
         return;
     }
     let directory = TestDirectory::new();
@@ -24493,7 +24502,14 @@ fn vfork_children_share_private_memory_with_their_parent_like_native() {
     // 359, and at its cap on the internal CI's Xeon Platinum 8321HC hosts.
     // Its passes there read 4.12-5.00 CPU-s. 1.5 x 6.31 rounds up to 10, and
     // the wall backstop stays 8x: 80.
-    if !leader_self_exec_bounded_capped(TEST, 10, 80) {
+    // Re-based again 2026-11-29, the final per-SKU reading over the same
+    // kept set, over a censored floor: it died at 10.47 of the 10 CPU-s
+    // cap above (user 8.39, sys 2.07), wall 14.6 s, on the 8321HC hosts,
+    // above every pass (the most is 8.64). The floor is a lower bound on
+    // need, not a measured need, so a censored basis takes 2x, not the
+    // measured-pass 1.5x: 2 x 10.47 rounds up to 21, and the wall
+    // backstop stays 8x: 168.
+    if !leader_self_exec_bounded_capped(TEST, 21, 168) {
         return;
     }
     let directory = TestDirectory::new();
@@ -24765,7 +24781,11 @@ fn a_vfork_child_clears_its_clear_child_tid_word_in_its_parent_like_native() {
     // internal CI's Xeon Gold 6450C hosts it passed at 5.78 of its 6 CPU-s
     // (user 5.03, sys 0.75), wall 11.3 s. 1.5 x 5.78 rounds up to 9, and
     // the wall backstop stays 8x: 72.
-    if !leader_self_exec_bounded_capped(TEST, 9, 72) {
+    // Re-based again 2026-11-29, the final per-SKU reading over the same
+    // kept set: the worst pass is 8.16 CPU-s (user 7.33, sys 0.84), wall
+    // 18.0 s, on the 8321HC hosts, under the 9 cap above. 1.5 x 8.16
+    // rounds up to 13, and the wall backstop stays 8x: 104.
+    if !leader_self_exec_bounded_capped(TEST, 13, 104) {
         return;
     }
     for (ending, expected) in [

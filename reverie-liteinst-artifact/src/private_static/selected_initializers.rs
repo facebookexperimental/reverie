@@ -84,6 +84,20 @@ const HANDOFF_MAX_BYTES_SOURCE_SHA: &str =
 // and alias check still runs.
 const HANDOFF_ENTRY_PREDICATE_SOURCE_SHA: &str =
     "97dc6312ea6916c4e506151e4a79870d4917f58ee3e06b008d38576b5cf3a2df";
+// reverie-loader/src/handoff.rs after D135850841 ("Fix collapsible_if,
+// needless_nonzero_get, rustfmt"). The only change from the
+// HANDOFF_ENTRY_PREDICATE source anywhere in the file is
+// Records::len dividing by the NonZeroUsize field directly
+// instead of through .get() (handoff.rs:260-262), the same
+// value Records::new already checked nonzero. No item, impl
+// order, signature or other body moves, so every consumer
+// selects the symbol it selects for 97dc6312 and accepts it
+// exactly there; Records::field reaches len only through that
+// same division. Every emitted-byte, relocation and alias
+// check still runs, and a moved emitted byte is a stop, not
+// a new expected value.
+const HANDOFF_LEN_DIV_SOURCE_SHA: &str =
+    "39dbd7667b7b42a4939f070aa12bb0b6473f19e777eaac91a1bc0c1bc01fe501";
 
 /// Test seam (see private_static::factory_source_self_check): the reviewed
 /// Reverie source identities the producer's providers enforce, each checked by
@@ -954,7 +968,7 @@ const DETCORE: MappedConsumerSource = MappedConsumerSource {
         reverie_gitlink_relative: "reverie",
     },
     package_name: "detcore-liteinst",
-    package_version: "0.5.7",
+    package_version: "0.5.8",
     lib_target: "detcore_liteinst",
     manifest_relative: "detcore-liteinst/Cargo.toml",
     lib_rs_relative: "detcore-liteinst/src/lib.rs",
@@ -2657,6 +2671,7 @@ mod tests {
             HANDOFF_ROUTE_RULE_SOURCE_SHA,
             HANDOFF_MAX_BYTES_SOURCE_SHA,
             HANDOFF_ENTRY_PREDICATE_SOURCE_SHA,
+            HANDOFF_LEN_DIV_SOURCE_SHA,
         ] {
             for (name, select) in consumers {
                 assert_eq!(select(new), select(BOOTSTRAP_COHORT), "{name}");
@@ -3021,7 +3036,7 @@ mod tests {
             ]
         );
         assert_eq!(detcore.package_name, "detcore-liteinst");
-        assert_eq!(detcore.package_version, "0.5.7");
+        assert_eq!(detcore.package_version, "0.5.8");
         assert_eq!(detcore.lib_target, "detcore_liteinst");
         assert_eq!(detcore.manifest_relative, "detcore-liteinst/Cargo.toml");
         assert_eq!(detcore.lib_rs_relative, "detcore-liteinst/src/lib.rs");
@@ -3045,7 +3060,7 @@ mod tests {
         // against, not a re-derivation of its format.
         assert_eq!(
             super::super::leaf_package_id(Path::new("/ws"), detcore).unwrap(),
-            "path+file:///ws/detcore-liteinst#0.5.7"
+            "path+file:///ws/detcore-liteinst#0.5.8"
         );
         // The pre-0.5.5 Detcore leaf id is not what production builds.
         assert_ne!(

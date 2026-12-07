@@ -1837,9 +1837,8 @@ impl StartupSocket {
                 (*header).cmsg_type = libc::SCM_RIGHTS;
                 (*header).cmsg_len = startup_abi_len(length)?;
                 let data = libc::CMSG_DATA(header).cast::<i32>();
-                for index in 0..fds.len {
-                    data.add(index)
-                        .write(fds.values[index].as_ref().unwrap().as_raw_fd());
+                for (index, fd) in fds.values.iter().take(fds.len).enumerate() {
+                    data.add(index).write(fd.as_ref().unwrap().as_raw_fd());
                 }
             }
         }

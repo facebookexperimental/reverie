@@ -1491,7 +1491,7 @@ pub(crate) fn record_capacity_body_dropped_for_test(tid: Pid, status: Option<Exi
 #[cfg(test)]
 pub(crate) fn record_fatal_task_for_test(task: &Arc<FatalTaskStop>) {
     tests::fatal_capacity_tests::record_registered(task);
-    tests::fatal_parent_kill_tests::record_registered(task);
+    tests::record_kill_spin_task(task);
     FATAL_REAP_OBSERVATIONS.with(|slot| {
         if let Some(observations) = slot.borrow_mut().as_mut() {
             observations.push(Arc::clone(task));
@@ -4241,6 +4241,14 @@ fn seccomp_filter(
     Ok(filter)
 }
 
+/// [`TracerBuilder::spawn`] refuses, on aarch64, a gdbserver beside a Tool
+/// that observes sigreturns: the gdbserver's signal-state handling
+/// (`GlobalState::gdb_traces_signal_state`) runs on x86_64 only, so the pair
+/// would run untested there.
+#[derive(Debug, thiserror::Error)]
+#[error("a gdbserver beside a sigreturn-observing Tool is refused on aarch64")]
+pub struct GdbserverSigreturnObserverRefusal;
+
 /// Specifies *how* the GDB server should listen for incoming connections.
 pub enum GdbConnection {
     /// The server shall bind to and listen on the given socket address.
@@ -4443,7 +4451,9 @@ impl<T: Tool + 'static> TracerBuilder<T> {
     /// Fails without starting the guest if an injected-syscall trap is
     /// configured on an architecture other than x86_64: the trap's ABI is
     /// x86_64's (`injected_syscall_trap`), nothing else handles it, and the
-    /// guest's traps would otherwise run as ordinary signals.
+    /// guest's traps would otherwise run as ordinary signals. Also fails
+    /// without starting the guest on aarch64 if a gdbserver is set beside a
+    /// Tool that observes sigreturns ([`GdbserverSigreturnObserverRefusal`]).
     pub async fn spawn(self) -> Result<Tracer<T::GlobalState>, Error> {
         #[cfg(not(target_arch = "x86_64"))]
         if self.injected_syscall_trap.is_some() {
@@ -4458,6 +4468,10 @@ impl<T: Tool + 'static> TracerBuilder<T> {
         let backend_stats = PtraceBackendStatsSource::from_request(self.backend_stats_request);
         let mut command = self.command;
         let config = self.config.unwrap_or_default();
+        #[cfg(target_arch = "aarch64")]
+        if self.gdbserver.is_some() && T::observes_sigreturns(&config) {
+            return Err(anyhow::Error::new(GdbserverSigreturnObserverRefusal).into());
+        }
         let ordinary_completion_supported = self.injected_syscall_trap.is_none();
 
         // Because this ptrace backend is CENTRALIZED, it can keep all the
@@ -4506,12 +4520,13 @@ impl<T: Tool + 'static> TracerBuilder<T> {
             });
         }
 
-        // As `GlobalState::reports_sigreturns`: x86-64 only, and not while a
-        // gdbserver is attached.
+        // As `GlobalState::reports_sigreturns`: the Tool's term on x86-64 and
+        // aarch64, and on x86-64 also while a gdbserver is attached.
         command.seccomp(seccomp_filter(
             &events,
-            cfg!(target_arch = "x86_64")
-                && (T::observes_sigreturns(&config) || self.gdbserver.is_some()),
+            ((cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
+                && T::observes_sigreturns(&config))
+                || (cfg!(target_arch = "x86_64") && self.gdbserver.is_some()),
             cfg!(target_arch = "x86_64") && self.gdbserver.is_some(),
         )?);
 
@@ -4792,24 +4807,10 @@ where
 
     let seccomp_filter = seccomp_filter(
         &events,
-        cfg!(target_arch = "x86_64") && L::observes_sigreturns(&config),
+        (cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
+            && L::observes_sigreturns(&config),
         false,
     )?;
-
-    // While the pipes are made, no transient open of another thread may be
-    // in flight: its descriptor would take a number from the pipes' budget.
-    // Only the two pipe calls, each retried at most once after a bounded
-    // spin (`Launch::allocate`), run under the guard, which allocate nothing
-    // and take no lock; it ends before `fork`, which runs the process's
-    // `pthread_atfork` handlers (`launch_window`). Any error is built after
-    // the guard ends.
-    let launch = crate::launch_window::Launch::begin();
-    let errno = |err: nix::Error| err as i32;
-    let pipes = launch
-        .allocate(unistd::pipe, errno)
-        .and_then(|output| Ok((output, launch.allocate(unistd::pipe, errno)?)));
-    drop(launch);
-    let ((read1, write1), (read2, write2)) = pipes.map_err(from_nix_error)?;
 
     // Disable io redirection just before forking. We want the child process to
     // be able to call `println!()` and have that output go to stdout.
@@ -4818,10 +4819,41 @@ where
     #[cfg(feature = "nightly")]
     let output_capture = std::io::set_output_capture(None);
 
+    // From the first pipe until `fork` returns in the parent, no transient
+    // open of another thread may be in flight: its descriptor would take a
+    // number from the pipes' budget, or be copied into the child, which keeps
+    // a descriptor numbered 256 or above for its whole run. The guard covers
+    // the two pipe calls, each retried at most once after a bounded spin
+    // (`Launch::allocate`), and `fork` with the process's `pthread_atfork`
+    // handlers (`launch_window` says why that cannot deadlock). Each arm below
+    // ends it first, and any error is built after it ends.
+    let launch = crate::launch_window::Launch::begin();
+    let errno = |err: nix::Error| err as i32;
+    let pipes = launch
+        .allocate(unistd::pipe, errno)
+        .and_then(|output| Ok((output, launch.allocate(unistd::pipe, errno)?)));
+    let ((read1, write1), (read2, write2)) = match pipes {
+        Ok(pipes) => pipes,
+        Err(err) => {
+            drop(launch);
+            #[cfg(feature = "nightly")]
+            std::io::set_output_capture(output_capture);
+            return Err(from_nix_error(err).into());
+        }
+    };
+
     // Warning: fork is wildely unsafe in Rust because of runtime issues (printing,
     // panicking, etc).  We make a best-effort attempt to solve some of these issues.
-    match unsafe { unistd::fork() }.expect("unistd::fork failed") {
-        ForkResult::Child => {
+    match unsafe { unistd::fork() } {
+        Err(err) => {
+            drop(launch);
+            panic!("unistd::fork failed: {err:?}");
+        }
+        Ok(ForkResult::Child) => {
+            // The fork's child handler (`launch_window`) has already ended the
+            // launch here, so dropping this copy of the guard releases nothing.
+            // It is dropped before the guest function, which may launch.
+            drop(launch);
             // Nothing here may return or unwind into the caller: it runs on a
             // copy of the parent, whose other threads the child does not have.
             if let Err((step, errno)) = set_up_forked_guest(
@@ -4845,7 +4877,10 @@ where
                 }
             };
         }
-        ForkResult::Parent { child } => {
+        Ok(ForkResult::Parent { child }) => {
+            // The child has its copy of the descriptor table: the launch ends
+            // before anything here allocates, logs or waits.
+            drop(launch);
             #[cfg(feature = "nightly")]
             std::io::set_output_capture(output_capture);
 
@@ -4951,6 +4986,7 @@ mod tests {
     include!("tracer/legacy_group_stop_tests.rs");
     include!("tracer/fatal_callback_tests.rs");
     include!("tracer/fatal_vfork_tests.rs");
+    include!("tracer/kill_spin.rs");
     include!("tracer/fatal_parent_kill_tests.rs");
     include!("tracer/fatal_callback_owner_tests.rs");
     include!("tracer/fatal_quarantine_tests.rs");

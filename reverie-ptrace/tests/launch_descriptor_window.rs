@@ -19,6 +19,13 @@
 //! the no-exec guest does not close. Without mutual exclusion between the two:
 //!
 //! - F-1: B's guest inherits the status descriptor and keeps it for its run.
+//!   F-1 asserts this after an exec, as a real guest program would see it:
+//!   B's forked guest execs a shell that compares the descriptor's target.
+//!   The fork copy itself necessarily still holds close-on-exec descriptors
+//!   (no exec has happened yet), and a transient open that begins after B's
+//!   launch guard ends can still be open at the `fork`
+//!   (`launch_window`'s documented fork limit, #927); because the status
+//!   descriptor is close-on-exec, neither reaches an exec'd program.
 //! - F-2: under a soft `RLIMIT_NOFILE` that fits exactly the launch's four pipe
 //!   descriptors, the status descriptor takes one of their numbers and the
 //!   launch fails with EMFILE.
@@ -43,25 +50,28 @@
 //! the startup wait.
 //!
 //! A fourth test covers `pthread_atfork` handlers around a
-//! `spawn_fn_with_config` launch, which forks through libc. Its prepare
-//! handler waits for another tracer's transient open, so the launch must not
-//! hold the lock across `fork`, or that open waits for the launch. As above,
-//! a lock held there would now delay the open by `OPEN_WAIT_LIMIT` rather
-//! than make the handler time out, so the test does not establish where the
-//! lock is released; the source releases it before `fork`. The
-//! descriptors the handlers make on purpose, a replacement for one the launch
-//! inherits (prepare) and a new eventfd (child), must reach the guest; the
-//! eventfd's number must be free before the launch, and the guest also checks
-//! a flag that only the child handler sets, in the child. That
-//! transient open itself, begun after the launch's guard ended, still reaches
-//! the guest, as before the lock
-//! (<https://github.com/rrnewton/reverie/issues/927>); the test does not
-//! check it.
+//! `spawn_fn_with_config` launch, which forks through libc and holds the lock
+//! across `fork` (the sixth test). Its prepare handler waits for another
+//! tracer's transient open, which waits for the launch for `OPEN_WAIT_LIMIT`
+//! and then proceeds, so the handler is delayed by the limit, not deadlocked.
+//! The descriptors the handlers make on purpose, a replacement for one the
+//! launch inherits (prepare) and a new eventfd (child), must reach the guest;
+//! the eventfd's number must be free before the launch, and the guest also
+//! checks a flag that only the child handler sets, in the child. That
+//! transient open itself, which proceeded after the limit while the launch
+//! held the lock, still reaches the guest, as every open of another thread
+//! could before the lock (<https://github.com/facebookexperimental/reverie/issues/186>);
+//! the test does not check it.
 //!
 //! A fifth test counts the allocator calls a thread makes while it holds the
 //! launch lock, through this binary's global allocator, and requires none: an
 //! allocator can hold its own lock, or wait for a transient open, while
 //! another thread waits for the launch to end.
+//!
+//! A sixth test checks how long a `spawn_fn_with_config` launch holds the
+//! lock: across libc's `fork`, as its `pthread_atfork` prepare and parent
+//! handlers see on the launching thread, and no longer once the launch has
+//! returned. Its guest checks that its own copy of the lock holds no launch.
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
@@ -99,6 +109,16 @@ const WAIT_CONFIRM: Duration = Duration::from_millis(100);
 
 /// Exit code of B's guest when it finds A's status descriptor open.
 const INHERITED: i32 = 73;
+
+/// Exit code of B's guest when its post-exec check could not be set up (no
+/// held descriptor recorded, or the exec itself failed). Distinct from
+/// `INHERITED`, so a setup failure cannot read as a leak or as clean.
+const EXEC_SETUP_FAILED: i32 = 74;
+
+/// Status opens seen by the interposer since the running test reset it,
+/// held or not: a second open after the held one is the usual suspect when
+/// a descriptor with the held one's number reaches a launch.
+static STATUS_OPENS: AtomicUsize = AtomicUsize::new(0);
 
 /// The tests share the process's descriptor table and limits.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -170,11 +190,11 @@ pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: libc::m
     // SAFETY: the caller's arguments, passed through.
     let fd = unsafe { real_open64(path, flags, mode) };
     // SAFETY: `path` is the caller's C string.
-    if fd >= 0
-        && unsafe { CStr::from_ptr(path) } == STATUS_PATH
-        && HOLD_NEXT_STATUS_OPEN.swap(false, Ordering::SeqCst)
-    {
-        hold(fd);
+    if fd >= 0 && unsafe { CStr::from_ptr(path) } == STATUS_PATH {
+        STATUS_OPENS.fetch_add(1, Ordering::SeqCst);
+        if HOLD_NEXT_STATUS_OPEN.swap(false, Ordering::SeqCst) {
+            hold(fd);
+        }
     }
     fd
 }
@@ -340,15 +360,51 @@ fn take_a_signal() {
     }
 }
 
-/// Guest of tracer B for F-1: exits `INHERITED` if A's status descriptor is
-/// open in it. The guest is a fork of this process, so it reads the held
-/// descriptor's number and target from the copied statics.
-fn check_not_inherited() {
-    if held_fd_open() {
+/// Guest of tracer B for F-1: execs a shell that exits `INHERITED` if A's
+/// status descriptor is still open in it after the exec, as a real guest
+/// program would find it. The fork copy before the exec necessarily still
+/// holds close-on-exec descriptors, so the check reads the descriptor's
+/// target in the exec'd shell instead of here. The held descriptor's number
+/// and target come from the copied statics. An exec that cannot be set up
+/// exits `EXEC_SETUP_FAILED`, never 0.
+fn check_not_inherited_after_exec() {
+    let fd = HELD_FD.load(Ordering::SeqCst);
+    let target = HELD_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(target) = target else {
         // SAFETY: ends the guest without running the test process's exit
         // handlers.
-        unsafe { libc::_exit(INHERITED) };
+        unsafe { libc::_exit(EXEC_SETUP_FAILED) };
+    };
+    if fd < 0 {
+        // SAFETY: as above.
+        unsafe { libc::_exit(EXEC_SETUP_FAILED) };
     }
+    let script = std::ffi::CString::new(format!(
+        "command -v readlink >/dev/null 2>&1 || exit {EXEC_SETUP_FAILED}; \
+         t=$(readlink /proc/self/fd/\"$1\" 2>/dev/null); \
+         [ -n \"$t\" ] && [ \"$t\" = \"$2\" ] && exit {INHERITED}; exit 0"
+    ))
+    .expect("the probe script has no NUL");
+    let fd_arg = std::ffi::CString::new(fd.to_string()).expect("a descriptor number has no NUL");
+    let sh = c"/bin/sh";
+    let dash_c = c"-c";
+    let argv: [*const c_char; 7] = [
+        sh.as_ptr(),
+        dash_c.as_ptr(),
+        script.as_ptr(),
+        sh.as_ptr(),
+        fd_arg.as_ptr(),
+        target.as_ptr(),
+        std::ptr::null(),
+    ];
+    // SAFETY: every argument is a valid C string that outlives the call, and
+    // the array is NUL-terminated. On success this does not return.
+    unsafe { libc::execv(sh.as_ptr(), argv.as_ptr()) };
+    // SAFETY: the exec failed; end the guest as above.
+    unsafe { libc::_exit(EXEC_SETUP_FAILED) };
 }
 
 /// Mangled-name fragment of the launch lock's futex word,
@@ -479,6 +535,7 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
     HELD_FD.store(-1, Ordering::SeqCst);
     *HELD_TARGET.lock().unwrap() = None;
     RELEASED.store(false, Ordering::SeqCst);
+    STATUS_OPENS.store(0, Ordering::SeqCst);
     FIRST_PIPE.store(PIPE_NOT_YET, Ordering::SeqCst);
     HOLD_NEXT_STATUS_OPEN.store(true, Ordering::SeqCst);
 
@@ -551,11 +608,12 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
     };
     eprintln!(
         "launch_descriptor_window: A held descriptor {} ({:?}), released {:?} after B \
-         entered its launch: {release:?} (launch lock at {:x?})",
+         entered its launch: {release:?} (launch lock at {:x?}, status opens so far {})",
         HELD_FD.load(Ordering::SeqCst),
         HELD_TARGET.lock().unwrap().as_deref().unwrap_or_default(),
         entered.elapsed(),
         launch_lock_address(),
+        STATUS_OPENS.load(Ordering::SeqCst),
     );
     RELEASED.store(true, Ordering::SeqCst);
     {
@@ -566,6 +624,12 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
 
     let launch = tracer_b.join().unwrap();
     let a = tracer_a.join().unwrap();
+    // Counted again after both joins: a post-release second open crossing
+    // the launch shows here, where the release-time count cannot.
+    eprintln!(
+        "launch_descriptor_window: status opens now that A and B have joined: {}",
+        STATUS_OPENS.load(Ordering::SeqCst)
+    );
     assert_eq!(a.map(|(status, ())| status).unwrap(), ExitStatus::Exited(0));
     Outcome {
         launch,
@@ -574,16 +638,63 @@ fn launch_during_status_read(guest: fn(), tighten_nofile: bool) -> Outcome {
     }
 }
 
-/// F-1: B's guest must not inherit A's transient descriptor.
+/// F-1: B's guest must not inherit A's transient descriptor across its
+/// exec. The fork copy before the exec still holds it (close-on-exec has
+/// not run yet); the exec'd program must not.
 #[test]
 fn a_launch_does_not_inherit_another_threads_transient_descriptor() {
-    let outcome = launch_during_status_read(check_not_inherited, false);
+    let outcome = launch_during_status_read(check_not_inherited_after_exec, false);
     assert_eq!(
         outcome.launch,
         Ok(ExitStatus::Exited(0)),
-        "B's guest exited {INHERITED} if it inherited A's status descriptor"
+        "B's guest exited {INHERITED} if A's status descriptor survived its exec, \
+         {EXEC_SETUP_FAILED} if the exec check could not be set up"
     );
     outcome.assert_launch_waited();
+}
+
+/// The post-exec check itself: a descriptor planted without close-on-exec,
+/// held open by this thread across B's launch, MUST be seen by the exec'd
+/// guest. If the check could not fail, this fails.
+#[test]
+fn an_exec_guest_sees_a_planted_non_cloexec_descriptor() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A prior test that panicked before its held open would otherwise leave
+    // the hold flag set in and let interposition overwrite HELD_FD/target
+    // mid-control.
+    HOLD_NEXT_STATUS_OPEN.store(false, Ordering::SeqCst);
+    STATUS_OPENS.store(0, Ordering::SeqCst);
+    let _filled = LowDescriptorsFilled::new();
+    // SAFETY: `STATUS_PATH` is a valid C string.
+    let planted = unsafe { libc::open(STATUS_PATH.as_ptr(), libc::O_RDONLY) };
+    assert!(
+        planted >= 256,
+        "planted descriptor {planted} must be >= 256"
+    );
+    HELD_FD.store(planted, Ordering::SeqCst);
+    *HELD_TARGET.lock().unwrap() =
+        Some(fd_target(planted).expect("planted descriptor has no target"));
+    let launch = run_tokio_test(async {
+        let launched =
+            spawn_fn_with_config::<(), _>(check_not_inherited_after_exec, (), false).await;
+        match launched {
+            Ok(tracer) => tracer
+                .wait()
+                .await
+                .map(|(status, ())| status)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    // SAFETY: `planted` was opened above and is still open.
+    unsafe { libc::close(planted) };
+    HELD_FD.store(-1, Ordering::SeqCst);
+    *HELD_TARGET.lock().unwrap() = None;
+    assert_eq!(
+        launch,
+        Ok(ExitStatus::Exited(INHERITED)),
+        "the exec'd guest must report a planted non-close-on-exec descriptor"
+    );
 }
 
 /// F-2: B's launch must not lose a pipe descriptor to A's transient one.
@@ -883,7 +994,7 @@ fn check_atfork_descriptors_kept() {
 /// for another tracer's transient open without a deadlock, and the descriptors
 /// its prepare and child handlers make reach the guest.
 #[test]
-fn a_forked_launch_runs_atfork_handlers_outside_the_lock_and_keeps_their_descriptors() {
+fn a_forked_launch_runs_atfork_handlers_without_deadlock_and_keeps_their_descriptors() {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
         // SAFETY: registers handlers that do nothing off B's thread and B's
@@ -1065,5 +1176,117 @@ fn a_launch_makes_no_allocator_call_while_it_holds_the_lock() {
     assert_eq!(
         under_launch, 0,
         "a launching thread called the allocator {under_launch} times while it held the lock"
+    );
+}
+
+/// How many times the sixth test's `pthread_atfork` prepare handler ran on its
+/// launching thread, and whether the launch lock was held each time.
+static PREPARES_SEEN: AtomicUsize = AtomicUsize::new(0);
+static PREPARES_HELD: AtomicUsize = AtomicUsize::new(0);
+/// The same for its parent handler.
+static PARENTS_SEEN: AtomicUsize = AtomicUsize::new(0);
+static PARENTS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Exit status of the sixth test's guest if its copy of the lock holds a
+/// launch.
+const LAUNCH_HELD_IN_CHILD: i32 = 78;
+
+thread_local! {
+    /// Set on the sixth test's launching thread while it launches.
+    static OBSERVE_FORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts one handler call on the sixth test's launching thread, and whether
+/// that thread held the launch lock. Allocation-free.
+fn note_fork_handler(seen: &AtomicUsize, held: &AtomicUsize) {
+    if OBSERVE_FORK.try_with(|o| o.get()).unwrap_or(false) {
+        seen.fetch_add(1, Ordering::SeqCst);
+        if reverie::process::launch_window::held_by_this_thread() {
+            held.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// `pthread_atfork` prepare handler for the sixth test.
+extern "C" fn note_lock_at_prepare() {
+    note_fork_handler(&PREPARES_SEEN, &PREPARES_HELD);
+}
+
+/// `pthread_atfork` parent handler for the sixth test.
+extern "C" fn note_lock_at_parent() {
+    note_fork_handler(&PARENTS_SEEN, &PARENTS_HELD);
+}
+
+/// The sixth test's guest: after the fork's child handler, its copy of the
+/// lock holds no launch, of its own thread or any other.
+fn check_no_launch_in_child() {
+    if reverie::process::launch_window::held_by_this_thread()
+        || reverie::process::launch_window::launching()
+    {
+        // SAFETY: ends the guest without running the test process's exit
+        // handlers.
+        unsafe { libc::_exit(LAUNCH_HELD_IN_CHILD) };
+    }
+}
+
+/// A `spawn_fn_with_config` launch holds the launch lock across libc's
+/// `fork`: its `pthread_atfork` prepare and parent handlers run with the lock
+/// held, so another thread's transient open cannot begin between the launch's
+/// pipes and the copy of the descriptor table, except after
+/// `OPEN_WAIT_LIMIT`. The lock is no longer held once the launch returns, and
+/// the guest's copy of it holds no launch.
+#[test]
+fn a_forked_launch_holds_the_lock_across_fork() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: registers handlers that only count, allocation-free, and do
+        // nothing off the sixth test's launching thread.
+        let rc = unsafe {
+            libc::pthread_atfork(Some(note_lock_at_prepare), Some(note_lock_at_parent), None)
+        };
+        assert_eq!(rc, 0);
+    });
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for counter in [&PREPARES_SEEN, &PREPARES_HELD, &PARENTS_SEEN, &PARENTS_HELD] {
+        counter.store(0, Ordering::SeqCst);
+    }
+    let (status, held_after) = run_tokio_test(async {
+        OBSERVE_FORK.with(|o| o.set(true));
+        let launched = spawn_fn_with_config::<(), _>(check_no_launch_in_child, (), false).await;
+        OBSERVE_FORK.with(|o| o.set(false));
+        let held_after = reverie::process::launch_window::held_by_this_thread();
+        let status = match launched {
+            Ok(tracer) => tracer
+                .wait()
+                .await
+                .map(|(status, ())| status)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        (status, held_after)
+    });
+    let seen = (
+        PREPARES_SEEN.load(Ordering::SeqCst),
+        PARENTS_SEEN.load(Ordering::SeqCst),
+    );
+    let held = (
+        PREPARES_HELD.load(Ordering::SeqCst),
+        PARENTS_HELD.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        seen,
+        (1, 1),
+        "the launch's thread forked other than once (prepare, parent handler calls)"
+    );
+    assert_eq!(
+        held,
+        (1, 1),
+        "the launch lock was not held in the fork's (prepare, parent) handler"
+    );
+    assert!(!held_after, "the launch lock was held after the launch");
+    assert_eq!(
+        status,
+        Ok(ExitStatus::Exited(0)),
+        "the guest exited {LAUNCH_HELD_IN_CHILD} if its copy of the lock held a launch"
     );
 }

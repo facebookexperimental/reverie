@@ -1125,9 +1125,79 @@ fn assert_counter2_environment(output: &Output, expected: &BTreeMap<OsString, Os
     );
 }
 
+fn counter2_fixture_guest(
+    prefix: &str,
+    file_name: &str,
+    source_text: &str,
+) -> (tempfile::TempDir, PathBuf) {
+    let checked_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(file_name);
+    assert_eq!(
+        std::fs::read_to_string(&checked_source).unwrap(),
+        source_text
+    );
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(root).unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .unwrap();
+    let source = directory.path().join("guest.c");
+    std::fs::write(&source, source_text).unwrap();
+    let guest = directory.path().join("guest");
+    let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args([
+            "-std=c11",
+            "-O2",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-pie",
+            "-no-pie",
+            "-nostdlib",
+            "-static",
+            "-Wl,-e,_start",
+            "-Wl,--build-id=none",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("compile counter2 fixture guest");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        source.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let guest = std::fs::canonicalize(guest).unwrap();
+    (directory, guest)
+}
+
+fn counter2_env_guest() -> (tempfile::TempDir, PathBuf) {
+    counter2_fixture_guest(
+        "counter2-env-guest-",
+        "counter2_env_guest.c",
+        include_str!("fixtures/counter2_env_guest.c"),
+    )
+}
+
+fn counter2_echo_guest() -> (tempfile::TempDir, PathBuf) {
+    counter2_fixture_guest(
+        "counter2-echo-guest-",
+        "counter2_echo_guest.c",
+        include_str!("fixtures/counter2_echo_guest.c"),
+    )
+}
+
 fn counter2_captured_environment_controls(backend: &str) {
-    let env_image = std::fs::canonicalize("/usr/bin/env").unwrap();
-    let echo_image = std::fs::canonicalize("/bin/echo").unwrap();
+    let (_env_fixture, env_image) = counter2_env_guest();
+    let (_echo_fixture, echo_image) = counter2_echo_guest();
     let env_metadata = std::fs::metadata(&env_image).unwrap();
     let echo_metadata = std::fs::metadata(&echo_image).unwrap();
     let env_bytes = std::fs::read(&env_image).unwrap();
@@ -1165,6 +1235,24 @@ fn counter2_captured_environment_controls(backend: &str) {
         std::os::unix::fs::symlink(target, &link).unwrap();
         assert_eq!(std::fs::canonicalize(&link).unwrap(), *target);
     }
+    let direct_env = Command::new(&env_image)
+        .env_clear()
+        .env("REVERIE_COUNTER2_QUALIFY", "one")
+        .arg("-0")
+        .output()
+        .unwrap();
+    assert!(direct_env.status.success(), "{direct_env:?}");
+    assert_eq!(direct_env.stdout, b"REVERIE_COUNTER2_QUALIFY=one\0");
+    assert!(direct_env.stderr.is_empty(), "{direct_env:?}");
+    let direct_echo = Command::new(&echo_image)
+        .env_clear()
+        .env("REVERIE_COUNTER2_QUALIFY", "one")
+        .arg("-0")
+        .output()
+        .unwrap();
+    assert!(direct_echo.status.success(), "{direct_echo:?}");
+    assert_eq!(direct_echo.stdout, b"-0\n");
+    assert!(direct_echo.stderr.is_empty(), "{direct_echo:?}");
     // The program runs from another working directory, so its path must not
     // depend on this one; a build may give the path relative to it.
     let program = std::path::absolute(env!("CARGO_BIN_EXE_counter2"))
@@ -1200,7 +1288,7 @@ fn counter2_captured_environment_controls(backend: &str) {
         let mut environment = controller.clone();
         let mut expected = environment.clone();
         let mut options: Vec<OsString> = Vec::new();
-        let guest = match case {
+        let guest: OsString = match case {
             "clear" | "explicit-path" => {
                 let path = if case == "clear" {
                     OsString::from("/bin/:/usr/bin")
@@ -1230,23 +1318,23 @@ fn counter2_captured_environment_controls(backend: &str) {
                     let mut entry = OsString::from("PATH=");
                     entry.push(path);
                     options.extend([OsString::from("--env"), entry]);
-                    "probe"
+                    "probe".into()
                 } else {
-                    "/usr/bin/env"
+                    env_image.as_os_str().to_os_string()
                 }
             }
-            "inherit" => "/usr/bin/env",
+            "inherit" => env_image.as_os_str().to_os_string(),
             "override" => {
                 options.extend(["--env", "REVERIE_TEST_VALUE=guest-override"].map(OsString::from));
                 expected.insert("REVERIE_TEST_VALUE".into(), "guest-override".into());
-                "/usr/bin/env"
+                env_image.as_os_str().to_os_string()
             }
             "absent-path" => {
                 environment.remove(OsStr::new("PATH"));
                 expected.remove(OsStr::new("PATH"));
                 // No --no-host-envs: its documented minimal PATH would hide
                 // the distinction between shared cwd lookup and _CS_PATH.
-                "echo"
+                "echo".into()
             }
             _ => unreachable!(),
         };
@@ -1263,7 +1351,7 @@ fn counter2_captured_environment_controls(backend: &str) {
             .current_dir(directory.path())
             .stdin(Stdio::null())
             .args(["--backend", backend]);
-        command.args(&options).args(["--", guest, "-0"]);
+        command.args(&options).arg("--").arg(&guest).arg("-0");
         eprintln!("counter2 environment {backend}/{case}: begin");
         let output = output_with_timeout(&mut command);
         eprintln!(

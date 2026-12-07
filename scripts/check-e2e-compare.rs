@@ -1075,8 +1075,8 @@ fn check(root: &Path) -> ExitCode {
 /// the base of its ledger mutants.
 const SYNTHETIC_LEDGER: &str = "# A synthetic ledger for the self-test, valid under the bar.\n\
 # write: the stand-in defect this group names.\n\
-alpha\tptrace\tmismatch\twrite=5 -> write=6\thttps://github.com/rrnewton/hermit/issues/4485\n\
-beta\tliteinst\tmismatch\tbrk=ok -> mmap=ok\thttps://github.com/rrnewton/hermit/issues/4485\n";
+alpha\tptrace\tmismatch\twrite=5 -> write=6\thttps://github.com/facebookexperimental/reverie/issues/193\n\
+beta\tliteinst\tmismatch\tbrk=ok -> mmap=ok\thttps://github.com/facebookexperimental/reverie/issues/193\n";
 
 /// A valid corpus: the self-test's positive corpus case and the base of its
 /// corpus mutant.
@@ -2196,7 +2196,7 @@ fn mutants() -> Vec<Mutant> {
                 let mut text = t.to_owned();
                 for n in 0..68 {
                     text.push_str(&format!(
-                    "cell{n}\tptrace\tmismatch\tread=1 -> read=2\thttps://github.com/rrnewton/hermit/issues/4485\n"
+                    "cell{n}\tptrace\tmismatch\tread=1 -> read=2\thttps://github.com/facebookexperimental/reverie/issues/193\n"
                 ));
                 }
                 Some(text)

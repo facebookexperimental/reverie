@@ -1165,8 +1165,8 @@ mod tests {
         // factory tests. No real Cargo binary is assumed.
         let package = |name: &str, target: &str, kind: &[&str]| {
             serde_json::json!({
-                "name": name, "version": "0.5.7",
-                "id": format!("path+file://{}#0.5.7", workspace.join(name).display()),
+                "name": name, "version": "0.5.8",
+                "id": format!("path+file://{}#0.5.8", workspace.join(name).display()),
                 "source": null,
                 "manifest_path": workspace.join(name).join("Cargo.toml"),
                 "targets": [{"name": target, "kind": kind, "crate_types": kind,

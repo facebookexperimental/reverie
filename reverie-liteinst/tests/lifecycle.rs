@@ -373,6 +373,19 @@ fn guest_command(mode: &str) -> Command {
     command
 }
 
+/// The one exact unmeasured-stdout contract, judged on complete stdout by
+/// both the connected and pre-connect routes: exactly the two marker lines.
+fn assert_pkey_unmeasured_stdout(stdout: &str) {
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout:?}");
+    assert!(
+        lines[0].starts_with("pkey hardware: leaf7_ecx=0x") && lines[0].ends_with(" ospke=false"),
+        "{stdout:?}"
+    );
+    assert_eq!(lines[1], "pkey hardware unmeasured: OSPKE unavailable");
+    eprintln!("OSPKE unavailable; pkey hardware cases were not measured");
+}
+
 /// Only the precise CPU capability absence is unmeasured. Syscall errors,
 /// missing rows and failed allocation/access assertions never take this branch.
 fn pkey_hardware_unmeasured(output: &std::process::Output) -> bool {
@@ -380,16 +393,47 @@ fn pkey_hardware_unmeasured(output: &std::process::Output) -> bool {
         return false;
     }
     assert!(output.stderr.is_empty(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<_> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{output:?}");
-    assert!(
-        lines[0].starts_with("pkey hardware: leaf7_ecx=0x") && lines[0].ends_with(" ospke=false"),
-        "{output:?}"
-    );
-    assert_eq!(lines[1], "pkey hardware unmeasured: OSPKE unavailable");
-    eprintln!("OSPKE unavailable; pkey hardware cases were not measured");
+    assert_pkey_unmeasured_stdout(&String::from_utf8_lossy(&output.stdout));
     true
+}
+
+/// The pre-connect form of [`pkey_hardware_unmeasured`]: the guest exits 77
+/// before connecting, so the launcher returns its typed exit instead of an
+/// output. Same exact stdout contract; any other exit or payload is a
+/// launch failure, never unmeasured hardware.
+fn pkey_preconnect_unmeasured(error: &Error) -> bool {
+    let Some(exit) = reverie_liteinst::pre_connect_exit(error) else {
+        return false;
+    };
+    if exit.status.code() != Some(77) {
+        return false;
+    }
+    assert!(exit.stderr.is_empty(), "{exit:?}: {error}");
+    assert_pkey_unmeasured_stdout(&exit.stdout);
+    true
+}
+
+#[test]
+fn pkey_unmeasured_stdout_accepts_exact_two_lines() {
+    assert_pkey_unmeasured_stdout(
+        "pkey hardware: leaf7_ecx=0x0 ospke=false\n\
+         pkey hardware unmeasured: OSPKE unavailable",
+    );
+}
+
+#[test]
+#[should_panic(expected = "unexpected extra row")]
+fn pkey_unmeasured_stdout_rejects_discarded_prefix() {
+    // Complete-output rejection control: an extra row before the marker
+    // lines (padded past 2,048 bytes) is three lines and must reject.
+    // This predicate test does not itself discriminate the old launcher
+    // truncation; that evidence is the launcher full-carry plant.
+    let stdout = format!(
+        "unexpected extra row\npkey hardware: leaf7_ecx=0x{} ospke=false\n\
+         pkey hardware unmeasured: OSPKE unavailable",
+        "a".repeat(2100)
+    );
+    assert_pkey_unmeasured_stdout(&stdout);
 }
 
 fn assert_pkey_permission_rows(stdout: &str) {
@@ -491,7 +535,7 @@ async fn pkey_permission_effects_in_guest(mode: &str, patching: bool) {
     let mut command = guest_command(mode);
     command.env(SITE_PATCHING_ENV, if patching { "1" } else { "0" });
     command.env(reverie_liteinst::SIGALRM_HANDLERS_ENV, "0");
-    let (output, global, stats) = tokio::time::timeout(
+    let run = tokio::time::timeout(
         Duration::from_secs(10),
         LiteinstBackend::run_with_output_and_preload_and_stats::<CoordinatorOnlyTool>(
             command,
@@ -500,8 +544,12 @@ async fn pkey_permission_effects_in_guest(mode: &str, patching: bool) {
         ),
     )
     .await
-    .expect("pkey permission-effect admission hung")
-    .unwrap();
+    .expect("pkey permission-effect admission hung");
+    let (output, global, stats) = match run {
+        Ok(run) => run,
+        Err(error) if pkey_preconnect_unmeasured(&error) => return,
+        Err(error) => panic!("pkey permission-effect launch failed: {error}"),
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     eprintln!(
         "pkey mode={mode} patching={patching} status={:?}\nstdout:\n{stdout}stderr:\n{}\nstats:\n{stats}",
@@ -580,7 +628,7 @@ async fn pkey_alloc_boundary_in_guest(mode: &str, patching: bool) {
     let mut command = guest_command(mode);
     command.env(SITE_PATCHING_ENV, if patching { "1" } else { "0" });
     command.env(reverie_liteinst::SIGALRM_HANDLERS_ENV, "0");
-    let (output, global, stats) = tokio::time::timeout(
+    let run = tokio::time::timeout(
         Duration::from_secs(10),
         LiteinstBackend::run_with_output_and_preload_and_stats::<CoordinatorOnlyTool>(
             command,
@@ -589,8 +637,12 @@ async fn pkey_alloc_boundary_in_guest(mode: &str, patching: bool) {
         ),
     )
     .await
-    .expect("pkey boundary admission hung")
-    .unwrap();
+    .expect("pkey boundary admission hung");
+    let (output, global, stats) = match run {
+        Ok(run) => run,
+        Err(error) if pkey_preconnect_unmeasured(&error) => return,
+        Err(error) => panic!("pkey boundary launch failed: {error}"),
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     eprintln!(
         "pkey boundary mode={mode} patching={patching} status={:?}\nstdout:\n{stdout}stderr:\n{}\nstats:\n{stats}",
@@ -2273,6 +2325,56 @@ async fn refused_fork_is_named_in_the_exit_report() {
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(global.fork.load(Ordering::Relaxed), 0);
+    assert_eq!(stats.snapshot().process_reports(), 1, "{stats}");
+    let refused = stats.snapshot().refused_process_creations();
+    assert!(refused.fork, "{refused:?} {stats}");
+    assert!(
+        !refused.clone_thread && !refused.clone_process && !refused.clone3 && !refused.vfork,
+        "{refused:?} {stats}"
+    );
+}
+
+/// The same refused fork, with the in-guest Tool's real process-exit
+/// callback draining the public refused set before the runtime
+/// submits the exit report: the report must still name the fork
+/// through its own statistics channel, and the callback's exit
+/// observation proves it ran in the guest.
+#[tokio::test(flavor = "current_thread")]
+async fn refused_fork_survives_a_draining_exit_callback() {
+    let (_preload_directory, preload) = compile_noop_preload();
+    let mut command = guest_command("refused-fork-drain-stats");
+    command.env(reverie_liteinst::PROCESS_FORK_ENV, "0");
+    let (output, global, stats) = tokio::time::timeout(
+        Duration::from_secs(10),
+        LiteinstBackend::run_with_output_and_preload_and_stats::<CoordinatorOnlyTool>(
+            command,
+            (),
+            preload,
+        ),
+    )
+    .await
+    .expect("draining-exit refused fork statistics run hung")
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout, b"refused fork stats: fork=ENOTSUP\n",
+        "{output:?}"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    // The in-guest callback itself took the public set (it asserts
+    // the fork is there) and reported the process exit.
+    assert_eq!(global.fork.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        global
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, what)| matches!(what, Observed::ExitProcess(_)))
+            .count(),
+        1,
+        "{global:?}"
+    );
     assert_eq!(stats.snapshot().process_reports(), 1, "{stats}");
     let refused = stats.snapshot().refused_process_creations();
     assert!(refused.fork, "{refused:?} {stats}");

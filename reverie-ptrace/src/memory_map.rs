@@ -140,7 +140,8 @@ fn read_bounded_map<D: AsFd>(
 /// task the directory was opened for, whatever task holds its number now.
 /// `ENOENT` once that task has been reaped. A task that has no address space
 /// left, a zombie or a task past the point of its exit where it releases it,
-/// has an empty map.
+/// has a map that lists nothing; on some kernels (Linux 6.16.1, for one)
+/// its `maps` answers `ESRCH` instead.
 fn open_maps(directory: BorrowedFd<'_>) -> std::io::Result<std::fs::File> {
     const MAPS: &CStr = c"maps";
     // SAFETY: the directory descriptor is open for the call, and the name is
@@ -368,8 +369,8 @@ mod tests {
 
     /// A traced child's map is the kernel's, the same list the kernel prints
     /// to this process for it, complete: its stack and the files of its image
-    /// among them. Once it has exited, a zombie whose map is empty, it is
-    /// ESRCH, and so once it is reaped.
+    /// among them. Once it has exited, a zombie whose map lists nothing, it
+    /// is ESRCH, and so once it is reaped.
     #[test]
     fn a_traced_childs_map_is_the_kernels_until_it_exits() {
         let mut child = TracedChild::new();
@@ -394,11 +395,18 @@ mod tests {
         child.kill();
         let text = std::fs::read_to_string(format!("/proc/{}/status", child.pid)).unwrap();
         assert!(text.contains("State:\tZ (zombie)\n"), "{text}");
-        assert!(
-            std::fs::read(format!("/proc/{}/maps", child.pid))
-                .unwrap()
-                .is_empty()
-        );
+        // A zombie has no address space. Linux v6.12.9 opens its map anyway
+        // and reads nothing: `mm_access` finds no mm (kernel/fork.c:1563),
+        // `proc_mem_open` hands that on (fs/proc/base.c:838-849) and `m_start`
+        // ends the read at once (fs/proc/task_mmu.c:160-163). v7.3 reads
+        // nothing too: its `mm_access` gives ESRCH for no mm, which
+        // `proc_mem_open` turns back into none (fs/proc/base.c:829-830).
+        // Kernels in between that hand the ESRCH on refuse the open with it
+        // (6.16.1). Either way the zombie's map lists nothing.
+        match std::fs::read(format!("/proc/{}/maps", child.pid)) {
+            Ok(text) => assert!(text.is_empty(), "{}", String::from_utf8_lossy(&text)),
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ESRCH), "{error}"),
+        }
         assert_eq!(child.read(number), Err(NO_THREAD));
         child.reap();
         assert_eq!(child.read(number), Err(NO_THREAD));
