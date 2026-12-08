@@ -421,6 +421,9 @@ fn open_file(
     {
         return open_guest_fd_path(state, guest_fd, flags, guest_cloexec);
     }
+    if let Some(opened) = open_own_exe_link(state, path, flags, guest_cloexec) {
+        return opened;
+    }
     let guest_path = path;
     // Resolution failures are EBADF, except ENOENT (a deleted working
     // directory, or an fd-link spelling that must fail closed without
@@ -642,6 +645,43 @@ pub(super) fn open_host_fd_path(source_host_fd: RawFd, flags: u64) -> Result<std
         // SAFETY: openat returned a new owned descriptor.
         Ok(unsafe { std::fs::File::from_raw_fd(reopened as RawFd) })
     }
+}
+
+/// An open of the caller's own `exe` link (`/proc/self/exe` and its other
+/// spellings, `crate::proc_mechanics::classify_exe_path`) for reading:
+/// Linux follows the magic link to the program the process runs and opens
+/// that file with a new open file description (fs/proc/base.c
+/// `proc_exe_link`). This executor keeps that file (`executable_file`), as
+/// the stat and exec of the same link use, and reopens it with the guest's
+/// flags. `None` leaves every other open as it was: another process's `exe`,
+/// O_NOFOLLOW or O_PATH, which answer for the link itself, O_CREAT, and any
+/// open for writing, which Linux refuses for a running program by kernel
+/// version (ETXTBSY where exec denies writes).
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm): Review opening the caller's own exe link on KVM.
+fn open_own_exe_link(
+    state: &mut LoadedStaticElf,
+    path: &[u8],
+    flags: u64,
+    close_on_exec: bool,
+) -> Option<i64> {
+    let own =
+        crate::proc_mechanics::classify_exe_path(path, &|tid| live_thread_in_process(state, tid));
+    let refused = (libc::O_NOFOLLOW | libc::O_PATH | libc::O_CREAT | libc::O_TRUNC) as u64;
+    if own != Some(true)
+        || flags & refused != 0
+        || flags & libc::O_ACCMODE as u64 != libc::O_RDONLY as u64
+    {
+        return None;
+    }
+    let Some(image) = state.executable_file.as_ref() else {
+        return Some(negative_errno(libc::ENOENT));
+    };
+    let file = match open_host_fd_path(image.as_raw_fd(), flags) {
+        Ok(file) => file,
+        Err(error) => return Some(error),
+    };
+    Some(insert_file_with_flags(state, file, close_on_exec, None))
 }
 
 pub(super) fn open_guest_fd_path(

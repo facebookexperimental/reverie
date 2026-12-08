@@ -2560,6 +2560,49 @@ mod tests {
     /// namespace, byte for byte, through `/proc/self` and the process's own
     /// `/proc/<pid>`, with no extension registered, and size 0 in a path stat
     /// like every read-time file.
+    /// An open of the caller's own `exe` link for reading opens the program
+    /// it runs, as Linux follows `proc_exe_link` (fs/proc/base.c): a new
+    /// description of the retained image at offset 0, through every spelling
+    /// of the caller's own link. O_NOFOLLOW, an open for writing and another
+    /// process's link keep the answers they had.
+    #[test]
+    fn the_own_exe_link_opens_the_running_program_for_reading() {
+        const BUFFER: u64 = 0x800;
+        let root = TestDir::new();
+        let executable = std::env::current_exe().unwrap();
+        let mut state = test_state(&root.0);
+        state.executable_path = executable.clone();
+        state.executable_file = Some(Arc::new(std::fs::File::open(&executable).unwrap()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let own = format!("/proc/{}/exe", state.pid);
+        for path in ["/proc/self/exe", "/proc/thread-self/exe", own.as_str()] {
+            let fd = open_readonly(&mut memory, &mut state, path);
+            assert!(fd >= 0, "{path}: {fd}");
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_read,
+                    [fd as u64, BUFFER, 4, 0, 0, 0]
+                ),
+                4,
+                "{path}"
+            );
+            let mut magic = [0; 4];
+            memory.read(BUFFER, &mut magic).unwrap();
+            assert_eq!(&magic, b"\x7fELF", "{path}");
+            assert_eq!(close(&mut state, fd as u64), 0);
+        }
+        for (path, flags) in [
+            ("/proc/self/exe", libc::O_RDONLY | libc::O_NOFOLLOW),
+            ("/proc/self/exe", libc::O_WRONLY),
+            ("/proc/99/exe", libc::O_RDONLY),
+        ] {
+            let result = open_with_flags(&mut memory, &mut state, path, flags);
+            assert!(result < 0, "{path} {flags:#x}: {result}");
+        }
+    }
+
     #[test]
     fn user_namespace_files_are_the_executor_namespace_s() {
         let root = TestDir::new();
