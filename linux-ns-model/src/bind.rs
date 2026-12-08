@@ -170,7 +170,7 @@ pub(crate) fn plan_bind(
         return Ok(refuse(errno::EPERM, RefuseReason::NotCapable));
     }
     let (src_fact, tgt_fact) = (&facts[0], &facts[1]);
-    let resolve = |fact: &IdentifiedPath, what: &str| -> Result<&Mount, Divergence> {
+    let resolve = |fact: &IdentifiedPath, what: &str| -> Result<Option<&Mount>, Divergence> {
         let id = model.mount_by_kernel(fact.kernel_mount_id).ok_or_else(|| {
             divergence(format!(
                 "{what} fact names unknown kernel mount id {}",
@@ -178,15 +178,17 @@ pub(crate) fn plan_bind(
             ))
         })?;
         let mount = &model.mounts[&id];
-        if mount.ns != caller.mount_ns || mount.state != MountState::Visible {
-            return Err(divergence(format!(
-                "{what} fact resolved outside the caller's visible mount namespace"
-            )));
-        }
-        Ok(mount)
+        Ok((mount.ns == caller.mount_ns && mount.state == MountState::Visible).then_some(mount))
     };
-    let src_mount = resolve(src_fact, "source")?;
-    let tgt_mount = resolve(tgt_fact, "target")?;
+    // `do_loopback` checks the target's mount (`check_mnt`, EINVAL) before
+    // `__do_loopback` checks the source's: a mount outside the caller's
+    // namespace, such as one a lazy unmount detached, is EINVAL either way.
+    let Some(tgt_mount) = resolve(tgt_fact, "target")? else {
+        return Ok(refuse(errno::EINVAL, RefuseReason::NotInNamespace));
+    };
+    let Some(src_mount) = resolve(src_fact, "source")? else {
+        return Ok(refuse(errno::EINVAL, RefuseReason::NotInNamespace));
+    };
     if src_mount.propagation == Propagation::Unbindable {
         return Ok(refuse(errno::EINVAL, RefuseReason::UnbindableSource));
     }

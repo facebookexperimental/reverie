@@ -113,16 +113,18 @@ pub(crate) fn plan_umount(
         )));
     };
     let victim = &model.mounts[&victim_id];
-    if victim.ns != caller.mount_ns || victim.state != MountState::Visible {
-        return Err(divergence(
-            "target fact resolved outside the caller's visible mount namespace".into(),
-        ));
-    }
     if req.flags & UMOUNT_NOFOLLOW != 0 && fact.final_is_symlink {
         return Ok(refuse(errno::EINVAL, RefuseReason::NoFollowFinalSymlink));
     }
     if !fact.is_mount_root {
         return Ok(refuse(errno::EINVAL, RefuseReason::NotMountPoint));
+    }
+    // `can_umount` checks `check_mnt` after `path_mounted`: a mount outside
+    // the caller's namespace, such as one a lazy unmount detached while the
+    // caller's working directory stayed on it (container runtimes unmount
+    // `.` twice after `pivot_root(".", ".")`), is EINVAL.
+    if victim.ns != caller.mount_ns || victim.state != MountState::Visible {
+        return Ok(refuse(errno::EINVAL, RefuseReason::NotInNamespace));
     }
     if !fact.below_mount_root.is_empty() {
         return Err(divergence(
