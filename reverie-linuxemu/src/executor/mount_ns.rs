@@ -58,7 +58,20 @@
 //!
 //! `pivot_root` moves the root and working-directory handles of the
 //! namespace's other tasks that were the old root at each one's next call
-//! (`follow_pivots`).
+//! (`follow_pivots`). A move's handle on its new root is held only while a
+//! live task has not followed it ([`PivotsFollowed`]).
+//!
+//! A named gap: Linux moves the other tasks at the pivot itself
+//! (`chroot_fs_refs`), so their `/proc/<pid>/cwd` and `/proc/<pid>/root`
+//! show the new root at once; here a task blocked in a call shows the old
+//! one until that call returns. No reader can see the difference now:
+//! - from another mount namespace, Linux renders both as the namespace's own
+//!   root, `/`, moved or not;
+//! - inside the namespace after the pivot, a `/proc` is one the guest mounted
+//!   there, and a lookup below a procfs the guest mounted is refused by
+//!   name (`UnsupportedOperation::Procfs`).
+//!
+//! It becomes visible once a guest can mount a procfs this provider serves.
 //!
 //! Not carried yet, each refused before it changes anything (ENOSYS, which
 //! the caller names): `setns`, the PID and network flags of `unshare`, the
@@ -435,13 +448,126 @@ struct PivotMove {
     /// The mount namespace (`mount_namespace_of`) the pivot changed.
     namespace: (u64, u64),
     old_root: DirectoryIdentity,
-    /// An `O_PATH` handle on the new root.
-    new_root: std::fs::File,
+    /// An `O_PATH` handle on the new root, held while a live task has not
+    /// followed the move (`pending`), and closed once none has not.
+    new_root: Option<std::fs::File>,
+    /// How many live tasks have not followed the move yet.
+    pending: usize,
 }
 
-/// Every `pivot_root` of the run, in order; [`PIVOT_COUNT`] is its length.
-static PIVOTS: std::sync::Mutex<Vec<PivotMove>> = std::sync::Mutex::new(Vec::new());
+/// Every `pivot_root` of the run, in order, and how many live tasks follow
+/// them (each one's [`PivotsFollowed`]). [`PIVOT_COUNT`] is the moves'
+/// count.
+struct Pivots {
+    moves: Vec<PivotMove>,
+    followers: usize,
+}
+
+impl Pivots {
+    /// A task now claims every move from `from` on, which it has not followed.
+    fn claim(&mut self, from: usize) {
+        self.followers += 1;
+        for pivot in self.moves.iter_mut().skip(from) {
+            pivot.pending += 1;
+        }
+    }
+
+    /// A task no longer claims the moves from `from` to `to`, having followed
+    /// them or ended; a move's handle closes once no task claims it.
+    fn release(&mut self, from: usize, to: usize) {
+        for pivot in self.moves.iter_mut().take(to).skip(from) {
+            pivot.pending = pivot.pending.saturating_sub(1);
+            if pivot.pending == 0 {
+                pivot.new_root = None;
+            }
+        }
+    }
+}
+
+static PIVOTS: std::sync::Mutex<Pivots> = std::sync::Mutex::new(Pivots {
+    moves: Vec::new(),
+    followers: 0,
+});
 static PIVOT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many recorded moves still hold their handle on the new root.
+#[cfg(test)]
+pub(super) fn held_pivot_handles() -> usize {
+    lock_pivots()
+        .moves
+        .iter()
+        .filter(|pivot| pivot.new_root.is_some())
+        .count()
+}
+
+fn lock_pivots() -> std::sync::MutexGuard<'static, Pivots> {
+    PIVOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How many of the run's `pivot_root` moves a task has followed
+/// (`follow_pivots`), which is also its claim on those it has not: a move
+/// holds its handle on its new root only while a live task has not followed
+/// it, so no handle is kept for the process's life. A fork or clone gives
+/// the child a claim of its own at the parent's position; an exec keeps the
+/// task's (`crate::elf::FsContext`).
+#[derive(Debug)]
+pub struct PivotsFollowed {
+    followed: usize,
+    /// Whether the value is a live task's claim: not for a state whose task
+    /// is not one yet, such as an exec's new image before it commits.
+    counted: bool,
+}
+
+impl PivotsFollowed {
+    /// The run's first task, made before any move, which follows every move.
+    pub fn first() -> Self {
+        lock_pivots().claim(0);
+        Self {
+            followed: 0,
+            counted: true,
+        }
+    }
+
+    /// No task's claim: for a state whose task is not one yet, which takes
+    /// the claim of the task it becomes (an exec keeps the execing task's).
+    pub fn none() -> Self {
+        Self {
+            followed: 0,
+            counted: false,
+        }
+    }
+
+    /// The claim of a task forked or cloned from this one: at the same
+    /// position, its own.
+    pub fn fork(&self) -> Self {
+        let mut pivots = lock_pivots();
+        let followed = self.followed.min(pivots.moves.len());
+        pivots.claim(followed);
+        Self {
+            followed,
+            counted: true,
+        }
+    }
+
+    /// How many moves the task has followed.
+    pub fn count(&self) -> usize {
+        self.followed
+    }
+}
+
+impl Drop for PivotsFollowed {
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        let mut pivots = lock_pivots();
+        pivots.followers = pivots.followers.saturating_sub(1);
+        let to = pivots.moves.len();
+        pivots.release(self.followed, to);
+    }
+}
 
 /// Moves this task's root and working-directory handles as each `pivot_root`
 /// of its namespace it has not yet followed moved them on Linux: to that
@@ -450,21 +576,21 @@ static PIVOT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// new.
 pub(super) fn follow_pivots(state: &mut LoadedStaticElf) {
     let count = PIVOT_COUNT.load(std::sync::atomic::Ordering::Acquire);
-    if state.fs_context.pivots_followed < count {
+    if state.fs_context.pivots_followed.followed < count {
         follow_pivots_from(state, count);
     }
 }
 
 fn follow_pivots_from(state: &mut LoadedStaticElf, count: usize) {
     let namespace = mount_namespace_of(c"thread-self");
-    let pivots = PIVOTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for pivot in &pivots[state.fs_context.pivots_followed..count] {
+    let mut pivots = lock_pivots();
+    let from = state.fs_context.pivots_followed.followed;
+    for pivot in &pivots.moves[from..count] {
         if Some(pivot.namespace) != namespace {
             continue;
         }
-        let duplicate = || pivot.new_root.try_clone().ok();
+        // Held: this task has not followed the move, so it still claims it.
+        let duplicate = || pivot.new_root.as_ref()?.try_clone().ok();
         if DirectoryIdentity::of(state.fs_context.cwd_fd.as_raw_fd()) == Some(pivot.old_root)
             && let Some(directory) = duplicate()
         {
@@ -482,7 +608,10 @@ fn follow_pivots_from(state: &mut LoadedStaticElf, count: usize) {
             }));
         }
     }
-    state.fs_context.pivots_followed = count;
+    if state.fs_context.pivots_followed.counted {
+        pivots.release(from, count);
+    }
+    state.fs_context.pivots_followed.followed = count;
 }
 
 /// `pivot_root(new_root, put_old)` in this task's mount namespace, on its
@@ -551,12 +680,10 @@ pub(super) fn pivot_root(
             "pivot_root: no descriptor left to identify the old root and the namespace".to_owned(),
         );
     };
-    let mut pivots = PIVOTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut pivots = lock_pivots();
     // A reservation first: once the kernel has pivoted, recording the move
     // must not fail.
-    if pivots.try_reserve(1).is_err() {
+    if pivots.moves.try_reserve(1).is_err() {
         return negative_errno(libc::ENOMEM);
     }
     // SAFETY: both paths are NUL-terminated and live for the call.
@@ -571,11 +698,16 @@ pub(super) fn pivot_root(
         return io_error(std::io::Error::last_os_error());
     }
     match open_root() {
-        Some(new_root) => pivots.push(PivotMove {
-            namespace,
-            old_root,
-            new_root,
-        }),
+        Some(new_root) => {
+            // Every live task, the caller included, has yet to follow it.
+            let pending = pivots.followers;
+            pivots.moves.push(PivotMove {
+                namespace,
+                old_root,
+                new_root: Some(new_root),
+                pending,
+            });
+        }
         // No handle on the new root: the other tasks' handles that were the
         // old root cannot move, and their next lookups would differ from
         // Linux's. The run stops by name instead.
@@ -587,7 +719,7 @@ pub(super) fn pivot_root(
             );
         }
     }
-    PIVOT_COUNT.store(pivots.len(), std::sync::atomic::Ordering::Release);
+    PIVOT_COUNT.store(pivots.moves.len(), std::sync::atomic::Ordering::Release);
     drop(pivots);
     follow_pivots(state);
     0

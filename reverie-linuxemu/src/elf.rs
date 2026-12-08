@@ -1128,11 +1128,13 @@ pub struct FsContext {
     /// `None` for the root this executor runs with. Fork and clone copy it
     /// and exec keeps it, as Linux copies and keeps `fs_struct`.
     pub root: Option<std::sync::Arc<GuestRoot>>,
-    /// How many of this process's `pivot_root` moves the task has followed
+    /// How many of the run's `pivot_root` moves the task has followed
     /// (Linux moves every task's root and working directory at the
     /// pivot; this provider moves another task's handles at its next call,
-    /// before it can observe them). Fork and exec keep it, with the handles.
-    pub pivots_followed: usize,
+    /// before it can observe them), and its claim on the moves' handles.
+    /// Fork copies it, with a claim of its own; exec keeps it, with the
+    /// handles.
+    pub pivots_followed: crate::executor::PivotsFollowed,
 }
 
 /// A directory a task made its root with `chroot(2)`: an `O_PATH` handle on
@@ -1580,7 +1582,7 @@ impl LoadedStaticElf {
                 cwd_fd: cwd_fd.into_file(),
                 umask: self.fs_context.umask,
                 root: self.fs_context.root.clone(),
-                pivots_followed: self.fs_context.pivots_followed,
+                pivots_followed: self.fs_context.pivots_followed.fork(),
             },
             files: private_copy_gate.bind(
                 files
@@ -2650,7 +2652,7 @@ fn load_executable(
             // An exec's image takes the execing task's root when it commits
             // (`inherit_process_state_locked`).
             root: None,
-            pivots_followed: 0,
+            pivots_followed: crate::executor::PivotsFollowed::none(),
         },
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,

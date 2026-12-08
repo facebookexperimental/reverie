@@ -141,6 +141,7 @@ use root::*;
 mod file;
 mod mount_ns;
 use file::*;
+pub use mount_ns::PivotsFollowed;
 pub use mount_ns::mark_task_thread;
 mod event_fds;
 use event_fds::*;
@@ -541,7 +542,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             cwd_fd: std::fs::File::open(cwd).unwrap(),
             umask: 0o022,
             root: None,
-            pivots_followed: 0,
+            pivots_followed: PivotsFollowed::first(),
         },
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
@@ -3085,8 +3086,12 @@ mod tests {
 
     /// A pivot_root moves the working directory of another task of the
     /// namespace that was the old root, as Linux's `chroot_fs_refs` does, at
-    /// that task's next call: its relative lookups then start at the new
-    /// root. Runs as root in a user and mount namespace of its own.
+    /// that task's next call (the named gap: until then the task's handle is
+    /// still the old root): its relative lookups then start at the new root.
+    /// The move's handle on the new root is held only while a live task has
+    /// not followed it: a task that ends first releases its claim, and the
+    /// last to follow closes it. Runs as root in a user and mount namespace
+    /// of its own.
     #[test]
     fn pivot_root_moves_another_tasks_working_directory() {
         if !super::host_probe_tests::in_namespace(
@@ -3113,11 +3118,30 @@ mod tests {
         );
         // Another task of the namespace, working in its root.
         let mut other = test_state(std::path::Path::new("/"));
+        // And one that ends before it follows the pivot.
+        let ending = test_state(std::path::Path::new("/"));
+        let identity = |file: &std::fs::File| {
+            let metadata = file.metadata().unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let old_root = identity(&std::fs::File::open("/").unwrap());
         pivot_into(&mut memory, &mut pivoting, &new_root);
+        // The named gap: until its next call, the other task's working
+        // directory is still the old root, where Linux moved it at the pivot
+        // (no reader sees it; see `mount_ns`).
+        assert_eq!(identity(&other.fs_context.cwd_fd), old_root);
+        // Held while a task has not followed the move.
+        assert_eq!(super::mount_ns::held_pivot_handles(), 1);
+        drop(ending);
+        assert_eq!(super::mount_ns::held_pivot_handles(), 1);
         assert_eq!(
             read_whole(&mut memory, &mut other, "file").unwrap(),
             b"pivoted"
         );
+        assert_ne!(identity(&other.fs_context.cwd_fd), old_root);
+        // Every live task has followed it: the handle on the new root is
+        // closed, not kept for the process's life.
+        assert_eq!(super::mount_ns::held_pivot_handles(), 0);
         let length = syscall_result(
             &mut memory,
             &mut other,
