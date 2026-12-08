@@ -2526,7 +2526,10 @@ impl KvmBackend {
     }
 
     fn initialize_resources(memory: &GuestMemory) -> Result<InitializedKvmResources> {
-        let kvm = Kvm::new()?;
+        // Found from the host root the process had at its first VM, never by
+        // an absolute path from this thread, whose root a guest's pivot_root
+        // moves.
+        let kvm = reverie_kvm_core::kvm_device::kvm()?;
         let vm = kvm.create_vm()?;
         if !vm.check_extension(Cap::ExitHypercall) {
             return Err(Error::HypercallExitUnsupported);
@@ -9131,6 +9134,23 @@ mod tests {
             panic!("unterminated traced path");
         }
 
+        /// The path a traced openat opens: its path argument, joined to the
+        /// directory its descriptor argument names when the path is relative.
+        /// The constructor opens the KVM device relative to a handle on the
+        /// host root (`reverie_kvm_core::kvm_device`).
+        fn traced_openat_path(pid: u32, tid: i32, registers: &libc::user_regs_struct) -> Vec<u8> {
+            let path = traced_path(tid, registers.rsi);
+            if path.first() == Some(&b'/') || registers.rdi as i32 == libc::AT_FDCWD {
+                return path;
+            }
+            let mut joined = fd_link(pid, registers.rdi).into_bytes();
+            if joined.last() != Some(&b'/') {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(&path);
+            joined
+        }
+
         fn fd_link(pid: u32, fd: u64) -> String {
             std::fs::read_link(format!("/proc/{pid}/fd/{fd}"))
                 .map(|path| path.to_string_lossy().into_owned())
@@ -9372,7 +9392,7 @@ mod tests {
                     "input duplicated inside retry"
                 );
                 let operation = if registers.orig_rax == libc::SYS_openat as u64
-                    && traced_path(tid, registers.rsi) == b"/dev/kvm"
+                    && traced_openat_path(pid, tid, &registers) == b"/dev/kvm"
                 {
                     assert!(
                         !post_initialization,

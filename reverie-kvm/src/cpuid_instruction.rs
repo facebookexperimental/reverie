@@ -11,7 +11,6 @@
 use kvm_bindings::Msrs;
 use kvm_bindings::kvm_msr_entry;
 use kvm_bindings::kvm_regs;
-use kvm_ioctls::Kvm;
 use kvm_ioctls::VcpuFd;
 use reverie::CpuIdResult;
 
@@ -89,7 +88,7 @@ impl Interception {
                 "CPUID interception has unresolved MSR restoration".to_owned(),
             ));
         }
-        let kvm = Kvm::new()?;
+        let kvm = reverie_kvm_core::kvm_device::kvm()?;
         if !kvm
             .get_msr_feature_index_list()?
             .as_slice()
