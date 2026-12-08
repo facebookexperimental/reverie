@@ -89,6 +89,46 @@ enum Step {
         tgt: &'static str,
         flags: u64,
     },
+    /// The child changes its working directory (no mount-family call);
+    /// the parent keeps the directory's fact as taken now, before any
+    /// later mount covers it, for a later "." operand.
+    Chdir(&'static str),
+    /// Any `mount(2)`/`umount2(2)` call through the uniform table
+    /// observation: the kernel performs it; admission must agree, and an
+    /// admitted call is committed from the kernel's table after it.
+    Op {
+        tag: &'static str,
+        call: Call,
+        want: OpWant,
+    },
+}
+
+/// One mount-family call of a [`Step::Op`]. Paths are sandbox-relative;
+/// "." names the working directory a [`Step::Chdir`] set.
+#[derive(Clone, Debug)]
+enum Call {
+    Mount {
+        src: &'static str,
+        tgt: &'static str,
+        fstype: Option<&'static str>,
+        flags: u64,
+    },
+    Umount {
+        tgt: &'static str,
+        flags: u64,
+    },
+}
+
+/// What admission must do with a [`Step::Op`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OpWant {
+    /// Admit; the commit's guest result must be the kernel's.
+    Admit,
+    /// Refuse with the kernel's errno.
+    Refuse,
+    /// Refuse by name (`EPERM`, Unsupported): the model does not predict
+    /// the kernel's answer, which must leave the table unchanged.
+    Unsupported,
 }
 
 fn script() -> Vec<Step> {
@@ -234,7 +274,115 @@ fn script() -> Vec<Step> {
             tgt: "/ss",
             flags: MNT_EXPIRE | MNT_FORCE,
         },
+        Step::Seed("setup-ops"),
+        op_mount("shared", "", "/p", MS_SHARED, OpWant::Admit),
+        op_mount("slave-of-lone-group", "", "/p", MS_SLAVE, OpWant::Admit),
+        op_mount("rec-shared", "", "/p", MS_REC | MS_SHARED, OpWant::Admit),
+        op_mount("bind-of-shared", "/p", "/pb", MS_BIND, OpWant::Admit),
+        op_mount("slave-of-peer", "", "/pb", MS_SLAVE, OpWant::Admit),
+        op_mount("rec-private", "", "/p", MS_REC | MS_PRIVATE, OpWant::Admit),
+        op_mount("unbindable", "", "/p/q", MS_UNBINDABLE, OpWant::Admit),
+        // path_mount (7.1) passes the flags to do_change_type unstripped,
+        // whose flags_to_propagation_type rejects every other bit.
+        op_mount(
+            "private-with-nosuid",
+            "",
+            "/p",
+            MS_REC | MS_PRIVATE | MS_NOSUID,
+            OpWant::Refuse,
+        ),
+        op_mount(
+            "shared-with-nodev-noatime",
+            "",
+            "/p",
+            MS_SHARED | MS_NODEV | MS_NOATIME,
+            OpWant::Refuse,
+        ),
+        op_mount(
+            "shared-silent",
+            "",
+            "/p",
+            MS_SHARED | MS_SILENT,
+            OpWant::Admit,
+        ),
+        op_mount(
+            "bind-remount-ro",
+            "",
+            "/p",
+            MS_REMOUNT | MS_BIND | MS_RDONLY,
+            OpWant::Admit,
+        ),
+        op_mount(
+            "bind-remount-rw",
+            "",
+            "/p",
+            MS_REMOUNT | MS_BIND,
+            OpWant::Admit,
+        ),
+        op_mount(
+            "remount-sb-ro",
+            "",
+            "/rm",
+            MS_REMOUNT | MS_RDONLY,
+            OpWant::Admit,
+        ),
+        op_mount("move", "/mv/src", "/mv/dst", MS_MOVE, OpWant::Admit),
+        Step::Chdir("/lk/d"),
+        op_mount("bind-over-cwd", "/a", "/lk/d", MS_BIND, OpWant::Admit),
+        op_umount("umount-dot-covered", ".", 0, OpWant::Admit),
+        op_umount("umount-dot-bare", ".", 0, OpWant::Refuse),
+        op_umount("detach-moved", "/mv/dst", MNT_DETACH, OpWant::Admit),
+        // can_umount: MNT_FORCE on a superblock the caller's user namespace
+        // owns (the child mounted /rm inside it).
+        op_umount("force-owned", "/rm", MNT_FORCE, OpWant::Admit),
+        Step::Op {
+            tag: "dotted-modeled-type",
+            call: Call::Mount {
+                src: "x",
+                tgt: "/b",
+                fstype: Some("tmpfs.x"),
+                flags: 0,
+            },
+            want: OpWant::Refuse,
+        },
+        Step::Op {
+            tag: "type-the-model-cannot-predict",
+            call: Call::Mount {
+                src: "x",
+                tgt: "/b",
+                fstype: Some("nosuchfs"),
+                flags: 0,
+            },
+            want: OpWant::Unsupported,
+        },
     ]
+}
+
+fn op_mount(
+    tag: &'static str,
+    src: &'static str,
+    tgt: &'static str,
+    flags: u64,
+    want: OpWant,
+) -> Step {
+    Step::Op {
+        tag,
+        call: Call::Mount {
+            src,
+            tgt,
+            fstype: None,
+            flags,
+        },
+        want,
+    }
+}
+
+fn op_umount(tag: &'static str, tgt: &'static str, flags: u64, want: OpWant) -> Step {
+    Step::Op {
+        tag,
+        call: Call::Umount { tgt, flags },
+        want,
+    }
 }
 
 // ------------------------------------------------------------------
@@ -254,6 +402,13 @@ mod child {
     const MS_SLAVE: u64 = 524288;
     const MS_BIND: u64 = 4096;
     const MNT_DETACH: i32 = 2;
+
+    fn chdir(dir: &str) {
+        let c = CString::new(dir).unwrap();
+        // SAFETY: `c` is NUL-terminated and live until the call returns.
+        let r = unsafe { libc::chdir(c.as_ptr()) };
+        assert_eq!(r, 0, "chdir {dir}");
+    }
 
     fn mount(src: &str, tgt: &str, fstype: Option<&str>, flags: u64) -> Result<(), i32> {
         let src = CString::new(src).unwrap();
@@ -463,6 +618,17 @@ mod child {
                             mount(&p("/ss"), &p("/ss2"), None, MS_BIND).unwrap();
                             mount("", &p("/ss2"), None, MS_SLAVE).unwrap();
                         }
+                        "setup-ops" => {
+                            for d in ["/p", "/pb", "/rm", "/mv", "/mv/src", "/mv/dst", "/lk"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/p"), Some("tmpfs"), 0).unwrap();
+                            std::fs::create_dir_all(p("/p/q")).unwrap();
+                            mount("tmpfs", &p("/p/q"), Some("tmpfs"), 0).unwrap();
+                            mount("tmpfs", &p("/rm"), Some("tmpfs"), 0).unwrap();
+                            mount("tmpfs", &p("/mv/src"), Some("tmpfs"), 0).unwrap();
+                            std::fs::create_dir_all(p("/lk/d")).unwrap();
+                        }
                         other => panic!("unknown seed {other}"),
                     }
                     snap(&mut out, &sandbox, tag);
@@ -479,6 +645,28 @@ mod child {
                     ..
                 } => {
                     result(&mut out, tag, mount(&p(src), &p(tgt), None, *flags));
+                    snap(&mut out, &sandbox, tag);
+                }
+                super::Step::Chdir(dir) => chdir(&p(dir)),
+                super::Step::Op { tag, call, .. } => {
+                    let path = |rel: &str| if rel == "." { ".".to_string() } else { p(rel) };
+                    let r = match call {
+                        super::Call::Mount {
+                            src,
+                            tgt,
+                            fstype,
+                            flags,
+                        } => {
+                            let src = if src.starts_with('/') {
+                                p(src)
+                            } else {
+                                src.to_string()
+                            };
+                            mount(&src, &path(tgt), *fstype, *flags)
+                        }
+                        super::Call::Umount { tgt, flags } => umount2(&path(tgt), *flags as i32),
+                    };
+                    result(&mut out, tag, r);
                     snap(&mut out, &sandbox, tag);
                 }
                 super::Step::Umount { tag, tgt, flags }
@@ -723,7 +911,10 @@ fn seed_from(rows: &[KRow]) -> (Model, NsId, CounterIds) {
                 nsec: 0,
             },
             locks: MountLocks::default(),
-            sb_owner: None,
+            // Every mount under the sandbox was made inside the child's
+            // user namespace (`unshare(CLONE_NEWUSER | CLONE_NEWNS)` first),
+            // so that namespace owns each superblock (`sb->s_user_ns`).
+            sb_owner: Some(user),
         });
     }
     model.seed_mounts(ns, &seeds, &mut ids).expect("seed");
@@ -984,6 +1175,56 @@ fn compare_mounts(model_text: &str, kernel: &[MRow], tag: &str) {
     }
 }
 
+/// The per-mount attributes a `mountinfo` options field shows
+/// (`show_vfsmnt_opts`), as `statmount(2)` reports them: no atime token
+/// is strictatime.
+fn attrs_of(opts: &str) -> u64 {
+    let mut a = MOUNT_ATTR_STRICTATIME;
+    for o in opts.split(',') {
+        match o {
+            "ro" => a |= MOUNT_ATTR_RDONLY,
+            "nosuid" => a |= MOUNT_ATTR_NOSUID,
+            "nodev" => a |= MOUNT_ATTR_NODEV,
+            "noexec" => a |= MOUNT_ATTR_NOEXEC,
+            "relatime" => a = (a & !MOUNT_ATTR__ATIME) | MOUNT_ATTR_RELATIME,
+            "noatime" => a = (a & !MOUNT_ATTR__ATIME) | MOUNT_ATTR_NOATIME,
+            "nodiratime" => a |= MOUNT_ATTR_NODIRATIME,
+            "nosymfollow" => a |= MOUNT_ATTR_NOSYMFOLLOW,
+            _ => {}
+        }
+    }
+    a
+}
+
+/// A snapshot (unique-translated, sandbox-relative) as the uniform table
+/// observation a performer reads back with `listmount(2)`/`statmount(2)`.
+fn kernel_rows(rows: &[KRow]) -> Vec<KernelMount> {
+    rows.iter()
+        .map(|r| {
+            let field = |name: &str| {
+                r.optional
+                    .iter()
+                    .find_map(|f| f.strip_prefix(name))
+                    .map_or(0, |v| v.parse::<u64>().unwrap())
+            };
+            let (major, minor) = r.dev.split_once(':').unwrap();
+            KernelMount {
+                mount_id: r.id,
+                parent_id: r.parent,
+                mount_point: r.mnt.as_bytes().to_vec(),
+                root: r.root.as_bytes().to_vec(),
+                fs_type: r.fstype.as_bytes().to_vec(),
+                source: r.source.as_bytes().to_vec(),
+                superblock: (major.parse::<u64>().unwrap() << 32) | minor.parse::<u64>().unwrap(),
+                attributes: attrs_of(&r.opts),
+                peer_group: field("shared:"),
+                master: field("master:"),
+                unbindable: r.optional.iter().any(|f| f == "unbindable"),
+            }
+        })
+        .collect()
+}
+
 fn caller_at(model: &Model, ns: NsId) -> CallerContext {
     caller(model, ns, true)
 }
@@ -1030,8 +1271,107 @@ fn differential_bind_umount() {
 
     let mut state: Option<(Model, NsId, CounterIds, Vec<KRow>, Mappings)> = None;
     let mut checked_steps = 0usize;
+    // The working directory's fact as a Chdir took it: statx(".") crosses no
+    // mount, so it stays where it was however many mounts cover it later.
+    let mut cwd_fact: Option<IdentifiedPath> = None;
     for step in script() {
         match &step {
+            Step::Chdir(dir) => {
+                let (_, _, _, before, _) = state.as_ref().expect("seeded");
+                cwd_fact = Some(identify(before, dir, FileType::Directory));
+            }
+            Step::Op { tag, call, want } => {
+                let (model, ns, ids, before, maps) = state.as_mut().expect("seeded");
+                let Event::Result(t, kernel_result) = events.next().expect("result") else {
+                    panic!("expected RESULT for {tag}");
+                };
+                assert_eq!(&t, tag);
+                let Event::Snap(t2, after, after_m) = events.next().expect("snap") else {
+                    panic!("expected SNAP for {tag}");
+                };
+                assert_eq!(&t2, tag);
+                let caller = caller_at(model, *ns);
+                let req = match call {
+                    Call::Mount {
+                        src,
+                        tgt,
+                        fstype,
+                        flags,
+                    } => Request::Mount(MountRequest {
+                        source: Some(src.as_bytes().to_vec()),
+                        target: tgt.as_bytes().to_vec(),
+                        fs_type: fstype.map(|f| f.as_bytes().to_vec()),
+                        flags: *flags,
+                        data: None,
+                    }),
+                    Call::Umount { tgt, flags } => Request::Umount(UmountRequest {
+                        target: tgt.as_bytes().to_vec(),
+                        flags: *flags,
+                    }),
+                };
+                let lookups: Vec<Result<IdentifiedPath, Errno>> = req
+                    .operands()
+                    .iter()
+                    .map(|o| {
+                        let path = std::str::from_utf8(o.path).unwrap();
+                        Ok(if path == "." {
+                            cwd_fact.clone().expect("a Chdir before a \".\" operand")
+                        } else {
+                            identify(before, path, FileType::Directory)
+                        })
+                    })
+                    .collect();
+                match model
+                    .admit_with_presentation(&caller, &req, &lookups, &FixedPresentation)
+                    .expect("divergence")
+                {
+                    Decision::Refuse(r) => match want {
+                        OpWant::Refuse => assert_eq!(
+                            kernel_result,
+                            Err(r.errno.code()),
+                            "{tag}: refusal ({}) vs kernel",
+                            r.reason.name()
+                        ),
+                        OpWant::Unsupported => {
+                            assert!(r.reason.is_unsupported(), "{tag}: {}", r.reason.name());
+                            assert_eq!(r.errno, errno::EPERM, "{tag}");
+                            assert!(
+                                kernel_result.is_err(),
+                                "{tag}: the kernel performed what the model refused by name"
+                            );
+                        }
+                        OpWant::Admit => panic!(
+                            "{tag}: refused {} {}; the kernel answered {kernel_result:?}",
+                            r.errno.code(),
+                            r.reason.name()
+                        ),
+                    },
+                    Decision::Admit(p) => {
+                        assert_eq!(
+                            *want,
+                            OpWant::Admit,
+                            "{tag}: admitted; the kernel answered {kernel_result:?}"
+                        );
+                        let observed = Observed::Table {
+                            result: kernel_result.map(|()| 0).map_err(Errno::from_raw),
+                            mounts: kernel_rows(&after),
+                        };
+                        let done = p
+                            .commit(observed, ids, &mut FixedClock)
+                            .unwrap_or_else(|d| panic!("{tag}: {d}"));
+                        assert_eq!(
+                            done.guest.map_err(|e| e.code()),
+                            kernel_result,
+                            "{tag}: guest result"
+                        );
+                    }
+                }
+                let text = mountinfo(model, *ns);
+                maps.compare(&text, &after, tag);
+                compare_mounts(&mounts_text(model, *ns), &after_m, tag);
+                *before = after;
+                checked_steps += 1;
+            }
             Step::Seed(tag) => {
                 let Event::Snap(t, rows, mrows) = events.next().expect("snap") else {
                     panic!("expected SNAP for {tag}");
@@ -1206,10 +1546,10 @@ fn differential_bind_umount() {
     // Anti-vacuity: every non-seed step was really compared.
     let non_seed = script()
         .iter()
-        .filter(|s| !matches!(s, Step::Seed(_)))
+        .filter(|s| !matches!(s, Step::Seed(_) | Step::Chdir(_)))
         .count();
     assert_eq!(checked_steps, non_seed);
-    assert!(checked_steps >= 23, "script shrank: {checked_steps}");
+    assert!(checked_steps >= 44, "script shrank: {checked_steps}");
     let _ = std::fs::remove_dir_all(&sandbox);
     let _ = std::io::stdout().flush();
 }

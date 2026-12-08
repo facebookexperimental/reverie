@@ -589,7 +589,9 @@ pub enum RefuseReason {
     SuperblockNotCapable,
     /// No filesystem type given for a new mount (`EINVAL`).
     MissingFsType,
-    /// The filesystem type is not one Linux knows (`ENODEV`).
+    /// No filesystem type answers to the name whatever the kernel
+    /// registers: a dotted name on a type without subtypes
+    /// (`get_fs_type`, `ENODEV`).
     UnknownFsType,
     /// Mount data the filesystem rejects (`EINVAL`).
     BadMountData,

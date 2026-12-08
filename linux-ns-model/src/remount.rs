@@ -64,22 +64,6 @@ pub(crate) fn locks_allow(locks: MountLocks, old: u64, new: u64) -> bool {
                 == new & (MOUNT_ATTR__ATIME | MOUNT_ATTR_NODIRATIME))
 }
 
-fn owns(model: &Model, owner: Option<NsId>, user: NsId) -> bool {
-    // Whether `user` is `owner` or a descendant of it.
-    let Some(owner) = owner else {
-        return false;
-    };
-    let mut cur = Some(user);
-    for _ in 0..=model.namespaces.len() {
-        match cur {
-            Some(u) if u == owner => return true,
-            Some(u) => cur = model.namespaces.get(&u).and_then(|n| n.parent),
-            None => return false,
-        }
-    }
-    false
-}
-
 /// Admission after the target resolved to a visible mount of the
 /// caller's namespace.
 pub(crate) fn plan(
@@ -107,12 +91,12 @@ pub(crate) fn plan(
             sb_readonly: None,
         });
     }
+    // do_remount: ns_capable(sb->s_user_ns, CAP_SYS_ADMIN), with the
+    // owner of the caller's mount namespace standing for its user
+    // namespace.
     let sb = &model.superblocks[&m.sb];
     let ns_owner = model.namespaces[&caller_ns].owner_user_ns;
-    let capable = match (sb.owner_user_ns, ns_owner) {
-        (Some(sb_owner), Some(ns_owner)) => owns(model, Some(sb_owner), ns_owner),
-        _ => false,
-    };
+    let capable = ns_owner.is_some_and(|caller| model.capable_over(sb.owner_user_ns, caller));
     if !capable {
         return refuse(errno::EPERM, RefuseReason::SuperblockNotCapable);
     }

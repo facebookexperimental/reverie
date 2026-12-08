@@ -924,3 +924,353 @@ fn a_mount_point_removed_outside_a_transition_detaches_its_subtree() {
     // The namespace root cannot vanish this way.
     assert!(model.detach_vanished(ns, &[]).is_err());
 }
+
+/// `umount2` looks its target up with LOOKUP_MOUNTPOINT, so the walk steps
+/// onto the topmost mount stacked wherever it ends (`handle_lookup_down`,
+/// fs/namei.c), not only at a mount root: `cd /mnt; mount ... /mnt;
+/// umount .` unmounts what covers the working directory, a second `umount
+/// .` finds nothing mounted there (EINVAL), two stacked mounts go topmost
+/// first, and a caller chrooted to a directory a later mount covers
+/// unmounts that mount with `umount /`. Observed on 7.1.3 in a user
+/// namespace: `cd /m; mount -t tmpfs t2 /m; umount2(".", 0)` returns 0,
+/// then EINVAL; with two tmpfs stacked on /m, 0, 0, then EINVAL.
+#[test]
+fn umount_steps_onto_the_mount_covering_the_lookup_end() {
+    let (mut model, ns, _user, mut ids) = seed_host();
+    let root = model.namespace_root(ns).unwrap();
+    model.register_task(TaskKey(7), ns);
+    let proc_attrs = MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
+    let base = || {
+        vec![
+            row(1000, 999, "/", "/", 1),
+            attrs(row(1001, 1000, "/proc", "/", 2), proc_attrs),
+            row(1002, 1000, "/storage", "/", 3),
+        ]
+    };
+    let with = |extra: &[KernelMount]| {
+        let mut t = base();
+        t.extend_from_slice(extra);
+        t
+    };
+    // The working directory /mnt, taken before anything covers it.
+    let caller = ctx(&model, 7, ns, at(root, ""), at(root, "mnt"));
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(b"none".to_vec()),
+            target: b"/".to_vec(),
+            fs_type: None,
+            flags: MS_REC | MS_PRIVATE,
+            data: None,
+        }),
+        &[dir(1000, "")],
+        base(),
+    );
+    let bind_storage_on_mnt = |model: &mut Model, ids: &mut CounterIds, at_kernel: u64, table| {
+        step(
+            model,
+            ids,
+            &caller,
+            &Request::Mount(MountRequest {
+                source: Some(b"/storage".to_vec()),
+                target: b"/mnt".to_vec(),
+                fs_type: None,
+                flags: MS_BIND,
+                data: None,
+            }),
+            &[
+                dir(1002, ""),
+                dir(at_kernel, if at_kernel == 1000 { "mnt" } else { "" }),
+            ],
+            table,
+        )
+    };
+    let umount_dot = Request::Umount(UmountRequest {
+        target: b".".to_vec(),
+        flags: 0,
+    });
+    // statx(".") does not cross the mount: it names /mnt on the root mount.
+    let cwd_fact = || dir(1000, "mnt");
+
+    // One mount over the working directory.
+    let created = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1000,
+        with(&[row(1003, 1000, "/mnt", "/", 3)]),
+    )
+    .created;
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &umount_dot,
+        &[cwd_fact()],
+        base(),
+    );
+    assert_eq!(done.removed, created);
+    let Decision::Refuse(r) = model
+        .admit(&caller, &umount_dot, &[cwd_fact()])
+        .expect("no divergence")
+    else {
+        panic!("a second umount of a bare directory was admitted");
+    };
+    assert_eq!(
+        (r.errno, r.reason.name()),
+        (errno::EINVAL, "not-mount-point")
+    );
+
+    // Two mounts stacked over it: topmost first.
+    let lower = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1000,
+        with(&[row(1004, 1000, "/mnt", "/", 3)]),
+    )
+    .created;
+    // The second bind's target lookup crosses onto the first mount.
+    let upper = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1004,
+        with(&[
+            row(1004, 1000, "/mnt", "/", 3),
+            row(1005, 1004, "/mnt", "/", 3),
+        ]),
+    )
+    .created;
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &umount_dot,
+        &[cwd_fact()],
+        with(&[row(1004, 1000, "/mnt", "/", 3)]),
+    );
+    assert_eq!(done.removed, upper);
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &umount_dot,
+        &[cwd_fact()],
+        base(),
+    );
+    assert_eq!(done.removed, lower);
+
+    // A caller chrooted to /mnt before a mount covered it: `umount /` ends
+    // at its root, the covered directory, and steps onto the mount there
+    // (not the caller's root mount, which stays the root mount).
+    let chrooted = ctx(&model, 7, ns, at(root, "mnt"), at(root, "mnt"));
+    let created = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1000,
+        with(&[row(1006, 1000, "/mnt", "/", 3)]),
+    )
+    .created;
+    let done = step(
+        &mut model,
+        &mut ids,
+        &chrooted,
+        &Request::Umount(UmountRequest {
+            target: b"/".to_vec(),
+            flags: 0,
+        }),
+        &[cwd_fact()],
+        base(),
+    );
+    assert_eq!(done.removed, created);
+}
+
+/// `mountinfo` follows the reader's root as `show_mountinfo` does
+/// (fs/proc_namespace.c): `seq_path_root` writes each mount point relative
+/// to the root of the task the file names, and skips a mount whose walk up
+/// through its mount points never meets that root (`__prepend_path`,
+/// fs/d_path.c, `SEQ_SKIP`). Field 4 is the mount's own root in its
+/// filesystem whoever reads (`show_path`). A reader rooted at a plain
+/// directory is not shown the mount holding it, and is shown a mount
+/// stacked there later as `/`, with what lies below it.
+#[test]
+fn mountinfo_follows_the_readers_root() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let table = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/proc", "/", 2),
+        row(1002, 1000, "/storage", "/", 3),
+        // A bind of /storage/rootfs onto itself, and proc inside it.
+        row(1003, 1002, "/storage/rootfs", "/rootfs", 3),
+        row(1004, 1003, "/storage/rootfs/proc", "/", 2),
+        // /jail/sub mounted first, then a mount stacked on /jail itself,
+        // which covers /jail/sub.
+        row(1006, 1000, "/jail/sub", "/", 4),
+        row(1005, 1000, "/jail", "/", 5),
+    ];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let id = |kernel: u64| model.mount_by_kernel(kernel).expect("seeded");
+    let shown = |root: PathInNs| -> Vec<(u64, String, String)> {
+        let by_model: std::collections::BTreeMap<u64, u64> = table
+            .iter()
+            .map(|r| (id(r.mount_id).0, r.mount_id))
+            .collect();
+        view(&model, ns, &root)
+            .lines()
+            .map(|line| {
+                let f: Vec<&str> = line.split(' ').collect();
+                let model_id: u64 = f[0].parse().unwrap();
+                (by_model[&model_id], f[3].to_owned(), f[4].to_owned())
+            })
+            .collect()
+    };
+    let row_of = |k: u64, root: &str, point: &str| (k, root.to_owned(), point.to_owned());
+    // The namespace's root: every mount, at its namespace path.
+    assert_eq!(
+        shown(at(id(1000), "")),
+        vec![
+            row_of(1000, "/", "/"),
+            row_of(1001, "/", "/proc"),
+            row_of(1002, "/", "/storage"),
+            row_of(1003, "/rootfs", "/storage/rootfs"),
+            row_of(1004, "/", "/storage/rootfs/proc"),
+            row_of(1006, "/", "/jail/sub"),
+            row_of(1005, "/", "/jail"),
+        ]
+    );
+    // Rooted at the bind's root (chroot into a mount root).
+    assert_eq!(
+        shown(at(id(1003), "")),
+        vec![row_of(1003, "/rootfs", "/"), row_of(1004, "/", "/proc")]
+    );
+    // Rooted at /storage/rootfs on the storage mount, the directory the
+    // bind covers: the bind is shown as `/`, the storage mount is not.
+    assert_eq!(
+        shown(at(id(1002), "rootfs")),
+        vec![row_of(1003, "/rootfs", "/"), row_of(1004, "/", "/proc")]
+    );
+    // Rooted at /jail on the root mount before the mount stacked there:
+    // that mount is `/`, and /jail/sub below it, covered or not.
+    assert_eq!(
+        shown(at(id(1000), "jail")),
+        vec![row_of(1006, "/", "/sub"), row_of(1005, "/", "/")]
+    );
+    // Rooted at a directory nothing is mounted under.
+    assert_eq!(shown(at(id(1001), "self")), vec![]);
+}
+
+/// `ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)`, which a plain remount
+/// (`do_remount`) and `MNT_FORCE` (`can_umount`) need, holds when the
+/// caller's user namespace is the superblock's owner or an ancestor of it:
+/// `cap_capable` (security/commoncap.c) walks up from the owner. A caller in
+/// a user namespace below the owner is refused `EPERM`; a caller above an
+/// owner below it is not.
+#[test]
+fn superblock_capability_runs_from_the_superblocks_owner_up() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let child_user = model.add_namespace(NsKind::User, Some(user), Some(user), &mut ids);
+    let parent_ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let child_ns = model.add_namespace(NsKind::Mount, Some(parent_ns), Some(child_user), &mut ids);
+    // In each namespace: /up on a superblock the outer user namespace
+    // owns, /down on one the inner user namespace owns.
+    let seed = |model: &mut Model, ns: NsId, base: u64, ids: &mut CounterIds| {
+        let table = vec![
+            row(base, base - 1, "/", "/", base),
+            row(base + 1, base, "/up", "/", base + 1),
+            row(base + 2, base, "/down", "/", base + 2),
+        ];
+        model
+            .seed_from_kernel(
+                ns,
+                &table,
+                &mut |r: &KernelMount| KernelSeed {
+                    fs: tmpfs_facts(),
+                    root: None,
+                    locks: MountLocks::default(),
+                    sb_owner: Some(if r.mount_id == base + 2 {
+                        child_user
+                    } else {
+                        user
+                    }),
+                    created: Timespec {
+                        sec: 1_800_000_000,
+                        nsec: 0,
+                    },
+                },
+                ids,
+            )
+            .expect("seed");
+    };
+    seed(&mut model, parent_ns, 1000, &mut ids);
+    seed(&mut model, child_ns, 2000, &mut ids);
+    let decide = |model: &mut Model, ns: NsId, req: Request, kernel: u64| -> Result<(), String> {
+        let root = model.namespace_root(ns).unwrap();
+        let caller = ctx(model, 7, ns, at(root, ""), at(root, ""));
+        match model
+            .admit(&caller, &req, &[dir(kernel, "")])
+            .expect("no divergence")
+        {
+            Decision::Admit(p) => {
+                p.abort();
+                Ok(())
+            }
+            Decision::Refuse(r) => Err(format!("{} {}", r.errno.code(), r.reason.name())),
+        }
+    };
+    let remount = |target: &str| {
+        Request::Mount(MountRequest {
+            source: None,
+            target: target.as_bytes().to_vec(),
+            fs_type: None,
+            flags: MS_REMOUNT,
+            data: None,
+        })
+    };
+    let force = |target: &str| {
+        Request::Umount(UmountRequest {
+            target: target.as_bytes().to_vec(),
+            flags: MNT_FORCE,
+        })
+    };
+    let not_capable = Err("1 superblock-not-capable".to_owned());
+    // From the outer namespace: capable over both owners.
+    assert_eq!(decide(&mut model, parent_ns, remount("/up"), 1001), Ok(()));
+    assert_eq!(
+        decide(&mut model, parent_ns, remount("/down"), 1002),
+        Ok(())
+    );
+    assert_eq!(decide(&mut model, parent_ns, force("/up"), 1001), Ok(()));
+    assert_eq!(decide(&mut model, parent_ns, force("/down"), 1002), Ok(()));
+    // From the inner namespace: only over its own superblock.
+    assert_eq!(
+        decide(&mut model, child_ns, remount("/up"), 2001),
+        not_capable
+    );
+    assert_eq!(decide(&mut model, child_ns, remount("/down"), 2002), Ok(()));
+    assert_eq!(
+        decide(&mut model, child_ns, force("/up"), 2001),
+        not_capable
+    );
+    assert_eq!(decide(&mut model, child_ns, force("/down"), 2002), Ok(()));
+}

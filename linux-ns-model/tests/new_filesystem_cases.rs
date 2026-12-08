@@ -161,13 +161,102 @@ fn new_filesystem_admission_table() {
             want: Want::Refuse(errno::EINVAL, "missing-fs-type"),
         },
         Case {
-            name: "filesystem type Linux does not know",
-            cite: "mount(2) ERRORS ENODEV: filesystemtype not configured in the kernel",
+            name: "a type outside the model's lists",
+            cite: "get_fs_type (fs/filesystems.c): ENODEV only if no registered or loadable \
+                   (request_module fs-<name>) type has the name, a host fact: refused by name",
             fs_type: Some(b"nosuchfs"),
             data: None,
             target_type: Directory,
             memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:unmodeled"),
+        },
+        Case {
+            name: "fuse with a subtype resolves to fuse",
+            cite: "get_fs_type: a dotted name finds its base type, kept when it has \
+                   FS_HAS_SUBTYPE (fuse, fs/fuse/inode.c): refused by name as fuse",
+            fs_type: Some(b"fuse.fuse-overlayfs"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:fuse"),
+        },
+        Case {
+            name: "fuseblk with a subtype resolves to fuseblk",
+            cite: "get_fs_type: fuseblk has FS_HAS_SUBTYPE (fs/fuse/inode.c)",
+            fs_type: Some(b"fuseblk.ntfs"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:fuseblk"),
+        },
+        Case {
+            name: "cpuset exists only with CONFIG_CPUSETS_V1",
+            cite: "cgroup_init (kernel/cgroup/cgroup.c) registers cpuset under \
+                   CONFIG_CPUSETS_V1: a host fact, refused by name",
+            fs_type: Some(b"cpuset"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:unmodeled"),
+        },
+        Case {
+            name: "binder exists only with CONFIG_ANDROID_BINDERFS",
+            cite: "binderfs registers binder under CONFIG_ANDROID_BINDERFS: refused by name",
+            fs_type: Some(b"binder"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:unmodeled"),
+        },
+        Case {
+            name: "bcachefs exists only as an out-of-tree module",
+            cite: "removed from mainline in Linux 6.18; request_module may still load one: \
+                   refused by name",
+            fs_type: Some(b"bcachefs"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:unmodeled"),
+        },
+        Case {
+            name: "an empty type",
+            cite: "get_fs_type(\"\") answers from the registered set and request_module: \
+                   refused by name",
+            fs_type: Some(b""),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:unmodeled"),
+        },
+        Case {
+            name: "a dotted name on a modeled type",
+            cite: "get_fs_type: tmpfs lacks FS_HAS_SUBTYPE (mm/shmem.c), so NULL whether or \
+                   not it is registered; do_new_mount: ENODEV",
+            fs_type: Some(b"tmpfs.x"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
             want: Want::Refuse(errno::ENODEV, "unknown-fs-type"),
+        },
+        Case {
+            name: "a modeled type with an empty subtype",
+            cite: "get_fs_type: the dot alone rejects overlay (fs/overlayfs/super.c, no \
+                   FS_HAS_SUBTYPE): ENODEV before do_new_mount's empty-subtype EINVAL",
+            fs_type: Some(b"overlay."),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::ENODEV, "unknown-fs-type"),
+        },
+        Case {
+            name: "a dotted name on a known unmodeled type",
+            cite: "ext4.x is ENODEV only if the type registered as ext4 lacks FS_HAS_SUBTYPE, \
+                   which the model does not hold for every host: refused by name",
+            fs_type: Some(b"ext4.x"),
+            data: None,
+            target_type: Directory,
+            memory: GIB,
+            want: Want::Refuse(errno::EPERM, "new-filesystem:unmodeled"),
         },
         Case {
             name: "known filesystem type the model does not create",
@@ -239,7 +328,7 @@ fn new_filesystem_admission_table() {
             ),
         }
     }
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 22);
 }
 
 #[test]
