@@ -18,6 +18,16 @@ use serde::Serialize;
 
 use super::*;
 
+#[test]
+fn default_continuation_needs_no_native_owner_or_transport_lookup() {
+    FatalSession::default()
+        .native_continuation(
+            || panic!("default continuation queried the native owner"),
+            || panic!("default continuation queried the native transport"),
+        )
+        .unwrap();
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 enum Mode {
     #[default]

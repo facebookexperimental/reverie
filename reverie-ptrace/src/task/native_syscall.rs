@@ -242,14 +242,26 @@ impl FatalSession {
     /// not remove this retained owner or prove its effects ended.
     pub(super) fn native_continuation(
         &self,
-        owner: &safeptrace::TerminalCleanup,
-        transport: Option<&Arc<NativeAttempt>>,
+        owner: impl FnOnce() -> safeptrace::TerminalCleanup,
+        transport: impl FnOnce() -> Option<Arc<NativeAttempt>>,
     ) -> Result<(), &'static str> {
+        // Ordinary continuations must not acquire the ledger lock, look up a
+        // notifier registration, or inspect a transport when nothing opts in.
+        // Insertion and pruning update this cache while holding the ledger
+        // lock. A true value may outlive settlement until pruning; a false
+        // value never hides a registered required attempt.
+        if !self.native_completion_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let owner = owner();
+        let transport = transport();
         let attempts = self.native_attempts.lock().unwrap();
         if attempts.iter().any(|attempt| {
-            attempt.owner.same_generation(owner)
+            attempt.owner.same_generation(&owner)
                 && attempt.completion_requirement == NativeCompletionRequirement::BeforeGuestResume
-                && !transport.is_some_and(|transport| Arc::ptr_eq(transport, attempt))
+                && !transport
+                    .as_ref()
+                    .is_some_and(|transport| Arc::ptr_eq(transport, attempt))
                 && *attempt.state.lock().unwrap() != AttemptState::Settled
         }) {
             Err("native-completion-required-before-continuation")
@@ -317,10 +329,34 @@ impl FatalSession {
     }
 
     fn prune_native_attempts(&self) {
-        self.native_attempts
-            .lock()
-            .unwrap()
-            .retain(|attempt| *attempt.state.lock().unwrap() != AttemptState::Settled);
+        let mut attempts = self.native_attempts.lock().unwrap();
+        let mut removed_required = false;
+        attempts.retain(|attempt| {
+            if *attempt.state.lock().unwrap() == AttemptState::Settled {
+                removed_required |= attempt.completion_requirement
+                    == NativeCompletionRequirement::BeforeGuestResume;
+                false
+            } else {
+                true
+            }
+        });
+        if removed_required {
+            self.native_completion_pending.store(
+                attempts.iter().any(|attempt| {
+                    attempt.completion_requirement == NativeCompletionRequirement::BeforeGuestResume
+                }),
+                Ordering::Release,
+            );
+        }
+    }
+
+    fn retain_native_attempt(&self, attempt: Arc<NativeAttempt>) {
+        let mut attempts = self.native_attempts.lock().unwrap();
+        if attempt.completion_requirement == NativeCompletionRequirement::BeforeGuestResume {
+            self.native_completion_pending
+                .store(true, Ordering::Release);
+        }
+        attempts.push(attempt);
     }
 }
 
@@ -329,11 +365,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         &self,
         context: Option<&NativeCallContext>,
     ) -> Result<(), TraceError> {
-        let transport = context.and_then(|context| context.attempt.lock().unwrap().clone());
         self.fatal_session()
             .native_continuation(
-                &self.assume_stopped().terminal_cleanup(),
-                transport.as_ref(),
+                || self.assume_stopped().terminal_cleanup(),
+                || context.and_then(|context| context.attempt.lock().unwrap().clone()),
             )
             .map_err(|error| self.input_failure(error))
     }
@@ -784,10 +819,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         });
         self.global_state
             .fatal_session
-            .native_attempts
-            .lock()
-            .unwrap()
-            .push(attempt.clone());
+            .retain_native_attempt(attempt.clone());
         *context.attempt.lock().unwrap() = Some(attempt);
         Ok(())
     }

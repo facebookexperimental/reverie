@@ -3583,6 +3583,7 @@ pub(crate) struct FatalSession {
     reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
     native_sequence: AtomicU64,
     native_attempts: StdMutex<Vec<Arc<native_syscall::NativeAttempt>>>,
+    native_completion_pending: AtomicBool,
     native_operations: StdMutex<Vec<native_syscall::NativeOperationOwner>>,
     input_generations: StdMutex<
         Vec<(
@@ -7663,7 +7664,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         let input_pid = self.pid();
         let mut step = move |task: Stopped, request: StepRequest| {
             let unit = request.unit;
-            if let Err(error) = input_session.native_continuation(&task.terminal_cleanup(), None) {
+            if let Err(error) =
+                input_session.native_continuation(|| task.terminal_cleanup(), || None)
+            {
                 input_session.fail_at(
                     BackendFailure {
                         pid: input_pid,
