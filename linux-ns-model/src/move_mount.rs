@@ -19,9 +19,13 @@
 //! `ENOTDIR`); a tree with an unbindable mount may not move under a
 //! shared mount (`EINVAL`); and the target may not be inside the
 //! moved tree (`ELOOP`). The moved mount keeps its subtree and goes
-//! on top of whatever is mounted at the target. Moving under a
-//! shared destination (which makes the moved tree shared and
-//! propagates copies) is refused by name in this version.
+//! on top of whatever is mounted at the target. Under a shared
+//! destination every mount of the moved tree without a peer group gets
+//! a new one (`invent_group_ids`), and copies of the tree propagate to
+//! the destination's receivers as a recursive bind's would
+//! (`transition::apply_move`). A receiver inside the moved tree itself,
+//! a peer of the destination that moves with it, receives a copy too,
+//! made from the tree as it was before any copy (`propagate_mnt`).
 
 use alloc::vec::Vec;
 
@@ -38,6 +42,11 @@ pub(crate) struct MovePlan {
     pub(crate) moved: MountId,
     pub(crate) dest: MountId,
     pub(crate) rel: Vec<u8>,
+    /// Whether the destination is shared, so the moved tree becomes
+    /// shared and propagates.
+    pub(crate) dest_shared: bool,
+    /// The destination's receivers of the moved tree's copies.
+    pub(crate) copies: Vec<crate::bind::CopySpec>,
 }
 
 fn is_ancestor(model: &Model, anc: MountId, mut m: MountId) -> bool {
@@ -92,13 +101,17 @@ pub(crate) fn plan(
     if is_ancestor(model, moved, dest) {
         return refuse(errno::ELOOP, RefuseReason::MountLoop);
     }
-    if dest_shared {
-        return refuse(errno::EPERM, RefuseReason::Unsupported("move-under-shared"));
-    }
+    let copies = if dest_shared {
+        crate::bind::receivers_at(model, dest, &tgt.below_mount_root)
+    } else {
+        Vec::new()
+    };
     Ok(MovePlan {
         moved,
         dest,
         rel: tgt.below_mount_root.clone(),
+        dest_shared,
+        copies,
     })
 }
 

@@ -61,9 +61,16 @@ use crate::request::UMOUNT_NOFOLLOW;
 use crate::request::UmountRequest;
 use crate::types::MountId;
 
+/// A surviving overmount of a propagated victim, with the parent and the
+/// mount point it slides to (`reparent`).
+pub(crate) type Reparent = (MountId, MountId, Vec<u8>);
+
 pub(crate) struct UmountPlan {
     pub(crate) victims: Vec<MountId>,
     pub(crate) removed: Vec<MountId>,
+    /// Surviving overmounts of propagated victims, each with where it
+    /// slides to.
+    pub(crate) reparents: Vec<Reparent>,
     pub(crate) detach: bool,
     pub(crate) success_possible: bool,
 }
@@ -184,34 +191,166 @@ pub(crate) fn plan_umount(
     if victim.parent == victim.id {
         return Ok(refuse(errno::EINVAL, RefuseReason::NamespaceRoot));
     }
-    // Counterparts: the topmost mount at the same relative path
-    // under each propagation receiver of the victim's parent,
-    // when it is the same filesystem object (same superblock and
-    // root) the propagation originally copied.
+    // `umount_tree`: the unmount takes the victim, with its whole subtree
+    // under MNT_DETACH (a victim with submounts is busy otherwise), and
+    // then what propagation adds (`propagate_umount`).
+    let mut set: Vec<MountId> = Vec::new();
+    if detach {
+        subtree(model, victim_id, &mut set);
+    } else {
+        set.push(victim_id);
+    }
+    let success_possible = detach || model.children(victim_id).is_empty();
+    let (propagated, reparents) = propagate_umount(model, &set);
     let mut victims: Vec<MountId> = alloc::vec![victim_id];
-    for (recv, _) in model.propagation_receivers(victim.parent) {
-        if let Some(w) = model.topmost_at(recv, &victim.mountpoint_in_parent) {
-            let wm = &model.mounts[&w];
-            if w != victim_id && wm.sb == victim.sb && wm.root == victim.root {
-                victims.push(w);
-            }
-        }
-    }
-    let success_possible = detach || victims.iter().all(|v| model.children(*v).is_empty());
-    let mut removed: Vec<MountId> = Vec::new();
-    for v in &victims {
-        if detach {
-            subtree(model, *v, &mut removed);
-        } else {
-            removed.push(*v);
-        }
-    }
+    victims.extend(propagated.iter().copied());
+    let mut removed = set;
+    removed.extend(propagated);
     Ok(Ok(Plan::Umount(UmountPlan {
         victims,
         removed,
+        reparents,
         detach,
         success_possible,
     })))
+}
+
+/// Linux's `propagate_umount` (fs/pnode.c as rewritten for 6.16;
+/// Documentation/filesystems/propagate_umount.txt): the mounts an unmount
+/// of `set` takes besides `set` itself, and where each surviving overmount
+/// of one of them slides to.
+///
+/// - Candidates (`gather_candidates`): for each member of `set`, what each
+///   mount in the propagation tree of its parent has attached at the
+///   member's mount point itself (`__lookup_mnt`, not what is stacked on
+///   it), where that place is below the receiver's root.
+/// - Trimming (`trim_one`, `trim_ancestors`): a candidate is taken only if
+///   no surviving mount would end up attached inside it at any place but
+///   its root. A surviving mount on a candidate's root (a mount a
+///   propagation tucked there) does not stop it: it slides down.
+/// - Locks (`handle_locked`): a candidate locked to its parent is taken
+///   only together with that parent, so that nothing it hides is revealed.
+/// - Reparenting (`reparent`): each surviving overmount of a taken
+///   candidate slides to where the bottom of the taken stack below it was
+///   attached.
+fn propagate_umount(model: &Model, set: &[MountId]) -> (Vec<MountId>, Vec<Reparent>) {
+    let in_set: BTreeSet<MountId> = set.iter().copied().collect();
+    let mut candidates: Vec<MountId> = Vec::new();
+    for member in set {
+        let mm = &model.mounts[member];
+        if mm.parent == *member {
+            continue;
+        }
+        let point = crate::model::join_path(
+            &model.mounts[&mm.parent].kernel_root,
+            &mm.mountpoint_in_parent,
+        );
+        for receiver in model.propagation_tree(mm.parent) {
+            let Some(rel) =
+                crate::model::relative_below(&model.mounts[&receiver].kernel_root, &point)
+            else {
+                continue;
+            };
+            if let Some(child) = model.attached_at(receiver, &rel)
+                && !in_set.contains(&child)
+                && !candidates.contains(&child)
+            {
+                candidates.push(child);
+            }
+        }
+    }
+    // Trim to a fixed point: `taken` holds the candidates still to go.
+    let mut taken: BTreeSet<MountId> = candidates.iter().copied().collect();
+    let survives =
+        |taken: &BTreeSet<MountId>, m: MountId| !in_set.contains(&m) && !taken.contains(&m);
+    // Whether a surviving mount ends up in the place of `child`: it
+    // survives itself, or it goes while something on it survives.
+    fn carries(
+        model: &Model,
+        child: MountId,
+        survives: &dyn Fn(MountId) -> bool,
+        depth: usize,
+    ) -> bool {
+        if survives(child) {
+            return true;
+        }
+        if depth > 1_000 {
+            return true;
+        }
+        model.children(child).into_iter().any(|n| {
+            survives(n)
+                || (model.mounts[&n].mountpoint_in_parent.is_empty()
+                    && carries(model, n, survives, depth + 1))
+        })
+    }
+    loop {
+        let mut excluded = Vec::new();
+        for &c in &candidates {
+            if !taken.contains(&c) {
+                continue;
+            }
+            let survives_now = |m: MountId| survives(&taken, m);
+            let blocked = model.children(c).into_iter().any(|n| {
+                !in_set.contains(&n)
+                    && !model.mounts[&n].mountpoint_in_parent.is_empty()
+                    && carries(model, n, &survives_now, 0)
+            });
+            if blocked {
+                excluded.push(c);
+            }
+        }
+        if excluded.is_empty() {
+            break;
+        }
+        for c in excluded {
+            taken.remove(&c);
+        }
+    }
+    // Locks: a locked candidate goes only with its parent.
+    fn goes(
+        model: &Model,
+        m: MountId,
+        in_set: &BTreeSet<MountId>,
+        taken: &BTreeSet<MountId>,
+        depth: usize,
+    ) -> bool {
+        if in_set.contains(&m) {
+            return true;
+        }
+        if !taken.contains(&m) || depth > 1_000 {
+            return false;
+        }
+        let mm = &model.mounts[&m];
+        !mm.locks.to_parent || (mm.parent != m && goes(model, mm.parent, in_set, taken, depth + 1))
+    }
+    let propagated: Vec<MountId> = candidates
+        .iter()
+        .copied()
+        .filter(|c| goes(model, *c, &in_set, &taken, 0))
+        .collect();
+    let gone: BTreeSet<MountId> = in_set.iter().chain(propagated.iter()).copied().collect();
+    let mut reparents: Vec<Reparent> = Vec::new();
+    for &u in &propagated {
+        let Some(over) = model.attached_at(u, b"") else {
+            continue;
+        };
+        if gone.contains(&over) {
+            continue;
+        }
+        let mut at = over;
+        let (mut parent, mut point);
+        loop {
+            let am = &model.mounts[&at];
+            point = am.mountpoint_in_parent.clone();
+            parent = am.parent;
+            if !gone.contains(&parent) || parent == at {
+                break;
+            }
+            at = parent;
+        }
+        reparents.push((over, parent, point));
+    }
+    (propagated, reparents)
 }
 
 pub(crate) fn commit_umount(
@@ -267,6 +406,11 @@ pub(crate) fn commit_umount(
 /// group that loses its last member to that group's master), then
 /// is detached (record kept for descriptor lookups) or deleted.
 pub(crate) fn apply_umount(model: &mut Model, plan: &UmountPlan) {
+    for (over, parent, point) in &plan.reparents {
+        let m = model.mounts.get_mut(over).expect("planned overmount");
+        m.parent = *parent;
+        m.mountpoint_in_parent = point.clone();
+    }
     for id in &plan.removed {
         crate::propagation::make_private(model, *id);
     }

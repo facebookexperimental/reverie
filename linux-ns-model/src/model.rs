@@ -681,31 +681,34 @@ impl Model {
         })
     }
 
-    /// The topmost visible mount stacked at (`parent`, `rel`):
-    /// a child of `parent` at `rel`, followed through mounts
-    /// stacked on its root.
-    pub(crate) fn topmost_at(&self, parent: MountId, rel: &[u8]) -> Option<MountId> {
-        let mut current = self
-            .children(parent)
+    /// The visible mount attached to `parent` at `rel` itself, not
+    /// followed through what is stacked on it (`__lookup_mnt`). Linux
+    /// keeps at most one mount on a mount point of a parent, putting a
+    /// later one beneath it (`attach_recursive_mnt`); the latest is
+    /// taken should the model hold more.
+    pub(crate) fn attached_at(&self, parent: MountId, rel: &[u8]) -> Option<MountId> {
+        self.children(parent)
             .into_iter()
-            .find(|id| self.mounts[id].mountpoint_in_parent == rel)?;
-        loop {
-            match self
-                .children(current)
-                .into_iter()
-                .find(|id| self.mounts[id].mountpoint_in_parent.is_empty())
-            {
-                Some(next) => current = next,
-                None => return Some(current),
-            }
-        }
+            .rev()
+            .find(|id| self.mounts[id].mountpoint_in_parent == rel)
     }
 
-    /// Mounts that receive a mount/unmount event under `parent`
-    /// (`sharedsubtree.rst`: every peer of the parent's group and
-    /// every slave of that group, in any namespace). Ordered by
-    /// visible path for a stable prediction.
-    pub(crate) fn propagation_receivers(&self, parent: MountId) -> Vec<(MountId, ReceiverKind)> {
+    /// The topmost mount stacked on the root of `mount`, each mounted on
+    /// the root of the one below it, or `mount` itself when none is
+    /// (`topmost_overmount`).
+    pub(crate) fn topmost_overmount(&self, mut mount: MountId) -> MountId {
+        while let Some(above) = self.attached_at(mount, b"") {
+            mount = above;
+        }
+        mount
+    }
+
+    /// Every mount in the propagation tree below `parent`, as
+    /// `propagation_next(parent, parent)` walks it (fs/pnode.c): the
+    /// peers of its group, the slaves of that group, and, for each slave
+    /// that is shared, its own peers and slaves in turn. `parent` itself
+    /// is not listed; a parent without a peer group has no tree.
+    pub(crate) fn propagation_tree(&self, parent: MountId) -> Vec<MountId> {
         let Some(group) = self
             .mounts
             .get(&parent)
@@ -713,21 +716,36 @@ impl Model {
         else {
             return Vec::new();
         };
-        let mut out: Vec<(MountId, ReceiverKind)> = self
-            .mounts
-            .values()
-            .filter(|m| m.id != parent && m.state == MountState::Visible)
-            .filter_map(|m| {
-                if m.propagation.peer_group() == Some(group) {
-                    Some((m.id, ReceiverKind::Peer))
-                } else if m.propagation.master() == Some(group) {
-                    Some((m.id, ReceiverKind::Slave))
-                } else {
-                    None
+        let mut groups = alloc::vec![group];
+        let mut seen_groups: alloc::collections::BTreeSet<u64> =
+            alloc::collections::BTreeSet::new();
+        seen_groups.insert(group);
+        let mut out: Vec<MountId> = Vec::new();
+        let mut i = 0;
+        while i < groups.len() {
+            let g = groups[i];
+            i += 1;
+            for m in self.mounts.values() {
+                if m.id == parent || m.state != MountState::Visible {
+                    continue;
                 }
-            })
-            .collect();
-        out.sort_by_key(|a| self.visible_path(a.0));
+                let member = m.propagation.peer_group() == Some(g);
+                let slave = m.propagation.master() == Some(g);
+                if !member && !slave {
+                    continue;
+                }
+                if !out.contains(&m.id) {
+                    out.push(m.id);
+                }
+                if slave
+                    && let Some(own) = m.propagation.peer_group()
+                    && seen_groups.insert(own)
+                {
+                    groups.push(own);
+                }
+            }
+        }
+        out.sort_by_key(|id| self.visible_path(*id));
         out
     }
 
