@@ -262,6 +262,14 @@ fn an_inherited_filter_trapping_the_installation_is_named() {
 /// signal; the reporter, armed again after that preparation, names the call
 /// and ends the process with status 127. Without that second arming the trap
 /// meets SIGSYS's default action and the process dies by SIGSYS, unnamed.
+///
+/// Limits:
+/// - The trapped call is the first counter pause, late in installation. A
+///   second arming that moved later, but still ran before that pause, would
+///   pass as well. The test shows only that the reporter is armed again by
+///   the pause.
+/// - Without a bound branch counter (no usable PMU) installation makes no
+///   pause at all. The guest then reports `unmeasured`, and so does this test.
 #[test]
 fn an_inherited_filter_trapping_installation_after_signal_preparation_is_named() {
     let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
@@ -273,6 +281,12 @@ fn an_inherited_filter_trapping_installation_after_signal_preparation_is_named()
         .arg("fixed-gate-inherited-rearm-trap-filter")
         .arg(&socket);
     let output = bounded_output(command);
+    if output.status.code() == Some(0)
+        && output.stdout == b"fixed gate rearm window: unmeasured: no branch counter is bound\n"
+    {
+        eprintln!("fixed-gate-inherited-rearm-trap-filter: unmeasured: no branch counter is bound");
+        return;
+    }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(127), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -423,20 +437,38 @@ fn full_pipe() -> (std::fs::File, std::fs::File) {
 /// its reason there, whole. The file lies in the temporary directory, btrfs
 /// on this project's hosts, which answers a non-waiting (`RWF_NOWAIT`) write
 /// to a copy-on-write file with EAGAIN; the plain write a regular file gets
-/// takes it.
+/// takes it. Where the file system takes such a write (tmpfs, ext4), both
+/// forms would write the line, and the test reports "unmeasured" for that
+/// distinction.
 #[test]
 fn failed_published_installation_names_its_reason_in_a_regular_file() {
+    use std::os::fd::AsRawFd;
     let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("coordinator.sock");
     let _coordinator = start_coordinator(binary, &socket);
     let path = directory.path().join("stderr");
+    let file = std::fs::File::create(&path).unwrap();
+    // A write this probe makes lands at offset 0, before the guest's line.
+    let vector = libc::iovec {
+        iov_base: b"x".as_ptr() as *mut libc::c_void,
+        iov_len: 1,
+    };
+    let written = unsafe { libc::pwritev2(file.as_raw_fd(), &vector, 1, 0, libc::RWF_NOWAIT) };
+    let error = std::io::Error::last_os_error().raw_os_error();
+    if written != -1 || error != Some(libc::EAGAIN) {
+        eprintln!(
+            "failed_published_installation_names_its_reason_in_a_regular_file: unmeasured: this \
+             file system answers an RWF_NOWAIT write with {written} (errno {error:?}), not \
+             EAGAIN, so this run cannot tell a plain write from a non-waiting one"
+        );
+    }
     let mut child = Coordinator(
         Command::new(binary)
             .arg("fixed-gate-install-failure")
             .arg(&socket)
             .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&path).unwrap())
+            .stderr(file)
             .spawn()
             .unwrap(),
     );
@@ -448,9 +480,9 @@ fn failed_published_installation_names_its_reason_in_a_regular_file() {
 }
 
 /// A failure after publication whose standard error is a full pipe sends its
-/// reason, whole, to the Tool output socket the guest reserved (where Hermit
-/// reads records under `--verify`), leaves the pipe as it was, and waits for
-/// nothing.
+/// reason, whole, to the Tool output socket the guest reserved (where an
+/// embedder reads its Tool's records), leaves the pipe as it was, and waits
+/// for nothing.
 #[test]
 fn failed_published_installation_sends_its_reason_to_the_tool_output_socket() {
     use std::io::Read;

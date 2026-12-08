@@ -288,12 +288,20 @@ pub fn inherited_trap_filter(path: &Path) {
 /// again after that, names the call and ends the process with status 127.
 /// (Under fixed gates with site patching off, installation runs the paused
 /// guest clock, which issues this ioctl once, on the installing thread.)
+///
+/// Without a bound branch counter (no usable PMU) installation pauses
+/// nothing and makes no such ioctl. It then returns, and the guest prints
+/// one `unmeasured` line and exits 0.
 pub fn inherited_rearm_trap_filter(path: &Path) {
     refuse_core_dumps();
     install_foreign_ioctl_filter(PERF_EVENT_IOC_DISABLE, libc::SECCOMP_RET_TRAP | 0x2c);
     unsafe {
         std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
         let _ = reverie_liteinst::install_tool::<FixedGateTool>(path);
+    }
+    if reverie_inguest::guest::clock::read_guest_rcb_clock().is_err() {
+        println!("fixed gate rearm window: unmeasured: no branch counter is bound");
+        std::process::exit(0);
     }
     panic!("installation under a filter that traps its counter pause returned");
 }
@@ -431,8 +439,8 @@ pub fn install_failure(path: &Path) {
 }
 
 /// [`install_failure`] in a process whose embedder reserved a Tool output
-/// socket, as Hermit reserves its DETLOG socket: the caller passes the
-/// socket at descriptor number `socket`.
+/// socket for its Tool's records: the caller passes the socket at
+/// descriptor number `socket`.
 pub fn install_failure_with_tool_output(path: &Path, socket: libc::c_int) {
     unsafe { reverie_liteinst::reserve_tool_output_fd(socket, b"retired\n") }
         .expect("reserve the Tool output socket");

@@ -37,9 +37,9 @@
 //!   SIGSYS death itself (design r2 section 2.1); that is not built.
 //! - The reporter guards installation only from its start
 //!   (`guest::tool_install`). A trap of a syscall that an embedder's
-//!   constructor makes before it calls the installer (Hermit's Detcore
-//!   constructor lists `/proc/self/fd` first) meets the process's own SIGSYS
-//!   action, by default death by SIGSYS, unnamed.
+//!   constructor makes before it calls the installer (for example, a
+//!   constructor that lists its descriptors first) meets the process's own
+//!   SIGSYS action, by default death by SIGSYS, unnamed.
 //!
 //! A terminal reason goes out without the process ever waiting for a reader
 //! ([`report_terminal_reason`]): a full pipe must not keep an ending process
@@ -160,9 +160,9 @@ const TERMINAL_LINE_BYTES: usize = 512;
 ///   embedder's own constructor refusals go there too.
 /// - When standard error did not take the whole line (a full pipe or
 ///   socket, a closed or unwritable descriptor) and the embedder reserved a
-///   Tool output socket (`guest::protect::reserve_tool_output_fd`; Hermit
-///   reads its records from one under `--verify`), the same line goes there
-///   in one send that does not wait ([`send_without_waiting`]).
+///   Tool output socket (`guest::protect::reserve_tool_output_fd`, for an
+///   embedder that reads its Tool's records from that socket), the same line
+///   goes there in one send that does not wait ([`send_without_waiting`]).
 ///
 /// Nothing else can take the line without waiting, so with neither it is
 /// lost; the exit status still says that the process ended this way.
@@ -226,7 +226,7 @@ unsafe fn report_line(stderr: libc::c_int, tool_output: Option<libc::c_int>, lin
 }
 
 /// One write of `bytes` to `fd` that cannot wait for a reader, chosen by
-/// the file's kind (`fstat` first), and whether it wrote all of `bytes`:
+/// the file's kind ([`file_kind`]), and whether it wrote all of `bytes`:
 /// - a regular file or block device: one plain `write`, which waits for
 ///   storage, never for a reader. Not the non-waiting form: btrfs answers
 ///   `RWF_NOWAIT` on a copy-on-write file with EAGAIN (fs/btrfs/file.c
@@ -238,26 +238,20 @@ unsafe fn report_line(stderr: libc::c_int, tool_output: Option<libc::c_int>, lin
 ///   (EOPNOTSUPP: a terminal, a named FIFO), one write through a
 ///   non-blocking description of its own, `/proc/self/fd/N` opened
 ///   `O_NONBLOCK`, which leaves the guest's description as it is.
-/// - anything else (a closed number, a directory, an `O_PATH` descriptor):
-///   nothing.
+/// - anything else, or a kind that could not be learned (a closed number, a
+///   directory, an `O_PATH` descriptor): nothing.
 ///
-/// A short write is not resumed.
+/// A short write is not resumed. No reader can hold the write. Storage still
+/// can: a regular file on a network or FUSE file system whose server has
+/// stopped answering can hold the plain write, and the reopening of a FIFO
+/// there, until the server answers.
 ///
 /// # Safety
 /// `fd` is any descriptor number; the calls go through the trusted gate.
 pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) -> bool {
-    let mut status = core::mem::MaybeUninit::<libc::stat>::zeroed();
-    if unsafe {
-        raw_syscall6(
-            libc::SYS_fstat,
-            [fd as u64, status.as_mut_ptr() as u64, 0, 0, 0, 0],
-        )
-    } != 0
-    {
+    let Some(kind) = (unsafe { file_kind(fd) }) else {
         return false;
-    }
-    // SAFETY: fstat filled the whole structure.
-    let kind = unsafe { status.assume_init() }.st_mode & libc::S_IFMT;
+    };
     let written = match kind {
         libc::S_IFREG | libc::S_IFBLK => unsafe {
             raw_syscall6(
@@ -302,6 +296,89 @@ pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) -> boo
         _ => return false,
     };
     written == bytes.len() as i64
+}
+
+/// The kind of the file behind `fd`, its nonzero `S_IFMT` bits, or `None`
+/// when it cannot be learned without waiting.
+///
+/// `statx(AT_STATX_DONT_SYNC)` first: it answers from cached attributes
+/// instead of asking a network or FUSE file system. When `statx` fails (a
+/// seccomp policy may deny it) or names no type, two questions the open file
+/// answers from memory: `fcntl(F_GETPIPE_SZ)`, which only a pipe or FIFO
+/// answers, and `getsockopt(SO_TYPE)`, which only a socket answers. Any other
+/// file then has no kind here, and nothing is written to it.
+///
+/// No `fstat`: once its cached attributes have expired it asks a network or
+/// FUSE file system, and waits for a server that may have stopped answering.
+///
+/// A call that returns 0 but names nothing has failed: a seccomp policy that
+/// answers with errno 0 makes a call return 0 and fill in nothing. So a
+/// `statx` result without `STATX_TYPE` in its mask or with a zero type, a pipe
+/// size of 0 and a socket type of 0 are not answers.
+///
+/// # Safety
+/// `fd` is any descriptor number; the calls go through the trusted gate.
+unsafe fn file_kind(fd: libc::c_int) -> Option<libc::mode_t> {
+    // `struct statx` as Linux defines it (include/uapi/linux/stat.h): 256
+    // bytes, which the kernel writes whole, with `stx_mask` at offset 0 and
+    // `stx_mode` at offset 28.
+    #[repr(C, align(8))]
+    struct Statx([u8; 256]);
+    const STX_MASK: usize = 0;
+    const STX_MODE: usize = 28;
+    let mut statx = Statx([0; 256]);
+    let inspected = unsafe {
+        raw_syscall6(
+            libc::SYS_statx,
+            [
+                fd as u64,
+                c"".as_ptr() as u64,
+                (libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC) as u64,
+                u64::from(libc::STATX_TYPE),
+                (&raw mut statx) as u64,
+                0,
+            ],
+        )
+    } == 0;
+    if inspected {
+        let bytes = &statx.0;
+        let mask = u32::from_ne_bytes([
+            bytes[STX_MASK],
+            bytes[STX_MASK + 1],
+            bytes[STX_MASK + 2],
+            bytes[STX_MASK + 3],
+        ]);
+        let mode = u16::from_ne_bytes([bytes[STX_MODE], bytes[STX_MODE + 1]]);
+        let kind = libc::mode_t::from(mode) & libc::S_IFMT;
+        if mask & libc::STATX_TYPE != 0 && kind != 0 {
+            return Some(kind);
+        }
+    }
+    if unsafe {
+        raw_syscall6(
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_GETPIPE_SZ as u64, 0, 0, 0, 0],
+        )
+    } > 0
+    {
+        return Some(libc::S_IFIFO);
+    }
+    let mut socket_type: libc::c_int = 0;
+    let mut length = core::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let answered = unsafe {
+        raw_syscall6(
+            libc::SYS_getsockopt,
+            [
+                fd as u64,
+                libc::SOL_SOCKET as u64,
+                libc::SO_TYPE as u64,
+                (&raw mut socket_type) as u64,
+                (&raw mut length) as u64,
+                0,
+            ],
+        )
+    } == 0;
+    (answered && socket_type != 0).then_some(libc::S_IFSOCK)
 }
 
 /// One write of `bytes` to the pipe, FIFO or character device `fd` names,
@@ -684,11 +761,34 @@ mod tests {
         assert!(!held.is_empty() && held.iter().all(|&byte| byte == b'x'));
     }
 
+    /// Whether a non-waiting write to `file` is refused with EAGAIN, as on a
+    /// copy-on-write btrfs file. Only then can a test tell the plain write a
+    /// regular file gets from the non-waiting form. A write the probe makes
+    /// lands at offset 0, before the line the test then writes there.
+    fn nonwaiting_write_refused_with_eagain(file: &std::fs::File, test: &str) -> bool {
+        let vector = libc::iovec {
+            iov_base: b"x".as_ptr() as *mut libc::c_void,
+            iov_len: 1,
+        };
+        let written = unsafe { libc::pwritev2(file.as_raw_fd(), &vector, 1, 0, libc::RWF_NOWAIT) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        if written == -1 && error == Some(libc::EAGAIN) {
+            return true;
+        }
+        eprintln!(
+            "{test}: unmeasured: this file system answers an RWF_NOWAIT write with {written} \
+             (errno {error:?}), not EAGAIN, so this run cannot tell a plain write from a \
+             non-waiting one"
+        );
+        false
+    }
+
     /// A regular file gets the whole line through a plain write, whatever its
     /// file system. The temporary directory on this project's hosts is btrfs,
     /// which answers an `RWF_NOWAIT` write to a copy-on-write file with EAGAIN
     /// (fs/btrfs/file.c `btrfs_write_check`): a non-waiting write would leave
-    /// the file empty.
+    /// the file empty. Elsewhere (tmpfs, ext4) the run reports "unmeasured",
+    /// since both forms would write the line there.
     #[test]
     fn a_regular_file_gets_the_whole_line() {
         let path = std::env::temp_dir().join(format!(
@@ -702,11 +802,36 @@ mod tests {
             .open(&path)
             .unwrap();
         let _unlink = Unlink(path.clone());
+        nonwaiting_write_refused_with_eagain(&file, "a_regular_file_gets_the_whole_line");
         assert!(
             unsafe { write_without_waiting(file.as_raw_fd(), b"reason\n") },
             "a regular file did not take the whole line"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"reason\n");
+    }
+
+    /// A socket gets the whole line in one send that does not wait.
+    #[test]
+    fn a_socket_gets_the_whole_line() {
+        let mut pair = [-1; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let (sender, receiver) =
+            unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        assert!(
+            unsafe { write_without_waiting(sender.as_raw_fd(), b"reason\n") },
+            "a socket did not take the whole line"
+        );
+        assert_eq!(received(&receiver), b"reason\n");
     }
 
     /// What a Tool output socket holds, without waiting: its one queued
@@ -724,13 +849,46 @@ mod tests {
         message[..count.max(0) as usize].to_vec()
     }
 
+    /// Aborts the whole test binary if the test that holds it has not ended
+    /// within 20 seconds, so that a write that waits on a full pipe kills the
+    /// run visibly instead of hanging it. The test ending, or failing, drops
+    /// it in time.
+    struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Watchdog {
+        fn new(test: &'static str) -> Self {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = done.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if seen.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                eprintln!("{test}: still running after 20 s (a write waited); aborting");
+                std::process::abort();
+            });
+            Self(done)
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     /// With standard error a full pipe, the line goes whole to the Tool
     /// output socket, and the pipe is left as it was; with room on standard
     /// error, the line goes there and the socket gets nothing. In this
     /// process, on descriptors of the test's own, so that no fork can hold a
-    /// copy of another test's descriptors.
+    /// copy of another test's descriptors; the writing end of the full pipe
+    /// blocks, so a [`Watchdog`] bounds the test.
     #[test]
     fn a_full_standard_error_sends_the_line_to_the_tool_output_socket() {
+        let _watchdog =
+            Watchdog::new("a_full_standard_error_sends_the_line_to_the_tool_output_socket");
         let mut pair = [-1; 2];
         assert_eq!(
             unsafe {
