@@ -535,7 +535,8 @@ fn own_library_path() -> Option<PathBuf> {
 /// version 4 bootstrap. The child then calls `install_tool_with`, whose
 /// coordinator connection is libc's socket and connect, and whose probe Tool
 /// makes an inline raw pipe2 and a std read of /proc/self/maps during
-/// installation. The parent is the coordinator. Witness bytes on fd 0: N the
+/// installation. The parent is the coordinator. Witness bytes on fd 0: S a
+/// filter the guest stacked is in force (the ipkeyed case), N the
 /// probe's checks passed, I installed, E an installation error (its text
 /// follows).
 #[cfg(all(
@@ -588,6 +589,8 @@ mod successor_install_tests {
     const BOUND: Duration = Duration::from_secs(60);
     const GREEN: &str = "a_successor_install_completes_under_its_inherited_filter";
     const FOREIGN: &str = "a_filter_the_guest_stacked_before_exec_ends_the_successor_by_sigsys";
+    const GATE_ADDRESS: &str =
+        "a_filter_keyed_on_the_gate_address_ends_the_successor_on_the_terminal_path";
     // Classic BPF and seccomp words (linux/filter.h, linux/seccomp.h).
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
@@ -598,6 +601,17 @@ mod successor_install_tests {
     unsafe extern "C" {
         static reverie_inguest_fixed_gate_template: u8;
         static reverie_inguest_fixed_gate_template_end: u8;
+        /// One syscall at the native gate of the page at its fixed address
+        /// (`trap/fixed_gates.rs`), published or not.
+        fn reverie_inguest_fixed_trusted_syscall(
+            number: u64,
+            arg0: u64,
+            arg1: u64,
+            arg2: u64,
+            arg3: u64,
+            arg4: u64,
+            arg5: u64,
+        ) -> i64;
     }
 
     /// The gate page's template bytes, as `trap/fixed_gates.rs` emits them.
@@ -682,6 +696,29 @@ mod successor_install_tests {
 
     fn sock_filter(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt, jf, k }
+    }
+
+    /// Stacks `program` on every thread, as a filter the guest stacked before
+    /// its exec is inherited: newer than the run's filter. The call is made at
+    /// the page's native gate, which the run's filter admits, so it is not a
+    /// call the exec window sees (the window ends a filter install on its
+    /// terminal path). Exits 97 if the filter is not installed.
+    fn stack_guest_filter(program: &mut [libc::sock_filter]) {
+        let foreign = libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_mut_ptr(),
+        };
+        let number = libc::SYS_seccomp as u64;
+        let mode = u64::from(libc::SECCOMP_SET_MODE_FILTER);
+        let tsync = libc::SECCOMP_FILTER_FLAG_TSYNC;
+        let fprog = (&raw const foreign) as u64;
+        // SAFETY: a live program; this thread already set no_new_privs; the
+        // page is mapped at its fixed address with the template's bytes.
+        let installed =
+            unsafe { reverie_inguest_fixed_trusted_syscall(number, mode, tsync, fprog, 0, 0, 0) };
+        if installed != 0 {
+            exit(97);
+        }
     }
 
     struct Remote;
@@ -817,17 +854,28 @@ mod successor_install_tests {
                 sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP),
                 sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
             ];
-            let foreign = libc::sock_fprog {
-                len: program.len() as u16,
-                filter: program.as_mut_ptr(),
-            };
-            let mode = u64::from(libc::SECCOMP_SET_MODE_FILTER);
-            let tsync = libc::SECCOMP_FILTER_FLAG_TSYNC;
-            let args = [mode, tsync, (&raw const foreign) as u64, 0, 0, 0];
-            // SAFETY: a live program; this thread already set no_new_privs.
-            if unsafe { raw_syscall6(libc::SYS_seccomp, args) } != 0 {
-                exit(97);
-            }
+            stack_guest_filter(&mut program);
+        }
+        if case == "ipkeyed" {
+            // The seat review's filter (REVIEW-B-R6, HIGH), as the guest
+            // stacked it before its exec: socket traps with data 0x1234
+            // unless the call's address is the native gate's return
+            // (FIXED_GATE_BASE + 0x82), where it is allowed. Both instruction
+            // pointer words are compared.
+            let socket = libc::SYS_socket as u32;
+            let gate = FIXED_GATE_BASE + 0x82;
+            let mut program = [
+                sock_filter(BPF_LD_W_ABS, 0, 0, 0),
+                sock_filter(BPF_JMP_JEQ_K, 0, 5, socket),
+                sock_filter(BPF_LD_W_ABS, 0, 0, 12),
+                sock_filter(BPF_JMP_JEQ_K, 0, 2, (gate >> 32) as u32),
+                sock_filter(BPF_LD_W_ABS, 0, 0, 8),
+                sock_filter(BPF_JMP_JEQ_K, 1, 0, gate as u32),
+                sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP | 0x1234),
+                sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+            ];
+            stack_guest_filter(&mut program);
+            witness(b'S');
         }
         // The successor's bootstrap, as its predecessor hands it across the
         // exec, with the filter count now in force, read as adoption reads
@@ -839,7 +887,7 @@ mod successor_install_tests {
             exec_socket: PathBuf::from("/nonexistent/exec.sock"),
             runtime: PathBuf::from("/nonexistent/runtime.so"),
             seccomp_filters: filters.unwrap_or_else(|| exit(97)),
-            guest_filter: case == "foreign",
+            guest_filter: case == "foreign" || case == "ipkeyed",
             tool_output_fd: None,
             selectors: Vec::new(),
             handoff: Vec::new(),
@@ -980,10 +1028,11 @@ mod successor_install_tests {
         assert_eq!(outcome.witnessed, "NI", "{report}");
     }
 
-    /// A filter the guest stacked before its exec traps socket: the window
-    /// forwards the call, that filter traps it again inside the window's
-    /// handler, and the image ends by SIGSYS, never with exit 0, within the
-    /// bound.
+    /// A filter the guest stacked before its exec traps socket, with data 0:
+    /// the image ends by SIGSYS, never with exit 0, within the bound. The
+    /// window ends it on its terminal path, since the trap's data is not the
+    /// run's own; a window that forwarded the call would meet that filter's
+    /// trap again inside its handler, with the same death.
     #[test]
     fn a_filter_the_guest_stacked_before_exec_ends_the_successor_by_sigsys() {
         if let Some(case) = std::env::var_os(CHILD) {
@@ -994,5 +1043,27 @@ mod successor_install_tests {
         assert_ne!(outcome.status.code(), Some(0), "{report}");
         assert!(!outcome.status.success(), "{report}");
         assert_eq!(outcome.status.signal(), Some(libc::SIGSYS), "{report}");
+    }
+
+    /// The seat review's filter (REVIEW-B-R6, HIGH), stacked by the guest
+    /// before its exec, newer than the run's: socket traps with data 0x1234
+    /// except at the native gate's return address. The trap at libc's socket
+    /// carries that data, not the run's own, so the window ends the image on
+    /// its terminal path: by SIGSYS, never with exit 0, before the coordinator
+    /// accepts a connection, with only the stacked filter's witness. A window
+    /// that forwarded the call would run socket at the native gate, where that
+    /// filter allows it, and the installation would complete (N, I, exit 0).
+    #[test]
+    fn a_filter_keyed_on_the_gate_address_ends_the_successor_on_the_terminal_path() {
+        if let Some(case) = std::env::var_os(CHILD) {
+            child(&case.to_string_lossy());
+        }
+        let outcome = run_child(&libtest_name(GATE_ADDRESS), "ipkeyed");
+        let report = outcome.report();
+        assert_ne!(outcome.status.code(), Some(0), "{report}");
+        assert!(!outcome.status.success(), "{report}");
+        assert_eq!(outcome.status.signal(), Some(libc::SIGSYS), "{report}");
+        assert!(!outcome.connected, "the coordinator accepted: {report}");
+        assert_eq!(outcome.witnessed, "S", "{report}");
     }
 }

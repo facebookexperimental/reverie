@@ -329,6 +329,8 @@ where
     // the coordinator connection, a Tool's own inline syscalls, LiteInst's
     // arena setup), which the window forwards through the native gate until
     // the runtime's own SIGSYS action replaces it (`trap::rearm_exec_window`).
+    // The window forwards only the run's own filter's traps; see below, where
+    // it is installed again.
     // SAFETY: the installing thread, before any runtime signal action.
     let reporter = if adopted_successor || crate::seccomp::runtime_filter_installed() {
         None
@@ -418,14 +420,26 @@ where
     // The same reset removed the exec window's action from an adopted
     // successor and blocked SIGSYS: install it again and let SIGSYS through,
     // so the window keeps forwarding this installation's calls outside the
-    // gate until the runtime's own SIGSYS action. Of the siginfo the window
-    // reads only si_code and si_syscall (`trap/fixed_gates.rs`), so it cannot
-    // tell which filter trapped a call: a trap from a filter the guest
-    // stacked before its exec is forwarded, trapped again inside the
-    // window's handler, and ends the image by SIGSYS; the run then ends
-    // through the loss path. That is a weakening: a guest-stacked foreign
-    // filter now ends at the loss path (exit 122) instead of a named refusal
-    // (bead dh-p4lzt9). No refusal is added for it here.
+    // gate until the runtime's own SIGSYS action.
+    //
+    // Which filter trapped a call matters. Forwarding alone would not keep a
+    // filter the guest stacked before its exec in force: the forwarded call
+    // ends by SIGSYS only if that filter also traps it at the native gate. A
+    // filter keyed on the instruction pointer can allow the gate's address;
+    // then the forwarded call completes, the installation can succeed where
+    // the reporter refuses, and the guest's later calls, which the runtime
+    // makes at its gate, escape that filter's TRAP rule: a wrong outcome, not
+    // only a lost diagnostic. So the window forwards a trap only when it
+    // carries the run's own data (`seccomp::RUN_TRAP_TAG`). Linux delivers the
+    // data of the newest filter that traps a call, so a filter newer than the
+    // run's shows its own data, and the window ends the image on its terminal
+    // path (`WINDOW_REASON_FOREIGN_TRAP` in `trap/fixed_gates.rs`); it ends a
+    // filter install made in the window too (`WINDOW_REASON_FILTER_INSTALL`),
+    // so no newer filter comes into being here. Where a fresh launch's
+    // reporter names the filter that traps, the window's terminal path is a
+    // death by SIGSYS that the image's output does not name (bead dh-p4lzt9).
+    // The limits of the data's test (a filter with the same 16-bit data, a
+    // filter older than the run's) are on `seccomp::RUN_TRAP_TAG`.
     #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
     if adopted_successor {
         // SAFETY: the installing thread, right after the guest signal state

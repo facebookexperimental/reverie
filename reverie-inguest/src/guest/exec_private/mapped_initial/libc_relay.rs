@@ -618,7 +618,8 @@ impl CapturedMappedInitial {
     /// descriptors, source pages, registrations, masks or relay state. External
     /// holders may share OFDs; observed status changes refuse, never repair.
     /// Actual inherited filter lineage already allows ONLY the adopted native
-    /// gate and selected rt_sigreturn site; libc syscall sites TRAP with data0.
+    /// gate and selected rt_sigreturn site; libc syscall sites TRAP with the
+    /// run's own data (`seccomp::RUN_TRAP_TAG`).
     /// It permits the direct setup/readback/cleanup operations used here.
     /// All input references/pointers are genuine bounded permanent backing.
     /// Sites come from the final sealed same-source image and identify EXACT

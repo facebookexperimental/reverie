@@ -129,8 +129,13 @@ pub(crate) enum TrapPhase {
 /// # Safety
 /// Ends the process at once; no destructor runs. Signal context is fine.
 pub(crate) unsafe fn refuse_trapped_runtime_call(trap: &SeccompTrap, phase: TrapPhase) -> ! {
+    let own = trapped_by_runs_own_filter(trap, phase);
     let mut line = StackLine::new();
-    line.push_bytes(b"reverie-inguest: a seccomp filter this process inherited traps syscall ");
+    line.push_bytes(if own {
+        b"reverie-inguest: the run's own seccomp filter traps syscall ".as_slice()
+    } else {
+        b"reverie-inguest: a seccomp filter this process inherited traps syscall "
+    });
     line.push_signed(trap.number);
     line.push_bytes(b" (filter data ");
     line.push_unsigned(u64::from(trap.data));
@@ -146,6 +151,19 @@ pub(crate) unsafe fn refuse_trapped_runtime_call(trap: &SeccompTrap, phase: Trap
         report_terminal_reason(line.as_bytes());
         super::exit_now(TERMINAL_STATUS)
     }
+}
+
+/// Whether the run's own filter trapped `trap`, met in `phase`. The run's own
+/// filters trap with the run's data (`seccomp::RUN_TRAP_TAG`). While the
+/// runtime installs, that data names the run's own filter, which a successor
+/// image inherits from its predecessor; any other data names another filter.
+/// A call through the runtime's own gate is never trapped by the run's own
+/// filter, which admits its gates, so there every data names another filter.
+/// Never inlined: it runs only on the way to ending the process, and it stays
+/// one symbol in every profile.
+#[inline(never)]
+fn trapped_by_runs_own_filter(trap: &SeccompTrap, phase: TrapPhase) -> bool {
+    trap.data == crate::seccomp::RUN_TRAP_TAG && phase != TrapPhase::Running
 }
 
 /// The longest terminal line [`report_terminal_reason`] writes, its newline

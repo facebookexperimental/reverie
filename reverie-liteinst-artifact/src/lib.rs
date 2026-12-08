@@ -2031,8 +2031,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/tool_install.rs",
-        40855,
-        "9abbbe0ed653cfe0117cf6e3695d19506f9d46c94dc542e7c8c7d9216a582b3a",
+        41824,
+        "4a1198c505ddde62dc79fa1aa71cf0c292ea157004a168e25af6756f4c53dcd8",
     ),
     (
         "reverie-inguest/src/signal.rs",
@@ -2172,7 +2172,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
         95051,
-        "16beb12b5dd730c77e7689a0c68cb7b5903243f2dd3495afc6453567577336b9",
+        "edc6fdbd1f7af746b0177bd00bd085a7e26e17109e0f17edffea7a16fc0e0bfd",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
@@ -2446,8 +2446,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
 // source premise. The ordinary Standalone cohort and Location roles stay frozen.
 const CONTENT_FIXED_GATE: (&str, u64, &str) = (
     "reverie-inguest/src/trap/fixed_gates.rs",
-    67684,
-    "bee9e86b14c5e52d075d4a0c9e7a89fc496e2e7ba8bb452c98ea30dc93c09158",
+    77629,
+    "3a81ea5fceeb8da703e72f9d9dcf298ee76af3e7f4925d3e22e1fe9ae3736c6e",
 );
 fn content_catalog_matches(relative: &str, size: u64, digest: &str) -> Result<()> {
     require(
@@ -45253,6 +45253,16 @@ mod tests {
             40855,
             "9abbbe0ed653cfe0117cf6e3695d19506f9d46c94dc542e7c8c7d9216a582b3a",
         ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            41824,
+            "4a1198c505ddde62dc79fa1aa71cf0c292ea157004a168e25af6756f4c53dcd8",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "edc6fdbd1f7af746b0177bd00bd085a7e26e17109e0f17edffea7a16fc0e0bfd",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45450,6 +45460,10 @@ mod tests {
         (
             200,
             "825de8098ab3bc1c61dbc9076c1c0b6f22c903b6894254297864cc3b2644cefa",
+        ),
+        (
+            202,
+            "2b2b804c390439189759de9a32455f8cd440a8f30367718fe7a8d2c3f8d2a6ef",
         ),
     ];
 
@@ -48080,6 +48094,16 @@ mod tests {
                 "reverie-inguest/src/guest/tool_install.rs",
                 39021,
                 "fb30bd7b1aeb1fc1afb3943b1d2e424860ed1947ecbdc3e3eca512d1d13792ec",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                40855,
+                "9abbbe0ed653cfe0117cf6e3695d19506f9d46c94dc542e7c8c7d9216a582b3a",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                95051,
+                "16beb12b5dd730c77e7689a0c68cb7b5903243f2dd3495afc6453567577336b9",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

@@ -8,8 +8,9 @@
 
 //! Classic-BPF seccomp filter for LD_PRELOAD instrumentation.
 //!
-//! The filter traps every real syscall entry with `SECCOMP_RET_TRAP` (delivering
-//! a thread-directed `SIGSYS`) **except**:
+//! The filter traps every real syscall entry with `SECCOMP_RET_TRAP` and the
+//! run's own data, [`RUN_TRAP_TAG`] (delivering a thread-directed `SIGSYS`)
+//! **except**:
 //!
 //! * `rt_sigreturn`, which must run to unwind the signal frame; and
 //! * the runtime's exact trusted syscall sites (see [`crate::trap`]). The
@@ -45,6 +46,36 @@ const SECCOMP_DATA_IP_HIGH_OFFSET: u32 = 12;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+/// The data the runtime's own filters return with `SECCOMP_RET_TRAP`
+/// (`SECCOMP_RET_DATA`, the low 16 bits). Linux hands it to the SIGSYS
+/// handler as `si_errno` (kernel/signal.c `force_sig_seccomp`), so a handler
+/// can tell a trap of the run's own filter from a trap of another filter: the
+/// exec window's handler (`trap/fixed_gates.rs`) forwards only a trap that
+/// carries it, and the installation reporter (`trap::inherited_filter`) names
+/// which filter trapped.
+///
+/// Whose data arrives when several filters trap the same call: Linux walks a
+/// task's filters newest first and replaces its result only with a strictly
+/// higher-precedence action (Linux 7.1.3 kernel/seccomp.c:423-429, "the lowest
+/// BPF return value always takes priority (ignoring the DATA)"), so on a TRAP
+/// tie the newest filter's data is delivered. A filter newer than the run's
+/// that traps a call therefore shows its own data, whatever it keys on, the
+/// instruction pointer included.
+///
+/// Limits. The data is 16 bits, so a filter that traps with this same value
+/// cannot be told from the run's own. A filter older than the run's never
+/// shows its data on a call the run's filter also traps (the run's newer data
+/// wins the tie): an older filter whose TRAP rule is keyed on the instruction
+/// pointer and allows the gate's address is escaped by the guest calls the
+/// runtime makes at its gate (a known gap, bead dh-8yb00t); a fresh launch's
+/// installation reporter sees such a filter only if it traps a call
+/// installation makes. The value is ASCII "Re".
+pub(crate) const RUN_TRAP_TAG: u32 = 0x5265;
+const _: () = assert!(RUN_TRAP_TAG != 0 && RUN_TRAP_TAG <= 0xffff);
+
+/// The verdict of the runtime's own filters for a call they trap.
+const RUN_FILTER_TRAP: u32 = SECCOMP_RET_TRAP | RUN_TRAP_TAG;
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
@@ -108,7 +139,7 @@ impl SeccompFilter {
             jump(BPF_JMP_JEQ_K, gate.syscall_ip as u32, 2, 0),
             jump(BPF_JMP_JEQ_K, gate.return_ip as u32, 1, 0),
             // Untrusted entry: trap to the SIGSYS handler.
-            stmt(BPF_RET_K, SECCOMP_RET_TRAP),
+            stmt(BPF_RET_K, RUN_FILTER_TRAP),
             // Trusted gate (or the allowed return site): let it run.
             stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
         ];
@@ -166,7 +197,7 @@ impl SeccompFilter {
                 stmt(BPF_LD_W_ABS, SECCOMP_DATA_IP_LOW_OFFSET),
                 jump(BPF_JMP_JEQ_K, address as u32, 0, 1),
                 stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
-                stmt(BPF_RET_K, SECCOMP_RET_TRAP),
+                stmt(BPF_RET_K, RUN_FILTER_TRAP),
             ]);
         } else {
             program.push(jump(BPF_JMP_JEQ_K, abi.rt_sigreturn, 11, 0));
@@ -182,7 +213,7 @@ impl SeccompFilter {
             stmt(BPF_LD_W_ABS, SECCOMP_DATA_IP_LOW_OFFSET),
             jump(BPF_JMP_JEQ_K, second.syscall_ip as u32, 2, 0),
             jump(BPF_JMP_JEQ_K, second.return_ip as u32, 1, 0),
-            stmt(BPF_RET_K, SECCOMP_RET_TRAP),
+            stmt(BPF_RET_K, RUN_FILTER_TRAP),
             stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
         ]);
         Ok(Self { program })
@@ -499,7 +530,7 @@ mod tests {
             );
             assert_eq!(
                 evaluate(&decoded, AUDIT_ARCH_X86_64, libc::SYS_rt_sigreturn, address),
-                SECCOMP_RET_TRAP
+                RUN_FILTER_TRAP
             );
         }
         for address in [
@@ -510,7 +541,7 @@ mod tests {
         ] {
             assert_eq!(
                 evaluate(&decoded, AUDIT_ARCH_X86_64, libc::SYS_gettid, address),
-                SECCOMP_RET_TRAP
+                RUN_FILTER_TRAP
             );
         }
         assert_eq!(
@@ -529,7 +560,7 @@ mod tests {
                 libc::SYS_rt_sigreturn,
                 gate + 0x30a
             ),
-            SECCOMP_RET_TRAP
+            RUN_FILTER_TRAP
         );
         assert_eq!(
             evaluate(&decoded, 0x4000_0003, libc::SYS_gettid, gate + 0x82),
@@ -634,7 +665,7 @@ mod tests {
                 AARCH64_GETPID,
                 0x7fff_dead_beef
             ),
-            SECCOMP_RET_TRAP
+            RUN_FILTER_TRAP
         );
         assert_eq!(
             evaluate(
@@ -677,7 +708,7 @@ mod tests {
         for ip in [restorer_svc, gate.return_ip, second.return_ip] {
             assert_eq!(
                 evaluate(&two, AUDIT_ARCH_AARCH64, AARCH64_RT_SIGRETURN, ip),
-                SECCOMP_RET_TRAP,
+                RUN_FILTER_TRAP,
                 "{ip:#x}"
             );
         }
@@ -728,7 +759,7 @@ mod tests {
         ] {
             assert_eq!(
                 evaluate(&filter, native_arch, sigreturn, elsewhere),
-                SECCOMP_RET_TRAP,
+                RUN_FILTER_TRAP,
                 "{elsewhere:#x}"
             );
         }
@@ -785,7 +816,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         evaluate(&filter, native_arch, libc::SYS_write, forbidden),
-                        SECCOMP_RET_TRAP,
+                        RUN_FILTER_TRAP,
                         "{forbidden:#x}"
                     );
                 }
@@ -805,11 +836,11 @@ mod tests {
         );
         assert_eq!(
             evaluate(&filter, native_arch, libc::SYS_write, 0x1234_0000_2000),
-            SECCOMP_RET_TRAP
+            RUN_FILTER_TRAP
         );
         assert_eq!(
             evaluate(&filter, native_arch, libc::SYS_write, 0x5678_0000_1000),
-            SECCOMP_RET_TRAP
+            RUN_FILTER_TRAP
         );
         let invalid = TrustedGate {
             syscall_ip: u32::MAX as u64,
@@ -853,9 +884,42 @@ mod tests {
             .filter(|i| i.code == BPF_RET_K)
             .map(|i| i.k)
             .collect();
-        assert!(ret_ks.contains(&SECCOMP_RET_TRAP));
+        assert!(ret_ks.contains(&RUN_FILTER_TRAP));
         assert!(ret_ks.contains(&SECCOMP_RET_ALLOW));
         assert!(ret_ks.contains(&SECCOMP_RET_KILL_PROCESS));
+    }
+
+    /// Every TRAP the run's own filters return carries the run's data
+    /// ([`RUN_TRAP_TAG`]), in each builder, so that a handler can tell their
+    /// traps from another filter's.
+    #[test]
+    fn the_runs_filters_trap_only_with_the_runs_data() {
+        let first = TrustedGate {
+            syscall_ip: 0x1234_0000_1000,
+            return_ip: 0x1234_0000_1002,
+        };
+        let second = TrustedGate {
+            syscall_ip: 0x5678_0000_2000,
+            return_ip: 0x5678_0000_2002,
+        };
+        let restorer = Some(0x9abc_0000_3007);
+        let check = |filter: SeccompFilter| {
+            let traps: Vec<u32> = filter
+                .program
+                .iter()
+                .filter(|i| i.code == BPF_RET_K && (i.k & 0xffff_0000) == SECCOMP_RET_TRAP)
+                .map(|i| i.k)
+                .collect();
+            assert!(!traps.is_empty());
+            assert!(traps.iter().all(|&k| k == RUN_FILTER_TRAP), "{traps:#x?}");
+        };
+        check(SeccompFilter::for_trusted_gate(first).unwrap());
+        check(SeccompFilter::for_trusted_gates(first, second).unwrap());
+        check(
+            SeccompFilter::for_trusted_gates_with_signal_return(first, second, restorer).unwrap(),
+        );
+        #[cfg(all(feature = "exec-native-injection", target_arch = "x86_64"))]
+        check(SeccompFilter::for_native_exec_domain().unwrap());
     }
 
     /// The native-exec prefix verdicts that only the extended evaluator can
@@ -960,7 +1024,7 @@ mod tests {
                 0x7fff_dead_beef,
                 [0; 6]
             ),
-            SECCOMP_RET_TRAP
+            RUN_FILTER_TRAP
         );
         assert_eq!(
             evaluate_with_args(
@@ -980,7 +1044,7 @@ mod tests {
                 gate,
                 [0; 6]
             ),
-            SECCOMP_RET_TRAP
+            RUN_FILTER_TRAP
         );
     }
 }

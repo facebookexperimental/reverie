@@ -35,7 +35,9 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 // filter inherited, and the window handler (`FIXED_WINDOW_HANDLER`) as its
 // SIGSYS action. The handler forwards every trapped call through the native
 // gate unchanged, except the calls below, which take the terminal path: SIGSYS
-// back to its default, then death by SIGSYS. The handler chooses no
+// back to its default, then death by SIGSYS. A trap whose data is not the
+// run's own (`WINDOW_REASON_FOREIGN_TRAP`) takes it too, whatever the call:
+// only the run's own filter's traps are forwarded. The handler chooses no
 // guest-visible answer of its own; where the runtime or its embedder would
 // answer in steady state, that answer is not available before the runtime
 // installs, so the call ends the process instead. A death on the terminal
@@ -71,16 +73,41 @@ pub(crate) const WINDOW_REASON_ALTERNATE_STACK: u8 = 6;
 /// (which Linux refuses itself) are forwarded. An unreadable action pointer
 /// faults in the handler (a named gap: steady state answers EPERM).
 pub(crate) const WINDOW_REASON_SIGNAL_ACTION: u8 = 7;
+/// `seccomp` installing a filter or a mode (`SECCOMP_SET_MODE_STRICT`,
+/// `SECCOMP_SET_MODE_FILTER`), or `prctl(PR_SET_SECCOMP)` in any mode. Such a
+/// filter would be installed natively, before any Tool can answer the call,
+/// newer than the run's own: it would see every call the runtime later makes
+/// for the guest at its gate's address, so a TRAP rule keyed on the
+/// instruction pointer could let through the very calls it is meant to stop.
+/// A query (`seccomp` operations 2 and up) and any other `prctl` option are
+/// forwarded. Linux reads the operation and the option as 32-bit values, and
+/// so does the handler.
+pub(crate) const WINDOW_REASON_FILTER_INSTALL: u8 = 8;
+/// A seccomp trap whose data (`si_errno`) is not the run's own
+/// (`seccomp::RUN_TRAP_TAG`), whatever the call: a filter newer than the
+/// run's trapped it, since Linux delivers the newest trapping filter's data
+/// (see `RUN_TRAP_TAG`). Forwarding it would run the call at the native gate,
+/// where a filter keyed on the instruction pointer can allow what it trapped
+/// at the call's own address. Not a table byte: the handler checks the data
+/// before it reads the table.
+pub(crate) const WINDOW_REASON_FOREIGN_TRAP: u8 = 9;
 
 /// The window handler's table covers syscall numbers below this; a larger
 /// number is forwarded.
 pub(crate) const WINDOW_TABLE_ENTRIES: usize = 512;
 
 /// Offsets the window handler reads in the kernel's `siginfo_t` for a seccomp
-/// SIGSYS (include/uapi/asm-generic/siginfo.h, `_sigsys`): `si_code` and
-/// `_syscall`; `trap::frame` reads the same fields.
+/// SIGSYS (include/uapi/asm-generic/siginfo.h, `_sigsys`): `si_errno` (the
+/// trapping filter's SECCOMP_RET_DATA, kernel/signal.c `force_sig_seccomp`),
+/// `si_code` and `_syscall`; `trap::frame` and `trap::inherited_filter` read
+/// the same fields.
+const SIGINFO_ERRNO_OFFSET: usize = 4;
 const SIGINFO_CODE_OFFSET: usize = 8;
 const SIGINFO_SYSCALL_OFFSET: usize = 24;
+const _: () = {
+    assert!(core::mem::offset_of!(libc::siginfo_t, si_errno) == SIGINFO_ERRNO_OFFSET);
+    assert!(core::mem::offset_of!(libc::siginfo_t, si_code) == SIGINFO_CODE_OFFSET);
+};
 /// The kernel's x86-64 `ucontext`: general registers start at 40.
 const UCONTEXT_GREGS_OFFSET: usize = 40;
 const _: () = {
@@ -223,6 +250,10 @@ macro_rules! emit_fixed_gate_pages {
     mov r13, rdx
     cmp dword ptr [rsi + {si_code}], {sys_seccomp}
     jne .Lfixed_window_native_default\@
+    // A trap without the run's own data comes from a newer filter
+    // (WINDOW_REASON_FOREIGN_TRAP, {reason_foreign_trap}), whatever the call.
+    cmp dword ptr [rsi + {si_errno}], {run_trap_tag}
+    jne .Lfixed_window_terminal\@
     mov r14d, dword ptr [rsi + {si_syscall}]
     cmp r14d, {table_entries} - 1
     ja .Lfixed_window_forward\@
@@ -234,7 +265,24 @@ macro_rules! emit_fixed_gate_pages {
     je .Lfixed_window_alternate_stack\@
     cmp ecx, {reason_signal_action}
     je .Lfixed_window_signal_action\@
+    cmp ecx, {reason_filter_install}
+    je .Lfixed_window_filter_install\@
     jmp .Lfixed_window_terminal\@
+.Lfixed_window_filter_install\@:
+    // seccomp(op, ...): SECCOMP_SET_MODE_STRICT (0) and
+    // SECCOMP_SET_MODE_FILTER (1) install, a query (2 and up) is forwarded.
+    // prctl(option, ...): PR_SET_SECCOMP installs, in any mode. Linux reads
+    // both first arguments as 32 bits.
+    mov edx, dword ptr [r13 + {uc_rdi}]
+    cmp r14d, {nr_prctl}
+    je .Lfixed_window_prctl\@
+    cmp edx, {seccomp_set_mode_filter}
+    jbe .Lfixed_window_terminal\@
+    jmp .Lfixed_window_forward\@
+.Lfixed_window_prctl\@:
+    cmp edx, {pr_set_seccomp}
+    je .Lfixed_window_terminal\@
+    jmp .Lfixed_window_forward\@
 .Lfixed_window_alternate_stack\@:
     // sigaltstack(ss, old): a new stack takes the terminal path.
     cmp qword ptr [r13 + {uc_rdi}], 0
@@ -351,8 +399,12 @@ macro_rules! emit_fixed_gate_pages {
     .byte {reason_signal_wait}
     .org .Lfixed_window_reasons\@ + {nr_sigaltstack}, 0
     .byte {reason_alternate_stack}
+    .org .Lfixed_window_reasons\@ + {nr_prctl}, 0
+    .byte {reason_filter_install}
     .org .Lfixed_window_reasons\@ + {nr_kcmp}, 0
     .byte {reason_embedder_answer}
+    .org .Lfixed_window_reasons\@ + {nr_seccomp}, 0
+    .byte {reason_filter_install}
     .org .Lfixed_window_reasons\@ + {nr_execveat}, 0
     .byte {reason_exec}
     .org .Lfixed_window_reasons\@ + {nr_clone3}, 0
@@ -415,9 +467,11 @@ reverie_inguest_fixed_trusted_syscall:
             resume_marker = const super::RESUME_COUNTING_MARKER,
             perf_enable = const super::PERF_EVENT_IOC_ENABLE,
             sys_ioctl = const libc::SYS_ioctl,
+            si_errno = const SIGINFO_ERRNO_OFFSET,
             si_code = const SIGINFO_CODE_OFFSET,
             si_syscall = const SIGINFO_SYSCALL_OFFSET,
             sys_seccomp = const super::SYS_SECCOMP_CODE,
+            run_trap_tag = const crate::seccomp::RUN_TRAP_TAG,
             table_entries = const WINDOW_TABLE_ENTRIES,
             reason_exec = const WINDOW_REASON_EXEC,
             reason_process = const WINDOW_REASON_PROCESS,
@@ -426,6 +480,10 @@ reverie_inguest_fixed_trusted_syscall:
             reason_embedder_answer = const WINDOW_REASON_EMBEDDER_ANSWER,
             reason_alternate_stack = const WINDOW_REASON_ALTERNATE_STACK,
             reason_signal_action = const WINDOW_REASON_SIGNAL_ACTION,
+            reason_filter_install = const WINDOW_REASON_FILTER_INSTALL,
+            reason_foreign_trap = const WINDOW_REASON_FOREIGN_TRAP,
+            seccomp_set_mode_filter = const libc::SECCOMP_SET_MODE_FILTER,
+            pr_set_seccomp = const libc::PR_SET_SECCOMP,
             uc_rdi = const ucontext_greg(libc::REG_RDI),
             uc_rsi = const ucontext_greg(libc::REG_RSI),
             uc_rdx = const ucontext_greg(libc::REG_RDX),
@@ -451,7 +509,9 @@ reverie_inguest_fixed_trusted_syscall:
             nr_ptrace = const libc::SYS_ptrace,
             nr_rt_sigsuspend = const libc::SYS_rt_sigsuspend,
             nr_sigaltstack = const libc::SYS_sigaltstack,
+            nr_prctl = const libc::SYS_prctl,
             nr_kcmp = const libc::SYS_kcmp,
+            nr_seccomp = const libc::SYS_seccomp,
             nr_execveat = const libc::SYS_execveat,
             nr_clone3 = const libc::SYS_clone3,
             gate_base = const super::FIXED_GATE_BASE,
@@ -1007,7 +1067,7 @@ reverie_inguest_fixed_gate_core_alternate:
     fn fixed_window_bands_layout() {
         let bytes = template().unwrap();
         assert_eq!(&bytes[0x400..0x404], &[0xf3, 0x0f, 0x1e, 0xfa]);
-        let expected: [(i64, u8); 13] = [
+        let expected: [(i64, u8); 15] = [
             (libc::SYS_rt_sigaction, WINDOW_REASON_SIGNAL_ACTION),
             (libc::SYS_rt_sigreturn, WINDOW_REASON_FOREIGN_SIGRETURN),
             (libc::SYS_pause, WINDOW_REASON_SIGNAL_WAIT),
@@ -1018,7 +1078,9 @@ reverie_inguest_fixed_gate_core_alternate:
             (libc::SYS_ptrace, WINDOW_REASON_EMBEDDER_ANSWER),
             (libc::SYS_rt_sigsuspend, WINDOW_REASON_SIGNAL_WAIT),
             (libc::SYS_sigaltstack, WINDOW_REASON_ALTERNATE_STACK),
+            (libc::SYS_prctl, WINDOW_REASON_FILTER_INSTALL),
             (libc::SYS_kcmp, WINDOW_REASON_EMBEDDER_ANSWER),
+            (libc::SYS_seccomp, WINDOW_REASON_FILTER_INSTALL),
             (libc::SYS_execveat, WINDOW_REASON_EXEC),
             (libc::SYS_clone3, WINDOW_REASON_PROCESS),
         ];
@@ -1310,6 +1372,175 @@ reverie_inguest_fixed_gate_core_alternate:
             assert!(
                 libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
                 "{name}: status {status:#x}"
+            );
+        }
+    }
+
+    /// An allow-everything program for the filter installs below.
+    const ALLOW_EVERYTHING: libc::sock_filter = libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: libc::SECCOMP_RET_ALLOW,
+    };
+
+    /// seccomp(`op`, 0, an allow-everything program), with `op` passed whole.
+    fn window_seccomp(op: u64) {
+        let mut program = [ALLOW_EVERYTHING];
+        let fprog = libc::sock_fprog {
+            len: 1,
+            filter: program.as_mut_ptr(),
+        };
+        unsafe { libc::syscall(libc::SYS_seccomp, op, 0, (&raw const fprog)) };
+    }
+
+    fn window_installs_a_filter() {
+        window_seccomp(u64::from(libc::SECCOMP_SET_MODE_FILTER));
+        window_exit(26);
+    }
+
+    /// The same operation with a high word, which Linux does not read.
+    fn window_installs_a_filter_through_a_high_word() {
+        window_seccomp((1 << 32) | u64::from(libc::SECCOMP_SET_MODE_FILTER));
+        window_exit(27);
+    }
+
+    fn window_sets_strict_mode() {
+        window_seccomp(u64::from(libc::SECCOMP_SET_MODE_STRICT));
+        window_exit(28);
+    }
+
+    /// prctl(`option`, `mode`, an allow-everything program), with `option`
+    /// passed whole.
+    fn window_prctl(option: u64, mode: u64) {
+        let mut program = [ALLOW_EVERYTHING];
+        let fprog = libc::sock_fprog {
+            len: 1,
+            filter: program.as_mut_ptr(),
+        };
+        unsafe { libc::syscall(libc::SYS_prctl, option, mode, (&raw const fprog), 0, 0) };
+    }
+
+    fn window_prctl_installs_a_filter() {
+        let mode = u64::from(libc::SECCOMP_MODE_FILTER);
+        window_prctl(libc::PR_SET_SECCOMP as u64, mode);
+        window_exit(29);
+    }
+
+    fn window_prctl_sets_strict_mode() {
+        let mode = u64::from(libc::SECCOMP_MODE_STRICT);
+        window_prctl(libc::PR_SET_SECCOMP as u64, mode);
+        window_exit(30);
+    }
+
+    fn window_prctl_names_another_mode() {
+        window_prctl(libc::PR_SET_SECCOMP as u64, 7);
+        window_exit(31);
+    }
+
+    /// The same option with a high word, which Linux does not read.
+    fn window_prctl_installs_a_filter_through_a_high_word() {
+        let mode = u64::from(libc::SECCOMP_MODE_FILTER);
+        window_prctl((1 << 32) | libc::PR_SET_SECCOMP as u64, mode);
+        window_exit(32);
+    }
+
+    /// Queries are forwarded with their answers: SECCOMP_GET_ACTION_AVAIL,
+    /// SECCOMP_GET_NOTIF_SIZES, and an operation Linux does not know (EINVAL).
+    fn window_forwards_seccomp_queries() {
+        unsafe {
+            let trap = libc::SECCOMP_RET_TRAP;
+            let avail = libc::SECCOMP_GET_ACTION_AVAIL;
+            if libc::syscall(libc::SYS_seccomp, avail, 0, (&raw const trap)) != 0 {
+                window_exit(33);
+            }
+            let mut sizes = [0_u16; 3];
+            let notif = libc::SECCOMP_GET_NOTIF_SIZES;
+            if libc::syscall(libc::SYS_seccomp, notif, 0, sizes.as_mut_ptr()) != 0 || sizes[0] == 0
+            {
+                window_exit(34);
+            }
+            if libc::syscall(libc::SYS_seccomp, 4, 0, 0) != -1
+                || *libc::__errno_location() != libc::EINVAL
+            {
+                window_exit(35);
+            }
+        }
+    }
+
+    /// Another prctl option is forwarded: PR_GET_SECCOMP answers 2, the filter
+    /// mode the window's filter put the process in.
+    fn window_forwards_another_prctl_option() {
+        if unsafe { libc::syscall(libc::SYS_prctl, libc::PR_GET_SECCOMP, 0, 0, 0, 0) } != 2 {
+            window_exit(36);
+        }
+    }
+
+    /// Each body's wait status in the exec window, all of them, for one
+    /// assertion message that shows every case.
+    fn window_outcomes(cases: &[(&'static str, fn())]) -> Vec<(&'static str, i32)> {
+        cases
+            .iter()
+            .map(|&(name, body)| (name, in_exec_window(body)))
+            .collect()
+    }
+
+    /// The exec window ends a seccomp filter or mode install on its terminal
+    /// path (WINDOW_REASON_FILTER_INSTALL): SECCOMP_SET_MODE_FILTER, the same
+    /// with a high word in the operation, and SECCOMP_SET_MODE_STRICT; queries
+    /// are still forwarded. A window that forwards the installs lets each
+    /// child exit with the code after its call.
+    #[test]
+    fn fixed_window_ends_a_seccomp_filter_install_on_the_terminal_path() {
+        let status = in_exec_window(window_forwards_seccomp_queries);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "forwarding child: status {status:#x}"
+        );
+        let outcomes = window_outcomes(&[
+            ("SECCOMP_SET_MODE_FILTER", window_installs_a_filter as fn()),
+            (
+                "SECCOMP_SET_MODE_FILTER with a high word",
+                window_installs_a_filter_through_a_high_word,
+            ),
+            ("SECCOMP_SET_MODE_STRICT", window_sets_strict_mode),
+        ]);
+        for &(name, status) in &outcomes {
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{name}: status {status:#x}; every case: {outcomes:x?}"
+            );
+        }
+    }
+
+    /// The exec window ends prctl(PR_SET_SECCOMP) on its terminal path
+    /// (WINDOW_REASON_FILTER_INSTALL), in any mode: SECCOMP_MODE_FILTER, the
+    /// same with a high word in the option, SECCOMP_MODE_STRICT, and a mode
+    /// Linux does not know; another prctl option is still forwarded. A window
+    /// that forwards the calls lets each child exit with the code after it.
+    #[test]
+    fn fixed_window_ends_prctl_set_seccomp_on_the_terminal_path() {
+        let status = in_exec_window(window_forwards_another_prctl_option);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "forwarding child: status {status:#x}"
+        );
+        let outcomes = window_outcomes(&[
+            (
+                "SECCOMP_MODE_FILTER",
+                window_prctl_installs_a_filter as fn(),
+            ),
+            (
+                "SECCOMP_MODE_FILTER with a high word",
+                window_prctl_installs_a_filter_through_a_high_word,
+            ),
+            ("SECCOMP_MODE_STRICT", window_prctl_sets_strict_mode),
+            ("an unknown mode", window_prctl_names_another_mode),
+        ]);
+        for &(name, status) in &outcomes {
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{name}: status {status:#x}; every case: {outcomes:x?}"
             );
         }
     }
