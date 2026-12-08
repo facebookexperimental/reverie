@@ -1,0 +1,557 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! Whole container-runtime mount sequences through the uniform
+//! table observation: the model is seeded from a kernel table, each
+//! step is admitted, "performed" by handing over the table a kernel
+//! would show afterwards, and committed. The tables follow the
+//! kernel's rules as cited per step; the differential test checks
+//! the same rules against the running kernel.
+//!
+//! The first sequence is the layer-extraction prologue of a
+//! container storage library (chroot by pivot): unshare a mount
+//! namespace, make it recursively slave, recursively bind the
+//! extraction directory onto itself, pivot into it with the old root
+//! at a fresh directory, make the old root recursively private and
+//! detach it.
+
+mod common;
+
+use common::*;
+use linux_ns_model::*;
+
+/// One kernel row, with the defaults of a writable relatime mount.
+fn row(id: u64, parent: u64, at: &str, root: &str, sb: u64) -> KernelMount {
+    KernelMount {
+        mount_id: id,
+        parent_id: parent,
+        mount_point: at.as_bytes().to_vec(),
+        root: root.as_bytes().to_vec(),
+        fs_type: b"tmpfs".to_vec(),
+        source: b"tmpfs".to_vec(),
+        superblock: sb,
+        attributes: MOUNT_ATTR_RELATIME,
+        peer_group: 0,
+        master: 0,
+        unbindable: false,
+    }
+}
+
+fn shared(mut r: KernelMount, g: u64) -> KernelMount {
+    r.peer_group = g;
+    r
+}
+
+fn slave(mut r: KernelMount, g: u64) -> KernelMount {
+    r.master = g;
+    r
+}
+
+fn attrs(mut r: KernelMount, a: u64) -> KernelMount {
+    r.attributes = a;
+    r
+}
+
+/// Host-like table: `/` shared (group 1) over a hidden first mount
+/// (999), `/proc` private and nosuid/nodev/noexec, `/storage`
+/// shared (group 2).
+fn host_table() -> Vec<KernelMount> {
+    vec![
+        shared(row(1000, 999, "/", "/", 1), 1),
+        attrs(
+            row(1001, 1000, "/proc", "/", 2),
+            MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+        ),
+        shared(row(1002, 1000, "/storage", "/", 3), 2),
+    ]
+}
+
+fn seed_host() -> (Model, NsId, NsId, CounterIds) {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    model
+        .seed_from_kernel(
+            ns,
+            &host_table(),
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    (model, ns, user, ids)
+}
+
+fn ctx(model: &Model, task: u64, ns: NsId, root: PathInNs, cwd: PathInNs) -> CallerContext {
+    let _ = model;
+    CallerContext {
+        task: TaskKey(task),
+        mount_ns: ns,
+        root,
+        cwd,
+        cap_sys_admin_in_owner: true,
+    }
+}
+
+fn at(mount: MountId, below: &str) -> PathInNs {
+    PathInNs {
+        mount,
+        below_root: below.as_bytes().to_vec(),
+    }
+}
+
+fn dir(kernel: u64, below: &str) -> IdentifiedPath {
+    fact(
+        kernel,
+        below.as_bytes(),
+        FileType::Directory,
+        below.is_empty(),
+    )
+}
+
+fn step(
+    model: &mut Model,
+    ids: &mut CounterIds,
+    caller: &CallerContext,
+    req: &Request,
+    facts: &[IdentifiedPath],
+    table: Vec<KernelMount>,
+) -> Committed {
+    assert_eq!(
+        req.operands().len(),
+        facts.len(),
+        "operand count for {req:?}"
+    );
+    let Decision::Admit(p) = model.admit(caller, req, facts).expect("no divergence") else {
+        panic!("refused: {req:?}");
+    };
+    p.commit(
+        Observed::Table {
+            result: Ok(0),
+            mounts: table,
+        },
+        ids,
+        &mut FixedClock,
+    )
+    .unwrap_or_else(|d| panic!("{req:?}: {d}"))
+}
+
+fn view(model: &Model, ns: NsId, root: &PathInNs) -> String {
+    String::from_utf8(model.render_mountinfo(ns, root)).expect("utf-8")
+}
+
+/// The prologue in the caller's own user namespace: copies stay
+/// peers of the originals until made slaves.
+#[test]
+fn storage_chroot_prologue_same_user_namespace() {
+    let (mut model, host_ns, user, mut ids) = seed_host();
+    let host_root = model.namespace_root(host_ns).unwrap();
+    let host_before = view(&model, host_ns, &at(host_root, ""));
+    let mut caller = ctx(&model, 7, host_ns, at(host_root, ""), at(host_root, "work"));
+    model.register_task(TaskKey(7), host_ns);
+
+    // 1. unshare(CLONE_NEWNS). mount_namespaces(7): the new table is
+    //    a copy; shared mounts' copies are peers of the originals.
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::NewNs(NewNsRequest {
+            flags: CLONE_NEWNS,
+            caller_user_ns: user,
+            via: NsVia::Unshare,
+        }),
+        &[],
+        vec![
+            shared(row(2000, 1999, "/", "/", 1), 1),
+            attrs(
+                row(2001, 2000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            shared(row(2002, 2000, "/storage", "/", 3), 2),
+        ],
+    );
+    let ns = done.new_mount_ns.expect("new namespace");
+    assert_eq!(model.task_mount_ns(TaskKey(7)), Some(ns));
+    assert_eq!(done.created.len(), 3);
+    let r = model.mount_by_kernel(2000).expect("copy bound");
+    assert_eq!(model.namespace_root(ns), Some(r));
+    assert_eq!(done.retargets.len(), 2);
+    for rt in &done.retargets {
+        assert_eq!(rt.scope, RetargetScope::Task(TaskKey(7)));
+        assert_eq!(rt.to.mount, r);
+        assert_eq!(rt.to.below_root, rt.from.below_root);
+    }
+    caller = ctx(&model, 7, ns, at(r, ""), at(r, "work"));
+    let copy_group = model.mount(r).unwrap().propagation.peer_group();
+    assert_eq!(
+        copy_group,
+        model.mount(host_root).unwrap().propagation.peer_group()
+    );
+
+    // 2. mount("", "/", "", MS_SLAVE|MS_REC). sharedsubtree.rst 2c:
+    //    a shared mount with peers becomes a slave of its group; a
+    //    private mount stays private.
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(Vec::new()),
+            target: b"/".to_vec(),
+            fs_type: Some(Vec::new()),
+            flags: MS_SLAVE | MS_REC,
+            data: None,
+        }),
+        &[dir(2000, "")],
+        vec![
+            slave(row(2000, 1999, "/", "/", 1), 1),
+            attrs(
+                row(2001, 2000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            slave(row(2002, 2000, "/storage", "/", 3), 2),
+        ],
+    );
+    assert_eq!(
+        done.changed.len(),
+        2,
+        "/ and /storage changed, /proc did not"
+    );
+
+    // 3. mount(dir, dir, "bind", MS_BIND|MS_REC): a self rbind of the
+    //    extraction directory. mount(2) MS_BIND|MS_REC; the copy of a
+    //    slave source under a non-shared parent is a slave of the same
+    //    master.
+    let path = "/storage/overlay/l1/diff";
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(path.as_bytes().to_vec()),
+            target: path.as_bytes().to_vec(),
+            fs_type: Some(b"bind".to_vec()),
+            flags: MS_BIND | MS_REC,
+            data: Some(Vec::new()),
+        }),
+        &[dir(2002, "overlay/l1/diff"), dir(2002, "overlay/l1/diff")],
+        vec![
+            slave(row(2000, 1999, "/", "/", 1), 1),
+            attrs(
+                row(2001, 2000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            slave(row(2002, 2000, "/storage", "/", 3), 2),
+            slave(row(2100, 2002, path, "/overlay/l1/diff", 3), 2),
+        ],
+    );
+    let n = done.created[0];
+    assert_eq!(model.mount_by_kernel(2100), Some(n));
+    assert_eq!(
+        model.device_of(n),
+        model.device_of(model.mount_by_kernel(2002).unwrap())
+    );
+
+    // 4. pivot_root(dir, dir/.pivot_root1). pivot_root(2): new_root
+    //    becomes the root, the old root is mounted at put_old, and
+    //    every task whose root or cwd was the old root moves.
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::PivotRoot(PivotRootRequest {
+            new_root: path.as_bytes().to_vec(),
+            put_old: format!("{path}/.pivot_root1").into_bytes(),
+        }),
+        &[dir(2100, ""), dir(2100, ".pivot_root1")],
+        vec![
+            slave(row(2000, 2100, "/.pivot_root1", "/", 1), 1),
+            attrs(
+                row(2001, 2000, "/.pivot_root1/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            slave(row(2002, 2000, "/.pivot_root1/storage", "/", 3), 2),
+            slave(row(2100, 1999, "/", "/overlay/l1/diff", 3), 2),
+        ],
+    );
+    assert_eq!(model.namespace_root(ns), Some(n));
+    assert_eq!(
+        done.retargets,
+        vec![FsRetarget {
+            scope: RetargetScope::AllTasks,
+            from: at(r, ""),
+            to: at(n, ""),
+            roots: true,
+            cwds: true,
+        }]
+    );
+    // chdir("/") by the consumer: root and cwd at the new root.
+    caller = ctx(&model, 7, ns, at(n, ""), at(n, ""));
+
+    // 5. mount("", "/.pivot_root1", "", MS_PRIVATE|MS_REC).
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(Vec::new()),
+            target: b"/.pivot_root1".to_vec(),
+            fs_type: Some(Vec::new()),
+            flags: MS_PRIVATE | MS_REC,
+            data: Some(Vec::new()),
+        }),
+        &[dir(2000, "")],
+        vec![
+            row(2000, 2100, "/.pivot_root1", "/", 1),
+            attrs(
+                row(2001, 2000, "/.pivot_root1/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            row(2002, 2000, "/.pivot_root1/storage", "/", 3),
+            slave(row(2100, 1999, "/", "/overlay/l1/diff", 3), 2),
+        ],
+    );
+
+    // 6. umount2("/.pivot_root1", MNT_DETACH): umount2(2) MNT_DETACH
+    //    detaches the old root's whole subtree.
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Umount(UmountRequest {
+            target: b"/.pivot_root1".to_vec(),
+            flags: MNT_DETACH,
+        }),
+        &[dir(2000, "")],
+        vec![slave(row(2100, 1999, "/", "/overlay/l1/diff", 3), 2)],
+    );
+    assert_eq!(done.removed, vec![r]);
+    let text = view(&model, ns, &at(n, ""));
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains(" /overlay/l1/diff / rw,relatime master:"),
+        "{text}"
+    );
+    // The host namespace is untouched (its peers left the groups by
+    // becoming slaves, which does not change the host's rows).
+    assert_eq!(view(&model, host_ns, &at(host_root, "")), host_before);
+}
+
+/// The same prologue when the unshare also creates a user namespace
+/// (the copies are owned by a less privileged user namespace):
+/// mount_namespaces(7) "Restrictions on mount namespaces" — shared
+/// copies become slaves, flags and submounts are locked, the lock on
+/// the root position moves with pivot_root, and the old root can
+/// still be detached as a whole.
+#[test]
+fn storage_chroot_prologue_new_user_namespace() {
+    let (mut model, host_ns, user, mut ids) = seed_host();
+    let host_root = model.namespace_root(host_ns).unwrap();
+    let caller = ctx(&model, 7, host_ns, at(host_root, ""), at(host_root, ""));
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::NewNs(NewNsRequest {
+            flags: CLONE_NEWNS | CLONE_NEWUSER,
+            caller_user_ns: user,
+            via: NsVia::Unshare,
+        }),
+        &[],
+        vec![
+            slave(row(3000, 2999, "/", "/", 1), 1),
+            attrs(
+                row(3001, 3000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            slave(row(3002, 3000, "/storage", "/", 3), 2),
+        ],
+    );
+    let ns = done.new_mount_ns.unwrap();
+    let new_user = done.new_user_ns.expect("user namespace node");
+    assert_eq!(model.namespace(ns).unwrap().owner_user_ns, Some(new_user));
+    let r = model.mount_by_kernel(3000).unwrap();
+    let proc_copy = model.mount(model.mount_by_kernel(3001).unwrap()).unwrap();
+    assert!(proc_copy.locks.to_parent && proc_copy.locks.nosuid && proc_copy.locks.atime);
+    assert!(
+        model.mount(r).unwrap().locks.to_parent,
+        "attached root is a locked submount"
+    );
+
+    // A locked submount cannot be unmounted on its own:
+    // umount2(2) EINVAL (MNT_LOCKED).
+    let caller = ctx(&model, 7, ns, at(r, ""), at(r, ""));
+    match model
+        .admit(
+            &caller,
+            &Request::Umount(UmountRequest {
+                target: b"/proc".to_vec(),
+                flags: 0,
+            }),
+            &[dir(3001, "")],
+        )
+        .unwrap()
+    {
+        Decision::Refuse(rf) => {
+            assert_eq!(rf.errno, errno::EINVAL);
+            assert_eq!(rf.reason.name(), "locked-mount");
+        }
+        Decision::Admit(_) => panic!("locked umount admitted"),
+    }
+    // A bind-remount may not clear a locked flag: mount(2) EPERM.
+    match model
+        .admit(
+            &caller,
+            &Request::Mount(MountRequest {
+                source: None,
+                target: b"/proc".to_vec(),
+                fs_type: None,
+                flags: MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV,
+                data: None,
+            }),
+            &[dir(3001, "")],
+        )
+        .unwrap()
+    {
+        Decision::Refuse(rf) => {
+            assert_eq!(rf.errno, errno::EPERM);
+            assert_eq!(rf.reason.name(), "locked-flags");
+        }
+        Decision::Admit(_) => panic!("clearing a locked noexec admitted"),
+    }
+
+    let path = "/storage/l2";
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(path.as_bytes().to_vec()),
+            target: path.as_bytes().to_vec(),
+            fs_type: Some(b"bind".to_vec()),
+            flags: MS_BIND | MS_REC,
+            data: None,
+        }),
+        &[dir(3002, "l2"), dir(3002, "l2")],
+        vec![
+            slave(row(3000, 2999, "/", "/", 1), 1),
+            attrs(
+                row(3001, 3000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            slave(row(3002, 3000, "/storage", "/", 3), 2),
+            slave(row(3100, 3002, path, "/l2", 3), 2),
+        ],
+    );
+    let n = done.created[0];
+    assert!(
+        !model.mount(n).unwrap().locks.to_parent,
+        "a bind's root is not locked"
+    );
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::PivotRoot(PivotRootRequest {
+            new_root: path.as_bytes().to_vec(),
+            put_old: format!("{path}/.p").into_bytes(),
+        }),
+        &[dir(3100, ""), dir(3100, ".p")],
+        vec![
+            slave(row(3000, 3100, "/.p", "/", 1), 1),
+            attrs(
+                row(3001, 3000, "/.p/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            slave(row(3002, 3000, "/.p/storage", "/", 3), 2),
+            slave(row(3100, 2999, "/", "/l2", 3), 2),
+        ],
+    );
+    assert!(
+        model.mount(n).unwrap().locks.to_parent,
+        "the root position's lock moved"
+    );
+    assert!(!model.mount(r).unwrap().locks.to_parent);
+    let caller = ctx(&model, 7, ns, at(n, ""), at(n, ""));
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Umount(UmountRequest {
+            target: b"/.p".to_vec(),
+            flags: MNT_DETACH,
+        }),
+        &[dir(3000, "")],
+        vec![slave(row(3100, 2999, "/", "/l2", 3), 2)],
+    );
+    assert_eq!(done.removed, vec![r]);
+}
+
+/// A table that disagrees with the prediction is a divergence and
+/// changes nothing (transition contract, item 3).
+#[test]
+fn table_surprise_is_a_divergence() {
+    let (mut model, host_ns, user, mut ids) = seed_host();
+    let host_root = model.namespace_root(host_ns).unwrap();
+    let caller = ctx(&model, 7, host_ns, at(host_root, ""), at(host_root, ""));
+    let before = model.clone();
+    let ids_before = ids.clone();
+    let Decision::Admit(p) = model
+        .admit(
+            &caller,
+            &Request::NewNs(NewNsRequest {
+                flags: CLONE_NEWNS,
+                caller_user_ns: user,
+                via: NsVia::Unshare,
+            }),
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("refused");
+    };
+    // The kernel shows the copy of / as private: the model predicted
+    // a peer of the original.
+    let err = p
+        .commit(
+            Observed::Table {
+                result: Ok(0),
+                mounts: vec![
+                    row(2000, 1999, "/", "/", 1),
+                    attrs(
+                        row(2001, 2000, "/proc", "/", 2),
+                        MOUNT_ATTR_RELATIME
+                            | MOUNT_ATTR_NOSUID
+                            | MOUNT_ATTR_NODEV
+                            | MOUNT_ATTR_NOEXEC,
+                    ),
+                    shared(row(2002, 2000, "/storage", "/", 3), 2),
+                ],
+            },
+            &mut ids,
+            &mut FixedClock,
+        )
+        .expect_err("divergence");
+    assert!(!err.detail.is_empty());
+    assert_eq!(ids, ids_before, "a divergence consumes no identifier");
+    assert_eq!(
+        format!("{model:?}"),
+        format!("{before:?}"),
+        "a divergence leaves the model unchanged"
+    );
+}

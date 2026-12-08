@@ -521,10 +521,10 @@ pub(crate) fn resolve_in_ns(
     Ok(Ok(id))
 }
 
-fn lookup<'a>(
-    lookups: &'a [Result<IdentifiedPath, Errno>],
+fn lookup(
+    lookups: &[Result<IdentifiedPath, Errno>],
     i: usize,
-) -> Result<&'a Result<IdentifiedPath, Errno>, Divergence> {
+) -> Result<&Result<IdentifiedPath, Errno>, Divergence> {
     lookups.get(i).ok_or_else(|| {
         divergence(format!(
             "admission needs operand {i}, got {}",

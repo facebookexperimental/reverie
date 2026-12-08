@@ -127,23 +127,57 @@ impl Model {
         rows
     }
 
-    fn optional_fields(&self, ns: NsId, mount: &Mount) -> String {
+    /// The master chain's first peer group with a member visible
+    /// from the viewer (`get_dominating_id`): Linux prints it as
+    /// `propagate_from:` when it is not the immediate master.
+    fn dominating_group(&self, ns: NsId, viewer_root: &PathInNs, master: u64) -> Option<u64> {
+        let mut group = Some(master);
+        for _ in 0..=self.mounts.len() {
+            let g = group?;
+            let members: Vec<&Mount> = self
+                .mounts
+                .values()
+                .filter(|m| m.state == MountState::Visible && m.propagation.peer_group() == Some(g))
+                .collect();
+            if members
+                .iter()
+                .any(|m| m.ns == ns && self.visible_from(m.id, viewer_root))
+            {
+                return Some(g);
+            }
+            group = members.first().and_then(|m| m.propagation.master());
+        }
+        None
+    }
+
+    /// Whether a viewer rooted at `viewer_root` can reach `mount`.
+    fn visible_from(&self, mount: MountId, viewer_root: &PathInNs) -> bool {
+        if mount == viewer_root.mount {
+            return true;
+        }
+        let (Some(root_visible), Some(visible)) =
+            (self.path_visible(viewer_root), self.visible_path(mount))
+        else {
+            return false;
+        };
+        let under = visible.len() > root_visible.len()
+            && visible.starts_with(&root_visible)
+            && (root_visible == b"/" || visible[root_visible.len()] == b'/');
+        under && self.reachable(mount, viewer_root.mount)
+    }
+
+    fn optional_fields(&self, ns: NsId, viewer_root: &PathInNs, mount: &Mount) -> String {
         let mut out = String::new();
+        // `proc(5)`: `master:X` for every slave; `propagate_from:Y`
+        // as well when the closest dominant peer group visible from
+        // the viewer's root is not the immediate master.
         let master_field = |out: &mut String, g: u64| {
-            // The kernel prints `master:` when the master group
-            // has a member in the viewer's namespace and
-            // `propagate_from:` when propagation comes from
-            // outside it (`proc(5)`).
-            let in_ns = self.mounts.values().any(|m| {
-                m.ns == ns
-                    && m.state == MountState::Visible
-                    && m.propagation.peer_group() == Some(g)
-            });
-            let _ = write!(
-                out,
-                " {}:{g}",
-                if in_ns { "master" } else { "propagate_from" }
-            );
+            let _ = write!(out, " master:{g}");
+            if let Some(dom) = self.dominating_group(ns, viewer_root, g)
+                && dom != g
+            {
+                let _ = write!(out, " propagate_from:{dom}");
+            }
         };
         match mount.propagation {
             Propagation::Private => {}
@@ -193,7 +227,7 @@ impl Model {
             escape(&mut out, &row.mount_point);
             out.push(b' ');
             out.extend_from_slice(&m.mount_options);
-            out.extend_from_slice(self.optional_fields(ns, m).as_bytes());
+            out.extend_from_slice(self.optional_fields(ns, viewer_root, m).as_bytes());
             out.extend_from_slice(b" - ");
             escape(&mut out, &sb.facts.fs_type);
             out.push(b' ');
