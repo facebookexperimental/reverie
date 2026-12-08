@@ -538,8 +538,23 @@ pub(super) fn live_thread_in_process(state: &LoadedStaticElf, tid: i32) -> bool 
 /// [`synthetic_proc_served`] and [`synthetic_proc_stat_size`].
 #[cfg(test)]
 pub(super) fn synthetic_proc_content(state: &LoadedStaticElf, path: &[u8]) -> Option<Vec<u8>> {
-    let normalized = crate::proc_mechanics::normalize_self_path(path, state.pid)?;
+    let normalized = normalize_synthetic_proc_path(state, path)?;
     synthetic_proc_content_normalized(state, &normalized)
+}
+
+/// `path` normalized as a synthetic `/proc` spelling of this task's own
+/// (`crate::proc_mechanics::normalize_self_path`), while the task's root is
+/// the executor's: under a root `chroot` changed, `/proc` is the new root's
+/// `/proc`, where this executor mounts no procfs, so it is looked up there
+/// as any name is (`path_in_root`).
+pub(super) fn normalize_synthetic_proc_path(
+    state: &LoadedStaticElf,
+    path: &[u8],
+) -> Option<Vec<u8>> {
+    if state.fs_context.root.is_some() {
+        return None;
+    }
+    crate::proc_mechanics::normalize_self_path(path, state.pid)
 }
 
 /// Extension content for an already-normalized synthetic path.
@@ -559,7 +574,7 @@ pub(super) fn synthetic_proc_content_normalized(
 /// installed extension claims. Existence/metadata gates use this so
 /// the core status surface never depends on a composition.
 pub(super) fn synthetic_proc_served(state: &LoadedStaticElf, path: &[u8]) -> bool {
-    let Some(normalized) = crate::proc_mechanics::normalize_self_path(path, state.pid) else {
+    let Some(normalized) = normalize_synthetic_proc_path(state, path) else {
         return false;
     };
     ProcessProcFile::from_normalized_path(&normalized).is_some()
@@ -574,7 +589,7 @@ pub(super) fn synthetic_proc_stat_size(
     state: &LoadedStaticElf,
     path: &[u8],
 ) -> Option<(Vec<u8>, usize)> {
-    let normalized = crate::proc_mechanics::normalize_self_path(path, state.pid)?;
+    let normalized = normalize_synthetic_proc_path(state, path)?;
     if ProcessProcFile::from_normalized_path(&normalized).is_some() {
         return Some((normalized, 0));
     }

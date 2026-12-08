@@ -139,7 +139,12 @@ pub(super) fn truncate(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u6
         Err(error) => return read_c_string_errno(error),
     };
     let held_file;
-    let target_fd = if let Some(guest_fd) = crate::proc_mechanics::parse_fd_path(&path, state.pid) {
+    let fd_path = if state.fs_context.root.is_none() {
+        crate::proc_mechanics::parse_fd_path(&path, state.pid)
+    } else {
+        None
+    };
+    let target_fd = if let Some(guest_fd) = fd_path {
         if state.proc_files.contains_key(&guest_fd) {
             return negative_errno(libc::EACCES);
         }
@@ -348,7 +353,7 @@ fn open_file(
     // Core process files (the readable status seq description) route
     // first: they are core mechanics, not extension claims, and must
     // not depend on a composition registering anything (S2-R4 hoist).
-    let normalized_self = crate::proc_mechanics::normalize_self_path(path, state.pid);
+    let normalized_self = normalize_synthetic_proc_path(state, path);
     let process_file = normalized_self
         .as_deref()
         .and_then(ProcessProcFile::from_normalized_path);
@@ -416,12 +421,16 @@ fn open_file(
         );
     }
     let guest_cloexec = close_on_exec;
-    if let Some(crate::proc_mechanics::FdLinkPath::Exact(guest_fd)) =
-        crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid)
+    // Under a changed root `/proc` is the new root's, where this executor
+    // mounts no procfs (`normalize_synthetic_proc_path`).
+    let executor_root = state.fs_context.root.is_none();
+    if executor_root
+        && let Some(crate::proc_mechanics::FdLinkPath::Exact(guest_fd)) =
+            crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid)
     {
         return open_guest_fd_path(state, guest_fd, flags, guest_cloexec);
     }
-    if let Some(opened) = open_own_exe_link(state, path, flags, guest_cloexec) {
+    if executor_root && let Some(opened) = open_own_exe_link(state, path, flags, guest_cloexec) {
         return opened;
     }
     let guest_path = path;
@@ -480,7 +489,7 @@ fn open_file(
     // final name, in the spelled parent the check above covers.
     let target_existed = if named_create {
         let nofollow = host_flags & (libc::O_EXCL | libc::O_NOFOLLOW) as u64 != 0;
-        match open_host_path(host_dirfd, &path, nofollow)
+        match open_host_path(state, host_dirfd, &path, nofollow)
             .and_then(|object| classify_path_object(state, object.as_raw_fd()))
         {
             Ok(PathObject::Ordinary) => true,
@@ -494,7 +503,7 @@ fn open_file(
         let how = OpenHow {
             flags: open_flags,
             mode,
-            resolve: RESOLVE_NO_MAGICLINKS,
+            resolve: RESOLVE_NO_MAGICLINKS | root_resolve(state, host_dirfd),
         };
         // SAFETY: path and how are live; Linux validates the descriptor and flags.
         unsafe {
@@ -928,7 +937,7 @@ fn ensure_not_naming_tool_directory(
     if state.tool_directory.is_none() {
         return Ok(());
     }
-    let Ok(object) = open_host_path(host_dirfd, path, nofollow) else {
+    let Ok(object) = open_host_path(state, host_dirfd, path, nofollow) else {
         return Ok(());
     };
     let filesystem = fd_filesystem_type(object.as_raw_fd())?;
@@ -948,7 +957,7 @@ fn reaches_tool_directory(
     nofollow: bool,
 ) -> bool {
     state.tool_directory.is_some()
-        && open_host_path(host_dirfd, path, nofollow)
+        && open_host_path(state, host_dirfd, path, nofollow)
             .and_then(|object| classify_path_object(state, object.as_raw_fd()))
             == Ok(PathObject::ToolDirectory)
 }
@@ -1026,7 +1035,7 @@ fn open_metadata_path_unchecked(
     let how = OpenHow {
         flags,
         mode: 0,
-        resolve: RESOLVE_NO_MAGICLINKS,
+        resolve: RESOLVE_NO_MAGICLINKS | root_resolve(state, host_dirfd),
     };
     // SAFETY: path and how are live for the call and Linux validates host_dirfd.
     let fd = unsafe {
@@ -1053,14 +1062,20 @@ pub(super) fn open_host_metadata_path(
     path: &CStr,
     nofollow: bool,
 ) -> Result<std::fs::File, i64> {
-    let file = open_host_path(host_dirfd, path, nofollow)?;
+    let file = open_host_path(state, host_dirfd, path, nofollow)?;
     ensure_path_object_allowed(state, &file)?;
     Ok(file)
 }
 
 /// An `O_PATH` descriptor on `path`, looked up from `host_dirfd` without
 /// following a magic link (or, with `nofollow`, a final link), unchecked.
-fn open_host_path(host_dirfd: RawFd, path: &CStr, nofollow: bool) -> Result<std::fs::File, i64> {
+/// From a changed root, the lookup stays in it (`root_resolve`).
+fn open_host_path(
+    state: &LoadedStaticElf,
+    host_dirfd: RawFd,
+    path: &CStr,
+    nofollow: bool,
+) -> Result<std::fs::File, i64> {
     let mut flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
     if nofollow {
         flags |= libc::O_NOFOLLOW as u64;
@@ -1068,7 +1083,7 @@ fn open_host_path(host_dirfd: RawFd, path: &CStr, nofollow: bool) -> Result<std:
     let how = OpenHow {
         flags,
         mode: 0,
-        resolve: RESOLVE_NO_MAGICLINKS,
+        resolve: RESOLVE_NO_MAGICLINKS | root_resolve(state, host_dirfd),
     };
     // SAFETY: path and how are live for the call and Linux validates host_dirfd.
     let fd = unsafe {
@@ -1174,6 +1189,13 @@ pub(super) fn mkdir_at(
         Ok(path) => path,
         Err(error) => return error,
     };
+    // Beneath a changed root the call names its final component in the
+    // directory looked up in the root (`MutationTarget`).
+    let target = match MutationTarget::of(state, host_dirfd, &path) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let (host_dirfd, path) = (target.dirfd, target.name.clone());
     let mode = raw_mode as libc::mode_t & 0o7777 & !state.fs_context.umask;
     // SAFETY: path is NUL-terminated and host_dirfd was translated from guest state.
     if unsafe { libc::mkdirat(host_dirfd, path.as_ptr(), mode) } != 0 {
@@ -1199,6 +1221,13 @@ pub(super) fn unlink_at(
         Ok(path) => path,
         Err(error) => return error,
     };
+    // Beneath a changed root the call names its final component in the
+    // directory looked up in the root (`MutationTarget`).
+    let target = match MutationTarget::of(state, host_dirfd, &path) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let (host_dirfd, path) = (target.dirfd, target.name.clone());
     if let Err(error) = ensure_not_naming_tool_directory(state, host_dirfd, &path, true) {
         return error;
     }
@@ -1250,6 +1279,18 @@ pub(super) fn rename_at(
             Ok(path) => path,
             Err(error) => return error,
         };
+    // Beneath a changed root each name is changed in the directory looked
+    // up in the root (`MutationTarget`).
+    let old_target = match MutationTarget::of(state, old_host_dirfd, &old_path) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let new_target = match MutationTarget::of(state, new_host_dirfd, &new_path) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let (old_host_dirfd, old_path) = (old_target.dirfd, old_target.name.clone());
+    let (new_host_dirfd, new_path) = (new_target.dirfd, new_target.name.clone());
     for (host_dirfd, path) in [(old_host_dirfd, &old_path), (new_host_dirfd, &new_path)] {
         if let Err(error) = ensure_not_naming_tool_directory(state, host_dirfd, path, true) {
             return error;
@@ -1324,6 +1365,27 @@ pub(super) fn link_at(
             Err(error) => return error,
         };
     let follows_source = flags & libc::AT_SYMLINK_FOLLOW != 0;
+    // Beneath a changed root the new name is made in the directory looked up
+    // in the root, and so is the source looked up when it is linked as it is
+    // (`MutationTarget`); a followed source is looked up whole in the root by
+    // the held lookup below.
+    let new_target = match MutationTarget::of(state, new_host_dirfd, &new_path) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let (new_host_dirfd, new_path) = (new_target.dirfd, new_target.name.clone());
+    let old_target = if follows_source {
+        None
+    } else {
+        match MutationTarget::of(state, old_host_dirfd, &old_path) {
+            Ok(target) => Some(target),
+            Err(error) => return error,
+        }
+    };
+    let (old_host_dirfd, old_path) = match &old_target {
+        Some(target) => (target.dirfd, target.name.clone()),
+        None => (old_host_dirfd, old_path),
+    };
     let old_file = match open_host_metadata_path(state, old_host_dirfd, &old_path, !follows_source)
     {
         Ok(file) => file,
@@ -1381,7 +1443,13 @@ pub(super) fn symlink_at(
             Err(error) => return error,
         };
     // SAFETY: target and new_path are NUL-terminated.
-    zero_or_errno(unsafe { libc::symlinkat(target.as_ptr(), new_host_dirfd, new_path.as_ptr()) })
+    // Beneath a changed root the link is made in the directory looked up in
+    // the root (`MutationTarget`).
+    let link = match MutationTarget::of(state, new_host_dirfd, &new_path) {
+        Ok(link) => link,
+        Err(error) => return error,
+    };
+    zero_or_errno(unsafe { libc::symlinkat(target.as_ptr(), link.dirfd, link.name.as_ptr()) })
 }
 
 pub(super) fn fchmod(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
@@ -1546,6 +1614,13 @@ pub(super) fn mknod_at(
         Ok(path) => path,
         Err(error) => return error,
     };
+    // Beneath a changed root the call names its final component in the
+    // directory looked up in the root (`MutationTarget`).
+    let target = match MutationTarget::of(state, host_dirfd, &path) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
+    let (host_dirfd, path) = (target.dirfd, target.name.clone());
     let mode = (mode & (libc::S_IFMT | 0o7777)) & !(state.fs_context.umask as libc::mode_t);
     // SAFETY: path is NUL-terminated; device nodes are rejected above.
     if unsafe { libc::mknodat(host_dirfd, path.as_ptr(), mode, 0) } != 0 {
@@ -1712,6 +1787,14 @@ pub(super) fn getcwd(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
         Ok(path) => path,
         Err(error) => return error,
     };
+    // Beneath a changed root the path is the one below it (`cwd_text_in_root`).
+    let path = match guest_root_fd(state) {
+        Some(root_fd) => match cwd_text_in_root(root_fd, path.into_os_string().into_vec()) {
+            Ok(text) => std::path::PathBuf::from(std::ffi::OsString::from_vec(text)),
+            Err(error) => return error,
+        },
+        None => path,
+    };
     let bytes = path.as_os_str().as_bytes();
     let required = bytes.len() + 1;
     if (args[1] as usize) < required {
@@ -1785,7 +1868,7 @@ pub(super) fn fchdir(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
 /// non-directory, and procfs (`EACCES`) and the Tool's reserved directory
 /// (`ENOENT`) are refused, keeping cwd within the same isolation boundary as
 /// [`open_file`].
-fn open_cwd_directory(
+pub(super) fn open_cwd_directory(
     state: &LoadedStaticElf,
     host_dirfd: RawFd,
     path: &CStr,
@@ -1793,7 +1876,7 @@ fn open_cwd_directory(
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: RESOLVE_NO_MAGICLINKS,
+        resolve: RESOLVE_NO_MAGICLINKS | root_resolve(state, host_dirfd),
     };
     // SAFETY: path and how are live for the call; Linux validates host_dirfd.
     let fd = unsafe {
@@ -2249,7 +2332,19 @@ pub(super) fn host_dirfd_and_path(
     guest_dirfd: libc::c_int,
     path: &[u8],
 ) -> Result<(RawFd, CString), i64> {
-    if path.starts_with(b"/") {
+    // Under a changed root an absolute name, and a relative name whose base
+    // is the root or below it, is looked up from the root (`path_in_root`);
+    // `/proc` there is the new root's, so no spelling below it is special.
+    if state.fs_context.root.is_some() {
+        let base = if path.starts_with(b"/") || guest_dirfd == libc::AT_FDCWD {
+            state.fs_context.cwd_fd.as_raw_fd()
+        } else {
+            host_fd(state, guest_dirfd).ok_or_else(|| negative_errno(libc::EBADF))?
+        };
+        if let Some(resolved) = path_in_root(state, base, path)? {
+            return Ok(resolved);
+        }
+    } else if path.starts_with(b"/") {
         // A guest spelling below an fd link must never reach the host
         // filesystem literally: there it would name the supervisor
         // process's own descriptors. Resolve it below the guest

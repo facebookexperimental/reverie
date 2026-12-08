@@ -707,6 +707,57 @@ pub(super) fn receive_descriptors_refusal(result: i64) -> Option<reverie::Unsupp
     })
 }
 
+/// Diagnostic for this backend's refusal of a Unix socket address that names
+/// a socket by path (`bind`, `connect`, `sendto` or `sendmsg`), on a task
+/// whose root `chroot` changed: the address goes to the host as it is, where
+/// its path would be looked up from the executor's root, not the task's.
+pub(crate) const CHANGED_ROOT_UNIX_PATH_REFUSAL: &str = "KVM does not yet look up a Unix socket \
+     path from a root that chroot changed (bind, connect, sendto and sendmsg with a pathname \
+     address); the call was refused before it reached any socket";
+
+std::thread_local! {
+    /// Whether this thread's call refused a Unix socket path under a changed
+    /// root (`refuse_unix_path_in_changed_root`), until the call's end takes
+    /// it (`changed_root_refusal`).
+    static CHANGED_ROOT_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Under a root `chroot` changed, the answer to a call whose socket address
+/// `address` (family first) names a Unix socket by path: ENOSYS, with the
+/// typed refusal the call's end records (`changed_root_refusal`). `None`
+/// with the executor's root, and for any other address, which the call then
+/// handles as before.
+pub(super) fn refuse_unix_path_in_changed_root(
+    state: &LoadedStaticElf,
+    address: &[u8],
+) -> Option<i64> {
+    let family_size = std::mem::size_of::<libc::sa_family_t>();
+    if state.fs_context.root.is_none() || address.len() <= family_size {
+        return None;
+    }
+    let family = libc::sa_family_t::from_ne_bytes(address[..family_size].try_into().ok()?);
+    // An abstract address starts with a NUL byte and names no file.
+    if family as libc::c_int != libc::AF_UNIX || address[family_size] == 0 {
+        return None;
+    }
+    CHANGED_ROOT_REFUSED.with(|refused| refused.set(true));
+    Some(negative_errno(libc::ENOSYS))
+}
+
+/// The typed refusal of a call `refuse_unix_path_in_changed_root` refused,
+/// which this takes.
+pub(super) fn changed_root_refusal(result: i64) -> Option<reverie::UnsupportedRefusal> {
+    (CHANGED_ROOT_REFUSED.with(|refused| refused.replace(false))
+        && result == negative_errno(libc::ENOSYS))
+    .then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::ChangedRoot,
+            reverie::Errno::ENOSYS,
+            CHANGED_ROOT_UNIX_PATH_REFUSAL,
+        )
+    })
+}
+
 /// Diagnostic for this backend's refusal of a consuming receive from a Unix
 /// datagram or seqpacket socket into a buffer that is not all writable while
 /// a right it tracks is in flight (`refuse_unwritable_record_buffer`).
