@@ -1633,7 +1633,13 @@ pub(super) fn mknod_at(
 ) -> i64 {
     let mode = raw_mode as libc::mode_t;
     let kind = mode & libc::S_IFMT;
-    if !matches!(kind, 0 | libc::S_IFREG | libc::S_IFIFO) || raw_device != 0 {
+    // An overlayfs whiteout, a character device numbered 0:0, which Linux
+    // lets any caller make (`vfs_mknod` exempts `WHITEOUT_DEV` from
+    // CAP_MKNOD, fs/namei.c, since Linux 5.8), as container runtimes do to
+    // test for native overlay support; the host kernel decides it. Any
+    // other device node stays refused.
+    let whiteout = kind == libc::S_IFCHR && raw_device == 0;
+    if !(matches!(kind, 0 | libc::S_IFREG | libc::S_IFIFO) && raw_device == 0 || whiteout) {
         return negative_errno(libc::EPERM);
     }
     let (host_dirfd, path) = match read_path_at(memory, state, guest_dirfd, path_address, false) {
@@ -1648,12 +1654,14 @@ pub(super) fn mknod_at(
     };
     let (host_dirfd, path) = (target.dirfd, target.name.clone());
     let mode = (mode & (libc::S_IFMT | 0o7777)) & !(state.fs_context.umask as libc::mode_t);
-    // SAFETY: path is NUL-terminated; device nodes are rejected above.
+    // SAFETY: path is NUL-terminated; device nodes but a whiteout are
+    // rejected above.
     if unsafe { libc::mknodat(host_dirfd, path.as_ptr(), mode, 0) } != 0 {
         return io_error(std::io::Error::last_os_error());
     }
     // Override the supervisor host umask with the deterministic guest umask.
-    // SAFETY: mknodat created a regular file or FIFO at this path above.
+    // SAFETY: mknodat created a regular file, FIFO or whiteout at this path
+    // above.
     zero_or_errno(unsafe { libc::fchmodat(host_dirfd, path.as_ptr(), mode & 0o7777, 0) })
 }
 
