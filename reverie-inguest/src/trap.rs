@@ -1542,7 +1542,9 @@ pub(crate) static PAUSED_CLOCK_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// Records `fd` as the counter the paused boundaries control (-1 for none).
 /// Call with signals that could reach a runtime entry excluded or before any
-/// is installed, on the counter's own thread.
+/// is installed, on the counter's own thread. (Its callers are the clock and
+/// the fork path of the Tool host.)
+#[cfg(any(feature = "coordinator-rpc", feature = "rcb-clock"))]
 pub(crate) fn set_paused_clock_descriptor(fd: libc::c_int) {
     #[cfg(target_arch = "x86_64")]
     PAUSED_CLOCK_FD.store(fd, Ordering::Release);
@@ -1703,7 +1705,9 @@ pub fn paused_clock_lost() -> bool {
     PAUSED_CLOCK_LOST.load(Ordering::Acquire)
 }
 
-/// Forgets an inherited loss: a fork child binds a fresh counter.
+/// Forgets an inherited loss: a fork child binds a fresh counter (the
+/// clock's only caller).
+#[cfg(feature = "rcb-clock")]
 pub(crate) fn clear_paused_clock_lost() {
     PAUSED_CLOCK_LOST.store(false, Ordering::Release);
 }

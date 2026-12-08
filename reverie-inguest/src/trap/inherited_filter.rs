@@ -23,7 +23,7 @@
 //! SIGSYS to the runtime's handler, not to guest code (kernel/signal.c
 //! `force_sig_seccomp`), and the runtime cannot go on without the call. The
 //! runtime names the call and ends the process: during installation through
-//! [`InstallReporter`], before its own handler exists, and afterwards from
+//! `InstallReporter`, before its own handler exists, and afterwards from
 //! that handler ([`trapped_runtime_call`]). A trap that arrives while SIGSYS
 //! is blocked, inside a runtime signal handler, kills the process before any
 //! handler runs (kernel/signal.c `force_sig_info_to_task`), so it still ends
@@ -33,8 +33,10 @@
 //! for a reader ([`report_terminal_reason`]): a full pipe must not keep an
 //! ending process alive.
 
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 use std::io;
 
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 use crate::guest::support::KernelSigaction;
 use crate::guest::support::StackLine;
 use crate::trap::raw_syscall6;
@@ -98,7 +100,9 @@ pub(crate) fn trapped_runtime_call(trap: &SeccompTrap) -> bool {
 /// When an inherited filter trapped the runtime's syscall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrapPhase {
-    /// While the runtime installs, before its own SIGSYS handler exists.
+    /// While the runtime installs, before its own SIGSYS handler exists
+    /// (`InstallReporter`, which only the shared installer uses).
+    #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
     Installing,
     /// Once the runtime runs, through one of its gates or its restorer.
     Running,
@@ -118,6 +122,7 @@ pub(crate) unsafe fn refuse_trapped_runtime_call(trap: &SeccompTrap, phase: Trap
     line.push_bytes(b") at 0x");
     line.push_hex(trap.call_address);
     line.push_bytes(match phase {
+        #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
         TrapPhase::Installing => b", which the runtime makes while it installs".as_slice(),
         TrapPhase::Running => b", which the runtime makes through its own gate",
     });
@@ -258,11 +263,13 @@ pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) {
 /// SIGSYS here is a filter the process inherited trapping a syscall the
 /// installation made, which [`refuse_trapped_runtime_call`] names. Dropped,
 /// it puts back the action it replaced unless the runtime's handler has
-/// replaced it.
+/// replaced it. The shared installer (`guest::tool_install`) uses it.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 pub(crate) struct InstallReporter {
     previous: KernelSigaction,
 }
 
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 impl InstallReporter {
     /// Installs the reporter as the SIGSYS action.
     ///
@@ -290,6 +297,7 @@ impl InstallReporter {
     }
 }
 
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 impl Drop for InstallReporter {
     fn drop(&mut self) {
         let mut current = KernelSigaction::default();
@@ -306,6 +314,7 @@ impl Drop for InstallReporter {
 
 /// Installs [`report_installation_trap`] for SIGSYS, every signal blocked
 /// while it runs. It never returns, so its restorer is never reached.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 unsafe fn install_reporter(previous: Option<&mut KernelSigaction>) -> io::Result<()> {
     let action = KernelSigaction {
         handler: report_installation_trap as *const () as u64,
@@ -318,6 +327,7 @@ unsafe fn install_reporter(previous: Option<&mut KernelSigaction>) -> io::Result
 }
 
 /// The installation reporter's SIGSYS handler.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 unsafe extern "C" fn report_installation_trap(
     signal_number: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -343,6 +353,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::guest::support::KernelSigaction;
 
     /// The SIGSYS fields come from a real seccomp trap: a forked child
     /// traps its own `getpid` (filter data 0x2a) at a known instruction and
