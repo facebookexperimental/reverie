@@ -23,6 +23,9 @@ use safeptrace::Transition;
 
 use super::*;
 
+mod snapshot;
+pub(crate) use snapshot::SnapshotRegistry;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Installed,
@@ -47,6 +50,15 @@ struct State {
     sequence: u64,
     recovery: Option<ResumeInterlockRecoveryDriver>,
     grant: Option<Grant>,
+    observed: Option<Arc<BoundaryObservation>>,
+    snapshot: Option<u64>,
+}
+
+struct BoundaryObservation {
+    observation: Arc<StoppedObservation>,
+    sequence: u64,
+    kind: Kind,
+    clock: u64,
 }
 
 /// Retained by PtracerWaitOwner, hence by the terminal owner even if the task's
@@ -97,6 +109,8 @@ impl ExecutionCustody {
                 sequence: 0,
                 recovery: None,
                 grant: None,
+                observed: None,
+                snapshot: None,
             }),
             session: Arc::downgrade(session),
             origin: BackendFailure {
@@ -124,6 +138,9 @@ impl ExecutionCustody {
     ) -> Result<(), TraceError> {
         let result = (|| {
             let mut state = self.state.lock().unwrap();
+            if state.snapshot.is_some() {
+                return Err(Refusal::SnapshotStillHeld);
+            }
             if state.phase != Phase::Authorized {
                 return Err(Refusal::UnclassifiedContinuation("ptrace request"));
             }
@@ -160,6 +177,7 @@ impl ExecutionCustody {
             state.phase = Phase::Retired;
         }
         state.grant = None;
+        state.observed = None;
         if let Some(recovery) = state.recovery.as_mut() {
             recovery.release().map_err(stop_error)?;
         }
@@ -170,6 +188,9 @@ impl ExecutionCustody {
     fn permit_skip(&self, task: &Stopped) -> Result<(), TraceError> {
         let result = (|| {
             let mut state = self.state.lock().unwrap();
+            if state.snapshot.is_some() {
+                return Err(Refusal::SnapshotStillHeld);
+            }
             if !matches!(state.phase, Phase::Effect | Phase::Installed) || state.grant.is_some() {
                 return Err(Refusal::WrongPhase);
             }
@@ -262,6 +283,14 @@ impl ExecutionBoundary for Receipt {
         }
         check_observation(&self.observation)
     }
+
+    fn capture_retained_tasks(
+        &self,
+    ) -> Result<Box<dyn reverie::RetainedTaskSnapshot + '_>, Refusal> {
+        self.check_current()?;
+        snapshot::capture(self)
+            .map(|snapshot| Box::new(snapshot) as Box<dyn reverie::RetainedTaskSnapshot>)
+    }
 }
 
 struct Callback {
@@ -274,6 +303,9 @@ impl Callback {
     fn finish(&mut self) -> Result<(), Refusal> {
         self.receipt.check_current()?;
         let mut state = self.receipt.custody.state.lock().unwrap();
+        if state.snapshot.is_some() {
+            return Err(Refusal::SnapshotStillHeld);
+        }
         if self.receipt.kind == Kind::ArrivedAtSyscall {
             self.primary
                 .as_mut()
@@ -291,6 +323,7 @@ impl Callback {
             });
             state.phase = Phase::Authorized;
         }
+        state.observed = None;
         self.settled = true;
         Ok(())
     }
@@ -372,10 +405,17 @@ impl<L: Tool + 'static> TracedTask<L> {
             state.recovery = Some(recovery);
             state.sequence = sequence;
             state.phase = Phase::Observing(sequence);
+            let observation = Arc::new(task.observation());
+            state.observed = Some(Arc::new(BoundaryObservation {
+                observation: observation.clone(),
+                sequence,
+                kind,
+                clock,
+            }));
             Ok(Callback {
                 receipt: Receipt {
                     custody: custody.clone(),
-                    observation: Arc::new(task.observation()),
+                    observation,
                     sequence,
                     kind,
                     clock,

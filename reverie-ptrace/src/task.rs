@@ -192,6 +192,8 @@ use reserved_input::NativeInputCall;
 pub(crate) mod execution_boundary;
 #[cfg(test)]
 mod execution_boundary_tests;
+#[cfg(test)]
+mod execution_snapshot_tests;
 mod native_syscall;
 use native_syscall::DeferredNativeCall;
 use native_syscall::NativeCallContext;
@@ -3588,6 +3590,7 @@ fn kernel_task_flags(tid: Pid) -> std::io::Result<u64> {
 /// actual error until the entire tree has completed its real terminal waits.
 #[derive(Default)]
 pub(crate) struct FatalSession {
+    execution_snapshots: std::sync::OnceLock<StdMutex<execution_boundary::SnapshotRegistry>>,
     reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
     native_sequence: AtomicU64,
     native_attempts: StdMutex<Vec<Arc<native_syscall::NativeAttempt>>>,

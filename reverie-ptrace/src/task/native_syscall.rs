@@ -265,6 +265,26 @@ impl<L: Tool + 'static> NativeSyscallFacts for PtraceNativeFacts<'_, L> {
 }
 
 impl FatalSession {
+    /// An incomplete retained attempt or operation prevents stopped-owner capture.
+    /// This ledger is intentionally not advertised as complete native history:
+    /// observerless calls and imported work remain outside its coverage.
+    pub(super) fn snapshot_native_work_quiescent(&self) -> bool {
+        if self
+            .native_operations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|owner| !owner.completion.effects_complete())
+        {
+            return false;
+        }
+        self.native_attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|attempt| attempt.state.lock().unwrap().is_settled())
+    }
+
     /// An unfinished required attempt authorizes only its own transport, never
     /// an unrelated injection or ordinary user continuation. Callback Drop does
     /// not remove this retained owner or prove its effects ended.

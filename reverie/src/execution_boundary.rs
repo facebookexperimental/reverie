@@ -67,6 +67,69 @@ pub trait ExecutionBoundary: Send + Sync {
     /// Revalidate the retained owner and stopped generation without progress.
     /// A refusal does not open execution custody or fabricate a replacement.
     fn check_current(&self) -> Result<(), ExecutionBoundaryRefusal>;
+
+    /// Retain every task owner currently held by this backend run and reread
+    /// its memory map. The backend enumerates the owners; the caller cannot
+    /// choose a subset. An owner outside an execution-boundary callback,
+    /// including an initializing or retiring child, makes capture refuse.
+    ///
+    /// This covers retained backend owners only. Untraced children, imported
+    /// asynchronous work, external writers and raw Tool capabilities remain
+    /// unproved. In particular, this is not a complete physical-run census or
+    /// permission to execute tasks concurrently. Maps may still change through
+    /// those unproved routes, or through a fatal kernel transition.
+    ///
+    /// While the snapshot exists, another member cannot complete its callback
+    /// or obtain a continuation. Explicit release removes only that additional
+    /// restriction; each original callback still owns its local stop. Dropping
+    /// a snapshot without release fails the run and retains terminal recovery.
+    /// Failure after reserving a collection also fails the run, including a
+    /// partial capture; it is not permission to retry or release captured peers.
+    /// Unsupported capture or an already-held collection can refuse before
+    /// making a new reservation.
+    fn capture_retained_tasks(
+        &self,
+    ) -> Result<Box<dyn RetainedTaskSnapshot + '_>, ExecutionBoundaryRefusal> {
+        Err(ExecutionBoundaryRefusal::UnsupportedBackend)
+    }
+}
+
+/// Read-only facts copied from one retained backend generation. Copying these
+/// facts preserves no custody. Only their enclosing live snapshot does that.
+#[derive(Clone, Debug)]
+pub struct RetainedTaskFacts {
+    /// Physical thread identity of this retained generation.
+    pub tid: Pid,
+    /// Physical process identity at its held boundary.
+    pub pid: Pid,
+    /// The member's local boundary identity, distinct from collection identity.
+    pub boundary_sequence: u64,
+    /// The continuation its original callback will authorize after release.
+    pub kind: ExecutionBoundaryKind,
+    /// Counter captured at that boundary, in the backend's clock units.
+    pub clock_ticks: u64,
+    /// Reread through the backend's retained task identity during this capture.
+    /// Complete map syntax does not prove absence of untraced or external writers.
+    pub memory_map: crate::MemoryMap,
+}
+
+/// A live capture of all retained task owners, with no resume capability.
+///
+/// Its sequence identifies this collection within its backend run, not a guest
+/// identity or scheduling priority. Two collections get distinct identities
+/// even if no task ran between them. Neither the sequence nor copied facts can
+/// reconstruct or restamp the physical custody.
+pub trait RetainedTaskSnapshot: Send + Sync {
+    /// Checked, monotonically increasing collection identity within this run.
+    fn sequence(&self) -> u64;
+    /// Every retained task, in backend inventory order, not scheduling order.
+    fn members(&self) -> &[RetainedTaskFacts];
+    /// Recheck membership, held callbacks and their original stopped generations.
+    /// This does not rule out a later fatal transition or an external writer.
+    fn check_current(&self) -> Result<(), ExecutionBoundaryRefusal>;
+    /// Consume this capture, retaining every member's original local stop.
+    /// No callback completes and no task resumes as a result of this operation.
+    fn release(self: Box<Self>) -> Result<(), ExecutionBoundaryRefusal>;
 }
 
 /// A Tool-supplied asynchronous observer of a real execution boundary.
@@ -120,6 +183,24 @@ pub enum ExecutionBoundaryRefusal {
     /// A backend observation failed. The diagnostic is host-side only.
     #[error("execution-boundary-stop-unproved: {0}")]
     StopUnproved(String),
+    /// The run already retains a capture which has not been released.
+    #[error("execution-snapshot-already-held")]
+    SnapshotAlreadyHeld,
+    /// At least one retained owner lacks an authenticated held callback.
+    #[error("execution-snapshot-member-not-held")]
+    SnapshotMemberNotHeld,
+    /// The backend's retained membership changed during this capture.
+    #[error("execution-snapshot-membership-changed")]
+    SnapshotMembershipChanged,
+    /// A callback tried to release custody while a capture still retained it.
+    #[error("execution-snapshot-still-held")]
+    SnapshotStillHeld,
+    /// Dropping the capture is not permission to release any member.
+    #[error("execution-snapshot-abandoned")]
+    SnapshotAbandoned,
+    /// Known native work remains. An empty ledger alone proves no completeness.
+    #[error("execution-snapshot-native-work-unsettled")]
+    SnapshotNativeWorkUnsettled,
 }
 
 impl From<ExecutionBoundaryRefusal> for Error {
