@@ -55,6 +55,9 @@ pub enum Context {
     Seccomp,
     /// Exec failed.
     Exec,
+    /// Entering the nested user and mount namespaces that lock the
+    /// container's mounts failed ([`super::Container::lock_mounts`]).
+    LockMounts,
 }
 
 impl Context {
@@ -78,6 +81,7 @@ impl Context {
             Self::PreExec => "pre_exec callback(s) failed",
             Self::Seccomp => "failed to install seccomp filter",
             Self::Exec => "execvp failed",
+            Self::LockMounts => "locking the container's mounts in a nested user namespace failed",
         }
     }
 
@@ -103,6 +107,7 @@ impl Context {
             Self::PreExec => 14,
             Self::Seccomp => 15,
             Self::Exec => 16,
+            Self::LockMounts => 17,
         }
     }
 
@@ -125,6 +130,7 @@ impl Context {
             14 => Self::PreExec,
             15 => Self::Seccomp,
             16 => Self::Exec,
+            17 => Self::LockMounts,
             _ => return None,
         })
     }

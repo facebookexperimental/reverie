@@ -45,7 +45,9 @@ use super::fd::Fd;
 use super::fd::pipe;
 use super::fd::write_bytes;
 use super::id_map::make_id_map;
+use super::id_map::make_nested_id_map;
 use super::mount::Mount;
+use super::mount::MountFlags;
 use super::namespace::Namespace;
 use super::net::IfName;
 use super::pid::Pid;
@@ -88,6 +90,72 @@ pub struct Container {
     /// The core number to which the new process, and descendents, will be
     /// pinned.
     affinity: Option<usize>,
+    /// Whether the setup locks the container's mounts in a nested user
+    /// namespace once they are made ([`Container::lock_mounts`]).
+    lock_mounts: bool,
+    /// For the network namespace [`Container::lock_mounts`] makes anew, the
+    /// mounts at `/sys` it makes, prepared before the clone
+    /// ([`NetworkSysfs`]).
+    network_sysfs: Option<NetworkSysfs>,
+    /// [`Container::writable_sysfs`].
+    writable_sysfs: bool,
+}
+
+/// The sysfs mounts at `/sys` of a container with a network namespace of its
+/// own ([`Container::local_networking_only`]) whose mounts are locked
+/// ([`Container::lock_mounts`]). Linux lets a user namespace mount a `sysfs`
+/// only where one at least as revealing is already fully visible in the mount
+/// namespace (`mount_too_revealing`, `mnt_already_visible`); a read-only
+/// superblock, or a locked read-only setting, admits only read-only ones,
+/// and a sysfs superblock's read-only setting is fixed when it is made (it
+/// belongs to the initial user namespace, `fc->global`). So the container's
+/// own sysfs is made writable where Linux allows it, and, after the lock, a
+/// fresh writable sysfs of the network namespace made anew is mounted at
+/// `/sys` and made read-only for that mount alone: the process sees a
+/// read-only `/sys`, and may still mount a writable sysfs of a network
+/// namespace it owns, as a runtime such as crun does. Where Linux allows
+/// only read-only ones (a host whose `/sys` is locked read-only), each is
+/// read-only.
+struct NetworkSysfs {
+    /// The index in [`Container::mounts`] of the container's read-only sysfs.
+    index: usize,
+    /// The container's sysfs, writable, tried first in its place.
+    writable: Mount,
+    /// After the lock: a fresh writable sysfs of the new namespace at `/sys`.
+    fresh: Mount,
+    /// After the lock, where Linux refuses the writable one: a read-only one.
+    fresh_read_only: Mount,
+    /// That mount made read-only (`MS_REMOUNT | MS_BIND | MS_RDONLY`).
+    read_only: Mount,
+}
+
+impl NetworkSysfs {
+    fn new(index: usize) -> Self {
+        let prepared = |mut mount: Mount| {
+            mount.prepare_failure_name();
+            mount
+        };
+        Self {
+            index,
+            writable: prepared(Mount::sysfs("/sys")),
+            fresh: prepared(Mount::sysfs("/sys")),
+            fresh_read_only: prepared(Mount::sysfs("/sys").readonly()),
+            read_only: prepared(
+                Mount::new("/sys")
+                    .flags(MountFlags::MS_REMOUNT | MountFlags::MS_BIND | MountFlags::MS_RDONLY),
+            ),
+        }
+    }
+
+    /// After the lock, in the new network namespace: its sysfs at `/sys`,
+    /// read-only for that mount.
+    fn mount_fresh(&mut self) -> Result<(), Error> {
+        match self.fresh.mount() {
+            Err(error) if error.errno() == Errno::EPERM => self.fresh_read_only.mount()?,
+            other => other?,
+        }
+        self.read_only.mount()
+    }
 }
 
 impl Default for Container {
@@ -110,6 +178,9 @@ impl Default for Container {
             seccomp_notify: false,
             pty: None,
             affinity: None,
+            lock_mounts: false,
+            network_sysfs: None,
+            writable_sysfs: false,
         }
     }
 }
@@ -138,6 +209,9 @@ impl Container {
             seccomp_notify,
             pty,
             affinity,
+            lock_mounts,
+            network_sysfs: _,
+            writable_sysfs: _,
         } = self;
 
         let mut blockers = Vec::new();
@@ -177,6 +251,9 @@ impl Container {
         }
         if affinity.is_some() {
             blockers.push("CPU affinity");
+        }
+        if *lock_mounts {
+            blockers.push("mount locking");
         }
 
         blockers
@@ -615,6 +692,8 @@ impl Container {
             // guest sees never depends on the host's locked mount flags.
             // A read-only request is also admissible where /sys is
             // already pinned read-only, with no retry branch needed.
+            // Prepared now, for a lock of the container's mounts.
+            self.network_sysfs = Some(NetworkSysfs::new(self.mounts.len()));
             self.mount(Mount::sysfs("/sys").readonly());
         }
         self
@@ -659,6 +738,51 @@ impl Container {
     /// Sets the CPU to which the child threads/processes will be pinned.
     pub fn affinity(&mut self, affinity: usize) -> &mut Self {
         self.affinity = Some(affinity);
+        self
+    }
+
+    /// Lock the container's mounts once its setup has made them, as the
+    /// runtime of an unprivileged container does: after the mounts and the
+    /// network configuration, and before `chroot` and `chdir`, the container
+    /// enters a user namespace nested in its own, with a copy of its mount
+    /// namespace and of its UTS namespace. Copying a mount namespace into a
+    /// less privileged user namespace locks every mount of the copy but its
+    /// root (`copy_mnt_ns` and `lock_mnt_tree`, fs/namespace.c): the process
+    /// can no longer unmount, move, or `pivot_root` onto any of them (Linux
+    /// answers EINVAL), nor clear their read-only, `nodev`, `nosuid`,
+    /// `noexec` or atime settings (EPERM), and a lazy unmount of an ancestor,
+    /// or the end of the namespace, leaves them attached to their parents. A
+    /// mount below another one thus stays covered whatever the process does.
+    ///
+    /// Each ID the container's maps name keeps its value one level down (it
+    /// is mapped to itself). A process may write only a one-line map for
+    /// itself, so this requires a user namespace (`Namespace::USER`) whose
+    /// maps name one ID each, as [`Container::map_root`] makes. Superblocks
+    /// the setup made stay owned by the container's user namespace, so the
+    /// process cannot reconfigure them either (`ns_capable(sb->s_user_ns)`);
+    /// it makes and owns new ones as before. The UTS namespace is copied so
+    /// that the process keeps setting its host name. A network namespace the
+    /// container made is made anew in the nested user namespace, which then
+    /// owns it, as a rootless runtime owns its container's: its loopback is
+    /// brought up again where the container's was
+    /// ([`Container::local_networking_only`]), and a fresh sysfs of it is
+    /// mounted at `/sys` over the locked one, read-only for that mount
+    /// ([`NetworkSysfs`]), so that the process may configure that namespace
+    /// and mount a `sysfs` of it. The PID and
+    /// IPC namespaces the container made stay owned by its user namespace:
+    /// what needs privilege over them, such as mounting a `proc` or `mqueue`
+    /// instance of them, is refused to the process (EPERM).
+    pub fn lock_mounts(&mut self) -> &mut Self {
+        self.lock_mounts = true;
+        self
+    }
+
+    /// Make the fresh sysfs of [`Container::local_networking_only`] writable
+    /// where Linux allows it, read-only elsewhere, for a container whose
+    /// mounts are locked after its setup ([`lock_mounts_of_current_process`]),
+    /// as [`Container::lock_mounts`] makes it ([`NetworkSysfs`]).
+    pub fn writable_sysfs(&mut self) -> &mut Self {
+        self.writable_sysfs = true;
         self
     }
 
@@ -746,8 +870,65 @@ impl Container {
         }
 
         // Mount all the things. Mount::mount names the failing mount.
-        for mount in &mut self.mounts {
+        let locking = self.lock_mounts && self.namespace.contains(Namespace::USER);
+        let writable_sysfs = locking || self.writable_sysfs;
+        for (index, mount) in self.mounts.iter_mut().enumerate() {
+            // Where the mounts are to be locked, the container's sysfs is
+            // writable where Linux allows it (`NetworkSysfs`).
+            if let Some(sysfs) = &mut self.network_sysfs
+                && writable_sysfs
+                && index == sysfs.index
+            {
+                match sysfs.writable.mount() {
+                    Err(error) if error.errno() == Errno::EPERM => {}
+                    other => {
+                        other?;
+                        continue;
+                    }
+                }
+            }
             mount.mount()?;
+        }
+
+        // Configure networking, before the mounts are locked: it needs
+        // privilege over the network namespace, which stays owned by the
+        // container's user namespace.
+        // TODO: Generalize this a bit to allow more complex configuration.
+        if self.local_networking_only {
+            bring_loopback_up()?;
+        }
+
+        // Lock every mount made so far, before chroot: Linux refuses a new
+        // user namespace to a process whose root is not its mount
+        // namespace's (`current_chrooted`, in `create_user_ns`).
+        if locking {
+            context.lock_mounts().context(Context::LockMounts)?;
+            // The copy keeps no mount unbindable (each is private there), so
+            // make unbindable again what the setup made so. A later mount of
+            // the setup may have covered one (its path then names no mount
+            // point: EINVAL), and no lookup reaches a covered mount.
+            for mount in &mut self.mounts {
+                if mount.is_unbindable_change() {
+                    match mount.mount() {
+                        Err(error) if error.errno() == Errno::EINVAL => {}
+                        other => other?,
+                    }
+                }
+            }
+            // The container's network namespace, made anew in the nested
+            // user namespace, which owns it.
+            if self.namespace.contains(Namespace::NETWORK) {
+                Error::result(
+                    unsafe { libc::unshare(libc::CLONE_NEWNET) },
+                    Context::LockMounts,
+                )?;
+                if self.local_networking_only {
+                    bring_loopback_up()?;
+                }
+                if let Some(sysfs) = &mut self.network_sysfs {
+                    sysfs.mount_fresh()?;
+                }
+            }
         }
 
         // Change root directory. Note that we do this *after* mounting anything
@@ -760,21 +941,6 @@ impl Container {
         // Set working directory, if any.
         if let Some(current_dir) = &self.current_dir {
             Error::result(unsafe { libc::chdir(current_dir.as_ptr()) }, Context::Chdir)?;
-        }
-
-        // Configure networking.
-        // TODO: Generalize this a bit to allow more complex configuration.
-        if self.local_networking_only {
-            // Need a socket to access the network interface.
-            let sock = Fd::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_IP)
-                .context(Context::Network)?;
-
-            let loopback = IfName::LOOPBACK;
-
-            // Bring up the loopback interface in the newly mounted sysfs.
-            let flags = loopback.get_flags(&sock).context(Context::Network)?;
-            let flags = flags | libc::IFF_UP as i16;
-            loopback.set_flags(&sock, flags).context(Context::Network)?;
         }
 
         if let Some(cpu) = self.affinity {
@@ -868,6 +1034,8 @@ impl Container {
 
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
 
         let context = ChildContext {
             // TODO: Honor stdio options. For now, always inherit from the
@@ -877,6 +1045,8 @@ impl Container {
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
 
@@ -1031,12 +1201,16 @@ impl Container {
             StartupSocket::pair(deadline).map_err(StartupRunError::BeforeClone)?;
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (mut reader, writer) =
@@ -1283,12 +1457,16 @@ impl Container {
         let (parent_socket, child_socket) = StartupSocket::pair(deadline).map_err(before)?;
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
@@ -1402,12 +1580,16 @@ impl Container {
         }
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
@@ -1494,12 +1676,16 @@ impl Container {
         let clone_flags = self.namespace.bits() | libc::SIGCHLD;
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (mut reader, writer) = pipe()?;
@@ -2739,6 +2925,10 @@ pub(super) struct ChildContext<'a> {
     pub stderr: Option<&'a Fd>,
     pub uid_map: &'a [u8],
     pub gid_map: &'a [u8],
+    /// The maps of the nested user namespace [`Container::lock_mounts`]
+    /// enters (`make_nested_id_map`), prepared before the clone.
+    pub nested_uid_map: &'a [u8],
+    pub nested_gid_map: &'a [u8],
     pub seccomp_fd: Option<&'a core::sync::atomic::AtomicI32>,
 }
 
@@ -2751,12 +2941,108 @@ impl<'a> ChildContext<'a> {
         write_bytes(b"/proc/self/gid_map\0", self.gid_map)
     }
 
+    /// Enter the nested user namespace, with copies of the mount and UTS
+    /// namespaces, that [`Container::lock_mounts`] asks for, and map each ID
+    /// to itself there. Async-signal-safe: system calls and writes of
+    /// prepared bytes only.
+    fn lock_mounts(&self) -> Result<(), Errno> {
+        Errno::result(unsafe {
+            libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWUTS)
+        })?;
+        // The container's own namespace denies setgroups, which a process
+        // must do before it writes a group map for itself; the nested one
+        // inherits the denial, and writing it again is what the kernel asks.
+        if !self.nested_gid_map.is_empty() {
+            self.setgroups(false)?;
+        }
+        if !self.nested_uid_map.is_empty() {
+            write_bytes(b"/proc/self/uid_map\0", self.nested_uid_map)?;
+        }
+        if !self.nested_gid_map.is_empty() {
+            write_bytes(b"/proc/self/gid_map\0", self.nested_gid_map)?;
+        }
+        Ok(())
+    }
+
     fn setgroups(&self, allow: bool) -> Result<(), Errno> {
         write_bytes(
             b"/proc/self/setgroups\0",
             if allow { b"allow\0" } else { b"deny\0" },
         )
     }
+}
+
+/// Bring up the loopback interface of the calling process's network
+/// namespace. Async-signal-safe: a socket and two ioctls.
+fn bring_loopback_up() -> Result<(), Error> {
+    // Need a socket to access the network interface.
+    let sock =
+        Fd::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_IP).context(Context::Network)?;
+    let loopback = IfName::LOOPBACK;
+    let flags = loopback.get_flags(&sock).context(Context::Network)?;
+    let flags = flags | libc::IFF_UP as i16;
+    loopback.set_flags(&sock, flags).context(Context::Network)
+}
+
+/// Lock the mounts of the calling process's mount namespace, as
+/// [`Container::lock_mounts`] does in a container's setup, for a process past
+/// its setup: enter a user namespace nested in its own, with copies of its
+/// mount and UTS namespaces, and map each ID it maps to itself there. Every
+/// mount of the copy but its root is locked (`lock_mnt_tree`); each is a new
+/// mount, with a new ID. For a container made with
+/// [`Container::local_networking_only`] and [`Container::writable_sysfs`],
+/// [`own_network_namespace_anew`] then does what the lock of a container's
+/// setup does to its network namespace. Linux requires the process to be
+/// single-threaded (EINVAL), its root to be its mount namespace's (EPERM),
+/// and each map one line, of its own IDs (EPERM).
+pub fn lock_mounts_of_current_process() -> Result<(), Error> {
+    let nested = |path: &str| -> Result<Vec<u8>, Error> {
+        let map = std::fs::read_to_string(path).map_err(|error| {
+            Error::new(
+                Errno::new(error.raw_os_error().unwrap_or(libc::EIO)),
+                Context::LockMounts,
+            )
+        })?;
+        let lines: Vec<(libc::uid_t, libc::uid_t, u32)> = map
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<u32> = line
+                    .split_whitespace()
+                    .filter_map(|field| field.parse().ok())
+                    .collect();
+                (fields.len() == 3).then(|| (fields[0], fields[1], fields[2]))
+            })
+            .collect();
+        Ok(make_nested_id_map(&lines))
+    };
+    let nested_uid_map = nested("/proc/self/uid_map")?;
+    let nested_gid_map = nested("/proc/self/gid_map")?;
+    ChildContext {
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        uid_map: &[],
+        gid_map: &[],
+        nested_uid_map: &nested_uid_map,
+        nested_gid_map: &nested_gid_map,
+        seccomp_fd: None,
+    }
+    .lock_mounts()
+    .context(Context::LockMounts)
+}
+
+/// After [`lock_mounts_of_current_process`], for a container made with
+/// [`Container::local_networking_only`]: make its network namespace anew in
+/// the nested user namespace, which then owns it, with its loopback up and a
+/// fresh sysfs of it at `/sys`, read-only for that mount ([`NetworkSysfs`]),
+/// as [`Container::lock_mounts`] does in a container's setup.
+pub fn own_network_namespace_anew() -> Result<(), Error> {
+    Error::result(
+        unsafe { libc::unshare(libc::CLONE_NEWNET) },
+        Context::LockMounts,
+    )?;
+    bring_loopback_up()?;
+    NetworkSysfs::new(0).mount_fresh()
 }
 
 /// An error that ocurred while running a containerized function.

@@ -606,6 +606,13 @@ impl Command {
         self
     }
 
+    /// Lock the mounts the command's setup makes, in a nested user namespace
+    /// ([`Container::lock_mounts`]).
+    pub fn lock_mounts(&mut self) -> &mut Self {
+        self.container.lock_mounts();
+        self
+    }
+
     /// Maps one group ID to another.
     ///
     /// Implies `Namespace::USER`.
