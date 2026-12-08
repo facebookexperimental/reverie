@@ -195,3 +195,68 @@ fn a_callback_after_the_exec_is_never_polled() {
     assert_eq!(control.polls.load(Ordering::SeqCst), 0);
     assert!(control.destroyed.load(Ordering::SeqCst));
 }
+
+/// A worker's consuming signal cleanup (a Tool's acknowledgment of a signal
+/// its thread took off a pending queue, driven with
+/// `HandlerFailureOrder::AfterReadyCleanup`) that is suspended when another
+/// thread's exec cancels the workers ends then too, rather than keeping the
+/// exec waiting; its owner refuses that ending by name
+/// (`finish_signal_cleanup`).
+#[test]
+fn an_exec_ends_a_suspended_consuming_signal_cleanup() {
+    let group = Arc::new(GuestThreadGroup::default());
+    let exec = ExecCancellation::of_group_for_test(group.clone());
+    let control = Control::new();
+    let mut driver = Box::pin(drive_signal_cleanup(
+        suspended_callback(control.polls.clone(), control.destroyed.clone()),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Vec::new())),
+        std::future::pending::<()>(),
+        Some(&exec),
+    ));
+    let waker = futures::task::waker(control.wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(driver.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(control.polls.load(Ordering::SeqCst), 1);
+
+    group.cancel_workers_for_exec();
+    assert!(
+        control.wakes() > 0,
+        "the exec did not wake the suspended cleanup's driver"
+    );
+    let Poll::Ready(completion) = driver.as_mut().poll(&mut cx) else {
+        panic!("the exec left the worker parked in its signal cleanup");
+    };
+    assert!(
+        matches!(completion.output, Some(HandlerOutcome::ThreadCancelled)),
+        "the exec did not end the worker's signal cleanup"
+    );
+    assert!(completion.panics.is_empty());
+    assert!(control.destroyed.load(Ordering::SeqCst));
+}
+
+/// A consuming cleanup is polled even after the exec, as after a failure:
+/// one that completes on that poll keeps its result, since its Tool has then
+/// recorded every removal and the thread dies with nothing unacknowledged.
+#[test]
+fn a_ready_consuming_signal_cleanup_keeps_its_result_after_an_exec() {
+    let group = Arc::new(GuestThreadGroup::default());
+    let exec = ExecCancellation::of_group_for_test(group.clone());
+    group.cancel_workers_for_exec();
+    for result in [Ok(()), Err(Error::Reverie(Errno::EFAULT.into()))] {
+        let was_error = result.is_err();
+        let completion = futures::executor::block_on(drive_signal_cleanup(
+            std::future::ready(result),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Vec::new())),
+            std::future::pending::<()>(),
+            Some(&exec),
+        ));
+        assert!(completion.panics.is_empty());
+        match completion.output {
+            Some(HandlerOutcome::Returned(result)) => assert_eq!(result.is_err(), was_error),
+            _ => panic!("the exec discarded a ready signal cleanup's result"),
+        }
+    }
+}

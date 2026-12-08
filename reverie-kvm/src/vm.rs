@@ -2501,6 +2501,15 @@ impl KvmBackend {
         self.thread_group.cancel_workers();
     }
 
+    /// Makes this backend a worker of its thread group, whose Tool callbacks
+    /// watch for another thread's exec (`exec_cancellation`), and returns the
+    /// group, whose `cancel_workers_for_exec` is that exec. For unit tests.
+    #[cfg(test)]
+    pub(crate) fn become_worker_for_test(&mut self) -> Arc<GuestThreadGroup> {
+        self.is_guest_thread = true;
+        self.thread_group.clone()
+    }
+
     /// Creates a VM with one vCPU and a memory slot starting at GPA zero.
     pub fn new(memory_size: usize) -> Result<Self> {
         let stdin = duplicate_stdin()?;
@@ -4540,6 +4549,13 @@ impl KvmBackend {
                 self.cancel_guest_threads_for_exec(stop.as_mut()).await?;
                 self.guest_worker_teardown_result()
                     .map_err(|error| Error::ExecWorkerTeardown(Box::new(error)))?;
+                // A worker the exec killed in a callback that had taken a
+                // signal and was waiting for its Tool to acknowledge it left
+                // that removal unacknowledged, and only that worker could
+                // have finished the Tool's record of it.
+                if let Some(tid) = executor.unacknowledged_signal_removal_of_another_thread() {
+                    return Err(Error::ExecDuringSignalAcknowledgment { tid: tid.as_raw() });
+                }
                 let result = self.exec_process(
                     executor,
                     ExecImage {
@@ -13951,6 +13967,57 @@ mod tests {
             held,
             "nothing holds the removed staged interpreter {identity:?} after the exec"
         );
+    }
+
+    /// An exec that, once it has retired every other thread of its process,
+    /// finds a signal removal of another thread still waiting for the Tool's
+    /// acknowledgment is refused by name before the image is replaced: that
+    /// thread died in a callback the exec ended, and only it could have
+    /// finished the Tool's record of the removal.
+    #[test]
+    fn exec_refuses_by_name_a_removal_a_killed_thread_left_unacknowledged() {
+        let Some(PostPreflightExec {
+            mut backend,
+            mut executor,
+            action,
+            _cleanup,
+            ..
+        }) = post_preflight_exec("orphan")
+        else {
+            return;
+        };
+        executor.enable_signal_dequeues();
+        let mut sibling = executor.thread_child(2).unwrap();
+        sibling.enable_signal_dequeues();
+        let mut info = [0; reverie::SIGNAL_INFO_SIZE];
+        info[..4].copy_from_slice(&libc::SIGUSR1.to_ne_bytes());
+        info[8..12].copy_from_slice(&libc::SI_TKILL.to_ne_bytes());
+        let event = reverie::SignalEvent::new(
+            libc::SIGUSR1,
+            info,
+            reverie::SignalTarget::Thread {
+                pid: Pid::from_raw(1),
+                tid: Pid::from_raw(2),
+            },
+        )
+        .unwrap();
+        sibling.defer_signal_delivery(event).unwrap();
+        sibling.take_pending_signal_for_delivery().unwrap().unwrap();
+        assert!(sibling.signal_dequeue_front().is_some());
+        assert!(executor.signal_dequeue_front().is_none());
+        drop(sibling);
+
+        let error = backend
+            .run_process_action(&mut executor, action, false)
+            .expect_err("an exec replaced the image over an unacknowledged removal");
+        assert!(
+            matches!(
+                error.primary(),
+                Error::ExecDuringSignalAcknowledgment { tid: 2 }
+            ),
+            "{error}"
+        );
+        assert!(error.is_named_refusal(), "{error}");
     }
 
     #[test]

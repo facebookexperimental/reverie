@@ -237,15 +237,22 @@ impl<T: Tool> KvmGuest<'_, T> {
     }
 }
 
-// Give an already-ready consuming cleanup its result even after failure. A
-// blocked FIFO predecessor or notification must still observe run termination.
-// This is deliberately different from ordinary callbacks, where failure wins
-// before the callback is polled. No cancellation acknowledges a removal.
+// Give an already-ready consuming cleanup its result even after failure, or
+// after another thread's exec. A blocked FIFO predecessor or notification must
+// still observe run termination, and a worker's must observe the exec that
+// kills it (`exec`, the worker's `KvmBackend::exec_cancellation`): otherwise
+// the exec, which waits for every worker to retire, waits for an
+// acknowledgment that may itself wait for the exec. This is deliberately
+// different from ordinary callbacks, where failure or the exec wins before the
+// callback is polled. No cancellation acknowledges a removal: an exec's ends
+// as `HandlerOutcome::ThreadCancelled`, which `finish_signal_cleanup` refuses
+// by name.
 async fn drive_signal_cleanup<T>(
     future: impl Future<Output = T>,
     handler_signal: SharedHandlerSignal,
     pending_children: SharedChildStarts,
     failure: impl Future<Output = ()>,
+    exec: Option<&ExecCancellation>,
 ) -> crate::failure::owned_future::CaughtFuture<HandlerOutcome<T>> {
     // Cancellation is selected by the owning driver, so it still catches
     // destruction of the actual callback allocation before returning. Dropping
@@ -256,7 +263,7 @@ async fn drive_signal_cleanup<T>(
         pending_children,
         failure,
         None,
-        None,
+        exec,
         HandlerFailureOrder::AfterReadyCleanup,
     )
     .await
@@ -304,6 +311,7 @@ fn finish_signal_cleanup<T>(
     executor: &mut ElfExecutor,
     completion: crate::failure::owned_future::CaughtFuture<HandlerOutcome<Result<T>>>,
     pending_children: &SharedChildStarts,
+    tid: Pid,
     raw: Option<i64>,
 ) -> Result<()> {
     let violation = signal_cleanup_child_start_violation(pending_children);
@@ -314,6 +322,14 @@ fn finish_signal_cleanup<T>(
         Ok(HandlerOutcome::RuntimeError(error)) => Err(error),
         Ok(HandlerOutcome::ParkedCancelled(_)) | Ok(HandlerOutcome::RunFailed) => {
             Err(Error::RunAborted)
+        }
+        // Only another thread's exec ends a cleanup this way (a Tool that
+        // cancels its thread during a notification fails the run instead,
+        // `KvmGuest::cancel_current_thread`), and only while a removal of
+        // this thread's is unacknowledged: an irreversible removal cannot
+        // become a successful thread death.
+        Ok(HandlerOutcome::ThreadCancelled) => {
+            Err(Error::ExecDuringSignalAcknowledgment { tid: tid.as_raw() })
         }
         Ok(_) => Err(Error::UnexpectedVcpuExit(
             "nonlocal operation during dequeue acknowledgment".to_owned(),
@@ -378,6 +394,7 @@ where
     let pending_children_after_cleanup = pending_children.clone();
     let mut process_completed = false;
     let tool_stack_top = backend.tool_stack_top();
+    let exec_cancellation = backend.exec_cancellation();
     let continuation_site = executor
         .signal_failure_context()
         .map(|context| context.site);
@@ -418,6 +435,7 @@ where
             handler_signal,
             pending_children,
             wait_for_failure(global_state.as_ref(), failure),
+            exec_cancellation.as_ref(),
         )
         .await
     };
@@ -426,6 +444,7 @@ where
         executor,
         outcome,
         &pending_children_after_cleanup,
+        tid,
         raw,
     )
 }
@@ -454,6 +473,7 @@ mod signal_cleanup_tests {
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(Vec::new())),
             wait_for_failure(global.as_ref(), Some(run.subscribe())),
+            None,
         ));
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -480,6 +500,7 @@ mod signal_cleanup_tests {
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(Vec::new())),
                 std::future::ready(()),
+                None,
             ));
             assert!(outcome.panics.is_empty());
             match outcome.output {
@@ -696,6 +717,101 @@ mod signal_cleanup_tests {
         assert!(second.signal_dequeue_front().is_none());
         let completed = failure.complete::<()>(Err(error)).unwrap_err();
         assert!(matches!(completed.primary(), Error::GuestWorkerPanic));
+    }
+    /// A worker parked in its consuming cleanup, behind a FIFO predecessor's
+    /// removal that nobody acknowledges, when another thread's exec kills it:
+    /// the cleanup ends, and the exec is refused by name with this owner's
+    /// removal and raw result attached. Neither a wait for the predecessor
+    /// (the exec would wait for this worker forever) nor a thread death that
+    /// drops the removal; the predecessor's entry is left as it was.
+    #[test]
+    fn signal_cleanup_parked_behind_a_fifo_predecessor_ends_by_name_at_an_exec() {
+        let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
+        let mut first = ElfExecutor::new(
+            crate::executor::native_loaded_state(std::path::Path::new(".")),
+            false,
+        );
+        first.enable_signal_dequeues();
+        let mut second = first.thread_child(2).unwrap();
+        second.enable_signal_dequeues();
+        for (executor, tid) in [(&mut first, 1), (&mut second, 2)] {
+            let mut info = [0; reverie::SIGNAL_INFO_SIZE];
+            info[..4].copy_from_slice(&libc::SIGUSR1.to_ne_bytes());
+            info[8..12].copy_from_slice(&libc::SI_TKILL.to_ne_bytes());
+            let event = SignalEvent::new(
+                libc::SIGUSR1,
+                info,
+                reverie::SignalTarget::Thread {
+                    pid: Pid::from_raw(1),
+                    tid: Pid::from_raw(tid),
+                },
+            )
+            .unwrap();
+            executor.defer_signal_delivery(event).unwrap();
+            executor
+                .take_pending_signal_for_delivery()
+                .unwrap()
+                .unwrap();
+        }
+        let first_effect = first.signal_dequeue_front().unwrap();
+        let second_effect = second.signal_dequeue_front().unwrap();
+        assert_eq!((first_effect.sequence, second_effect.sequence), (1, 2));
+        let group = backend.become_worker_for_test();
+        let global = Arc::new(crate::StraceLog::default());
+        let tool = Arc::new(crate::StraceTool);
+        let memory = GuestMemory::new(0, STACK_CAPACITY).unwrap();
+        let stack = Arc::new(AtomicBool::new(false));
+        let subscriptions = Subscription::none();
+        let mut state = ();
+        let error = {
+            let mut cleanup = pin!(flush_pending_signal_effects_with_tool(
+                &mut backend,
+                &mut second,
+                Pid::from_raw(1),
+                Pid::from_raw(2),
+                &tool,
+                &memory,
+                &[],
+                unsafe { std::mem::zeroed() },
+                &mut state,
+                &global,
+                &(),
+                &subscriptions,
+                &stack,
+                Some(-i64::from(libc::EFAULT)),
+            ));
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(
+                cleanup.as_mut().poll(&mut cx).is_pending(),
+                "the second owner must wait for its FIFO predecessor"
+            );
+            group.cancel_workers_for_exec();
+            match cleanup.as_mut().poll(&mut cx) {
+                Poll::Ready(Err(error)) => error,
+                Poll::Ready(Ok(())) => {
+                    panic!("the exec turned an unacknowledged removal into success")
+                }
+                Poll::Pending => panic!("the exec left the worker parked in its cleanup"),
+            }
+        };
+        assert!(matches!(&error, Error::SignalEffects {
+            dequeues, acknowledged_through: 0, raw_result: Some(raw), ..
+        } if dequeues == &[second_effect] && *raw == -i64::from(libc::EFAULT)));
+        assert!(
+            matches!(
+                error.primary(),
+                Error::ExecDuringSignalAcknowledgment { tid: 2 }
+            ),
+            "{error}"
+        );
+        assert!(error.is_named_refusal(), "{error}");
+        assert_eq!(
+            first.signal_dequeue_front(),
+            Some(first_effect),
+            "the killed waiter must not steal or acknowledge its predecessor's entry"
+        );
+        assert!(second.signal_dequeue_front().is_none());
     }
     #[test]
     fn signal_cleanup_terminal_race_keeps_error_already_transferred_by_callback() {

@@ -166,6 +166,7 @@ fn ready_cleanup_error_survives_callback_and_failure_destruction() {
             counts: counts.clone(),
             drop_panic: Some(failure_panic),
         },
+        None,
     ));
     let Some(HandlerOutcome::Returned(Err(error))) = &completion.output else {
         panic!("ready cleanup error was replaced by cancellation or panic");
@@ -221,6 +222,7 @@ fn pending_cleanup_cancellation_catches_destruction_and_rejects_children() {
             counts: counts.clone(),
             drop_panic: Some(failure_panic),
         },
+        None,
     ));
     fn require_send<T: Send>(_: &T) {}
     require_send(&driven);
@@ -263,8 +265,15 @@ fn pending_cleanup_cancellation_catches_destruction_and_rejects_children() {
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     );
-    let error = finish_signal_cleanup(&mut backend, &mut executor, completion, &starts, None)
-        .expect_err("child-start violation passed production signal cleanup");
+    let error = finish_signal_cleanup(
+        &mut backend,
+        &mut executor,
+        completion,
+        &starts,
+        Pid::from_raw(1),
+        None,
+    )
+    .expect_err("child-start violation passed production signal cleanup");
     assert!(starts.lock().unwrap().is_empty());
     assert!(gate.is_cancelled());
     assert_eq!(
@@ -337,8 +346,15 @@ fn poisoned_signal_cleanup_child_state_becomes_a_typed_invariant_error() {
         output: Some(HandlerOutcome::Returned(Ok::<(), Error>(()))),
         panics: Vec::new(),
     };
-    let error = finish_signal_cleanup(&mut backend, &mut executor, completion, &starts, None)
-        .expect_err("poisoned child-start state passed the production invariant");
+    let error = finish_signal_cleanup(
+        &mut backend,
+        &mut executor,
+        completion,
+        &starts,
+        Pid::from_raw(1),
+        None,
+    )
+    .expect_err("poisoned child-start state passed the production invariant");
     assert!(!starts.is_poisoned());
     assert!(starts.lock().unwrap().is_empty());
     assert!(
@@ -426,6 +442,7 @@ fn signal_cleanup_publishes_effects_before_cancelling_and_joining_registered_chi
         &mut executor,
         completion,
         &starts,
+        Pid::from_raw(1),
         Some(-i64::from(libc::EFAULT)),
     )
     .expect_err("impossible registered child start passed signal cleanup");
@@ -484,6 +501,7 @@ fn cleanup_poll_panic_keeps_transferred_error_and_all_destructor_panics() {
             counts: counts.clone(),
             drop_panic: Some(failure_panic),
         },
+        None,
     ));
     let Some(HandlerOutcome::RuntimeError(error)) = &completion.output else {
         panic!("poll panic discarded transferred signal effects");
