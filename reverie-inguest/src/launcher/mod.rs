@@ -1798,8 +1798,19 @@ mod initial_stats_tests {
         drop(server);
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn initial_stats_connection_must_finish_before_clean_source_teardown() {
+    /// Runs in a fresh process (see `in_exec_child`): the bounded wait for idle
+    /// needs the dropped client's close to be its last one, and in the shared
+    /// libtest process another test's fork can hold a copy.
+    #[test]
+    fn initial_stats_connection_must_finish_before_clean_source_teardown() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::initial_stats_tests::initial_stats_connection_must_finish_before_clean_source_teardown",
+            true,
+            connection_must_finish_before_clean_source_teardown,
+        );
+    }
+
+    async fn connection_must_finish_before_clean_source_teardown() {
         let directory = directory();
         let tool_rpc = directory.path().join("rpc.sock");
         let endpoint = crate::initial_image_stats::initial_image_stats_endpoint(&tool_rpc).unwrap();
@@ -1842,8 +1853,19 @@ mod initial_stats_tests {
         );
     }
 
-    #[tokio::test]
-    async fn initial_stats_admission_failure_is_retained_through_teardown() {
+    /// Runs in a fresh process (see `in_exec_child`): the bounded wait for idle
+    /// after the refused connection needs its close to be the last one, and in
+    /// the shared libtest process another test's fork can hold a copy.
+    #[test]
+    fn initial_stats_admission_failure_is_retained_through_teardown() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::initial_stats_tests::initial_stats_admission_failure_is_retained_through_teardown",
+            false,
+            admission_failure_is_retained_through_teardown,
+        );
+    }
+
+    async fn admission_failure_is_retained_through_teardown() {
         let directory = directory();
         let tool_rpc = directory.path().join("rpc.sock");
         let endpoint = crate::initial_image_stats::initial_image_stats_endpoint(&tool_rpc).unwrap();
@@ -2174,8 +2196,19 @@ mod tests {
         assert_eq!(*global.senders.lock().unwrap(), [101, 202]);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn coordinator_two_monitor_drain_is_level_triggered() {
+    /// Runs in a fresh process (see `in_exec_child`): the bounded drains need
+    /// each dropped connection's close to be its last one, and in the shared
+    /// libtest process another test's fork can hold a copy.
+    #[test]
+    fn coordinator_two_monitor_drain_is_level_triggered() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::tests::coordinator_two_monitor_drain_is_level_triggered",
+            false,
+            two_monitor_drain_is_level_triggered,
+        );
+    }
+
+    async fn two_monitor_drain_is_level_triggered() {
         let directory = short_socket_tempdir();
         let main_socket = directory.path().join("coordinator.sock");
         let stats_socket = directory.path().join("stats.sock");
@@ -2267,8 +2300,21 @@ mod tests {
     /// predates the refused-creation field) refuses the run's statistics, even
     /// though another report decodes and the root exits cleanly. Otherwise the
     /// aggregate would silently lack that process.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_undecodable_stats_report_refuses_the_run_statistics() {
+    ///
+    /// Runs in a fresh process (see `in_exec_child`): the client expects the
+    /// server's close after the drop, which needs that close to be the last
+    /// one, and in the shared libtest process another test's fork can hold a
+    /// copy of either end.
+    #[test]
+    fn an_undecodable_stats_report_refuses_the_run_statistics() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::tests::an_undecodable_stats_report_refuses_the_run_statistics",
+            false,
+            undecodable_stats_report_refuses_the_run_statistics,
+        );
+    }
+
+    async fn undecodable_stats_report_refuses_the_run_statistics() {
         use reverie_rpc_transport::codec::DEFAULT_MAX_FRAME_LEN;
         use reverie_rpc_transport::codec::read_message;
 
@@ -2389,8 +2435,20 @@ mod tests {
     /// sent, so the burst does not depend on host load. With the old
     /// stop-on-full reservation the 65th accept ended serving and
     /// this failed by name.
-    #[tokio::test(flavor = "current_thread")]
-    async fn more_than_sixty_four_simultaneous_stats_reporters_all_land() {
+    ///
+    /// Runs in a fresh process (see `in_exec_child`): the bounded wait for idle
+    /// needs every reporter's close to be its last one, and in the shared
+    /// libtest process another test's fork can hold a copy.
+    #[test]
+    fn more_than_sixty_four_simultaneous_stats_reporters_all_land() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::tests::more_than_sixty_four_simultaneous_stats_reporters_all_land",
+            false,
+            over_sixty_four_simultaneous_stats_reporters_all_land,
+        );
+    }
+
+    async fn over_sixty_four_simultaneous_stats_reporters_all_land() {
         use reverie_rpc_transport::codec::DEFAULT_MAX_FRAME_LEN;
         use reverie_rpc_transport::codec::read_message;
         use reverie_rpc_transport::codec::write_message;
@@ -2762,8 +2820,20 @@ mod tests {
     /// A failure that becomes ready only after the drain has ended (the drain
     /// arm completes in the same poll in which the failure arm was still
     /// pending) is caught by the one extra poll after the drain.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_backend_failure_published_as_the_drain_ends_still_fails_the_run() {
+    ///
+    /// Runs in a fresh process (see `in_exec_child`): the bounded wait after
+    /// the drop needs that close to be the last one, and in the shared libtest
+    /// process another test's fork can hold a copy.
+    #[test]
+    fn a_backend_failure_published_as_the_drain_ends_still_fails_the_run() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::tests::a_backend_failure_published_as_the_drain_ends_still_fails_the_run",
+            false,
+            backend_failure_published_as_the_drain_ends_still_fails_the_run,
+        );
+    }
+
+    async fn backend_failure_published_as_the_drain_ends_still_fails_the_run() {
         let directory = short_socket_tempdir();
         let socket = directory.path().join("coordinator.sock");
         let server = RpcServer::bind(&socket, Arc::new(MultiClientGlobal::default()), 41).unwrap();
@@ -3153,8 +3223,19 @@ mod tests {
         assert_eq!(oversized.kind(), io::ErrorKind::InvalidInput);
     }
 
+    /// Runs in a fresh process (see `in_exec_child`): take_preload_bootstrap
+    /// closes every matching descriptor in its process, which in the shared
+    /// libtest process can be another test's bootstrap, and the checks read the
+    /// whole descriptor table.
     #[test]
     fn rejects_and_closes_multiple_matching_bootstraps() {
+        crate::guest::protect::tests::in_exec_child(
+            "launcher::tests::rejects_and_closes_multiple_matching_bootstraps",
+            multiple_matching_bootstraps_are_rejected_and_closed,
+        );
+    }
+
+    fn multiple_matching_bootstraps_are_rejected_and_closed() {
         let expected = [
             (
                 PathBuf::from("/tmp/reverie-liteinst-fd-reuse-test-1.sock"),
@@ -3764,8 +3845,18 @@ ran_text: .ascii "ran"
             .unwrap_or_else(|_| panic!("{what}: the static check blocked"))
     }
 
+    /// Runs in a fresh process (see `in_exec_child`): the read to EOF after
+    /// `drop(writer)` needs that close to be the writer's last one, and in the
+    /// shared libtest process another test's fork can hold a copy.
     #[test]
     fn guest_arguments_that_are_pipes_are_never_opened() {
+        crate::guest::protect::tests::in_exec_child(
+            "launcher::tests::guest_arguments_that_are_pipes_are_never_opened",
+            arguments_that_are_pipes_are_never_opened,
+        );
+    }
+
+    fn arguments_that_are_pipes_are_never_opened() {
         // A FIFO or pipe named as the first argument belongs to the
         // guest: opening a FIFO with no writer blocks, and reading a
         // pipe consumes the guest's input (`python3 /dev/stdin` lost its
@@ -3806,8 +3897,19 @@ ran_text: .ascii "ran"
         assert_eq!(survived, input, "the guest's input was consumed");
     }
 
-    #[tokio::test]
-    async fn pipe_argument_keeps_its_input_through_launch() {
+    /// Runs in a fresh process (see `in_exec_child`): the guest reads the pipe
+    /// to EOF, which needs `drop(writer)` to be the writer's last close, and in
+    /// the shared libtest process another test's fork can hold a copy.
+    #[test]
+    fn pipe_argument_keeps_its_input_through_launch() {
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            "launcher::tests::pipe_argument_keeps_its_input_through_launch",
+            false,
+            piped_argument_keeps_its_input_through_launch,
+        );
+    }
+
+    async fn piped_argument_keeps_its_input_through_launch() {
         // The reviewer's reproduction as a launch: `cat /dev/stdin` with
         // piped input must print every byte. /dev/stdin is a procfs link
         // to the launcher's fd 0, which the guest inherits; the same

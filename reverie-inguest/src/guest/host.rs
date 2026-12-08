@@ -6656,8 +6656,18 @@ mod process_owner_tests {
         }
     }
 
+    /// Runs in a fresh process (see `in_exec_child`): the bounded read to EOF
+    /// needs `drop(writer)` to be the writer's last close, and in the shared
+    /// libtest process another test's fork can hold a copy.
     #[test]
     fn actual_owner_dispatch_executes_completed_tail_once_even_when_abandoned() {
+        crate::guest::protect::tests::in_exec_child(
+            "guest::host::process_owner_tests::actual_owner_dispatch_executes_completed_tail_once_even_when_abandoned",
+            owner_dispatch_executes_completed_tail_once_even_when_abandoned,
+        );
+    }
+
+    fn owner_dispatch_executes_completed_tail_once_even_when_abandoned() {
         let _test = TEST_LOCK.lock().unwrap();
         for abandon in [false, true] {
             let (host, _peer) = host(false, abandon);

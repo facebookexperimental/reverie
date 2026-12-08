@@ -810,13 +810,11 @@ mod tests {
     fn finite_wait_expires_but_live_wait_retains_same_driver_past_that_deadline() {
         const NAME: &str = "launcher::exec_stop::physical::borrowed_entry::handover::tests::\
                             finite_wait_expires_but_live_wait_retains_same_driver_past_that_deadline";
-        crate::guest::protect::tests::in_exec_child(NAME, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(wait_expires_but_live_wait_retains_same_driver_past_that_deadline());
-        });
+        crate::guest::protect::tests::in_exec_child_on_runtime(
+            NAME,
+            false,
+            wait_expires_but_live_wait_retains_same_driver_past_that_deadline,
+        );
     }
 
     async fn wait_expires_but_live_wait_retains_same_driver_past_that_deadline() {

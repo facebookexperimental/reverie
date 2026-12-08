@@ -2291,8 +2291,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/host.rs",
-        461347,
-        "43e0c14b8144c4e976e05191d873a26e560729e44931aeb7581d22e5ab06b952",
+        461908,
+        "0038c326a89f2605f6f5b241d5c651fc0a06d0d1d0aea0bcaa86faa3987fb3c7",
     ),
     (
         "reverie-inguest/src/guest/host_linux.rs",
@@ -2418,8 +2418,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     // connection failures and refuses a run whose statistics lack a report.
     (
         "reverie-inguest/src/launcher/mod.rs",
-        162562,
-        "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
+        167239,
+        "22edd69fd83bd838b23cb46ce7a038cbf116798eeedfa7164c71a4ddbac33740",
     ),
     (
         "reverie/src/native_syscall.rs",
@@ -45223,6 +45223,16 @@ mod tests {
             10036,
             "ecfa1c59e6fed1141212b48032f89916e189b3570da34d725976e7dcd07451f8",
         ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            461908,
+            "0038c326a89f2605f6f5b241d5c651fc0a06d0d1d0aea0bcaa86faa3987fb3c7",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            167239,
+            "22edd69fd83bd838b23cb46ce7a038cbf116798eeedfa7164c71a4ddbac33740",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45396,6 +45406,10 @@ mod tests {
         (
             194,
             "d39db4049d1fe22bed372dafb5c873798ea6883daf08157ab420f003ddc8266a",
+        ),
+        (
+            196,
+            "e90cccad390113a1d834a3fbb7e15de4accadba40d9c46cf5bc52df0f0751bb7",
         ),
     ];
 
@@ -47996,6 +48010,16 @@ mod tests {
                 "reverie/src/in_guest_rcb.rs",
                 8240,
                 "62eac925b053b3c21e3292e0ae7c4bd469b4259e9cdec87b2b1f019d7b2a4837",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                461347,
+                "43e0c14b8144c4e976e05191d873a26e560729e44931aeb7581d22e5ab06b952",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                162562,
+                "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

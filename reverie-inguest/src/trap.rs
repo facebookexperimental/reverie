@@ -2695,25 +2695,30 @@ mod tests {
             }
             panic!("the trapped getppid returned from the handler");
         }
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        // SAFETY: pipe2 returned two new descriptors that nothing else owns.
-        let (reader, writer) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        // With no reader left, every write to the child's stderr fails.
-        drop(reader);
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "trap::tests::a_panic_inside_the_handler_with_a_closed_stderr_pipe_still_aborts",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .stderr(writer)
-            .output()
-            .unwrap();
-        assert_child_ran(&output);
-        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{output:?}");
+        // The pipe's reader must be gone, and in the shared libtest process
+        // another test's fork can hold a copy past `drop(reader)`; this side
+        // runs in a forked child (see in_child), where that close is the last.
+        crate::guest::protect::tests::in_child(|| {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: pipe2 returned two new descriptors that nothing else owns.
+            let (reader, writer) =
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            // With no reader left, every write to the child's stderr fails.
+            drop(reader);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "trap::tests::a_panic_inside_the_handler_with_a_closed_stderr_pipe_still_aborts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stderr(writer)
+                .output()
+                .unwrap();
+            assert_child_ran(&output);
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{output:?}");
+        });
     }
 
     static RESTRICTED_HANDLER_RAN: AtomicBool = AtomicBool::new(false);

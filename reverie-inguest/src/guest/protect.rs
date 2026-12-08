@@ -2030,6 +2030,25 @@ pub(crate) mod tests {
         );
     }
 
+    /// [`in_exec_child`] for an async test body, on the current-thread
+    /// runtime `#[tokio::test]` builds (with its clock paused if `paused`, as
+    /// `start_paused = true` does).
+    #[cfg(feature = "launcher")]
+    pub(crate) fn in_exec_child_on_runtime<F: std::future::Future<Output = ()>>(
+        name: &str,
+        paused: bool,
+        body: impl FnOnce() -> F,
+    ) {
+        in_exec_child(name, || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            runtime.enable_all();
+            if paused {
+                runtime.start_paused(true);
+            }
+            runtime.build().unwrap().block_on(body());
+        });
+    }
+
     /// Closes every descriptor this child inherited above stderr. A body that
     /// asserts on chosen numbers (closed ones, or where a placement lands
     /// below the limit) then sees only the descriptors it opens: the fork

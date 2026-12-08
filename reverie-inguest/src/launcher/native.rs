@@ -752,13 +752,7 @@ mod tests {
         name: &str,
         body: impl FnOnce() -> F,
     ) {
-        crate::guest::protect::tests::in_exec_child(name, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(body());
-        });
+        crate::guest::protect::tests::in_exec_child_on_runtime(name, false, body);
     }
 
     #[test]
