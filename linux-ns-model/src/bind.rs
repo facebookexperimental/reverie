@@ -408,6 +408,7 @@ pub(crate) fn commit_bind(
                 root: presented_root,
                 kernel_root: root.clone(),
                 sb: src.sb,
+                source: src.source.clone(),
                 mount_options: src.mount_options.clone(),
                 attrs: src.attrs,
                 locks: crate::mount::MountLocks {

@@ -174,6 +174,15 @@ pub struct Mount {
     pub kernel_root: Vec<u8>,
     /// The filesystem instance this mount belongs to.
     pub sb: SbId,
+    /// The mount's own device name (`mnt_devname`, `mountinfo`'s
+    /// mount source) where it differs from its superblock's presented
+    /// source: a new mount of a keyed filesystem type (sysfs, mqueue,
+    /// cgroup2) that the kernel gave an existing superblock is shown
+    /// with the source its own call passed (`do_new_mount` sets
+    /// `fc->source`, which becomes `mnt_devname`), not the source of
+    /// whichever mount made the superblock. Copies keep their
+    /// original's (`clone_mnt`). `None`: the superblock's.
+    pub source: Option<Vec<u8>>,
     /// Per-mount options, verbatim (`mountinfo` field 6). A bind
     /// inherits the source mount's string: the kernel ignores
     /// option flags given when a bind is created. Rendered from

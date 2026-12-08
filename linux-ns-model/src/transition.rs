@@ -361,6 +361,12 @@ fn apply_new_fs(
                 root: root.clone(),
                 kernel_root: root.clone(),
                 sb,
+                // A reused superblock keeps the source of the mount that made
+                // it; this mount shows the source its own call passed.
+                source: deferred
+                    .reused_sb
+                    .is_some()
+                    .then(|| plan.facts.source.clone()),
                 mount_options: crate::attrs::render_mount_options(plan.attrs),
                 attrs: plan.attrs,
                 locks: MountLocks::default(),
@@ -600,6 +606,7 @@ fn apply_bind(
                     root,
                     kernel_root,
                     sb: s.sb,
+                    source: s.source.clone(),
                     mount_options: s.mount_options.clone(),
                     attrs: s.attrs,
                     locks: MountLocks {

@@ -582,6 +582,7 @@ impl Model {
                         .map(|e| e[i].kernel_root.clone())
                         .unwrap_or_else(|| seed.root.clone()),
                     sb: sb_of[&seed.superblock],
+                    source: None,
                     mount_options: seed.mount_options.clone(),
                     attrs: extra
                         .map(|e| e[i].attrs)

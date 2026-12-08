@@ -234,7 +234,7 @@ impl Model {
             out.extend_from_slice(b" - ");
             escape(&mut out, &sb.facts.fs_type);
             out.push(b' ');
-            escape(&mut out, &sb.facts.source);
+            escape(&mut out, m.source.as_deref().unwrap_or(&sb.facts.source));
             out.push(b' ');
             out.extend_from_slice(&sb.facts.super_options);
             out.push(b'\n');
@@ -257,7 +257,7 @@ impl Model {
         for row in self.view_rows(ns, viewer_root) {
             let m = row.mount;
             let sb = &self.superblocks[&m.sb];
-            escape(&mut out, &sb.facts.source);
+            escape(&mut out, m.source.as_deref().unwrap_or(&sb.facts.source));
             out.push(b' ');
             escape(&mut out, &row.mount_point);
             out.push(b' ');
