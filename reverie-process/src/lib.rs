@@ -68,6 +68,7 @@ pub use container::StartupError;
 pub use container::StartupOwnedFailure;
 pub use container::StartupRunError;
 pub use container::lock_mounts_of_current_process;
+pub use container::own_network_namespace_anew;
 pub use error::Context;
 pub use error::Error;
 pub use error::MountFailure;
@@ -1121,6 +1122,56 @@ mod tests {
                 libc::EINVAL
             )
         );
+    }
+
+    /// `lock_mounts` makes a network namespace the container made anew in the
+    /// nested user namespace, which then owns it, with its loopback up: a
+    /// `sysfs` of it may be mounted there, which Linux refuses (EPERM) in a
+    /// network namespace the nested user namespace does not own.
+    #[test]
+    fn lock_mounts_makes_the_network_namespace_anew() {
+        if crate::test_runs_in_own_process() {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        let outcome = Container::new()
+            .unshare(Namespace::USER | Namespace::MOUNT | Namespace::UTS)
+            .map_root()
+            .local_networking_only()
+            .lock_mounts()
+            .run(|| {
+                // NS_GET_USERNS: the user namespace that owns the network
+                // namespace, which must be this process's own.
+                let net = fs::File::open("/proc/self/ns/net").unwrap();
+                let owner = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&net), 0xb701) };
+                let owner = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(owner) };
+                let owned = owner.metadata().unwrap().ino()
+                    == fs::metadata("/proc/self/ns/user").unwrap().ino();
+                // Writable, as crun mounts one before it makes it read-only.
+                let sysfs = unsafe {
+                    libc::mount(
+                        c"sysfs".as_ptr(),
+                        target.as_ptr(),
+                        c"sysfs".as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                let lo_up = fs::read_to_string("/sys/class/net/lo/operstate")
+                    .map(|state| state.trim().to_owned())
+                    .unwrap_or_default();
+                (owned, sysfs, lo_up)
+            })
+            .unwrap();
+        assert!(
+            outcome.0,
+            "the nested user namespace owns the network namespace"
+        );
+        assert_eq!(outcome.1, 0, "a sysfs of an owned network namespace mounts");
+        assert_ne!(outcome.2, "", "the network namespace's sysfs is at /sys");
     }
 
     #[tokio::test]
