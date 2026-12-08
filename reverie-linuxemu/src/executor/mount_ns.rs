@@ -626,6 +626,21 @@ fn optional_string(memory: &GuestMemory, address: u64) -> Result<Option<Vec<u8>>
         .map_err(read_c_string_errno)
 }
 
+/// Whether `mount(2)` with `flags` looks its source up as a path, as Linux's
+/// `path_mount` (fs/namespace.c) dispatches: a bind (`do_loopback`) or an
+/// old-style move (`do_move_mount_old`) does, and every other call takes it
+/// as a device name or ignores it. A remount, a bind remount included
+/// (`do_reconfigure_mnt`, crun's `MS_REMOUNT | MS_BIND | MS_RDONLY` with an
+/// empty source), and a propagation change come first in that dispatch.
+fn mount_source_is_path(flags: libc::c_ulong) -> bool {
+    const PROPAGATION: libc::c_ulong =
+        libc::MS_SHARED | libc::MS_PRIVATE | libc::MS_SLAVE | libc::MS_UNBINDABLE;
+    if flags & libc::MS_REMOUNT != 0 {
+        return false;
+    }
+    flags & libc::MS_BIND != 0 || (flags & PROPAGATION == 0 && flags & libc::MS_MOVE != 0)
+}
+
 /// `mount(source, target, fstype, flags, data)` on this task's namespace:
 /// the target is looked up as the task's path, and so is the source of a
 /// bind or a move; the file system type and the option string go as the
@@ -662,7 +677,7 @@ pub(super) fn mount(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 
         Err(error) => return error,
     };
     let source = match source {
-        Some(source) if flags & (libc::MS_BIND | libc::MS_MOVE) != 0 => {
+        Some(source) if mount_source_is_path(flags) => {
             match MountPath::of(state, &source, "mount") {
                 Ok(source) => Some(source),
                 Err(error) => return error,
@@ -1157,4 +1172,31 @@ pub(super) fn statmount(memory: &GuestMemory, args: &[u64; 6]) -> i64 {
         return negative_errno(libc::EFAULT);
     }
     result
+}
+
+#[cfg(test)]
+mod mount_source_tests {
+    use super::*;
+
+    /// Linux looks the source up as a path only for a bind and an old-style
+    /// move (`path_mount`'s dispatch order); a bind remount ignores it.
+    #[test]
+    fn only_a_bind_or_a_move_looks_its_source_up() {
+        use libc::*;
+        for (flags, path) in [
+            (MS_BIND, true),
+            (MS_BIND | MS_REC, true),
+            (MS_MOVE, true),
+            (MS_REMOUNT | MS_BIND | MS_RDONLY, false),
+            (MS_REMOUNT | MS_RDONLY, false),
+            (MS_REMOUNT | MS_MOVE, false),
+            (MS_PRIVATE | MS_REC, false),
+            (MS_MOVE | MS_PRIVATE, false),
+            (MS_BIND | MS_PRIVATE, true),
+            (0, false),
+            (MS_NOSUID | MS_NODEV, false),
+        ] {
+            assert_eq!(mount_source_is_path(flags), path, "{flags:#x}");
+        }
+    }
 }
