@@ -5931,8 +5931,8 @@ impl KvmBackend {
         // its backend abandoned.
         let admission = RunAdmission::begin(&self.abandoned_runs)?;
         let global_state = self.run_admitted_with_tool::<T, E>(config, executor).await;
-        self.finish_run(admission);
-        global_state
+        let returned = self.finish_run(admission);
+        global_state.and_then(|value| returned.map(|()| value))
     }
 
     async fn run_admitted_with_tool<T, E>(
@@ -6393,8 +6393,15 @@ impl KvmBackend {
         let completion = self
             .run_admitted_static_elf_with_tool::<T>(&admission, config, capture_output)
             .await;
-        self.finish_run(admission);
-        completion
+        let returned = self.finish_run(admission);
+        // The global state stays the owner's for its cleanup: a failed return
+        // is the run's result.
+        completion.map(|mut completion| {
+            if let (Ok(_), Err(error)) = (&completion.result, returned) {
+                completion.result = Err(error);
+            }
+            completion
+        })
     }
 
     async fn run_admitted_static_elf_with_tool<T>(

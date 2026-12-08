@@ -820,10 +820,13 @@ enum CounterPlacement {
     PinEachEntry,
 }
 
+/// The host's [`CounterPlacement`], kept for the process's life
+/// ([`read_host_facts`]).
+static COUNTER_PLACEMENT: std::sync::OnceLock<CounterPlacement> = std::sync::OnceLock::new();
+
 impl Default for CounterPlacement {
     fn default() -> Self {
-        static PLACEMENT: std::sync::OnceLock<CounterPlacement> = std::sync::OnceLock::new();
-        *PLACEMENT.get_or_init(|| {
+        *COUNTER_PLACEMENT.get_or_init(|| {
             // Linux names a single core PMU `cpu`; hybrid hosts expose
             // `cpu_core` and `cpu_atom` instead. Anything else stays pinned.
             // FollowTask is measured only on AMD (devbig014, EPYC 9D85); every
@@ -965,23 +968,45 @@ fn synced_special_registers_usable(special: &kvm_bindings::kvm_sregs) -> bool {
     special.interrupt_bitmap.iter().all(|word| *word == 0)
 }
 
+/// The host's [`CpuDomain`], kept for the process's life
+/// ([`host_cpu_domain`]).
+static HOST_CPU_DOMAIN: std::sync::OnceLock<Option<CpuDomain>> = std::sync::OnceLock::new();
+
 /// This host's domain, taken once per process (a fork child inherits it: the
 /// same host). None keeps every entry on the full lookup.
 ///
 /// Unlike the task-ID epoch below, this `OnceLock` may make a caller wait.
-/// That is safe: it is first initialised in the root's first counted entry
+/// That is safe: it is first initialised when the root's backend is made
+/// ([`read_host_facts`]), and else in the root's first counted entry
 /// (`track_clock`, which runs `begin` before any guest instruction), so
 /// before any guest clone; every child is created after it holds its value
 /// and inherits it, so no child can copy it mid-initialisation.
 fn host_cpu_domain() -> Option<&'static CpuDomain> {
-    static DOMAIN: std::sync::OnceLock<Option<CpuDomain>> = std::sync::OnceLock::new();
-    DOMAIN
+    HOST_CPU_DOMAIN
         .get_or_init(|| {
             std::fs::read_to_string("/proc/cpuinfo")
                 .ok()
                 .and_then(|text| CpuDomain::from_cpuinfo(&text))
         })
         .as_ref()
+}
+
+/// Reads, and keeps for the process's life, the host facts the counters take
+/// from paths (`/sys/bus/event_source/devices` for [`CounterPlacement`] and
+/// `/proc/cpuinfo` for [`host_cpu_domain`]), on the calling thread. A backend
+/// calls it when it is made, before any guest code runs: those paths are
+/// looked up from the calling thread, and a guest task's mount, in a
+/// namespace the backend's threads share, or its `pivot_root` could cover or
+/// move them later.
+pub(crate) fn read_host_facts() {
+    let _ = CounterPlacement::default();
+    let _ = host_cpu_domain();
+}
+
+/// Whether both host facts [`read_host_facts`] reads are kept.
+#[cfg(test)]
+pub(crate) fn host_facts_are_kept() -> bool {
+    COUNTER_PLACEMENT.get().is_some() && HOST_CPU_DOMAIN.get().is_some()
 }
 
 fn current_cpu() -> Option<usize> {

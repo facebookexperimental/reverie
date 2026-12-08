@@ -144,6 +144,7 @@ use file::*;
 pub use mount_ns::PivotsFollowed;
 pub use mount_ns::PrivateMountNamespace;
 pub use mount_ns::mark_task_thread;
+pub use mount_ns::return_driving_thread;
 mod event_fds;
 use event_fds::*;
 mod facts;
@@ -3501,12 +3502,133 @@ mod tests {
         .unwrap();
         assert_eq!(result, negative_errno(libc::ENOSYS));
         assert_eq!(
-            diagnostic.as_deref(),
+            diagnostic,
             Some(super::mount_ns::DRIVING_THREAD_PIVOT_REFUSAL)
         );
         // And it unmounts in its own namespace (the test directory is then
         // removable).
         assert_eq!(executor.execute(&umount(0x500), &memory), 0);
+    }
+
+    /// Links naming the calling thread's mount, IPC and cgroup namespaces,
+    /// and its root and working directory.
+    fn driving_thread_place() -> [std::path::PathBuf; 5] {
+        ["ns/mnt", "ns/ipc", "ns/cgroup", "root", "cwd"]
+            .map(|name| std::fs::read_link(format!("/proc/thread-self/{name}")).unwrap())
+    }
+
+    /// The run's first process, on the thread that drives the run, unshares
+    /// its mount, IPC and cgroup namespaces in a run whose namespace the
+    /// embedder declared its own, and mounts a tmpfs in the new mount
+    /// namespace; at the run's end (`return_driving_thread`) the thread is
+    /// back in the namespaces it started in, with its root and working
+    /// directory, and the tmpfs is not in its mount table. Runs as root in a
+    /// user and mount namespace of its own, whose IPC and cgroup namespaces it
+    /// makes first, so that its user namespace owns every namespace the
+    /// thread returns to.
+    #[test]
+    fn the_thread_that_drives_the_run_returns_where_it_started() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "the_thread_that_drives_the_run_returns_where_it_started",
+        ) {
+            return;
+        }
+        // SAFETY: unshare takes no pointers and changes only this thread.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let dir = TestDir::new();
+        std::fs::create_dir_all(dir.0.join("u")).unwrap();
+        let started = driving_thread_place();
+        let mut state = test_state(&dir.0);
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's namespaces"),
+        );
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_unshare as u64, [namespaces as u64, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        write_c_string(&mut memory, 0x200, "none");
+        write_c_string(&mut memory, 0x300, "u");
+        write_c_string(&mut memory, 0x400, "tmpfs");
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_mount as u64, [0x200, 0x300, 0x400, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        let row = format!(" {} ", dir.0.join("u").display());
+        let moved = driving_thread_place();
+        for (index, name) in ["mount", "IPC", "cgroup"].iter().enumerate() {
+            assert_ne!(
+                moved[index], started[index],
+                "the {name} namespace did not change"
+            );
+        }
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(own.contains(&row), "{own}");
+
+        super::mount_ns::return_driving_thread().unwrap();
+        assert_eq!(driving_thread_place(), started);
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(!own.contains(&row), "{own}");
+        // Nothing left to return.
+        super::mount_ns::return_driving_thread().unwrap();
+        assert_eq!(driving_thread_place(), started);
+    }
+
+    /// The return keeps the cgroup namespace the run's first process made
+    /// where the thread may not enter its old one again: here the host's,
+    /// which the test's user namespace does not own (`cgroupns_install`); the
+    /// mount namespace still returns. Runs as root in a user and mount
+    /// namespace of its own.
+    #[test]
+    fn the_return_keeps_a_cgroup_namespace_the_thread_cannot_enter_again() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "the_return_keeps_a_cgroup_namespace_the_thread_cannot_enter_again",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let started = driving_thread_place();
+        let mut state = test_state(&dir.0);
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's namespaces"),
+        );
+        let mut executor = ElfExecutor::new(state, false);
+        let memory = GuestMemory::new(0, 0x4000).unwrap();
+        let namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP;
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_unshare as u64, [namespaces as u64, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        let moved = driving_thread_place();
+        super::mount_ns::return_driving_thread().unwrap();
+        let returned = driving_thread_place();
+        assert_eq!(
+            returned[0], started[0],
+            "the mount namespace did not return"
+        );
+        assert_eq!(returned[2], moved[2], "the cgroup namespace changed again");
+        assert_ne!(returned[2], started[2]);
+        assert_eq!(returned[3..], started[3..]);
     }
 
     /// `pivot_root` where this provider does not carry it is refused by

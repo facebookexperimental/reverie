@@ -192,15 +192,22 @@ pub struct PrivateMountNamespace {
     /// embedder's own code uses after the run (`chroot_fs_refs`). Shared by
     /// every task of the run.
     driving_thread_namespace: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Where the declaring thread, the one that drives the run, started.
+    origin: std::sync::Arc<DrivingThreadOrigin>,
 }
 
 impl PrivateMountNamespace {
-    /// The calling thread's mount namespace, declared the run's alone; `None`
-    /// where its identity cannot be read (no `/proc`).
+    /// The calling thread's mount namespace, declared the run's alone, with
+    /// handles on where the thread is now (`DrivingThreadOrigin`), which it
+    /// returns to after the run; `None` where its `/proc` or a handle cannot
+    /// be opened.
     pub fn of_calling_thread() -> Option<Self> {
-        mount_namespace_of(c"thread-self").map(|identity| Self {
+        let identity = mount_namespace_of(c"thread-self")?;
+        let origin = DrivingThreadOrigin::of_calling_thread()?;
+        Some(Self {
             identity,
             driving_thread_namespace: Default::default(),
+            origin: std::sync::Arc::new(origin),
         })
     }
 
@@ -209,6 +216,156 @@ impl PrivateMountNamespace {
             .driving_thread_namespace
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Where the thread that drives a run started: handles on its mount, IPC
+/// and cgroup namespaces, its root and its working directory, opened when the
+/// embedder declared the run's namespace (`PrivateMountNamespace`), before the
+/// guest runs. The run's first process may unshare on that thread
+/// (`unshare`); after the run the thread returns here
+/// ([`return_driving_thread`]), so the embedder's code after the run looks its
+/// paths up, and finds its IPC objects, where it did before the run.
+#[derive(Debug)]
+struct DrivingThreadOrigin {
+    mount: std::fs::File,
+    ipc: std::fs::File,
+    cgroup: std::fs::File,
+    root: std::fs::File,
+    cwd: std::fs::File,
+}
+
+impl DrivingThreadOrigin {
+    fn of_calling_thread() -> Option<Self> {
+        let namespace = |name: &str| {
+            crate::host_proc::open(&format!("thread-self/ns/{name}"), libc::O_RDONLY).ok()
+        };
+        let directory = |path: &std::ffi::CStr| {
+            // SAFETY: the path is NUL-terminated and the flags are a valid
+            // O_PATH set.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            // SAFETY: open returned a new owned descriptor.
+            (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+        Some(Self {
+            mount: namespace("mnt")?,
+            ipc: namespace("ipc")?,
+            cgroup: namespace("cgroup")?,
+            root: directory(c"/")?,
+            cwd: directory(c".")?,
+        })
+    }
+
+    /// Returns the calling thread here: see [`return_driving_thread`].
+    fn return_calling_thread(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let moved = |handle: &std::fs::File, name: &str| -> std::io::Result<bool> {
+            let origin = handle.metadata()?;
+            let now = crate::host_proc::stat(&format!("thread-self/ns/{name}"))?;
+            Ok((origin.dev(), origin.ino()) != (now.st_dev, now.st_ino))
+        };
+        let setns = |handle: &std::fs::File, kind: libc::c_int, step: &str| {
+            // SAFETY: setns takes a descriptor this struct owns.
+            if unsafe { libc::setns(handle.as_raw_fd(), kind) } == 0 {
+                Ok(())
+            } else {
+                let error = std::io::Error::last_os_error();
+                Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{step}: {error}"),
+                ))
+            }
+        };
+        let last = |result: libc::c_int, step: &str| {
+            if result == 0 {
+                Ok(())
+            } else {
+                let error = std::io::Error::last_os_error();
+                Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{step}: {error}"),
+                ))
+            }
+        };
+        if moved(&self.ipc, "ipc")? {
+            setns(&self.ipc, libc::CLONE_NEWIPC, "setns to the IPC namespace")?;
+        }
+        if moved(&self.mount, "mnt")? {
+            // setns(CLONE_NEWNS) needs a filesystem context (`fs_struct`) of
+            // the thread's own, which threads it started since its unshare
+            // share (`mntns_install`); and it moves the thread's root and
+            // working directory to the namespace's root, so the saved ones
+            // are restored after it.
+            // SAFETY: unshare(CLONE_FS) takes no pointers and changes only
+            // this thread.
+            last(
+                unsafe { libc::unshare(libc::CLONE_FS) },
+                "unshare(CLONE_FS)",
+            )?;
+            setns(
+                &self.mount,
+                libc::CLONE_NEWNS,
+                "setns to the mount namespace",
+            )?;
+            // SAFETY: fchdir and chroot take a descriptor this struct owns and
+            // a NUL-terminated path.
+            last(
+                unsafe { libc::fchdir(self.root.as_raw_fd()) },
+                "fchdir to the root",
+            )?;
+            last(unsafe { libc::chroot(c".".as_ptr()) }, "chroot to the root")?;
+            last(
+                unsafe { libc::fchdir(self.cwd.as_raw_fd()) },
+                "fchdir to the working directory",
+            )?;
+        }
+        if moved(&self.cgroup, "cgroup")? {
+            // SAFETY: setns takes a descriptor this struct owns.
+            if unsafe { libc::setns(self.cgroup.as_raw_fd(), libc::CLONE_NEWCGROUP) } != 0 {
+                let error = std::io::Error::last_os_error();
+                // EPERM: a cgroup namespace the thread's user namespace does
+                // not own (`cgroupns_install`), as the host's is not a
+                // container's; the thread keeps the new one.
+                if error.raw_os_error() != Some(libc::EPERM) {
+                    return Err(std::io::Error::new(
+                        error.kind(),
+                        format!("setns to the cgroup namespace: {error}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    /// Where this thread returns at the run's end ([`return_driving_thread`]):
+    /// set by the run's first process's unshare on the thread that drives the
+    /// run.
+    static RETURN_TO: std::cell::RefCell<Option<std::sync::Arc<DrivingThreadOrigin>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// At a run's end, returns the calling thread, where the run's first process
+/// moved it into namespaces of its own on it (`unshare` on the thread that
+/// drives the run, which a `PrivateMountNamespace` admits), to where it
+/// started (`DrivingThreadOrigin`, taken before the guest ran): its mount and
+/// IPC namespaces, root and working directory, or an error naming the step
+/// that failed; and its cgroup namespace where the thread may enter it again.
+/// A cgroup namespace changes no lookup of a path, only how the thread's
+/// cgroup membership reads (`/proc/<pid>/cgroup`, a cgroup mount's root), and
+/// one its user namespace does not own (the host's, from a container's user
+/// namespace) cannot be entered again (`EPERM`, `cgroupns_install`): there the
+/// thread keeps the new one. Nothing to do on a thread the run did not move.
+pub fn return_driving_thread() -> std::io::Result<()> {
+    match RETURN_TO.with(|origin| origin.borrow_mut().take()) {
+        Some(origin) => origin.return_calling_thread(),
+        None => Ok(()),
     }
 }
 
@@ -311,12 +468,22 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     if unsafe { libc::unshare(namespaces) } != 0 {
         return io_error(std::io::Error::last_os_error());
     }
+    // The thread that drives the run returns where it started at the run's
+    // end (`return_driving_thread`).
+    let driving = (!is_task_thread())
+        .then_some(state.private_mount_namespace.as_ref())
+        .flatten();
+    if let Some(private) = driving {
+        RETURN_TO.with(|origin| {
+            origin
+                .borrow_mut()
+                .get_or_insert_with(|| private.origin.clone());
+        });
+    }
     if !new_mounts {
         return 0;
     }
-    if !is_task_thread()
-        && let Some(private) = &state.private_mount_namespace
-    {
+    if let Some(private) = driving {
         *private
             .driving_thread_namespace
             .lock()
