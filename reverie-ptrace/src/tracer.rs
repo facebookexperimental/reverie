@@ -811,6 +811,10 @@ impl PtracerWaitOwner {
                         // core after Err or callback cancellation.
                         return std::task::Poll::Ready(Err(errno.into()));
                     }
+                    std::task::Poll::Ready(Err(OwnedWaitError::ResumeInhibited)) => {
+                        // Retain the original driver for explicit recovery.
+                        return std::task::Poll::Ready(Err(safeptrace::Error::ResumeInhibited));
+                    }
                     std::task::Poll::Ready(Err(OwnedWaitError::Completed)) => {
                         return std::task::Poll::Ready(Err(Errno::EPROTO.into()));
                     }
@@ -3810,6 +3814,10 @@ async fn postspawn_error(pid: Pid, error: PostspawnError, owner: &Arc<PtracerWai
 
 async fn initialization_error(pid: Pid, err: TraceError) -> Error {
     match err {
+        TraceError::ResumeInhibited => {
+            anyhow::anyhow!("failed to initialize ptrace for tracee {pid}: resume-interlock-held")
+                .into()
+        }
         TraceError::Errno(errno) => {
             anyhow::anyhow!("failed to initialize ptrace for tracee {pid}: {errno}").into()
         }

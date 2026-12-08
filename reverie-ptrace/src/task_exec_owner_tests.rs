@@ -335,6 +335,9 @@ fn ordinary_post_exec_owner_cell(force_legacy: bool, unrelated_signal: bool) {
         Err(TraceError::Died(_)) => eprintln!(
             "actual post-exec result forced={force_legacy} signal={unrelated_signal}: Died"
         ),
+        Err(TraceError::ResumeInhibited) => eprintln!(
+            "actual post-exec result forced={force_legacy} signal={unrelated_signal}: ResumeInhibited"
+        ),
     }
     let expected = if unrelated_signal {
         assert!(sent_signal.load(Ordering::SeqCst));

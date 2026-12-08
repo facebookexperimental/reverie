@@ -68,6 +68,8 @@
 //! in a tool's `handle_syscall_event`, without shuffling each report through
 //! Tokio's blocking thread pool. The cost is one worker per guest thread.
 
+#[path = "resume_interlock.rs"]
+mod resume_interlock;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -119,6 +121,11 @@ use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use parking_lot::RwLock;
 use parking_lot::RwLockReadGuard;
+use resume_interlock::ExecutionGate;
+pub use resume_interlock::ResumeInterlock;
+pub use resume_interlock::ResumeInterlockError;
+pub use resume_interlock::ResumeInterlockRecovery;
+pub use resume_interlock::ResumeInterlockState;
 use reverie_process::launch_window;
 
 use super::Errno;
@@ -707,7 +714,7 @@ struct Event {
     /// this generation until the flag is set. A numeric ptrace request holds
     /// the read side for its duration and is refused once the flag is set,
     /// so it can never reach a replacement task that reused the TID.
-    terminal_reaping: RwLock<bool>,
+    terminal_reaping: RwLock<ExecutionGate>,
     /// Full retained-status validation is shared by accessors in one stop.
     /// Exact descriptor proofs or fresh directory identities run per request.
     numeric_auth_epoch: AtomicUsize,
@@ -968,7 +975,20 @@ struct Event {
 
 /// Keeps a generation's TID from being reaped. See [`EventHandle::hold_tid`].
 pub(super) struct TidHold<'a> {
-    _guard: RwLockReadGuard<'a, bool>,
+    _guard: RwLockReadGuard<'a, ExecutionGate>,
+}
+
+impl TidHold<'_> {
+    pub(super) fn execution_inhibited(&self) -> bool {
+        self._guard.interlock.is_some()
+    }
+}
+
+pub(super) fn inhibit_resume(
+    pid: Pid,
+    token: &TraceeToken,
+) -> Result<(ResumeInterlock, ResumeInterlockRecovery), ResumeInterlockError> {
+    resume_interlock::acquire(pid, token)
 }
 
 #[derive(Debug, Default)]
@@ -1629,7 +1649,7 @@ impl Event {
         Self {
             exit_waiters: ExitWaiters::default(),
             exit_publication: Mutex::new(()),
-            terminal_reaping: RwLock::new(false),
+            terminal_reaping: RwLock::new(ExecutionGate::default()),
             numeric_auth_epoch: AtomicUsize::new(1),
             numeric_auth_checked_epoch: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1758,7 +1778,7 @@ impl Event {
     /// to be reaped. This waits for numeric requests already holding the TID
     /// and refuses every later one.
     fn mark_terminal_reaping(&self) {
-        *self.terminal_reaping.write() = true;
+        self.terminal_reaping.write().reaping = true;
     }
 
     fn invalidate_numeric_auth(&self) {
@@ -1951,7 +1971,7 @@ impl Event {
 
     fn hold_tid(&self) -> Option<TidHold<'_>> {
         let guard = self.terminal_reaping.read();
-        (!*guard).then_some(TidHold { _guard: guard })
+        (!guard.reaping).then_some(TidHold { _guard: guard })
     }
 
     fn expire_unclaimed_exit_capability(&self) -> bool {
@@ -3530,6 +3550,11 @@ impl EventHandle {
             if !Arc::ptr_eq(self.event(), &event) {
                 continue;
             }
+            // Reattachment cannot redirect an active or abandoned interlock
+            // to a fresh uninhibited Event. Keep its original closed custody.
+            if gate.interlock.is_some() {
+                return handle;
+            }
             if !handle.is_current_ptracer() {
                 return handle;
             }
@@ -3537,7 +3562,7 @@ impl EventHandle {
                 .legacy_wait_owner
                 .get()
                 .is_none_or(|owner| owner.is_current() == Ok(true));
-            if !*gate && !progress.retiring && same_owner {
+            if !gate.reaping && !progress.retiring && same_owner {
                 // Capture-time TracerPid may be0. Bind actual attachment only
                 // after this successful attach/seize has authenticated it.
                 let _ = authenticate_legacy_wait_owner(identity, &event);
@@ -3546,7 +3571,7 @@ impl EventHandle {
             // A changed host owner or a retired session cannot revive the
             // old gate. Drain its actually consumed FIFO before DONE; the
             // new attachment then gets its own Event and immutable owner.
-            *gate = true;
+            gate.reaping = true;
             progress.retiring = true;
             drop(gate);
             drop(progress);
@@ -3877,7 +3902,7 @@ impl EventHandle {
         let event = self.event();
         let progress = event.legacy_wait.lock();
         let gate = event.terminal_reaping.read();
-        if *gate
+        if gate.reaping
             || progress.retiring
             || matches!(
                 event.worker_state.load(Ordering::Acquire),
@@ -3974,6 +3999,9 @@ impl EventHandle {
         // gate: once redirected, the authoritative generation's reaper no
         // longer sees them.
         let gate = self.0.event.terminal_reaping.write();
+        if gate.interlock.is_some() {
+            return Err(Errno::EBUSY);
+        }
         let adopted = self.0.authoritative.set(authoritative.clone());
         drop(gate);
         match adopted {
@@ -5135,7 +5163,7 @@ fn try_consume_legacy_status(
     let Some(mut gate) = event.terminal_reaping.try_write() else {
         return Ok(None);
     };
-    if *gate || handle.is_some_and(|handle| !std::ptr::eq(handle.event().as_ref(), event)) {
+    if gate.reaping || handle.is_some_and(|handle| !std::ptr::eq(handle.event().as_ref(), event)) {
         return Ok(None);
     }
     let observe = WaitPidFlag::from_bits_retain(
@@ -5186,7 +5214,7 @@ fn try_consume_legacy_status(
             | libc::__WNOTHREAD,
     );
     if terminal {
-        *gate = true;
+        gate.reaping = true;
     }
     let result = waitid::wait_raw(waitid::IdType::Pid(identity.pid.into()), flags);
     match result {
@@ -5207,7 +5235,7 @@ fn try_consume_legacy_status(
             // No irreversible query completed. The authenticated live owner
             // still pins this original task; leave the attempt retryable.
             if terminal {
-                *gate = false;
+                gate.reaping = false;
             }
             Ok(None)
         }
@@ -5336,7 +5364,7 @@ fn check_legacy_attachment(
     let Some(mut gate) = event.terminal_reaping.try_write() else {
         return Ok(LegacyAttachment::Unread);
     };
-    if *gate {
+    if gate.reaping {
         return Ok(LegacyAttachment::Closed);
     }
     match identity.current_tracer_pid() {
@@ -5385,7 +5413,7 @@ fn check_legacy_attachment(
         Err(Errno::ENOENT | Errno::ESRCH) => {}
         Err(error) => return Err(error),
     }
-    *gate = true;
+    gate.reaping = true;
     Ok(LegacyAttachment::Closed)
 }
 
@@ -5985,7 +6013,7 @@ fn check_sync_wait_authority(handle: &EventHandle, token: &TraceeToken) -> Resul
             wait_role: true,
         };
         affinity.check_host(handle)?;
-        if !handle.event().is_terminal() && !*handle.event().terminal_reaping.read() {
+        if !handle.event().is_terminal() && !handle.event().terminal_reaping.read().reaping {
             affinity.check_attachment(handle)?;
         }
     }
@@ -6142,7 +6170,22 @@ fn resume_cancelled_sync_status(pid: Pid, status: i32, handle: &EventHandle) -> 
     if !libc::WIFSTOPPED(status) {
         return Ok(());
     }
-    match nix::sys::ptrace::cont(pid.into(), None) {
+    // A cancelled return rolls its original reservation back before this call.
+    // Preserve this legacy raw route's request/errno behavior when uninhibited:
+    // this gate is not a new capture, attachment or TID-lifetime check. It only
+    // orders the execution request against this Event's interlock changes.
+    let result = loop {
+        let event = handle.event();
+        let gate = event.terminal_reaping.read();
+        if !Arc::ptr_eq(handle.event(), event) {
+            continue;
+        }
+        if gate.interlock.is_some() {
+            return Err(Error::ResumeInhibited);
+        }
+        break nix::sys::ptrace::cont(pid.into(), None);
+    };
+    match result {
         Ok(()) => {
             handle.invalidate_numeric_auth();
             handle.expect_stop();
@@ -6554,9 +6597,12 @@ impl Notifier {
         if !prior.is_current_ptracer() {
             return prior.clone();
         }
+        if prior.event().terminal_reaping.read().interlock.is_some() {
+            return prior.clone();
+        }
         if let Some(occupied) = pids.get(&pid)
             && occupied.identity.same_live_generation(identity) == Ok(true)
-            && !*occupied.handle.event().terminal_reaping.read()
+            && !occupied.handle.event().terminal_reaping.read().reaping
         {
             return occupied.handle.clone();
         }
@@ -6566,10 +6612,11 @@ impl Notifier {
         // their still-held states, descriptors, or terminal publications.
         generations.retain(|generation| {
             generation.upgrade().is_some_and(|generation| {
-                !*EventHandle(generation, None)
+                !EventHandle(generation, None)
                     .event()
                     .terminal_reaping
                     .read()
+                    .reaping
             })
         });
         for generation in generations.iter().filter_map(Weak::upgrade) {
@@ -8117,8 +8164,13 @@ impl TerminalCleanup {
     /// `Ok(())`, as for a resume that meets death: the SIGKILL has taken the
     /// child out of that exec stop.
     ///
+    /// An active or abandoned execution interlock returns
+    /// [`Error::ResumeInhibited`] while preserving the exact queued stop. The
+    /// controller must explicitly release its interlock before retrying cleanup.
+    /// A real kernel error keeps the existing consume-on-error behavior.
+    ///
     /// Returns `ETIMEDOUT` when the deadline passes first. Other decode errors
-    /// and other resume errors are returned unchanged. This sends no signal
+    /// and other resume errors are returned unchanged. This sends no signal.
     /// Native waits remain background-owned. Legacy nonleader waits are
     /// assisted only by their authenticated actual ptracer thread.
     pub fn wait_after_sigkill(&self) -> Result<(), Error> {
@@ -8148,8 +8200,29 @@ impl TerminalCleanup {
                 reservation.commit();
                 continue;
             };
-            reservation.commit();
-            match stopped.resume(None) {
+            let mut reservation = Some(reservation);
+            let result = stopped.resume_reserved(|| {
+                reservation.take().unwrap().commit();
+            });
+            let result = match result {
+                Ok(running) => Ok(running),
+                Err((stopped, crate::ExecutionControlError::Inhibited)) => {
+                    // Only this call-local cause proves no request was issued.
+                    // Drop rolls back the exact front; no inferred completion.
+                    drop(reservation);
+                    drop(stopped);
+                    return Err(Error::ResumeInhibited);
+                }
+                Err((stopped, error)) => {
+                    // Preserve the old consume-on-kernel-error contract, even
+                    // if authentication refused before the callback ran.
+                    if let Some(reservation) = reservation.take() {
+                        reservation.commit();
+                    }
+                    Err(stopped.map_execution_error(error))
+                }
+            };
+            match result {
                 Ok(_) | Err(Error::Died(_)) | Err(Error::Errno(Errno::ESRCH)) => {
                     return Ok(());
                 }
@@ -8493,6 +8566,10 @@ pub enum OwnedWaitError {
     /// A successful prior poll already transferred ownership into its Wait.
     #[error("owned ptrace wait already transferred its successful result")]
     Completed,
+    /// Execution during cancelled-return cleanup was inhibited. The original
+    /// wait owner and its queued stop remain available for explicit recovery.
+    #[error("resume-interlock-held; original wait owner retained")]
+    ResumeInhibited,
 }
 
 #[cfg(test)]
@@ -8741,6 +8818,9 @@ impl OwnedWaitFuture {
                 Poll::Ready(Ok(wait))
             }
             Poll::Ready(Err(Error::Errno(errno))) => Poll::Ready(Err(OwnedWaitError::Errno(errno))),
+            Poll::Ready(Err(Error::ResumeInhibited)) => {
+                Poll::Ready(Err(OwnedWaitError::ResumeInhibited))
+            }
             Poll::Ready(Err(Error::Died(zombie))) => {
                 // This internal decoder diagnostic carries a cloned token.
                 // Keep only the original wait owner before exposing the error.
@@ -9109,7 +9189,7 @@ impl PtracerSyncDriver {
         self.affinity
             .check_host(handle)
             .map_err(OwnedWaitError::Errno)?;
-        if !handle.event().is_terminal() && !*handle.event().terminal_reaping.read() {
+        if !handle.event().is_terminal() && !handle.event().terminal_reaping.read().reaping {
             self.affinity
                 .check_attachment(handle)
                 .map_err(OwnedWaitError::Errno)?;
@@ -9128,6 +9208,7 @@ impl PtracerSyncDriver {
             }
             Err(Error::Errno(error)) => Err(OwnedWaitError::Errno(error)),
             Err(Error::Died(_)) => Err(OwnedWaitError::Died),
+            Err(Error::ResumeInhibited) => Err(OwnedWaitError::ResumeInhibited),
         }
     }
 }
@@ -9300,13 +9381,13 @@ impl PtracerWaitDriver {
             return Poll::Ready(Err(OwnedWaitError::Errno(error)));
         }
         if !handle.event().is_terminal()
-            && !*handle.event().terminal_reaping.read()
+            && !handle.event().terminal_reaping.read().reaping
             && let Err(error) = self.affinity.check_attachment(handle)
         {
             // The sole worker may have reaped between the first flag read
             // and the retained attachment read. Its real pending terminal
             // publication still settles this same original driver.
-            if !handle.event().is_terminal() && !*handle.event().terminal_reaping.read() {
+            if !handle.event().is_terminal() && !handle.event().terminal_reaping.read().reaping {
                 return Poll::Ready(Err(OwnedWaitError::Errno(error)));
             }
         }
@@ -9442,7 +9523,7 @@ impl PtracerExitDriver {
         if !settled
             && let Err(error) = self.affinity.check_attachment(handle)
             && !event.is_terminal()
-            && !*event.terminal_reaping.read()
+            && !event.terminal_reaping.read().reaping
         {
             return Poll::Ready(Err(error.into()));
         }
@@ -9516,11 +9597,11 @@ impl PtracerCleanupDriver {
     fn progress_after_host_check(&self) -> Result<(), Errno> {
         self.shared.ensure_registered()?;
         let unsettled = !self.shared.event.event().is_terminal()
-            && !*self.shared.event.event().terminal_reaping.read();
+            && !self.shared.event.event().terminal_reaping.read().reaping;
         if unsettled
             && let Err(error) = self.affinity.check_attachment(&self.shared.event)
             && !self.shared.event.event().is_terminal()
-            && !*self.shared.event.event().terminal_reaping.read()
+            && !self.shared.event.event().terminal_reaping.read().reaping
         {
             return Err(error);
         }
@@ -9713,6 +9794,7 @@ mod test {
         unexpected_cfgs,
         reason = "`fbcode_build` is supplied by the internal Buck build"
     )]
+    include!("resume_interlock_tests.rs");
     include!("adaptive_api_tests.rs");
     include!("managed_native_tests.rs");
     include!("exit_probe_tests.rs");

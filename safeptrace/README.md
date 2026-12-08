@@ -135,6 +135,49 @@ does not add the explicit state's target checks to a native numeric ptrace or
 memory request. Those requests retain the native SDK's existing lifetime
 contract and concurrent exec/reuse limitation described below.
 
+## Explicit execution inhibition
+
+With `notifier`, `Stopped::inhibit_resume` acquires an interlock on one bound,
+registered authoritative Event. Acquisition requires the original authenticated
+ptracer-thread token and a successful current GETSIGINFO observation. Transfer
+the stop out of its FIFO reservation before acquiring the interlock: acquisition
+takes the notifier registry lock and must not run while a reservation is held.
+It creates no worker and captures no replacement numeric identity. The returned primary
+handle and supervisor recovery handle are both local to the original ptracer.
+
+While active or abandoned, the interlock refuses resume, syscall, step, listen
+and detach requests that resolve to that Event, including copied generation
+facades. Installation, release and execution requests share the existing TID
+gate. Authority adoption cannot redirect an inhibited Event; reconnect retains
+its original custody. Ordinary transitions inspect the optional interlock under
+their existing gate; this adds a condition on the default path.
+
+Dropping the primary handle records `Abandoned` and keeps inhibition active.
+Retain the recovery handle outside cancellable work. An explicit `release`
+ends only that exact record's inhibition; an old handle cannot release a later
+interlock. Release performs no resume and creates no stopped capability. Actual
+closure of the reaping gate remains observable as `Retired` even if no release
+occurred. This is not a final wait or notifier-retirement acknowledgment; those
+remain separate lifecycle observations.
+
+Consuming execution methods report `Error::ResumeInhibited` before issuing an
+execution request. Existing retaining methods preserve their errno signatures:
+interlock refusal returns `EBUSY` with the original stopped value. An errno
+alone retains its existing uncertainty contract. A refused ordinary transition
+can still flush previously cached registers. Cancelled-return waits retain
+their original owner on `OwnedWaitError::ResumeInhibited`. If
+`TerminalCleanup::wait_after_sigkill` meets inhibition, it keeps the exact queued
+stop for recovery. The controller must invalidate its earlier assumptions,
+explicitly release the interlock, and observe the real remaining lifecycle;
+there is no implicit fatal-cleanup escape.
+
+This is an Event-scoped execution-request guarantee, not a durable physical-stop
+or memory-immutability guarantee. SIGKILL, sibling exit and nonleader exec can
+supersede a stop without a tracer resume. Register/memory writes, kernel effects,
+raw ptrace, bulk wait/reap and unbound constructor fallbacks are outside this
+contract. A controller that relies on the interlock must exclude those paths
+and authenticate the state it observes separately.
+
 ## Kernel and namespace requirements
 
 Linux introduced `PIDFD_THREAD` in 6.9. The explicit interface can fall back

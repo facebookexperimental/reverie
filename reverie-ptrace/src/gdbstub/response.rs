@@ -125,6 +125,7 @@ where
                     f.put_num(errno.into_raw());
                 }
                 TraceError::Died(_) => f.put_str("E03"),
+                TraceError::ResumeInhibited => f.put_str("E10"), // EBUSY.
             },
         }
     }

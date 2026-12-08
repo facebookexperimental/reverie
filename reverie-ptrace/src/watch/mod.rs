@@ -352,6 +352,7 @@ fn errno_of(error: &TraceError) -> reverie::Errno {
     match error {
         TraceError::Errno(errno) => *errno,
         TraceError::Died(_) => reverie::Errno::ESRCH,
+        TraceError::ResumeInhibited => reverie::Errno::EBUSY,
     }
 }
 

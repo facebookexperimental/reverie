@@ -1948,6 +1948,7 @@ fn gdb_watch_live_refusal(task: &Stopped, disarmed: bool) -> Option<reverie::Wat
         errno: match error {
             TraceError::Errno(errno) => errno,
             TraceError::Died(_) => Errno::ESRCH,
+            TraceError::ResumeInhibited => Errno::EBUSY,
         },
         disarmed,
     };
@@ -2480,6 +2481,10 @@ fn mask_change_failure(error: TraceError, mask_unknown: bool) -> reverie::MaskCh
         TraceError::Died(_) => reverie::MaskChangeRefused::Gone,
         TraceError::Errno(errno) => reverie::MaskChangeRefused::Failed {
             errno,
+            mask_unknown,
+        },
+        TraceError::ResumeInhibited => reverie::MaskChangeRefused::Failed {
+            errno: Errno::EBUSY,
             mask_unknown,
         },
     }
@@ -6538,6 +6543,14 @@ async fn handle_internal_error(
             ..
         } => crate::tracer::reap_ptracer_zombie(owner, zombie).await,
         Error::Internal(TraceError::Errno(errno)) => Err(errno.into()),
+        Error::Internal(error @ TraceError::ResumeInhibited) => Err(anyhow::anyhow!(error).into()),
+        Error::Tracee {
+            operation,
+            pid,
+            source: TraceError::ResumeInhibited,
+        } => Err(
+            anyhow::anyhow!("{operation} failed for tracee {pid}: resume-interlock-held").into(),
+        ),
         Error::Tracee {
             operation,
             pid,
@@ -7377,6 +7390,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                         Err(OwnedWaitError::Errno(errno)) => {
                             break Err(errno.into());
                         }
+                        Err(OwnedWaitError::ResumeInhibited) => {
+                            break Err(safeptrace::Error::ResumeInhibited);
+                        }
                         Err(OwnedWaitError::Completed) => {
                             break Err(Errno::EPROTO.into());
                         }
@@ -7437,6 +7453,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                 // actual next state.
                 Err(OwnedWaitError::Died) => {}
                 Err(OwnedWaitError::Errno(errno)) => break Err(errno.into()),
+                Err(OwnedWaitError::ResumeInhibited) => {
+                    break Err(safeptrace::Error::ResumeInhibited);
+                }
                 Err(OwnedWaitError::Completed) => break Err(Errno::EPROTO.into()),
             }
         }
@@ -16696,6 +16715,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             errno: match error {
                 TraceError::Errno(errno) => errno,
                 TraceError::Died(_) => Errno::ESRCH,
+                TraceError::ResumeInhibited => Errno::EBUSY,
             },
             disarmed: !self.watches.is_armed(),
         };
@@ -20431,6 +20451,7 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
             .map_err(|error| match error {
                 TraceError::Errno(errno) => errno,
                 TraceError::Died(_) => Errno::ESRCH,
+                TraceError::ResumeInhibited => Errno::EBUSY,
             })?;
         self.replacement_signal_info = Some((signal, info));
         Ok(())
@@ -20508,6 +20529,7 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
                 Unavailable::Gone
             }
             TraceError::Errno(errno) => Unavailable::Unreadable(errno),
+            TraceError::ResumeInhibited => Unavailable::Unreadable(Errno::EBUSY),
         };
         let kernel = (|| -> Result<reverie::KernelDeliveryState, TraceError> {
             let frame_mask = task.getsigmask()?;
@@ -20631,6 +20653,7 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
             Ok(_) => Errno::EIO,
             Err(TraceError::Died(_)) => return Err(reverie::MaskChangeRefused::Gone),
             Err(TraceError::Errno(errno)) => errno,
+            Err(TraceError::ResumeInhibited) => Errno::EBUSY,
         };
         let restored = task.setsigmask(old).and_then(|()| task.getsigmask());
         Err(match restored {
@@ -20639,10 +20662,12 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
                 mask_unknown: mask != old,
             },
             Err(TraceError::Died(_)) => reverie::MaskChangeRefused::Gone,
-            Err(TraceError::Errno(_)) => reverie::MaskChangeRefused::Failed {
-                errno,
-                mask_unknown: true,
-            },
+            Err(TraceError::Errno(_) | TraceError::ResumeInhibited) => {
+                reverie::MaskChangeRefused::Failed {
+                    errno,
+                    mask_unknown: true,
+                }
+            }
         })
     }
 

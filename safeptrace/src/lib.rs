@@ -83,6 +83,14 @@ pub use crate::notifier::PtracerWaitDriver;
 #[cfg(feature = "notifier")]
 pub use crate::notifier::PtracerWaitFuture;
 #[cfg(feature = "notifier")]
+pub use crate::notifier::ResumeInterlock;
+#[cfg(feature = "notifier")]
+pub use crate::notifier::ResumeInterlockError;
+#[cfg(feature = "notifier")]
+pub use crate::notifier::ResumeInterlockRecovery;
+#[cfg(feature = "notifier")]
+pub use crate::notifier::ResumeInterlockState;
+#[cfg(feature = "notifier")]
 pub use crate::notifier::StopObservationError;
 #[cfg(feature = "notifier")]
 pub use crate::notifier::StopObservationSample;
@@ -276,6 +284,35 @@ impl TraceeToken {
         let Some(_held) = self.event.hold_tid() else {
             return Err(Errno::ESRCH);
         };
+        self.check_request_owner()?;
+        request()
+    }
+
+    /// The execution-request variant keeps the same TID gate through the
+    /// inhibition check and the actual request. Read-only requests above do
+    /// not inspect the opt-in record. Keep register-flush placement unchanged.
+    fn on_execution_tid<T>(
+        &self,
+        request: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<T, ExecutionControlError> {
+        #[cfg(feature = "notifier")]
+        if let Some(error) = self.event.initial_capture_error() {
+            return Err(ExecutionControlError::Errno(error));
+        }
+        #[cfg(feature = "notifier")]
+        let Some(held) = self.event.hold_tid() else {
+            return Err(ExecutionControlError::Errno(Errno::ESRCH));
+        };
+        self.check_request_owner()
+            .map_err(ExecutionControlError::Errno)?;
+        #[cfg(feature = "notifier")]
+        if held.execution_inhibited() {
+            return Err(ExecutionControlError::Inhibited);
+        }
+        request().map_err(ExecutionControlError::Errno)
+    }
+
+    fn check_request_owner(&self) -> Result<(), Errno> {
         #[cfg(feature = "notifier")]
         if self.policy == notifier::WaitPolicy::PtracerThread {
             // A retained task generation cannot make a copied numeric PID
@@ -292,8 +329,17 @@ impl TraceeToken {
             // not an atomic descriptor-valued ptrace operation.
             self.event.check_numeric_target_lifetime(owner)?;
         }
-        request()
+        Ok(())
     }
+}
+
+/// Call-local cause: an inhibition refusal proves no execution request was
+/// issued. It must not be inferred later from a mutable flag or kernel EBUSY.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecutionControlError {
+    #[cfg(feature = "notifier")]
+    Inhibited,
+    Errno(Errno),
 }
 
 fn nix_errno(err: nix::Error) -> Errno {
@@ -314,6 +360,11 @@ pub enum Error {
     /// reaping the zombie.
     #[error("tracee {0} is a zombie")]
     Died(Zombie),
+
+    /// This Event's explicit interlock refused the execution request. No
+    /// resume/detach was issued; previously dirty registers may have flushed.
+    #[error("resume-interlock-held")]
+    ResumeInhibited,
 }
 
 impl From<nix::errno::Errno> for Error {
@@ -1150,6 +1201,27 @@ impl Stopped {
         }
     }
 
+    fn map_execution_error(&self, error: ExecutionControlError) -> Error {
+        match error {
+            #[cfg(feature = "notifier")]
+            ExecutionControlError::Inhibited => Error::ResumeInhibited,
+            ExecutionControlError::Errno(error) => self.map_err(error),
+        }
+    }
+
+    /// Inhibit execution requests through this registered authoritative Event.
+    /// Requires the original authenticated PtracerThread token and a currently
+    /// observable ptrace stop. No worker or replacement identity is created.
+    /// Transfer the stop out of any FIFO reservation before calling: acquisition
+    /// takes the notifier registry lock and must not run with a reservation held.
+    /// See [`ResumeInterlock`] for the deliberately limited execution contract.
+    #[cfg(feature = "notifier")]
+    pub fn inhibit_resume(
+        &self,
+    ) -> Result<(ResumeInterlock, ResumeInterlockRecovery), ResumeInterlockError> {
+        notifier::inhibit_resume(self.0, &self.1)
+    }
+
     /// Returns a future that is notified when the next exit stop occurs. This
     /// is received asynchronously regardless of what the process was doing at
     /// the time. This is useful for canceling futures when a process enters a
@@ -1410,26 +1482,31 @@ impl Stopped {
     /// regset whose kernel side takes a prefix, such as `NT_ARM_HW_BREAK`.
     fn setregset_prefix<T>(&self, which: i32, regs: &T, len: usize) -> Result<(), Error> {
         assert!(len <= core::mem::size_of::<T>());
+        self.1
+            .on_held_tid(|| self.setregset_prefix_held(which, regs, len))
+            .map_err(|err| self.map_err(err))?;
+        Ok(())
+    }
+
+    /// Raw register write inside an already authenticated held-TID section.
+    /// Return errno only: error bookkeeping can acquire the status queue.
+    fn setregset_prefix_held<T>(&self, which: i32, regs: &T, len: usize) -> Result<(), Errno> {
+        assert!(len <= core::mem::size_of::<T>());
         let iov = libc::iovec {
             iov_base: regs as *const _ as *mut _,
             iov_len: len,
         };
-
-        self.1
-            .on_held_tid(|| unsafe {
-                syscalls::syscall!(
-                    Sysno::ptrace,
-                    // PTRACE_SETREGS isn't available on aarch64, so we must use
-                    // PTRACE_SETREGSET instead.
-                    libc::PTRACE_SETREGSET,
-                    self.0.as_raw(),
-                    which,
-                    &iov as *const _
-                )
-            })
-            .map_err(|err| self.map_err(err))?;
-
-        Ok(())
+        unsafe {
+            syscalls::syscall!(
+                Sysno::ptrace,
+                // PTRACE_SETREGS isn't available on aarch64.
+                libc::PTRACE_SETREGSET,
+                self.0.as_raw(),
+                which,
+                &iov as *const _
+            )
+        }
+        .map(drop)
     }
 
     /// Read the kernel's actual rseq registration under this stopped generation.
@@ -1542,6 +1619,7 @@ impl Stopped {
         self.flush_regs().map_err(|error| match error {
             Error::Errno(errno) => errno,
             Error::Died(_) => Errno::ESRCH,
+            Error::ResumeInhibited => Errno::EBUSY,
         })
     }
 
@@ -1556,6 +1634,21 @@ impl Stopped {
             && let Some(regs) = self.1.event().dirty_regs()
         {
             self.setregset(libc::NT_PRSTATUS, &regs)?;
+            #[cfg(test)]
+            self.1.event().note_regs_kernel_write();
+            self.1.event().mark_regs_clean();
+        }
+        Ok(())
+    }
+
+    /// Cleanup's already-held request section has released its FIFO reservation
+    /// before entering here. Do not recursively acquire the gate or map errno.
+    #[cfg(feature = "notifier")]
+    fn flush_regs_held(&self) -> Result<(), Errno> {
+        if self.1.event().regs_cacheable()
+            && let Some(regs) = self.1.event().dirty_regs()
+        {
+            self.setregset_prefix_held(libc::NT_PRSTATUS, &regs, core::mem::size_of::<Regs>())?;
             #[cfg(test)]
             self.1.event().note_regs_kernel_write();
             self.1.event().mark_regs_clean();
@@ -1694,9 +1787,30 @@ impl Stopped {
     pub fn resume<T: Into<Option<Signal>>>(self, sig: T) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace::cont(self.0.into(), sig).map_err(nix_errno))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace::cont(self.0.into(), sig).map_err(nix_errno))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
+    }
+
+    /// Private cleanup transaction. `commit` only releases one original FIFO
+    /// reservation; it is never a Tool or user callback. Inhibition returns
+    /// before that transfer. All other errors remain raw until the caller has
+    /// committed any still-owned reservation, so map_err cannot self-deadlock
+    /// on its queue. Drop the request gate before leave_stop bookkeeping.
+    #[cfg(feature = "notifier")]
+    fn resume_reserved(
+        self,
+        commit: impl FnOnce(),
+    ) -> Result<Running, (Self, ExecutionControlError)> {
+        let result = self.1.on_execution_tid(|| {
+            commit();
+            self.flush_regs_held()?;
+            ptrace::cont(self.0.into(), None).map_err(nix_errno)
+        });
+        match result {
+            Ok(()) => Ok(self.into_running_resumed()),
+            Err(error) => Err((self, error)),
+        }
     }
 
     /// Attempts to resume while retaining the original capability on error.
@@ -1717,8 +1831,8 @@ impl Stopped {
         }
         let result = self
             .1
-            .on_held_tid(|| ptrace::cont(self.0.into(), sig).map_err(nix_errno));
-        self.finish_retained_resume_resumed(result)
+            .on_execution_tid(|| ptrace::cont(self.0.into(), sig).map_err(nix_errno));
+        self.finish_retained_execution(result, true)
     }
 
     /// Resume to a syscall stop, retaining the same stopped capability on error.
@@ -1735,8 +1849,8 @@ impl Stopped {
         }
         let result = self
             .1
-            .on_held_tid(|| ptrace::syscall(self.0.into(), sig).map_err(nix_errno));
-        self.finish_retained_resume_resumed(result)
+            .on_execution_tid(|| ptrace::syscall(self.0.into(), sig).map_err(nix_errno));
+        self.finish_retained_execution(result, true)
     }
 
     /// Like [`Self::syscall_retaining`], delivering a raw signal number.
@@ -1750,8 +1864,8 @@ impl Stopped {
         }
         let result = self
             .1
-            .on_held_tid(|| ptrace_resume_raw(libc::PTRACE_SYSCALL, self.0, sig));
-        self.finish_retained_resume_resumed(result)
+            .on_execution_tid(|| ptrace_resume_raw(libc::PTRACE_SYSCALL, self.0, sig));
+        self.finish_retained_execution(result, true)
     }
 
     /// Transfers the original capability into a retained notifier wait.
@@ -1795,6 +1909,24 @@ impl Stopped {
         self.finish_retained_transition(result, Self::into_running_resumed)
     }
 
+    fn finish_retained_execution(
+        self,
+        result: Result<(), ExecutionControlError>,
+        resumed: bool,
+    ) -> Result<Running, (Self, Errno)> {
+        let result = match result {
+            #[cfg(feature = "notifier")]
+            Err(ExecutionControlError::Inhibited) => return Err((self, Errno::EBUSY)),
+            Err(ExecutionControlError::Errno(error)) => Err(error),
+            Ok(()) => Ok(()),
+        };
+        if resumed {
+            self.finish_retained_resume_resumed(result)
+        } else {
+            self.finish_retained_resume(result)
+        }
+    }
+
     fn finish_retained_transition(
         self,
         result: Result<(), Errno>,
@@ -1824,8 +1956,8 @@ impl Stopped {
     pub fn resume_raw(self, sig: i32) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace_resume_raw(libc::PTRACE_CONT, self.0, sig))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace_resume_raw(libc::PTRACE_CONT, self.0, sig))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -1834,8 +1966,8 @@ impl Stopped {
     pub fn syscall_raw(self, sig: i32) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace_resume_raw(libc::PTRACE_SYSCALL, self.0, sig))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace_resume_raw(libc::PTRACE_SYSCALL, self.0, sig))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -1844,8 +1976,8 @@ impl Stopped {
     pub fn step_raw(self, sig: i32) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace_resume_raw(libc::PTRACE_SINGLESTEP, self.0, sig))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace_resume_raw(libc::PTRACE_SINGLESTEP, self.0, sig))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -1858,8 +1990,8 @@ impl Stopped {
     pub fn sysemu_step_raw(self, sig: i32) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace_resume_raw(PTRACE_SYSEMU_SINGLESTEP, self.0, sig))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace_resume_raw(PTRACE_SYSEMU_SINGLESTEP, self.0, sig))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -1878,8 +2010,8 @@ impl Stopped {
     pub fn block_step(self) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace_resume_raw(PTRACE_SINGLEBLOCK, self.0, 0))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace_resume_raw(PTRACE_SINGLEBLOCK, self.0, 0))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -1888,8 +2020,8 @@ impl Stopped {
     pub fn step<T: Into<Option<Signal>>>(self, sig: T) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace::step(self.0.into(), sig).map_err(nix_errno))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace::step(self.0.into(), sig).map_err(nix_errno))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -1898,8 +2030,8 @@ impl Stopped {
     pub fn syscall<T: Into<Option<Signal>>>(self, sig: T) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| ptrace::syscall(self.0.into(), sig).map_err(nix_errno))
-            .map_err(|err| self.map_err(err))?;
+            .on_execution_tid(|| ptrace::syscall(self.0.into(), sig).map_err(nix_errno))
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -2073,7 +2205,7 @@ impl Stopped {
         // probe's final check and the resume request below.
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| {
+            .on_execution_tid(|| {
                 // A probe that cannot observe refuses with its own error: no
                 // resume on an unknown verdict.
                 if self.left_for_exit_stop(probe)? {
@@ -2081,7 +2213,7 @@ impl Stopped {
                 }
                 ptrace_resume_raw(request, self.0, signal)
             })
-            .map_err(|err| self.map_err(err))?;
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running_resumed())
     }
 
@@ -2361,7 +2493,7 @@ impl Stopped {
     pub fn listen(self) -> Result<Running, Error> {
         self.flush_regs()?;
         self.1
-            .on_held_tid(|| {
+            .on_execution_tid(|| {
                 Errno::result(unsafe {
                     libc::ptrace(
                         libc::PTRACE_LISTEN,
@@ -2372,7 +2504,7 @@ impl Stopped {
                 })
                 .map(drop)
             })
-            .map_err(|err| self.map_err(err))?;
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running())
     }
 
@@ -2390,12 +2522,12 @@ impl Stopped {
         // through, whatever it returns: an errno does not establish that
         // the detach did not happen ([`ResumeMark`]). A request the gate
         // refuses never reaches the kernel and counts nothing.
-        let result = self.1.on_held_tid(|| {
+        let result = self.1.on_execution_tid(|| {
             #[cfg(feature = "notifier")]
             notifier::note_detach(self.0);
             ptrace::detach(self.0.into(), sig).map_err(nix_errno)
         });
-        self.finish_retained_resume(result)
+        self.finish_retained_execution(result, false)
     }
 
     /// Detaches from and then resumes the stopped tracee.
@@ -2403,12 +2535,12 @@ impl Stopped {
         self.flush_regs()?;
         // Counted as in [`Self::detach_retaining`].
         self.1
-            .on_held_tid(|| {
+            .on_execution_tid(|| {
                 #[cfg(feature = "notifier")]
                 notifier::note_detach(self.0);
                 ptrace::detach(self.0.into(), sig).map_err(nix_errno)
             })
-            .map_err(|err| self.map_err(err))?;
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running())
     }
 
@@ -2420,12 +2552,12 @@ impl Stopped {
         self.flush_regs()?;
         // Counted as in [`Self::detach_retaining`].
         self.1
-            .on_held_tid(|| {
+            .on_execution_tid(|| {
                 #[cfg(feature = "notifier")]
                 notifier::note_detach(self.0);
                 ptrace_resume_raw(libc::PTRACE_DETACH, self.0, sig)
             })
-            .map_err(|err| self.map_err(err))?;
+            .map_err(|err| self.map_execution_error(err))?;
         Ok(self.into_running())
     }
 }

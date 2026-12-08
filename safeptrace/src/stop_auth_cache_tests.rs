@@ -273,7 +273,7 @@ fn owned_cleanup_preserves_original_anchor_without_discarded_capture() {
             original.event().worker_state.load(Ordering::Acquire),
             WORKER_NOT_STARTED
         );
-        assert!(!*original.event().terminal_reaping.read());
+        assert!(!original.event().terminal_reaping.read().reaping);
         let registers = stopped.getregs().unwrap();
         assert_eq!(stopped.getregs().unwrap(), registers);
         assert_eq!(stopped.getsiginfo().unwrap().si_signo, libc::SIGSTOP);
@@ -410,7 +410,7 @@ fn fresh_kernel_attachment_proof_preserves_raw_owner_handoff() {
             original.event().worker_state.load(Ordering::Acquire),
             WORKER_NOT_STARTED
         );
-        assert!(!*original.event().terminal_reaping.read());
+        assert!(!original.event().terminal_reaping.read().reaping);
         // EVENT_STOP is not a signal-delivery stop. Detach first, then send
         // real SIGKILL through the retained descriptor instead of relying on
         // DETACH's signal argument to inject it at that synthetic stop.

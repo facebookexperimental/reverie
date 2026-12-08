@@ -517,7 +517,7 @@ async fn forced_legacy_immediate_reattach_authenticates_current_host_owner() {
             capture.recv_timeout(TRACEE_WAIT_TIMEOUT).unwrap();
             let detached = stopped.detach(None).unwrap();
             assert!(
-                !*old_event.terminal_reaping.read(),
+                !old_event.terminal_reaping.read().reaping,
                 "worker naturally retired before reconnect control"
             );
             assert!(!old_terminal.wait(Duration::ZERO));
@@ -551,7 +551,7 @@ async fn forced_legacy_immediate_reattach_authenticates_current_host_owner() {
                 );
                 legacy_owner_until(|| {
                     old_identity.current_tracer_pid() == Ok(current_owner)
-                        && *old_event.terminal_reaping.read()
+                        && old_event.terminal_reaping.read().reaping
                         && old_event.legacy_wait.lock().retiring
                 });
                 assert_ne!(
@@ -581,7 +581,7 @@ async fn forced_legacy_immediate_reattach_authenticates_current_host_owner() {
                     running
                 };
                 assert!(running.terminal_cleanup().same_generation(&old_terminal));
-                assert!(!*old_event.terminal_reaping.read());
+                assert!(!old_event.terminal_reaping.read().reaping);
                 assert!(!old_event.legacy_wait.lock().retiring);
                 resume.send(()).unwrap();
                 let terminal = legacy_owner_finish_member(running, tid, release_fd, method).await;
@@ -1288,7 +1288,7 @@ fn forced_legacy_stop_proof_refuses_a_tracer_that_is_not_the_bound_owner() {
     let progress = event.legacy_wait.lock();
     // A raw detach leaves this Event, its open gate and its bound owner.
     nix::sys::ptrace::detach(tid, None).unwrap();
-    assert!(!*event.terminal_reaping.read());
+    assert!(!event.terminal_reaping.read().reaping);
     let handle = terminal.event.clone();
     let other = thread::spawn(move || {
         let identity = handle.identity().unwrap();

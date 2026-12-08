@@ -296,7 +296,7 @@ mod retired_tid {
             original.event().worker_state.load(Ordering::Acquire),
             WORKER_NOT_STARTED
         );
-        assert!(!*original.event().terminal_reaping.read());
+        assert!(!original.event().terminal_reaping.read().reaping);
         let warm_epoch = env::var_os(KEEP_WARM).map(|_| {
             owner.force_directory_proof.store(true, Ordering::Relaxed);
             original
@@ -410,13 +410,13 @@ mod retired_tid {
             WORKER_NOT_STARTED
         );
         assert!(
-            !*original.event().terminal_reaping.read(),
+            !original.event().terminal_reaping.read().reaping,
             "no notifier has closed the old gate"
         );
         assert!(owner.is_current().unwrap());
         assert_eq!(old_running.generation(), generation);
         let fresh = Stopped::new_unchecked_on_ptracer_thread(replacement.into()).unwrap();
-        assert!(!*original.event().terminal_reaping.read());
+        assert!(!original.event().terminal_reaping.read().reaping);
         assert_eq!(
             original.event().worker_state.load(Ordering::Acquire),
             WORKER_NOT_STARTED
