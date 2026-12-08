@@ -908,9 +908,11 @@ pub trait Tool: Send + Sync + Default {
 
     /// The task is stopped immediately before an ordinary, unbounded user
     /// continuation. The callback may wait before allowing it to resume.
-    /// Native syscall transport, initial launcher setup, and timer alignment
-    /// remain outside these regions. Debugger execution and a rewritten
-    /// syscall trap's native sigreturn continuation are unsupported.
+    /// Native syscall transport and initial launcher setup remain outside
+    /// these regions. Internal timer notifications and precise alignment
+    /// retain the current region instead of requesting another one. Debugger
+    /// execution and a rewritten syscall trap's native sigreturn continuation
+    /// are unsupported.
     ///
     /// This callback must not inject syscalls or perform guest execution.
     /// An error fails the run; it is never returned as a guest syscall errno.
@@ -921,10 +923,23 @@ pub trait Tool: Send + Sync + Default {
         Ok(())
     }
 
-    /// The first real stop following a released compute region, before any
-    /// ordinary Tool event callback. This closes that region exactly once.
-    /// A timer's first overflow stop can precede its precise endpoint:
-    /// alignment and the ordinary timer callback follow this callback.
+    /// The first observable endpoint following a released compute region,
+    /// before its ordinary Tool callback or native effect. This closes that
+    /// region exactly once. A timer's transport notifications and alignment
+    /// remain inside the region: only its delivered callback, or another
+    /// observable stop that interrupts alignment, closes it. A Tool watch hit
+    /// during alignment stops the stepping and waits here before reporting
+    /// the hit. Internal traps and duplicate group stops do not close it.
+    /// Opted-in ptrace processes keep a fixed CPU placement for stable PMU
+    /// counting; the placement identity is not a callback input or a logical
+    /// ordering key.
+    ///
+    /// Alignment in an open region requires complete syscall interception,
+    /// including sigreturn and unknown numbers. The ptrace backend refuses
+    /// an internal syscall-entry-to-exit continuation and a step at its
+    /// untraced stub. These local checks do not establish that arbitrary
+    /// ordinary guest execution cannot reach that stub; isolation and full
+    /// interception remain the opting-in Tool's obligations.
     ///
     /// This callback must not inject syscalls or perform guest execution.
     /// It may wait while other released tasks reach their own stops. An error

@@ -6,11 +6,28 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Optional boundaries around ordinary user execution. Native transport and
-//! bounded controller steps do not create regions. This is not the retained
-//! execution observer's custody or snapshot protocol.
+//! Optional boundaries around ordinary user execution. Timer transport and
+//! precision steps retain the enclosing region; native transport does not
+//! create one. This is not the retained execution observer's custody or
+//! snapshot protocol.
 
 use super::*;
+
+/// A timer signal is not itself an observable event. In particular a staged,
+/// halved or cancelled notification must not ask the Tool for another region.
+pub(super) enum TimerDriveOutcome {
+    NotTimer(Stopped),
+    Transport(Stopped),
+    Delivered(Stopped),
+}
+
+impl TimerDriveOutcome {
+    pub(super) fn into_stopped(self) -> Stopped {
+        match self {
+            Self::NotTimer(task) | Self::Transport(task) | Self::Delivered(task) => task,
+        }
+    }
+}
 
 impl<L: Tool + 'static> TracedTask<L> {
     pub(super) fn observes_compute_regions(&self) -> bool {
@@ -54,12 +71,29 @@ impl<L: Tool + 'static> TracedTask<L> {
         if !self.compute_region_running {
             return Ok(());
         }
-        self.compute_region_running = false;
-        if !matches!(wait, Wait::Stopped(..)) {
-            return Err(self
+        match wait {
+            // Signals include the timer's transport notifications and the
+            // controller's own traps. Their handlers classify them before
+            // closing a region at an actual callback or effect.
+            Wait::Stopped(_, Event::Signal(_) | Event::RawSignal(_)) => Ok(()),
+            Wait::Stopped(task, _) => self.compute_region_effect(task).await.map_err(Into::into),
+            Wait::Exited(..) => Err(self
                 .input_failure("compute-region-terminal-without-stop")
-                .into());
+                .into()),
         }
+    }
+
+    /// Close an open logical region immediately before an observable callback
+    /// or real effect. `compute_region_running` denotes that logical region,
+    /// including its stopped transport and precision-step continuations.
+    pub(super) async fn compute_region_effect(
+        &mut self,
+        _task: &Stopped,
+    ) -> Result<(), TraceError> {
+        if !self.compute_region_running {
+            return Ok(());
+        }
+        self.compute_region_running = false;
         self.in_compute_region_callback = true;
         let result = self
             .process_state
@@ -69,9 +103,29 @@ impl<L: Tool + 'static> TracedTask<L> {
         self.in_compute_region_callback = false;
         if let Err(error) = result {
             self.publish_ordinary_failure("ptrace compute region arrived", error);
-            return Err(Error::RunFailed);
+            return Err(Errno::ECANCELED.into());
         }
-        self.ordinary_continuation()
+        self.ordinary_trace_continuation()
+    }
+
+    /// Resume an explicitly classified Tool-invisible stop. A nested timer
+    /// drive may have delivered a real callback; that closes the old region
+    /// and requires Ready. Otherwise the same region remains open, including
+    /// while its internal timer steps run, with no extra Arrived or Ready.
+    pub(super) async fn resume_after_backend_transport(
+        &mut self,
+        task: Stopped,
+    ) -> Result<Running, TraceError> {
+        if self.compute_region_running {
+            self.ordinary_trace_continuation()?;
+            // A spurious notification may have requested the same event
+            // again, including an artificial kick. Finalize that backend
+            // request without asking the Tool for a fresh region.
+            self.timer.finalize_requests();
+            self.resume_stopped(task, None)
+        } else {
+            self.resume_compute_region(task).await
+        }
     }
 
     pub(super) async fn resume_compute_region(
@@ -82,5 +136,142 @@ impl<L: Tool + 'static> TracedTask<L> {
         let running = self.resume_stopped(task, None)?;
         self.compute_region_resumed();
         Ok(running)
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use reverie::Error;
+    use reverie::ExitStatus;
+    use reverie::GlobalRPC;
+    use reverie::Guest;
+    use reverie::Pid;
+    use reverie::Subscription;
+    use reverie::TimerSchedule;
+    use reverie::Tool;
+    use reverie::UnknownSyscallPolicy;
+    use reverie::syscalls::Syscall;
+    use serde::Deserialize;
+    use serde::Serialize;
+
+    #[derive(Default, Serialize, Deserialize)]
+    struct State {
+        open: bool,
+        target: Option<u64>,
+        arrived: Option<u64>,
+        timers: usize,
+    }
+
+    #[derive(Default)]
+    struct AlignedRegionTool;
+
+    #[reverie::tool]
+    impl Tool for AlignedRegionTool {
+        type GlobalState = ();
+        type ThreadState = State;
+
+        fn subscriptions(_: &()) -> Subscription {
+            let mut events = Subscription::all_syscalls();
+            events.set_unknown_syscall_policy(UnknownSyscallPolicy::TrapToTool);
+            events
+        }
+
+        fn observes_compute_regions(_: &()) -> bool {
+            true
+        }
+
+        fn observes_sigreturns(_: &()) -> bool {
+            true
+        }
+
+        async fn handle_compute_region_ready<G: Guest<Self>>(
+            &self,
+            guest: &mut G,
+        ) -> Result<(), Error> {
+            assert!(!guest.thread_state().open, "Ready replaced an open region");
+            guest.thread_state_mut().open = true;
+            if guest.thread_state().target.is_none() {
+                let target = guest.read_clock()?.checked_add(1).unwrap();
+                guest.thread_state_mut().target = Some(target);
+                // This request uses an artificial notification before the
+                // first branch, then alignment must run that branch. Arming
+                // inside Ready avoids an earlier syscall transport consuming
+                // the notification before the region starts.
+                guest.set_timer_precise(TimerSchedule::Rcbs(1))?;
+            }
+            Ok(())
+        }
+
+        async fn handle_compute_region_arrived<G: Guest<Self>>(
+            &self,
+            guest: &mut G,
+        ) -> Result<(), Error> {
+            assert!(guest.thread_state().open, "Arrived without an open region");
+            let clock = guest.read_clock()?;
+            let state = guest.thread_state_mut();
+            state.open = false;
+            state.arrived = Some(clock);
+            Ok(())
+        }
+
+        async fn handle_timer_event<G: Guest<Self>>(&self, guest: &mut G) {
+            let clock = guest.read_clock().unwrap();
+            let state = guest.thread_state_mut();
+            assert!(!state.open, "timer callback ran before Arrived");
+            assert_eq!(Some(clock), state.target, "precise timer missed its target");
+            assert_eq!(
+                state.arrived,
+                Some(clock),
+                "Arrived published a transport stop before precise alignment"
+            );
+            state.timers += 1;
+        }
+
+        async fn handle_syscall_event<G: Guest<Self>>(
+            &self,
+            guest: &mut G,
+            syscall: Syscall,
+        ) -> Result<i64, Error> {
+            assert!(
+                !guest.thread_state().open,
+                "syscall callback ran before Arrived"
+            );
+            guest.inject(syscall).await.map_err(Into::into)
+        }
+
+        async fn on_exit_thread<G: GlobalRPC<Self::GlobalState>>(
+            &self,
+            _: Pid,
+            _: &G,
+            state: State,
+            _: ExitStatus,
+        ) -> Result<(), Error> {
+            assert_eq!(
+                state.timers, 1,
+                "precise timer callback was not observed exactly once"
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn precise_alignment_stays_inside_the_released_compute_region() {
+        // This control requires a working branch counter; inability to create
+        // one remains a test failure for the runner to classify, not a pass.
+        crate::testing::run_tokio_test(async {
+            let tracer = crate::spawn_fn_with_config::<AlignedRegionTool, _>(
+                || crate::testing::do_branches(1_000),
+                (),
+                false,
+            )
+            .await
+            .expect("spawn compute-region precise-alignment control");
+            let (status, ()) =
+                tokio::time::timeout(std::time::Duration::from_secs(600), tracer.wait())
+                    .await
+                    .expect("compute-region alignment control wall backstop")
+                    .expect("compute-region alignment control failed");
+            assert_eq!(status, ExitStatus::Exited(0));
+        });
     }
 }

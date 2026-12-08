@@ -185,7 +185,9 @@ fn observe_ready_thread_state<T: Tool>(
         })
 }
 
+mod compute_affinity;
 mod compute_region;
+use compute_region::TimerDriveOutcome;
 mod gdb_stop;
 mod host_linux;
 mod reserved_input;
@@ -4674,6 +4676,9 @@ struct GlobalState<G: GlobalTool> {
     /// The tool's static configuration data.
     cfg: G::Config,
 
+    /// Present only for the opt-in compute-region protocol.
+    compute_affinity: Option<Arc<compute_affinity::ComputeAffinity>>,
+
     /// Reference to the tool's global state. This is used to send it "rpc" messages.
     gs_ref: Arc<G>,
 
@@ -5158,6 +5163,7 @@ impl<G: GlobalTool> Clone for GlobalState<G> {
     fn clone(&self) -> Self {
         Self {
             cfg: self.cfg.clone(),
+            compute_affinity: self.compute_affinity.clone(),
             gs_ref: self.gs_ref.clone(),
             subscriptions: self.subscriptions.clone(),
             reports_sigreturns: self.reports_sigreturns,
@@ -5254,6 +5260,8 @@ pub struct TracedTask<L: Tool> {
     pub(crate) ptracer_waits: Arc<PtracerWaitOwner>,
     execution_observer:
         Option<Arc<dyn reverie::ExecutionBoundaryObserver<L::GlobalState, L::ThreadState>>>,
+    /// Assigned once per process, applied at each task's first owned stop.
+    compute_cpu: Option<Result<usize, nix::errno::Errno>>,
     compute_region_running: bool,
     in_compute_region_callback: bool,
     ordinary_held_stop: Arc<StdMutex<Option<HeldRootStop>>>,
@@ -5796,8 +5804,12 @@ impl<L: Tool> TracedTask<L> {
             && reports_sigreturns
             && sees_every_sighand_clone
             && cfg!(target_arch = "x86_64");
+        let compute_affinity = L::observes_compute_regions(&cfg)
+            .then(|| Arc::new(compute_affinity::ComputeAffinity::capture()));
+        let compute_cpu = compute_affinity.as_ref().map(|pool| pool.allocate());
         let global_state = GlobalState {
             gs_ref,
+            compute_affinity,
             cfg,
             subscriptions: Arc::new(options.events.clone()),
             reports_sigreturns,
@@ -5873,6 +5885,7 @@ impl<L: Tool> TracedTask<L> {
             process_state,
             global_state,
             execution_observer: None,
+            compute_cpu,
             compute_region_running: false,
             in_compute_region_callback: false,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
@@ -6016,6 +6029,7 @@ impl<L: Tool> TracedTask<L> {
             process_state,
             global_state,
             execution_observer: None,
+            compute_cpu: self.compute_cpu,
             compute_region_running: false,
             in_compute_region_callback: false,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
@@ -6175,6 +6189,11 @@ impl<L: Tool> TracedTask<L> {
             process_state,
             global_state: self.global_state.clone(),
             execution_observer: None,
+            compute_cpu: self
+                .global_state
+                .compute_affinity
+                .as_ref()
+                .map(|pool| pool.allocate()),
             compute_region_running: false,
             in_compute_region_callback: false,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
@@ -7579,9 +7598,9 @@ impl<L: Tool + 'static> TracedTask<L> {
             .map_err(TraceError::Errno)
     }
 
-    /// Returns `true` if the signal was actually meant for the timer, and
-    /// therefore should not be forwarded to the tool / guest.
-    async fn handle_timer(&mut self, task: Stopped) -> Result<(bool, Stopped), TraceError> {
+    /// Distinguishes the timer's transport from an actual Tool callback and
+    /// from a signal that belongs to the guest.
+    async fn handle_timer(&mut self, task: Stopped) -> Result<TimerDriveOutcome, TraceError> {
         self.drive_timer(task, None).await
     }
 
@@ -7592,7 +7611,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         &mut self,
         task: Stopped,
         unfinished: Option<Unfinished>,
-    ) -> Result<(bool, Stopped), TraceError> {
+    ) -> Result<TimerDriveOutcome, TraceError> {
         // A fresh event's signal is accepted first, so that the stop is known
         // to be the timer's before a guest SIGTRAP is taken out of the queue
         // for the steps (`stash_sigtrap_for_timer`), which consumes the
@@ -7601,8 +7620,12 @@ impl<L: Tool + 'static> TracedTask<L> {
             Some(_) => task,
             None => match self.timer.accept_signal(task) {
                 Ok(task) => task,
-                Err(HandleFailure::ImproperSignal(task)) => return Ok((false, task)),
-                Err(HandleFailure::Cancelled(task)) => return Ok((true, task)),
+                Err(HandleFailure::ImproperSignal(task)) => {
+                    return Ok(TimerDriveOutcome::NotTimer(task));
+                }
+                Err(HandleFailure::Cancelled(task)) => {
+                    return Ok(TimerDriveOutcome::Transport(task));
+                }
                 Err(HandleFailure::TraceError(e)) => {
                     if let TraceError::Errno(errno) = &e {
                         self.publish_ordinary_failure("ptrace timer signal", (*errno).into());
@@ -7708,8 +7731,50 @@ impl<L: Tool + 'static> TracedTask<L> {
         let input_session = self.fatal_session();
         let input_pid = self.pid();
         let execution_guard = self.ptracer_waits.execution.get().cloned();
+        let retained_compute = self.compute_region_running;
+        // The Tool supplies the syscall-filter policy. Alignment may keep
+        // other regions running only when ordinary syscall instructions stop
+        // before taking effect, including sigreturn and unknown numbers.
+        let alignment_syscalls_traced = !retained_compute
+            || (self.global_state.traces_every_syscall
+                && self.global_state.reports_sigreturns
+                && matches!(
+                    self.global_state.subscriptions.unknown_syscall_policy(),
+                    UnknownSyscallPolicy::Enosys | UnknownSyscallPolicy::TrapToTool
+                ));
         let mut step = move |task: Stopped, request: StepRequest| {
             let unit = request.unit;
+            if retained_compute {
+                let refusal = if !alignment_syscalls_traced {
+                    Some("compute-region-timer-untraced-syscalls")
+                } else if matches!(unit, StepUnit::SyscallExit) {
+                    // A syscall-entry stop can precede seccomp. Do not let
+                    // this internal transport run it to its exit while a
+                    // region is open: the ordinary seccomp route must own it.
+                    Some("compute-region-timer-syscall-entry-continuation")
+                } else {
+                    #[cfg(target_arch = "x86_64")]
+                    let ip = request.regs.as_ref().map(|regs| regs.ip());
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let ip = Some(task.getregs()?.ip());
+                    if ip == Some(cp::TRAMPOLINE_BASE as u64) {
+                        Some("compute-region-timer-untraced-stub")
+                    } else {
+                        None
+                    }
+                };
+                if let Some(refusal) = refusal {
+                    input_session.fail_at(
+                        BackendFailure {
+                            pid: input_pid,
+                            tid: task.pid(),
+                            phase: "ptrace compute region timer continuation",
+                        },
+                        anyhow::anyhow!(refusal).into(),
+                    );
+                    return Err(Errno::ECANCELED.into());
+                }
+            }
             if let Err(error) =
                 input_session.native_continuation(|| task.terminal_cleanup(), || None)
             {
@@ -7836,6 +7901,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         // loop serves the gdb stop at the access; put back with `watches`
         // after the drive as `pending_gdb_watch` for it to name.
         let mut gdb_watch_hit = None;
+        // A Tool watch callback is an observable endpoint. During retained
+        // alignment stop at that instruction, then await Arrived outside the
+        // synchronous observer before publishing the hits.
+        let mut retained_watch_hits = Vec::new();
         // A guest SIGTRAP stashed for these steps cannot be queued again
         // at a stop handed to the run loop (the `Event` arm below ends
         // the run over it), so a gdb hit in this drive must not pause
@@ -7876,7 +7945,11 @@ impl<L: Tool + 'static> TracedTask<L> {
                         reverie::SigtrapAtHit::Unchanged,
                     )?;
                     let (hits, gdb_hit) = split_watch_hits(hits, &tool_watches, &gdb_watches);
-                    report_watch_hits(&*watch_global, &hits);
+                    if retained_compute {
+                        retained_watch_hits.extend(hits);
+                    } else {
+                        report_watch_hits(&*watch_global, &hits);
+                    }
                     if let Some(hit) = gdb_hit
                         && let Some((ty, addr, ip)) = gdb_watch_hit.replace(hit)
                         && (ty, addr, ip) != hit
@@ -7907,7 +7980,10 @@ impl<L: Tool + 'static> TracedTask<L> {
             // way (`Timer::continue_stepping`), so the Tool's event still
             // lands on its target.
             Ok(
-                if stop == StepStop::Final && gdb_watch_hit.is_some() && !sigtrap_stashed {
+                if stop == StepStop::Final
+                    && ((!retained_watch_hits.is_empty())
+                        || (gdb_watch_hit.is_some() && !sigtrap_stashed))
+                {
                     StepObservation::Pause
                 } else {
                     StepObservation::Continue
@@ -7933,6 +8009,22 @@ impl<L: Tool + 'static> TracedTask<L> {
             }
         };
         self.watches = watches;
+        if !retained_watch_hits.is_empty() {
+            let stopped = match &result {
+                Ok(task) | Err(HandleFailure::SeccompStop(task)) => task,
+                Err(HandleFailure::Event(wait)) => match &**wait {
+                    Wait::Stopped(task, _) => task,
+                    Wait::Exited(..) => {
+                        return Err(
+                            self.input_failure("compute-region-watch-terminal-without-stop")
+                        );
+                    }
+                },
+                _ => return Err(self.input_failure("compute-region-watch-alignment-failed")),
+            };
+            self.compute_region_effect(stopped).await?;
+            report_watch_hits(&*self.global_state.gs_ref, &retained_watch_hits);
+        }
         // A hit taken in the steps above is pending only for the stop this
         // drive hands on (a paused step, or another stop that ended the
         // stepping): the run loop serves that stop next, at the hit's own
@@ -7998,10 +8090,14 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         let task = match result {
             Err(HandleFailure::ImproperSignal(task)) => {
-                return Ok((false, self.requeue_stashed_sigtrap(task).await?));
+                return Ok(TimerDriveOutcome::NotTimer(
+                    self.requeue_stashed_sigtrap(task).await?,
+                ));
             }
             Err(HandleFailure::Cancelled(task)) => {
-                return Ok((true, self.requeue_stashed_sigtrap(task).await?));
+                return Ok(TimerDriveOutcome::Transport(
+                    self.requeue_stashed_sigtrap(task).await?,
+                ));
             }
             Err(HandleFailure::TraceError(e)) => {
                 #[cfg(test)]
@@ -8060,6 +8156,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // above, which queued it again first; one that ended at any other
         // stop handed to the run loop ended the run.
         let task = self.requeue_stashed_sigtrap(task).await?;
+        self.compute_region_effect(&task).await?;
         let mut parked = self.park_for_gdb();
         let result = ParkedForGdb::hold(
             &mut parked,
@@ -8070,7 +8167,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         result?;
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
-        Ok((true, task))
+        Ok(TimerDriveOutcome::Delivered(task))
     }
 
     /// Disregards the thread's latest stop, one that makes no Tool callback,
@@ -8083,7 +8180,10 @@ impl<L: Tool + 'static> TracedTask<L> {
     /// (`drive_timer`, `abort`).
     async fn disregard_stop_for_timer(&mut self, task: Stopped) -> Result<Stopped, TraceError> {
         match self.timer.disregard_stop()? {
-            Some(unfinished) => Ok(self.drive_timer(task, Some(unfinished)).await?.1),
+            Some(unfinished) => Ok(self
+                .drive_timer(task, Some(unfinished))
+                .await?
+                .into_stopped()),
             None => Ok(task),
         }
     }
@@ -8104,7 +8204,10 @@ impl<L: Tool + 'static> TracedTask<L> {
             return Ok(task);
         }
         match disregarded.or_else(|| self.timer.take_notification()) {
-            Some(unfinished) => Ok(self.drive_timer(task, Some(unfinished)).await?.1),
+            Some(unfinished) => Ok(self
+                .drive_timer(task, Some(unfinished))
+                .await?
+                .into_stopped()),
             None => Ok(task),
         }
     }
@@ -8454,6 +8557,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         if self.watches.is_armed() {
             let mask = take_watch_hits(&task)?;
             if mask != 0 {
+                self.compute_region_effect(&task).await?;
                 let tid = self.tid();
                 let sigtrap = if hit_trap {
                     let (stopped, sigtrap) =
@@ -8505,7 +8609,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 task.pid()
             );
             return Ok(HandleSignalResult::SignalSuppressed(
-                self.resume_compute_region(task)
+                self.resume_after_backend_transport(task)
                     .await?
                     .next_state_with_owner(&self.ptracer_waits)
                     .await?,
@@ -8543,10 +8647,13 @@ impl<L: Tool + 'static> TracedTask<L> {
             }
             WATCH_TRAPS_CLAIMED.fetch_add(1, Ordering::Relaxed);
             let task = match self.timer.disregard_stop()? {
-                Some(unfinished) => self.drive_timer(task, Some(unfinished)).await?.1,
+                Some(unfinished) => self
+                    .drive_timer(task, Some(unfinished))
+                    .await?
+                    .into_stopped(),
                 None => task,
             };
-            let running = self.resume_compute_region(task).await?;
+            let running = self.resume_after_backend_transport(task).await?;
             return Ok(HandleSignalResult::SignalSuppressed(
                 running.next_state_with_owner(&self.ptracer_waits).await?,
             ));
@@ -8585,6 +8692,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             if let Ok(frame) = self.read_injected_syscall_frame(&task, regs.rdi as usize)
                 && trap.validates_site_provenance(task.pid(), regs.ip(), &frame)
             {
+                self.compute_region_effect(&task).await?;
                 if let Some(stats) = &self.global_state.backend_stats {
                     stats.record_injected_trap();
                 }
@@ -8602,6 +8710,11 @@ impl<L: Tool + 'static> TracedTask<L> {
         let rip_minus_one = regs.ip() - 1;
 
         Ok(if self.breakpoints().contains_key(&rip_minus_one) {
+            if self.compute_region_running {
+                return Err(
+                    self.input_failure("compute-region-breakpoint-continuation-unsupported")
+                );
+            }
             *regs.ip_mut() = rip_minus_one;
             let next_state = if self.attached_by_gdb {
                 self.resume_from_swbreak(task, regs, BreakpointStop::Observed)
@@ -8678,7 +8791,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // parent's, `absorb_sigtrap_at_stop`) is queued again before the
             // guest runs.
             let task = self.requeue_stashed_sigtrap(task).await?;
-            let running = self.resume_compute_region(task).await?;
+            let running = self.resume_after_backend_transport(task).await?;
             HandleSignalResult::SignalSuppressed(
                 running.next_state_with_owner(&self.ptracer_waits).await?,
             )
@@ -8752,7 +8865,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // was frozen, before it runs again.
         self.sync_gdb_watches(&task);
         Ok(HandleSignalResult::SignalSuppressed(
-            self.resume_compute_region(task)
+            self.resume_after_backend_transport(task)
                 .await?
                 .next_state_with_owner(&self.ptracer_waits)
                 .await?,
@@ -8769,6 +8882,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             Some(SegfaultTrapInfo::Cpuid)
                 if self.global_state.subscriptions.has_cpuid() && self.has_cpuid_interception =>
             {
+                self.compute_region_effect(&task).await?;
                 let task = self.restore_segv_after_trap(task).await?;
                 let regs = self.handle_cpuid(regs).await?;
                 task.setregs(&regs)?;
@@ -8780,6 +8894,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 )
             }
             Some(SegfaultTrapInfo::Rdtscs(req)) if self.global_state.subscriptions.has_rdtsc() => {
+                self.compute_region_effect(&task).await?;
                 let task = self.restore_segv_after_trap(task).await?;
                 let regs = self.handle_rdtscs(regs, req).await?;
                 task.setregs(&regs)?;
@@ -9521,7 +9636,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // reported again (`is_group_stop_unless_filtered`).
             let task = self.disregard_stop_for_timer(task).await?;
             return self
-                .resume_compute_region(task)
+                .resume_after_backend_transport(task)
                 .await?
                 .next_state_with_owner(&self.ptracer_waits)
                 .await;
@@ -9567,19 +9682,21 @@ impl<L: Tool + 'static> TracedTask<L> {
             Some(Signal::SIGSEGV) => self.handle_sigsegv(task).await?,
             Some(Signal::SIGSTOP) => self.handle_sigstop(task).await?,
             Some(Signal::SIGTRAP) => self.handle_sigtrap(task).await?,
-            Some(timer) if timer == Timer::signal_type() => {
-                let (was_timer, task) = self.handle_timer(task).await?;
-                if was_timer {
-                    HandleSignalResult::SignalSuppressed(
-                        self.resume_compute_region(task)
-                            .await?
-                            .next_state_with_owner(&self.ptracer_waits)
-                            .await?,
-                    )
-                } else {
-                    HandleSignalResult::SignalToDeliver(task, sig)
-                }
-            }
+            Some(timer) if timer == Timer::signal_type() => match self.handle_timer(task).await? {
+                TimerDriveOutcome::Transport(task) => HandleSignalResult::SignalSuppressed(
+                    self.resume_after_backend_transport(task)
+                        .await?
+                        .next_state_with_owner(&self.ptracer_waits)
+                        .await?,
+                ),
+                TimerDriveOutcome::Delivered(task) => HandleSignalResult::SignalSuppressed(
+                    self.resume_compute_region(task)
+                        .await?
+                        .next_state_with_owner(&self.ptracer_waits)
+                        .await?,
+                ),
+                TimerDriveOutcome::NotTimer(task) => HandleSignalResult::SignalToDeliver(task, sig),
+            },
             // A realtime signal (one nix cannot name) is always delivered
             // to the guest after the Tool's verdict, like any other signal.
             _ => HandleSignalResult::SignalToDeliver(task, sig),
@@ -9588,6 +9705,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         match result {
             HandleSignalResult::SignalSuppressed(wait) => Ok(wait),
             HandleSignalResult::SignalToDeliver(task, sig) => {
+                self.compute_region_effect(&task).await?;
                 let taken = TakenSignal::at_stop(&task, sig, self.thread_may_be_seccomp_filtered());
                 let verdict = self
                     .report_signal(sig, false, taken.map(|taken| taken.bytes))
@@ -12123,9 +12241,21 @@ impl<L: Tool + 'static> TracedTask<L> {
         self.global_state.fatal_session.clone()
     }
 
+    /// Called only at the initial owned stop, before pre-init or guest code.
+    /// An exec keeps its process's existing affinity; new threads inherit the
+    /// same choice and forked processes receive a new one at construction.
+    fn apply_compute_affinity(&self) -> Result<(), reverie::Error> {
+        if let Some(cpu) = self.compute_cpu {
+            cpu.and_then(|cpu| compute_affinity::pin(self.tid().into(), cpu))
+                .map_err(|error| anyhow::anyhow!("parallel-fixed-affinity-failed: {error}"))?;
+        }
+        Ok(())
+    }
+
     async fn ordinary_start(&mut self, start: OrdinaryStart) -> Result<ExitStatus, reverie::Error> {
         let child = match start {
             OrdinaryStart::Exec(child) => {
+                self.apply_compute_affinity()?;
                 let result = match self.handle_exec_event(child).await {
                     Ok(state) => self.run_loop_events(state).await,
                     Err(error) => Err(Error::Internal(error)),
@@ -12185,6 +12315,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 child
             }
         };
+        self.apply_compute_affinity()?;
         self.run_loop(child).await
     }
 
