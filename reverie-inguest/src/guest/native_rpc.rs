@@ -300,7 +300,11 @@ impl<G: GlobalTool> NativeRpc<G> {
         if before_tool && matches!(number, libc::SYS_close | libc::SYS_close_range) {
             return None;
         }
-        if number == libc::SYS_close && reserved_fds::descriptor_arg(args, 0) == fd {
+        if let Some(errno) = reserved_fds::refusal_errno_before_descriptor_match(number, args) {
+            // Linux answers before any descriptor lookup (undefined
+            // perf_event_open flags: EINVAL), reserved or not.
+            Some(-errno)
+        } else if number == libc::SYS_close && reserved_fds::descriptor_arg(args, 0) == fd {
             Some(-i64::from(libc::EBADF))
         } else if number == libc::SYS_close_range && reserved_fds::close_range_covers(args, &[fd]) {
             Some(unsafe {

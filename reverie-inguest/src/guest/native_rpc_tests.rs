@@ -68,6 +68,29 @@ fn native_rpc_real_socket_keeps_context_config_short_io_and_primary_fd_protected
         Some(-i64::from(libc::EBADF))
     );
     assert_eq!(owner.descriptor(first.identity().physical_pid()), Some(fd));
+    // Wiring: an undefined-flag perf_event_open is answered -EINVAL by
+    // the native route's early refusal, naming the protected descriptor
+    // or naming nothing. Deleting that early call turns both red: the
+    // first would answer -EBADF through the standalone predicate, the
+    // second would answer None.
+    assert_eq!(
+        owner.protect_operation(
+            second.invocation(),
+            libc::SYS_perf_event_open,
+            &[0, 0, u64::from(u32::MAX), fd as u64, 1 << 4, 0],
+            true
+        ),
+        Some(-i64::from(libc::EINVAL))
+    );
+    assert_eq!(
+        owner.protect_operation(
+            second.invocation(),
+            libc::SYS_perf_event_open,
+            &[0, 0, u64::from(u32::MAX), u64::from(u32::MAX), 1 << 4, 0],
+            true
+        ),
+        Some(-i64::from(libc::EINVAL))
+    );
     assert_eq!(server.global.seen.lock().unwrap().len(), 2);
     fixture::close_test_primary(&owner, &second);
 }

@@ -52,11 +52,50 @@ pub fn descriptor_arg(args: &[u64; 6], index: usize) -> u64 {
     u64::from(args[index] as u32)
 }
 
+/// An errno a caller must answer BEFORE any descriptor matching, or
+/// `None` to go on to match descriptors. Linux answers some shapes before
+/// it looks any descriptor up; answering a descriptor error instead would
+/// reveal whether a number the guest does not own is open. Today:
+/// `perf_event_open` with a flag outside the pinned Linux 7.1.3 set
+/// fails with EINVAL before the group or cgroup lookups
+/// (kernel/events/core.c), so that is the answer whenever descriptor
+/// protection is active, whether or not any argument names a reserved
+/// descriptor, and whether or not its pid argument (a process id without
+/// PERF_FLAG_PID_CGROUP, never a descriptor) happens to equal one. Scope,
+/// stated plainly: this rejects every flag outside the pinned 7.1.3 set,
+/// including a flag a newer kernel supports, whenever protection is
+/// active; supporting such a flag needs an explicit ABI/protection
+/// review first. Two edges of answering it ourselves: a guest seccomp
+/// filter that would have answered these calls, and a kernel built
+/// without CONFIG_PERF_EVENTS (which answers ENOSYS), no longer see
+/// them while protection is active; and Tool-side (non-guest) calls go
+/// through the same refusal. The descriptor refusal's own differences
+/// from Linux are named on [`names_descriptor`].
+pub fn refusal_errno_before_descriptor_match(number: i64, args: &[u64; 6]) -> Option<i64> {
+    if number == libc::SYS_perf_event_open && args[4] & !PERF_FLAGS_DEFINED_AT_LINUX_7_1_3 != 0 {
+        Some(i64::from(libc::EINVAL))
+    } else {
+        None
+    }
+}
+
 /// Whether syscall `number` with `args` operates on descriptor `fd` through
 /// one of its descriptor arguments: reads and writes, fcntl, ioctl, dup, mmap
-/// of a file, splice, sendfile, epoll_ctl and the other descriptor calls listed
-/// below. It does not cover the socket calls ([`socket_call_names_descriptor`]),
-/// `close`, `close_range` or epoll readiness ([`epoll_wait_result`]).
+/// of a file, splice, sendfile, epoll_ctl, perf_event_open's group leader and
+/// cgroup, and the other descriptor calls listed below. It does not cover the
+/// socket calls ([`socket_call_names_descriptor`]), `close`, `close_range` or
+/// epoll readiness ([`epoll_wait_result`]). Callers answer
+/// [`refusal_errno_before_descriptor_match`] FIRST: an errno Linux gives
+/// before any descriptor lookup (today, an undefined perf_event_open flag)
+/// is the answer even where this predicate also matches, and this
+/// predicate stays fail-closed by itself for callers that do not.
+/// Differences from Linux that the descriptor refusal itself keeps, named:
+/// for a reserved group_fd it answers EBADF where Linux would first have
+/// answered for the attribute or the caller (perf_copy_attr's EFAULT,
+/// E2BIG or EINVAL; exclude_kernel == 0 under a perf_event_paranoid that
+/// prohibits kernel profiling, without CAP_PERFMON, EACCES;
+/// attr.namespaces without CAP_PERFMON, EACCES; an invalid period or
+/// frequency, EINVAL; a full descriptor table, EMFILE).
 pub fn names_descriptor(number: i64, args: &[u64; 6], fd: u64) -> bool {
     let is = |index| descriptor_arg(args, index) == fd;
     match number {
@@ -75,7 +114,6 @@ pub fn names_descriptor(number: i64, args: &[u64; 6], fd: u64) -> bool {
         | libc::SYS_pwritev2
         | libc::SYS_vmsplice
         | libc::SYS_fcntl
-        | libc::SYS_ioctl
         | libc::SYS_dup
         // Operations that change, lock or describe the open file itself.
         | libc::SYS_ftruncate
@@ -115,6 +153,54 @@ pub fn names_descriptor(number: i64, args: &[u64; 6], fd: u64) -> bool {
         | libc::SYS_quotactl_fd
         | libc::SYS_landlock_add_rule
         | libc::SYS_landlock_restrict_self => is(0),
+        // ioctl acts on its descriptor, and two perf event commands name a
+        // second one by value in argument 2: PERF_EVENT_IOC_SET_OUTPUT, the
+        // event whose buffer takes this one's output (-1 for none, which no
+        // descriptor is), and PERF_EVENT_IOC_SET_BPF, a BPF program. Linux
+        // reads the command as 32 bits and the descriptor as an int. Limit
+        // (documented): Linux reads that argument as a descriptor only in
+        // perf_ioctl, when argument 0 is a perf event; on any other file
+        // the '$' command numbers go to that file's own handler, which
+        // typically answers ENOTTY without reading the argument, so this
+        // arm can answer EBADF where Linux would answer ENOTTY. A narrower
+        // check limited to these two request numbers with a protected
+        // argument could use known file-type information; this arm does
+        // not, and the difference stands until one is written.
+        libc::SYS_ioctl => {
+            is(0)
+                || (matches!(
+                    args[1] as u32,
+                    PERF_EVENT_IOC_SET_OUTPUT | PERF_EVENT_IOC_SET_BPF
+                ) && is(2))
+        }
+        // perf_event_open(attr, pid, cpu, group_fd, flags) looks up its group
+        // leader unless group_fd is -1, and under PERF_FLAG_PID_CGROUP its pid
+        // argument is a cgroup directory's descriptor. With only the flags
+        // Linux 7.1.3 defines, a cgroup event with no pid or no cpu fails with
+        // EINVAL before either lookup (kernel/events/core.c:13914-13915), so
+        // Linux answers that call, whatever group_fd names. A flag 7.1.3 does
+        // not define fails there with EINVAL FIRST (:13863-13864), before any
+        // descriptor lookup: callers answer that EINVAL first through
+        // `refusal_errno_before_descriptor_match`; this predicate still
+        // matches a reserved group or cgroup number (never a pid without
+        // PID_CGROUP), fail-closed for callers that do not.
+        libc::SYS_perf_event_open => {
+            let flags = args[4];
+            let cgroup = flags & PERF_FLAG_PID_CGROUP != 0;
+            let minus_one = |index: usize| args[index] as u32 == u32::MAX;
+            if flags & !PERF_FLAGS_DEFINED_AT_LINUX_7_1_3 != 0 {
+                // Fail-closed by itself as well: callers answer
+                // `refusal_errno_before_descriptor_match` first (EINVAL,
+                // Linux's answer), but a caller that only matches
+                // descriptors still refuses a reserved group or cgroup
+                // number here, never a pid without PID_CGROUP.
+                (!minus_one(3) && is(3)) || (cgroup && is(1))
+            } else if cgroup && (minus_one(1) || minus_one(2)) {
+                false
+            } else {
+                (!minus_one(3) && is(3)) || (cgroup && is(1))
+            }
+        }
         libc::SYS_sendfile => is(0) || is(1),
         libc::SYS_epoll_ctl => is(0) || is(2),
         // waitid(P_PIDFD, fd, ...).
@@ -162,6 +248,19 @@ pub fn names_descriptor(number: i64, args: &[u64; 6], fd: u64) -> bool {
 const FSPICK_EMPTY_PATH: u64 = 0x8;
 const MOVE_MOUNT_F_EMPTY_PATH: u64 = 0x4;
 const MOVE_MOUNT_T_EMPTY_PATH: u64 = 0x40;
+/// `PERF_EVENT_IOC_SET_OUTPUT`, `_IO('$', 5)`.
+const PERF_EVENT_IOC_SET_OUTPUT: u32 = 0x2405;
+/// `PERF_EVENT_IOC_SET_BPF`, `_IOW('$', 8, __u32)`.
+const PERF_EVENT_IOC_SET_BPF: u32 = 0x4004_2408;
+/// `PERF_FLAG_PID_CGROUP`.
+const PERF_FLAG_PID_CGROUP: u64 = 1 << 2;
+/// The `perf_event_open` flags Linux 7.1.3 defines, its `PERF_FLAG_ALL`
+/// (kernel/events/core.c:427; include/uapi/linux/perf_event.h:1314-1317):
+/// `FD_NO_GROUP`, `FD_OUTPUT`, `PID_CGROUP` and `FD_CLOEXEC`. A later kernel
+/// that defines another flag, or that drops the cgroup precondition the rule
+/// leaves to Linux (kernel/events/core.c:13914-13915), needs this list, and
+/// the rule, reviewed.
+const PERF_FLAGS_DEFINED_AT_LINUX_7_1_3: u64 = 0xf;
 
 /// Whether `*at` flags `flags` hold `AT_EMPTY_PATH`.
 fn empty_path(flags: u64) -> bool {
@@ -500,6 +599,165 @@ mod tests {
         let mut huge = control_data(&[(libc::SOL_SOCKET, libc::SCM_RIGHTS, &[1025])]);
         huge[..8].copy_from_slice(&u64::MAX.to_ne_bytes());
         assert_eq!(scm_rights_hide_reserved(&mut huge, &[1025]), 0);
+    }
+
+    #[test]
+    fn a_perf_event_names_its_group_leader_and_cgroup() {
+        let open = libc::SYS_perf_event_open;
+        let none = u64::from(u32::MAX);
+        let cgroup = PERF_FLAG_PID_CGROUP;
+        let defined = PERF_FLAGS_DEFINED_AT_LINUX_7_1_3;
+        // perf_event_open(attr, pid 0, cpu -1, group_fd 7, flags).
+        assert!(names_descriptor(open, &[0, 0, none, 7, 0, 0], 7));
+        // Every defined flag but PID_CGROUP keeps the leader named;
+        // PERF_FLAG_FD_OUTPUT sends the new event's output to the leader's
+        // buffer. All four, in a cgroup shape Linux accepts (pid a cgroup
+        // directory's descriptor, cpu 0), name it too.
+        assert!(names_descriptor(
+            open,
+            &[0, 0, none, 7, defined & !cgroup, 0],
+            7
+        ));
+        assert!(names_descriptor(open, &[0, 5, 0, 7, defined, 0], 7));
+        // Linux reads group_fd as an int.
+        assert!(names_descriptor(open, &[0, 0, none, 7 | 1 << 32, 0, 0], 7));
+        // No group: not named.
+        assert!(!names_descriptor(open, &[0, 0, none, none, 0, 0], 7));
+        assert!(!names_descriptor(open, &[0, 0, none, u64::MAX, 0, 0], 7));
+        // Under PERF_FLAG_PID_CGROUP the pid argument is a cgroup directory.
+        assert!(names_descriptor(open, &[0, 7, 0, none, cgroup, 0], 7));
+        assert!(names_descriptor(
+            open,
+            &[0, 7 | 1 << 32, 0, none, cgroup, 0],
+            7
+        ));
+        // Without the flag it is a pid.
+        assert!(!names_descriptor(open, &[0, 7, 0, none, 0, 0], 7));
+        // The attr pointer and the cpu are never descriptors.
+        assert!(!names_descriptor(open, &[7, 0, 7, none, 0, 0], 7));
+    }
+
+    /// A cgroup event with no pid or no cpu fails with EINVAL before Linux
+    /// looks up either descriptor (kernel/events/core.c:13914-13915), so it is
+    /// left to Linux even when group_fd or the cgroup names a reserved number.
+    #[test]
+    fn a_cgroup_event_linux_refuses_first_is_left_to_linux() {
+        let open = libc::SYS_perf_event_open;
+        let none = u64::from(u32::MAX);
+        let cgroup = PERF_FLAG_PID_CGROUP;
+        // Both register spellings of int -1.
+        for minus_one in [none, u64::MAX] {
+            // No cpu, with a reserved group leader (pid 0 or a cgroup).
+            assert!(!names_descriptor(open, &[0, 0, minus_one, 7, cgroup, 0], 7));
+            assert!(!names_descriptor(open, &[0, 5, minus_one, 7, cgroup, 0], 7));
+            // No pid, with a reserved group leader.
+            assert!(!names_descriptor(open, &[0, minus_one, 0, 7, cgroup, 0], 7));
+            // No cpu, with the cgroup itself reserved, with and without a leader.
+            assert!(!names_descriptor(
+                open,
+                &[0, 7, minus_one, none, cgroup, 0],
+                7
+            ));
+            assert!(!names_descriptor(open, &[0, 7, minus_one, 7, cgroup, 0], 7));
+            // Every other defined flag too.
+            let all = PERF_FLAGS_DEFINED_AT_LINUX_7_1_3;
+            assert!(!names_descriptor(open, &[0, 0, minus_one, 7, all, 0], 7));
+        }
+        // cpu is -1 here, so the carve-out above answers before group_fd
+        // is read; this asserts only that shape. (High register bits on
+        // group_fd itself are witnessed in the group-leader cases above.)
+        assert!(!names_descriptor(
+            open,
+            &[0, 0, none, 7 | 1 << 32, cgroup, 0],
+            7
+        ));
+    }
+
+    /// A flag Linux 7.1.3 does not define fails there with EINVAL before
+    /// either lookup. So with one, the wired answer is EINVAL whether or
+    /// not a number is reserved, and pid without PID_CGROUP (a process
+    /// id, never a descriptor) refuses nothing. The predicate also stays
+    /// fail-closed by itself for a reserved group or cgroup number, for
+    /// any caller that does not take the early errno first.
+    /// This is a UNIT regression for that ordering (it calls only the
+    /// helper and the predicate, with no attribute object and no kernel
+    /// call); it is not a native Linux comparison. The native comparison
+    /// lives in protect.rs's
+    /// an_undefined_perf_flag_is_answered_einval_before_matching, which
+    /// issues the same argument sets natively with a valid attribute.
+    #[test]
+    fn an_undefined_perf_flag_answers_einval_before_any_descriptor() {
+        let open = libc::SYS_perf_event_open;
+        let none = u64::from(u32::MAX);
+        let cgroup = PERF_FLAG_PID_CGROUP;
+        for flag in [1_u64 << 4, 1 << 31, 1 << 32, 1 << 63] {
+            assert_eq!(flag & PERF_FLAGS_DEFINED_AT_LINUX_7_1_3, 0);
+            // (args, names the reserved descriptor 7 through group/cgroup)
+            for (args, names_reserved) in [
+                ([0, 0, none, 7, flag, 0], true),
+                ([0, 0, none, 7 | 1 << 32, flag | 0xb, 0], true),
+                ([0, 0, none, 7, flag | cgroup, 0], true),
+                ([0, 7, none, none, flag | cgroup, 0], true),
+                ([0, 7, 0, none, flag | cgroup, 0], true),
+                // The pid argument without PID_CGROUP: a process id.
+                ([0, 7, 0, none, flag, 0], false),
+                // Nothing reserved named.
+                ([0, 0, none, none, flag, 0], false),
+                ([0, 8, 0, 9, flag | cgroup, 0], false),
+            ] {
+                assert_eq!(
+                    refusal_errno_before_descriptor_match(open, &args),
+                    Some(i64::from(libc::EINVAL))
+                );
+                assert_eq!(names_descriptor(open, &args, 7), names_reserved);
+            }
+        }
+        // With only defined flags there is no early errno, and matching
+        // proceeds exactly as before.
+        assert_eq!(
+            refusal_errno_before_descriptor_match(open, &[0, 0, none, 7, 0xb, 0]),
+            None
+        );
+        assert!(names_descriptor(open, &[0, 0, none, 7, 0xb, 0], 7));
+    }
+
+    #[test]
+    fn perf_set_output_and_set_bpf_name_their_argument() {
+        let ioctl = libc::SYS_ioctl;
+        let set_output = u64::from(PERF_EVENT_IOC_SET_OUTPUT);
+        let set_bpf = u64::from(PERF_EVENT_IOC_SET_BPF);
+        // The event itself, under any command.
+        assert!(names_descriptor(ioctl, &[7, 0x2401, 0, 0, 0, 0], 7));
+        // SET_OUTPUT and SET_BPF name their argument; Linux reads the command
+        // as 32 bits and the descriptor as an int.
+        assert!(names_descriptor(ioctl, &[3, set_output, 7, 0, 0, 0], 7));
+        assert!(names_descriptor(ioctl, &[3, set_bpf, 7, 0, 0, 0], 7));
+        assert!(names_descriptor(
+            ioctl,
+            &[3, set_output | 1 << 32, 7 | 1 << 32, 0, 0, 0],
+            7
+        ));
+        // SET_OUTPUT with -1 clears the redirect and names nothing.
+        assert!(!names_descriptor(
+            ioctl,
+            &[3, set_output, u64::MAX, 0, 0, 0],
+            7
+        ));
+        // Other perf commands' argument is a flag, a value or a pointer:
+        // ENABLE, DISABLE, RESET, PERIOD, ID and PAUSE_OUTPUT.
+        for command in [
+            0x2400u64,
+            0x2401,
+            0x2403,
+            0x4008_2404,
+            0x8008_2407,
+            0x4004_2409,
+        ] {
+            assert!(
+                !names_descriptor(ioctl, &[3, command, 7, 0, 0, 0], 7),
+                "{command:#x}"
+            );
+        }
     }
 
     #[test]

@@ -2221,8 +2221,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-syscalls/src/reserved_fds.rs",
-        26923,
-        "4de43d7e4b4883226c02ade760f43d29cbb155f5b7d5dd076845f6b6a16cc7cf",
+        40274,
+        "d4c6079f30dc733e19f7e6ef2ed8fd961ac368aabf84b14e759b86821e5b994a",
     ),
     (
         "reverie-liteinst/Cargo.toml",
@@ -45106,6 +45106,11 @@ mod tests {
             162562,
             "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
         ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            40274,
+            "d4c6079f30dc733e19f7e6ef2ed8fd961ac368aabf84b14e759b86821e5b994a",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45259,6 +45264,10 @@ mod tests {
         (
             171,
             "0cc831d21d01523cd8f3137fb182c941609bd8ec830f4c51bcd64ea5383d0cd9",
+        ),
+        (
+            172,
+            "ed70ce2bb7efe9e1c2d83b4c4a57085966cb123b4cdb82aa66ad502267019a73",
         ),
     ];
 
@@ -47744,6 +47753,11 @@ mod tests {
                 "reverie-inguest/src/launcher/mod.rs",
                 162574,
                 "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
+            ),
+            (
+                "reverie-syscalls/src/reserved_fds.rs",
+                26923,
+                "4de43d7e4b4883226c02ade760f43d29cbb155f5b7d5dd076845f6b6a16cc7cf",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
