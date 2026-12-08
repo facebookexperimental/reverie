@@ -9,9 +9,11 @@
 //! inferred from these snapshots. The outer runner supplies the CPU box.
 
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,6 +22,7 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use reverie::Errno;
 use reverie::Error;
 use reverie::ExecutionBoundary;
 use reverie::ExecutionBoundaryKind;
@@ -66,14 +69,28 @@ enum Case {
     PeerFinishes,
     NativeClosed,
     NativeOpen,
+    RootReleasesPeer,
+    ChildReleasesPeer,
+    InstalledEffectSibling,
+    VforkRetained,
 }
 
 impl Case {
     fn has_child(self) -> bool {
         matches!(
             self,
-            Self::Multiple | Self::UnheldSibling | Self::PeerFinishes
+            Self::Multiple
+                | Self::UnheldSibling
+                | Self::PeerFinishes
+                | Self::RootReleasesPeer
+                | Self::ChildReleasesPeer
+                | Self::InstalledEffectSibling
+                | Self::VforkRetained
         )
+    }
+
+    fn releases_peer(self) -> bool {
+        matches!(self, Self::RootReleasesPeer | Self::ChildReleasesPeer)
     }
 }
 
@@ -81,6 +98,7 @@ impl Case {
 struct Config {
     case: Case,
     words: usize,
+    exec_image: Option<PathBuf>,
 }
 
 struct Words(usize);
@@ -98,7 +116,7 @@ impl Words {
             )
         };
         assert_ne!(address, libc::MAP_FAILED);
-        for index in 0..2 {
+        for index in 0..3 {
             unsafe {
                 address
                     .cast::<AtomicUsize>()
@@ -121,7 +139,7 @@ impl Drop for Words {
 }
 
 fn word(address: usize, index: usize) -> &'static AtomicUsize {
-    assert!(index < 2);
+    assert!(index < 3);
     // The host retains this mapping until confirmed completion of every child.
     unsafe { &*(address as *const AtomicUsize).add(index) }
 }
@@ -184,6 +202,69 @@ impl Drop for MappedFile {
     }
 }
 
+struct VforkImage {
+    path: PathBuf,
+    cleanup_confirmed: bool,
+}
+
+impl VforkImage {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "reverie-snapshot-vfork-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // The same single-segment ELF layout used by clock_origin_tests. The
+        // replacement image's first syscall installs its observer; no loader,
+        // shell startup, native injection or lifecycle permission is needed.
+        let code = [
+            0xb8, 39, 0, 0, 0, 0x0f, 0x05, // mov eax, getpid; syscall
+            0xb8, 60, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05, // exit(0), never reached
+        ];
+        let size = 0x1000 + code.len();
+        let mut elf = vec![0u8; size];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x401000u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+        elf[88..96].copy_from_slice(&0x400000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&(size as u64).to_le_bytes());
+        elf[104..112].copy_from_slice(&(size as u64).to_le_bytes());
+        elf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[0x1000..].copy_from_slice(&code);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &elf).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        drop(file);
+        Self {
+            path,
+            cleanup_confirmed: false,
+        }
+    }
+}
+
+impl Drop for VforkImage {
+    fn drop(&mut self) {
+        if self.cleanup_confirmed {
+            std::fs::remove_file(&self.path).unwrap();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BoundarySeen {
     tid: Pid,
@@ -202,6 +283,10 @@ struct Evidence {
     unheld_child: AtomicBool,
     snapshot_held: AtomicBool,
     peer_returned: AtomicBool,
+    capture_released: AtomicBool,
+    installed_effect: AtomicBool,
+    execed_child: AtomicI32,
+    later_boundaries: Mutex<Vec<BoundarySeen>>,
     dropped_callbacks: AtomicUsize,
     finished: AtomicBool,
     changed: Notify,
@@ -237,6 +322,11 @@ impl GlobalTool for Global {
 struct SnapshotTool(Config);
 
 struct Observer {
+    config: Config,
+    root: bool,
+}
+
+struct ContinuationObserver {
     config: Config,
     root: bool,
 }
@@ -358,7 +448,10 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
             return Ok(());
         }
 
-        if matches!(self.config.case, Case::Multiple | Case::PeerFinishes) {
+        if matches!(
+            self.config.case,
+            Case::Multiple | Case::PeerFinishes | Case::VforkRetained
+        ) {
             wait_for(evidence, || evidence.boundaries.lock().unwrap().len() == 2).await;
         } else if self.config.case == Case::UnheldSibling {
             wait_for(evidence, || evidence.unheld_child.load(Ordering::SeqCst)).await;
@@ -379,7 +472,31 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
             );
         }
 
-        if matches!(self.config.case, Case::UnheldSibling | Case::NativeOpen) {
+        if self.config.case == Case::VforkRetained {
+            // The parent has returned from a genuine CLONE_VFORK, and the
+            // same child reached the Tool's actual successful-exec callback.
+            // Both are now held at their independently installed observers.
+            let child = evidence.execed_child.load(Ordering::SeqCst);
+            assert!(child > 0);
+            assert_eq!(
+                word(self.config.words, 2).load(Ordering::SeqCst),
+                child as usize
+            );
+            let rows = evidence.boundaries.lock().unwrap();
+            assert_eq!(
+                rows.iter().filter(|row| row.tid.as_raw() == child).count(),
+                1
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.tid == boundary.tid()).count(),
+                1
+            );
+        }
+
+        if matches!(
+            self.config.case,
+            Case::UnheldSibling | Case::NativeOpen | Case::VforkRetained
+        ) {
             let expected = if self.config.case == Case::NativeOpen {
                 NATIVE_UNSETTLED
             } else {
@@ -459,9 +576,123 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
                 snapshot.check_current().unwrap();
                 unreachable!("peer release did not cancel captured callback");
             }
-            Case::UnheldSibling | Case::NativeOpen => unreachable!(),
+            Case::UnheldSibling
+            | Case::NativeOpen
+            | Case::RootReleasesPeer
+            | Case::ChildReleasesPeer
+            | Case::InstalledEffectSibling
+            | Case::VforkRetained => unreachable!(),
         }
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecutionBoundaryObserver<Global, usize> for ContinuationObserver {
+    async fn observe(
+        &self,
+        global: &Global,
+        state: &usize,
+        boundary: &dyn ExecutionBoundary,
+    ) -> Result<(), Error> {
+        let evidence = &global.0;
+        assert_eq!(*state, 1);
+        assert_eq!(
+            self.root,
+            boundary.tid().as_raw() == evidence.root.load(Ordering::SeqCst)
+        );
+        boundary.check_current().unwrap();
+        let observed = BoundarySeen {
+            tid: boundary.tid(),
+            pid: boundary.pid(),
+            sequence: boundary.sequence(),
+            kind: boundary.kind(),
+            ticks: boundary.clock_ticks(),
+        };
+        let initiator = self.root != (self.config.case == Case::ChildReleasesPeer);
+        if boundary.kind() == ExecutionBoundaryKind::ArrivedAtSyscall {
+            assert!(!initiator);
+            {
+                let ready = evidence.boundaries.lock().unwrap();
+                let previous = ready.iter().find(|row| row.tid == boundary.tid()).unwrap();
+                assert!(boundary.sequence() > previous.sequence);
+            }
+            {
+                let mut later = evidence.later_boundaries.lock().unwrap();
+                assert!(later.is_empty(), "unexpected extra syscall arrival");
+                later.push(observed);
+            }
+            if self.config.case == Case::InstalledEffectSibling {
+                // The real Arrived callback returns normally. The syscall
+                // handler below then parks while custody is in Effect.
+                assert!(!self.root);
+                return Ok(());
+            }
+            assert!(self.config.case.releases_peer());
+            assert!(evidence.capture_released.load(Ordering::SeqCst));
+            assert!(evidence.peer_returned.load(Ordering::SeqCst));
+            assert_eq!(
+                word(self.config.words, usize::from(!self.root)).load(Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                word(self.config.words, usize::from(self.root)).load(Ordering::SeqCst),
+                0
+            );
+            // End on the actual next syscall entry, while the initiator's
+            // original callback is still pending. No exit/SIGCHLD route runs.
+            return Err(anyhow::anyhow!(FINISHED).into());
+        }
+        assert_eq!(boundary.kind(), ExecutionBoundaryKind::ReadyAfterSyscall);
+        {
+            let mut rows = evidence.boundaries.lock().unwrap();
+            assert!(rows.len() < 2, "snapshot fixture boundary budget exhausted");
+            assert!(!rows.iter().any(|row| row.tid == boundary.tid()));
+            rows.push(observed);
+        }
+        evidence.changed.notify_waiters();
+
+        if self.config.case == Case::InstalledEffectSibling {
+            if !self.root {
+                return Ok(());
+            }
+            wait_for(evidence, || {
+                evidence.installed_effect.load(Ordering::SeqCst)
+            })
+            .await;
+            let refused = match boundary.capture_retained_tasks() {
+                Ok(snapshot) => {
+                    snapshot.release().unwrap();
+                    panic!("capture accepted an installed owner outside its callback");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(refused.to_string(), MEMBER_NOT_HELD);
+            evidence.refusals.lock().unwrap().push(refused.to_string());
+            return Err(refused.into());
+        }
+
+        assert!(self.config.case.releases_peer());
+        if !initiator {
+            evidence.peer_release.notified().await;
+            assert!(evidence.capture_released.load(Ordering::SeqCst));
+            evidence.peer_returned.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        wait_for(evidence, || evidence.boundaries.lock().unwrap().len() == 2).await;
+        let snapshot = boundary.capture_retained_tasks().unwrap();
+        inspect(snapshot.as_ref(), evidence, 2);
+        assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+        assert_eq!(word(self.config.words, 1).load(Ordering::SeqCst), 0);
+        snapshot.release().unwrap();
+        // Explicit release removes the capture's restriction; it does not
+        // finish either original callback or lend the initiator's grant.
+        boundary.check_current().unwrap();
+        evidence.capture_released.store(true, Ordering::SeqCst);
+        evidence.peer_release.notify_one();
+        let _pending = PendingCallback(evidence.clone());
+        std::future::pending::<()>().await;
+        unreachable!("initiator resumed before the peer's syscall sentinel");
     }
 }
 
@@ -478,6 +709,24 @@ impl Tool for SnapshotTool {
         [Sysno::getpid, Sysno::getppid].into_iter().collect()
     }
 
+    async fn handle_post_exec<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Errno> {
+        assert_eq!(self.0.case, Case::VforkRetained);
+        assert!(!guest.is_root_process());
+        assert_eq!(*guest.thread_state(), 0);
+        assert_eq!(guest.regs().await.rip, 0x401000);
+        let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
+        assert_eq!(
+            evidence.execed_child.compare_exchange(
+                0,
+                guest.tid().as_raw(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ),
+            Ok(0)
+        );
+        Ok(())
+    }
+
     async fn handle_syscall_event<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -486,6 +735,19 @@ impl Tool for SnapshotTool {
         let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
         if call.number() == Sysno::getppid {
             assert!(!guest.is_root_process());
+            if self.0.case == Case::InstalledEffectSibling {
+                assert_eq!(*guest.thread_state(), 1);
+                {
+                    let later = evidence.later_boundaries.lock().unwrap();
+                    assert_eq!(later.len(), 1);
+                    assert_eq!(later[0].tid, guest.tid());
+                    assert_eq!(later[0].kind, ExecutionBoundaryKind::ArrivedAtSyscall);
+                }
+                evidence.installed_effect.store(true, Ordering::SeqCst);
+                evidence.changed.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!("installed Effect sibling resumed without a result");
+            }
             assert_eq!(self.0.case, Case::UnheldSibling);
             evidence.unheld_child.store(true, Ordering::SeqCst);
             evidence.changed.notify_waiters();
@@ -494,6 +756,12 @@ impl Tool for SnapshotTool {
         }
         assert_eq!(call.number(), Sysno::getpid);
         assert_eq!(*guest.thread_state(), 0);
+        if self.0.case == Case::VforkRetained && !guest.is_root_process() {
+            assert_eq!(
+                evidence.execed_child.load(Ordering::SeqCst),
+                guest.tid().as_raw()
+            );
+        }
         *guest.thread_state_mut() = 1;
         if matches!(self.0.case, Case::NativeClosed | Case::NativeOpen) {
             let operation = NativeOperation::new(Arc::new(ObserverlessOperation(
@@ -515,18 +783,47 @@ impl Tool for SnapshotTool {
             // Dropping the original handle is deliberately not close(). The
             // NativeOpen case leaves real backend-retained ownership pending.
         }
-        let observer = Observer {
-            config: self.0.clone(),
-            root: guest.is_root_process(),
-        };
-        guest.install_execution_observer(Arc::new(observer))?;
+        if self.0.case.releases_peer() || self.0.case == Case::InstalledEffectSibling {
+            guest.install_execution_observer(Arc::new(ContinuationObserver {
+                config: self.0.clone(),
+                root: guest.is_root_process(),
+            }))?;
+        } else {
+            let observer = Observer {
+                config: self.0.clone(),
+                root: guest.is_root_process(),
+            };
+            guest.install_execution_observer(Arc::new(observer))?;
+        }
         Ok(701)
     }
 }
 
 fn guest(config: Config) {
     unsafe {
-        if config.case.has_child() {
+        if config.case == Case::VforkRetained {
+            let image =
+                CString::new(config.exec_image.as_ref().unwrap().as_os_str().as_bytes()).unwrap();
+            let arguments = [image.as_ptr(), std::ptr::null()];
+            let environment = [std::ptr::null()];
+            // No CLONE_VM: the child uses its copied Rust stack only to exec.
+            // The kernel still blocks the parent until that genuine exec/exit.
+            // Both operations precede any observer installation.
+            let child = libc::syscall(
+                libc::SYS_clone,
+                libc::CLONE_VFORK | libc::SIGCHLD,
+                0,
+                0,
+                0,
+                0,
+            );
+            assert!(child >= 0);
+            if child == 0 {
+                libc::execve(image.as_ptr(), arguments.as_ptr(), environment.as_ptr());
+                libc::_exit(127);
+            }
+            word(config.words, 2).store(child as usize, Ordering::SeqCst);
+        } else if config.case.has_child() {
             // No observer is installed yet. Both real processes must reach
             // their own supported callback before any snapshot can succeed.
             let child = libc::fork();
@@ -536,8 +833,12 @@ fn guest(config: Config) {
                     assert_eq!(libc::syscall(libc::SYS_getppid), 702);
                 }
                 assert_eq!(libc::syscall(libc::SYS_getpid), 701);
+                if config.case == Case::InstalledEffectSibling {
+                    // No progress marker is written before the handler parks.
+                    libc::syscall(libc::SYS_getppid);
+                }
                 word(config.words, 1).store(1, Ordering::SeqCst);
-                if config.case == Case::PeerFinishes {
+                if config.case == Case::PeerFinishes || config.case.releases_peer() {
                     // If a deliberate missing-pin/guard mutant lets this task
                     // escape, reach another intercepted boundary immediately
                     // instead of leaving the root waiting for a wall timeout.
@@ -548,6 +849,9 @@ fn guest(config: Config) {
         }
         assert_eq!(libc::syscall(libc::SYS_getpid), 701);
         word(config.words, 0).store(1, Ordering::SeqCst);
+        if config.case.releases_peer() {
+            libc::syscall(libc::SYS_getppid);
+        }
         libc::_exit(0);
     }
 }
@@ -561,6 +865,7 @@ fn run(
 ) {
     let words = Words::new();
     let mut file = (case == Case::RenamedFile).then(MappedFile::new);
+    let mut exec_image = (case == Case::VforkRetained).then(VforkImage::new);
     let evidence = Arc::new(Evidence {
         rename: file
             .as_ref()
@@ -571,6 +876,7 @@ fn run(
     let config = Config {
         case,
         words: words.0,
+        exec_image: exec_image.as_ref().map(|image| image.path.clone()),
     };
     let completed = crate::testing::run_tokio_test(async {
         let copied = config.clone();
@@ -615,6 +921,9 @@ fn run(
     });
     if let Some(file) = &mut file {
         file.cleanup_confirmed = true;
+    }
+    if let Some(image) = &mut exec_image {
+        image.cleanup_confirmed = true;
     }
     (words, evidence, completed)
 }
@@ -739,4 +1048,77 @@ fn a_returned_but_open_observerless_native_operation_refuses_capture() {
             .unwrap()
             .effects_complete()
     );
+}
+
+fn assert_peer_continues_after_release(case: Case, peer_word: usize) {
+    let (words, evidence, completed) = run(case);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert!(evidence.capture_released.load(Ordering::SeqCst));
+    assert!(evidence.peer_returned.load(Ordering::SeqCst));
+    assert_eq!(words.read(peer_word), 1);
+    assert_eq!(words.read(1 - peer_word), 0);
+    assert_eq!(evidence.captures.lock().unwrap().len(), 1);
+    assert_eq!(evidence.boundaries.lock().unwrap().len(), 2);
+    let later = evidence.later_boundaries.lock().unwrap();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].kind, ExecutionBoundaryKind::ArrivedAtSyscall);
+    assert_eq!(
+        later[0].tid.as_raw() == evidence.root.load(Ordering::SeqCst),
+        peer_word == 0
+    );
+    assert_eq!(evidence.dropped_callbacks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn root_capture_release_allows_the_childs_next_syscall() {
+    assert_peer_continues_after_release(Case::RootReleasesPeer, 1);
+}
+
+#[test]
+fn child_capture_release_allows_the_roots_next_syscall() {
+    assert_peer_continues_after_release(Case::ChildReleasesPeer, 0);
+}
+
+#[test]
+fn an_installed_sibling_outside_its_callback_is_not_capturable() {
+    let evidence = assert_failure(Case::InstalledEffectSibling, MEMBER_NOT_HELD);
+    assert!(evidence.installed_effect.load(Ordering::SeqCst));
+    assert_eq!(evidence.boundaries.lock().unwrap().len(), 2);
+    assert_eq!(evidence.later_boundaries.lock().unwrap().len(), 1);
+    assert_eq!(
+        evidence.refusals.lock().unwrap().as_slice(),
+        [MEMBER_NOT_HELD]
+    );
+    assert!(evidence.captures.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_execed_vfork_child_remains_in_the_retained_inventory() {
+    let (words, evidence, completed) = run(Case::VforkRetained);
+    let error = completed.result.unwrap_err();
+    assert_eq!(error.primary().to_string(), MEMBER_NOT_HELD, "{error:#?}");
+    assert_eq!(words.read(0), 0);
+    // exec replaced the child's inherited mapping. Its real held Ready
+    // receipt, rather than this unused child word, witnesses its custody.
+    assert_eq!(words.read(1), 0);
+    let child = evidence.execed_child.load(Ordering::SeqCst);
+    assert!(child > 0);
+    assert_eq!(words.read(2), child as usize);
+    let rows = evidence.boundaries.lock().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().filter(|row| row.tid.as_raw() == child).count(),
+        1
+    );
+    assert_eq!(evidence.dropped_callbacks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        evidence.refusals.lock().unwrap().as_slice(),
+        [MEMBER_NOT_HELD]
+    );
+    assert!(evidence.captures.lock().unwrap().is_empty());
 }

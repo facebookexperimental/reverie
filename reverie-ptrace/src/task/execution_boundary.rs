@@ -138,9 +138,6 @@ impl ExecutionCustody {
     ) -> Result<(), TraceError> {
         let result = (|| {
             let mut state = self.state.lock().unwrap();
-            if state.snapshot.is_some() {
-                return Err(Refusal::SnapshotStillHeld);
-            }
             if state.phase != Phase::Authorized {
                 return Err(Refusal::UnclassifiedContinuation("ptrace request"));
             }
@@ -188,9 +185,6 @@ impl ExecutionCustody {
     fn permit_skip(&self, task: &Stopped) -> Result<(), TraceError> {
         let result = (|| {
             let mut state = self.state.lock().unwrap();
-            if state.snapshot.is_some() {
-                return Err(Refusal::SnapshotStillHeld);
-            }
             if !matches!(state.phase, Phase::Effect | Phase::Installed) || state.grant.is_some() {
                 return Err(Refusal::WrongPhase);
             }
@@ -303,6 +297,8 @@ impl Callback {
     fn finish(&mut self) -> Result<(), Refusal> {
         self.receipt.check_current()?;
         let mut state = self.receipt.custody.state.lock().unwrap();
+        // Capture pins only Observing. This is its sole transition toward a
+        // continuation; refusal and terminal recovery instead end permission.
         if state.snapshot.is_some() {
             return Err(Refusal::SnapshotStillHeld);
         }

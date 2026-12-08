@@ -75,18 +75,29 @@ pub trait ExecutionBoundary: Send + Sync {
     ///
     /// This covers retained backend owners only. Untraced children, imported
     /// asynchronous work, external writers and raw Tool capabilities remain
-    /// unproved. In particular, this is not a complete physical-run census or
-    /// permission to execute tasks concurrently. Maps may still change through
-    /// those unproved routes, or through a fatal kernel transition.
+    /// unproved. It does not establish that every task executing on the Tool's
+    /// behalf belongs to this inventory, or grant concurrent execution. Maps
+    /// may still change through those routes or a fatal kernel transition.
     ///
     /// While the snapshot exists, another member cannot complete its callback
-    /// or obtain a continuation. Explicit release removes only that additional
-    /// restriction; each original callback still owns its local stop. Dropping
-    /// a snapshot without release fails the run and retains terminal recovery.
+    /// or obtain a continuation: trying to finish a pinned callback fails the
+    /// run. Explicit release removes only that additional restriction; each
+    /// original callback still owns its local stop. Dropping a snapshot without
+    /// release fails the run and retains terminal recovery.
     /// Failure after reserving a collection also fails the run, including a
     /// partial capture; it is not permission to retry or release captured peers.
     /// Unsupported capture or an already-held collection can refuse before
     /// making a new reservation.
+    ///
+    /// There is currently no nonfatal readiness query. Even a transient owner
+    /// that has not reached its held callback can make a reserved capture fail
+    /// the run before any pin is installed. Tools requiring reproducible run
+    /// outcomes must not use capture to poll readiness: an authenticated
+    /// all-held barrier or a nonfatal readiness mechanism is still required.
+    ///
+    /// Capture failure, release failure and abandonment can synchronously call
+    /// [`crate::GlobalTool::report_backend_failure`]. Do not hold a lock that
+    /// this callback may acquire when capturing, releasing or dropping a capture.
     fn capture_retained_tasks(
         &self,
     ) -> Result<Box<dyn RetainedTaskSnapshot + '_>, ExecutionBoundaryRefusal> {
@@ -119,16 +130,26 @@ pub struct RetainedTaskFacts {
 /// identity or scheduling priority. Two collections get distinct identities
 /// even if no task ran between them. Neither the sequence nor copied facts can
 /// reconstruct or restamp the physical custody.
+///
+/// Dropping without release fails the run and may synchronously invoke
+/// [`crate::GlobalTool::report_backend_failure`]. No lock needed by that callback
+/// may be held when this value is dropped, including during error unwinding.
 pub trait RetainedTaskSnapshot: Send + Sync {
     /// Checked, monotonically increasing collection identity within this run.
     fn sequence(&self) -> u64;
-    /// Every retained task, in backend inventory order, not scheduling order.
+    /// Every retained task, in host-dependent backend inventory order. Physical
+    /// IDs and map identities also depend on the host. A Tool requiring
+    /// reproducible decisions must translate those facts and canonicalize by
+    /// its own stable identities before any guest-visible use; sorting by a
+    /// physical TID does not make the order reproducible.
     fn members(&self) -> &[RetainedTaskFacts];
     /// Recheck membership, held callbacks and their original stopped generations.
     /// This does not rule out a later fatal transition or an external writer.
     fn check_current(&self) -> Result<(), ExecutionBoundaryRefusal>;
     /// Consume this capture, retaining every member's original local stop.
     /// No callback completes and no task resumes as a result of this operation.
+    /// Failure fails the run and can synchronously invoke
+    /// [`crate::GlobalTool::report_backend_failure`]; hold no lock it may acquire.
     fn release(self: Box<Self>) -> Result<(), ExecutionBoundaryRefusal>;
 }
 
