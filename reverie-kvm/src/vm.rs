@@ -14646,7 +14646,9 @@ mod tests {
                 .build()
                 .user_data(request_id);
                 clear_tid_diagnostic::arm();
-                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                // A bound only on a hang: the wake below completes the wait
+                // at once, and a loaded host may take seconds to get there.
+                let wait_deadline = Instant::now() + Duration::from_secs(120);
                 // SAFETY: both address leases outlive the ring. PARK is initialized
                 // and unchanged while submitted; wake/cancel later uses its key.
                 unsafe { ring.submission().push(&request).unwrap() };
@@ -14721,14 +14723,14 @@ mod tests {
                 }
                 let remaining = wait_deadline
                     .checked_duration_since(Instant::now())
-                    .expect("clear-TID wake exceeded the unchanged five-second deadline");
+                    .expect("clear-TID wake exceeded the unchanged 120-second bound");
                 let timeout = types::Timespec::from(remaining);
                 let args = types::SubmitArgs::new().timespec(&timeout);
                 let completion_wait = ring.submitter().submit_with_args(1, &args);
                 assert_eq!(
                     completion_wait.as_ref().ok(),
                     Some(&0),
-                    "expected completion within the single five-second deadline; \
+                    "expected completion within the single 120-second bound; \
                      registered_worker={registered_worker} policy={policy} \
                      completion_wait={completion_wait:?} wake={wake:?}"
                 );

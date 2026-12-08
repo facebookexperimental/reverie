@@ -3417,6 +3417,20 @@ fn a_failed_send_of_an_epoll_leaves_no_right_in_flight() {
         0
     );
     let (sender, receiver) = pidfd_test_socket_pair(&mut parent, &memory, libc::SOCK_STREAM);
+    // The receiver refuses to receive before it closes: the send then fails
+    // with EPIPE from the socket's own state (`unix_stream_sendmsg` checks
+    // the peer's RCV_SHUTDOWN). A close alone ends the socket only once
+    // every copy of its descriptor is closed, and a process another test
+    // forks holds a copy until it execs (dh-h5fzi0).
+    assert_eq!(
+        pidfd_test_call(
+            &mut parent,
+            &memory,
+            libc::SYS_shutdown,
+            [receiver as u64, libc::SHUT_RD as u64, 0, 0, 0, 0]
+        ),
+        0
+    );
     pidfd_test_close(&mut parent, &memory, receiver);
     assert_eq!(
         pidfd_test_send_rights(&mut parent, &memory, sender, &[epoll as libc::c_int]),

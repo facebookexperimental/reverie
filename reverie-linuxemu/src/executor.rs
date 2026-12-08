@@ -24702,6 +24702,21 @@ mod tests {
                         .any(|&(_, mode)| mode & libc::S_IFMT == libc::S_IFSOCK),
                     "the actually accepted socket must reach deferred cleanup"
                 );
+                // The host socket closes once every copy of its descriptor
+                // is closed, and a process another test forks holds a copy
+                // until it execs: wait for the end of file that the close
+                // makes. The bound only stops a hang.
+                let mut readable = libc::pollfd {
+                    fd: client.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll reads and writes one live pollfd.
+                assert_eq!(
+                    unsafe { libc::poll(&mut readable, 1, 120_000) },
+                    1,
+                    "the accepted socket was never closed"
+                );
                 let mut byte = [0_u8; 1];
                 assert_eq!(
                     std::io::Read::read(&mut client, &mut byte).unwrap(),

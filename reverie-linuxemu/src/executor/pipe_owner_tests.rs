@@ -779,7 +779,12 @@ fn fcntl_owner_failed_export_poison_is_shared_but_managed_export_delivers_nothin
         [unsent as u64, 0, 0, 0, 0, 0],
     ) as i32;
     memory.write(0x300, &rights_control(&[unsent])).unwrap();
-    drop(peer);
+    // The peer refuses to receive: the next send fails with EPIPE from the
+    // socket's own state (`unix_stream_sendmsg` checks the peer's
+    // RCV_SHUTDOWN). Dropping the peer would close it only once every copy
+    // of its descriptor is closed, and a process another test forks holds a
+    // copy until it execs, so the send could still succeed.
+    peer.shutdown(std::net::Shutdown::Read).unwrap();
     assert_eq!(
         syscall_result(
             &mut memory,
