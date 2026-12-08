@@ -2344,6 +2344,28 @@ pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u
                 i64::from(result)
             }
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-kvm-seals): Review memfd seals on KVM.
+        // A guest memfd is a host memfd made with the guest's flags
+        // (`memfd_create`), so its seals are the host file's: the host kernel
+        // adds and reports them, with Linux's checks (EPERM without
+        // MFD_ALLOW_SEALING or after F_SEAL_SEAL, EBUSY for F_SEAL_WRITE with
+        // a writable shared mapping, EINVAL for a file that takes no seals;
+        // mm/memfd.c `memfd_fcntl`).
+        libc::F_ADD_SEALS => {
+            let seals = args[2] as libc::c_int;
+            // SAFETY: host_fd names a live descriptor; F_ADD_SEALS consumes one int.
+            zero_or_errno(unsafe { libc::fcntl(host_fd, libc::F_ADD_SEALS, seals) })
+        }
+        libc::F_GET_SEALS => {
+            // SAFETY: host_fd names a live descriptor; F_GET_SEALS has no third argument.
+            let result = unsafe { libc::fcntl(host_fd, libc::F_GET_SEALS) };
+            if result < 0 {
+                io_error(std::io::Error::last_os_error())
+            } else {
+                i64::from(result)
+            }
+        }
         _ => negative_errno(libc::ENOSYS),
     }
 }

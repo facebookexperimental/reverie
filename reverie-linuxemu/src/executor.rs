@@ -46202,6 +46202,156 @@ mod tests {
         }
     }
 
+    /// memfd seals are the host memfd's: F_ADD_SEALS adds them with Linux's
+    /// checks and F_GET_SEALS reports them; a memfd made without
+    /// MFD_ALLOW_SEALING reports F_SEAL_SEAL and refuses more with EPERM.
+    #[test]
+    fn memfd_seals_follow_linux() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x100, "sealed");
+        let sealable = (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as u64;
+        let fd = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_memfd_create,
+            [0x100, sealable, 0, 0, 0, 0],
+        );
+        assert!(fd >= 0, "memfd_create: {fd}");
+        let fcntl = |memory: &mut GuestMemory,
+                     state: &mut LoadedStaticElf,
+                     fd: i64,
+                     command: libc::c_int,
+                     arg: libc::c_int| {
+            syscall_result(
+                memory,
+                state,
+                libc::SYS_fcntl,
+                [fd as u64, command as u64, arg as u64, 0, 0, 0],
+            )
+        };
+        assert_eq!(fcntl(&mut memory, &mut state, fd, libc::F_GET_SEALS, 0), 0);
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        assert_eq!(
+            fcntl(&mut memory, &mut state, fd, libc::F_ADD_SEALS, seals),
+            0
+        );
+        assert_eq!(
+            fcntl(&mut memory, &mut state, fd, libc::F_GET_SEALS, 0),
+            i64::from(seals)
+        );
+        assert_eq!(
+            fcntl(
+                &mut memory,
+                &mut state,
+                fd,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_GROW
+            ),
+            negative_errno(libc::EPERM)
+        );
+        let plain = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_memfd_create,
+            [0x100, libc::MFD_CLOEXEC as u64, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            fcntl(&mut memory, &mut state, plain, libc::F_GET_SEALS, 0),
+            i64::from(libc::F_SEAL_SEAL)
+        );
+        assert_eq!(
+            fcntl(
+                &mut memory,
+                &mut state,
+                plain,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE
+            ),
+            negative_errno(libc::EPERM)
+        );
+    }
+
+    /// execveat(fd, "", AT_EMPTY_PATH), glibc's fexecve, execs the file the
+    /// descriptor names, by the name /dev/fd/<fd>; a flag execveat does not
+    /// take is EINVAL; and a relative name below a directory descriptor, a
+    /// form this executor does not carry, is refused by name.
+    #[test]
+    fn execveat_of_a_descriptor_execs_its_file() {
+        const ARGV: u64 = 0x2000;
+        const STRINGS: u64 = 0x3000;
+        let root = TestDir::new();
+        let program = std::fs::read("/bin/true").unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
+        // SAFETY: the name is NUL-terminated; memfd_create returns a new
+        // owned descriptor.
+        let memfd = unsafe { libc::memfd_create(c"copy".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(memfd >= 0);
+        // SAFETY: memfd_create returned a new owned descriptor.
+        let mut file = unsafe { std::fs::File::from_raw_fd(memfd) };
+        std::io::Write::write_all(&mut file, &program).unwrap();
+        std::fs::set_permissions(
+            format!("/proc/self/fd/{memfd}"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let fd = insert_file_with_flags(&mut executor.state, file, true, None);
+        assert!(fd >= 0);
+        memory.write(STRINGS, b"true\0\0").unwrap();
+        memory.write(ARGV, &STRINGS.to_le_bytes()).unwrap();
+        memory.write(ARGV + 8, &0u64.to_le_bytes()).unwrap();
+        let empty = STRINGS + 5;
+        let execveat = |flags: u64, path: u64, dirfd: u64| {
+            SyscallRequest::new(
+                libc::SYS_execveat as u64,
+                [dirfd, path, ARGV, ARGV + 8, flags, 0],
+            )
+        };
+        assert_eq!(
+            executor.prepare_exec(
+                &memory,
+                &execveat(libc::AT_EMPTY_PATH as u64 | 0x4, empty, fd as u64),
+                None
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        memory.write(STRINGS + 0x100, b"true\0").unwrap();
+        assert_eq!(
+            executor.prepare_exec(&memory, &execveat(0, STRINGS + 0x100, fd as u64), None),
+            negative_errno(libc::EOPNOTSUPP)
+        );
+        let refusal = executor
+            .unsupported_refusal
+            .take()
+            .expect("a named refusal");
+        assert_eq!(refusal.operation, reverie::UnsupportedOperation::Exec);
+        assert_eq!(refusal.diagnostic, EXECVEAT_FORM_REFUSAL);
+        assert_eq!(
+            executor.prepare_exec(
+                &memory,
+                &execveat(libc::AT_EMPTY_PATH as u64, empty, fd as u64),
+                None
+            ),
+            0
+        );
+        let Some(ProcessAction::Exec {
+            execfn,
+            executable_path,
+            ..
+        }) = executor.process_action.take()
+        else {
+            panic!("execveat of a descriptor staged no exec");
+        };
+        assert_eq!(execfn.as_deref(), Some(format!("/dev/fd/{fd}").as_bytes()));
+        assert_eq!(
+            executable_path,
+            std::path::Path::new("/memfd:copy (deleted)")
+        );
+    }
+
     // Non-`#!` payload; the resolver only checks that it is not a script.
     const FAKE_ELF: &[u8] = b"\x7fELF\x02\x01\x01\x00 fake elf body";
 

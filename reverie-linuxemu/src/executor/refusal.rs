@@ -51,6 +51,21 @@ pub(crate) const EXEC_PATH_LOOKUP_REFUSAL: &str = "KVM exec: the host refused an
      that looks up a path the exec names, the program's or its interpreter's (ENOSYS, EPERM, \
      E2BIG or EINVAL); the exec is refused rather than looked up another way";
 
+/// Diagnostic of this backend's typed refusal of an `execveat` form it does
+/// not carry (`execveat_form_refusal`).
+pub(crate) const EXECVEAT_FORM_REFUSAL: &str = "KVM does not implement execveat of a relative \
+     name below a directory descriptor, or with AT_SYMLINK_NOFOLLOW; execveat of a descriptor \
+     (AT_EMPTY_PATH with an empty name) and of an absolute name are carried";
+
+/// The typed refusal of an `execveat` form this executor does not carry.
+pub(super) fn execveat_form_refusal() -> reverie::UnsupportedRefusal {
+    reverie::UnsupportedRefusal::new(
+        reverie::UnsupportedOperation::Exec,
+        reverie::Errno::EOPNOTSUPP,
+        EXECVEAT_FORM_REFUSAL,
+    )
+}
+
 /// The typed refusal of an exec whose path lookup the host refused: this
 /// executor looks an exec path up only with openat2, which can refuse to
 /// follow a magic link, and resolves it no other way.

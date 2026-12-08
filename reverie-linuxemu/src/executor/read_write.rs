@@ -209,6 +209,52 @@ fn read_executable_lookup(
     })
 }
 
+/// Reads, for `execveat(fd, "", AT_EMPTY_PATH)` (glibc's `fexecve`), the file
+/// the guest's descriptor `guest_fd` names: Linux execs the descriptor's
+/// file itself, by the name `/dev/fd/<fd>` (fs/exec.c `alloc_bprm`), with
+/// do_open_execat's checks (a regular file the caller may execute, else
+/// EACCES). Its path is the file's own, as `/proc/self/exe` then shows it
+/// (for a memfd, `/memfd:<name> (deleted)`).
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm-fexecve): Review execveat of a descriptor on KVM.
+pub(super) fn read_descriptor_executable(
+    state: &LoadedStaticElf,
+    guest_fd: libc::c_int,
+    refusal: &mut Option<reverie::UnsupportedRefusal>,
+) -> Result<ResolvedExecutable, i64> {
+    const OPENING: &str = "opening the new program";
+    let Some(host) = host_fd(state, guest_fd) else {
+        return Err(negative_errno(libc::EBADF));
+    };
+    // SAFETY: host names a live descriptor; F_DUPFD_CLOEXEC returns a new one.
+    let duplicate = unsafe { libc::fcntl(host, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(exec_step_io_error(
+            std::io::Error::last_os_error(),
+            OPENING,
+            refusal,
+        ));
+    }
+    // SAFETY: fcntl returned a new owned descriptor.
+    let pinned = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    check_executable_regular_file(&pinned)?;
+    let path = crate::host_proc::read_link(&format!("self/fd/{host}"))
+        .unwrap_or_else(|_| std::path::PathBuf::from(format!("/dev/fd/{guest_fd}")));
+    let (image, file) = read_opened_exec_file(
+        &pinned,
+        None,
+        OPENING,
+        "the new program's image",
+        "reading the new program's image",
+        refusal,
+    )?;
+    Ok(ResolvedExecutable {
+        path,
+        file: Some(Arc::new(file)),
+        image,
+    })
+}
+
 /// What an exec path is looked up below (`exec_lookup`).
 enum ExecBase {
     /// The root, for an absolute name.

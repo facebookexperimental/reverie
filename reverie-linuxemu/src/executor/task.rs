@@ -1102,8 +1102,12 @@ impl ElfExecutor {
         if self.process_action.is_some() {
             return negative_errno(libc::EBUSY);
         }
-        if flags != 0 || dirfd != libc::AT_FDCWD {
-            return negative_errno(libc::ENOTSUP);
+        // execveat takes AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW, and EINVAL
+        // for any other flag (fs/exec.c `do_execveat_common` via
+        // `do_open_execat`).
+        let flag_set = (libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW) as u64;
+        if flags & !flag_set != 0 {
+            return negative_errno(libc::EINVAL);
         }
         let retained_static_image = retained.is_some();
         let path = if retained_static_image {
@@ -1112,11 +1116,27 @@ impl ElfExecutor {
             Vec::new()
         } else {
             match read_c_string(&ProviderMemory(memory), path_address, 4096) {
-                Ok(path) if !path.is_empty() => path,
-                Ok(_) => return negative_errno(libc::ENOENT),
+                Ok(path) => path,
                 Err(error) => return read_c_string_errno(error),
             }
         };
+        // execveat(fd, "", AT_EMPTY_PATH) execs the descriptor's file
+        // (fexecve), named /dev/fd/<fd>; an empty name otherwise is ENOENT.
+        let descriptor_exec =
+            !retained_static_image && path.is_empty() && flags & libc::AT_EMPTY_PATH as u64 != 0;
+        if !retained_static_image && path.is_empty() && !descriptor_exec {
+            return negative_errno(libc::ENOENT);
+        }
+        // An absolute name ignores the descriptor, as Linux does; a relative
+        // one below a descriptor, and AT_SYMLINK_NOFOLLOW, are not carried.
+        if !descriptor_exec
+            && !retained_static_image
+            && ((dirfd != libc::AT_FDCWD && !path.starts_with(b"/"))
+                || flags & libc::AT_SYMLINK_NOFOLLOW as u64 != 0)
+        {
+            self.unsupported_refusal = Some(execveat_form_refusal());
+            return negative_errno(libc::EOPNOTSUPP);
+        }
         let argv = match read_string_array(&ProviderMemory(memory), argv_address) {
             Ok(argv) => argv,
             Err(error) => return error,
@@ -1148,6 +1168,13 @@ impl ElfExecutor {
                 }
                 executable
             }
+            None if descriptor_exec => {
+                match read_descriptor_executable(&self.state, dirfd, &mut self.unsupported_refusal)
+                {
+                    Ok(executable) => executable,
+                    Err(error) => return error,
+                }
+            }
             None => match resolve_guest_exec_image(
                 &self.state,
                 path.clone(),
@@ -1160,9 +1187,11 @@ impl ElfExecutor {
         // The filename execve was given (bprm->filename), byte for byte as
         // the guest wrote it: Linux names it in AT_EXECFN and passes it as a
         // `#!` script's own argument. The retained parent-death exec gives
-        // the alias it admitted.
+        // the alias it admitted; a descriptor's exec is /dev/fd/<fd>.
         let execfn = if retained_static_image {
             executable.path.as_os_str().as_bytes().to_vec()
+        } else if descriptor_exec {
+            format!("/dev/fd/{dirfd}").into_bytes()
         } else {
             path
         };
