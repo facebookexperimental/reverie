@@ -572,6 +572,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         tool_directory: None,
         private_mount_namespace: None,
         pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
+        pending_thread_namespaces: 0,
         extension_table: Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",
@@ -4018,6 +4019,32 @@ mod tests {
             mknodat(&mut memory, &mut state, "null", libc::makedev(1, 3)),
             negative_errno(libc::EPERM)
         );
+    }
+
+    /// A task whose clone asked for a new IPC namespace (`CLONE_NEWIPC`) has
+    /// its host thread make it before its first call, once: the thread's IPC
+    /// namespace changes at that call and not again at the next. Runs as root
+    /// in a user and mount namespace of its own.
+    #[test]
+    fn a_clone_s_ipc_namespace_is_made_before_the_child_s_first_call() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_clone_s_ipc_namespace_is_made_before_the_child_s_first_call",
+        ) {
+            return;
+        }
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        state.pending_thread_namespaces = libc::CLONE_NEWIPC;
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let ipc = || std::fs::read_link("/proc/thread-self/ns/ipc").unwrap();
+        let before = ipc();
+        assert!(syscall_result(&mut memory, &mut state, libc::SYS_getpid, [0; 6]) > 0);
+        let after = ipc();
+        assert_ne!(after, before);
+        assert_eq!(state.pending_thread_namespaces, 0);
+        assert!(syscall_result(&mut memory, &mut state, libc::SYS_getpid, [0; 6]) > 0);
+        assert_eq!(ipc(), after);
     }
 
     #[test]

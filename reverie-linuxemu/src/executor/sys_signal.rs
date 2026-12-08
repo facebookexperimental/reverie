@@ -3312,6 +3312,14 @@ fn pidfd_send(
     if scope == PidfdScope::ProcessGroup {
         return refuse_signal(refusal, SignalRefusal::PIDFD_PROCESS_GROUP);
     }
+    // A namespace's init ignores what it has no handler for
+    // (`SIGNAL_UNKILLABLE`); the call still succeeds.
+    if let PidfdNamed::Process(process) = named
+        && signal != 0
+        && namespace_init_ignores(state, process.tgid.as_raw(), signal)
+    {
+        return continue_with(0);
+    }
 
     let transaction = state.signal_transaction.clone();
     let held = transaction.lock().unwrap_or_else(|p| p.into_inner());
@@ -4068,6 +4076,60 @@ pub(super) fn signal_disposition(
     signal: libc::c_int,
 ) -> SignalDisposition {
     signal_disposition_with_action(installed_signal_action(state, signal), signal)
+}
+
+/// Whether a PID namespace's init, the process with outermost pid `init`,
+/// ignores `signal` sent by this task, as Linux's `sig_task_ignored` decides
+/// for a task with `SIGNAL_UNKILLABLE` (kernel/signal.c): a signal it has no
+/// handler for (`SIG_DFL`) is ignored, but `SIGKILL` and `SIGSTOP` from an
+/// ancestor namespace (`force`, where the sender is not visible in the init's
+/// namespace) are delivered. False for a target that is no namespace's init.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm-pidns): Review a namespace init's ignored signals on KVM.
+pub(super) fn namespace_init_ignores(
+    state: &LoadedStaticElf,
+    init: i32,
+    signal: libc::c_int,
+) -> bool {
+    let lifecycle = state
+        .task_lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let is_init = lifecycle
+        .namespace_pids(init)
+        .is_some_and(|pids| pids.len() > 1 && pids.last() == Some(&1));
+    if !is_init {
+        return false;
+    }
+    let action = if init == state.pid {
+        drop(lifecycle);
+        installed_signal_action(state, signal)
+    } else {
+        let Some(generation) = lifecycle.live_process_generation(init) else {
+            return false;
+        };
+        lifecycle
+            .parent_death
+            .signals
+            .get(&(init, generation))
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|signals| {
+                signals
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .dispositions
+                    .get(&signal)
+                    .copied()
+            })
+    };
+    const SIG_DFL: u64 = 0;
+    if action.is_some_and(|action| action.handler != SIG_DFL) {
+        return false;
+    }
+    // The sender is inside the init's namespace where it sees the init as 1.
+    let inside = state.pid_namespaces.local_of(init) == 1;
+    let kernel_only = matches!(signal, libc::SIGKILL | libc::SIGSTOP);
+    inside || !kernel_only
 }
 
 pub(crate) fn signal_disposition_with_action(

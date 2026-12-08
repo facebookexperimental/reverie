@@ -155,6 +155,11 @@ pub(super) fn execute_basic_syscall_with_read_context(
         reverie::SignalTaskIdentity,
     )>,
 ) -> SyscallAction {
+    // The namespaces the clone that made this task asked for, which its host
+    // thread makes before its first call.
+    if let Err(refused) = mount_ns::enter_pending_namespaces(state) {
+        return continue_with(refused);
+    }
     // A pivot_root of another task of this namespace may have moved this
     // task's root or working directory on Linux.
     mount_ns::follow_pivots(state);
@@ -414,6 +419,30 @@ fn execute_basic_syscall_inner(
     let capture_metadata = output.as_ref().map(|output| output.metadata());
 
     if number == libc::SYS_exit as u64 || number == libc::SYS_exit_group as u64 {
+        // A PID namespace's init ends its namespace when its process exits:
+        // Linux kills every other process of it (`zap_pid_ns_processes`).
+        if number == libc::SYS_exit_group as u64 || state.tid == state.pid {
+            for process in state.pid_namespaces.ended_by_exit() {
+                let action = kill_signal(
+                    state,
+                    libc::SYS_kill as u64,
+                    &[process as u32 as u64, libc::SIGKILL as u64, 0, 0, 0, 0],
+                );
+                // This provider does not send SIGKILL to another process yet
+                // (`SignalRefusal::SIGKILL_OTHER_PROCESS`): such a member
+                // stays, and the exit carries no refusal of its own.
+                tracing::debug!(
+                    "PID namespace init {} exits: SIGKILL to process {}: {:?} {:?}",
+                    state.pid,
+                    process,
+                    match &action {
+                        SyscallAction::Continue { result, .. } => Some(*result),
+                        _ => None,
+                    },
+                    state.signal_refusal.take()
+                );
+            }
+        }
         return SyscallAction::Exit(ExitStatus::Exited((args[0] as i32) & 0xff));
     }
     if let Some(error) = fdinfo_private_carrier_error(state, number, args) {
@@ -583,7 +612,15 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_pidfd_open as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-235): Review self-only virtual pidfd translation.
-            pidfd_open(state, args)
+            // The pid is in the caller's PID namespace (`pid_ns`); one no task
+            // there has is ESRCH.
+            let mut args = *args;
+            match (args[0] as i32 > 0).then(|| state.pid_namespaces.outermost_of(args[0] as i32)) {
+                Some(Some(outermost)) => args[0] = outermost as u32 as u64,
+                Some(None) => return continue_with(negative_errno(libc::ESRCH)),
+                None => {}
+            }
+            pidfd_open(state, &args)
         }
         _ if number == libc::SYS_socket as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -815,12 +852,9 @@ fn execute_basic_syscall_inner(
             // TODO-HUMAN-REVIEW(PR-132): Review distinct KVM thread IDs.
             i64::from(state.pid_namespaces.own_tid(state.tid))
         }
-        _ if number == libc::SYS_getppid as u64 => i64::from(
-            state
-                .pid_namespaces
-                .own_parent()
-                .unwrap_or_else(|| state.guest_parent_pid()),
-        ),
+        _ if number == libc::SYS_getppid as u64 => {
+            i64::from(state.pid_namespaces.own_parent(state.guest_parent_pid()))
+        }
         _ if number == libc::SYS_wait4 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             return match wait4_result(memory, state, args) {
@@ -1102,6 +1136,19 @@ fn execute_basic_syscall_inner(
                         None => return continue_with(negative_errno(libc::ESRCH)),
                     }
                 }
+            }
+            // A namespace's init ignores what it has no handler for
+            // (`SIGNAL_UNKILLABLE`); the call still succeeds.
+            let process = if number == libc::SYS_tkill as u64 {
+                None
+            } else {
+                Some(args[0] as i32).filter(|pid| *pid > 0)
+            };
+            let signal = args[named] as libc::c_int;
+            if signal != 0
+                && process.is_some_and(|init| namespace_init_ignores(state, init, signal))
+            {
+                return continue_with(0);
             }
             return kill_signal(state, number, &args);
         }

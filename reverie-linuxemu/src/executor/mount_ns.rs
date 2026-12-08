@@ -518,6 +518,30 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     0
 }
 
+/// The diagnostic of a child task's host thread that could not enter the
+/// namespaces its clone asked for (`enter_pending_namespaces`).
+pub(crate) const PENDING_NAMESPACES_REFUSAL: &str = "KVM: a task's host thread could not make \
+     the namespaces its clone asked for (CLONE_NEWIPC) before its first call";
+
+/// Before a task's first call: its host thread makes the namespaces the clone
+/// that made it asked for (`pending_thread_namespaces`), which only that
+/// thread can make for itself; Linux makes them in `copy_process`, before the
+/// child runs. A failure is refused by name, here and at every later call.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review clone's IPC namespace on KVM.
+pub(super) fn enter_pending_namespaces(state: &mut LoadedStaticElf) -> Result<(), i64> {
+    let namespaces = state.pending_thread_namespaces;
+    if namespaces == 0 {
+        return Ok(());
+    }
+    // SAFETY: unshare takes no pointers; it changes only this thread.
+    if unsafe { libc::unshare(namespaces) } != 0 {
+        return Err(refuse_mount_namespace(PENDING_NAMESPACES_REFUSAL));
+    }
+    state.pending_thread_namespaces = 0;
+    Ok(())
+}
+
 /// A guest path as the kernel looks it up for a mount-family call on this
 /// thread: an absolute name as it is under the executor's root; a relative
 /// name below the task's working directory; and under a changed root, the
