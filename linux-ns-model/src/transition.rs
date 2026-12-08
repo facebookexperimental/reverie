@@ -335,19 +335,32 @@ fn apply_new_fs(
     let group = plan.parent_shared.then(|| ids.next_id(IdKind::PeerGroup));
     let created_at = clock.now();
     let root = deferred.new_root.clone().unwrap_or_else(|| b"/".to_vec());
-    let mut sets: Vec<(MountId, Vec<u8>, Option<crate::model::ReceiverKind>)> =
+    let mut sets: Vec<(MountId, Vec<u8>, Option<usize>)> =
         alloc::vec![(plan.parent, plan.rel.clone(), None)];
-    for c in &plan.copies {
-        sets.push((c.parent, c.rel.clone(), Some(c.kind)));
+    for (k, c) in plan.copies.iter().enumerate() {
+        sets.push((c.parent, c.rel.clone(), Some(k)));
     }
+    let parent_group = model.mounts[&plan.parent].propagation.peer_group();
+    let mut copy_groups = BTreeMap::new();
     let mut created = Vec::new();
     let mut changed = Vec::new();
-    for (parent, at, kind) in sets {
+    for (parent, at, copy) in sets {
         let tucked = model.attached_at(parent, &at);
         let id = MountId(ids.next_id(IdKind::Mount));
-        let propagation = match (group, kind) {
+        let copy = copy.map(|k| &plan.copies[k]);
+        let propagation = match (group, copy) {
             (None, _) => Propagation::Private,
-            (Some(g), Some(crate::model::ReceiverKind::Slave)) => Propagation::Slave(Some(g)),
+            (Some(g), Some(c)) if c.kind == crate::model::ReceiverKind::Slave => {
+                crate::bind::slave_copy_propagation(
+                    model,
+                    &plan.copies,
+                    c,
+                    parent_group,
+                    g,
+                    &mut copy_groups,
+                    ids,
+                )
+            }
             (Some(g), _) => Propagation::Shared(g),
         };
         let seq = model.next_seq;
@@ -381,7 +394,7 @@ fn apply_new_fs(
         );
         created.push(id);
         if let Some(q) = tucked {
-            tuck(model, q, id, kind.is_none());
+            tuck(model, q, id, copy.is_none());
             changed.push(q);
         }
     }
@@ -602,14 +615,17 @@ fn apply_bind(
         }
     };
     let created_at = clock.now();
-    let mut sets: Vec<(MountId, Vec<u8>, Option<crate::model::ReceiverKind>)> =
+    let mut sets: Vec<(MountId, Vec<u8>, Option<usize>)> =
         alloc::vec![(plan.parent, plan.rel.clone(), None)];
-    for c in &plan.copies {
-        sets.push((c.parent, c.rel.clone(), Some(c.kind)));
+    for (k, c) in plan.copies.iter().enumerate() {
+        sets.push((c.parent, c.rel.clone(), Some(k)));
     }
+    let parent_group = model.mounts[&plan.parent].propagation.peer_group();
+    let mut copy_groups: Vec<BTreeMap<u64, u64>> = alloc::vec![BTreeMap::new(); tree.len()];
     let mut created: Vec<MountId> = Vec::new();
     let mut changed: Vec<MountId> = Vec::new();
-    for (set_parent, set_rel, kind) in sets {
+    for (set_parent, set_rel, copy) in sets {
+        let copy = copy.map(|k| &plan.copies[k]);
         let tucked = model.attached_at(set_parent, &set_rel);
         let mut ids_of: Vec<MountId> = Vec::with_capacity(tree.len());
         for (i, node) in tree.iter().enumerate() {
@@ -619,9 +635,19 @@ fn apply_bind(
                 None => (set_parent, set_rel.clone()),
                 Some(p) => (ids_of[p], node.at.clone()),
             };
-            let propagation = match kind {
-                Some(crate::model::ReceiverKind::Slave) => {
-                    Propagation::Slave(groups[i].or(s.propagation.peer_group()))
+            let propagation = match copy {
+                Some(c) if c.kind == crate::model::ReceiverKind::Slave => {
+                    crate::bind::slave_copy_propagation(
+                        model,
+                        &plan.copies,
+                        c,
+                        parent_group,
+                        groups[i]
+                            .or(s.propagation.peer_group())
+                            .expect("a shared parent gives every mount of the tree a peer group"),
+                        &mut copy_groups[i],
+                        ids,
+                    )
                 }
                 _ => primary_prop(i),
             };
@@ -661,7 +687,7 @@ fn apply_bind(
             created.push(id);
         }
         if let Some(q) = tucked {
-            tuck(model, q, ids_of[0], kind.is_none());
+            tuck(model, q, ids_of[0], copy.is_none());
             changed.push(q);
         }
     }

@@ -378,6 +378,22 @@ fn script() -> Vec<Step> {
         op_new_fs("mqueue-tucks-beneath", "mqT", "/t1/c", "mqueue"),
         op_umount("detach-untucks", "/t1/c", MNT_DETACH, OpWant::Admit),
         op_umount("umount-the-second-self-bind", "/t1/c", 0, OpWant::Admit),
+        // Propagation through a chain of slaves (`propagate_mnt`): /sc1 is
+        // shared; /sc2, a bind of it, is its slave and shared; /sc3, a bind
+        // of /sc2, likewise; /sc4, a bind of /sc3, a slave only. A bind onto
+        // /sc1/x copies to each: the copy at /sc2 starts a new peer group, a
+        // slave of /sc1/x's; the copy at /sc3 starts another, a slave of
+        // that; the copy at /sc4 is a slave of the last. Its unmount takes
+        // every copy.
+        Step::Seed("setup-slave-chain"),
+        op_mount(
+            "bind-through-a-slave-chain",
+            "/tsrc",
+            "/sc1/x",
+            MS_BIND,
+            OpWant::Admit,
+        ),
+        op_umount("umount-through-a-slave-chain", "/sc1/x", 0, OpWant::Admit),
         // Keyed superblocks: mqueue has one per IPC namespace (made with
         // the namespace, `mq_init_ns`), cgroup2 one for the whole host
         // (`fc->global`). Every mount of either shares it, yet shows the
@@ -691,6 +707,25 @@ mod child {
                         "setup-keyed" => {
                             for d in ["/q1", "/q2", "/c1", "/c2"] {
                                 std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                        }
+                        "setup-slave-chain" => {
+                            for d in ["/sc1", "/sc2", "/sc3", "/sc4"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/sc1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/sc1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/sc1/x")).unwrap();
+                            for (from, to, shared) in [
+                                ("/sc1", "/sc2", true),
+                                ("/sc2", "/sc3", true),
+                                ("/sc3", "/sc4", false),
+                            ] {
+                                mount(&p(from), &p(to), None, MS_BIND).unwrap();
+                                mount("", &p(to), None, MS_SLAVE).unwrap();
+                                if shared {
+                                    mount("", &p(to), None, MS_SHARED).unwrap();
+                                }
                             }
                         }
                         "setup-tuck" => {

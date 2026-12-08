@@ -71,6 +71,10 @@ pub(crate) struct CopySpec {
     /// The copy's mount point below the receiver's root (differs
     /// from the primary's when the receiver's root differs).
     pub(crate) rel: Vec<u8>,
+    /// The receiver's own peer group, when it is shared.
+    pub(crate) receiver_group: Option<u64>,
+    /// The receiver's master group, when it is a slave.
+    pub(crate) receiver_master: Option<u64>,
 }
 
 /// Mountflag bits userspace may not pass: bit 31 (the
@@ -91,28 +95,94 @@ pub(crate) struct BindPlan {
     pub(crate) recursive: bool,
 }
 
-/// The receivers of a mount event at (`parent`, `rel`), each with
-/// the copy's mount point below the receiver: a receiver gets a
-/// copy only when its root covers the mount point
-/// (`propagate_one`: "skip if mountpoint isn't covered by it").
+/// The receivers of a mount event at (`parent`, `rel`): every mount in
+/// the parent's propagation tree (`propagate_mnt` walks every peer group
+/// below it, depth first), each with the copy's mount point below the
+/// receiver. A receiver gets a copy only when its root covers the mount
+/// point (`need_secondary`: "skip if mountpoint isn't visible in m").
 pub(crate) fn receivers_at(model: &Model, parent: MountId, rel: &[u8]) -> Vec<CopySpec> {
     let pm = &model.mounts[&parent];
     let point = join_path(&pm.kernel_root, rel);
+    let group = pm.propagation.peer_group();
     model
-        .propagation_receivers(parent)
+        .propagation_tree(parent)
         .into_iter()
-        .filter_map(|(recv, kind)| {
+        .filter_map(|recv| {
             let rm = &model.mounts[&recv];
             let rel_in = crate::model::relative_below(&rm.kernel_root, &point)?;
             let visible = join_path(&model.visible_path(recv)?, &rel_in);
+            let receiver_group = rm.propagation.peer_group();
+            let kind = if receiver_group.is_some() && receiver_group == group {
+                ReceiverKind::Peer
+            } else {
+                ReceiverKind::Slave
+            };
             Some(CopySpec {
                 parent: recv,
                 visible,
                 kind,
                 rel: rel_in,
+                receiver_group,
+                receiver_master: rm.propagation.master(),
             })
         })
         .collect()
+}
+
+/// The propagation of a copy a mount event makes at a slave receiver
+/// (`propagate_mnt` and `find_master`, fs/pnode.c; `clone_mnt` with
+/// `CL_SLAVE`): the copy is a slave of the copy made in its receiver's
+/// master group (where that group got no copy, of the copy its own master
+/// got, up to the primary). Where the receiver is shared, the first copy
+/// made in its peer group also starts a new peer group
+/// (`CL_SLAVE | CL_MAKE_SHARED`), which that group's later copies join; a
+/// copy at a slave that is not shared is a slave only. `primary` is the
+/// peer group of the primary mount for this mount of the propagated tree,
+/// `parent_group` the parent's, and `by_group` the peer groups already
+/// made for this mount's copies, by receiver group.
+pub(crate) fn slave_copy_propagation(
+    model: &Model,
+    copies: &[CopySpec],
+    copy: &CopySpec,
+    parent_group: Option<u64>,
+    primary: u64,
+    by_group: &mut alloc::collections::BTreeMap<u64, u64>,
+    ids: &mut dyn IdSource,
+) -> Propagation {
+    let mut at = copy.receiver_master;
+    let mut master = primary;
+    for _ in 0..64 {
+        let Some(group) = at else {
+            break;
+        };
+        if Some(group) == parent_group {
+            break;
+        }
+        if copies
+            .iter()
+            .any(|c| c.kind == ReceiverKind::Slave && c.receiver_group == Some(group))
+        {
+            master = *by_group
+                .entry(group)
+                .or_insert_with(|| ids.next_id(IdKind::PeerGroup));
+            break;
+        }
+        // No copy in that group: the copy its own master got.
+        at = model
+            .mounts
+            .values()
+            .find(|m| m.state == MountState::Visible && m.propagation.peer_group() == Some(group))
+            .and_then(|m| m.propagation.master());
+    }
+    match copy.receiver_group {
+        Some(group) => Propagation::SharedSlave {
+            peer: *by_group
+                .entry(group)
+                .or_insert_with(|| ids.next_id(IdKind::PeerGroup)),
+            master: Some(master),
+        },
+        None => Propagation::Slave(Some(master)),
+    }
 }
 
 /// Whether `mount` has a submount locked to it (`MNT_LOCKED`) at or
@@ -251,18 +321,16 @@ pub(crate) fn plan_bind(
     })))
 }
 
-/// The propagation a created mount gets. `receiver` is `None`
-/// for the primary mount. All cases observed directly on the
-/// kernel: under a non-shared parent the source propagation is
-/// inherited exactly; under a shared parent the mount takes the
-/// source's peer group (a fresh one when the source has none —
-/// even when no copy is propagated) and keeps the source's
-/// master, while a copy under a slave receiver becomes a slave
-/// of that peer group.
+/// The propagation the primary mount, or a copy at a peer of its parent,
+/// gets. All cases observed directly on the kernel: under a non-shared
+/// parent the source propagation is inherited exactly; under a shared
+/// parent the mount takes the source's peer group (a fresh one when the
+/// source has none, even when no copy is propagated) and keeps the
+/// source's master. A copy at a slave receiver gets
+/// [`slave_copy_propagation`].
 pub(crate) fn effective_propagation(
     source: Propagation,
     parent_shared: bool,
-    receiver: Option<ReceiverKind>,
     new_group: Option<u64>,
 ) -> Propagation {
     if !parent_shared {
@@ -272,9 +340,6 @@ pub(crate) fn effective_propagation(
         .peer_group()
         .or(new_group)
         .expect("shared parent with a peerless source allocates a group");
-    if receiver == Some(ReceiverKind::Slave) {
-        return Propagation::Slave(Some(peer));
-    }
     match source.master() {
         Some(master) => Propagation::SharedSlave {
             peer,
@@ -315,11 +380,11 @@ pub(crate) fn commit_bind(
         }
     };
     // Expected mounts: namespace-visible path -> parent model mount.
-    let mut expected: Vec<(Vec<u8>, MountId, Option<ReceiverKind>)> =
+    let mut expected: Vec<(Vec<u8>, MountId, Option<usize>)> =
         Vec::with_capacity(plan.copies.len() + 1);
     expected.push((plan.target_visible.clone(), plan.parent, None));
-    for copy in &plan.copies {
-        expected.push((copy.visible.clone(), copy.parent, Some(copy.kind)));
+    for (k, copy) in plan.copies.iter().enumerate() {
+        expected.push((copy.visible.clone(), copy.parent, Some(k)));
         if copy.rel != plan.rel {
             return Err(divergence(
                 "a propagation copy under a receiver with a different root is committed from a table observation".into(),
@@ -390,8 +455,26 @@ pub(crate) fn commit_bind(
     for (i, obs) in created.iter().enumerate() {
         by_expected[matched[i].expect("matched")] = Some(obs);
     }
-    for (idx, (_, parent, kind)) in expected.iter().enumerate() {
+    let parent_group = model.mounts[&plan.parent].propagation.peer_group();
+    let mut by_group = alloc::collections::BTreeMap::new();
+    for (idx, (_, parent, copy)) in expected.iter().enumerate() {
         let obs = by_expected[idx].expect("every expected mount matched");
+        let copy = copy.map(|k| &plan.copies[k]);
+        let propagation = match copy {
+            Some(c) if c.kind == ReceiverKind::Slave => slave_copy_propagation(
+                model,
+                &plan.copies,
+                c,
+                parent_group,
+                src.propagation
+                    .peer_group()
+                    .or(new_group)
+                    .expect("a shared parent gives the primary a peer group"),
+                &mut by_group,
+                ids,
+            ),
+            _ => effective_propagation(src.propagation, plan.parent_shared, new_group),
+        };
         let id = MountId(ids.next_id(IdKind::Mount));
         let seq = model.next_seq;
         model.next_seq += 1;
@@ -415,12 +498,7 @@ pub(crate) fn commit_bind(
                     to_parent: false,
                     ..src.locks
                 },
-                propagation: effective_propagation(
-                    src.propagation,
-                    plan.parent_shared,
-                    *kind,
-                    new_group,
-                ),
+                propagation,
                 state: MountState::Visible,
                 created: created_at,
                 seq,

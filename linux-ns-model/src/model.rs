@@ -749,36 +749,6 @@ impl Model {
         out
     }
 
-    /// Mounts that receive a mount/unmount event under `parent`
-    /// (`sharedsubtree.rst`: every peer of the parent's group and
-    /// every slave of that group, in any namespace). Ordered by
-    /// visible path for a stable prediction.
-    pub(crate) fn propagation_receivers(&self, parent: MountId) -> Vec<(MountId, ReceiverKind)> {
-        let Some(group) = self
-            .mounts
-            .get(&parent)
-            .and_then(|m| m.propagation.peer_group())
-        else {
-            return Vec::new();
-        };
-        let mut out: Vec<(MountId, ReceiverKind)> = self
-            .mounts
-            .values()
-            .filter(|m| m.id != parent && m.state == MountState::Visible)
-            .filter_map(|m| {
-                if m.propagation.peer_group() == Some(group) {
-                    Some((m.id, ReceiverKind::Peer))
-                } else if m.propagation.master() == Some(group) {
-                    Some((m.id, ReceiverKind::Slave))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        out.sort_by_key(|a| self.visible_path(a.0));
-        out
-    }
-
     /// Decide a request. `facts` are the identified operands in
     /// request order (bind: source, then target; unmount: the
     /// target), obtained from the consumer's
