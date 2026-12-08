@@ -2285,6 +2285,40 @@ pub(crate) unsafe fn adopt_successor_gates(seccomp_filters: u32) -> io::Result<(
     Ok(())
 }
 
+/// Install the exec window's pass action for SIGSYS again through the gate,
+/// and unblock SIGSYS, in an adopted successor image (attach-around-exec):
+/// preparing the guest's signal state reset every handler, the window's too,
+/// and blocked every signal. Until the runtime's own SIGSYS action, the window
+/// then forwards each call installation makes outside the published gate
+/// through the native gate. As `InstallReporter::rearm` does for a fresh
+/// launch.
+///
+/// # Safety
+/// The installing thread of an adopted successor, right after the guest
+/// signal state was prepared.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) unsafe fn rearm_exec_window() -> io::Result<()> {
+    // SAFETY: the action is the published page's constant pass action.
+    let installed = unsafe {
+        raw_syscall6(
+            libc::SYS_rt_sigaction,
+            [libc::SIGSYS as u64, FIXED_WINDOW_PASS_ACTION, 0, 8, 0, 0],
+        )
+    };
+    if installed != 0 {
+        return Err(io::Error::from_raw_os_error(-installed as i32));
+    }
+    let sigsys = 1_u64 << (libc::SIGSYS - 1);
+    // SAFETY: unblocks one signal on the calling thread.
+    unsafe { crate::signal::raw_sigprocmask(libc::SIG_UNBLOCK, Some(&sigsys), None) }
+        .map_err(io::Error::from_raw_os_error)
+}
+
 /// Adopt the same fixed gate before mapped ToolRegion publication.
 ///
 /// # Safety

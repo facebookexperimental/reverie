@@ -347,6 +347,22 @@ impl SeccompFilter {
         RUNTIME_FILTER_INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    /// Install this filter as one the process inherited across an exec
+    /// (attach-around-exec tests): the same program and flags as
+    /// [`Self::install`], but without the record of the runtime's own
+    /// filter, which a successor image's runtime starts without.
+    ///
+    /// # Safety
+    /// As [`Self::install`].
+    #[cfg(test)]
+    pub(crate) unsafe fn install_as_inherited_for_test(&mut self) -> io::Result<()> {
+        let recorded = runtime_filter_installed();
+        // SAFETY: the caller's.
+        let installed = unsafe { self.install() };
+        RUNTIME_FILTER_INSTALLED.store(recorded, core::sync::atomic::Ordering::Relaxed);
+        installed
+    }
 }
 
 /// What `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, ...)`

@@ -524,3 +524,475 @@ fn own_library_path() -> Option<PathBuf> {
     (!name.to_bytes().is_empty())
         .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
+
+/// A successor image's installation under the lineage filter it inherited
+/// (attach-around-exec). Each test re-executes this test binary as a child
+/// that holds what a launcher leaves in a new image: the gate page mapped at
+/// its fixed address (private RX, the template's bytes, not yet published),
+/// the exec window's pass action for SIGSYS with SIGSYS unblocked, the
+/// production filter built for the fixed gates (installed as an inherited
+/// filter: the runtime's record of its own filter stays unset), and a
+/// version 4 bootstrap. The child then calls `install_tool_with`, whose
+/// coordinator connection is libc's socket and connect, and whose probe Tool
+/// makes an inline raw pipe2 and a std read of /proc/self/maps during
+/// installation. The parent is the coordinator. Witness bytes on fd 0: N the
+/// probe's checks passed, I installed, E an installation error (its text
+/// follows).
+#[cfg(all(
+    test,
+    feature = "coordinator-rpc",
+    feature = "rcb-clock",
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64"
+))]
+mod successor_install_tests {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::os::fd::IntoRawFd as _;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::process::ExitStatus;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use reverie::GlobalTool;
+    use reverie::Pid;
+    use reverie::Subscription;
+    use reverie::Tool;
+    use reverie_rpc_transport::codec::encode;
+
+    use crate::bootstrap::SuccessorRecord;
+    use crate::bootstrap::create_successor_bootstrap;
+    use crate::bootstrap::take_preload_bootstrap;
+    use crate::guest::sigalrm::seccomp_filter_count;
+    use crate::guest::tool_install::TrapHost;
+    use crate::guest::tool_install::TrapOptions;
+    use crate::guest::tool_install::install_tool_with;
+    use crate::seccomp::SeccompFilter;
+    use crate::seccomp::TrustedGate;
+    use crate::trap::FIXED_GATE_BASE;
+    use crate::trap::FIXED_GATE_BYTES;
+    use crate::trap::FIXED_SIGNAL_RESTORER_RETURN_IP;
+    use crate::trap::FIXED_WINDOW_PASS_ACTION;
+    use crate::trap::raw_syscall6;
+
+    const CHILD: &str = "REVERIE_SUCCESSOR_INSTALL_CHILD";
+    const SOCKET: &str = "REVERIE_SUCCESSOR_INSTALL_SOCKET";
+    const CONFIG: u64 = 73;
+    /// The bound on each wait for the child: its connection, its witness
+    /// bytes and its end.
+    const BOUND: Duration = Duration::from_secs(60);
+    const GREEN: &str = "a_successor_install_completes_under_its_inherited_filter";
+    const FOREIGN: &str = "a_filter_the_guest_stacked_before_exec_ends_the_successor_by_sigsys";
+    // Classic BPF and seccomp words (linux/filter.h, linux/seccomp.h).
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    unsafe extern "C" {
+        static reverie_inguest_fixed_gate_template: u8;
+        static reverie_inguest_fixed_gate_template_end: u8;
+    }
+
+    /// The gate page's template bytes, as `trap/fixed_gates.rs` emits them.
+    fn template() -> &'static [u8] {
+        let start = core::ptr::addr_of!(reverie_inguest_fixed_gate_template) as usize;
+        let end = core::ptr::addr_of!(reverie_inguest_fixed_gate_template_end) as usize;
+        assert_eq!(end - start, FIXED_GATE_BYTES as usize);
+        // SAFETY: the assembler's immutable template, its whole extent.
+        unsafe { std::slice::from_raw_parts(start as *const u8, end - start) }
+    }
+
+    /// The name libtest gives this module's test `name`.
+    fn libtest_name(name: &str) -> String {
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, inner)| inner);
+        format!("{module}::{name}")
+    }
+
+    fn witness(event: u8) {
+        // SAFETY: fd 0 is the child's witness socket; one live byte.
+        let written =
+            unsafe { raw_syscall6(libc::SYS_write, [0, (&raw const event) as u64, 1, 0, 0, 0]) };
+        if written != 1 {
+            exit(125);
+        }
+    }
+
+    fn exit(status: i32) -> ! {
+        // SAFETY: exit_group takes a status only.
+        unsafe { raw_syscall6(libc::SYS_exit_group, [status as u64, 0, 0, 0, 0, 0]) };
+        unreachable!("exit_group returned")
+    }
+
+    /// A syscall instruction in this test's own code: outside both gates.
+    unsafe fn inline_syscall(number: i64, args: [u64; 6]) -> i64 {
+        let result: i64;
+        // SAFETY: the caller's arguments; the kernel clobbers rcx and r11.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") number => result,
+                in("rdi") args[0],
+                in("rsi") args[1],
+                in("rdx") args[2],
+                in("r10") args[3],
+                in("r8") args[4],
+                in("r9") args[5],
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        result
+    }
+
+    /// pipe2, one byte written and read back, and both ends closed, each by
+    /// an inline syscall instruction.
+    fn inline_pipe_round_trip() -> bool {
+        let mut fds = [-1_i32; 2];
+        let pipe = fds.as_mut_ptr() as u64;
+        let flags = libc::O_CLOEXEC as u64;
+        // SAFETY: pipe2 fills the live two-descriptor array.
+        let made = unsafe { inline_syscall(libc::SYS_pipe2, [pipe, flags, 0, 0, 0, 0]) };
+        if made != 0 {
+            return false;
+        }
+        let byte = 0x5a_u8;
+        let mut got = 0_u8;
+        let (read_end, write_end) = (fds[0] as u64, fds[1] as u64);
+        let source = (&raw const byte) as u64;
+        let target = (&raw mut got) as u64;
+        // SAFETY: one byte from a live local into the new pipe.
+        let wrote = unsafe { inline_syscall(libc::SYS_write, [write_end, source, 1, 0, 0, 0]) };
+        // SAFETY: one byte from the new pipe into a live local.
+        let read = unsafe { inline_syscall(libc::SYS_read, [read_end, target, 1, 0, 0, 0]) };
+        for fd in [read_end, write_end] {
+            // SAFETY: closing this probe's own descriptor.
+            unsafe { inline_syscall(libc::SYS_close, [fd, 0, 0, 0, 0, 0]) };
+        }
+        wrote == 1 && read == 1 && got == byte
+    }
+
+    fn sock_filter(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+        libc::sock_filter { code, jt, jf, k }
+    }
+
+    struct Remote;
+    impl Default for Remote {
+        fn default() -> Self {
+            panic!("the test coordinator owns this state")
+        }
+    }
+    #[reverie::global_tool]
+    impl GlobalTool for Remote {
+        type Config = u64;
+        type Request = ();
+        type Response = ();
+        async fn receive_rpc(&self, _: Pid, _: ()) {
+            panic!("this probe sends no Tool RPC")
+        }
+    }
+
+    #[derive(Default)]
+    struct SuccessorProbe;
+    #[reverie::tool]
+    impl Tool for SuccessorProbe {
+        type GlobalState = Remote;
+        type ThreadState = ();
+        fn subscriptions(config: &u64) -> Subscription {
+            if *config != CONFIG {
+                exit(96);
+            }
+            Subscription::none()
+        }
+        /// Runs inside the interval, after the guest signal state is prepared
+        /// and before the runtime's own SIGSYS action: an inline raw pipe2
+        /// with a byte written and read back, and a std read of
+        /// /proc/self/maps that must list the gate page.
+        fn new(_pid: Pid, config: &u64) -> Self {
+            if *config != CONFIG {
+                exit(96);
+            }
+            if !inline_pipe_round_trip() {
+                exit(94);
+            }
+            let end = FIXED_GATE_BASE + FIXED_GATE_BYTES;
+            let gate = format!("{FIXED_GATE_BASE:x}-{end:x} r-xp ");
+            let listed = std::fs::read_to_string("/proc/self/maps")
+                .is_ok_and(|maps| maps.lines().any(|line| line.starts_with(&gate)));
+            if !listed {
+                exit(93);
+            }
+            witness(b'N');
+            Self
+        }
+        fn init_thread_state(&self, _: Pid, _: Option<(Pid, &Self::ThreadState)>) {}
+    }
+
+    /// The child: what a launcher leaves in a new image, then installation.
+    fn child(case: &str) -> ! {
+        // The child may end by a signal. A core limit of 1 makes the kernel skip
+        // the core dump, for a piped core_pattern too, so no core-dump helper
+        // starts; and the child stays dumpable, so /proc/self/auxv stays readable
+        // to it (a non-dumpable task's /proc files belong to root).
+        let no_core = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: a resource limit of this process only.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+            exit(97);
+        }
+        // This test binary allocates through its System allocator, which
+        // makes syscalls where a runtime's Tool heap makes none: grow this
+        // thread's malloc arena now, so that installation's own small
+        // allocations make none before its coordinator connection.
+        drop(std::hint::black_box(vec![0_u8; 96 * 1024]));
+        let path = PathBuf::from(std::env::var_os(SOCKET).unwrap());
+        // The gate page at its fixed address, private RX with the template's
+        // bytes, as a launcher maps it before the image's first instruction.
+        let base = FIXED_GATE_BASE as *mut libc::c_void;
+        let bytes = FIXED_GATE_BYTES as usize;
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+        // SAFETY: a new anonymous mapping at an address nothing else uses.
+        let mapped = unsafe { libc::mmap(base, bytes, rw, flags, -1, 0) };
+        if mapped != base {
+            exit(97);
+        }
+        // SAFETY: the new mapping is writable and one page long.
+        unsafe { std::ptr::copy_nonoverlapping(template().as_ptr(), mapped.cast(), bytes) };
+        let rx = libc::PROT_READ | libc::PROT_EXEC;
+        // SAFETY: the same mapping, now read-execute.
+        if unsafe { libc::mprotect(mapped, bytes, rx) } != 0 {
+            exit(97);
+        }
+        // The exec window's pass action for SIGSYS, with SIGSYS unblocked.
+        let pass = [libc::SIGSYS as u64, FIXED_WINDOW_PASS_ACTION, 0, 8, 0, 0];
+        // SAFETY: the action is the mapped page's constant pass action.
+        let action = unsafe { inline_syscall(libc::SYS_rt_sigaction, pass) };
+        let mask = 1_u64 << (libc::SIGSYS - 1);
+        let mask_address = (&raw const mask) as u64;
+        let unblock = [libc::SIG_UNBLOCK as u64, mask_address, 0, 8, 0, 0];
+        // SAFETY: unblocks one signal on this thread.
+        let unblocked = unsafe { inline_syscall(libc::SYS_rt_sigprocmask, unblock) };
+        if action != 0 || unblocked != 0 {
+            exit(97);
+        }
+        // The production filter as a published predecessor builds it: the
+        // coordinates `trap::trusted_gate`, `trap::guest_syscall_gate` and
+        // `signal::signal_restorer_return_ip` name once the page is
+        // published. Installed as an inherited filter, on every thread.
+        let runtime = TrustedGate {
+            syscall_ip: FIXED_GATE_BASE + 0x80,
+            return_ip: FIXED_GATE_BASE + 0x82,
+        };
+        let guest = TrustedGate {
+            syscall_ip: FIXED_GATE_BASE + 0x200,
+            return_ip: FIXED_GATE_BASE + 0x202,
+        };
+        let restorer = Some(FIXED_SIGNAL_RESTORER_RETURN_IP);
+        let built = SeccompFilter::for_trusted_gates_with_signal_return(runtime, guest, restorer);
+        let mut filter = built.unwrap_or_else(|_| exit(97));
+        // SAFETY: this child's own process, with the pass action in place.
+        if unsafe { filter.install_as_inherited_for_test() }.is_err() {
+            exit(97);
+        }
+        // From here every call outside the gate traps, and the window
+        // forwards it.
+        if case == "foreign" {
+            // A second filter, as the guest stacked before its exec, trapping
+            // socket; on every thread, as an inherited filter is.
+            let socket = libc::SYS_socket as u32;
+            let mut program = [
+                sock_filter(BPF_LD_W_ABS, 0, 0, 0),
+                sock_filter(BPF_JMP_JEQ_K, 0, 1, socket),
+                sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP),
+                sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+            ];
+            let foreign = libc::sock_fprog {
+                len: program.len() as u16,
+                filter: program.as_mut_ptr(),
+            };
+            let mode = u64::from(libc::SECCOMP_SET_MODE_FILTER);
+            let tsync = libc::SECCOMP_FILTER_FLAG_TSYNC;
+            let args = [mode, tsync, (&raw const foreign) as u64, 0, 0, 0];
+            // SAFETY: a live program; this thread already set no_new_privs.
+            if unsafe { raw_syscall6(libc::SYS_seccomp, args) } != 0 {
+                exit(97);
+            }
+        }
+        // The successor's bootstrap, as its predecessor hands it across the
+        // exec, with the filter count now in force, read as adoption reads
+        // it.
+        // SAFETY: raw reads of this process's status.
+        let count = unsafe { seccomp_filter_count() };
+        let filters = count.and_then(|count| u32::try_from(count).ok());
+        let record = SuccessorRecord {
+            exec_socket: PathBuf::from("/nonexistent/exec.sock"),
+            runtime: PathBuf::from("/nonexistent/runtime.so"),
+            seccomp_filters: filters.unwrap_or_else(|| exit(97)),
+            guest_filter: case == "foreign",
+            tool_output_fd: None,
+            selectors: Vec::new(),
+            handoff: Vec::new(),
+        };
+        let created = create_successor_bootstrap(&path, None, None, &[], &record, template());
+        let _inherited = created.unwrap_or_else(|_| exit(97)).into_raw_fd();
+        // SAFETY: as a preload constructor takes it, before installation.
+        let taken = unsafe { take_preload_bootstrap() };
+        if !matches!(&taken, Ok(Some(bootstrap)) if bootstrap.successor.is_some()) {
+            exit(97);
+        }
+        let host = TrapHost::new(TrapOptions::default());
+        // SAFETY: this child, on its test thread, before any thread of its
+        // own; TrapHost never patches.
+        let installed = unsafe { install_tool_with::<SuccessorProbe, _>(&path, false, host) };
+        match installed {
+            Ok(()) => {
+                witness(b'I');
+                exit(0)
+            }
+            Err(error) => {
+                witness(b'E');
+                error.to_string().bytes().for_each(witness);
+                exit(90)
+            }
+        }
+    }
+
+    /// One child run, as its coordinator saw it.
+    struct Outcome {
+        status: ExitStatus,
+        witnessed: String,
+        connected: bool,
+        stderr: String,
+    }
+
+    impl Outcome {
+        /// Every field, for a failed assertion's message.
+        fn report(&self) -> String {
+            let Outcome {
+                status,
+                witnessed,
+                connected,
+                stderr,
+            } = self;
+            format!("{status}; witness {witnessed:?}; connected {connected}; stderr {stderr:?}")
+        }
+    }
+
+    /// Run this module's test `test` as a child in `case`, as its
+    /// coordinator, each wait within `BOUND`.
+    fn run_child(test: &str, case: &str) -> Outcome {
+        // A short name: sun_path holds 108 bytes with the terminating NUL.
+        let name = format!("si{}{}.sock", std::process::id(), &case[..1]);
+        let path = std::env::temp_dir().join(name);
+        assert!(
+            path.as_os_str().len() < 108,
+            "the socket path {} does not fit sun_path; run with a shorter TMPDIR",
+            path.display()
+        );
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut witness, child_witness) = UnixStream::pair().unwrap();
+        witness.set_read_timeout(Some(BOUND)).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, case)
+            .env(SOCKET, &path)
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_witness)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let accept_by = Instant::now() + BOUND;
+        let mut server = None;
+        while server.is_none() && Instant::now() < accept_by {
+            match listener.accept() {
+                Ok((stream, _)) => server = Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if child.try_wait().unwrap().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+        let connected = server.is_some();
+        if let Some(server) = server.as_mut() {
+            let bytes = encode(&CONFIG).unwrap();
+            let length = (bytes.len() as u32).to_be_bytes();
+            server.write_all(&length).unwrap();
+            server.write_all(&bytes).unwrap();
+        }
+        let mut events = Vec::new();
+        let _ = witness.read_to_end(&mut events);
+        let end_by = Instant::now() + BOUND;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < end_by,
+                "the child ({case}) did not end within {BOUND:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        drop(server);
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+        Outcome {
+            status,
+            witnessed: String::from_utf8_lossy(&events).into_owned(),
+            connected,
+            stderr,
+        }
+    }
+
+    /// The installation completes: the coordinator connection (libc's
+    /// socket and connect) reaches the parent, the probe's inline pipe2 and
+    /// its read of /proc/self/maps pass, and the child exits 0. At the base
+    /// (65140cb1) the install reporter refuses the socket call ("traps
+    /// syscall 41", exit 127).
+    #[test]
+    fn a_successor_install_completes_under_its_inherited_filter() {
+        if let Some(case) = std::env::var_os(CHILD) {
+            child(&case.to_string_lossy());
+        }
+        let outcome = run_child(&libtest_name(GREEN), "green");
+        let report = outcome.report();
+        assert!(outcome.connected, "no coordinator connection: {report}");
+        assert_eq!(outcome.status.code(), Some(0), "{report}");
+        assert_eq!(outcome.witnessed, "NI", "{report}");
+    }
+
+    /// A filter the guest stacked before its exec traps socket: the window
+    /// forwards the call, that filter traps it again inside the window's
+    /// handler, and the image ends by SIGSYS, never with exit 0, within the
+    /// bound.
+    #[test]
+    fn a_filter_the_guest_stacked_before_exec_ends_the_successor_by_sigsys() {
+        if let Some(case) = std::env::var_os(CHILD) {
+            child(&case.to_string_lossy());
+        }
+        let outcome = run_child(&libtest_name(FOREIGN), "foreign");
+        let report = outcome.report();
+        assert_ne!(outcome.status.code(), Some(0), "{report}");
+        assert!(!outcome.status.success(), "{report}");
+        assert_eq!(outcome.status.signal(), Some(libc::SIGSYS), "{report}");
+    }
+}

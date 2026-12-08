@@ -305,19 +305,32 @@ where
     // launcher mapped and the filter it inherited: until then its own calls
     // trap, and the exec window's handler forwards them.
     #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
-    if let Some(record) = crate::bootstrap::bootstrap_successor() {
-        // SAFETY: the installing thread, first in installation, under the
-        // exec window's handler.
-        unsafe { crate::trap::adopt_successor_gates(record.seccomp_filters)? };
-    }
+    let adopted_successor = match crate::bootstrap::bootstrap_successor() {
+        Some(record) => {
+            // SAFETY: the installing thread, first in installation, under the
+            // exec window's handler.
+            unsafe { crate::trap::adopt_successor_gates(record.seccomp_filters)? };
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(all(feature = "fixed-syscall-gates", target_arch = "x86_64")))]
+    let adopted_successor = false;
     // Until the runtime's own SIGSYS handler comes with its filter, a seccomp
     // SIGSYS can come only from a filter the process inherited, trapping a
     // syscall this installation makes; the reporter names it and ends the
     // process. Any other inherited filter is admitted: the runtime's filter
     // stacks on it (`trap::inherited_filter`). In a process where an earlier
     // installation already installed the runtime's filter, its handler stays.
+    //
+    // An adopted successor image keeps the exec window's handler instead:
+    // the lineage filter it inherited traps every call outside the published
+    // gate, and installation makes such calls (libc's socket and connect for
+    // the coordinator connection, a Tool's own inline syscalls, LiteInst's
+    // arena setup), which the window forwards through the native gate until
+    // the runtime's own SIGSYS action replaces it (`trap::rearm_exec_window`).
     // SAFETY: the installing thread, before any runtime signal action.
-    let reporter = if crate::seccomp::runtime_filter_installed() {
+    let reporter = if adopted_successor || crate::seccomp::runtime_filter_installed() {
         None
     } else {
         Some(unsafe { InstallReporter::arm()? })
@@ -401,6 +414,23 @@ where
     // SAFETY: the installing thread, before any runtime signal action.
     if let Some(reporter) = &reporter {
         fixed_install.reported(unsafe { reporter.rearm() })?;
+    }
+    // The same reset removed the exec window's action from an adopted
+    // successor and blocked SIGSYS: install it again and let SIGSYS through,
+    // so the window keeps forwarding this installation's calls outside the
+    // gate until the runtime's own SIGSYS action. Of the siginfo the window
+    // reads only si_code and si_syscall (`trap/fixed_gates.rs`), so it cannot
+    // tell which filter trapped a call: a trap from a filter the guest
+    // stacked before its exec is forwarded, trapped again inside the
+    // window's handler, and ends the image by SIGSYS; the run then ends
+    // through the loss path. That is a weakening: a guest-stacked foreign
+    // filter now ends at the loss path (exit 122) instead of a named refusal
+    // (bead dh-p4lzt9). No refusal is added for it here.
+    #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+    if adopted_successor {
+        // SAFETY: the installing thread, right after the guest signal state
+        // was prepared and before any later installation call.
+        fixed_install.reported(unsafe { crate::trap::rearm_exec_window() })?;
     }
     let syscall_subscriptions = subscriptions.iter_syscalls().collect();
     if remove_coordinator_environment {
