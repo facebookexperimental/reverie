@@ -916,6 +916,50 @@ fn a_mount_removed_during_a_call_detaches_its_subtree() {
     assert!(model.visible_path(user7).is_none());
 }
 
+/// The host replaces the file a bind's root is: the kernel then names the
+/// root `<path>//deleted`. `follow_kernel_root` records the new name, after
+/// which a reading with it agrees with the model again; before it, the
+/// reading is a divergence.
+#[test]
+fn a_root_the_host_replaced_is_followed() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let table = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/etc/state", "/etc/state", 1),
+    ];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let replaced = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/etc/state", "/etc/state//deleted", 1),
+    ];
+    assert!(model.sync_table(ns, &replaced).is_err());
+    let state = model.mount_by_kernel(1001).unwrap();
+    model
+        .follow_kernel_root(state, b"/etc/state//deleted".to_vec())
+        .expect("visible");
+    assert!(model.sync_table(ns, &replaced).is_ok());
+    assert_eq!(model.mount(state).unwrap().root, b"/etc/state".to_vec());
+}
+
 /// A mount whose mount point is removed outside the model's transitions
 /// (a host that removes a user's runtime directory after unmounting its own
 /// copy) is detached with its subtree in every namespace (`detach_mounts`,
