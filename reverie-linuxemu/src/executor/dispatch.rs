@@ -155,6 +155,11 @@ pub(super) fn execute_basic_syscall_with_read_context(
         reverie::SignalTaskIdentity,
     )>,
 ) -> SyscallAction {
+    // The namespaces the clone that made this task asked for, which its host
+    // thread makes before its first call.
+    if let Err(refused) = mount_ns::enter_pending_namespaces(state) {
+        return continue_with(refused);
+    }
     // A pivot_root of another task of this namespace may have moved this
     // task's root or working directory on Linux.
     mount_ns::follow_pivots(state);

@@ -1465,6 +1465,7 @@ impl ElfExecutor {
                 .pid_namespaces
                 .for_new_process(child_pid, clone_flags & libc::CLONE_NEWPID as u64 != 0)
         })?;
+        state.pending_thread_namespaces = (clone_flags & libc::CLONE_NEWIPC as u64) as libc::c_int;
         _child_retirement = state.file_retirement.hold();
         if share_address_space {
             state.thp_disabled = self.state.thp_disabled.clone();
@@ -3459,7 +3460,10 @@ pub(super) fn validate_process_clone_flags(flags: u64) -> Result<(), CloneFlagsR
         // The fork action clears caught handlers in the child snapshot.
         | CLONE_CLEAR_SIGHAND
         // The child is the init of a new PID namespace (`pid_ns`).
-        | libc::CLONE_NEWPID as u64;
+        | libc::CLONE_NEWPID as u64
+        // The child's host thread makes it a new IPC namespace before its
+        // first call (`mount_ns::enter_pending_namespaces`).
+        | libc::CLONE_NEWIPC as u64;
     if flags & !allowed != 0 {
         return unsupported(libc::ENOTSUP);
     }

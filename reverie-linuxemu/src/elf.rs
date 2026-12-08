@@ -1300,6 +1300,12 @@ pub struct LoadedStaticElf {
     /// (`crate::executor::pid_ns`). A fork or clone sets the child's own;
     /// exec keeps the task's.
     pub(crate) pid_namespaces: crate::executor::pid_ns::TaskPids,
+    /// Namespaces this task's host thread enters before its first call, which
+    /// the clone that made it asked for (`CLONE_NEWIPC`): a host thread can
+    /// only unshare its own, so the child's makes them itself
+    /// (`mount_ns::enter_pending_namespaces`). Zero once entered, and for a
+    /// task whose clone asked for none.
+    pub(crate) pending_thread_namespaces: libc::c_int,
     /// The run's optional-extension composition ([`crate::extension`]),
     /// installed on the loaded state before a backend runs it. Empty
     /// by default, and always empty under Hermit, so the seams are
@@ -1647,6 +1653,7 @@ impl LoadedStaticElf {
             private_mount_namespace: self.private_mount_namespace.clone(),
             // The caller sets the child's own (`pid_ns::TaskPids::for_new_*`).
             pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
+            pending_thread_namespaces: 0,
             extension_table: self.extension_table.clone(),
             extensions: self.clone_extension_slots(extension_clone),
             thread_name: self.thread_name,
@@ -1907,6 +1914,7 @@ impl LoadedStaticElf {
         self.tool_directory = previous.tool_directory;
         self.private_mount_namespace = previous.private_mount_namespace;
         self.pid_namespaces = previous.pid_namespaces;
+        self.pending_thread_namespaces = previous.pending_thread_namespaces;
         // The composition survives exec; its per-task slots do not.
         // The previous slots drop with `previous` at the end of this
         // commit, and the new image starts from the factories. A
@@ -2726,6 +2734,7 @@ fn load_executable(
         tool_directory: None,
         private_mount_namespace: None,
         pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
+        pending_thread_namespaces: 0,
         extension_table: std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name,
