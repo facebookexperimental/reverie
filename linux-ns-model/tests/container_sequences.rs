@@ -682,3 +682,61 @@ fn move_mount_rules_and_commit() {
     assert_eq!(done.changed, vec![moved]);
     assert_eq!(model.visible_path(moved).unwrap(), b"/mnt/storage");
 }
+
+/// `unshare(CLONE_NEWNS)` copies an unbindable mount as a private one:
+/// statmount reports `MS_UNBINDABLE` for the original and `MS_PRIVATE`
+/// for its copy (observed on Linux 7.1.3 in a user namespace that owns
+/// both mount namespaces, the shape of a container's own `unshare -m`).
+#[test]
+fn unshare_copies_an_unbindable_mount_as_private() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let mut unbindable = row(1001, 1000, "/proc/sys/fs/binfmt_misc", "/", 2);
+    unbindable.unbindable = true;
+    let table = vec![row(1000, 999, "/", "/", 1), unbindable];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let root = model.namespace_root(ns).unwrap();
+    model.register_task(TaskKey(7), ns);
+    let caller = ctx(&model, 7, ns, at(root, ""), at(root, ""));
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::NewNs(NewNsRequest {
+            flags: CLONE_NEWNS,
+            caller_user_ns: user,
+            via: NsVia::Unshare,
+        }),
+        &[],
+        vec![
+            row(2000, 1999, "/", "/", 1),
+            row(2001, 2000, "/proc/sys/fs/binfmt_misc", "/", 2),
+        ],
+    );
+    let copy = model.mount_by_kernel(2001).expect("copy bound");
+    assert_eq!(model.mount(copy).unwrap().propagation, Propagation::Private);
+    let original = model.mount_by_kernel(1001).unwrap();
+    assert_eq!(
+        model.mount(original).unwrap().propagation,
+        Propagation::Unbindable
+    );
+    assert_eq!(done.created.len(), 2);
+}

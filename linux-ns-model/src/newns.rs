@@ -15,7 +15,9 @@
 //!   `CLONE_NEWUSER` a chrooted caller fails `EPERM`.
 //! - The new namespace's table is a copy of the caller's whole
 //!   table, unbindable mounts included, in tree order. Each copy is
-//!   a new mount with a new kernel ID the observation binds.
+//!   a new mount with a new kernel ID the observation binds. An
+//!   unbindable mount's copy is private (the kernel, verified on
+//!   7.1, does not copy the unbindable state).
 //! - Owned by the same user namespace, copies keep their
 //!   propagation: a shared mount's copy is a peer of the original
 //!   (`mount_namespaces(7)`: "the new namespace's mounts are peers
@@ -163,15 +165,20 @@ pub(crate) fn apply(
         let id = MountId(ids.next_id(crate::types::IdKind::Mount));
         let is_root = src_id == old_root;
         let parent = if is_root { id } else { map[&src.parent] };
-        let propagation = if less_privileged {
-            match src.propagation {
-                Propagation::Shared(g) | Propagation::SharedSlave { peer: g, .. } => {
-                    Propagation::Slave(Some(g))
-                }
-                other => other,
+        // An unbindable mount's copy is private: the kernel does not
+        // carry the unbindable state into the new namespace (observed on
+        // Linux 7.1.3: statmount reports MS_UNBINDABLE before an
+        // unshare(CLONE_NEWNS) in the same user namespace and MS_PRIVATE
+        // for the copy; tests/container_sequences.rs
+        // `unshare_copies_an_unbindable_mount_as_private`).
+        let propagation = match src.propagation {
+            Propagation::Unbindable => Propagation::Private,
+            Propagation::Shared(g) | Propagation::SharedSlave { peer: g, .. }
+                if less_privileged =>
+            {
+                Propagation::Slave(Some(g))
             }
-        } else {
-            src.propagation
+            other => other,
         };
         let mut locks = src.locks;
         // clone_mnt drops MNT_LOCKED; copy_tree restores it on
