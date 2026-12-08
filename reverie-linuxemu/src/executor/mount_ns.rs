@@ -531,6 +531,23 @@ impl MountPath {
         if path.is_empty() {
             return Err(negative_errno(libc::ENOENT));
         }
+        // The caller's own `exe` link names the program the task runs, as
+        // Linux follows `proc_exe_link`, not this host thread's (the
+        // supervisor's): the executor's handle of it (`executable_file`),
+        // through the supervisor's `/proc`.
+        if state.fs_context.root.is_none()
+            && crate::proc_mechanics::classify_exe_path(path, &|tid| {
+                live_thread_in_process(state, tid)
+            }) == Some(true)
+        {
+            let image = state
+                .executable_file
+                .as_ref()
+                .ok_or_else(|| negative_errno(libc::ENOENT))?;
+            let path =
+                crate::host_proc::path_only(&format!("self/fd/{}", image.as_raw_fd()), call)?;
+            return Ok(Self { _held: None, path });
+        }
         if state.fs_context.root.is_some() {
             let (host_dirfd, below_root) = host_dirfd_and_path(state, libc::AT_FDCWD, path)?;
             let held = open_host_metadata_path(state, host_dirfd, &below_root, false)?;

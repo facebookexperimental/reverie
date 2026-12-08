@@ -3722,6 +3722,123 @@ mod tests {
         }
     }
 
+    /// A program the tests run as the guest's image, other than this test
+    /// binary (the supervisor), with its identity.
+    fn another_image() -> (std::path::PathBuf, (u64, u64)) {
+        let path = std::fs::canonicalize("/bin/sh").unwrap();
+        assert_ne!(path, std::env::current_exe().unwrap());
+        let metadata = std::fs::metadata(&path).unwrap();
+        (path, (metadata.dev(), metadata.ino()))
+    }
+
+    /// An O_PATH open of the caller's own `exe` link follows it to the
+    /// program the task runs, as Linux does without O_NOFOLLOW (open(2)), not
+    /// to the supervisor's; and `readlink` of the caller's descriptor link
+    /// for it, as for any file named by a path, names that file as Linux
+    /// does (`proc_fd_link`), where it was ENOENT for every descriptor. A
+    /// mount model's naming of a bind's source (`Guest::inject` of both
+    /// calls) needs both.
+    #[test]
+    fn the_own_exe_link_opens_with_o_path_and_descriptor_links_name_their_files() {
+        let root = TestDir::new();
+        std::fs::write(root.0.join("f"), b"data").unwrap();
+        let (image, identity) = another_image();
+        let mut state = test_state(&root.0);
+        state.executable_path = image.clone();
+        state.executable_file = Some(Arc::new(std::fs::File::open(&image).unwrap()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let readlink = |memory: &mut GuestMemory, state: &mut LoadedStaticElf, fd: i64| {
+            write_c_string(memory, 0x200, &format!("/proc/self/fd/{fd}"));
+            let count = syscall_result(
+                memory,
+                state,
+                libc::SYS_readlinkat,
+                [libc::AT_FDCWD as u64, 0x200, 0x400, 1024, 0, 0],
+            );
+            assert!(count > 0, "readlink of /proc/self/fd/{fd}: {count}");
+            let mut bytes = vec![0; count as usize];
+            memory.read(0x400, &mut bytes).unwrap();
+            bytes
+        };
+
+        let exe = open_with_flags(
+            &mut memory,
+            &mut state,
+            "/proc/self/exe",
+            libc::O_PATH | libc::O_CLOEXEC,
+        );
+        assert!(exe >= 0, "{exe}");
+        let host = host_fd(&state, exe as libc::c_int).unwrap();
+        // SAFETY: an all-zero stat is a valid output buffer.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: host is an open descriptor and stat is writable.
+        assert_eq!(unsafe { libc::fstat(host, &mut stat) }, 0);
+        assert_eq!((stat.st_dev, stat.st_ino), identity);
+        assert_eq!(
+            readlink(&mut memory, &mut state, exe),
+            image.as_os_str().as_bytes()
+        );
+
+        let file = open_readonly(&mut memory, &mut state, root.0.join("f").to_str().unwrap());
+        assert!(file >= 0, "{file}");
+        assert_eq!(
+            readlink(&mut memory, &mut state, file),
+            root.0.join("f").as_os_str().as_bytes()
+        );
+        // A descriptor the caller does not have stays ENOENT.
+        write_c_string(&mut memory, 0x200, "/proc/self/fd/900");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_readlinkat,
+                [libc::AT_FDCWD as u64, 0x200, 0x400, 1024, 0, 0],
+            ),
+            negative_errno(libc::ENOENT)
+        );
+    }
+
+    /// A bind whose source is the caller's own `exe` link binds the program
+    /// the task runs, as Linux follows the link, not the supervisor's
+    /// program. Runs as root in a user and mount namespace of its own.
+    #[test]
+    fn a_bind_of_the_own_exe_link_binds_the_tasks_program() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_bind_of_the_own_exe_link_binds_the_tasks_program",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let target = dir.0.join("bound");
+        std::fs::write(&target, b"").unwrap();
+        let (image, identity) = another_image();
+        let mut state = test_state(&dir.0);
+        state.executable_path = image.clone();
+        state.executable_file = Some(Arc::new(std::fs::File::open(&image).unwrap()));
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's namespaces"),
+        );
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "/proc/self/exe");
+        write_c_string(&mut memory, 0x300, target.to_str().unwrap());
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_mount,
+                [0x200, 0x300, 0, libc::MS_BIND, 0, 0]
+            ),
+            0
+        );
+        let metadata = std::fs::metadata(&target).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), identity);
+        // SAFETY: the path is NUL-terminated.
+        let target = CString::new(target.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::umount2(target.as_ptr(), 0) }, 0);
+    }
+
     #[test]
     fn user_namespace_files_are_the_executor_namespace_s() {
         let root = TestDir::new();
@@ -22633,21 +22750,37 @@ mod tests {
             .insert(9, std::fs::File::open(&payload).unwrap());
         let mut memory = GuestMemory::new(0, 0x2000).unwrap();
 
-        // The guest's own descriptor, working-directory and root links are a
-        // Tool's to answer from the `link_path` fact (facts.rs's `link_path`
-        // tests check the fact's answers). The executor answers none of the
+        // The guest's working-directory and root links are a Tool's to
+        // answer from the `link_path` fact (facts.rs's `link_path` tests
+        // check the fact's answers). The executor answers none of the
         // spellings below; this test covers only these spellings.
         for path in [
-            "/proc/1/fd/9",
-            "/proc/self/fd/9",
-            "/proc/thread-self/fd/9",
-            "/dev/fd/9",
             "/proc/self/cwd",
             "/proc/1/cwd",
             "/proc/self/root",
             "/proc/1/root",
         ] {
             assert_proc_link_left_to_the_tool(&mut memory, &mut state, path);
+        }
+        // The caller's own descriptor link for a file named by a path is
+        // Linux's text (`own_descriptor_link`), which a Tool may still answer
+        // first, as for a call it makes through `Guest::inject`.
+        for path in [
+            "/proc/1/fd/9",
+            "/proc/self/fd/9",
+            "/proc/thread-self/fd/9",
+            "/dev/fd/9",
+        ] {
+            write_c_string(&mut memory, PATH, path);
+            let count = syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_readlinkat,
+                [libc::AT_FDCWD as u64, PATH, OUTPUT, 4096, 0, 0],
+            );
+            let mut target = vec![0; usize::try_from(count).unwrap_or(0)];
+            memory.read(OUTPUT, &mut target).unwrap();
+            assert_eq!(target, payload.as_os_str().as_bytes(), "{path}: {count}");
         }
 
         // Relative readlinkat resolves against the guest cwd descriptor.
