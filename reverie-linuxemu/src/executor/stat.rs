@@ -153,6 +153,15 @@ fn fstatat_impl(
     if path.is_empty() && flags & libc::AT_EMPTY_PATH == 0 {
         return negative_errno(libc::ENOENT);
     }
+    // A namespace link, followed (`proc_ns`).
+    if flags & libc::AT_SYMLINK_NOFOLLOW == 0
+        && let Some(file) = namespace_link_file(state, &path)
+    {
+        return match file.and_then(|file| file.stat()) {
+            Ok(stat) => write_struct(&mut ProviderMemory(memory), output_address, &stat),
+            Err(error) => error,
+        };
+    }
     // Path-addressed synthetic /proc file: synthesize deterministic metadata.
     // synthetic_proc_content returns None for an empty path, so no explicit
     // AT_EMPTY_PATH guard is needed here.
@@ -328,6 +337,15 @@ pub(super) fn statx(
     }
     if path.is_empty() && flags & libc::AT_EMPTY_PATH == 0 {
         return negative_errno(libc::ENOENT);
+    }
+    // A namespace link, followed (`proc_ns`).
+    if flags & libc::AT_SYMLINK_NOFOLLOW == 0
+        && let Some(file) = namespace_link_file(state, &path)
+    {
+        return match file.and_then(|file| file.statx(flags, args[3] as libc::c_uint)) {
+            Ok(stat) => write_struct(&mut ProviderMemory(memory), args[4], &stat),
+            Err(error) => error,
+        };
     }
     // Path-addressed synthetic /proc file: synthesize deterministic metadata.
     if !path.is_empty() {

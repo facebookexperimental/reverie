@@ -134,6 +134,8 @@ pub use fd_table::*;
 use vfs_file::FileDescription as _FileDescriptionUnused;
 mod proc;
 use proc::*;
+mod proc_ns;
+use proc_ns::*;
 mod read_write;
 use read_write::*;
 mod root;

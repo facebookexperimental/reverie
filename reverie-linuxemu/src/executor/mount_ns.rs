@@ -436,6 +436,9 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     }
     let namespaces = flags & HOST_THREAD_NAMESPACES;
     if namespaces == 0 {
+        if flags & libc::CLONE_NEWPID != 0 {
+            note_namespace_change(state);
+        }
         return 0;
     }
     // The run's first process runs on the thread that drives the run (the
@@ -473,6 +476,7 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     if unsafe { libc::unshare(namespaces) } != 0 {
         return io_error(std::io::Error::last_os_error());
     }
+    note_namespace_change(state);
     // The thread that drives the run returns where it started at the run's
     // end (`return_driving_thread`).
     let driving = (!is_task_thread())
@@ -516,6 +520,16 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
         }));
     }
     0
+}
+
+/// Records that the calling task changed its own namespaces, which its
+/// process's other threads then may not share (`proc_ns`).
+fn note_namespace_change(state: &LoadedStaticElf) {
+    state
+        .task_lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .note_namespace_change(state.tid, state.pid);
 }
 
 /// The diagnostic of a child task's host thread that could not enter the

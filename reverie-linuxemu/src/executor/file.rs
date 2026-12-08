@@ -1068,7 +1068,7 @@ pub(super) fn open_stat_path(
     Ok(file)
 }
 
-fn open_metadata_path_unchecked(
+pub(super) fn open_metadata_path_unchecked(
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path: &[u8],

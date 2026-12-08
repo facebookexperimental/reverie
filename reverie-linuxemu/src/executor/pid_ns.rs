@@ -30,10 +30,23 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// The highest pid a namespace hands out here (Linux's `PID_MAX_LIMIT` on
 /// 64-bit, `4 * 1024 * 1024`).
 const PID_MAX: i32 = 4 * 1024 * 1024;
+
+/// The inode number the first namespace made here shows on its nsfs file
+/// (`super::proc_ns`); each later one shows the next. Below every number
+/// Linux gives a namespace (`proc_alloc_inum` hands them out from
+/// `PROC_DYNAMIC_FIRST`, 0xF0000000, and the initial namespaces' fixed numbers
+/// are just below it, include/linux/proc_ns.h), so no host namespace's nsfs
+/// file has one.
+const FIRST_NAMESPACE_INODE: u64 = 0xE000_0000;
+
+/// The inode number the next namespace made here shows.
+static NEXT_NAMESPACE_INODE: AtomicU64 = AtomicU64::new(FIRST_NAMESPACE_INODE);
 
 /// A PID namespace below the outermost one.
 #[derive(Debug)]
@@ -42,6 +55,9 @@ pub struct PidNamespace {
     parent: Option<Arc<PidNamespace>>,
     /// How many namespaces below the outermost it is: 1 for a child of it.
     level: usize,
+    /// The inode number its nsfs file shows (`super::proc_ns`), unique
+    /// among the namespaces this provider makes.
+    inode: u64,
     state: Mutex<PidNamespaceState>,
 }
 
@@ -67,6 +83,7 @@ impl PidNamespace {
         Arc::new(Self {
             parent,
             level,
+            inode: NEXT_NAMESPACE_INODE.fetch_add(1, Ordering::Relaxed),
             state: Mutex::default(),
         })
     }
@@ -86,6 +103,12 @@ impl PidNamespace {
         state.members.insert(outermost, pid);
         state.by_local.insert(pid, outermost);
         Some(pid)
+    }
+
+    /// Whether its init has been made: Linux's `child_reaper`, which its first
+    /// task sets.
+    fn has_init(&self) -> bool {
+        self.lock().last > 0
     }
 
     /// This namespace and every one it was made in, outermost first.
@@ -145,6 +168,24 @@ impl TaskPids {
     /// Whether the task is below the outermost namespace.
     pub fn is_nested(&self) -> bool {
         self.namespace.is_some()
+    }
+
+    /// The inode number of its own namespace's nsfs file (`super::proc_ns`),
+    /// `None` for the outermost, whose file is the host's.
+    pub fn own_namespace_inode(&self) -> Option<u64> {
+        self.namespace.as_ref().map(|namespace| namespace.inode)
+    }
+
+    /// The inode number of the nsfs file its `pid_for_children` link leads to,
+    /// `None` for the outermost; ENOENT while that is a namespace `unshare`
+    /// made whose init does not exist yet, for which Linux's link leads
+    /// nowhere (`pidns_for_children_get`: no `child_reaper`).
+    pub fn children_namespace_inode(&self) -> Result<Option<u64>, i32> {
+        match &self.for_children {
+            None => Ok(self.own_namespace_inode()),
+            Some(namespace) if namespace.has_init() => Ok(Some(namespace.inode)),
+            Some(_) => Err(libc::ENOENT),
+        }
     }
 
     /// Its `NSpid`: `outermost` first, then one pid per nested level.
@@ -330,5 +371,36 @@ mod tests {
         let child = task.for_new_process(3, false).unwrap();
         assert_eq!(child.namespace_pids(3), vec![3, 1]);
         assert_eq!(child.own_parent(1), 0);
+    }
+
+    /// The nsfs inode numbers a task's `pid` and `pid_for_children` links
+    /// show: the host's (`None`) for the outermost namespace, one of this
+    /// provider's for each namespace it makes, below Linux's range; and
+    /// nothing (ENOENT) for the namespace `unshare` made until its init
+    /// exists, as Linux's `pidns_for_children_get` answers.
+    #[test]
+    fn namespace_links_show_one_inode_per_namespace() {
+        let mut task = TaskPids::default();
+        assert_eq!(task.own_namespace_inode(), None);
+        assert_eq!(task.children_namespace_inode(), Ok(None));
+        task.unshare_for_children();
+        assert_eq!(task.own_namespace_inode(), None);
+        assert_eq!(task.children_namespace_inode(), Err(libc::ENOENT));
+        let init = task.for_new_process(3, false).unwrap();
+        let nested = init
+            .own_namespace_inode()
+            .expect("a nested namespace's inode");
+        assert!((FIRST_NAMESPACE_INODE..0xEFFF_FFF0).contains(&nested));
+        assert_eq!(task.children_namespace_inode(), Ok(Some(nested)));
+        assert_eq!(init.children_namespace_inode(), Ok(Some(nested)));
+        let thread = init.for_new_thread(4).unwrap();
+        assert_eq!(thread.own_namespace_inode(), Some(nested));
+        let deeper = init.for_new_process(5, true).unwrap();
+        let inner = deeper
+            .own_namespace_inode()
+            .expect("a nested namespace's inode");
+        assert_ne!(inner, nested);
+        let sibling = init.for_new_process(6, false).unwrap();
+        assert_eq!(sibling.own_namespace_inode(), Some(nested));
     }
 }

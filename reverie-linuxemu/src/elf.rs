@@ -412,6 +412,10 @@ pub struct TaskLifecycleTable {
     /// (`crate::executor::pid_ns`), by its outermost pid
     /// (`Guest::namespace_pids`). A task not listed is in the outermost alone.
     namespace_pids: std::collections::BTreeMap<i32, Vec<i32>>,
+    /// The processes, by thread group id, a thread of which changed its
+    /// namespaces by itself while another thread shared them
+    /// (`note_namespace_change`): their threads' namespace links may differ.
+    split_namespaces: std::collections::BTreeSet<i32>,
     pub(crate) parent_death: parent_death::ParentDeathState,
     /// Thread-group id of the root guest the table was created for.
     root_tgid: Option<i32>,
@@ -691,6 +695,27 @@ impl TaskLifecycleTable {
 
     pub fn get(&self, tid: i32) -> Option<TaskLifecycleState> {
         self.tasks.get(&tid).copied()
+    }
+
+    /// Records that task `tid` of process `tgid` changed its own namespaces
+    /// (`unshare`, which changes the calling thread's alone): where another
+    /// thread of the process may share them, its threads may now be in
+    /// different namespaces.
+    pub(crate) fn note_namespace_change(&mut self, tid: i32, tgid: i32) {
+        let shared = tid != tgid
+            || self
+                .tasks
+                .iter()
+                .any(|(&other, task)| other != tid && task.tgid == tgid);
+        if shared {
+            self.split_namespaces.insert(tgid);
+        }
+    }
+
+    /// Whether every thread of process `tgid` is in the namespaces of each
+    /// other one: no thread changed its own while another shared them.
+    pub(crate) fn threads_share_namespaces(&self, tgid: i32) -> bool {
+        !self.split_namespaces.contains(&tgid)
     }
 
     /// Exact live task identities in one process lifetime, in stable TID order.
