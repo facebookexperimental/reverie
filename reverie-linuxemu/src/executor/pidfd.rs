@@ -349,6 +349,15 @@ pub(super) fn pidfd_open(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     guest_pidfd_open(state, pid, flags)
 }
 
+/// The pidfd a CLONE_PIDFD clone gives its caller for the new process
+/// `child`: as `pidfd_open(child, 0)` would open it, close-on-exec (Linux's
+/// `pidfd_prepare` takes O_CLOEXEC, kernel/fork.c). The caller opens it
+/// after the child's copy of the descriptor table is made, as copy_process
+/// installs it after `copy_files`, so the child does not have it.
+pub(super) fn clone_pidfd(state: &mut LoadedStaticElf, child: libc::pid_t) -> i64 {
+    guest_pidfd_open(state, child, 0)
+}
+
 /// A new pidfd for the supervisor process, with `flags`.
 fn supervisor_pidfd(flags: libc::c_uint) -> Result<std::fs::File, i64> {
     // SAFETY: pidfd_open takes no pointers.

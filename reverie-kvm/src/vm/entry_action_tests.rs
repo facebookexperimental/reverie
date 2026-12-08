@@ -303,6 +303,7 @@ pub(crate) mod entry_action_tests {
                 parent_tid: Some(PARENT_TID),
                 child_tid: Some(CHILD_TID),
                 clear_child_tid: None,
+                pidfd: None,
                 clear_sighand: false,
                 share_address_space: false,
                 clone_flags: 0,
