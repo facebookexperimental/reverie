@@ -3524,6 +3524,87 @@ mod tests {
         }
     }
 
+    /// A task's own `/proc/self/cgroup`, and its own-pid spelling, is its
+    /// host thread's, read at the read: a Tool's read of the task's cgroup
+    /// before a cgroup unshare answers as Linux. Any other process's
+    /// `cgroup` stays a procfs lookup this provider refuses.
+    #[test]
+    fn the_task_s_own_cgroup_is_its_host_thread_s() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        state.install_extension_table(Arc::new(crate::extension::ExtensionTable::empty()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let expected = std::fs::read("/proc/thread-self/cgroup").unwrap();
+        assert!(!expected.is_empty());
+        for path in [
+            "/proc/self/cgroup".to_owned(),
+            format!("/proc/{}/cgroup", state.pid),
+        ] {
+            let fd = open_readonly(&mut memory, &mut state, &path);
+            assert!(fd >= 0, "{path}: {fd}");
+            assert_eq!(
+                read_fd_to_end(&mut memory, &mut state, fd),
+                expected,
+                "{path}"
+            );
+            assert_eq!(close(&mut state, fd as u64), 0);
+            assert_eq!(
+                synthetic_proc_stat_size(&state, path.as_bytes()).map(|(_, size)| size),
+                Some(0),
+                "{path}"
+            );
+        }
+        // The supervisor's own pid, which is not the guest's: a lookup that
+        // reaches procfs.
+        let other = format!("/proc/{}/cgroup", std::process::id());
+        assert_ne!(std::process::id() as i32, state.pid);
+        assert_eq!(
+            open_readonly(&mut memory, &mut state, &other),
+            negative_errno(libc::EACCES),
+            "another process's cgroup is not served"
+        );
+    }
+
+    /// After the task's own unshare of a cgroup namespace, its
+    /// `/proc/self/cgroup` names its cgroup from the new namespace's root,
+    /// `/`, as Linux's does. Runs as root in a user and mount namespace of
+    /// its own.
+    #[test]
+    fn the_task_s_own_cgroup_follows_its_cgroup_namespace() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "the_task_s_own_cgroup_follows_its_cgroup_namespace",
+        ) {
+            return;
+        }
+        super::mount_ns::mark_task_thread();
+        let dir = TestDir::new();
+        let mut state = test_state(&dir.0);
+        state.install_extension_table(Arc::new(crate::extension::ExtensionTable::empty()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_unshare,
+                [libc::CLONE_NEWCGROUP as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let fd = open_readonly(&mut memory, &mut state, "/proc/self/cgroup");
+        assert!(fd >= 0, "{fd}");
+        let cgroup = read_fd_to_end(&mut memory, &mut state, fd);
+        assert_eq!(cgroup, std::fs::read("/proc/thread-self/cgroup").unwrap());
+        assert!(
+            cgroup
+                .split(|byte| *byte == b'\n')
+                .any(|line| line == b"0::/"),
+            "{}",
+            String::from_utf8_lossy(&cgroup)
+        );
+        assert_eq!(close(&mut state, fd as u64), 0);
+    }
+
     #[test]
     fn synthetic_proc_without_registration_refuses_by_name() {
         // Acceptance for the S2-R4 claim move: with no procfs
