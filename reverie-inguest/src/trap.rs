@@ -80,6 +80,33 @@ pub const FIXED_SIGNAL_RESTORER_RETURN_IP: u64 = FIXED_GATE_BASE + 0x30b;
 /// `rt_sigreturn` (at [`FIXED_SIGNAL_RESTORER_RETURN_IP`]) as the plain one.
 #[doc(hidden)]
 pub const FIXED_PAUSED_SIGNAL_RESTORER_ENTRY: u64 = FIXED_GATE_BASE + 0x320;
+/// The exec window's `SIGSYS` handler on the fixed page: between an exec and
+/// the successor runtime's installation, it forwards each trapped call of the
+/// new image through the native gate, or ends the process on the terminal path
+/// ([`FIXED_WINDOW_TERMINAL`]) for a call it must not forward
+/// (`trap::fixed_gates::WINDOW_REASON_*`).
+#[doc(hidden)]
+pub const FIXED_WINDOW_HANDLER: u64 = FIXED_GATE_BASE + 0x400;
+/// The exec window's terminal path: `SIGSYS` back to its default action, then
+/// a syscall outside the gates, which the inherited filter traps while
+/// `SIGSYS` is blocked, so the kernel ends the process by `SIGSYS`.
+#[doc(hidden)]
+pub const FIXED_WINDOW_TERMINAL: u64 = FIXED_GATE_BASE + 0x780;
+/// The exec window's per-syscall table: one byte per number below 512, zero
+/// to forward, else the reason the call takes the terminal path.
+#[doc(hidden)]
+pub const FIXED_WINDOW_REASONS: u64 = FIXED_GATE_BASE + 0x800;
+/// A constant kernel `struct sigaction` (8-byte mask) installing
+/// [`FIXED_WINDOW_HANDLER`] with `SA_SIGINFO | SA_RESTORER`, the page's
+/// restorer, and every signal blocked while it runs. A launcher installs it
+/// for `SIGSYS` in a new image before that image's first instruction.
+#[doc(hidden)]
+pub const FIXED_WINDOW_PASS_ACTION: u64 = FIXED_GATE_BASE + 0xa00;
+/// A constant kernel `struct sigaction` for `SIG_DFL`, used by the terminal
+/// path and by the handler's native default for a `SIGSYS` that is not a
+/// seccomp trap.
+#[doc(hidden)]
+pub const FIXED_WINDOW_DFL_ACTION: u64 = FIXED_GATE_BASE + 0xa20;
 
 /// Whether this process permanently selected the fully sealed fixed gate page.
 pub fn fixed_gates_published() -> bool {

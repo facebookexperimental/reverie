@@ -2172,7 +2172,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
         95051,
-        "51045d324fbf354a99a29aad8488d6189dd28f0fe377e47cdf7afee350cf3cc3",
+        "2ca23c5c264e1c90be0026f9b219209d7304e13b4cf502bd8f058ba9176320e4",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
@@ -2446,8 +2446,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
 // source premise. The ordinary Standalone cohort and Location roles stay frozen.
 const CONTENT_FIXED_GATE: (&str, u64, &str) = (
     "reverie-inguest/src/trap/fixed_gates.rs",
-    42976,
-    "1e25492b64f7f224ce0e639fe5d1cadbd0152806ee6f1b1ea82e1f9307ba8b74",
+    66289,
+    "8bee175252045565fceb7dc29f728eca5f0a9c176630c990b467241df71f6505",
 );
 fn content_catalog_matches(relative: &str, size: u64, digest: &str) -> Result<()> {
     require(
@@ -45198,6 +45198,11 @@ mod tests {
             116389,
             "b38485c3d01555f740b0aed2c70b2a961008e4e00967697fdb6b8dc31227ed24",
         ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "2ca23c5c264e1c90be0026f9b219209d7304e13b4cf502bd8f058ba9176320e4",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45375,6 +45380,10 @@ mod tests {
         (
             189,
             "c213be58e6757b08bfd3e091693c41daa8de6996123296c1910ae7a60a64a5e5",
+        ),
+        (
+            190,
+            "50498c6de55b78d0a3e865604899db778334d7b26d99dda880d95ec22b018cc1",
         ),
     ];
 
@@ -47950,6 +47959,11 @@ mod tests {
                 "reverie/src/guest.rs",
                 113811,
                 "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                95051,
+                "51045d324fbf354a99a29aad8488d6189dd28f0fe377e47cdf7afee350cf3cc3",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
