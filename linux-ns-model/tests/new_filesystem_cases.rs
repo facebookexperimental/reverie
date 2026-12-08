@@ -494,3 +494,128 @@ fn new_filesystem_commits() {
         "the kernel reused the namespace's sysfs superblock"
     );
 }
+
+/// A keyed filesystem type (sysfs per network namespace, mqueue per IPC
+/// namespace, cgroup2 for the whole host) can give a new mount an existing
+/// superblock. The mount still shows the source its own call passed
+/// (`do_new_mount` sets `fc->source`, which becomes `mnt_devname`, the
+/// `mountinfo` mount source), while the superblock options and device are
+/// the shared superblock's.
+#[test]
+fn a_reused_keyed_superblock_shows_each_mounts_own_source() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let root = row(10, 9, "/", "ext4", 1);
+    model
+        .seed_from_kernel(
+            ns,
+            std::slice::from_ref(&root),
+            &mut |_r: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: None,
+                created: Timespec { sec: 1, nsec: 0 },
+            },
+            &mut ids,
+        )
+        .unwrap();
+    let r = model.namespace_root(ns).unwrap();
+    let caller = CallerContext {
+        task: TaskKey(1),
+        mount_ns: ns,
+        root: PathInNs {
+            mount: r,
+            below_root: Vec::new(),
+        },
+        cwd: PathInNs {
+            mount: r,
+            below_root: Vec::new(),
+        },
+        cap_sys_admin_in_owner: true,
+    };
+    let presentation = Presented { memory: GIB };
+    let mount = |model: &mut Model,
+                 ids: &mut CounterIds,
+                 source: &str,
+                 target: &str,
+                 table: Vec<KernelMount>|
+     -> Committed {
+        let req = Request::Mount(MountRequest {
+            source: Some(source.as_bytes().to_vec()),
+            target: target.as_bytes().to_vec(),
+            fs_type: Some(b"sysfs".to_vec()),
+            flags: 0,
+            data: None,
+        });
+        let lookups = [Ok(fact(
+            10,
+            &target.as_bytes()[1..],
+            FileType::Directory,
+            false,
+        ))];
+        let Decision::Admit(p) = model
+            .admit_with_presentation(&caller, &req, &lookups, &presentation)
+            .unwrap()
+        else {
+            panic!("refused {target}");
+        };
+        p.commit(
+            Observed::Table {
+                result: Ok(0),
+                mounts: table,
+            },
+            ids,
+            &mut FixedClock,
+        )
+        .unwrap_or_else(|d| panic!("{target}: {d}"))
+    };
+    let first = row(12, 10, "/s1", "sysfs", 3);
+    let done1 = mount(
+        &mut model,
+        &mut ids,
+        "sysA",
+        "/s1",
+        vec![root.clone(), first.clone()],
+    );
+    let second = row(13, 10, "/s2", "sysfs", 3);
+    let done2 = mount(
+        &mut model,
+        &mut ids,
+        "sysB",
+        "/s2",
+        vec![root, first, second],
+    );
+    assert_eq!(
+        model.device_of(done1.created[0]),
+        model.device_of(done2.created[0]),
+        "the kernel reused the superblock"
+    );
+    let info = mountinfo(&model, ns);
+    assert!(
+        info.contains(" /s1 rw,relatime - sysfs sysA rw\n"),
+        "{info}"
+    );
+    assert!(
+        info.contains(" /s2 rw,relatime - sysfs sysB rw\n"),
+        "{info}"
+    );
+    let listing = String::from_utf8(model.render_mounts(
+        ns,
+        &PathInNs {
+            mount: r,
+            below_root: Vec::new(),
+        },
+    ))
+    .unwrap();
+    assert!(
+        listing.contains("sysA /s1 sysfs rw,relatime 0 0\n"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("sysB /s2 sysfs rw,relatime 0 0\n"),
+        "{listing}"
+    );
+}

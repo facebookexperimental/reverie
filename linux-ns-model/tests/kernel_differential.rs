@@ -355,7 +355,35 @@ fn script() -> Vec<Step> {
             },
             want: OpWant::Unsupported,
         },
+        // Keyed superblocks: mqueue has one per IPC namespace (made with
+        // the namespace, `mq_init_ns`), cgroup2 one for the whole host
+        // (`fc->global`). Every mount of either shares it, yet shows the
+        // source its own call passed (`mnt_devname`). The child owns its
+        // IPC and cgroup namespaces, so nothing here touches the host's.
+        Step::Seed("setup-keyed"),
+        op_new_fs("mqueue-first", "mqA", "/q1", "mqueue"),
+        op_new_fs("mqueue-reused", "mqB", "/q2", "mqueue"),
+        op_new_fs("cgroup2-first", "cgA", "/c1", "cgroup2"),
+        op_new_fs("cgroup2-reused", "cgB", "/c2", "cgroup2"),
     ]
+}
+
+fn op_new_fs(
+    tag: &'static str,
+    src: &'static str,
+    tgt: &'static str,
+    fstype: &'static str,
+) -> Step {
+    Step::Op {
+        tag,
+        call: Call::Mount {
+            src,
+            tgt,
+            fstype: Some(fstype),
+            flags: 0,
+        },
+        want: OpWant::Admit,
+    }
 }
 
 fn op_mount(
@@ -396,6 +424,8 @@ mod child {
 
     const CLONE_NEWNS: i32 = 0x0002_0000;
     const CLONE_NEWUSER: i32 = 0x1000_0000;
+    const CLONE_NEWIPC: i32 = 0x0800_0000;
+    const CLONE_NEWCGROUP: i32 = 0x0200_0000;
     const MS_REC: u64 = 16384;
     const MS_PRIVATE: u64 = 262144;
     const MS_SHARED: u64 = 1048576;
@@ -552,7 +582,13 @@ mod child {
         // SAFETY: this grandchild is the sole thread copied by the
         // fork in `main`, satisfying the single-thread requirement
         // for creating a user namespace with `unshare`.
-        if unsafe { libc::unshare(CLONE_NEWUSER | CLONE_NEWNS) } != 0 {
+        // Own IPC and cgroup namespaces too, so the keyed filesystems'
+        // mounts (mqueue, cgroup2) are the child's to make and change nothing
+        // of the host's (cgroup2's root flags change only from the initial
+        // cgroup namespace, `apply_cgroup_root_flags`).
+        if unsafe { libc::unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWCGROUP) }
+            != 0
+        {
             let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
             writeln!(out, "CHILD-FAIL unshare errno {e}").unwrap();
             return 3;
@@ -628,6 +664,11 @@ mod child {
                             mount("tmpfs", &p("/rm"), Some("tmpfs"), 0).unwrap();
                             mount("tmpfs", &p("/mv/src"), Some("tmpfs"), 0).unwrap();
                             std::fs::create_dir_all(p("/lk/d")).unwrap();
+                        }
+                        "setup-keyed" => {
+                            for d in ["/q1", "/q2", "/c1", "/c2"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
                         }
                         other => panic!("unknown seed {other}"),
                     }
@@ -1175,6 +1216,64 @@ fn compare_mounts(model_text: &str, kernel: &[MRow], tag: &str) {
     }
 }
 
+/// The presentation the differential gives filesystems the model creates:
+/// what the kernel's `show_options` prints for this test's calls, so the
+/// comparison is exact. mqueue prints no options. cgroup2 prints the
+/// host's global root flags (`cgroup_show_options`), which no mount from a
+/// non-initial cgroup namespace changes: the test reads them from a cgroup2
+/// mount the test process can see (any shows the same), or takes none.
+struct DiffPresentation {
+    cgroup2_options: Vec<u8>,
+}
+
+impl DiffPresentation {
+    fn new() -> Self {
+        let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let cgroup2_options = text
+            .lines()
+            .find_map(|line| {
+                let f: Vec<&str> = line.split(' ').collect();
+                let dash = f.iter().position(|x| *x == "-")?;
+                (f.get(dash + 1) == Some(&"cgroup2"))
+                    .then(|| f.get(dash + 3).map(|o| o.to_string()))?
+            })
+            .unwrap_or_else(|| "rw".to_string());
+        Self {
+            cgroup2_options: cgroup2_options.into_bytes(),
+        }
+    }
+}
+
+impl Presentation for DiffPresentation {
+    fn filesystem_view(&self, facts: &FsFacts) -> StatfsView {
+        FixedPresentation.filesystem_view(facts)
+    }
+    fn memory_size(&self) -> u64 {
+        FixedPresentation.memory_size()
+    }
+    fn new_filesystem_facts(
+        &self,
+        fs_type: &[u8],
+        source: &[u8],
+        _data: Option<&[u8]>,
+    ) -> Option<FsFacts> {
+        let (magic, super_options) = match fs_type {
+            b"mqueue" => (0x1980_0202, b"rw".to_vec()),
+            b"cgroup2" => (0x6367_7270, self.cgroup2_options.clone()),
+            _ => return None,
+        };
+        Some(FsFacts {
+            fs_type: fs_type.to_vec(),
+            source: source.to_vec(),
+            super_options,
+            magic,
+            dev_major: 0,
+            block_size: 4096,
+            name_max: 255,
+        })
+    }
+}
+
 /// The per-mount attributes a `mountinfo` options field shows
 /// (`show_vfsmnt_opts`), as `statmount(2)` reports them: no atime token
 /// is strictatime.
@@ -1274,6 +1373,7 @@ fn differential_bind_umount() {
     // The working directory's fact as a Chdir took it: statx(".") crosses no
     // mount, so it stays where it was however many mounts cover it later.
     let mut cwd_fact: Option<IdentifiedPath> = None;
+    let presentation = DiffPresentation::new();
     for step in script() {
         match &step {
             Step::Chdir(dir) => {
@@ -1322,7 +1422,7 @@ fn differential_bind_umount() {
                     })
                     .collect();
                 match model
-                    .admit_with_presentation(&caller, &req, &lookups, &FixedPresentation)
+                    .admit_with_presentation(&caller, &req, &lookups, &presentation)
                     .expect("divergence")
                 {
                     Decision::Refuse(r) => match want {
@@ -1549,7 +1649,7 @@ fn differential_bind_umount() {
         .filter(|s| !matches!(s, Step::Seed(_) | Step::Chdir(_)))
         .count();
     assert_eq!(checked_steps, non_seed);
-    assert!(checked_steps >= 44, "script shrank: {checked_steps}");
+    assert!(checked_steps >= 48, "script shrank: {checked_steps}");
     let _ = std::fs::remove_dir_all(&sandbox);
     let _ = std::io::stdout().flush();
 }
