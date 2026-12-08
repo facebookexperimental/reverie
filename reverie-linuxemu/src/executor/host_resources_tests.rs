@@ -176,11 +176,76 @@ fn host_resources_exec_request(memory: &mut GuestMemory, path: &[u8]) -> Syscall
     )
 }
 
-/// Writes `image` to `path`, executable by its owner.
+/// Writes `image` to `path`, executable by its owner, from a child process
+/// (`write_executable_from_child`).
 fn host_resources_write_executable(path: &std::path::Path, image: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, image).unwrap();
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    write_executable_from_child(libc::AT_FDCWD, &name, libc::O_TRUNC, image);
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Writes `image` to `name` below `dirfd`, created mode 0700 with the open
+/// flags `extra` (`O_TRUNC`, or `O_EXCL` for a new file), from a child
+/// process, for a program a test then execs natively.
+///
+/// This process never holds the file open for writing. A process another
+/// test forks holds a copy of every descriptor this one has until it execs,
+/// and while any copy of a writable descriptor of the file is open, an exec
+/// of it fails with `ETXTBSY` (dh-h5fzi0, items 8 and 10). The child keeps
+/// `dirfd` and drops every other descriptor it inherited (`close_range`),
+/// then writes and exits, making only async-signal-safe calls, as a child of
+/// a threaded process must.
+fn write_executable_from_child(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+    extra: libc::c_int,
+    image: &[u8],
+) {
+    // SAFETY: the child calls only async-signal-safe system calls on memory
+    // the fork copied, and ends with _exit.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: as above; every pointer is to the copied memory.
+        unsafe {
+            let keep = if dirfd >= 0 { dirfd } else { -1 };
+            if keep >= 3 {
+                libc::syscall(libc::SYS_close_range, 3, keep - 1, 0);
+            }
+            libc::syscall(libc::SYS_close_range, (keep + 1).max(3), u32::MAX, 0);
+            let fd = libc::openat(
+                dirfd,
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | extra,
+                0o700,
+            );
+            if fd < 0 {
+                libc::_exit(1);
+            }
+            let mut written = 0;
+            while written < image.len() {
+                let count = libc::write(
+                    fd,
+                    image[written..].as_ptr().cast(),
+                    image.len() - written,
+                );
+                if count <= 0 {
+                    libc::_exit(2);
+                }
+                written += count as usize;
+            }
+            libc::_exit(if libc::close(fd) == 0 { 0 } else { 3 });
+        }
+    }
+    assert!(child > 0, "fork: {}", std::io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child forked above, into a local.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "writing {name:?}: wait status {status:#x}"
+    );
 }
 
 /// Execs `request` from `leader` with this process's soft `RLIMIT_AS`

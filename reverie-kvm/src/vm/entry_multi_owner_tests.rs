@@ -37,7 +37,11 @@ mod entry_multi_owner_tests {
     use crate::failure::FailureContext;
     use crate::failure::RunFailure;
 
-    const BOUND: Duration = Duration::from_secs(5);
+    /// A bound that only stops a hang: each wait is on a release or event
+    /// the test itself makes happen, at once on an idle host and in seconds
+    /// on a loaded one, where a 5 s bound failed correct runs (dh-h5fzi0,
+    /// item 7). No assertion depends on how long a wait took.
+    const BOUND: Duration = Duration::from_secs(120);
     const MASK: u64 = 0x20_1000;
     const TIMEOUT: u64 = 0x20_1010;
     const BYTES: u64 = 0x20_1030;

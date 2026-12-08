@@ -1240,8 +1240,8 @@ fn a_program_deeper_than_a_page_is_refused_before_anything_is_published() {
     let name = "d".repeat(250);
     let parent_file = std::fs::File::open(&parent).unwrap();
     let deep_name = CString::new(name.clone()).unwrap();
-    // SAFETY: live descriptors and NUL-terminated names; the results are owned.
-    let (deep, mut program) = unsafe {
+    // SAFETY: a live descriptor and a NUL-terminated name; the result is owned.
+    let deep = unsafe {
         assert_eq!(
             libc::mkdirat(parent_file.as_raw_fd(), deep_name.as_ptr(), 0o755),
             0,
@@ -1257,28 +1257,16 @@ fn a_program_deeper_than_a_page_is_refused_before_anything_is_published() {
             "open the deep directory: {}",
             std::io::Error::last_os_error()
         );
-        let program = libc::openat(
-            fd,
-            c"prog".as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-            0o700,
-        );
-        assert!(
-            program >= 0,
-            "create the deep program: {}",
-            std::io::Error::last_os_error()
-        );
-        (
-            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd),
-            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(program),
-        )
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
     };
-    std::io::Write::write_all(
-        &mut program,
+    // Written from a child, so no copy of a writable descriptor of it is
+    // left in a process another test forks when it is exec'd natively below.
+    write_executable_from_child(
+        deep.as_raw_fd(),
+        c"prog",
+        libc::O_EXCL,
         &crate::elf::minimal_test_elf(&EXEC_INTERPRETER_EXIT_ZERO),
-    )
-    .unwrap();
-    drop(program);
+    );
     assert_eq!(
         native_execve(&deep, b"./prog", &[]),
         Ok(0),

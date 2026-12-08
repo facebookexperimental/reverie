@@ -8283,6 +8283,13 @@ mod tests {
     /// of physical 0x80_0000, which these tests use as scratch memory.
     const STACK_SCRATCH: u64 = crate::memory::USER_ADDRESS_END - crate::elf::STACK_LIMIT;
 
+    /// A wall bound that only stops a hang, for a wait on something the test
+    /// itself makes happen (a worker's store and wake, a controller's
+    /// release): it comes at once on an idle host and can take seconds on a
+    /// loaded one, so a short bound failed tests whose code was right
+    /// (dh-h5fzi0, item 7). No assertion depends on how long the wait took.
+    const HANG_ONLY: std::time::Duration = std::time::Duration::from_secs(120);
+
     use super::*;
 
     /// The raw wait status of a dumpable guest that SIGSEGV kills: the core
@@ -11788,17 +11795,16 @@ mod tests {
                         .unwrap()
                         .take()
                         .unwrap()
-                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .recv_timeout(HANG_ONLY)
                         .unwrap();
                 }
                 return;
             }
             if let Some(receiver) = self.wake_observed.lock().unwrap().take() {
-                self.wake_slots.lock().unwrap().push(
-                    receiver
-                        .recv_timeout(std::time::Duration::from_secs(2))
-                        .unwrap_or(None),
-                );
+                self.wake_slots
+                    .lock()
+                    .unwrap()
+                    .push(receiver.recv_timeout(HANG_ONLY).unwrap_or(None));
             }
             let group = self.group.lock().unwrap().as_ref().unwrap().clone();
             let slot = group.reserve_transport_slot(3).unwrap();
@@ -11866,7 +11872,7 @@ mod tests {
         // already failed. It never retries or extends the futex's own bound.
         let waiter_result = || result_receiver.recv_timeout(std::time::Duration::from_secs(1));
         let parking = std::sync::atomic::AtomicI32::new(0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + HANG_ONLY;
         loop {
             let moved = unsafe {
                 libc::syscall(
@@ -12019,7 +12025,7 @@ mod tests {
                 let physical = memory.user_range_to_guest(address, 4).unwrap();
                 let host = memory.host_address() + physical - memory.guest_base();
                 let bound = libc::timespec {
-                    tv_sec: 1,
+                    tv_sec: HANG_ONLY.as_secs() as libc::time_t,
                     tv_nsec: 0,
                 };
                 ready_sender.send(()).unwrap();
@@ -12053,9 +12059,7 @@ mod tests {
                 wake_sender.send(slot).unwrap();
                 (result, error)
             });
-            ready_receiver
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .unwrap();
+            ready_receiver.recv_timeout(HANG_ONLY).unwrap();
             qualify_waiter_enrollment(
                 parent.memory.host_address()
                     + parent.memory.user_range_to_guest(address, 4).unwrap()
@@ -12068,9 +12072,7 @@ mod tests {
         };
         crate::runtime::start_pending_children(&starts).unwrap();
         if cancel_before_start {
-            started_receiver
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .unwrap();
+            started_receiver.recv_timeout(HANG_ONLY).unwrap();
             parent.thread_group.cancel_workers();
             release_sender.send(()).unwrap();
         }
@@ -12579,10 +12581,7 @@ mod tests {
                     let watchdog_rescued = rescued.clone();
                     let watchdog_global = global.clone();
                     cleanup.watchdog = Some(std::thread::spawn(move || {
-                        if wait_done
-                            .recv_timeout(std::time::Duration::from_secs(2))
-                            .is_err()
-                        {
+                        if wait_done.recv_timeout(HANG_ONLY).is_err() {
                             watchdog_rescued.store(true, Ordering::Release);
                             if let Some(wake) = watchdog_global.wake.lock().unwrap().take() {
                                 let _ = wake.send(());

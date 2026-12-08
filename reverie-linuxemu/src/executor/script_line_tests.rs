@@ -4,9 +4,9 @@
 
 /// Writes `body` to `path`, executable by its owner.
 fn script_line_write_executable(path: &std::path::Path, body: &[u8]) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // From a child, as every program a test may exec natively is written
+    // (`write_executable_from_child`).
+    host_resources_write_executable(path, body);
 }
 
 /// What `resolve_exec_shebang` makes of an exec of the script at `path` with

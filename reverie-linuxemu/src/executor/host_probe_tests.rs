@@ -147,6 +147,51 @@ pub(super) fn in_namespace(module: &str, test: &str) -> bool {
     false
 }
 
+/// Whether this process is the child [`alone`] started for `test`, a test of
+/// the module whose path is `module`. In the parent, runs exactly that test
+/// in a child process of this test binary, the only test there, checks that
+/// it passed, and answers false.
+///
+/// For a test whose result depends on the last close of a descriptor: in
+/// this process other tests fork, and each forked child holds a copy of
+/// every descriptor until it execs, so a close here may not be the last one
+/// (dh-h5fzi0, item 11). Alone in its process, no other test forks.
+pub(super) fn alone(module: &str, test: &str) -> bool {
+    const TEST: &str = "REVERIE_LINUXEMU_ALONE_TEST";
+    if std::env::var(TEST).as_deref() == Ok(test) {
+        return true;
+    }
+    let results = Scratch::new();
+    let log = results.0.join("libtest.log");
+    let module = module.split_once("::").map_or(module, |(_, path)| path);
+    let name = format!("{module}::{test}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &name,
+            "--nocapture",
+            "--test-threads=1",
+            "--logfile",
+        ])
+        .arg(&log)
+        .env(TEST, test)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{test} alone: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("ok {name}\n"),
+        "{test}: the child's execution record"
+    );
+    false
+}
+
 fn c_path(path: &Path) -> CString {
     CString::new(path.as_os_str().as_bytes()).unwrap()
 }

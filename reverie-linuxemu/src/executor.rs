@@ -12777,8 +12777,18 @@ mod tests {
         }
     }
 
+    /// Run alone in a process of its own (`host_probe_tests::alone`): the
+    /// write after the guest's close of the read end must see the last
+    /// reader gone (EPIPE), which a copy of the read end in a process another
+    /// test forked would keep.
     #[test]
     fn pipe_syscalls_create_owned_guest_descriptors() {
+        if !super::host_probe_tests::alone(
+            module_path!(),
+            "pipe_syscalls_create_owned_guest_descriptors",
+        ) {
+            return;
+        }
         const PIPE_FDS: u64 = 0x100;
         const PAYLOAD: u64 = 0x200;
         const READ_BUFFER: u64 = 0x300;
@@ -23555,6 +23565,19 @@ mod tests {
             );
             let sockets: [i32; 2] = read_struct(&f.memory, 0x900);
             let sender = sockets[0];
+            // The receiver refuses to receive before it closes, so the send
+            // fails with EPIPE from the socket's own state
+            // (`unix_stream_sendmsg` checks the peer's RCV_SHUTDOWN). A close
+            // alone ends the socket only once every copy of its descriptor is
+            // closed, and a process another test forks holds one until it
+            // execs (dh-h5fzi0, item 9).
+            assert_eq!(
+                f.call(
+                    libc::SYS_shutdown,
+                    [sockets[1] as u64, libc::SHUT_RD as u64, 0, 0, 0, 0]
+                ),
+                0
+            );
             assert_eq!(
                 f.call(libc::SYS_close, [sockets[1] as u64, 0, 0, 0, 0, 0]),
                 0
