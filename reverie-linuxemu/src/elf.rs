@@ -1124,6 +1124,19 @@ pub struct FsContext {
     pub cwd: PathBuf,
     pub cwd_fd: std::fs::File,
     pub umask: libc::mode_t,
+    /// The root a `chroot(2)` gave the task (Linux: `fs_struct.root`), or
+    /// `None` for the root this executor runs with. Fork and clone copy it
+    /// and exec keeps it, as Linux copies and keeps `fs_struct`.
+    pub root: Option<std::sync::Arc<GuestRoot>>,
+}
+
+/// A directory a task made its root with `chroot(2)`: an `O_PATH` handle on
+/// it, from which every lookup of the task's absolute names starts and above
+/// which none climbs (`RESOLVE_IN_ROOT`). The handle keeps the directory the
+/// root even if it is renamed, as Linux's `fs_struct.root` holds a path.
+#[derive(Debug)]
+pub struct GuestRoot {
+    pub dir: std::fs::File,
 }
 
 /// A task's credentials (Linux: the capability half of `struct cred`).
@@ -1561,6 +1574,7 @@ impl LoadedStaticElf {
                 cwd: self.fs_context.cwd.clone(),
                 cwd_fd: cwd_fd.into_file(),
                 umask: self.fs_context.umask,
+                root: self.fs_context.root.clone(),
             },
             files: private_copy_gate.bind(
                 files
@@ -1829,6 +1843,8 @@ impl LoadedStaticElf {
         self.is_traced_tree_root = previous.is_traced_tree_root;
         self.signal_dequeue_failure = previous.signal_dequeue_failure;
         self.fs_context.umask = previous.fs_context.umask;
+        // An exec keeps the task's root (fs_struct survives execve).
+        self.fs_context.root = previous.fs_context.root;
         self.linux_personality = previous.linux_personality;
         self.ids_per_task = previous.ids_per_task;
         self.host_metadata_timestamps = previous.host_metadata_timestamps;
@@ -2624,6 +2640,9 @@ fn load_executable(
             cwd: cwd.path().to_owned(),
             cwd_fd,
             umask: launcher.umask,
+            // An exec's image takes the execing task's root when it commits
+            // (`inherit_process_state_locked`).
+            root: None,
         },
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,

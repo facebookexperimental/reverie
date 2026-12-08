@@ -780,6 +780,11 @@ fn execute_basic_syscall_inner(
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchdir(state, args)
         }
+        _ if number == libc::SYS_chroot as u64 => {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-kvm-chroot): Review chroot's per-task root on KVM.
+            chroot(memory, state, args)
+        }
         _ if number == libc::SYS_getdents64 as u64 => {
             getdents64(&mut ProviderMemory(memory), state, args)
         }
@@ -1143,6 +1148,8 @@ impl ElfExecutor {
         self.state.signal_refusal = None;
         self.state.pidfd_refusal = None;
         take_receive_refused_for_descriptors();
+        // Forget a changed-root refusal no call's end took.
+        let _ = changed_root_refusal(0);
         take_receive_refused_for_unwritable_buffer();
         take_run_failure();
         // The copies this call reaches stay its own until it returns, and
@@ -1328,6 +1335,7 @@ impl ElfExecutor {
                     .or_else(|| receive_descriptors_refusal(result))
                     .or_else(|| unwritable_record_buffer_refusal(result))
                     .or_else(|| userfaultfd_refusal(request, result))
+                    .or_else(|| changed_root_refusal(result))
                 {
                     self.unsupported_refusal = Some(refusal);
                 }

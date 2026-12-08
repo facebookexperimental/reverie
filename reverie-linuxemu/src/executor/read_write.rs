@@ -227,7 +227,8 @@ impl ExecBase {
     /// root, which a lookup reaches by an absolute path.
     fn host_dirfd(&self, state: &LoadedStaticElf) -> Option<RawFd> {
         match self {
-            Self::Root => None,
+            // A root `chroot` changed is looked up from by its handle.
+            Self::Root => guest_root_fd(state),
             Self::Cwd => Some(state.fs_context.cwd_fd.as_raw_fd()),
             Self::Directory(directory) => Some(directory.as_raw_fd()),
             Self::GuestDescriptor(host_fd) => Some(*host_fd),
@@ -238,8 +239,9 @@ impl ExecBase {
 /// An exec path, looked up as far as `exec_lookup` goes.
 struct ExecLookup {
     base: ExecBase,
-    /// The part still to look up below `base`, with no `..` component and
-    /// no leading `/`.
+    /// The part still to look up below `base`, with no leading `/`, and no
+    /// `..` component but beneath a changed root, where the lookup from the
+    /// root resolves it (`exec_lookup`).
     rest: Vec<u8>,
     /// The spelling from the root of `rest` below `base`, where the base's
     /// path is known: an fd link or the caller's own exe link is recognized
@@ -276,10 +278,27 @@ struct ExecLookup {
 ///
 /// The root is this process's: the guest's absolute paths are this process's
 /// (`host_dirfd_and_path`), and a `..` at the root stays there (fs/namei.c
-/// follow_dotdot). That holds while the guest's root is this process's root;
-/// an emulated chroot or pivot_root would have to make these lookups with
-/// RESOLVE_IN_ROOT from the guest's root.
+/// follow_dotdot). Under a root `chroot` changed, the name is looked up whole
+/// from that root with RESOLVE_IN_ROOT (`path_in_root`), and since `/proc` is
+/// the new root's, where this executor mounts no procfs, no segment of it is
+/// an fd link or the exe link; a relative name from a working directory
+/// outside the root is looked up from there.
 fn exec_lookup(state: &LoadedStaticElf, path: &[u8]) -> Result<ExecLookup, i64> {
+    if state.fs_context.root.is_some() {
+        let cwd = state.fs_context.cwd_fd.as_raw_fd();
+        return Ok(match path_in_root(state, cwd, path)? {
+            Some((_, below_root)) => ExecLookup {
+                base: ExecBase::Root,
+                rest: below_root.into_bytes(),
+                spelling: None,
+            },
+            None => ExecLookup {
+                base: ExecBase::Cwd,
+                rest: path.to_vec(),
+                spelling: None,
+            },
+        });
+    }
     let (mut base, mut rest) = if path.starts_with(b"/") {
         (ExecBase::Root, exec_strip_leading_slashes(path).to_vec())
     } else {

@@ -424,6 +424,10 @@ pub(super) fn bind(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6
     if memory.user().read(args[1], &mut address).is_err() {
         return negative_errno(libc::EFAULT);
     }
+    // A Unix socket path under a changed root is refused by name.
+    if let Some(refused) = refuse_unix_path_in_changed_root(state, &address) {
+        return refused;
+    }
     let family = libc::sa_family_t::from_ne_bytes(
         address[..std::mem::size_of::<libc::sa_family_t>()]
             .try_into()
@@ -984,6 +988,10 @@ pub(super) fn connect(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
     if memory.user().read(args[1], &mut address).is_err() {
         return negative_errno(libc::EFAULT);
     }
+    // A Unix socket path under a changed root is refused by name.
+    if let Some(refused) = refuse_unix_path_in_changed_root(state, &address) {
+        return refused;
+    }
     let family = libc::sa_family_t::from_ne_bytes(
         address[..std::mem::size_of::<libc::sa_family_t>()]
             .try_into()
@@ -1070,6 +1078,12 @@ pub(super) fn sendto(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64;
     let mut address = vec![0; address_length as usize];
     if args[4] != 0 && address_length != 0 && memory.user().read(args[4], &mut address).is_err() {
         return negative_errno(libc::EFAULT);
+    }
+    if args[4] != 0 {
+        // A Unix socket path under a changed root is refused by name.
+        if let Some(refused) = refuse_unix_path_in_changed_root(state, &address) {
+            return refused;
+        }
     }
     let address_pointer = if args[4] == 0 {
         std::ptr::null()
@@ -2414,6 +2428,10 @@ pub(super) fn sendmsg(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
             .is_err()
     {
         return negative_errno(libc::EFAULT);
+    }
+    // A Unix socket path under a changed root is refused by name.
+    if let Some(refused) = refuse_unix_path_in_changed_root(state, &name) {
+        return refused;
     }
     if control_capacity != 0
         && memory

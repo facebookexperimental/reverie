@@ -152,6 +152,11 @@ pub enum UnsupportedOperation {
     /// refusal's diagnostic names when the backend makes it. A backend that
     /// refuses one received nothing.
     UnwritableRecordBuffer,
+    /// A call that names a file by path, on a task whose root `chroot(2)`
+    /// changed, which the backend cannot look up from that root, so that it
+    /// would reach a file outside the task's root. A backend that refuses it
+    /// changed nothing; the refusal's diagnostic names the call.
+    ChangedRoot,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,

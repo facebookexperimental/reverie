@@ -136,6 +136,8 @@ mod proc;
 use proc::*;
 mod read_write;
 use read_write::*;
+mod root;
+use root::*;
 mod file;
 use file::*;
 mod event_fds;
@@ -536,6 +538,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             cwd: cwd.to_owned(),
             cwd_fd: std::fs::File::open(cwd).unwrap(),
             umask: 0o022,
+            root: None,
         },
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
@@ -2560,6 +2563,234 @@ mod tests {
     /// namespace, byte for byte, through `/proc/self` and the process's own
     /// `/proc/<pid>`, with no extension registered, and size 0 in a path stat
     /// like every read-time file.
+    fn chroot_to(memory: &mut GuestMemory, state: &mut LoadedStaticElf, path: &str) -> i64 {
+        write_c_string(memory, 0x200, path);
+        syscall_result(memory, state, libc::SYS_chroot, [0x200, 0, 0, 0, 0, 0])
+    }
+
+    fn read_whole(
+        memory: &mut GuestMemory,
+        state: &mut LoadedStaticElf,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        let fd = open_readonly(memory, state, path);
+        if fd < 0 {
+            return Err(fd);
+        }
+        let content = read_fd_to_end(memory, state, fd);
+        assert_eq!(close(state, fd as u64), 0);
+        Ok(content)
+    }
+
+    /// chroot(2)'s checks, in Linux's order (fs/open.c `ksys_chroot`): the
+    /// lookup's errors, then search permission on the directory, then
+    /// `CAP_SYS_CHROOT`; and a root that is the executor's own leaves the
+    /// task's lookups as they were.
+    #[test]
+    fn chroot_checks_its_target_as_linux_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestDir::new();
+        std::fs::create_dir(root.0.join("dir")).unwrap();
+        std::fs::write(root.0.join("file"), b"x").unwrap();
+        std::fs::create_dir(root.0.join("closed")).unwrap();
+        std::fs::set_permissions(
+            root.0.join("closed"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        assert_eq!(
+            chroot_to(&mut memory, &mut state, "missing"),
+            negative_errno(libc::ENOENT)
+        );
+        assert_eq!(
+            chroot_to(&mut memory, &mut state, "file"),
+            negative_errno(libc::ENOTDIR)
+        );
+        assert_eq!(
+            chroot_to(&mut memory, &mut state, ""),
+            negative_errno(libc::ENOENT)
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chroot,
+                [0x10_0000, 0, 0, 0, 0, 0]
+            ),
+            negative_errno(libc::EFAULT)
+        );
+        assert_eq!(chroot_to(&mut memory, &mut state, "/"), 0);
+        assert!(
+            state.fs_context.root.is_none(),
+            "the executor's own root changed the task's lookups"
+        );
+
+        let full = state.credentials.capability_effective;
+        state.credentials.capability_effective = full & !((1 << 1) | (1 << 2));
+        assert_eq!(
+            chroot_to(&mut memory, &mut state, "closed"),
+            negative_errno(libc::EACCES)
+        );
+        state.credentials.capability_effective = full & !(1 << 18);
+        assert_eq!(
+            chroot_to(&mut memory, &mut state, "dir"),
+            negative_errno(libc::EPERM)
+        );
+        assert!(state.fs_context.root.is_none());
+        state.credentials.capability_effective = full;
+        assert_eq!(chroot_to(&mut memory, &mut state, "dir"), 0);
+        assert!(state.fs_context.root.is_some());
+    }
+
+    /// Below a changed root an absolute name starts at the root, `..` at the
+    /// root stays there, an absolute symbolic link restarts there, and a
+    /// change of a name stays below it; the working directory from before
+    /// the chroot still reaches outside it, and getcwd names it as Linux
+    /// does, then the root as `/` once the task changes to it.
+    #[test]
+    fn a_changed_root_bounds_every_lookup_as_linux_does() {
+        let root = TestDir::new();
+        let new_root = root.0.join("new-root");
+        std::fs::create_dir_all(new_root.join("sub")).unwrap();
+        std::fs::write(new_root.join("marker"), b"root").unwrap();
+        std::fs::write(root.0.join("marker"), b"outside").unwrap();
+        std::os::unix::fs::symlink("/marker", new_root.join("sub/abs")).unwrap();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        assert_eq!(chroot_to(&mut memory, &mut state, "new-root"), 0);
+
+        for path in ["/marker", "/../../marker", "/sub/abs", "/sub/../../marker"] {
+            assert_eq!(
+                read_whole(&mut memory, &mut state, path),
+                Ok(b"root".to_vec()),
+                "{path}"
+            );
+        }
+        // The working directory is still the old one, outside the root.
+        assert_eq!(
+            read_whole(&mut memory, &mut state, "marker"),
+            Ok(b"outside".to_vec())
+        );
+        let getcwd = |memory: &mut GuestMemory, state: &mut LoadedStaticElf| {
+            let length =
+                syscall_result(memory, state, libc::SYS_getcwd, [0x800, 0x400, 0, 0, 0, 0]);
+            assert!(length > 0, "getcwd: {length}");
+            let mut text = vec![0; length as usize - 1];
+            memory.read(0x800, &mut text).unwrap();
+            text
+        };
+        let unreachable = getcwd(&mut memory, &mut state);
+        assert!(
+            unreachable.starts_with(b"(unreachable)/"),
+            "{:?}",
+            String::from_utf8_lossy(&unreachable)
+        );
+
+        write_c_string(&mut memory, 0x200, "/");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chdir,
+                [0x200, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(getcwd(&mut memory, &mut state), b"/");
+        write_c_string(&mut memory, 0x200, "..");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chdir,
+                [0x200, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(getcwd(&mut memory, &mut state), b"/");
+        assert_eq!(
+            read_whole(&mut memory, &mut state, "sub/../../marker"),
+            Ok(b"root".to_vec())
+        );
+
+        // A directory made through `..` is made at the root.
+        write_c_string(&mut memory, 0x200, "/../made");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_mkdir,
+                [0x200, 0o755, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(new_root.join("made").is_dir());
+        assert!(!root.0.join("made").exists());
+        write_c_string(&mut memory, 0x200, "/../made");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_rmdir,
+                [0x200, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(!new_root.join("made").exists());
+    }
+
+    /// Below a changed root, a Unix socket address that names a path is
+    /// refused by name before it reaches a socket, since the executor would
+    /// look its path up from its own root.
+    #[test]
+    fn a_unix_socket_path_below_a_changed_root_is_refused_by_name() {
+        let root = TestDir::new();
+        std::fs::create_dir(root.0.join("new-root")).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "new-root");
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_chroot as u64, [0x200, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        let socket = executor.execute(
+            &SyscallRequest::new(
+                libc::SYS_socket as u64,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
+            ),
+            &memory,
+        );
+        assert!(socket >= 0, "socket: {socket}");
+        let mut address = [0u8; 110];
+        address[..2].copy_from_slice(&(libc::AF_UNIX as libc::sa_family_t).to_ne_bytes());
+        address[2..7].copy_from_slice(b"/sock");
+        memory.write(0x400, &address).unwrap();
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(
+                    libc::SYS_bind as u64,
+                    [socket as u64, 0x400, address.len() as u64, 0, 0, 0]
+                ),
+                &memory,
+            ),
+            negative_errno(libc::ENOSYS)
+        );
+        let refusal = executor
+            .take_unsupported_refusal()
+            .expect("a named refusal");
+        assert_eq!(
+            refusal.operation,
+            reverie::UnsupportedOperation::ChangedRoot
+        );
+        assert!(!root.0.join("new-root/sock").exists());
+        assert!(!root.0.join("sock").exists());
+    }
+
     /// An open of the caller's own `exe` link for reading opens the program
     /// it runs, as Linux follows `proc_exe_link` (fs/proc/base.c): a new
     /// description of the retained image at offset 0, through every spelling
