@@ -809,6 +809,93 @@ impl Model {
         Ok(bound)
     }
 
+    /// Apply a removal made outside the model's transitions: Linux
+    /// lazily detaches every mount whose mount point is unlinked or
+    /// removed, in every mount namespace, whoever removes it
+    /// (`detach_mounts`, fs/namespace.c, since Linux 3.18: "Lazily
+    /// remove mounts on unlinked files and directories"). A host that
+    /// removes such a directory (a login manager tearing down a user's
+    /// runtime directory, say) thereby detaches the copies of the mount
+    /// in a consumer's namespaces, which no request of the consumer's
+    /// caused and no prediction can include.
+    ///
+    /// `observed` is a kernel reading of `ns` taken outside any
+    /// transition. Every visible mount of `ns` bound to a kernel ID
+    /// the reading lacks is detached, with its subtree, as
+    /// `umount_tree` detaches it there; nothing else changes. The
+    /// reading must account for the rest: each vanished mount's whole
+    /// subtree vanished with it, every bound mount still listed is
+    /// where the model has it (`verify_table`'s rules), and no row is
+    /// new. Anything else is a [`Divergence`] and leaves the model
+    /// unchanged. Returns the detached mounts, roots first.
+    pub fn detach_vanished(
+        &mut self,
+        ns: NsId,
+        observed: &[KernelMount],
+    ) -> Result<Vec<MountId>, Divergence> {
+        let listed: BTreeMap<u64, ()> = observed.iter().map(|k| (k.mount_id, ())).collect();
+        let visible: Vec<MountId> = self
+            .mounts_in(ns)
+            .into_iter()
+            .filter(|m| m.state == MountState::Visible)
+            .map(|m| m.id)
+            .collect();
+        let vanished: Vec<MountId> = visible
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.mounts[id]
+                    .kernel_id
+                    .is_some_and(|k| !listed.contains_key(&k))
+            })
+            .collect();
+        if vanished.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Roots of the vanished subtrees: vanished mounts whose parent did
+        // not vanish. Each root's whole subtree must have vanished.
+        let gone: BTreeMap<MountId, ()> = vanished.iter().map(|id| (*id, ())).collect();
+        let mut roots: Vec<MountId> = Vec::new();
+        for id in &vanished {
+            let parent = self.mounts[id].parent;
+            if parent == *id {
+                return Err(Divergence {
+                    detail: format!(
+                        "the namespace root (kernel {:?}) vanished outside a transition",
+                        self.mounts[id].kernel_id
+                    ),
+                });
+            }
+            if !gone.contains_key(&parent) {
+                roots.push(*id);
+            }
+        }
+        let mut detached: Vec<MountId> = Vec::new();
+        for root in &roots {
+            for id in crate::propagation::subtree_preorder(self, *root) {
+                if !gone.contains_key(&id) {
+                    return Err(Divergence {
+                        detail: format!(
+                            "a mount below one that vanished outside a transition is still listed \
+                             (kernel {:?})",
+                            self.mounts[&id].kernel_id
+                        ),
+                    });
+                }
+                detached.push(id);
+            }
+        }
+        // Apply on a copy, check the rest of the reading against it, and
+        // keep it only if everything else agrees.
+        let mut next = self.clone();
+        for id in &detached {
+            next.mounts.get_mut(id).expect("visible mount").state = MountState::Detached;
+        }
+        crate::kernel::verify_table(&next, ns, observed)?;
+        *self = next;
+        Ok(detached)
+    }
+
     /// Bind a kernel ID to a model mount that has none.
     pub(crate) fn bind_kernel(&mut self, mount: MountId, kernel_id: u64) {
         let m = self.mounts.get_mut(&mount).expect("bound mount exists");

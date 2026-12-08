@@ -740,3 +740,72 @@ fn unshare_copies_an_unbindable_mount_as_private() {
     );
     assert_eq!(done.created.len(), 2);
 }
+
+/// A mount whose mount point is removed outside the model's transitions
+/// (a host that removes a user's runtime directory after unmounting its own
+/// copy) is detached with its subtree in every namespace (`detach_mounts`,
+/// Linux 3.18+). `detach_vanished` applies that to a reading taken outside a
+/// transition, and refuses a reading that does not fit it.
+#[test]
+fn a_mount_point_removed_outside_a_transition_detaches_its_subtree() {
+    let seed = |model: &mut Model, ids: &mut CounterIds| {
+        let user = model.add_namespace(NsKind::User, None, None, ids);
+        let ns = model.add_namespace(NsKind::Mount, None, Some(user), ids);
+        let table = vec![
+            row(1000, 999, "/", "/", 1),
+            row(1001, 1000, "/run", "/", 2),
+            row(1002, 1001, "/run/user/7", "/", 3),
+            row(1003, 1002, "/run/user/7/doc", "/", 4),
+        ];
+        model
+            .seed_from_kernel(
+                ns,
+                &table,
+                &mut |_row: &KernelMount| KernelSeed {
+                    fs: tmpfs_facts(),
+                    root: None,
+                    locks: MountLocks::default(),
+                    sb_owner: Some(user),
+                    created: Timespec {
+                        sec: 1_800_000_000,
+                        nsec: 0,
+                    },
+                },
+                ids,
+            )
+            .expect("seed");
+        ns
+    };
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let ns = seed(&mut model, &mut ids);
+    // Nothing vanished: nothing changes.
+    let full = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+        row(1002, 1001, "/run/user/7", "/", 3),
+        row(1003, 1002, "/run/user/7/doc", "/", 4),
+    ];
+    assert!(model.detach_vanished(ns, &full).expect("same").is_empty());
+    // A vanished mount whose submount is still listed does not fit.
+    let partial = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+        row(1003, 1002, "/run/user/7/doc", "/", 4),
+    ];
+    assert!(model.detach_vanished(ns, &partial).is_err());
+    // The mount and its subtree vanished: both are detached, the rest stays.
+    let after = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+    ];
+    let detached = model.detach_vanished(ns, &after).expect("fits");
+    assert_eq!(detached.len(), 2);
+    let user7 = model.mount_by_kernel(1002).unwrap();
+    assert_eq!(detached[0], user7);
+    assert_eq!(model.mount(user7).unwrap().state, MountState::Detached);
+    assert!(model.visible_path(user7).is_none());
+    assert_eq!(model.mounts_in(ns).iter().filter(|m| m.state == MountState::Visible).count(), 2);
+    // The namespace root cannot vanish this way.
+    assert!(model.detach_vanished(ns, &[]).is_err());
+}
