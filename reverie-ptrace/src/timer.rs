@@ -1461,6 +1461,16 @@ impl Timer {
         }
     }
 
+    /// Classify the retained request without reading a counter or changing
+    /// timer state. A successful delivery must retain this classification
+    /// before its Tool callback can request a different event.
+    pub(crate) fn imprecise_minimum(&self) -> Option<u64> {
+        self.inner_noinit().and_then(|timer| match timer.event {
+            ActiveEvent::Imprecise { clock_min } => Some(clock_min),
+            ActiveEvent::Precise { .. } => None,
+        })
+    }
+
     /// Drives the event of a signal [`Timer::accept_signal`] accepted, with
     /// caller-owned stopped-state transitions: the caller keeps its
     /// exact-generation root-stop lease synchronized across the precise

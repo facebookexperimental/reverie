@@ -1202,6 +1202,13 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
     /// least_ `sched` has elapsed, but no guarantees are made for delivery. As a
     /// result, the event will likely have much less overhead than one set with
     /// [`Guest::set_timer_precise`].
+    ///
+    /// With [`Tool::compute_region_timer_policy`] set to
+    /// [`crate::ComputeRegionTimerPolicy::RetainedImprecisePolls`], ptrace
+    /// reports completion through `Tool::handle_compute_region_progress`
+    /// while retaining the open compute region. It does not invoke the
+    /// ordinary timer callback. An imprecise completion outside an open
+    /// region is then a named run failure.
     fn set_timer(&mut self, sched: TimerSchedule) -> Result<(), Error>;
 
     /// Request that a single timer event occur in the future according to

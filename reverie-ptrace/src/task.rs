@@ -7672,6 +7672,13 @@ impl<L: Tool + 'static> TracedTask<L> {
                 }
             },
         };
+        let retained_poll_minimum = self
+            .retains_imprecise_compute_polls()
+            .then(|| self.timer.imprecise_minimum())
+            .flatten();
+        if retained_poll_minimum.is_some() && matches!(unfinished, Some(Unfinished::Steps(_))) {
+            return Err(self.input_failure("compute-region-imprecise-interrupted-steps"));
+        }
         let armer = self.liteinst_root_stop_armer(&task);
         let held_root_stop = armer
             .as_ref()
@@ -8189,6 +8196,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         // above, which queued it again first; one that ended at any other
         // stop handed to the run loop ended the run.
         let task = self.requeue_stashed_sigtrap(task).await?;
+        if let Some(minimum) = retained_poll_minimum {
+            self.compute_region_progress(&task, minimum).await?;
+            return Ok(TimerDriveOutcome::RetainedPoll(task));
+        }
         self.compute_region_effect(&task).await?;
         let mut parked = self.park_for_gdb();
         let result = ParkedForGdb::hold(
@@ -9725,6 +9736,12 @@ impl<L: Tool + 'static> TracedTask<L> {
                 .await?
             {
                 TimerDriveOutcome::Transport(task) => HandleSignalResult::SignalSuppressed(
+                    self.resume_after_backend_transport(task)
+                        .await?
+                        .next_state_with_owner(&self.ptracer_waits)
+                        .await?,
+                ),
+                TimerDriveOutcome::RetainedPoll(task) => HandleSignalResult::SignalSuppressed(
                     self.resume_after_backend_transport(task)
                         .await?
                         .next_state_with_owner(&self.ptracer_waits)
@@ -12305,6 +12322,12 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     async fn ordinary_start(&mut self, start: OrdinaryStart) -> Result<ExitStatus, reverie::Error> {
+        if self.retains_imprecise_compute_polls() && !self.observes_compute_regions() {
+            return Err(anyhow::Error::new(
+                self.input_failure("compute-region-progress-without-observer"),
+            )
+            .into());
+        }
         if self.observes_compute_regions() {
             self.timer.use_retained_compute_transport();
         }

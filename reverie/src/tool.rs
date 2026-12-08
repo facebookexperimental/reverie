@@ -49,6 +49,58 @@ pub enum ToolStreamRole {
     BinaryReplay,
 }
 
+/// How an opted-in compute region handles a completed imprecise timer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ComputeRegionTimerPolicy {
+    /// Timer delivery closes the region before the ordinary timer callback.
+    #[default]
+    OrdinaryCallbacks,
+    /// Report stopped progress without closing the region. Precise timers
+    /// still close the region and invoke the ordinary timer callback.
+    RetainedImprecisePolls,
+}
+
+/// Progress at an actual stopped task, including every counted branch.
+///
+/// The notification may be arbitrarily late. Neither its arrival nor its
+/// observed clock is a repeatable instruction boundary. This value grants no
+/// authority to resume the task or to execute an effect in another task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeRegionProgress {
+    clock: u64,
+    minimum: u64,
+}
+
+impl ComputeRegionProgress {
+    /// Construct a report from a backend's stopped continuous counter and the
+    /// active imprecise request's minimum. Tool callers do not authenticate
+    /// stopped custody by constructing a copy of this report.
+    pub fn from_backend(clock: u64, minimum: u64) -> Self {
+        Self { clock, minimum }
+    }
+
+    /// The full continuous counter at the actual stop, in `Guest::read_clock`
+    /// units. It is not truncated to the requested minimum.
+    pub fn clock(self) -> u64 {
+        self.clock
+    }
+
+    /// The imprecise request's minimum counter value, not its actual stop.
+    pub fn minimum(self) -> u64 {
+        self.minimum
+    }
+}
+
+/// Resume the same compute region with another physical polling backstop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ComputeRegionResume {
+    /// Request another imprecise notification after this positive number of
+    /// counter ticks. This does not reset the continuous counter.
+    AfterRcbs(std::num::NonZeroU64),
+}
+
 /// Whether code running in the observed address space creates execution only
 /// through the backend's managed runtime.
 ///
@@ -921,6 +973,44 @@ pub trait Tool: Send + Sync + Default {
         false
     }
 
+    /// Select how imprecise timers complete inside ordinary compute regions.
+    /// Only ptrace currently implements retained progress. Selecting it also
+    /// requires `observes_compute_regions` to return true.
+    ///
+    /// The default retains the existing timer API. In retained mode, an
+    /// imprecise `Guest::set_timer` completion invokes
+    /// `handle_compute_region_progress` instead of closing the region or
+    /// invoking `handle_timer_event`. A precise timer keeps its existing
+    /// delivery, alignment and failure behavior in either policy.
+    fn compute_region_timer_policy(
+        _config: &<Self::GlobalState as GlobalTool>::Config,
+    ) -> ComputeRegionTimerPolicy {
+        ComputeRegionTimerPolicy::OrdinaryCallbacks
+    }
+
+    /// Report an imprecise timer's authentic stopped progress while retaining
+    /// the current compute region. There is no Arrived or new Ready callback.
+    ///
+    /// This callback may await permission while the backend keeps the task
+    /// stopped. Return a positive distance to rearm before that same region
+    /// resumes. A syscall, guest signal, intercepted instruction or other
+    /// observable endpoint still closes the region through Arrived first.
+    ///
+    /// The callback must not inject, execute guest instructions, or modify
+    /// guest registers or memory. Ptrace rejects syscall injection; the full
+    /// read-only restriction is an API obligation, not a memory capability.
+    /// The Tool owns the policy for safely using these host-timed observations.
+    /// The backend does not round the count, invent an instruction location at
+    /// the requested minimum, or establish isolation from another task.
+    /// An error fails the run and does not become a guest syscall errno.
+    async fn handle_compute_region_progress<T: Guest<Self>>(
+        &self,
+        _guest: &mut T,
+        _progress: ComputeRegionProgress,
+    ) -> Result<ComputeRegionResume, Error> {
+        Err(anyhow::anyhow!("compute-region-progress-handler-unimplemented").into())
+    }
+
     /// The task is stopped immediately before an ordinary, unbounded user
     /// continuation. The callback may wait before allowing it to resume.
     /// Native syscall transport and initial launcher setup remain outside
@@ -941,8 +1031,9 @@ pub trait Tool: Send + Sync + Default {
     /// The first observable endpoint following a released compute region,
     /// before its ordinary Tool callback or native effect. This closes that
     /// region exactly once. A timer's transport notifications and alignment
-    /// remain inside the region: only its delivered callback, or another
-    /// observable stop that interrupts alignment, closes it. A Tool watch hit
+    /// remain inside the region: only its ordinary delivered callback, or
+    /// another observable stop that interrupts alignment, closes it. Retained
+    /// imprecise progress callbacks also leave it open. A Tool watch hit
     /// during alignment stops the stepping and waits here before reporting
     /// the hit. Internal traps and duplicate group stops do not close it.
     /// Opted-in ptrace processes keep a fixed CPU placement for stable PMU

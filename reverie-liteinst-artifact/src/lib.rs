@@ -2355,8 +2355,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     ),
     (
         "reverie/src/guest.rs",
-        116670,
-        "14efe26af47e139eaf1c2a3fcce1029b84bfe270115ff932dd7722b821681064",
+        117075,
+        "6d7ecbfec7b81dd22491f333b958b8ea7aa44d000b5abee954c1509fa9dc95fb",
     ),
     (
         "reverie/src/pidfd_self.rs",
@@ -2425,8 +2425,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     ),
     (
         "reverie/src/tool.rs",
-        94706,
-        "6ae6d6ea55387125a87f70e1eb3c42619c4507ce49e47dd04fba347b8a16d3ad",
+        98766,
+        "8f0c89ba7c3f2f09a8a6feb312db81ac11f9ab7f17bfcc6755eb8e0670d5bb3b",
     ),
     (
         "reverie/src/execution_boundary.rs",
@@ -45045,6 +45045,16 @@ mod tests {
             117469,
             "194d76250a3a2d50aaf8c8d61635c66d29107f24306e3fc52de4612db6ae15c2",
         ),
+        (
+            "reverie/src/tool.rs",
+            98766,
+            "8f0c89ba7c3f2f09a8a6feb312db81ac11f9ab7f17bfcc6755eb8e0670d5bb3b",
+        ),
+        (
+            "reverie/src/guest.rs",
+            117075,
+            "6d7ecbfec7b81dd22491f333b958b8ea7aa44d000b5abee954c1509fa9dc95fb",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45226,6 +45236,10 @@ mod tests {
         (
             160,
             "0faef76126f9df75ef67ce9e3b4e512c189f31c41f06135747451f5ebab287ab",
+        ),
+        (
+            162,
+            "9394437d9cf92efd0e70592c1ed73a0901c18ccca87bdf8e15e7c266a0f1e59f",
         ),
     ];
 
@@ -47655,6 +47669,16 @@ mod tests {
                 "reverie/src/perf.rs",
                 87437,
                 "606110b360a0bcff9b162f6f62b1ca94061c1d6cdb4880541b754811d35935ba",
+            ),
+            (
+                "reverie/src/tool.rs",
+                94706,
+                "6ae6d6ea55387125a87f70e1eb3c42619c4507ce49e47dd04fba347b8a16d3ad",
+            ),
+            (
+                "reverie/src/guest.rs",
+                116670,
+                "14efe26af47e139eaf1c2a3fcce1029b84bfe270115ff932dd7722b821681064",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

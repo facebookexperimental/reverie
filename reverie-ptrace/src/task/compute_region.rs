@@ -19,12 +19,16 @@ pub(super) enum TimerDriveOutcome {
     NotTimer(Stopped),
     Transport(Stopped),
     Delivered(Stopped),
+    RetainedPoll(Stopped),
 }
 
 impl TimerDriveOutcome {
     pub(super) fn into_stopped(self) -> Stopped {
         match self {
-            Self::NotTimer(task) | Self::Transport(task) | Self::Delivered(task) => task,
+            Self::NotTimer(task)
+            | Self::Transport(task)
+            | Self::Delivered(task)
+            | Self::RetainedPoll(task) => task,
         }
     }
 }
@@ -32,6 +36,60 @@ impl TimerDriveOutcome {
 impl<L: Tool + 'static> TracedTask<L> {
     pub(super) fn observes_compute_regions(&self) -> bool {
         L::observes_compute_regions(&self.global_state.cfg)
+    }
+
+    pub(super) fn retains_imprecise_compute_polls(&self) -> bool {
+        L::compute_region_timer_policy(&self.global_state.cfg)
+            == reverie::ComputeRegionTimerPolicy::RetainedImprecisePolls
+    }
+
+    /// Observe progress without relinquishing the open region. The stopped
+    /// task remains owned by the caller across the callback's await.
+    pub(super) async fn compute_region_progress(
+        &mut self,
+        task: &Stopped,
+        minimum: u64,
+    ) -> Result<(), TraceError> {
+        if !self.compute_region_running || self.in_compute_region_callback {
+            return Err(self.input_failure("compute-region-progress-out-of-phase"));
+        }
+        self.ordinary_trace_continuation()?;
+        let clock = self.timer.try_read_clock_at(task).map_err(|error| {
+            self.publish_ordinary_failure("ptrace compute progress clock", error.into());
+            TraceError::Errno(Errno::ECANCELED)
+        })?;
+        if clock < minimum {
+            return Err(self.input_failure("compute-region-progress-before-minimum"));
+        }
+        self.in_compute_region_callback = true;
+        let result = self
+            .process_state
+            .clone()
+            .handle_compute_region_progress(
+                self,
+                reverie::ComputeRegionProgress::from_backend(clock, minimum),
+            )
+            .await;
+        self.in_compute_region_callback = false;
+        let resume = result.map_err(|error| {
+            self.publish_ordinary_failure("ptrace compute progress", error);
+            TraceError::Errno(Errno::ECANCELED)
+        })?;
+        self.ordinary_trace_continuation()?;
+        let ticks = match resume {
+            reverie::ComputeRegionResume::AfterRcbs(ticks) => ticks.get(),
+            _ => return Err(self.input_failure("compute-region-progress-resume-unsupported")),
+        };
+        if clock.checked_add(ticks).is_none() {
+            return Err(self.input_failure("compute-region-progress-rearm-overflow"));
+        }
+        self.timer
+            .request_event(crate::timer::TimerEventRequest::Imprecise(ticks))
+            .map_err(|error| {
+                self.publish_ordinary_failure("ptrace compute progress rearm", error.into());
+                TraceError::Errno(Errno::ECANCELED)
+            })?;
+        Ok(())
     }
 
     pub(super) async fn compute_region_ready(&mut self) -> Result<(), TraceError> {
@@ -170,7 +228,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct AlignedRegionTool;
+    struct AlignedRegionTool<const RETAIN_IMPRECISE: bool>;
 
     #[derive(Default)]
     struct AlignmentGlobal;
@@ -185,7 +243,7 @@ mod tests {
     }
 
     #[reverie::tool]
-    impl Tool for AlignedRegionTool {
+    impl<const RETAIN_IMPRECISE: bool> Tool for AlignedRegionTool<RETAIN_IMPRECISE> {
         type GlobalState = AlignmentGlobal;
         type ThreadState = State;
 
@@ -197,6 +255,14 @@ mod tests {
 
         fn observes_compute_regions(_: &u64) -> bool {
             true
+        }
+
+        fn compute_region_timer_policy(_: &u64) -> reverie::ComputeRegionTimerPolicy {
+            if RETAIN_IMPRECISE {
+                reverie::ComputeRegionTimerPolicy::RetainedImprecisePolls
+            } else {
+                reverie::ComputeRegionTimerPolicy::OrdinaryCallbacks
+            }
         }
 
         fn observes_sigreturns(_: &u64) -> bool {
@@ -274,11 +340,11 @@ mod tests {
         }
     }
 
-    fn alignment_control(ticks: u64, branches: u64) {
+    fn alignment_control<const RETAIN_IMPRECISE: bool>(ticks: u64, branches: u64) {
         // This control requires a working branch counter; inability to create
         // one remains a test failure for the runner to classify, not a pass.
         crate::testing::run_tokio_test(async {
-            let tracer = crate::spawn_fn_with_config::<AlignedRegionTool, _>(
+            let tracer = crate::spawn_fn_with_config::<AlignedRegionTool<RETAIN_IMPRECISE>, _>(
                 move || crate::testing::do_branches(branches),
                 ticks,
                 false,
@@ -296,11 +362,19 @@ mod tests {
 
     #[test]
     fn precise_alignment_stays_inside_the_released_compute_region() {
-        alignment_control(1, 1_000);
+        alignment_control::<false>(1, 1_000);
     }
 
     #[test]
     fn retained_compute_notifications_reach_the_original_precise_target() {
-        alignment_control(60_000, 80_000);
+        alignment_control::<false>(60_000, 80_000);
+    }
+
+    #[test]
+    fn retained_imprecise_policy_preserves_precise_timer_delivery() {
+        alignment_control::<true>(60_000, 80_000);
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod progress_tests;
