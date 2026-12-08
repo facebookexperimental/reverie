@@ -4423,6 +4423,7 @@ impl KvmBackend {
                 let handle = crate::supervisor_thread::builder()
                     .name(format!("reverie-kvm-guest-{child_tid}"))
                     .spawn(move || {
+                        crate::executor::mark_task_thread();
                         let _completion_notice = completion_notice;
                         let mut run_child = move || {
                             let driver = child.start_entry_driver();
@@ -4938,6 +4939,7 @@ impl KvmBackend {
                         subscriptions,
                         child_exit_context,
                     )| {
+                        crate::executor::mark_task_thread();
                         let driver = child.backend.start_entry_driver();
                         child.executor.bind_address_space(&child.backend.memory);
                         let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -5338,6 +5340,7 @@ impl KvmBackend {
                         config,
                         subscriptions,
                     )| {
+                        crate::executor::mark_task_thread();
                         let _completion_notice = completion_notice;
                         let run_child = move || {
                             let driver = child.start_entry_driver();

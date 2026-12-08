@@ -141,6 +141,7 @@ use root::*;
 mod file;
 mod mount_ns;
 use file::*;
+pub use mount_ns::mark_task_thread;
 mod event_fds;
 use event_fds::*;
 mod facts;
@@ -2840,6 +2841,9 @@ mod tests {
         ) {
             return;
         }
+        // The backend marks a task's own thread; this test's thread stands
+        // for one.
+        super::mount_ns::mark_task_thread();
         let dir = TestDir::new();
         let target = dir.0.join("m");
         std::fs::create_dir(&target).unwrap();
@@ -2912,6 +2916,9 @@ mod tests {
         ) {
             return;
         }
+        // The backend marks a task's own thread; this test's thread stands
+        // for one.
+        super::mount_ns::mark_task_thread();
         let dir = TestDir::new();
         let new_root = dir.0.join("new");
         std::fs::create_dir_all(new_root.join("old")).unwrap();
@@ -3088,6 +3095,9 @@ mod tests {
         ) {
             return;
         }
+        // The backend marks a task's own thread; this test's thread stands
+        // for one.
+        super::mount_ns::mark_task_thread();
         let dir = TestDir::new();
         let new_root = dir.0.join("new");
         std::fs::create_dir_all(new_root.join("old")).unwrap();
@@ -3131,6 +3141,9 @@ mod tests {
         ) {
             return;
         }
+        // The backend marks a task's own thread; this test's thread stands
+        // for one.
+        super::mount_ns::mark_task_thread();
         let dir = TestDir::new();
         let new_root = dir.0.join("new");
         std::fs::create_dir_all(new_root.join("old")).unwrap();
@@ -3183,6 +3196,53 @@ mod tests {
             "truncate changed the file"
         );
         remove_pivoted_directory(dir, &held, &parent);
+    }
+
+    /// On a thread not marked as a task's own (`mark_task_thread`), such as
+    /// the one that drives the run and runs its first process, unshare of a
+    /// mount namespace is refused by name before anything changes; and in the
+    /// namespace the run started in, which the supervisor's threads share,
+    /// so are mount and umount2.
+    #[test]
+    fn mount_namespace_calls_that_would_reach_the_supervisor_are_refused_by_name() {
+        let root = TestDir::new();
+        std::fs::create_dir(root.0.join("m")).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "none");
+        write_c_string(&mut memory, 0x300, "m");
+        write_c_string(&mut memory, 0x400, "tmpfs");
+        for (request, diagnostic) in [
+            (
+                SyscallRequest::new(
+                    libc::SYS_unshare as u64,
+                    [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0],
+                ),
+                super::mount_ns::FIRST_PROCESS_UNSHARE_REFUSAL,
+            ),
+            (
+                SyscallRequest::new(libc::SYS_mount as u64, [0x200, 0x300, 0x400, 0, 0, 0]),
+                super::mount_ns::FIRST_NAMESPACE_MOUNT_REFUSAL,
+            ),
+            (
+                SyscallRequest::new(libc::SYS_umount2 as u64, [0x300, 0, 0, 0, 0, 0]),
+                super::mount_ns::FIRST_NAMESPACE_UMOUNT_REFUSAL,
+            ),
+        ] {
+            assert_eq!(
+                executor.execute(&request, &memory),
+                negative_errno(libc::ENOSYS)
+            );
+            let refusal = executor
+                .take_unsupported_refusal()
+                .expect("a named refusal");
+            assert_eq!(
+                refusal.operation,
+                reverie::UnsupportedOperation::MountNamespace
+            );
+            assert_eq!(refusal.diagnostic, diagnostic);
+        }
+        assert!(!super::mount_ns::in_task_mount_namespace());
     }
 
     /// `pivot_root` where this provider does not carry it is refused by

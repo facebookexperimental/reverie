@@ -44,17 +44,24 @@
 //! exchange per call that a mount namespace does not need.
 //!
 //! The supervisor's own threads must stay in the run's first namespace, with
-//! its root: so the run's first process, which runs on the thread that drives
-//! the run, is refused `unshare(CLONE_NEWNS)`, and supervisor state reached by
-//! path goes through handles opened before any task could move a root
-//! ([`host_procfs`]).
+//! its root, and that namespace must not change under them:
+//! - only a thread a backend marked as one task's own (`mark_task_thread`)
+//!   may unshare; the run's first process runs on the thread that drives
+//!   the run, which is not one;
+//! - `mount`, `umount2` and `pivot_root` are refused in the run's first
+//!   namespace, and run only in a task's own;
+//! - supervisor state reached by path goes through handles opened before any
+//!   task could move a root (`crate::host_proc`), and a call that takes only a
+//!   path through the supervisor's `/proc` is refused where the task's root
+//!   no longer reaches it.
+//!
+//! `pivot_root` moves the root and working-directory handles of the
+//! namespace's other tasks that were the old root at each one's next call
+//! (`follow_pivots`).
 //!
 //! Not carried yet, each refused before it changes anything (ENOSYS, which
-//! the caller names): `setns`, any other namespace flag of `unshare`,
-//! `unshare(CLONE_NEWNS)` by the run's first process, and `pivot_root` by a
-//! task with a changed root or one still in the run's first namespace. A
-//! working-directory handle of another task that was the old root is not
-//! moved by `pivot_root` (Linux moves it).
+//! the caller names): `setns`, any other namespace flag of `unshare`, and
+//! `pivot_root` by a task with a changed root.
 
 use super::*;
 
@@ -73,9 +80,9 @@ const STATMOUNT_MAX_BUFFER: usize = 1 << 20;
 
 /// Diagnostics of this provider's mount-namespace refusals
 /// (`refuse_mount_namespace`).
-pub(crate) const FIRST_PROCESS_UNSHARE_REFUSAL: &str = "KVM: the run's first process runs on \
-     the thread that drives the run, whose mount namespace the supervisor uses, so it cannot \
-     unshare(CLONE_NEWNS); a process it starts can";
+pub(crate) const FIRST_PROCESS_UNSHARE_REFUSAL: &str = "KVM: unshare(CLONE_NEWNS) on a thread \
+     the supervisor also uses (the run's first process runs on the thread that drives the run) \
+     is refused: the namespace would be the supervisor's too; a process it starts can unshare";
 pub(crate) const NO_HOST_PROCFS_REFUSAL: &str =
     "KVM: unshare(CLONE_NEWNS) needs the supervisor's /proc, which could not be opened";
 pub(crate) const CHANGED_ROOT_PIVOT_REFUSAL: &str =
@@ -83,6 +90,12 @@ pub(crate) const CHANGED_ROOT_PIVOT_REFUSAL: &str =
 pub(crate) const FIRST_NAMESPACE_PIVOT_REFUSAL: &str = "KVM: pivot_root in the run's first \
      mount namespace, which the supervisor uses, is refused; a task's own namespace \
      (unshare(CLONE_NEWNS)) can pivot";
+pub(crate) const FIRST_NAMESPACE_MOUNT_REFUSAL: &str = "KVM: mount in the run's first mount \
+     namespace, which the supervisor uses, is refused; a task's own namespace \
+     (unshare(CLONE_NEWNS)) can mount";
+pub(crate) const FIRST_NAMESPACE_UMOUNT_REFUSAL: &str = "KVM: umount2 in the run's first mount \
+     namespace, which the supervisor uses, is refused; a task's own namespace \
+     (unshare(CLONE_NEWNS)) can unmount";
 
 /// The supervisor's `/proc` (`crate::host_proc`), which the first `unshare`
 /// opens before it unshares, so that it is open before any task can move a
@@ -106,11 +119,24 @@ fn mount_namespace_of(task: &std::ffi::CStr) -> Option<(u64, u64)> {
     (result == 0).then_some((stat.st_dev, stat.st_ino))
 }
 
-/// Whether this host thread is the supervisor's first thread, whose
-/// `/proc/self` the other checks here compare against.
-fn is_supervisor_first_thread() -> bool {
-    // SAFETY: getpid and gettid take no arguments.
-    unsafe { libc::getpid() == libc::gettid() }
+thread_local! {
+    /// Whether this host thread runs one guest task's calls and nothing of
+    /// the supervisor's own (`mark_task_thread`).
+    static TASK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling host thread as one that runs one guest task's calls and
+/// nothing of the supervisor's own, as a backend's thread for a guest
+/// process or guest thread does: only on such a thread may a task move into
+/// a mount namespace of its own (`unshare`), since every thread it starts
+/// follows it there and nothing of the supervisor's does. The thread that
+/// drives the run, which runs the run's first process, is not one.
+pub fn mark_task_thread() {
+    TASK_THREAD.with(|task| task.set(true));
+}
+
+fn is_task_thread() -> bool {
+    TASK_THREAD.with(std::cell::Cell::get)
 }
 
 /// Whether this host thread, and so the task it carries, is in a mount
@@ -142,11 +168,12 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
         return 0;
     }
     // The run's first process runs on the thread that drives the run (the
-    // embedder's), which on Hermit is the supervisor's own first thread: a
-    // namespace or root that thread took would be the supervisor's too,
-    // through the rest of the run and after it. Refused there; a process
-    // the first one starts runs on a thread of its own and is not.
-    if is_supervisor_first_thread() {
+    // embedder's), which also runs the supervisor's own work: a namespace or
+    // root that thread took would be the supervisor's too, through the rest
+    // of the run and after it. Refused there and on every thread not marked
+    // as a task's own (`mark_task_thread`); a process the first one starts
+    // runs on a thread of its own.
+    if !is_task_thread() {
         return refuse_mount_namespace(FIRST_PROCESS_UNSHARE_REFUSAL);
     }
     if host_procfs().is_none() {
@@ -250,6 +277,11 @@ fn optional_string(memory: &GuestMemory, address: u64) -> Result<Option<Vec<u8>>
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task mount namespaces on KVM.
 pub(super) fn mount(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+    // In the namespace the supervisor's threads share, a mount would change
+    // the supervisor's view too.
+    if !in_task_mount_namespace() {
+        return refuse_mount_namespace(FIRST_NAMESPACE_MOUNT_REFUSAL);
+    }
     let flags = args[3] as libc::c_ulong;
     let strings = (|| {
         let source = optional_string(memory, args[0])?;
@@ -316,6 +348,9 @@ pub(super) fn mount(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task mount namespaces on KVM.
 pub(super) fn umount2(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+    if !in_task_mount_namespace() {
+        return refuse_mount_namespace(FIRST_NAMESPACE_UMOUNT_REFUSAL);
+    }
     let target = match optional_string(memory, args[0]) {
         Ok(Some(target)) => target,
         Ok(None) => return negative_errno(libc::EFAULT),
