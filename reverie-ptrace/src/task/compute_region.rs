@@ -144,12 +144,20 @@ impl<L: Tool + 'static> TracedTask<L> {
     /// Close an open logical region immediately before an observable callback
     /// or real effect. `compute_region_running` denotes that logical region,
     /// including its stopped transport and precision-step continuations.
-    pub(super) async fn compute_region_effect(
-        &mut self,
-        _task: &Stopped,
-    ) -> Result<(), TraceError> {
+    pub(super) async fn compute_region_effect(&mut self, task: &Stopped) -> Result<(), TraceError> {
         if !self.compute_region_running {
             return Ok(());
+        }
+        if self.retains_imprecise_compute_polls() {
+            // Arrived precedes ordinary stop handling, so a seccomp stop may
+            // not have made any ptrace request yet. The fast counter page can
+            // still lag until the tracee switches out. Establish that boundary
+            // before the Tool reads the full endpoint clock, just as Progress
+            // does; no guest instruction runs between these reads.
+            self.timer.try_read_clock_at(task).map_err(|error| {
+                self.publish_ordinary_failure("ptrace compute arrival clock", error.into());
+                TraceError::Errno(Errno::ECANCELED)
+            })?;
         }
         self.compute_region_running = false;
         self.in_compute_region_callback = true;

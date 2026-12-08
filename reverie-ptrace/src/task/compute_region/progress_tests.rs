@@ -200,8 +200,23 @@ impl Tool for PollTool {
         &self,
         guest: &mut G,
     ) -> Result<(), Error> {
+        // This authentic syscall stop enters Arrived before ordinary stop
+        // handling. Check before another read or request can hide a missing
+        // switch-out at that boundary, including on hosts whose counter page
+        // would otherwise make the race invisible.
+        let switches = crate::timer::SWITCH_OUTS_FOR_TEST.get();
+        assert!(
+            switches > guest.thread_state().switches,
+            "arrival skipped switch-out before the endpoint counter read"
+        );
+        assert_eq!(
+            crate::timer::CLOCK_READ_SWITCH_OUTS_FOR_TEST.get(),
+            Some(switches),
+            "arrival counter was not captured after switch-out"
+        );
         let clock = guest.read_clock()?;
         let state = guest.thread_state_mut();
+        state.switches = switches;
         assert!(state.open, "Arrived without its open region");
         state.open = false;
         state.arrived += 1;
