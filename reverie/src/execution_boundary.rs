@@ -88,8 +88,10 @@ pub trait ExecutionBoundary: Send + Sync {
     /// partial capture; it is not permission to retry or release captured peers.
     /// Unsupported capture, an already-held collection or checked collection
     /// identity exhaustion can refuse without failing the run or making a new
-    /// reservation. Detected owner/stop invariant failures fail the run even
-    /// before reservation.
+    /// reservation. This strict operation first revalidates its initiating
+    /// receipt; that initial error returns without publishing a run failure.
+    /// Detected invariant failures after that prefix fail the run even before
+    /// reservation.
     ///
     /// This strict operation fails the run when an owner is not ready, even
     /// before any pin is installed. Do not use it to poll readiness; use
@@ -99,6 +101,8 @@ pub trait ExecutionBoundary: Send + Sync {
     /// Capture failure, release failure and abandonment can synchronously call
     /// [`crate::GlobalTool::report_backend_failure`]. Do not hold a lock that
     /// this callback may acquire when capturing, releasing or dropping a capture.
+    /// Call capture on the callback's execution thread; sharing the read-only
+    /// receipt does not transfer the backend's execution-owner thread identity.
     fn capture_retained_tasks(
         &self,
     ) -> Result<Box<dyn RetainedTaskSnapshot + '_>, ExecutionBoundaryRefusal> {
@@ -114,6 +118,11 @@ pub trait ExecutionBoundary: Send + Sync {
     /// readiness from its own owners and native-work records, not caller facts.
     /// A successful result carries the same live capture and limitations as
     /// [`Self::capture_retained_tasks`], not a copied readiness assertion.
+    /// After refusing an already-active collection, preflight inspects every
+    /// available retained custody. Fatal corruption takes precedence over a
+    /// held collection and ordinary unreadiness, independent of inspection
+    /// order. Pending reasons use a fixed diagnostic priority; they are not
+    /// task priorities or execution permission.
     ///
     /// Not-ready reasons are observations, not scheduling order or a promise
     /// that waiting will make progress. Coordinate actual owner transitions;
@@ -192,7 +201,8 @@ pub struct RetainedTaskFacts {
 pub trait RetainedTaskSnapshot: Send + Sync {
     /// Checked, monotonically increasing collection identity within this run.
     fn sequence(&self) -> u64;
-    /// Every retained task, in host-dependent backend order. Physical
+    /// Every retained task, in backend registration order, which can depend
+    /// on host timing. Lock acquisition order does not change this order. Physical
     /// IDs and map identities also depend on the host. A Tool requiring
     /// reproducible decisions must translate those facts and canonicalize by
     /// its own stable identities before any guest-visible use; sorting by a

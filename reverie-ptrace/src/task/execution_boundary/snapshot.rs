@@ -14,10 +14,99 @@ use reverie::RetainedTaskSnapshot;
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 pub(crate) struct SnapshotRegistry {
     sequence: u64,
     active: Option<u64>,
+}
+
+impl SnapshotRegistry {
+    fn next_sequence(&self) -> Result<u64, CaptureError> {
+        if self.active.is_some() {
+            return Err(CaptureError::Nonfatal(Refusal::SnapshotAlreadyHeld));
+        }
+        self.sequence
+            .checked_add(1)
+            .ok_or(CaptureError::Nonfatal(Refusal::IdentityExhausted))
+    }
+}
+
+// Fatality belongs to this operation, not to the public refusal variant:
+// boundary identity exhaustion elsewhere can be fatal, collection exhaustion
+// here does not invalidate existing custody.
+#[derive(Debug, Eq, PartialEq)]
+enum CaptureError {
+    Fatal(Refusal),
+    Nonfatal(Refusal),
+}
+
+impl CaptureError {
+    fn into_refusal(self, publish: impl FnOnce(&Refusal)) -> Refusal {
+        match self {
+            Self::Fatal(reason) => {
+                publish(&reason);
+                reason
+            }
+            Self::Nonfatal(reason) => reason,
+        }
+    }
+}
+
+// Declaration order is the fixed diagnostic priority, independent of owner
+// registration and custody addresses. No value here grants execution.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Pending {
+    NativeWorkUnsettled,
+    OwnerNotHeld,
+    RetainedVforkChild,
+    OwnerInTransition,
+}
+
+impl From<Pending> for PendingReason {
+    fn from(reason: Pending) -> Self {
+        match reason {
+            Pending::NativeWorkUnsettled => Self::NativeWorkUnsettled,
+            Pending::OwnerNotHeld => Self::OwnerNotHeld,
+            Pending::RetainedVforkChild => Self::RetainedVforkChild,
+            Pending::OwnerInTransition => Self::OwnerInTransition,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Fault {
+    MemberNotHeld,
+    IdentityChanged,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum Outcome {
+    #[default]
+    Ready,
+    Pending(Pending),
+    AlreadyHeld,
+    Fatal(Fault),
+}
+
+impl Outcome {
+    fn include(&mut self, other: Self) {
+        *self = (*self).max(other);
+    }
+
+    fn resolve(self) -> Result<Option<PendingReason>, CaptureError> {
+        match self {
+            Self::Ready => Ok(None),
+            Self::Pending(reason) => Ok(Some(reason.into())),
+            Self::AlreadyHeld => Err(CaptureError::Nonfatal(Refusal::SnapshotAlreadyHeld)),
+            Self::Fatal(fault) => Err(CaptureError::Fatal(match fault {
+                Fault::MemberNotHeld => Refusal::SnapshotMemberNotHeld,
+                Fault::IdentityChanged => Refusal::IdentityChanged,
+            })),
+        }
+    }
 }
 
 struct Member {
@@ -30,12 +119,9 @@ struct Member {
 struct Candidate {
     owner: Arc<FatalTaskStop>,
     custody: Arc<ExecutionCustody>,
-    directory: Arc<FatalGroup>,
-}
-
-enum Preflight<T> {
-    NotReady(PendingReason),
-    Ready(T),
+    // An unavailable directory prevents capture but must not hide a corrupt
+    // custody in this or another retained owner during preflight.
+    directory: Option<Arc<FatalGroup>>,
 }
 
 pub(super) enum Attempt {
@@ -69,33 +155,41 @@ impl FatalSession {
             .get_or_init(|| Mutex::new(SnapshotRegistry::default()))
     }
 
-    fn preflight_snapshot_owners(&self) -> Result<Preflight<Vec<Arc<FatalTaskStop>>>, Refusal> {
+    fn inspect_snapshot_owners(&self) -> (Vec<Arc<FatalTaskStop>>, Outcome) {
         let tree = self.tree.lock().unwrap();
+        let mut outcome = Outcome::Ready;
         if tree.killing || tree.cleanup_refusal.is_some() {
-            return Err(Refusal::SnapshotMemberNotHeld);
+            outcome.include(Outcome::Fatal(Fault::MemberNotHeld));
         }
         if tree.tasks.is_empty()
             || !tree.newborns.is_empty()
             || !tree.unconfirmed_newborns.is_empty()
         {
-            return Ok(Preflight::NotReady(PendingReason::OwnerInTransition));
+            outcome.include(Outcome::Pending(Pending::OwnerInTransition));
         }
         if !tree.vfork_children.is_empty() {
-            return Ok(Preflight::NotReady(PendingReason::RetainedVforkChild));
+            outcome.include(Outcome::Pending(Pending::RetainedVforkChild));
         }
-        Ok(Preflight::Ready(tree.tasks.clone()))
+        (tree.tasks.clone(), outcome)
     }
 
     fn snapshot_owners(&self) -> Result<Vec<Arc<FatalTaskStop>>, Refusal> {
-        match self.preflight_snapshot_owners()? {
-            Preflight::Ready(owners) => Ok(owners),
-            Preflight::NotReady(reason) => Err(pending_refusal(reason)),
+        let (owners, outcome) = self.inspect_snapshot_owners();
+        match outcome
+            .resolve()
+            .map_err(|error| error.into_refusal(|_| {}))?
+        {
+            None => Ok(owners),
+            Some(reason) => Err(pending_refusal(reason)),
         }
     }
 }
 
 pub(super) fn capture(receipt: &Receipt) -> Result<Snapshot, Refusal> {
-    match try_capture(receipt) {
+    // Preserve strict capture's original prefix: an invalid initiating receipt
+    // returns its error without publishing a failure at this call site.
+    receipt.check_current()?;
+    match try_capture_checked(receipt).map_err(|error| publish_error(receipt, error)) {
         Ok(Attempt::Captured(snapshot)) => Ok(snapshot),
         Ok(Attempt::NotReady(reason)) => {
             let error = pending_refusal(reason);
@@ -107,38 +201,37 @@ pub(super) fn capture(receipt: &Receipt) -> Result<Snapshot, Refusal> {
 }
 
 pub(super) fn try_capture(receipt: &Receipt) -> Result<Attempt, Refusal> {
-    let result = receipt
+    receipt
         .check_current()
-        .and_then(|()| try_capture_checked(receipt));
-    if let Err(error) = &result {
-        // Only ordinary readiness is retryable. Detected owner/stop invariant
-        // failures end the run even before pinning. These two refusals already
-        // preceded reservation in the strict API and leave existing custody
-        // untouched. Publish outside every inventory, custody and ledger lock;
-        // a failure after pinning has already been published by Snapshot::fail.
-        if !matches!(
-            error,
-            Refusal::SnapshotAlreadyHeld | Refusal::IdentityExhausted
-        ) && receipt
+        .map_err(CaptureError::Fatal)
+        .and_then(|()| try_capture_checked(receipt))
+        .map_err(|error| publish_error(receipt, error))
+}
+
+fn publish_error(receipt: &Receipt, error: CaptureError) -> Refusal {
+    // All preflight locals/guards have dropped. Failure after pinning was
+    // already published by Snapshot::fail and must not be published twice.
+    error.into_refusal(|reason| {
+        if receipt
             .custody
             .session
             .upgrade()
             .is_some_and(|session| !session.is_failed())
         {
-            receipt.custody.refuse(error.clone());
+            receipt.custody.refuse(reason.clone());
         }
-    }
-    result
+    })
 }
 
-fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, Refusal> {
+fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, CaptureError> {
     let session = receipt
         .custody
         .session
         .upgrade()
-        .ok_or(Refusal::IdentityChanged)?;
+        .ok_or(CaptureError::Fatal(Refusal::IdentityChanged))?;
+    debug_assert_eq!(session.ptracer_thread, Some(std::thread::current().id()));
     if session.is_failed() {
-        return Err(Refusal::IdentityChanged);
+        return Err(CaptureError::Fatal(Refusal::IdentityChanged));
     }
     // Read an existing registry without creating one on a not-ready attempt.
     if session
@@ -146,41 +239,33 @@ fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, Refusal> {
         .get()
         .is_some_and(|registry| registry.lock().unwrap().active.is_some())
     {
-        return Err(Refusal::SnapshotAlreadyHeld);
+        return Err(CaptureError::Nonfatal(Refusal::SnapshotAlreadyHeld));
     }
-    let candidates = match preflight_members(&session, &receipt.custody)? {
-        Preflight::NotReady(reason) => return Ok(Attempt::NotReady(reason)),
-        Preflight::Ready(candidates) => candidates,
-    };
-    // Do not nest native-ledger locks under custody or collection locks. A
-    // second state preflight below covers changes while those locks are free.
+    let (candidates, mut outcome) = preflight_members(&session, &receipt.custody);
+    // Inventory unreadiness must not hide a corrupt installed custody. All
+    // inspectable owners contribute, even those without a retained directory.
     {
         let states = lock_candidates(&candidates);
-        if let Some(reason) = preflight_states(&states)? {
-            return Ok(Attempt::NotReady(reason));
-        }
+        outcome.include(preflight_states(states.iter().map(|state| &**state)));
     }
+    // No native-ledger lock nests under custody or inventory locks.
     if !session.snapshot_native_work_quiescent() {
-        return Ok(Attempt::NotReady(PendingReason::NativeWorkUnsettled));
+        outcome.include(Outcome::Pending(Pending::NativeWorkUnsettled));
+    }
+    if let Some(reason) = outcome.resolve()? {
+        return Ok(Attempt::NotReady(reason));
     }
     let mut members = Vec::with_capacity(candidates.len());
     let facts = Vec::with_capacity(candidates.len());
     let sequence = {
-        // Candidates have a unique custody each, in private address order only
-        // for lock acquisition. No physical or allocation order is a Tool
-        // scheduling priority. Every state is checked before the first pin.
         let mut states = lock_candidates(&candidates);
-        if let Some(reason) = preflight_states(&states)? {
+        if let Some(reason) = preflight_states(states.iter().map(|state| &**state)).resolve()? {
             return Ok(Attempt::NotReady(reason));
         }
         let mut registry = session.snapshot_registry().lock().unwrap();
-        if registry.active.is_some() {
-            return Err(Refusal::SnapshotAlreadyHeld);
-        }
-        let sequence = registry
-            .sequence
-            .checked_add(1)
-            .ok_or(Refusal::IdentityExhausted)?;
+        let sequence = registry.next_sequence()?;
+        // The guards are mapped back to registration order after acquiring
+        // every distinct lock in address order. Never zip unlike orders.
         for (candidate, state) in candidates.iter().zip(states.iter_mut()) {
             let boundary = state.observed.as_ref().unwrap().clone();
             state.snapshot = Some(sequence);
@@ -188,7 +273,7 @@ fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, Refusal> {
                 owner: candidate.owner.clone(),
                 custody: candidate.custody.clone(),
                 boundary,
-                directory: candidate.directory.clone(),
+                directory: candidate.directory.as_ref().unwrap().clone(),
             });
         }
         registry.sequence = sequence;
@@ -208,7 +293,7 @@ fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, Refusal> {
     };
     if let Err(error) = snapshot.collect() {
         snapshot.fail(&error);
-        return Err(error);
+        return Err(CaptureError::Fatal(error));
     }
     Ok(Attempt::Captured(snapshot))
 }
@@ -216,16 +301,12 @@ fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, Refusal> {
 fn preflight_members(
     session: &Arc<FatalSession>,
     initiator: &Arc<ExecutionCustody>,
-) -> Result<Preflight<Vec<Candidate>>, Refusal> {
-    let owners = match session.preflight_snapshot_owners()? {
-        Preflight::Ready(owners) => owners,
-        Preflight::NotReady(reason) => return Ok(Preflight::NotReady(reason)),
-    };
+) -> (Vec<Candidate>, Outcome) {
+    let (owners, mut outcome) = session.inspect_snapshot_owners();
     let directories = {
         let groups = session.groups.lock().unwrap();
-        // A retained root before registration, or an owner still retiring
-        // after leaving the ordinary task list, cannot disappear from this
-        // check. Require a one-to-one match, without using numeric TIDs.
+        // Registration/retirement gaps prevent capture, but do not prevent
+        // inspection of already retained owners for independent corruption.
         if groups.len() != owners.len()
             || groups.iter().any(|group| {
                 owners
@@ -235,7 +316,7 @@ fn preflight_members(
                     != 1
             })
         {
-            return Ok(Preflight::NotReady(PendingReason::OwnerInTransition));
+            outcome.include(Outcome::Pending(Pending::OwnerInTransition));
         }
         owners
             .iter()
@@ -244,22 +325,36 @@ fn preflight_members(
                     .iter()
                     .find(|group| group.terminal.same_generation(&owner.terminal))
                     .cloned()
-                    .ok_or(Refusal::IdentityChanged)
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Vec<_>>()
     };
     let mut candidates = Vec::with_capacity(owners.len());
+    let mut custodies = std::collections::BTreeSet::new();
+    let mut found_initiator = false;
     for (owner, directory) in owners.into_iter().zip(directories) {
+        if directory.is_none() {
+            outcome.include(Outcome::Pending(Pending::OwnerInTransition));
+        }
         let Some(custody) = owner.waits.execution.get().cloned() else {
-            return Ok(Preflight::NotReady(PendingReason::OwnerNotHeld));
+            outcome.include(Outcome::Pending(Pending::OwnerNotHeld));
+            continue;
         };
+        found_initiator |= Arc::ptr_eq(&custody, initiator);
         if custody.origin.tid != owner.tid
             || !custody
                 .session
                 .upgrade()
                 .is_some_and(|owner_session| Arc::ptr_eq(&owner_session, session))
         {
-            return Err(Refusal::IdentityChanged);
+            outcome.include(Outcome::Fatal(Fault::IdentityChanged));
+            // Do not acquire an unrelated run's custody mutex.
+            continue;
+        }
+        if !custodies.insert(Arc::as_ptr(&custody) as usize) {
+            // Record the fatal alias and continue inspecting other owners,
+            // without ever acquiring this same lock twice in a batch.
+            outcome.include(Outcome::Fatal(Fault::IdentityChanged));
+            continue;
         }
         candidates.push(Candidate {
             owner,
@@ -267,42 +362,34 @@ fn preflight_members(
             directory,
         });
     }
-    if !candidates
-        .iter()
-        .any(|member| Arc::ptr_eq(&member.custody, initiator))
-    {
-        return Err(Refusal::IdentityChanged);
+    if !found_initiator {
+        outcome.include(Outcome::Fatal(Fault::IdentityChanged));
     }
-    candidates.sort_unstable_by_key(|candidate| Arc::as_ptr(&candidate.custody));
-    if candidates
-        .windows(2)
-        .any(|pair| Arc::ptr_eq(&pair[0].custody, &pair[1].custody))
-    {
-        // An alias here would both falsify membership and deadlock the
-        // multi-owner lock acquisition. It is never ordinary readiness.
-        return Err(Refusal::IdentityChanged);
-    }
-    Ok(Preflight::Ready(candidates))
+    (candidates, outcome)
 }
 
 fn lock_candidates(candidates: &[Candidate]) -> Vec<std::sync::MutexGuard<'_, State>> {
-    candidates
-        .iter()
-        .map(|candidate| candidate.custody.state.lock().unwrap())
-        .collect()
+    let mut order: Vec<_> = candidates.iter().enumerate().collect();
+    order.sort_unstable_by_key(|(_, candidate)| Arc::as_ptr(&candidate.custody));
+    let mut locked: Vec<_> = order
+        .into_iter()
+        .map(|(index, candidate)| (index, candidate.custody.state.lock().unwrap()))
+        .collect();
+    // Reordering held guards acquires no lock. It preserves the original
+    // owner/state association and the API's registration order.
+    locked.sort_unstable_by_key(|(index, _)| *index);
+    locked.into_iter().map(|(_, state)| state).collect()
 }
 
-fn preflight_states(
-    states: &[std::sync::MutexGuard<'_, State>],
-) -> Result<Option<PendingReason>, Refusal> {
+fn preflight_states<'a>(states: impl IntoIterator<Item = &'a State>) -> Outcome {
+    let mut outcome = Outcome::Ready;
     for state in states {
+        // A pin does not excuse a malformed/aborted state on the same owner.
         if state.snapshot.is_some() {
-            // A competing successful capture may have pinned these owners
-            // since our early active check. Do not abort that collection.
-            return Err(Refusal::SnapshotAlreadyHeld);
+            outcome.include(Outcome::AlreadyHeld);
         }
         match state.phase {
-            Phase::Aborted => return Err(Refusal::SnapshotMemberNotHeld),
+            Phase::Aborted => outcome.include(Outcome::Fatal(Fault::MemberNotHeld)),
             Phase::Observing(sequence) => {
                 if !state
                     .observed
@@ -311,21 +398,22 @@ fn preflight_states(
                     || state.recovery.is_none()
                     || state.grant.is_some()
                 {
-                    return Err(Refusal::SnapshotMemberNotHeld);
+                    outcome.include(Outcome::Fatal(Fault::MemberNotHeld));
                 }
             }
             // Terminal recovery precedes the asynchronous Tool exit hook and
-            // removal from the retained inventory. A normally retiring owner
-            // is not a corrupt owner merely because another callback ran now.
+            // removal from the inventory. Normal retirement is unreadiness.
             Phase::Retired
             | Phase::Installed
             | Phase::Authorized
             | Phase::Running
             | Phase::Effect
-            | Phase::Skipping { .. } => return Ok(Some(PendingReason::OwnerNotHeld)),
+            | Phase::Skipping { .. } => {
+                outcome.include(Outcome::Pending(Pending::OwnerNotHeld));
+            }
         }
     }
-    Ok(None)
+    outcome
 }
 
 impl Snapshot {

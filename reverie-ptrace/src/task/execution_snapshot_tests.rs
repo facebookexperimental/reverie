@@ -28,6 +28,7 @@ use reverie::Error;
 use reverie::ExecutionBoundary;
 use reverie::ExecutionBoundaryKind;
 use reverie::ExecutionBoundaryObserver;
+use reverie::ExecutionBoundaryRefusal;
 use reverie::ExitStatus;
 use reverie::GlobalRPC;
 use reverie::GlobalTool;
@@ -81,6 +82,10 @@ enum Case {
     AttemptNativeClose,
     AttemptRetiringSibling,
     StrictRetiringSibling,
+    StrictInvalidCurrentness,
+    AttemptInvalidCurrentness,
+    AttemptAlreadyHeld,
+    AttemptVforkRetained,
 }
 
 impl Case {
@@ -94,6 +99,7 @@ impl Case {
                 | Self::ChildReleasesPeer
                 | Self::InstalledEffectSibling
                 | Self::VforkRetained
+                | Self::AttemptVforkRetained
         )
     }
 
@@ -110,6 +116,19 @@ impl Case {
             self,
             Self::AttemptRetiringSibling | Self::StrictRetiringSibling
         )
+    }
+
+    fn checks_api_contract(self) -> bool {
+        matches!(
+            self,
+            Self::StrictInvalidCurrentness
+                | Self::AttemptInvalidCurrentness
+                | Self::AttemptAlreadyHeld
+        )
+    }
+
+    fn retains_vfork(self) -> bool {
+        matches!(self, Self::VforkRetained | Self::AttemptVforkRetained)
     }
 }
 
@@ -315,6 +334,14 @@ struct RetirementEvidence {
     failures: Mutex<Vec<BackendFailure>>,
 }
 
+#[derive(Default)]
+struct ApiEvidence {
+    record_failures: AtomicBool,
+    failures: Mutex<Vec<BackendFailure>>,
+    currentness_samples: AtomicUsize,
+    checked_before_return: AtomicBool,
+}
+
 struct ReleaseRetiringHook<'a>(&'a Notify);
 
 impl Drop for ReleaseRetiringHook<'_> {
@@ -349,6 +376,7 @@ struct Evidence {
     rename: Option<(usize, PathBuf, PathBuf)>,
     attempt: AttemptEvidence,
     retirement: RetirementEvidence,
+    api: ApiEvidence,
 }
 
 thread_local! {
@@ -373,6 +401,9 @@ impl GlobalTool for Global {
     fn report_backend_failure(&self, event: BackendFailure) {
         if self.0.retirement.child.load(Ordering::SeqCst) > 0 {
             self.0.retirement.failures.lock().unwrap().push(event);
+        }
+        if self.0.api.record_failures.load(Ordering::SeqCst) {
+            self.0.api.failures.lock().unwrap().push(event);
         }
     }
 }
@@ -437,6 +468,18 @@ fn inspect(snapshot: &dyn RetainedTaskSnapshot, evidence: &Evidence, count: usiz
     let expected = evidence.boundaries.lock().unwrap();
     assert_eq!(expected.len(), count);
     assert_eq!(snapshot.members().len(), count);
+    if count == 2 {
+        // The root was registered before this real fork child. Callback
+        // arrival and the initiating member do not change registration order.
+        let root = Pid::from_raw(evidence.root.load(Ordering::SeqCst));
+        let child = expected.iter().find(|row| row.tid != root).unwrap().tid;
+        assert_eq!(
+            snapshot.members()[0].tid,
+            root,
+            "snapshot facts did not retain root registration order"
+        );
+        assert_eq!(snapshot.members()[1].tid, child);
+    }
     let mut tids = Vec::new();
     for fact in snapshot.members() {
         let observed = expected.iter().find(|row| row.tid == fact.tid).unwrap();
@@ -509,7 +552,7 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
 
         if matches!(
             self.config.case,
-            Case::Multiple | Case::PeerFinishes | Case::VforkRetained
+            Case::Multiple | Case::PeerFinishes | Case::VforkRetained | Case::AttemptVforkRetained
         ) {
             wait_for(evidence, || evidence.boundaries.lock().unwrap().len() == 2).await;
         } else if self.config.case == Case::UnheldSibling {
@@ -531,7 +574,7 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
             );
         }
 
-        if self.config.case == Case::VforkRetained {
+        if self.config.case.retains_vfork() {
             // The parent has returned from a genuine CLONE_VFORK, and the
             // same child reached the Tool's actual successful-exec callback.
             // Both are now held at their independently installed observers.
@@ -550,6 +593,23 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
                 rows.iter().filter(|row| row.tid == boundary.tid()).count(),
                 1
             );
+        }
+
+        if self.config.case == Case::AttemptVforkRetained {
+            expect_pending(
+                boundary,
+                evidence,
+                RetainedTaskPendingReason::RetainedVforkChild,
+            );
+            let failures = evidence.api.failures.lock().unwrap().clone();
+            assert!(failures.is_empty(), "vfork NotReady published a failure");
+            assert!(evidence.captures.lock().unwrap().is_empty());
+            assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+            evidence
+                .api
+                .checked_before_return
+                .store(true, Ordering::SeqCst);
+            return Err(anyhow::anyhow!(FINISHED).into());
         }
 
         if matches!(
@@ -644,7 +704,11 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
             | Case::AttemptEffectSibling
             | Case::AttemptNativeClose
             | Case::AttemptRetiringSibling
-            | Case::StrictRetiringSibling => unreachable!(),
+            | Case::StrictRetiringSibling
+            | Case::StrictInvalidCurrentness
+            | Case::AttemptInvalidCurrentness
+            | Case::AttemptAlreadyHeld
+            | Case::AttemptVforkRetained => unreachable!(),
         }
         Ok(())
     }
@@ -1159,7 +1223,7 @@ impl ExecutionBoundaryObserver<Global, usize> for RetirementObserver {
             };
             assert_eq!(refused.to_string(), MEMBER_NOT_HELD);
             {
-                let failures = evidence.retirement.failures.lock().unwrap();
+                let failures = evidence.retirement.failures.lock().unwrap().clone();
                 assert_eq!(
                     failures.len(),
                     1,
@@ -1211,6 +1275,174 @@ impl ExecutionBoundaryObserver<Global, usize> for RetirementObserver {
     }
 }
 
+struct ApiObserver(Config);
+
+fn assert_real_currentness_refusal(refused: &ExecutionBoundaryRefusal) {
+    assert!(
+        matches!(
+            refused,
+            ExecutionBoundaryRefusal::IdentityChanged | ExecutionBoundaryRefusal::StopUnproved(_)
+        ),
+        "real terminal transition produced another refusal: {refused}"
+    );
+}
+
+#[async_trait::async_trait]
+impl ExecutionBoundaryObserver<Global, usize> for ApiObserver {
+    async fn observe(
+        &self,
+        global: &Global,
+        state: &usize,
+        boundary: &dyn ExecutionBoundary,
+    ) -> Result<(), Error> {
+        let evidence = &global.0;
+        assert_eq!(*state, 1);
+        assert_eq!(
+            boundary.tid().as_raw(),
+            evidence.root.load(Ordering::SeqCst)
+        );
+        boundary.check_current().unwrap();
+        if boundary.kind() == ExecutionBoundaryKind::ArrivedAtSyscall {
+            assert_eq!(self.0.case, Case::AttemptAlreadyHeld);
+            assert!(evidence.capture_released.load(Ordering::SeqCst));
+            assert!(evidence.api.checked_before_return.load(Ordering::SeqCst));
+            assert_eq!(word(self.0.words, 0).load(Ordering::SeqCst), 1);
+            evidence
+                .later_boundaries
+                .lock()
+                .unwrap()
+                .push(BoundarySeen {
+                    tid: boundary.tid(),
+                    pid: boundary.pid(),
+                    sequence: boundary.sequence(),
+                    kind: boundary.kind(),
+                    ticks: boundary.clock_ticks(),
+                });
+            return Err(anyhow::anyhow!(FINISHED).into());
+        }
+        assert_eq!(boundary.kind(), ExecutionBoundaryKind::ReadyAfterSyscall);
+        assert_eq!(word(self.0.words, 0).load(Ordering::SeqCst), 0);
+
+        if self.0.case == Case::AttemptAlreadyHeld {
+            evidence.boundaries.lock().unwrap().push(BoundarySeen {
+                tid: boundary.tid(),
+                pid: boundary.pid(),
+                sequence: boundary.sequence(),
+                kind: boundary.kind(),
+                ticks: boundary.clock_ticks(),
+            });
+            let first = match boundary.try_capture_retained_tasks() {
+                Ok(RetainedTaskCaptureAttempt::Captured(snapshot)) => snapshot,
+                Ok(_) => panic!("first singleton attempt did not capture its held owner"),
+                Err(error) => panic!("first singleton attempt refused: {error}"),
+            };
+            inspect(first.as_ref(), evidence, 1);
+            assert_eq!(first.sequence(), 1);
+            let refused = match boundary.try_capture_retained_tasks() {
+                Err(error) => error,
+                Ok(RetainedTaskCaptureAttempt::Captured(second)) => {
+                    second.release().unwrap();
+                    panic!("second attempt granted a second live snapshot");
+                }
+                Ok(_) => panic!("second attempt did not refuse the live snapshot"),
+            };
+            assert!(matches!(
+                refused,
+                ExecutionBoundaryRefusal::SnapshotAlreadyHeld
+            ));
+            let failures = evidence.api.failures.lock().unwrap().clone();
+            assert!(failures.is_empty(), "AlreadyHeld published a run failure");
+            first.check_current().unwrap();
+            boundary.check_current().unwrap();
+            evidence.refusals.lock().unwrap().push(refused.to_string());
+            first.release().unwrap();
+            boundary.check_current().unwrap();
+            evidence.capture_released.store(true, Ordering::SeqCst);
+            evidence
+                .api
+                .checked_before_return
+                .store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        assert!(matches!(
+            self.0.case,
+            Case::StrictInvalidCurrentness | Case::AttemptInvalidCurrentness
+        ));
+        // Join the existing real stopped generation, as in CancelCallback.
+        // Its retained pidfd sends the fatal signal; no test changes an Event,
+        // phase, observation, or owner identity.
+        let terminal = {
+            let stopped = safeptrace::Stopped::try_new_current_unchecked(boundary.tid()).unwrap();
+            stopped.getsiginfo().unwrap();
+            stopped.terminal_cleanup()
+        };
+        terminal.request_sigkill().unwrap();
+        let invalid = loop {
+            evidence
+                .api
+                .currentness_samples
+                .fetch_add(1, Ordering::SeqCst);
+            match boundary.check_current() {
+                Ok(()) => std::thread::yield_now(),
+                Err(error) => break error,
+            }
+        };
+        // Do not await: the same LocalSet callback must exercise the API
+        // before its independent exit waiter can cancel the observer. The
+        // condition is an actual kernel/retained-generation observation;
+        // neither a sample count nor elapsed host time can make it pass.
+        // The runner's CPU budget and wall backstop bound failure to progress.
+        assert_real_currentness_refusal(&invalid);
+        let refused = if self.0.case == Case::StrictInvalidCurrentness {
+            match boundary.capture_retained_tasks() {
+                Err(error) => error,
+                Ok(snapshot) => {
+                    snapshot.release().unwrap();
+                    panic!("strict capture accepted an invalid initiating stop");
+                }
+            }
+        } else {
+            match boundary.try_capture_retained_tasks() {
+                Err(error) => error,
+                Ok(RetainedTaskCaptureAttempt::Captured(snapshot)) => {
+                    snapshot.release().unwrap();
+                    panic!("attempt capture accepted an invalid initiating stop");
+                }
+                Ok(_) => panic!("attempt capture treated an invalid stop as readiness"),
+            }
+        };
+        assert_real_currentness_refusal(&refused);
+        // Clone before asserting: a failed control can synchronously publish
+        // another report during unwinding, and must not poison this mutex.
+        let failures = evidence.api.failures.lock().unwrap().clone();
+        if self.0.case == Case::StrictInvalidCurrentness {
+            assert!(
+                failures.is_empty(),
+                "strict currentness refusal published a run failure"
+            );
+        } else {
+            assert_eq!(
+                failures.len(),
+                1,
+                "attempt currentness refusal was not published exactly once"
+            );
+            assert_eq!(failures[0].pid, boundary.pid());
+            assert_eq!(failures[0].tid, boundary.tid());
+            assert_eq!(failures[0].phase, "ptrace execution boundary");
+        }
+        evidence.refusals.lock().unwrap().push(refused.to_string());
+        assert_eq!(word(self.0.words, 0).load(Ordering::SeqCst), 0);
+        evidence
+            .api
+            .checked_before_return
+            .store(true, Ordering::SeqCst);
+        // Only now deliberately end the observer. In the strict case this
+        // sentinel, rather than the API's returned error, fails the run.
+        Err(anyhow::anyhow!(FINISHED).into())
+    }
+}
+
 #[reverie::tool]
 impl Tool for SnapshotTool {
     type GlobalState = Global;
@@ -1225,7 +1457,7 @@ impl Tool for SnapshotTool {
     }
 
     async fn handle_post_exec<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Errno> {
-        assert_eq!(self.0.case, Case::VforkRetained);
+        assert!(self.0.case.retains_vfork());
         assert!(!guest.is_root_process());
         assert_eq!(*guest.thread_state(), 0);
         assert_eq!(guest.regs().await.rip, 0x401000);
@@ -1248,6 +1480,13 @@ impl Tool for SnapshotTool {
         call: Syscall,
     ) -> Result<i64, Error> {
         let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
+        if self.0.case.checks_api_contract() {
+            assert_eq!(call.number(), Sysno::getpid);
+            assert_eq!(*guest.thread_state(), 0);
+            *guest.thread_state_mut() = 1;
+            guest.install_execution_observer(Arc::new(ApiObserver(self.0.clone())))?;
+            return Ok(701);
+        }
         if self.0.case.retires_sibling() {
             assert_eq!(call.number(), Sysno::getpid);
             assert_eq!(*guest.thread_state(), 0);
@@ -1284,7 +1523,7 @@ impl Tool for SnapshotTool {
         }
         assert_eq!(call.number(), Sysno::getpid);
         assert_eq!(*guest.thread_state(), 0);
-        if self.0.case == Case::VforkRetained && !guest.is_root_process() {
+        if self.0.case.retains_vfork() && !guest.is_root_process() {
             assert_eq!(
                 evidence.execed_child.load(Ordering::SeqCst),
                 guest.tid().as_raw()
@@ -1398,6 +1637,14 @@ impl Tool for SnapshotTool {
 }
 
 fn guest(config: Config) {
+    if config.case.checks_api_contract() {
+        unsafe {
+            assert_eq!(libc::syscall(libc::SYS_getpid), 701);
+            word(config.words, 0).store(1, Ordering::SeqCst);
+            libc::syscall(libc::SYS_getppid);
+            libc::_exit(99);
+        }
+    }
     if config.case.retires_sibling() {
         return retirement_guest(config);
     }
@@ -1405,7 +1652,7 @@ fn guest(config: Config) {
         return attempt_guest(config);
     }
     unsafe {
-        if config.case == Case::VforkRetained {
+        if config.case.retains_vfork() {
             let image =
                 CString::new(config.exec_image.as_ref().unwrap().as_os_str().as_bytes()).unwrap();
             let arguments = [image.as_ptr(), std::ptr::null()];
@@ -1516,13 +1763,17 @@ fn run(
 ) {
     let words = Words::new();
     let mut file = (case == Case::RenamedFile).then(MappedFile::new);
-    let mut exec_image = (case == Case::VforkRetained).then(VforkImage::new);
+    let mut exec_image = case.retains_vfork().then(VforkImage::new);
     let evidence = Arc::new(Evidence {
         rename: file
             .as_ref()
             .map(|file| (file.address, file.before.clone(), file.after.clone())),
         ..Default::default()
     });
+    evidence.api.record_failures.store(
+        case.checks_api_contract() || case == Case::AttemptVforkRetained,
+        Ordering::SeqCst,
+    );
     EVIDENCE.with(|slot| *slot.borrow_mut() = evidence.clone());
     let config = Config {
         case,
@@ -1906,4 +2157,90 @@ fn strict_capture_still_fails_while_a_normal_exited_owner_is_retained() {
     assert!(evidence.attempt.pending.lock().unwrap().is_empty());
     assert!(!evidence.capture_released.load(Ordering::SeqCst));
     assert_eq!(evidence.attempt.boundaries.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn strict_capture_currentness_failure_does_not_publish_run_failure() {
+    let (words, evidence, completed) = run(Case::StrictInvalidCurrentness);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert!(evidence.api.checked_before_return.load(Ordering::SeqCst));
+    assert!(evidence.api.currentness_samples.load(Ordering::SeqCst) > 0);
+    assert_eq!(evidence.refusals.lock().unwrap().len(), 1);
+    assert!(evidence.captures.lock().unwrap().is_empty());
+    assert_eq!(words.read(0), 0);
+    assert_eq!(words.read(1), 0);
+}
+
+#[test]
+fn attempt_capture_currentness_failure_publishes_once_before_return() {
+    let (words, evidence, completed) = run(Case::AttemptInvalidCurrentness);
+    let error = completed.result.unwrap_err();
+    let refusals = evidence.refusals.lock().unwrap();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(error.primary().to_string(), refusals[0], "{error:#?}");
+    assert!(evidence.api.checked_before_return.load(Ordering::SeqCst));
+    assert!(evidence.api.currentness_samples.load(Ordering::SeqCst) > 0);
+    assert_eq!(evidence.api.failures.lock().unwrap().len(), 1);
+    assert!(evidence.captures.lock().unwrap().is_empty());
+    assert_eq!(words.read(0), 0);
+    assert_eq!(words.read(1), 0);
+}
+
+#[test]
+fn a_second_capture_attempt_is_nonfatal_while_the_first_remains_held() {
+    let (words, evidence, completed) = run(Case::AttemptAlreadyHeld);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert_eq!(evidence.captures.lock().unwrap().as_slice(), [1]);
+    assert_eq!(
+        evidence.refusals.lock().unwrap().as_slice(),
+        [ExecutionBoundaryRefusal::SnapshotAlreadyHeld.to_string()]
+    );
+    assert!(evidence.api.checked_before_return.load(Ordering::SeqCst));
+    assert!(evidence.capture_released.load(Ordering::SeqCst));
+    assert_eq!(words.read(0), 1);
+    assert_eq!(words.read(1), 0);
+    let later = evidence.later_boundaries.lock().unwrap();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].kind, ExecutionBoundaryKind::ArrivedAtSyscall);
+    assert_eq!(later[0].tid.as_raw(), evidence.root.load(Ordering::SeqCst));
+    assert!(later[0].sequence > evidence.boundaries.lock().unwrap()[0].sequence);
+}
+
+#[test]
+fn retry_capture_keeps_an_execed_vfork_child_pending() {
+    let (words, evidence, completed) = run(Case::AttemptVforkRetained);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert!(evidence.api.checked_before_return.load(Ordering::SeqCst));
+    assert_eq!(
+        evidence.attempt.pending.lock().unwrap().as_slice(),
+        [RetainedTaskPendingReason::RetainedVforkChild]
+    );
+    assert!(evidence.captures.lock().unwrap().is_empty());
+    assert_eq!(words.read(0), 0);
+    assert_eq!(words.read(1), 0);
+    let child = evidence.execed_child.load(Ordering::SeqCst);
+    assert!(child > 0);
+    assert_eq!(words.read(2), child as usize);
+    let rows = evidence.boundaries.lock().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().filter(|row| row.tid.as_raw() == child).count(),
+        1
+    );
+    assert_eq!(evidence.dropped_callbacks.load(Ordering::SeqCst), 1);
 }
