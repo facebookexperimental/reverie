@@ -224,10 +224,143 @@ fn delta(after: [u64; 3], before: [u64; 3]) -> [u64; 3] {
     core::array::from_fn(|index| after[index] - before[index])
 }
 
+/// How the runtime treats the in-arena ("patched path") instructions of a
+/// `late-code-instruction` guest, which sets how many of them take the
+/// continuation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InArenaPolicy {
+    /// Site patching on, with the harness's cross-line publication value, so
+    /// every in-arena site is patched and none takes the continuation.
+    Patched,
+    /// Site patching off: every in-arena instruction takes the continuation.
+    TrapOnly,
+    /// Site patching on under the production default, cross-line publication
+    /// off: a site whose patch word crosses a cache line is refused, and each
+    /// execution of it takes the continuation. Which sites cross is computed
+    /// from where this build put them ([`ArenaSite`]).
+    Default,
+}
+
+/// LiteInst's patch word (liteinst `patcher::WORD_PATCH_BYTES`) and the cache
+/// line it is classified against (liteinst `scanner::DEFAULT_CACHE_LINE_BYTES`,
+/// the line of the runtime's `InstructionScanner::default()`).
+const PATCH_WORD_BYTES: u64 = 8;
+const PATCH_CACHE_LINE_BYTES: u64 = 64;
+
+/// An in-arena instruction site of the default-policy guest, as this build
+/// placed it.
+#[derive(Clone, Copy)]
+struct ArenaSite {
+    name: &'static str,
+    /// The instruction's address.
+    address: u64,
+    /// How many times the guest runs it after installation.
+    executions: u64,
+    /// A core::arch helper, which an optimiser may inline into its caller,
+    /// rather than a stub of this file.
+    helper: bool,
+}
+
+impl ArenaSite {
+    /// The first `opcode` within the 32 bytes at `function`, which is a short
+    /// core::arch helper or a stub of this file.
+    fn find(
+        name: &'static str,
+        function: *const u8,
+        opcode: &[u8],
+        executions: u64,
+        helper: bool,
+    ) -> Self {
+        // SAFETY: `function` is code of this executable, and the 32 bytes at
+        // it lie within its text.
+        let code = unsafe { core::slice::from_raw_parts(function, 32) };
+        let offset = code
+            .windows(opcode.len())
+            .position(|window| window == opcode)
+            .unwrap_or_else(|| panic!("no {name} instruction in the 32 bytes at {function:p}"));
+        Self {
+            name,
+            address: function as u64 + offset as u64,
+            executions,
+            helper,
+        }
+    }
+
+    /// Whether LiteInst's patch word at this site crosses a cache line,
+    /// computed from the site's address.
+    fn crosses(self) -> bool {
+        self.address % PATCH_CACHE_LINE_BYTES + PATCH_WORD_BYTES > PATCH_CACHE_LINE_BYTES
+    }
+
+    /// The executions of this site that took the continuation: all of them
+    /// when its patch word crosses a line (the default policy refuses it),
+    /// none otherwise, once the runtime's own counts at this address agree.
+    /// `None` when the runtime never saw a helper's address: the guest did not
+    /// run that helper out of line (an optimiser inlined it), so its site
+    /// cannot be measured in this build.
+    fn continued(self) -> Option<u64> {
+        let counts = (
+            reverie_liteinst::reverie_liteinst_site_trap_count(self.address),
+            reverie_liteinst::reverie_liteinst_site_hook_count(self.address),
+        );
+        if counts == (0, 0) && self.helper {
+            return None;
+        }
+        // A refused site traps at every execution and never enters a hook;
+        // a patched one traps once, and its hook runs at every execution,
+        // the first resumed into it included.
+        let expected = if self.crosses() {
+            (self.executions, 0)
+        } else {
+            (1, self.executions)
+        };
+        assert_eq!(
+            counts,
+            expected,
+            "{} at {:#x}: (traps, hooks), the patch word crossing a line: {}",
+            self.name,
+            self.address,
+            self.crosses()
+        );
+        Some(if self.crosses() { self.executions } else { 0 })
+    }
+}
+
 /// CPUID/RDTSC/RDTSCP in an anonymous executable page mapped after startup.
-/// `trap_only`: the runtime runs with site patching off, so the in-arena
-/// ("patched path") instructions take the continuation too.
-pub(super) fn run_instruction(path: &Path, trap_only: bool) {
+/// `policy` sets how many of the in-arena ("patched path") instructions take
+/// the continuation too. Under [`InArenaPolicy::Default`] the guest also runs
+/// one CPUID at `straddler_cpuid`, a stub placed so that its patch word
+/// crosses a line in every build, so a refusal is always seen.
+pub(super) fn run_instruction(path: &Path, policy: InArenaPolicy) {
+    // The core::arch helpers the patched path below calls, taken here so that
+    // they are the copies this function calls. Under the default policy their
+    // sites are found before installation: once a site is patched, its first
+    // bytes are a jump.
+    let helpers = [
+        core::arch::x86_64::__cpuid_count as *const u8,
+        core::arch::x86_64::_rdtsc as *const u8,
+        core::arch::x86_64::__rdtscp as *const u8,
+    ];
+    let sites = (policy == InArenaPolicy::Default).then(|| {
+        [
+            ArenaSite::find(
+                "cpuid-helper",
+                helpers[0],
+                &[0x0f, 0xa2],
+                LEAVES.len() as u64,
+                true,
+            ),
+            ArenaSite::find("rdtsc-helper", helpers[1], &[0x0f, 0x31], 1, true),
+            ArenaSite::find("rdtscp-helper", helpers[2], &[0x0f, 0x01, 0xf9], 1, true),
+            ArenaSite::find(
+                "straddler-cpuid",
+                straddler_cpuid as *const u8,
+                &[0x0f, 0xa2],
+                1,
+                false,
+            ),
+        ]
+    });
     install(path);
     let page = map_late_code();
     let fallback_before = observations();
@@ -289,10 +422,51 @@ pub(super) fn run_instruction(path: &Path, trap_only: bool) {
 
     // The in-arena instructions above: one CPUID per leaf, one RDTSC and one
     // RDTSCP. With site patching off they take the continuation as well.
-    let in_arena = if trap_only {
-        LEAVES.len() as u64 + 2
-    } else {
-        0
+    let in_arena = match policy {
+        InArenaPolicy::Patched => 0,
+        InArenaPolicy::TrapOnly => LEAVES.len() as u64 + 2,
+        InArenaPolicy::Default => {
+            let expected = tool_cpuid(0, 0);
+            let registers = invoke_at(straddler_cpuid as *const u8, 0, 0);
+            assert_eq!(
+                [registers.rax, registers.rbx, registers.rcx, registers.rdx],
+                [expected.eax, expected.ebx, expected.ecx, expected.edx].map(u64::from),
+                "the cross-line stub's CPUID must return the Tool's result"
+            );
+            let sites = sites.expect("the default policy found its sites");
+            assert!(
+                sites[3].crosses(),
+                "the cross-line stub {:#x} is misplaced",
+                sites[3].address
+            );
+            let mut continued = 0;
+            for site in sites {
+                let Some(count) = site.continued() else {
+                    println!(
+                        "late-code default-policy unmeasured: the {} did not run at {:#x}, so this \
+                         build inlined it",
+                        site.name, site.address
+                    );
+                    std::io::stdout().flush().unwrap();
+                    return;
+                };
+                continued += count;
+            }
+            let layout = sites
+                .iter()
+                .map(|site| {
+                    format!(
+                        "{}={:#x}:{}",
+                        site.name,
+                        site.address,
+                        u8::from(site.crosses())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("late-code default-policy layout {layout}");
+            continued
+        }
     };
     let fallback = delta(observations(), fallback_before);
     assert_eq!(
@@ -315,14 +489,16 @@ pub(super) fn run_instruction(path: &Path, trap_only: bool) {
         })
         .sum::<u64>();
     assert_eq!(sites, 0, "code without an arena must never claim a site");
-    if trap_only {
-        println!(
+    match policy {
+        InArenaPolicy::TrapOnly => println!(
             "late-code trap-only cpuid=tool rdtsc=tool rdtscp=tool equals-in-arena=1 continuation={late}+{in_arena} owned-stack={owned} sites={sites} registers=preserved"
-        );
-    } else {
-        println!(
+        ),
+        InArenaPolicy::Patched => println!(
             "late-code cpuid=tool rdtsc=tool rdtscp=tool equals-patched=1 continuation={late} owned-stack={owned} sites={sites} registers=preserved"
-        );
+        ),
+        InArenaPolicy::Default => println!(
+            "late-code default-policy cpuid=tool rdtsc=tool rdtscp=tool continuation={late}+{in_arena} owned-stack={owned} sites={sites} registers=preserved"
+        ),
     }
     std::io::stdout().flush().unwrap();
 }

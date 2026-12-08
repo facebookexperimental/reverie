@@ -2891,6 +2891,20 @@ fn unpublished_syscall_entry(address: u64, slot: &SiteSlot, number: i64) -> Opti
     Some(adapter.trampoline.address())
 }
 
+/// Names, on the in-guest stage stream ([`emit_in_guest_stage`]), a site
+/// refused because its patch word would cross a cache line while cross-line
+/// publication is off (`straddler::STRADDLER_STALENESS_TICKS_ENV` unset):
+/// `site-refused-cross-line site=0x<address>`. The site keeps its original
+/// bytes, and every execution of it then takes the continuation. Nothing is
+/// written unless the stage stream is on; nothing is allocated.
+#[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+fn name_cross_line_refusal(address: u64) {
+    let mut stage = StackLine::new();
+    stage.push_bytes(b"site-refused-cross-line site=0x");
+    stage.push_hex(address);
+    emit_in_guest_stage(stage.as_bytes());
+}
+
 #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
 unsafe fn install_site_hook(
     address: u64,
@@ -3007,7 +3021,12 @@ unsafe fn install_site_hook(
                 {
                     return install_unpublished_syscall(address, slot, arena, &scanner, &scan);
                 }
-                Err(refusal) => return Err(InstallFailure::untouched(refusal.into())),
+                Err(refusal) => {
+                    if refusal == crate::straddler::BudgetRefusal::UncalibratedSplit {
+                        name_cross_line_refusal(address);
+                    }
+                    return Err(InstallFailure::untouched(refusal.into()));
+                }
             }
         }
     };

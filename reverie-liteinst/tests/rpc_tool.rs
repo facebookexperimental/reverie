@@ -1554,6 +1554,127 @@ fn late_code_instructions_reach_the_tool_through_the_continuation() {
     }
 }
 
+/// The late-code guest above under the production patch policy: cross-line
+/// publication off, as a run that does not set
+/// `REVERIE_LITEINST_STRADDLER_STALENESS_TICKS` has it.
+/// - Its in-arena sites (the guest's own core::arch CPUID, RDTSC and RDTSCP
+///   helpers, and one CPUID stub placed across a line on purpose) are wherever
+///   this build put them. The guest computes, from each site's address,
+///   whether LiteInst's 8-byte patch word there crosses a 64-byte line.
+///   It checks the runtime's own trap and hook counts at that address
+///   against it, and prints the layout.
+/// - Each crossing site must be refused by name, exactly once:
+///   `stage=site-refused-cross-line site=<address>`. A site that does not
+///   cross must not be named.
+/// - The continuation count must be exact: 163 late instructions plus, for
+///   each crossing site, its executions (5 for the CPUID helper, 1 for each
+///   of the others). The stub always crosses, so a refusal is always seen.
+///
+/// `cross_line_instruction_site_reaches_the_tool_through_the_continuation`
+/// also runs the production policy, with exact counts, but only at stubs
+/// placed across a line on purpose. This test covers sites that the linker
+/// placed, the case that made the pinned late-code counts layout-dependent.
+#[test]
+fn late_code_counts_follow_the_layout_under_the_default_patch_policy() {
+    for on_alt_stack in [true, false] {
+        let output = late_code_guest(
+            "late-code-instruction-default-policy",
+            &[],
+            on_alt_stack,
+            |command| {
+                command
+                    .env_remove(STRADDLER_STALENESS_TICKS_ENV)
+                    .env(reverie_liteinst::IN_GUEST_STAGE_STREAM_ENV, "1");
+            },
+        );
+        if instruction_control_refused(&output, "late-code-instruction-default-policy") {
+            return;
+        }
+        assert!(
+            output.status.success(),
+            "alt_stack={on_alt_stack}: {output:?}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(reason) = stdout.strip_prefix("late-code default-policy unmeasured: ") {
+            eprintln!(
+                "late-code-instruction-default-policy: unmeasured: {}",
+                reason.trim_end()
+            );
+            return;
+        }
+        let mut lines = stdout.lines();
+        let layout = lines
+            .next()
+            .and_then(|line| line.strip_prefix("late-code default-policy layout "))
+            .unwrap_or_else(|| panic!("alt_stack={on_alt_stack}: no layout line: {output:?}"));
+        let counts = lines.next();
+        assert_eq!(lines.next(), None, "alt_stack={on_alt_stack}: {output:?}");
+        let sites: Vec<(&str, u64, bool)> = layout
+            .split(' ')
+            .map(|field| {
+                let (name, site) = field.split_once('=').unwrap();
+                let (address, crosses) = site.split_once(':').unwrap();
+                let address = u64::from_str_radix(address.strip_prefix("0x").unwrap(), 16).unwrap();
+                (name, address, crosses == "1")
+            })
+            .collect();
+        let names: Vec<&str> = sites.iter().map(|&(name, _, _)| name).collect();
+        assert_eq!(
+            names,
+            [
+                "cpuid-helper",
+                "rdtsc-helper",
+                "rdtscp-helper",
+                "straddler-cpuid"
+            ],
+            "alt_stack={on_alt_stack}: {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut in_arena = 0;
+        for &(name, address, crosses) in &sites {
+            // Recomputed here from the address, as LiteInst classifies a
+            // patch: its 8-byte word against a 64-byte line.
+            assert_eq!(
+                address % 64 + 8 > 64,
+                crosses,
+                "alt_stack={on_alt_stack}: {name} at {address:#x}"
+            );
+            let refusal = format!("stage=site-refused-cross-line site={address:#x}");
+            let named = stderr
+                .lines()
+                .filter(|line| line.ends_with(&refusal))
+                .count();
+            assert_eq!(
+                named,
+                usize::from(crosses),
+                "alt_stack={on_alt_stack}: {name} at {address:#x}: {stderr}"
+            );
+            if crosses {
+                in_arena += if name == "cpuid-helper" { 5 } else { 1 };
+            }
+        }
+        assert!(
+            sites[3].2,
+            "alt_stack={on_alt_stack}: the cross-line stub must cross a line"
+        );
+        assert_eq!(
+            counts,
+            Some(
+                format!(
+                    "late-code default-policy cpuid=tool rdtsc=tool rdtscp=tool continuation=163+{in_arena} owned-stack={} sites=0 registers=preserved",
+                    163 + in_arena
+                )
+                .as_str()
+            ),
+            "alt_stack={on_alt_stack}: {output:?}"
+        );
+        assert!(
+            !stderr.contains("instruction-sigsegv-"),
+            "alt_stack={on_alt_stack}: no refusal stage may appear: {stderr}"
+        );
+    }
+}
+
 // One Tool reached three ways must observe the same results (in-guest
 // layering step 2): LiteInst with site patching on, where the binary's
 // getpid site is patched and a site in an anonymous executable page (no
