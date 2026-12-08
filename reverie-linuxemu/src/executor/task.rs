@@ -1993,10 +1993,23 @@ impl ElfExecutor {
             .file_table_task_owner
             .take()
             .is_some_and(|owner| Arc::into_inner(owner).is_some());
+        // The order Linux's exit gives each description's last release:
+        // `close_files` closes the descriptors upwards, but each close
+        // queues its final `fput` as task work (fs/file_table.c), which
+        // runs last in, first out once the files are closed, so the
+        // highest descriptor's release comes first and descriptor 0's last.
+        // A reader sees it, as in the order an epoll lists two pipes whose
+        // writers the exit closed.
         if last_task {
             let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
-            files.extend(table.stdin.take().map(Owned));
-            files.extend(std::mem::take(&mut table.files).into_values().map(Owned));
+            let stdin = table.stdin.take();
+            files.extend(
+                std::mem::take(&mut table.files)
+                    .into_values()
+                    .rev()
+                    .map(Owned),
+            );
+            files.extend(stdin.map(Owned));
             pidfds = table.take_pidfds();
             native_polls = table.take_native_polls();
         }
@@ -2009,7 +2022,7 @@ impl ElfExecutor {
         // the epoll's pidfd registrations.
         drop(pidfds);
         drop(native_polls);
-        files.extend(retired.into_values().map(Owned));
+        files.extend(retired.into_values().rev().map(Owned));
         files.extend(stdin.map(Owned));
         if let Some(ProcessAction::Exec {
             executable_file,
@@ -2082,9 +2095,11 @@ impl ElfExecutor {
             let mut table = table.lock().unwrap_or_else(|p| p.into_inner());
             let stdin = table.stdin.take();
             let files = std::mem::take(&mut table.files);
+            // Highest descriptor first and descriptor 0 last, as Linux's
+            // exit releases them (`release_files_on_exit`).
             self.state
                 .file_retirement
-                .retire(stdin.into_iter().chain(files.into_values()));
+                .retire(files.into_values().rev().chain(stdin));
             pidfds = table.take_pidfds();
             native_polls = table.take_native_polls();
         }
@@ -2098,7 +2113,7 @@ impl ElfExecutor {
         let action = self.process_action.take();
         self.state
             .file_retirement
-            .retire(retired.into_values().chain(stdin));
+            .retire(retired.into_values().rev().chain(stdin));
         if let Some(ProcessAction::Exec {
             executable_file,
             interpreter,
