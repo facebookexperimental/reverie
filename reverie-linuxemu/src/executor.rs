@@ -142,7 +142,9 @@ mod file;
 mod mount_ns;
 use file::*;
 pub use mount_ns::PivotsFollowed;
+pub use mount_ns::PrivateMountNamespace;
 pub use mount_ns::mark_task_thread;
+pub use mount_ns::return_driving_thread;
 mod event_fds;
 use event_fds::*;
 mod facts;
@@ -562,6 +564,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         ids_per_task: reverie::task_ids::LINUX_IDS_PER_TASK,
         host_metadata_timestamps: false,
         tool_directory: None,
+        private_mount_namespace: None,
         extension_table: Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",
@@ -3383,6 +3386,255 @@ mod tests {
         assert!(!super::mount_ns::in_task_mount_namespace());
     }
 
+    /// Where the embedder made the run's first mount namespace for the run
+    /// alone (`PrivateMountNamespace`), a thread not marked as a task's own,
+    /// such as the one that drives the run and runs its first process, mounts
+    /// and unmounts there as Linux does; it may unshare its mount namespace,
+    /// and mounts in the new one only there; and pivot_root on it stays
+    /// refused by name, in the first namespace and in its own. Runs as root in
+    /// a user and mount namespace of its own, which nothing else uses.
+    #[test]
+    fn a_private_first_mount_namespace_takes_the_first_processs_mounts() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_private_first_mount_namespace_takes_the_first_processs_mounts",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        std::fs::create_dir_all(dir.0.join("m")).unwrap();
+        std::fs::create_dir_all(dir.0.join("u")).unwrap();
+        std::fs::create_dir_all(dir.0.join("new/old")).unwrap();
+        let mut state = test_state(&dir.0);
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's mount namespace"),
+        );
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "none");
+        write_c_string(&mut memory, 0x300, "m");
+        write_c_string(&mut memory, 0x400, "tmpfs");
+        write_c_string(&mut memory, 0x500, "u");
+        let row = |name: &str| format!(" {} ", dir.0.join(name).display());
+        let mount = |target: u64| {
+            SyscallRequest::new(libc::SYS_mount as u64, [0x200, target, 0x400, 0, 0, 0])
+        };
+        let umount =
+            |target: u64| SyscallRequest::new(libc::SYS_umount2 as u64, [target, 0, 0, 0, 0, 0]);
+
+        // In the first namespace: the process's first thread sees the mount.
+        assert_eq!(executor.execute(&mount(0x300), &memory), 0);
+        assert_eq!(executor.take_unsupported_refusal(), None);
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(first.contains(&row("m")), "{first}");
+        assert_eq!(executor.execute(&umount(0x300), &memory), 0);
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!first.contains(&row("m")), "{first}");
+
+        // Its own namespace, from the first: a mount there is its alone.
+        let namespace_before = std::fs::read_link("/proc/thread-self/ns/mnt").unwrap();
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(
+                    libc::SYS_unshare as u64,
+                    [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0]
+                ),
+                &memory
+            ),
+            0
+        );
+        assert_eq!(executor.take_unsupported_refusal(), None);
+        assert_ne!(
+            std::fs::read_link("/proc/thread-self/ns/mnt").unwrap(),
+            namespace_before
+        );
+        assert_eq!(executor.execute(&mount(0x500), &memory), 0);
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(own.contains(&row("u")), "{own}");
+        // A thread it starts afterwards starts in its namespace, as the host
+        // thread of a process the guest starts does.
+        let later =
+            std::thread::spawn(|| std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap());
+        assert!(later.join().unwrap().contains(&row("u")));
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!first.contains(&row("u")), "{first}");
+
+        // pivot_root on this thread is refused by name in its own namespace.
+        write_c_string(&mut memory, 0x600, "new");
+        write_c_string(&mut memory, 0x700, "new/old");
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_pivot_root as u64, [0x600, 0x700, 0, 0, 0, 0]),
+                &memory
+            ),
+            negative_errno(libc::ENOSYS)
+        );
+        let refusal = executor
+            .take_unsupported_refusal()
+            .expect("a named refusal");
+        assert_eq!(
+            refusal.operation,
+            reverie::UnsupportedOperation::MountNamespace
+        );
+        assert_eq!(
+            refusal.diagnostic,
+            super::mount_ns::DRIVING_THREAD_PIVOT_REFUSAL
+        );
+        // So is a pivot_root in that namespace by a task the driving thread
+        // starts afterwards (the namespace's other task), where the kernel
+        // would move the driving thread's root with the caller's.
+        let child = executor.state.try_clone_for_fork(2).unwrap();
+        let (result, diagnostic) = std::thread::spawn(move || {
+            super::mount_ns::mark_task_thread();
+            let mut child = ElfExecutor::new(child, false);
+            let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+            write_c_string(&mut memory, 0x600, "new");
+            write_c_string(&mut memory, 0x700, "new/old");
+            let result = child.execute(
+                &SyscallRequest::new(libc::SYS_pivot_root as u64, [0x600, 0x700, 0, 0, 0, 0]),
+                &memory,
+            );
+            (
+                result,
+                child
+                    .take_unsupported_refusal()
+                    .map(|refusal| refusal.diagnostic),
+            )
+        })
+        .join()
+        .unwrap();
+        assert_eq!(result, negative_errno(libc::ENOSYS));
+        assert_eq!(
+            diagnostic,
+            Some(super::mount_ns::DRIVING_THREAD_PIVOT_REFUSAL)
+        );
+        // And it unmounts in its own namespace (the test directory is then
+        // removable).
+        assert_eq!(executor.execute(&umount(0x500), &memory), 0);
+    }
+
+    /// Links naming the calling thread's mount, IPC and cgroup namespaces,
+    /// and its root and working directory.
+    fn driving_thread_place() -> [std::path::PathBuf; 5] {
+        ["ns/mnt", "ns/ipc", "ns/cgroup", "root", "cwd"]
+            .map(|name| std::fs::read_link(format!("/proc/thread-self/{name}")).unwrap())
+    }
+
+    /// The run's first process, on the thread that drives the run, unshares
+    /// its mount, IPC and cgroup namespaces in a run whose namespace the
+    /// embedder declared its own, and mounts a tmpfs in the new mount
+    /// namespace; at the run's end (`return_driving_thread`) the thread is
+    /// back in the namespaces it started in, with its root and working
+    /// directory, and the tmpfs is not in its mount table. Runs as root in a
+    /// user and mount namespace of its own, whose IPC and cgroup namespaces it
+    /// makes first, so that its user namespace owns every namespace the
+    /// thread returns to.
+    #[test]
+    fn the_thread_that_drives_the_run_returns_where_it_started() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "the_thread_that_drives_the_run_returns_where_it_started",
+        ) {
+            return;
+        }
+        // SAFETY: unshare takes no pointers and changes only this thread.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let dir = TestDir::new();
+        std::fs::create_dir_all(dir.0.join("u")).unwrap();
+        let started = driving_thread_place();
+        let mut state = test_state(&dir.0);
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's namespaces"),
+        );
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_unshare as u64, [namespaces as u64, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        write_c_string(&mut memory, 0x200, "none");
+        write_c_string(&mut memory, 0x300, "u");
+        write_c_string(&mut memory, 0x400, "tmpfs");
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_mount as u64, [0x200, 0x300, 0x400, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        let row = format!(" {} ", dir.0.join("u").display());
+        let moved = driving_thread_place();
+        for (index, name) in ["mount", "IPC", "cgroup"].iter().enumerate() {
+            assert_ne!(
+                moved[index], started[index],
+                "the {name} namespace did not change"
+            );
+        }
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(own.contains(&row), "{own}");
+
+        super::mount_ns::return_driving_thread().unwrap();
+        assert_eq!(driving_thread_place(), started);
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(!own.contains(&row), "{own}");
+        // Nothing left to return.
+        super::mount_ns::return_driving_thread().unwrap();
+        assert_eq!(driving_thread_place(), started);
+    }
+
+    /// The return keeps the cgroup namespace the run's first process made
+    /// where the thread may not enter its old one again: here the host's,
+    /// which the test's user namespace does not own (`cgroupns_install`); the
+    /// mount namespace still returns. Runs as root in a user and mount
+    /// namespace of its own.
+    #[test]
+    fn the_return_keeps_a_cgroup_namespace_the_thread_cannot_enter_again() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "the_return_keeps_a_cgroup_namespace_the_thread_cannot_enter_again",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let started = driving_thread_place();
+        let mut state = test_state(&dir.0);
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's namespaces"),
+        );
+        let mut executor = ElfExecutor::new(state, false);
+        let memory = GuestMemory::new(0, 0x4000).unwrap();
+        let namespaces = libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP;
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_unshare as u64, [namespaces as u64, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        let moved = driving_thread_place();
+        super::mount_ns::return_driving_thread().unwrap();
+        let returned = driving_thread_place();
+        assert_eq!(
+            returned[0], started[0],
+            "the mount namespace did not return"
+        );
+        assert_eq!(returned[2], moved[2], "the cgroup namespace changed again");
+        assert_ne!(returned[2], started[2]);
+        assert_eq!(returned[3..], started[3..]);
+    }
+
     /// `pivot_root` where this provider does not carry it is refused by
     /// name before anything changes: in the namespace the run started in,
     /// which the process's first thread shares, and by a task whose root
@@ -3468,6 +3720,224 @@ mod tests {
             let result = open_with_flags(&mut memory, &mut state, path, flags);
             assert!(result < 0, "{path} {flags:#x}: {result}");
         }
+    }
+
+    /// A program the tests run as the guest's image, other than this test
+    /// binary (the supervisor), with its identity.
+    fn another_image() -> (std::path::PathBuf, (u64, u64)) {
+        let path = std::fs::canonicalize("/bin/sh").unwrap();
+        assert_ne!(path, std::env::current_exe().unwrap());
+        let metadata = std::fs::metadata(&path).unwrap();
+        (path, (metadata.dev(), metadata.ino()))
+    }
+
+    /// An O_PATH open of the caller's own `exe` link follows it to the
+    /// program the task runs, as Linux does without O_NOFOLLOW (open(2)), not
+    /// to the supervisor's; and `readlink` of the caller's descriptor link
+    /// for it, as for any file named by a path, names that file as Linux
+    /// does (`proc_fd_link`), where it was ENOENT for every descriptor. A
+    /// mount model's naming of a bind's source (`Guest::inject` of both
+    /// calls) needs both.
+    #[test]
+    fn the_own_exe_link_opens_with_o_path_and_descriptor_links_name_their_files() {
+        let root = TestDir::new();
+        std::fs::write(root.0.join("f"), b"data").unwrap();
+        let (image, identity) = another_image();
+        let mut state = test_state(&root.0);
+        state.executable_path = image.clone();
+        state.executable_file = Some(Arc::new(std::fs::File::open(&image).unwrap()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let readlink = |memory: &mut GuestMemory, state: &mut LoadedStaticElf, fd: i64| {
+            write_c_string(memory, 0x200, &format!("/proc/self/fd/{fd}"));
+            let count = syscall_result(
+                memory,
+                state,
+                libc::SYS_readlinkat,
+                [libc::AT_FDCWD as u64, 0x200, 0x400, 1024, 0, 0],
+            );
+            assert!(count > 0, "readlink of /proc/self/fd/{fd}: {count}");
+            let mut bytes = vec![0; count as usize];
+            memory.read(0x400, &mut bytes).unwrap();
+            bytes
+        };
+
+        let exe = open_with_flags(
+            &mut memory,
+            &mut state,
+            "/proc/self/exe",
+            libc::O_PATH | libc::O_CLOEXEC,
+        );
+        assert!(exe >= 0, "{exe}");
+        let host = host_fd(&state, exe as libc::c_int).unwrap();
+        // SAFETY: an all-zero stat is a valid output buffer.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: host is an open descriptor and stat is writable.
+        assert_eq!(unsafe { libc::fstat(host, &mut stat) }, 0);
+        assert_eq!((stat.st_dev, stat.st_ino), identity);
+        assert_eq!(
+            readlink(&mut memory, &mut state, exe),
+            image.as_os_str().as_bytes()
+        );
+
+        let file = open_readonly(&mut memory, &mut state, root.0.join("f").to_str().unwrap());
+        assert!(file >= 0, "{file}");
+        assert_eq!(
+            readlink(&mut memory, &mut state, file),
+            root.0.join("f").as_os_str().as_bytes()
+        );
+        // A descriptor the caller does not have stays ENOENT.
+        write_c_string(&mut memory, 0x200, "/proc/self/fd/900");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_readlinkat,
+                [libc::AT_FDCWD as u64, 0x200, 0x400, 1024, 0, 0],
+            ),
+            negative_errno(libc::ENOENT)
+        );
+    }
+
+    /// A bind whose source is the caller's own `exe` link binds the program
+    /// the task runs, as Linux follows the link, not the supervisor's
+    /// program. Runs as root in a user and mount namespace of its own.
+    #[test]
+    fn a_bind_of_the_own_exe_link_binds_the_tasks_program() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_bind_of_the_own_exe_link_binds_the_tasks_program",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let target = dir.0.join("bound");
+        std::fs::write(&target, b"").unwrap();
+        let (image, identity) = another_image();
+        let mut state = test_state(&dir.0);
+        state.executable_path = image.clone();
+        state.executable_file = Some(Arc::new(std::fs::File::open(&image).unwrap()));
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's namespaces"),
+        );
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "/proc/self/exe");
+        write_c_string(&mut memory, 0x300, target.to_str().unwrap());
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_mount,
+                [0x200, 0x300, 0, libc::MS_BIND, 0, 0]
+            ),
+            0
+        );
+        let metadata = std::fs::metadata(&target).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), identity);
+        // SAFETY: the path is NUL-terminated.
+        let target = CString::new(target.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::umount2(target.as_ptr(), 0) }, 0);
+    }
+
+    /// A Unix socket bound through one of the caller's descriptor links
+    /// (`/proc/self/fd/<n>/NAME`, as conmon binds a socket whose full path is
+    /// longer than `sun_path`) is made in the directory that descriptor names,
+    /// not where the supervisor's descriptor of the same number points; a
+    /// relative path is made in the task's working directory, not the
+    /// supervisor's; and a connect through the descriptor spelling reaches the
+    /// socket.
+    #[test]
+    fn unix_socket_paths_through_descriptor_links_name_the_callers_directories() {
+        let root = TestDir::new();
+        std::fs::create_dir(root.0.join("d")).unwrap();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let directory = open_with_flags(
+            &mut memory,
+            &mut state,
+            root.0.join("d").to_str().unwrap(),
+            libc::O_PATH | libc::O_DIRECTORY,
+        );
+        assert!(directory >= 0, "{directory}");
+        let unix_socket = |memory: &mut GuestMemory, state: &mut LoadedStaticElf| {
+            let fd = syscall_result(
+                memory,
+                state,
+                libc::SYS_socket,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
+            );
+            assert!(fd >= 0, "socket: {fd}");
+            fd as u64
+        };
+        let address_of = |memory: &mut GuestMemory, path: &str| -> u64 {
+            let mut bytes = (libc::AF_UNIX as libc::sa_family_t).to_ne_bytes().to_vec();
+            bytes.extend_from_slice(path.as_bytes());
+            bytes.push(0);
+            memory.write(0x800, &bytes).unwrap();
+            bytes.len() as u64
+        };
+        let is_socket = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        };
+
+        let server = unix_socket(&mut memory, &mut state);
+        let through = format!("/proc/self/fd/{directory}/sock");
+        let length = address_of(&mut memory, &through);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_bind,
+                [server, 0x800, length, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(is_socket(&root.0.join("d/sock")), "{through}");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_listen,
+                [server, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let client = unix_socket(&mut memory, &mut state);
+        let length = address_of(&mut memory, &through);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_connect,
+                [client, 0x800, length, 0, 0, 0]
+            ),
+            0
+        );
+
+        let relative = unix_socket(&mut memory, &mut state);
+        let length = address_of(&mut memory, "rel");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_bind,
+                [relative, 0x800, length, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(is_socket(&root.0.join("rel")));
+        // A descriptor the caller does not have: ENOENT, as below any.
+        let missing = unix_socket(&mut memory, &mut state);
+        let length = address_of(&mut memory, "/proc/self/fd/900/sock");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_bind,
+                [missing, 0x800, length, 0, 0, 0]
+            ),
+            negative_errno(libc::ENOENT)
+        );
     }
 
     #[test]
@@ -22381,21 +22851,37 @@ mod tests {
             .insert(9, std::fs::File::open(&payload).unwrap());
         let mut memory = GuestMemory::new(0, 0x2000).unwrap();
 
-        // The guest's own descriptor, working-directory and root links are a
-        // Tool's to answer from the `link_path` fact (facts.rs's `link_path`
-        // tests check the fact's answers). The executor answers none of the
+        // The guest's working-directory and root links are a Tool's to
+        // answer from the `link_path` fact (facts.rs's `link_path` tests
+        // check the fact's answers). The executor answers none of the
         // spellings below; this test covers only these spellings.
         for path in [
-            "/proc/1/fd/9",
-            "/proc/self/fd/9",
-            "/proc/thread-self/fd/9",
-            "/dev/fd/9",
             "/proc/self/cwd",
             "/proc/1/cwd",
             "/proc/self/root",
             "/proc/1/root",
         ] {
             assert_proc_link_left_to_the_tool(&mut memory, &mut state, path);
+        }
+        // The caller's own descriptor link for a file named by a path is
+        // Linux's text (`own_descriptor_link`), which a Tool may still answer
+        // first, as for a call it makes through `Guest::inject`.
+        for path in [
+            "/proc/1/fd/9",
+            "/proc/self/fd/9",
+            "/proc/thread-self/fd/9",
+            "/dev/fd/9",
+        ] {
+            write_c_string(&mut memory, PATH, path);
+            let count = syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_readlinkat,
+                [libc::AT_FDCWD as u64, PATH, OUTPUT, 4096, 0, 0],
+            );
+            let mut target = vec![0; usize::try_from(count).unwrap_or(0)];
+            memory.read(OUTPUT, &mut target).unwrap();
+            assert_eq!(target, payload.as_os_str().as_bytes(), "{path}: {count}");
         }
 
         // Relative readlinkat resolves against the guest cwd descriptor.

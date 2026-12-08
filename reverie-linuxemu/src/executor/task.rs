@@ -3079,6 +3079,16 @@ impl Drop for RunAdmission {
             // The reaper thread outlives this handle: it exits on its own
             // once it has retired whatever the backend's drop hands it.
             AbandonedRuns::lock(&self.runs).abandon(&reaper);
+            // An abandoned run (its future dropped, as at a deadline) returns
+            // the thread that drove it where it started, as a finished run's
+            // backend does; dropped on another thread, this finds nothing to
+            // return there.
+            if let Err(error) = crate::executor::return_driving_thread() {
+                tracing::error!(
+                    "the thread that drove an abandoned run could not return to the namespaces \
+                     it started in: {error}"
+                );
+            }
         }
     }
 }
