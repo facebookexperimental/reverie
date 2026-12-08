@@ -73,6 +73,37 @@ exact thread delivery: live legacy handles return `EOPNOTSUPP`, and dead
 retained identities return `ESRCH`. Native API errors and signal metadata
 remain unchanged.
 
+## Timer counter diagnostics
+
+`REVERIE_GROUPED_TIMER_SAMPLES=1` selects an experimental overflow diagnostic.
+The existing continuous counting event becomes the sampling event's group
+leader. Each kernel sample then contains both exact, unscaled counts, their
+event identities, the sampled period and enabled/running times. The original
+counting event survives sampler replacement and exec; its count is never reset
+to accommodate the diagnostic. Invalid, lost, throttled or multiplexed sample
+evidence fails the diagnostic instead of being scaled or silently discarded.
+
+Enable DEBUG for `reverie_ptrace::timer_counter_probe` to retain the records.
+They include the continuous count at programming, the expected overflow,
+the kernel sample and the later collection stop. The collection stop need not
+be the first signal-delivery stop. Equal event identities and periods also do
+not, by themselves, authenticate a repeated programming of the same event.
+
+Grouping changes PMU scheduling and overhead. Failure to reproduce a late
+timer with this diagnostic does not establish its cause or a fix. Neither
+the requested target, continuous clock nor overshoot policy changes. With the
+variable absent or `0`, ordinary counter construction remains selected.
+
+`REVERIE_GROUPED_TIMER_SAMPLES=independent` instead samples only the separate
+sampling event. Both events keep their original independent pinned layout;
+the continuous counter keeps its original creation order and clock domain.
+The records contain actual sampling-counter values at overflow and collection,
+and actual continuous counts at programming and collection. A continuous value
+at overflow is only an inference in this layout: it is labeled separately and
+emitted only when endpoint offsets, identities and periods are consistent.
+Endpoint agreement does not prove agreement at every intermediate instant.
+This layout still adds sample/read work, so it too is an instrumented diagnostic.
+
 ## Function guests in tests
 
 `TracerBuilder` launches ordinary subprocesses and works on stable Rust.

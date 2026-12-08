@@ -9,9 +9,7 @@
 //! Provides a more rustic interface to a minimal set of `perf` functionality.
 //!
 //! Explicitly missing (because they are unnecessary) perf features include:
-//! * Grouping
-//! * Sample type flags
-//! * Reading any kind of sample events
+//! * Arbitrary sample type flags (only TIME and grouped READ are supported)
 //! * BPF
 //! * Hardware breakpoints
 //!
@@ -96,6 +94,140 @@ pub struct PerfCounter {
     /// The time of the newest sample record taken, if any held one (see
     /// [`PerfCounter::last_sample_time`]).
     last_sample_time: Option<u64>,
+    /// This event's ID when its read/sample format includes group values.
+    grouped_read: Option<u64>,
+}
+
+/// One unscaled count and its kernel event identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupValue {
+    /// The kernel event ID, independent of descriptor reuse.
+    pub id: u64,
+    /// The count reported by the kernel, without multiplexing correction.
+    pub value: u64,
+}
+
+/// An exact `PERF_FORMAT_GROUP | ID | TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING`
+/// read. No count is scaled; unavailable or multiplexed reads are errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRead {
+    /// Nanoseconds this event was enabled.
+    pub time_enabled: u64,
+    /// Nanoseconds this event was running on the PMU.
+    pub time_running: u64,
+    /// Every member, identified by event ID rather than its array position.
+    pub values: Vec<GroupValue>,
+}
+
+impl GroupRead {
+    /// Select an exact event identity. A missing or repeated identity is an
+    /// error, never an assumed position or a substitute counter.
+    pub fn value(&self, id: u64) -> Result<u64, GroupReadError> {
+        let mut values = self.values.iter().filter(|entry| entry.id == id);
+        let value = values.next().ok_or(GroupReadError::MissingCounter(id))?;
+        if values.next().is_some() {
+            return Err(GroupReadError::DuplicateCounter(id));
+        }
+        Ok(value.value)
+    }
+}
+
+/// One sample from a grouped sampling event, including its producer identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSample {
+    /// ID of the sampling event, from `PERF_SAMPLE_IDENTIFIER`.
+    pub event_id: u64,
+    /// Sample production time on `CLOCK_MONOTONIC`, in nanoseconds.
+    pub time: u64,
+    /// The sampling period reported by the kernel for this sample.
+    pub period: u64,
+    /// Counts read while the kernel produces this sample.
+    pub read: GroupRead,
+    /// Absolute ring position of this record's header, before wrapping.
+    pub ring_position: u64,
+}
+
+/// All samples consumed by one successful grouped-ring drain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSamples {
+    /// Samples in ring order; none are collapsed into the newest sample.
+    pub samples: Vec<GroupSample>,
+    /// Time of the final sample in this drain, if one was present.
+    pub newest_time: Option<u64>,
+    /// Kernel producer position observed for this drain.
+    pub head: u64,
+    /// Consumer position before this drain.
+    pub tail: u64,
+}
+
+/// A grouped count or sample cannot be used as exact counter evidence.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GroupReadError {
+    /// This counter was not created with the grouped format.
+    #[error("perf-group-not-configured")]
+    NotConfigured,
+    /// A sample ring has not been mapped.
+    #[error("perf-group-no-sample-ring")]
+    NoSampleRing,
+    /// A kernel operation failed.
+    #[error("perf-group-syscall: {0}")]
+    Syscall(#[from] Errno),
+    /// An empty read indicates unavailable counters, not a zero count.
+    #[error("perf-group-counter-unavailable")]
+    CounterUnavailable,
+    /// Bytes do not match the requested perf ABI format.
+    #[error("perf-group-malformed: {0}")]
+    Malformed(&'static str),
+    /// A requested counter was absent.
+    #[error("perf-group-missing-counter: {0}")]
+    MissingCounter(u64),
+    /// Counter identities were not unique.
+    #[error("perf-group-duplicate-counter: {0}")]
+    DuplicateCounter(u64),
+    /// The ring contains a sample from a different event.
+    #[error("perf-group-wrong-sample-id: expected={expected} actual={actual}")]
+    WrongSampleId {
+        /// The ID of this sampling event.
+        expected: u64,
+        /// The sample's producer ID.
+        actual: u64,
+    },
+    /// Some enabled time was not counted; scaling would lose exactness.
+    #[error("perf-group-multiplexed: enabled={enabled} running={running}")]
+    Multiplexed {
+        /// Enabled nanoseconds from the kernel.
+        enabled: u64,
+        /// Running nanoseconds from the kernel.
+        running: u64,
+    },
+    /// The producer has advanced beyond the mapped ring's capacity.
+    #[error("perf-group-ring-overrun: available={available} capacity={capacity}")]
+    RingOverrun {
+        /// Unconsumed bytes according to head minus tail.
+        available: u64,
+        /// Mapped ring capacity in bytes.
+        capacity: u64,
+    },
+    /// The kernel reported lost samples or records.
+    #[error("perf-group-lost-records: {0}")]
+    LostRecords(u64),
+    /// Throttling prevents a complete sample history.
+    #[error("perf-group-throttled: record_type={0}")]
+    Throttled(u32),
+    /// An unrequested record type cannot silently be discarded.
+    #[error("perf-group-unsupported-record: {0}")]
+    UnsupportedRecord(u32),
+}
+
+impl GroupReadError {
+    fn errno(&self) -> Errno {
+        match self {
+            Self::Syscall(errno) => *errno,
+            Self::NotConfigured => Errno::EOPNOTSUPP,
+            _ => Errno::EIO,
+        }
+    }
 }
 
 /// A ring buffer mapping that receives the sample records of a counter.
@@ -139,6 +271,8 @@ pub struct Builder {
     enable_on_exec: bool,
     sample_time: bool,
     synchronous_sigtrap: Option<u64>,
+    monotonic_clock: bool,
+    sample_group_read: bool,
 }
 
 impl Builder {
@@ -166,6 +300,8 @@ impl Builder {
             enable_on_exec: false,
             sample_time: false,
             synchronous_sigtrap: None,
+            monotonic_clock: false,
+            sample_group_read: false,
         }
     }
 
@@ -226,12 +362,31 @@ impl Builder {
     }
 
     /// Write the time of each overflow, on `CLOCK_MONOTONIC`, into its
-    /// sample record, and nothing else besides the header (see
+    /// sample record, and nothing else besides the header unless grouped
+    /// sampling is selected (see
     /// [`PerfCounter::last_sample_time`]). The kernel reads the clock in its
     /// overflow handler, after the counter has stopped counting.
     #[doc(hidden)]
     pub fn sample_time(&mut self, enable: bool) -> &mut Self {
         self.sample_time = enable;
+        self
+    }
+
+    /// Select `CLOCK_MONOTONIC` independently of sample fields. Group members
+    /// must use the same clock domain as their leader. This changes no event
+    /// count and does not request samples for a counting event.
+    pub fn monotonic_clock(&mut self, enable: bool) -> &mut Self {
+        self.monotonic_clock = enable;
+        self
+    }
+
+    /// Record every sample's event ID, monotonic time, period and exact group
+    /// read, including member IDs and enabled/running times. Also changes
+    /// read(2) to the grouped format; use [`PerfCounter::read_group`] or
+    /// [`PerfCounter::grouped_ctr_value`] for named validation failures.
+    pub fn sample_group_read(&mut self) -> &mut Self {
+        self.sample_group_read = true;
+        self.sample_time = true;
         self
     }
 
@@ -255,7 +410,17 @@ impl Builder {
     /// followed by a call to [`PerfCounter::enable`].
     pub fn create(&self) -> Result<PerfCounter, Errno> {
         // SAFETY: no caller-provided gate exists; the ordinary libc path is used.
-        unsafe { self.create_with_optional_raw_syscall(None) }
+        unsafe { self.create_with_optional_raw_syscall(None, None) }
+    }
+
+    /// Open a member of `leader`'s existing group without modifying its
+    /// programming, count or ownership. Only the leader is pinned. The caller
+    /// must keep that leader alive for the intended group lifetime and select
+    /// compatible task, CPU and clock-domain attributes.
+    pub fn create_in_group(&self, leader: &PerfCounter) -> Result<PerfCounter, Errno> {
+        // SAFETY: the ordinary libc path opens an owned member descriptor;
+        // the borrow keeps the existing leader descriptor live during open.
+        unsafe { self.create_with_optional_raw_syscall(None, Some(leader)) }
     }
 
     /// Create the same owned counter through a trusted Linux syscall gate.
@@ -279,7 +444,7 @@ impl Builder {
         raw_syscall: unsafe fn(i64, [u64; 6]) -> i64,
     ) -> Result<PerfCounter, Errno> {
         // SAFETY: the public caller supplies the gate's lifetime/resource contract.
-        unsafe { self.create_with_optional_raw_syscall(Some(raw_syscall)) }
+        unsafe { self.create_with_optional_raw_syscall(Some(raw_syscall), None) }
     }
 
     /// # Safety
@@ -288,10 +453,14 @@ impl Builder {
     unsafe fn create_with_optional_raw_syscall(
         &self,
         raw_syscall: Option<unsafe fn(i64, [u64; 6]) -> i64>,
+        leader: Option<&PerfCounter>,
     ) -> Result<PerfCounter, Errno> {
         if self.synchronous_sigtrap.is_some()
             && (self.pid < 0 || self.sample_period == 0 || self.enable_on_exec)
         {
+            return Err(Errno::EINVAL);
+        }
+        if self.sample_group_read && (self.sample_period == 0 || self.fast_reads) {
             return Err(Errno::EINVAL);
         }
         let mut attr = perf::perf_event_attr::default();
@@ -309,7 +478,8 @@ impl Builder {
         attr.set_exclude_kernel(1); // we only care about user code
         attr.set_exclude_guest(1);
         attr.set_exclude_hv(1); // unlikely this is supported, but it doesn't hurt
-        attr.set_pinned(1); // error state if we are descheduled from the PMU
+        // Linux permits pinned only on a group leader.
+        attr.set_pinned(u64::from(leader.is_none()));
         attr.set_precise_ip(self.precise_ip.into());
         attr.__bindgen_anon_2.wakeup_events = 1; // generate a wakeup (overflow) after one sample event
         if self.sample_time {
@@ -320,13 +490,32 @@ impl Builder {
             {
                 attr.sample_type = perf::PERF_SAMPLE_TIME as u64;
             }
+        }
+        if self.sample_group_read {
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "generated constant widths differ between architectures"
+            )]
+            {
+                attr.sample_type = (perf::PERF_SAMPLE_IDENTIFIER
+                    | perf::PERF_SAMPLE_TIME
+                    | perf::PERF_SAMPLE_PERIOD
+                    | perf::PERF_SAMPLE_READ) as u64;
+                attr.read_format = (perf::PERF_FORMAT_GROUP
+                    | perf::PERF_FORMAT_ID
+                    | perf::PERF_FORMAT_TOTAL_TIME_ENABLED
+                    | perf::PERF_FORMAT_TOTAL_TIME_RUNNING)
+                    as u64;
+            }
+        }
+        if self.monotonic_clock || self.sample_time || self.sample_group_read {
             attr.set_use_clockid(1);
             attr.clockid = libc::CLOCK_MONOTONIC;
         }
 
         let pid = self.pid;
         let cpu = self.cpu;
-        let group_fd: libc::c_int = -1; // always create a new group
+        let group_fd = leader.map_or(-1, |leader| leader.fd);
         let flags = perf::PERF_FLAG_FD_CLOEXEC; // marginally more safe if we fork+exec
 
         let fd = if let Some(raw_syscall) = raw_syscall {
@@ -395,15 +584,20 @@ impl Builder {
             None
         };
 
-        Ok(PerfCounter {
+        let mut counter = PerfCounter {
             fd,
             mmap,
             records: None,
             raw_syscall,
             programmings: std::sync::atomic::AtomicU64::new(0),
-            sample_time: self.sample_time,
+            sample_time: self.sample_time || self.sample_group_read,
             last_sample_time: None,
-        })
+            grouped_read: None,
+        };
+        if self.sample_group_read {
+            counter.grouped_read = Some(counter.id()?);
+        }
+        Ok(counter)
     }
 }
 
@@ -542,6 +736,9 @@ impl PerfCounter {
 
     /// Read the current value of the counter.
     pub fn ctr_value(&self) -> Result<u64, Errno> {
+        if self.grouped_read.is_some() {
+            return self.grouped_ctr_value().map_err(|error| error.errno());
+        }
         let mut value = 0u64;
         let expected_bytes = std::mem::size_of_val(&value);
         loop {
@@ -582,6 +779,62 @@ impl PerfCounter {
             }
         }
         Ok(value)
+    }
+
+    /// Read all group members with a single kernel read(2), never a cached
+    /// mmap page. The bounded format supports at most 256 group members.
+    /// A short, unavailable, malformed or multiplexed read fails without
+    /// scaling, retrying a partial payload or substituting another counter.
+    pub fn read_group(&self) -> Result<GroupRead, GroupReadError> {
+        let own_id = self.grouped_read.ok_or(GroupReadError::NotConfigured)?;
+        let mut bytes = vec![0u8; GROUP_READ_HEADER_BYTES + MAX_GROUP_COUNTERS * 16];
+        let length = loop {
+            let result = if let Some(raw_syscall) = self.raw_syscall {
+                // SAFETY: the creation gate contract covers read; the byte
+                // buffer is live and writable for its stated length.
+                Errno::from_ret(unsafe {
+                    raw_syscall(
+                        libc::SYS_read,
+                        [
+                            self.fd as u64,
+                            bytes.as_mut_ptr() as u64,
+                            bytes.len() as u64,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ) as usize
+                })
+            } else {
+                // SAFETY: this counter owns fd and the buffer is writable.
+                Errno::result(unsafe {
+                    libc::read(self.fd, bytes.as_mut_ptr().cast(), bytes.len())
+                })
+                .map(|length| length as usize)
+            };
+            match result {
+                Err(Errno::EINTR) => continue,
+                other => break other?,
+            }
+        };
+        if length == 0 {
+            return Err(GroupReadError::CounterUnavailable);
+        }
+        let read = decode_group_read(
+            bytes
+                .get(..length)
+                .ok_or(GroupReadError::Malformed("read exceeded supplied buffer"))?,
+        )?;
+        read.value(own_id)?;
+        Ok(read)
+    }
+
+    /// Select this sampling event's exact ID from a checked kernel group
+    /// read. Unlike [`PerfCounter::ctr_value`], preserves the named reason
+    /// when exact group evidence is unavailable.
+    pub fn grouped_ctr_value(&self) -> Result<u64, GroupReadError> {
+        let own_id = self.grouped_read.ok_or(GroupReadError::NotConfigured)?;
+        self.read_group()?.value(own_id)
     }
 
     #[doc(hidden)]
@@ -1046,6 +1299,10 @@ impl PerfCounter {
         use core::sync::atomic::Ordering;
         use core::sync::atomic::fence;
 
+        assert!(
+            self.grouped_read.is_none(),
+            "grouped perf samples require take_group_sample_records"
+        );
         let records = self.records.as_ref()?;
         let sample_time = self.sample_time;
         let page = records.page.as_ptr();
@@ -1095,6 +1352,58 @@ impl PerfCounter {
         Some(scan.samples)
     }
 
+    /// Drain every grouped sample, preserving its exact counts and producer
+    /// ID. The bounded decoder handles records that wrap around the ring.
+    /// On any malformed, lost, throttled or multiplexed evidence it returns
+    /// a named error and does not release the unread ring interval.
+    pub fn take_group_sample_records(&mut self) -> Result<GroupSamples, GroupReadError> {
+        use core::ptr::addr_of;
+        use core::ptr::addr_of_mut;
+        use core::sync::atomic::Ordering;
+        use core::sync::atomic::fence;
+
+        let own_id = self.grouped_read.ok_or(GroupReadError::NotConfigured)?;
+        let records = self.records.as_ref().ok_or(GroupReadError::NoSampleRing)?;
+        let page = records.page.as_ptr();
+        let page_size = get_mmap_size() as u64;
+        // SAFETY: records owns this metadata/data mapping. &mut self excludes
+        // another consumer; bounds below are checked before data is touched.
+        let result = unsafe {
+            let head = core::ptr::read_volatile(addr_of!((*page).data_head));
+            fence(Ordering::Acquire);
+            let tail = core::ptr::read_volatile(addr_of!((*page).data_tail));
+            let offset = match core::ptr::read_volatile(addr_of!((*page).data_offset)) {
+                0 => page_size,
+                offset => offset,
+            };
+            let size = match core::ptr::read_volatile(addr_of!((*page).data_size)) {
+                0 => records.len as u64 - page_size,
+                size => size,
+            };
+            if offset < page_size
+                || size == 0
+                || offset
+                    .checked_add(size)
+                    .is_none_or(|end| end > records.len as u64)
+            {
+                return Err(GroupReadError::Malformed("ring bounds exceed mapping"));
+            }
+            let data = page.cast::<u8>().add(offset as usize);
+            let bytes = copy_group_ring(tail, head, size, |index| {
+                core::ptr::read_volatile(data.add(index))
+            })?;
+            let result = decode_group_samples(&bytes, tail, head, own_id)?;
+            // Release only a completely validated interval, after all reads.
+            fence(Ordering::SeqCst);
+            core::ptr::write_volatile(addr_of_mut!((*page).data_tail), head);
+            result
+        };
+        if result.newest_time.is_some() {
+            self.last_sample_time = result.newest_time;
+        }
+        Ok(result)
+    }
+
     /// Whether the counter writes the time of each overflow into its sample
     /// record (see [`Builder::sample_time`]).
     #[cfg(any(test, feature = "perf-fixture"))]
@@ -1104,9 +1413,10 @@ impl PerfCounter {
     }
 
     /// The `CLOCK_MONOTONIC` time, in nanoseconds, of the newest sample that
-    /// [`PerfCounter::take_sample_records`] has taken, or `None` if it has
+    /// [`PerfCounter::take_sample_records`] or
+    /// [`PerfCounter::take_group_sample_records`] has taken, or `None` if it has
     /// taken none with a time. Only a counter built with
-    /// [`Builder::sample_time`] records times. The time is that of the
+    /// [`Builder::sample_time`] or [`Builder::sample_group_read`] records times. The time is that of the
     /// overflow interrupt, when the counter stopped counting, and not that of
     /// the overflow itself.
     #[doc(hidden)]
@@ -1129,6 +1439,156 @@ impl PerfCounter {
     pub fn unmap_sample_records(&mut self) {
         self.records = None;
     }
+}
+
+const MAX_GROUP_COUNTERS: usize = 256;
+const GROUP_READ_HEADER_BYTES: usize = 3 * core::mem::size_of::<u64>();
+
+fn group_u64(bytes: &[u8], offset: usize) -> Result<u64, GroupReadError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or(GroupReadError::Malformed("field offset overflow"))?;
+    let field = bytes
+        .get(offset..end)
+        .ok_or(GroupReadError::Malformed("truncated u64 field"))?;
+    Ok(u64::from_ne_bytes(field.try_into().unwrap()))
+}
+
+fn decode_group_read(bytes: &[u8]) -> Result<GroupRead, GroupReadError> {
+    let nr = group_u64(bytes, 0)?;
+    if nr == 0 || nr > MAX_GROUP_COUNTERS as u64 {
+        return Err(GroupReadError::Malformed("invalid group member count"));
+    }
+    let expected_bytes = GROUP_READ_HEADER_BYTES + nr as usize * 16;
+    if bytes.len() != expected_bytes {
+        return Err(GroupReadError::Malformed(
+            "group read size disagrees with member count",
+        ));
+    }
+    let time_enabled = group_u64(bytes, 8)?;
+    let time_running = group_u64(bytes, 16)?;
+    if time_enabled != time_running {
+        return Err(GroupReadError::Multiplexed {
+            enabled: time_enabled,
+            running: time_running,
+        });
+    }
+    let mut values: Vec<GroupValue> = Vec::with_capacity(nr as usize);
+    for offset in (GROUP_READ_HEADER_BYTES..expected_bytes).step_by(16) {
+        let value = group_u64(bytes, offset)?;
+        let id = group_u64(bytes, offset + 8)?;
+        if values.iter().any(|entry| entry.id == id) {
+            return Err(GroupReadError::DuplicateCounter(id));
+        }
+        values.push(GroupValue { id, value });
+    }
+    Ok(GroupRead {
+        time_enabled,
+        time_running,
+        values,
+    })
+}
+
+/// Copy only an authenticated head/tail interval, using modulo addressing for
+/// every byte so fields and entire records may wrap. The caller supplies the
+/// already bounds-checked mapped data region.
+fn copy_group_ring(
+    tail: u64,
+    head: u64,
+    capacity: u64,
+    mut read_byte: impl FnMut(usize) -> u8,
+) -> Result<Vec<u8>, GroupReadError> {
+    let available = head.wrapping_sub(tail);
+    if capacity == 0 || available > capacity {
+        return Err(GroupReadError::RingOverrun {
+            available,
+            capacity,
+        });
+    }
+    let length =
+        usize::try_from(available).map_err(|_| GroupReadError::Malformed("ring size overflow"))?;
+    Ok((0..length)
+        .map(|offset| read_byte((tail.wrapping_add(offset as u64) % capacity) as usize))
+        .collect())
+}
+
+fn decode_group_samples(
+    bytes: &[u8],
+    tail: u64,
+    head: u64,
+    own_id: u64,
+) -> Result<GroupSamples, GroupReadError> {
+    if head.wrapping_sub(tail) != bytes.len() as u64 {
+        return Err(GroupReadError::Malformed(
+            "ring interval disagrees with copied bytes",
+        ));
+    }
+    let mut position = 0usize;
+    let mut samples = Vec::new();
+    while position < bytes.len() {
+        let header = bytes
+            .get(position..position + 8)
+            .ok_or(GroupReadError::Malformed("truncated record header"))?;
+        let record_type = u32::from_ne_bytes(header[..4].try_into().unwrap());
+        let size = usize::from(u16::from_ne_bytes(header[6..8].try_into().unwrap()));
+        if size < 8 || size % 8 != 0 {
+            return Err(GroupReadError::Malformed("invalid record size"));
+        }
+        let record = bytes
+            .get(position..position + size)
+            .ok_or(GroupReadError::Malformed("truncated record payload"))?;
+        match record_type {
+            perf::PERF_RECORD_SAMPLE => {
+                // Selected ABI order: IDENTIFIER, TIME, PERIOD, READ. READ
+                // starts with nr/enabled/running, then (value, ID) per member.
+                let event_id = group_u64(record, 8)?;
+                if event_id != own_id {
+                    return Err(GroupReadError::WrongSampleId {
+                        expected: own_id,
+                        actual: event_id,
+                    });
+                }
+                let time = group_u64(record, 16)?;
+                let period = group_u64(record, 24)?;
+                let read = decode_group_read(
+                    record
+                        .get(32..)
+                        .ok_or(GroupReadError::Malformed("missing sample group read"))?,
+                )?;
+                read.value(own_id)?;
+                samples.push(GroupSample {
+                    event_id,
+                    time,
+                    period,
+                    read,
+                    ring_position: tail.wrapping_add(position as u64),
+                });
+            }
+            perf::PERF_RECORD_LOST => {
+                if size != 24 {
+                    return Err(GroupReadError::Malformed("invalid lost-record payload"));
+                }
+                return Err(GroupReadError::LostRecords(group_u64(record, 16)?));
+            }
+            perf::PERF_RECORD_LOST_SAMPLES => {
+                if size != 16 {
+                    return Err(GroupReadError::Malformed("invalid lost-samples payload"));
+                }
+                return Err(GroupReadError::LostRecords(group_u64(record, 8)?));
+            }
+            perf::PERF_RECORD_THROTTLE | perf::PERF_RECORD_UNTHROTTLE => {
+                return Err(GroupReadError::Throttled(record_type));
+            }
+            other => return Err(GroupReadError::UnsupportedRecord(other)),
+        }
+        position += size;
+    }
+    Ok(GroupSamples {
+        newest_time: samples.last().map(|sample| sample.time),
+        samples,
+        head,
+        tail,
+    })
 }
 
 /// What [`scan_sample_records`] found.
@@ -1324,7 +1784,7 @@ impl Drop for PerfCounter {
 // The mmap region is never written to through a shared reference. Multiple
 // readers then race with the kernel as any single thread would. Though the
 // reads are racy, that is the intended behavior of the perf api. Only
-// `take_sample_records`, which requires `&mut self`, writes a mapping.
+// the sample-drain methods, which require `&mut self`, write a mapping.
 unsafe impl std::marker::Send for PerfCounter {}
 unsafe impl std::marker::Sync for PerfCounter {}
 
@@ -1682,6 +2142,7 @@ pub mod terminal_close_tests {
             programmings: std::sync::atomic::AtomicU64::new(0),
             sample_time: false,
             last_sample_time: None,
+            grouped_read: None,
         }
     }
 
@@ -2143,6 +2604,286 @@ mod test {
 
         tx2.send(()).expect("perf test operation should succeed"); // tell thread to start
         handle.join().expect("perf test operation should succeed"); // propagate panics
+    }
+}
+
+#[cfg(test)]
+mod grouped_read_tests {
+    use super::*;
+
+    fn words(values: &[u64]) -> Vec<u8> {
+        values.iter().flat_map(|word| word.to_ne_bytes()).collect()
+    }
+
+    fn record(kind: u32, payload: &[u8]) -> Vec<u8> {
+        let mut result = kind.to_ne_bytes().to_vec();
+        result.extend_from_slice(&0u16.to_ne_bytes());
+        result.extend_from_slice(&u16::try_from(8 + payload.len()).unwrap().to_ne_bytes());
+        result.extend_from_slice(payload);
+        result
+    }
+
+    fn sample(time: u64, continuous: u64) -> Vec<u8> {
+        // Producer=42, period=100, then nr/enabled/running and two ID/value
+        // pairs. The leader is deliberately not the sampling event.
+        record(
+            perf::PERF_RECORD_SAMPLE,
+            &words(&[42, time, 100, 2, 1000, 1000, continuous, 7, 100, 42]),
+        )
+    }
+
+    #[test]
+    fn grouped_format_attributes_are_explicit_and_only_members_are_unpinned() {
+        thread_local! {
+            static ATTRS: std::cell::RefCell<Vec<(perf::perf_event_attr, i64)>> = const {
+                std::cell::RefCell::new(Vec::new())
+            };
+        }
+        unsafe fn inspect(number: i64, arguments: [u64; 6]) -> i64 {
+            assert_eq!(number, libc::SYS_perf_event_open);
+            // SAFETY: Builder owns the initialized attr through this call.
+            let attr = unsafe { (arguments[0] as *const perf::perf_event_attr).read() };
+            ATTRS.with(|attrs| attrs.borrow_mut().push((attr, arguments[3] as i64)));
+            -i64::from(libc::EOPNOTSUPP)
+        }
+        // An owned eventfd stands in only for the descriptor passed to the
+        // inspection gate. The gate never opens a group; this is an ABI
+        // construction control, not evidence that a PMU group works.
+        let leader = PerfCounter {
+            fd: Errno::result(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }).unwrap(),
+            mmap: None,
+            records: None,
+            raw_syscall: None,
+            programmings: std::sync::atomic::AtomicU64::new(0),
+            sample_time: false,
+            last_sample_time: None,
+            grouped_read: None,
+        };
+        let mut builder = Builder::new(0, -1);
+        // SAFETY: the gate only inspects attributes and returns an error.
+        assert_eq!(
+            unsafe { builder.create_with_raw_syscall(inspect) }.unwrap_err(),
+            Errno::EOPNOTSUPP
+        );
+        builder.monotonic_clock(true);
+        // SAFETY: same non-creating inspection gate.
+        assert_eq!(
+            unsafe { builder.create_with_raw_syscall(inspect) }.unwrap_err(),
+            Errno::EOPNOTSUPP
+        );
+        builder.sample_period(100).sample_group_read();
+        // SAFETY: the gate reads attrs and refuses before using the descriptor.
+        assert_eq!(
+            unsafe { builder.create_with_optional_raw_syscall(Some(inspect), Some(&leader)) }
+                .unwrap_err(),
+            Errno::EOPNOTSUPP
+        );
+        ATTRS.with(|attrs| {
+            let attrs = attrs.borrow();
+            assert_eq!(attrs.len(), 3);
+            assert_eq!(attrs[0].0.sample_type, 0);
+            assert_eq!(attrs[0].0.read_format, 0);
+            assert_eq!(attrs[0].0.use_clockid(), 0);
+            assert_eq!(attrs[0].0.pinned(), 1);
+            assert_eq!(attrs[0].1, -1);
+            assert_eq!(attrs[1].0.sample_type, 0);
+            assert_eq!(attrs[1].0.read_format, 0);
+            assert_eq!(attrs[1].0.use_clockid(), 1);
+            assert_eq!(attrs[1].0.clockid, libc::CLOCK_MONOTONIC);
+            assert_eq!(attrs[1].0.pinned(), 1);
+            assert_eq!(attrs[2].0.pinned(), 0);
+            assert_eq!(attrs[2].1, i64::from(leader.fd));
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "generated constant widths differ between architectures"
+            )]
+            {
+                assert_eq!(
+                    attrs[2].0.sample_type,
+                    (perf::PERF_SAMPLE_IDENTIFIER
+                        | perf::PERF_SAMPLE_TIME
+                        | perf::PERF_SAMPLE_PERIOD
+                        | perf::PERF_SAMPLE_READ) as u64
+                );
+                assert_eq!(
+                    attrs[2].0.read_format,
+                    (perf::PERF_FORMAT_GROUP
+                        | perf::PERF_FORMAT_ID
+                        | perf::PERF_FORMAT_TOTAL_TIME_ENABLED
+                        | perf::PERF_FORMAT_TOTAL_TIME_RUNNING) as u64
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn grouped_wrapped_records_preserve_every_sample_and_exact_identity() {
+        let first = sample(101, 125);
+        let bytes = [first.clone(), sample(202, 250)].concat();
+        let tail = u64::MAX - 7;
+        let head = tail.wrapping_add(bytes.len() as u64);
+        let mut ring = [0u8; 256];
+        for (offset, byte) in bytes.iter().enumerate() {
+            ring[(tail.wrapping_add(offset as u64) % 256) as usize] = *byte;
+        }
+        let copied = copy_group_ring(tail, head, 256, |index| ring[index]).unwrap();
+        assert_eq!(copied, bytes);
+        let result = decode_group_samples(&copied, tail, head, 42).unwrap();
+        assert_eq!(result.samples.len(), 2);
+        assert_eq!(result.head, head);
+        assert_eq!(result.tail, tail);
+        assert_eq!(result.newest_time, Some(202));
+        for (index, expected) in [(0, (101, 125)), (1, (202, 250))] {
+            let sample = &result.samples[index];
+            assert_eq!((sample.event_id, sample.period), (42, 100));
+            assert_eq!(sample.time, expected.0);
+            assert_eq!(sample.read.value(7).unwrap(), expected.1);
+            assert_eq!(sample.read.value(42).unwrap(), 100);
+            assert_eq!(
+                (sample.read.time_enabled, sample.read.time_running),
+                (1000, 1000)
+            );
+            assert_eq!(
+                sample.ring_position,
+                tail.wrapping_add((index * first.len()) as u64)
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_invalid_evidence_is_never_scaled_discarded_or_substituted() {
+        assert_eq!(
+            decode_group_read(&words(&[2, 9, 8, 5, 7, 10, 42])),
+            Err(GroupReadError::Multiplexed {
+                enabled: 9,
+                running: 8
+            })
+        );
+        assert_eq!(
+            decode_group_read(&words(&[2, 9, 9, 5, 7, 10, 7])),
+            Err(GroupReadError::DuplicateCounter(7))
+        );
+        let read = decode_group_read(&words(&[1, 9, 9, 5, 7])).unwrap();
+        assert_eq!(read.value(42), Err(GroupReadError::MissingCounter(42)));
+        assert!(matches!(
+            decode_group_read(&words(&[3, 9, 9, 5, 7])),
+            Err(GroupReadError::Malformed(_))
+        ));
+        assert!(matches!(
+            decode_group_read(&words(&[u64::MAX, 9, 9])),
+            Err(GroupReadError::Malformed(_))
+        ));
+        let parse = |bytes: &[u8]| decode_group_samples(bytes, 0, bytes.len() as u64, 42);
+        assert_eq!(
+            parse(&record(perf::PERF_RECORD_LOST, &words(&[42, 11]))),
+            Err(GroupReadError::LostRecords(11))
+        );
+        assert_eq!(
+            parse(&record(perf::PERF_RECORD_LOST_SAMPLES, &words(&[13]))),
+            Err(GroupReadError::LostRecords(13))
+        );
+        assert_eq!(
+            parse(&record(perf::PERF_RECORD_THROTTLE, &words(&[1, 42, 42]))),
+            Err(GroupReadError::Throttled(perf::PERF_RECORD_THROTTLE))
+        );
+        let mut wrong_id = sample(1, 125);
+        wrong_id[8..16].copy_from_slice(&99u64.to_ne_bytes());
+        assert_eq!(
+            parse(&wrong_id),
+            Err(GroupReadError::WrongSampleId {
+                expected: 42,
+                actual: 99
+            })
+        );
+        let mut duplicate = sample(1, 125);
+        duplicate[80..88].copy_from_slice(&7u64.to_ne_bytes());
+        assert_eq!(parse(&duplicate), Err(GroupReadError::DuplicateCounter(7)));
+        let mut missing = sample(1, 125);
+        missing[80..88].copy_from_slice(&99u64.to_ne_bytes());
+        assert_eq!(parse(&missing), Err(GroupReadError::MissingCounter(42)));
+        let complete = sample(1, 125);
+        for length in [4, 7, 31, complete.len() - 1] {
+            assert!(matches!(
+                parse(&complete[..length]),
+                Err(GroupReadError::Malformed(_))
+            ));
+        }
+        assert_eq!(
+            copy_group_ring(0, 257, 256, |_| panic!("must refuse before reading")),
+            Err(GroupReadError::RingOverrun {
+                available: 257,
+                capacity: 256
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "grouped perf samples require take_group_sample_records")]
+    fn grouped_records_cannot_enter_the_time_only_scanner() {
+        // No descriptor or mapping is needed to test selection of the wrong
+        // decoder. This is not a substitute for the real group control.
+        let mut counter = PerfCounter {
+            fd: -1,
+            mmap: None,
+            records: None,
+            raw_syscall: None,
+            programmings: std::sync::atomic::AtomicU64::new(0),
+            sample_time: true,
+            last_sample_time: None,
+            grouped_read: Some(42),
+        };
+        counter.take_sample_records();
+    }
+
+    #[test]
+    fn real_group_samples_read_the_existing_continuous_leader() {
+        // This is intentionally a real PMU control: unsupported hardware is
+        // a failed control, never an uncounted successful skip.
+        let event = Event::Hardware(HardwareEvent::BranchInstructions);
+        let leader = Builder::new(0, -1)
+            .event(event)
+            .monotonic_clock(true)
+            .create()
+            .unwrap();
+        let leader_id = leader.id().unwrap();
+        let mut sampler = Builder::new(0, -1)
+            .event(event)
+            .sample_period(10_000)
+            .sample_group_read()
+            .create_in_group(&leader)
+            .unwrap();
+        let sampler_id = sampler.id().unwrap();
+        sampler.map_sample_records().unwrap();
+        leader.enable().unwrap();
+        sampler.enable().unwrap();
+        do_branches(50_000);
+        sampler.disable().unwrap();
+        let current = sampler.read_group().unwrap();
+        let samples = sampler.take_group_sample_records().unwrap();
+        assert!(
+            !samples.samples.is_empty(),
+            "real PMU produced no grouped sample"
+        );
+        let mut previous = 0;
+        for sample in samples.samples {
+            assert_eq!(sample.event_id, sampler_id);
+            assert_eq!(sample.period, 10_000);
+            assert_eq!(sample.read.values.len(), 2);
+            let sampled = sample.read.value(leader_id).unwrap();
+            assert!(sampled >= previous);
+            assert!(sampled <= current.value(leader_id).unwrap());
+            assert!(sample.read.value(sampler_id).unwrap() >= 10_000);
+            previous = sampled;
+        }
+        let before_reset = leader.ctr_value().unwrap();
+        sampler.reset().unwrap();
+        assert_eq!(sampler.grouped_ctr_value().unwrap(), 0);
+        assert_eq!(leader.id().unwrap(), leader_id);
+        assert!(
+            leader.ctr_value().unwrap() >= before_reset,
+            "member reset reset the continuous leader"
+        );
+        leader.disable().unwrap();
     }
 }
 

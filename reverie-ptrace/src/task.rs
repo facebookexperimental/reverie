@@ -18357,9 +18357,8 @@ impl<L: Tool + 'static> TracedTask<L> {
         loop {
             match wait {
                 Wait::Stopped(stopped, Event::Signal(Signal::SIGTRAP))
-                    if before_instruction(&stopped)?
-                        && self
-                            .owns_synchronous_timer_stop(&stopped, Signal::SIGTRAP.into())? =>
+                    if self.owns_synchronous_timer_stop(&stopped, Signal::SIGTRAP.into())?
+                        && before_instruction(&stopped)? =>
                 {
                     // A perf report is not the step trap that the following
                     // legacy arm discards. Settle its owned overflow first.

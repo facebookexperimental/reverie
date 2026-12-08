@@ -2310,8 +2310,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     ),
     (
         "reverie/src/perf.rs",
-        87437,
-        "606110b360a0bcff9b162f6f62b1ca94061c1d6cdb4880541b754811d35935ba",
+        117469,
+        "194d76250a3a2d50aaf8c8d61635c66d29107f24306e3fc52de4612db6ae15c2",
     ),
     // Reviewed for rrnewton/reverie#1284 and its measured-read follow-up:
     // SpecLockMap is decided by direct exact branch counting, and every
@@ -45040,6 +45040,11 @@ mod tests {
             94706,
             "6ae6d6ea55387125a87f70e1eb3c42619c4507ce49e47dd04fba347b8a16d3ad",
         ),
+        (
+            "reverie/src/perf.rs",
+            117469,
+            "194d76250a3a2d50aaf8c8d61635c66d29107f24306e3fc52de4612db6ae15c2",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45217,6 +45222,10 @@ mod tests {
         (
             159,
             "31e8372ad0466d3408e2d1374f865ebc705b40cb70aa0bea523c09e5e642077f",
+        ),
+        (
+            160,
+            "0faef76126f9df75ef67ce9e3b4e512c189f31c41f06135747451f5ebab287ab",
         ),
     ];
 
@@ -47641,6 +47650,11 @@ mod tests {
                 "reverie/src/tool.rs",
                 94134,
                 "c8c4254cd539074f1e5e2f362e01f72bf68d61364f0dfa1b35aa7f684a631dd2",
+            ),
+            (
+                "reverie/src/perf.rs",
+                87437,
+                "606110b360a0bcff9b162f6f62b1ca94061c1d6cdb4880541b754811d35935ba",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

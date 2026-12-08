@@ -1641,6 +1641,60 @@ impl PreciseTransportPolicy {
     }
 }
 
+/// Opt-in counter instrumentation, not a timer policy. Grouping changes PMU
+/// scheduling, so a run with this enabled is a diagnostic population of its
+/// own. A disappearing failure does not establish why an ungrouped run failed.
+fn counter_sample_layout() -> CounterSampleLayout {
+    static LAYOUT: OnceLock<CounterSampleLayout> = OnceLock::new();
+    *LAYOUT.get_or_init(|| match std::env::var("REVERIE_GROUPED_TIMER_SAMPLES") {
+        Err(std::env::VarError::NotPresent) => CounterSampleLayout::Off,
+        Ok(value) => CounterSampleLayout::from_selector(&value),
+        Err(_) => panic!("grouped-timer-diagnostic-invalid-selection: non-Unicode value"),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CounterSampleLayout {
+    Off,
+    /// The sampler is a member of the original continuous counter's group.
+    Paired,
+    /// The sampler remains a separate pinned leader and samples only itself.
+    Independent,
+}
+
+impl CounterSampleLayout {
+    fn from_selector(value: &str) -> Self {
+        match value {
+            "0" | "off" => Self::Off,
+            "1" | "paired" => Self::Paired,
+            "independent" => Self::Independent,
+            _ => panic!(
+                "grouped-timer-diagnostic-invalid-selection: expected 0/off, 1/paired or independent"
+            ),
+        }
+    }
+
+    fn members(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Paired => 2,
+            Self::Independent => 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GroupedTimerProbe {
+    layout: CounterSampleLayout,
+    clock_id: u64,
+    sampler_id: u64,
+    programming: u64,
+    start: Option<u64>,
+    period: Option<u64>,
+    sampler_origin: Option<u64>,
+    observed_samples: u64,
+}
+
 /// The lazy-initialized part of a `Timer` that holds the functionality.
 #[derive(Debug)]
 struct TimerImpl {
@@ -1649,6 +1703,11 @@ struct TimerImpl {
 
     /// A separate counter used to generate signals for timer events
     timer: PerfCounter,
+
+    /// Explicit diagnostic only. Paired samples read the original continuous
+    /// counter in the kernel; independent samples read only the sampler.
+    /// No sampled or inferred value replaces the Tool's clock or target.
+    grouped_probe: Option<GroupedTimerProbe>,
 
     /// Explicit selection only. The separate continuous clock never uses
     /// remove_on_exec. Retired cookies catch late old-generation reports.
@@ -2218,7 +2277,16 @@ impl TimerImpl {
         // Explicit selection has no attr, sample-time or ring fallback.
         // A failed construction leaves the old request cancelled and the
         // caller fails the run before any more guest execution.
-        let mut replacement = builder.create()?;
+        let mut replacement = if let Some(probe) = &self.grouped_probe {
+            builder.monotonic_clock(true).sample_group_read();
+            match probe.layout {
+                CounterSampleLayout::Paired => builder.create_in_group(&self.clock)?,
+                CounterSampleLayout::Independent => builder.create()?,
+                CounterSampleLayout::Off => unreachable!("disabled diagnostic has no probe"),
+            }
+        } else {
+            builder.create()?
+        };
         replacement.map_sample_records()?;
         if !replacement.has_sample_records() {
             return Err(SyncPerfTimerError::MissingRecords);
@@ -2228,6 +2296,12 @@ impl TimerImpl {
             self.retired_perf_cookies.push(old.cookie);
         }
         self.timer = replacement;
+        if let Some(probe) = &mut self.grouped_probe {
+            probe.sampler_id = self.timer.id()?;
+            probe.start = None;
+            probe.period = None;
+            probe.sampler_origin = None;
+        }
         self.synchronous_perf = Some(identity);
         self.guest_pid = pid;
         self.guest_tid = tid;
@@ -2246,9 +2320,30 @@ impl TimerImpl {
     }
 
     pub fn new(guest_pid: Pid, guest_tid: Tid, initial_command: bool) -> Result<Self, Errno> {
+        Self::new_with_sample_layout(
+            guest_pid,
+            guest_tid,
+            initial_command,
+            counter_sample_layout(),
+        )
+    }
+
+    fn new_with_sample_layout(
+        guest_pid: Pid,
+        guest_tid: Tid,
+        initial_command: bool,
+        layout: CounterSampleLayout,
+    ) -> Result<Self, Errno> {
         // A CPU with no profile has no event to count; refuse it as the
         // in-guest clock does, rather than panic in the tracer.
         let evt = try_get_pmu_config().ok_or(Errno::ENODEV)?.rcb_event();
+
+        // A diagnostic group must choose the clock's domain at original
+        // construction. Never reopen or reset an already-counting clock to
+        // attach the sampler. Ordinary construction keeps its original order.
+        let grouped_clock = (layout == CounterSampleLayout::Paired)
+            .then(|| Self::create_clock(guest_tid, evt, initial_command, true))
+            .transpose()?;
 
         // measure the target tid irrespective of CPU
         let mut builder = Builder::new(guest_tid.as_raw(), -1);
@@ -2265,57 +2360,48 @@ impl TimerImpl {
         // rate for a staged precise event (see `PmuConfig::stages`).
         crate::perf::check_for_pmu_bugs();
         builder.sample_time(true);
-        let mut timer = match builder.create() {
-            Ok(timer) => timer,
-            Err(errno) => {
-                // A failure of the counter itself fails again here.
-                let timer = builder.sample_time(false).create()?;
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
+        let mut timer = if let Some(clock) = &grouped_clock {
+            builder.monotonic_clock(true).sample_group_read();
+            // The selected diagnostic has no format or grouping fallback.
+            builder.create_in_group(clock)?
+        } else if layout == CounterSampleLayout::Independent {
+            // Preserve the original independent event ordering, group_fd=-1
+            // and pinned sampler. The one-member READ format changes only
+            // what the diagnostic records, with no format fallback.
+            builder.sample_group_read().create()?
+        } else {
+            match builder.create() {
+                Ok(timer) => timer,
+                Err(errno) => {
+                    // A failure of the counter itself fails again here.
+                    let timer = builder.sample_time(false).create()?;
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
                     warn!(
                         %errno,
                         "Could not record timer overflow times; the second stage of a staged precise timer event takes the skid margin"
                     )
                 });
-                timer
+                    timer
+                }
             }
         };
         timer.set_signal_delivery(guest_tid, MARKER_SIGNAL)?;
         timer.reset()?;
-        // measure the target tid irrespective of CPU
-        let mut clock_builder = Builder::new(guest_tid.as_raw(), -1);
-        clock_builder
-            // counting event
-            .sample_period(0)
-            .event(evt)
-            .fast_reads(true);
-        if initial_command {
-            clock_builder.enable_on_exec();
-        }
-        // Each thread locks up to three pages of perf buffer: the clock's
-        // fast-read page and the timer's metadata and record pages. The kernel
-        // charges them to a per-user budget of `perf_event_mlock_kb` per online
-        // CPU, then to RLIMIT_MEMLOCK. The record pages make that budget run out
-        // three times as soon, so a clock that cannot map its page falls back to
-        // read(2), which returns the same count.
-        let clock = match clock_builder.create() {
-            Ok(clock) => clock,
-            Err(errno) => {
-                // A failure of the counter itself fails again here.
-                let clock = clock_builder.fast_reads(false).create()?;
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
-                    warn!(
-                        %errno,
-                        "Could not map a clock for fast reads; reading clocks with read(2)"
-                    )
-                });
-                clock
-            }
+        let clock = match grouped_clock {
+            Some(clock) => clock,
+            None => Self::create_clock(guest_tid, evt, initial_command, false)?,
         };
         // Mapped after the clock, so that it never takes this thread's clock
         // page.
-        if OVERFLOW_RECORDS_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        if layout != CounterSampleLayout::Off {
+            if OVERFLOW_RECORDS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+                || kernel_is_preempt_rt()
+            {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            timer.map_sample_records()?;
+        } else if OVERFLOW_RECORDS_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
             debug!("Timer overflow records disabled for a test");
         } else if kernel_is_preempt_rt() {
             // PREEMPT_RT sends the notification from a kernel thread some time
@@ -2341,9 +2427,24 @@ impl TimerImpl {
             clock.enable()?;
         }
 
+        let grouped_probe = if layout != CounterSampleLayout::Off {
+            Some(GroupedTimerProbe {
+                layout,
+                clock_id: clock.id()?,
+                sampler_id: timer.id()?,
+                programming: 0,
+                start: None,
+                period: None,
+                sampler_origin: None,
+                observed_samples: 0,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             timer,
             clock,
+            grouped_probe,
             synchronous_perf: None,
             retired_perf_cookies: Vec::new(),
             event: ActiveEvent::Precise {
@@ -2389,6 +2490,47 @@ impl TimerImpl {
             guest_pid,
             guest_tid,
         })
+    }
+
+    fn create_clock(
+        guest_tid: Tid,
+        evt: Event,
+        initial_command: bool,
+        monotonic_clock: bool,
+    ) -> Result<PerfCounter, Errno> {
+        let mut clock_builder = Builder::new(guest_tid.as_raw(), -1);
+        clock_builder
+            // counting event
+            .sample_period(0)
+            .event(evt)
+            .fast_reads(true);
+        if monotonic_clock {
+            clock_builder.monotonic_clock(true);
+        }
+        if initial_command {
+            clock_builder.enable_on_exec();
+        }
+        // Each thread locks up to three pages of perf buffer: the clock's
+        // fast-read page and the timer's metadata and record pages. The kernel
+        // charges them to a per-user budget of `perf_event_mlock_kb` per online
+        // CPU, then to RLIMIT_MEMLOCK. The record pages make that budget run out
+        // three times as soon, so a clock that cannot map its page falls back to
+        // read(2), which returns the same count.
+        match clock_builder.create() {
+            Ok(clock) => Ok(clock),
+            Err(errno) => {
+                // A failure of the counter itself fails again here.
+                let clock = clock_builder.fast_reads(false).create()?;
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    warn!(
+                        %errno,
+                        "Could not map a clock for fast reads; reading clocks with read(2)"
+                    )
+                });
+                Ok(clock)
+            }
+        }
     }
 
     /// Logs the just-armed event's absolute target and programming at
@@ -2755,6 +2897,27 @@ impl TimerImpl {
         self.collect_overflow_records();
         self.programming_overflowed = false;
         self.unnotified_overflows = 0;
+        if let Some(probe) = &mut self.grouped_probe {
+            // Both paths force a kernel read of the original continuous
+            // event. ctr_value() is read(2), not the fast-read mmap page.
+            let start = match probe.layout {
+                CounterSampleLayout::Paired => self
+                    .timer
+                    .read_group()
+                    .and_then(|read| read.value(probe.clock_id))
+                    .unwrap_or_else(|error| panic!("grouped-timer-diagnostic-arm-read: {error}")),
+                CounterSampleLayout::Independent => {
+                    self.clock.ctr_value().unwrap_or_else(|error| {
+                        panic!("grouped-timer-diagnostic-arm-clock-read: {error}")
+                    })
+                }
+                CounterSampleLayout::Off => unreachable!("disabled diagnostic has no probe"),
+            };
+            probe.programming = probe.programming.checked_add(1).ok_or(Errno::EOVERFLOW)?;
+            probe.start = Some(start);
+            probe.period = (notification > SINGLESTEP_TIMEOUT_RCBS).then_some(notification);
+            probe.sampler_origin = None;
+        }
         self.send_artificial_signal = if notification <= SINGLESTEP_TIMEOUT_RCBS {
             // If there's an existing event making use of the timer counter,
             // we need to "overwrite" it the same way setting an actual RCB
@@ -2764,6 +2927,15 @@ impl TimerImpl {
             true
         } else {
             self.timer.reset()?;
+            if let Some(probe) = &mut self.grouped_probe {
+                // The target remains stopped. Observe the reset origin Q
+                // explicitly; no count can be inferred from RESET alone.
+                let origin = self.timer.grouped_ctr_value().unwrap_or_else(|error| {
+                    panic!("grouped-timer-diagnostic-reset-origin-read: {error}")
+                });
+                assert_eq!(origin, 0, "grouped-timer-diagnostic-nonzero-reset-origin");
+                probe.sampler_origin = Some(origin);
+            }
             self.overflow_period = None;
             self.timer.set_period(notification)?;
             self.timer.enable()?;
@@ -2802,7 +2974,16 @@ impl TimerImpl {
     /// Whether the current programming of `timer` has passed its period.
     fn current_overflow(&self) -> Result<bool, Errno> {
         match self.overflow_period {
-            Some(period) => Ok(self.timer.ctr_value()? >= period),
+            Some(period) => {
+                let count = if self.grouped_probe.is_some() {
+                    self.timer.grouped_ctr_value().unwrap_or_else(|error| {
+                        panic!("grouped-timer-diagnostic-current-overflow: {error}")
+                    })
+                } else {
+                    self.timer.ctr_value()?
+                };
+                Ok(count >= period)
+            }
             None => Ok(false),
         }
     }
@@ -2810,7 +2991,164 @@ impl TimerImpl {
     /// Note the overflows the kernel has recorded since the last call.
     /// Returns `false` if no records are mapped.
     fn collect_overflow_records(&mut self) -> bool {
-        match self.timer.take_sample_records() {
+        let samples = if let Some(probe) = &mut self.grouped_probe {
+            let records = self
+                .timer
+                .take_group_sample_records()
+                .unwrap_or_else(|error| panic!("grouped-timer-diagnostic-sample-read: {error}"));
+            if !records.samples.is_empty() {
+                let stopped = self
+                    .timer
+                    .read_group()
+                    .unwrap_or_else(|error| panic!("grouped-timer-diagnostic-stop-read: {error}"));
+                assert_eq!(
+                    self.clock
+                        .id()
+                        .expect("grouped-timer-diagnostic-clock-id-read"),
+                    probe.clock_id,
+                    "grouped-timer-diagnostic-changed-continuous-id"
+                );
+                let stopped_clock = match probe.layout {
+                    CounterSampleLayout::Paired => {
+                        stopped.value(probe.clock_id).unwrap_or_else(|error| {
+                            panic!("grouped-timer-diagnostic-stop-clock: {error}")
+                        })
+                    }
+                    CounterSampleLayout::Independent => {
+                        self.clock.ctr_value().unwrap_or_else(|error| {
+                            panic!("grouped-timer-diagnostic-stop-clock-read: {error}")
+                        })
+                    }
+                    CounterSampleLayout::Off => unreachable!("disabled diagnostic has no probe"),
+                };
+                let stopped_sampler = stopped.value(probe.sampler_id).unwrap_or_else(|error| {
+                    panic!("grouped-timer-diagnostic-stop-sampler: {error}")
+                });
+                assert_eq!(
+                    stopped.values.len(),
+                    probe.layout.members(),
+                    "grouped-timer-diagnostic-unexpected-members"
+                );
+                for sample in &records.samples {
+                    assert_eq!(
+                        sample.event_id, probe.sampler_id,
+                        "grouped-timer-diagnostic-wrong-sample-owner"
+                    );
+                    assert_eq!(
+                        sample.read.values.len(),
+                        probe.layout.members(),
+                        "grouped-timer-diagnostic-unexpected-sample-members"
+                    );
+                    let sample_clock = match probe.layout {
+                        CounterSampleLayout::Paired => {
+                            Some(sample.read.value(probe.clock_id).unwrap_or_else(|error| {
+                                panic!("grouped-timer-diagnostic-sample-clock: {error}")
+                            }))
+                        }
+                        CounterSampleLayout::Independent => {
+                            assert_ne!(
+                                probe.clock_id, probe.sampler_id,
+                                "grouped-timer-diagnostic-aliased-counter-id"
+                            );
+                            None
+                        }
+                        CounterSampleLayout::Off => {
+                            unreachable!("disabled diagnostic has no probe")
+                        }
+                    };
+                    let sample_sampler =
+                        sample.read.value(probe.sampler_id).unwrap_or_else(|error| {
+                            panic!("grouped-timer-diagnostic-sample-sampler: {error}")
+                        });
+                    let after_sample = sample_clock.map(|sample_clock| {
+                        stopped_clock
+                            .checked_sub(sample_clock)
+                            .expect("grouped-timer-diagnostic-clock-regression")
+                    });
+                    // U and V are actual sampler counts; their differences
+                    // are signed so stale evidence is retained explicitly.
+                    let own_post_sample_progress =
+                        i128::from(stopped_sampler) - i128::from(sample_sampler);
+                    let own_sample_lateness = probe
+                        .sampler_origin
+                        .zip(probe.period)
+                        .map(|(q, n)| i128::from(sample_sampler) - i128::from(q) - i128::from(n));
+                    let counter_residual = probe.start.zip(probe.sampler_origin).map(|(p, q)| {
+                        i128::from(stopped_clock)
+                            - i128::from(p)
+                            - (i128::from(stopped_sampler) - i128::from(q))
+                    });
+                    let expected_overflow = probe
+                        .start
+                        .zip(probe.period)
+                        .and_then(|(p, n)| p.checked_add(n));
+                    let period_matches = probe.period == Some(sample.period);
+                    let inference_valid = probe.layout == CounterSampleLayout::Independent
+                        && counter_residual == Some(0)
+                        && period_matches
+                        && expected_overflow.is_some()
+                        && expected_overflow == self.overflow_point
+                        && stopped_sampler >= sample_sampler;
+                    let inferred_sample_clock = if inference_valid {
+                        probe.start.zip(probe.sampler_origin).and_then(|(p, q)| {
+                            sample_sampler.checked_sub(q).and_then(|u| p.checked_add(u))
+                        })
+                    } else {
+                        None
+                    };
+                    // C is the collection stop, not necessarily the first
+                    // notification stop. Endpoint agreement permits only a
+                    // labeled inference for Independent: it does not prove
+                    // intermediate equality of the independent counters.
+                    // A rearm drains earlier records before changing these
+                    // fields. Still retain the sampled period and both IDs:
+                    // a delayed old sample is evidence, not something to
+                    // silently assign to this programming.
+                    debug!(
+                        target: "reverie_ptrace::timer_counter_probe",
+                        layout = ?probe.layout,
+                        guest_tid = self.guest_tid.as_raw(),
+                        clock_id = probe.clock_id,
+                        sampler_id = probe.sampler_id,
+                        programming = probe.programming,
+                        arm_clock = ?probe.start,
+                        arm_period = ?probe.period,
+                        sampler_reset_origin = ?probe.sampler_origin,
+                        expected_overflow = ?expected_overflow,
+                        event = ?self.event,
+                        declared_overflow = ?self.overflow_point,
+                        sample_period = sample.period,
+                        period_matches,
+                        sample_clock = ?sample_clock,
+                        sample_sampler,
+                        stopped_clock,
+                        stopped_sampler,
+                        after_sample = ?after_sample,
+                        own_sample_lateness = ?own_sample_lateness,
+                        own_post_sample_progress,
+                        counter_residual = ?counter_residual,
+                        inference_valid = inferred_sample_clock.is_some(),
+                        inferred_sample_clock = ?inferred_sample_clock,
+                        sample_time = sample.time,
+                        sample_position = sample.ring_position,
+                        sample_enabled = sample.read.time_enabled,
+                        sample_running = sample.read.time_running,
+                        stopped_enabled = stopped.time_enabled,
+                        stopped_running = stopped.time_running,
+                        "timer grouped overflow counters"
+                    );
+                }
+            }
+            let count = records.samples.len() as u64;
+            probe.observed_samples = probe
+                .observed_samples
+                .checked_add(count)
+                .expect("grouped-timer-diagnostic-sample-count-exhausted");
+            Some(count)
+        } else {
+            self.timer.take_sample_records()
+        };
+        match samples {
             Some(samples) => {
                 if samples > 0 {
                     self.overflow_recorded = true;
@@ -7268,6 +7606,7 @@ mod tests {
             inner: Some(TimerImpl {
                 clock,
                 timer: counter,
+                grouped_probe: None,
                 synchronous_perf: None,
                 retired_perf_cookies: Vec::new(),
                 event,

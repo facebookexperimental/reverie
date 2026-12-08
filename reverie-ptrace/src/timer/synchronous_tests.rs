@@ -289,6 +289,114 @@ fn synchronous_perf_reaches_exact_targets_on_the_continuous_counter() {
 }
 
 #[test]
+fn grouped_samples_read_the_original_clock_during_real_overflows() {
+    check_sample_layout_overflows(CounterSampleLayout::Paired);
+}
+
+#[test]
+fn independent_samples_keep_the_original_clock_separate_during_real_overflows() {
+    check_sample_layout_overflows(CounterSampleLayout::Independent);
+}
+
+fn check_sample_layout(timer: &Timer, layout: CounterSampleLayout) {
+    let inner = timer.inner();
+    let probe = inner
+        .grouped_probe
+        .as_ref()
+        .expect("selected counter samples");
+    assert_eq!(probe.layout, layout);
+    assert_eq!(inner.clock.id().unwrap(), probe.clock_id);
+    let group = inner
+        .timer
+        .read_group()
+        .expect("real stopped kernel group read");
+    assert_eq!(group.values.len(), layout.members());
+    assert!(
+        group.value(probe.sampler_id).is_ok(),
+        "group must name the actual sampler"
+    );
+    match layout {
+        CounterSampleLayout::Paired => {
+            assert_eq!(
+                group.value(probe.clock_id).unwrap(),
+                inner.clock.ctr_value().unwrap(),
+                "paired leader must be the existing continuous event"
+            );
+        }
+        CounterSampleLayout::Independent => {
+            assert!(
+                group.values.iter().all(|entry| entry.id != probe.clock_id),
+                "independent sample group must not contain the continuous event"
+            );
+            assert_ne!(probe.clock_id, probe.sampler_id);
+        }
+        CounterSampleLayout::Off => panic!("this control requires real sample records"),
+    }
+}
+
+fn check_sample_layout_overflows(layout: CounterSampleLayout) {
+    let (_child, mut task) = spawn(ChildProgram::Spin);
+    let tid = Tid::from_raw(task.pid().as_raw());
+    let mut timer = Timer {
+        inner: Some(
+            TimerImpl::new_with_sample_layout(task.pid(), tid, false, layout)
+                .expect("create original continuous counter"),
+        ),
+    };
+    let original_clock = timer.inner().clock.id().unwrap();
+    timer
+        .use_synchronous_compute_transport(&task)
+        .expect("select real synchronous sampling transport");
+    check_sample_layout(&timer, layout);
+    for ticks in [2_000_000, 2_000_003] {
+        let before = timer
+            .inner()
+            .grouped_probe
+            .as_ref()
+            .unwrap()
+            .observed_samples;
+        let (stopped, reports) = reach_target(&mut timer, task, ticks);
+        task = stopped;
+        assert!(reports > 0, "must exercise real kernel perf samples");
+        let probe = timer.inner().grouped_probe.as_ref().unwrap();
+        assert!(
+            probe.observed_samples > before,
+            "must decode each new overflow"
+        );
+        assert_eq!(probe.clock_id, original_clock);
+        assert_eq!(
+            probe.sampler_origin,
+            Some(0),
+            "sampler reset origin was not observed"
+        );
+        assert_eq!(timer.inner().clock.id().unwrap(), original_clock);
+        check_sample_layout(&timer, layout);
+        assert_eq!(
+            timer.inner().clock.ctr_value().unwrap(),
+            timer.try_read_clock_at(&task).unwrap(),
+            "forced kernel read and Tool clock must name the same event"
+        );
+    }
+    let before_reset = timer.inner().clock.ctr_value().unwrap();
+    assert!(
+        before_reset > 0,
+        "reset control requires actual guest progress"
+    );
+    timer
+        .inner()
+        .timer
+        .reset()
+        .expect("reset only the sampling counter");
+    assert_eq!(timer.inner().timer.grouped_ctr_value().unwrap(), 0);
+    assert_eq!(timer.inner().clock.id().unwrap(), original_clock);
+    assert_eq!(
+        timer.inner().clock.ctr_value().unwrap(),
+        before_reset,
+        "sampling reset changed the original continuous counter at a real stopped task"
+    );
+}
+
+#[test]
 fn a_real_guest_blocked_sigtrap_refuses_before_compute_resumption() {
     let (_child, task) = spawn(ChildProgram::BlockTrap);
     let tid = Tid::from_raw(task.pid().as_raw());
@@ -317,15 +425,57 @@ fn a_real_guest_blocked_sigtrap_refuses_before_compute_resumption() {
 
 #[test]
 fn real_leader_exec_replaces_only_the_synchronous_sampling_event() {
+    check_leader_exec(CounterSampleLayout::Off);
+}
+
+#[test]
+fn grouped_samples_keep_the_original_clock_across_real_exec() {
+    check_leader_exec(CounterSampleLayout::Paired);
+}
+
+#[test]
+fn independent_samples_keep_the_original_clock_across_real_exec() {
+    check_leader_exec(CounterSampleLayout::Independent);
+}
+
+#[test]
+fn diagnostic_layout_aliases_preserve_existing_selection() {
+    for value in ["0", "off"] {
+        assert_eq!(
+            CounterSampleLayout::from_selector(value),
+            CounterSampleLayout::Off
+        );
+    }
+    for value in ["1", "paired"] {
+        assert_eq!(
+            CounterSampleLayout::from_selector(value),
+            CounterSampleLayout::Paired
+        );
+    }
+    assert_eq!(
+        CounterSampleLayout::from_selector("independent"),
+        CounterSampleLayout::Independent
+    );
+}
+
+fn check_leader_exec(layout: CounterSampleLayout) {
     let (_child, task) = spawn(ChildProgram::ExecShell);
     let pid = task.pid();
     let tid = Tid::from_raw(pid.as_raw());
-    let mut timer = Timer::new(pid, tid);
+    let mut timer = Timer {
+        inner: Some(
+            TimerImpl::new_with_sample_layout(pid, tid, false, layout)
+                .expect("construct original counting clock"),
+        ),
+    };
     timer
         .use_synchronous_compute_transport(&task)
         .expect("select before real exec");
     let clock_id = timer.inner().clock.id().unwrap();
     let sampling_id = timer.inner().timer.id().unwrap();
+    if layout != CounterSampleLayout::Off {
+        check_sample_layout(&timer, layout);
+    }
     let cookie = timer.inner().synchronous_perf.unwrap().cookie;
     let before = timer.try_read_clock_at(&task).unwrap();
     let (task, event) = task
@@ -367,6 +517,9 @@ fn real_leader_exec_replaces_only_the_synchronous_sampling_event() {
         at_exec,
         "replacement reset or advanced clock at a held stop"
     );
+    if layout != CounterSampleLayout::Off {
+        check_sample_layout(&timer, layout);
+    }
     let (task, event) = task
         .resume(None)
         .expect("start real replacement image")
@@ -384,4 +537,17 @@ fn real_leader_exec_replaces_only_the_synchronous_sampling_event() {
         "replacement sampling event never delivered TRAP_PERF"
     );
     assert_eq!(timer.inner().clock.id().unwrap(), clock_id);
+    if layout != CounterSampleLayout::Off {
+        check_sample_layout(&timer, layout);
+        assert!(
+            timer
+                .inner()
+                .grouped_probe
+                .as_ref()
+                .unwrap()
+                .observed_samples
+                > 0,
+            "replacement sampling event produced no decoded counter sample"
+        );
+    }
 }

@@ -39,6 +39,7 @@ fn paused_fixture() -> (
         programmings: std::sync::atomic::AtomicU64::new(0),
         sample_time: false,
         last_sample_time: None,
+        grouped_read: None,
     });
     (page, counter)
 }
