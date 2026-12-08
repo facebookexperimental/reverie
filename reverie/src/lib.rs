@@ -68,6 +68,7 @@ mod capabilities;
 mod connection_identity;
 mod dispatch_stats;
 mod error;
+mod execution_boundary;
 mod facts;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod glibc_symbol;
@@ -119,6 +120,7 @@ pub use capabilities::*;
 pub use connection_identity::ConnectionIdentity;
 pub use dispatch_stats::*;
 pub use error::*;
+pub use execution_boundary::*;
 pub use facts::*;
 pub use guest::*;
 pub use inherited_input::*;

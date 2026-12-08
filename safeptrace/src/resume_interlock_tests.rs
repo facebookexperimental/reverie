@@ -114,6 +114,186 @@ mod resume_interlock_tests {
         cleanup.disarm();
     }
 
+    #[test]
+    fn guarded_interlock_drivers_are_send_and_local_handles_stay_local() {
+        fn assert_send<T: Send>() {}
+        assert_send::<crate::ResumeInterlockDriver>();
+        assert_send::<crate::ResumeInterlockRecoveryDriver>();
+        macro_rules! not_trait {
+            ($ty:ty, $bound:path) => {{
+                trait Ambiguous<A> {
+                    fn witness() {}
+                }
+                impl<T: ?Sized> Ambiguous<()> for T {}
+                struct Forbidden;
+                impl<T: ?Sized + $bound> Ambiguous<Forbidden> for T {}
+                let _ = <$ty as Ambiguous<_>>::witness;
+            }};
+        }
+        not_trait!(crate::ResumeInterlock, Send);
+        not_trait!(crate::ResumeInterlock, Sync);
+        not_trait!(crate::ResumeInterlockRecovery, Send);
+        not_trait!(crate::ResumeInterlockRecovery, Sync);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_native_interlock_covers_aliases_captured_before_registration() {
+        const NAME: &str = "guarded_native_interlock_covers_aliases_captured_before_registration";
+        const MARKER: &str = "ACTUAL_GUARDED_NATIVE_PREREGISTRATION_INTERLOCK_EXERCISED";
+        if run_outer(NAME, MARKER) {
+            return;
+        }
+        let (pid, stopped, mut cleanup) = spawn_child(false);
+        let native = Stopped::try_new_current_unchecked(pid.into()).unwrap();
+        let earlier = Stopped::try_new_current_unchecked(pid.into()).unwrap();
+        let guard = native.generation().ptracer_thread_guard().unwrap();
+        assert_eq!(native.1.policy, WaitPolicy::Native);
+        assert!(Arc::ptr_eq(
+            native.1.event().event(),
+            stopped.1.event().event()
+        ));
+        assert!(Arc::ptr_eq(
+            earlier.1.event().event(),
+            native.1.event().event()
+        ));
+        assert!(!NOTIFIER.pids.lock().contains_key(&pid.into()));
+        assert!(matches!(
+            native.inhibit_resume_with_guard(&guard),
+            Err(ResumeInterlockError::Unregistered)
+        ));
+        cleanup.bind_notifier(&stopped).unwrap();
+        let terminal = stopped.terminal_cleanup();
+        let (mut hold, recovery) = native.inhibit_resume_with_guard(&guard).unwrap();
+        assert_eq!(hold.state(), ResumeInterlockState::Active);
+        assert_eq!(recovery.state(), ResumeInterlockState::Active);
+        assert_inhibited(
+            earlier.resume(None),
+            "Native alias captured before registration",
+        );
+        assert_inhibited(alias(&stopped).syscall(None), "original explicit alias");
+        assert_inhibited(alias(&native).detach(None), "Native alias detach");
+        assert_initial_stop(&stopped, &terminal);
+        hold.release().unwrap();
+        assert_eq!(recovery.state(), ResumeInterlockState::Released);
+        finish_child(pid, stopped, cleanup).await;
+        emit_completion_marker(MARKER);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_native_interlock_refuses_wrong_controller_and_unregistered_generation() {
+        const NAME: &str =
+            "guarded_native_interlock_refuses_wrong_controller_and_unregistered_generation";
+        const MARKER: &str = "ACTUAL_GUARDED_NATIVE_INTERLOCK_AUTHORITY_REFUSALS_EXERCISED";
+        if run_outer(NAME, MARKER) {
+            return;
+        }
+        let (pid, stopped, mut cleanup) = spawn_child(false);
+        let native = Stopped::try_new_current_unchecked(pid.into()).unwrap();
+        let guard = native.generation().ptracer_thread_guard().unwrap();
+        cleanup.bind_notifier(&stopped).unwrap();
+        let terminal = stopped.terminal_cleanup();
+        assert!(matches!(
+            stopped.inhibit_resume_with_guard(&guard),
+            Err(ResumeInterlockError::UnsupportedToken)
+        ));
+        let foreign = alias(&native);
+        let original_guard = guard.clone();
+        thread::spawn(move || {
+            assert!(matches!(
+                foreign.inhibit_resume_with_guard(&original_guard),
+                Err(ResumeInterlockError::WrongOwner)
+            ));
+            // A newly authenticated host identity still grants no attachment
+            // to this tracee: its actual TracerPid belongs to the original host.
+            let wrong_controller = foreign.generation().ptracer_thread_guard().unwrap();
+            assert!(matches!(
+                foreign.inhibit_resume_with_guard(&wrong_controller),
+                Err(ResumeInterlockError::WrongOwner)
+            ));
+        })
+        .join()
+        .unwrap();
+        // Carry the real retained target identity through a different Event.
+        // It was never the registered authority and must not get a second gate.
+        let separate = EventHandle::with_identity(Arc::clone(native.1.event().identity().unwrap()));
+        let impostor = Stopped::from_token(pid.into(), TraceeToken::from_event(separate));
+        assert!(matches!(
+            impostor.inhibit_resume_with_guard(&guard),
+            Err(ResumeInterlockError::IdentityChanged)
+        ));
+        assert!(
+            native
+                .1
+                .event()
+                .event()
+                .terminal_reaping
+                .read()
+                .interlock
+                .is_none()
+        );
+        assert_initial_stop(&stopped, &terminal);
+        let (mut hold, _) = native.inhibit_resume_with_guard(&guard).unwrap();
+        hold.release().unwrap();
+        finish_child(pid, stopped, cleanup).await;
+        emit_completion_marker(MARKER);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn guarded_native_drivers_retain_abandoned_custody_across_foreign_threads() {
+        const NAME: &str = "guarded_native_drivers_retain_abandoned_custody_across_foreign_threads";
+        const MARKER: &str = "ACTUAL_GUARDED_NATIVE_INTERLOCK_RECOVERY_EXERCISED";
+        if run_outer(NAME, MARKER) {
+            return;
+        }
+        let (pid, stopped, mut cleanup) = spawn_child(false);
+        let native = Stopped::try_new_current_unchecked(pid.into()).unwrap();
+        let guard = native.generation().ptracer_thread_guard().unwrap();
+        cleanup.bind_notifier(&stopped).unwrap();
+        let terminal = stopped.terminal_cleanup();
+        let (mut hold, mut recovery) = native.inhibit_resume_with_guard(&guard).unwrap();
+        let (hold, recovery) = thread::spawn(move || {
+            assert_eq!(hold.release(), Err(ResumeInterlockError::WrongOwner));
+            assert_eq!(recovery.release(), Err(ResumeInterlockError::WrongOwner));
+            assert_eq!(hold.state(), ResumeInterlockState::Active);
+            assert_eq!(recovery.state(), ResumeInterlockState::Active);
+            (hold, recovery)
+        })
+        .join()
+        .unwrap();
+        // Cancellation may drop the Send primary on a different host. The
+        // supervisor's separately retained recovery still owns the closed gate.
+        thread::spawn(move || drop(hold)).join().unwrap();
+        assert_eq!(recovery.state(), ResumeInterlockState::Abandoned);
+        assert_inhibited(alias(&native).resume(None), "abandoned Native driver");
+        assert!(matches!(
+            native.inhibit_resume_with_guard(&guard),
+            Err(ResumeInterlockError::AlreadyHeld)
+        ));
+        let mut recovery = thread::spawn(move || {
+            let mut recovery = recovery;
+            assert_eq!(recovery.release(), Err(ResumeInterlockError::WrongOwner));
+            assert_eq!(recovery.state(), ResumeInterlockState::Abandoned);
+            recovery
+        })
+        .join()
+        .unwrap();
+        assert_initial_stop(&stopped, &terminal);
+        recovery.release().unwrap();
+        let (mut next, _) = native.inhibit_resume_with_guard(&guard).unwrap();
+        assert_eq!(
+            recovery.release(),
+            Err(ResumeInterlockError::AlreadyReleased)
+        );
+        assert_eq!(next.state(), ResumeInterlockState::Active);
+        assert_inhibited(
+            alias(&native).resume(None),
+            "new hold after old recovery release",
+        );
+        next.release().unwrap();
+        finish_child(pid, stopped, cleanup).await;
+        emit_completion_marker(MARKER);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn copied_stops_refuse_every_execution_family_until_release() {
         const NAME: &str = "copied_stops_refuse_every_execution_family_until_release";

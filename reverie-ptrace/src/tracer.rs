@@ -525,6 +525,8 @@ pub(crate) static BOUNDED_STEP_WAITS_TIMED_OUT: std::sync::atomic::AtomicU64 =
 /// task. Mode selection inspects that original descriptor, never a new PID.
 #[derive(Default)]
 pub(crate) struct PtracerWaitOwner {
+    pub(crate) execution:
+        std::sync::OnceLock<Arc<crate::task::execution_boundary::ExecutionCustody>>,
     generation: StdMutex<Option<TraceeGeneration>>,
     controller: StdMutex<NativeController>,
     waits: StdMutex<Vec<Arc<StdMutex<Option<ManagedWaitDriver>>>>>,
@@ -534,6 +536,10 @@ pub(crate) struct PtracerWaitOwner {
 }
 
 impl PtracerWaitOwner {
+    pub(crate) fn execution_guard(&self) -> Result<PtracerThreadGuard, Errno> {
+        self.controller.lock().unwrap().guard_for_managed_call()
+    }
+
     /// Retain the original bound generation without looking up its numeric TID.
     pub(crate) fn generation(&self) -> Option<TraceeGeneration> {
         self.generation.lock().unwrap().clone()
@@ -2390,6 +2396,7 @@ impl HeldRootStop {
 /// cleanup lease armed. Every transition consumes the value and disarms only
 /// after validating the exact carried Event generation.
 pub(crate) struct RootStopLease {
+    execution: Option<Arc<crate::task::execution_boundary::ExecutionCustody>>,
     task: Option<Stopped>,
     held_root_stop: Option<Arc<StdMutex<Option<HeldRootStop>>>>,
     /// Make each transition with `Stopped::transition_unless_left_for_exit_with`
@@ -2404,9 +2411,18 @@ impl RootStopLease {
     ) -> Self {
         Self {
             task: Some(task),
+            execution: None,
             held_root_stop,
             exit_guard: None,
         }
+    }
+
+    pub(crate) fn guard_execution(
+        mut self,
+        guard: Option<Arc<crate::task::execution_boundary::ExecutionCustody>>,
+    ) -> Self {
+        self.execution = guard;
+        self
     }
 
     /// Refuses each transition, as a request meeting `ESRCH` would, when the
@@ -2432,7 +2448,27 @@ impl RootStopLease {
         }
     }
 
-    fn take_for_transition(&mut self) -> Result<Stopped, TraceError> {
+    fn take_for_transition(
+        &mut self,
+        transition: safeptrace::Transition,
+    ) -> Result<Stopped, TraceError> {
+        if let Some(execution) = &self.execution {
+            let task = self.task.as_ref().expect("root stop lease consumed once");
+            // Do not release physical inhibition for a grant whose existing
+            // terminal owner no longer carries this stop. No held-slot lock
+            // spans the execution check or its ptrace observations.
+            let valid = self.held_root_stop.as_ref().is_some_and(|slot| {
+                slot.lock().unwrap().as_ref().is_some_and(|held| {
+                    held.armed
+                        && held.root_tid == task.pid()
+                        && held.terminal.same_generation(&task.terminal_cleanup())
+                })
+            });
+            if !valid {
+                return Err(execution.refuse(reverie::ExecutionBoundaryRefusal::IdentityChanged));
+            }
+            execution.transition(task, transition)?;
+        }
         let task = self.task.take().expect("root stop lease consumed once");
         if let Some(slot) = self.held_root_stop.as_ref() {
             let mut held = slot.lock().unwrap().take().ok_or(Errno::EINVAL)?;
@@ -2454,7 +2490,9 @@ impl RootStopLease {
         signal: T,
     ) -> Result<Running, TraceError> {
         let signal = signal.into();
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::Cont(
+            signal.map_or(0, |signal| signal as i32),
+        ))?;
         self.transition(
             task,
             safeptrace::Transition::Cont(signal.map_or(0, |signal| signal as i32)),
@@ -2466,7 +2504,10 @@ impl RootStopLease {
         mut self,
         signal: T,
     ) -> Result<Running, TraceError> {
-        let task = self.take_for_transition()?;
+        let signal = signal.into();
+        let task = self.take_for_transition(safeptrace::Transition::Step(
+            signal.map_or(0, |signal| signal as i32),
+        ))?;
         #[cfg(test)]
         record_fatal_phase_for_test(|| {
             format!(
@@ -2476,7 +2517,6 @@ impl RootStopLease {
                 task.terminal_cleanup().observed_exit_status()
             )
         });
-        let signal = signal.into();
         let result = self.transition(
             task,
             safeptrace::Transition::Step(signal.map_or(0, |signal| signal as i32)),
@@ -2492,7 +2532,9 @@ impl RootStopLease {
         signal: T,
     ) -> Result<Running, TraceError> {
         let signal = signal.into();
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::Syscall(
+            signal.map_or(0, |signal| signal as i32),
+        ))?;
         self.transition(
             task,
             safeptrace::Transition::Syscall(signal.map_or(0, |signal| signal as i32)),
@@ -2504,7 +2546,7 @@ impl RootStopLease {
     /// (`Stopped::block_step`), delivering no signal.
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn block_step(mut self) -> Result<Running, TraceError> {
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::BlockStep)?;
         self.transition(task, safeptrace::Transition::BlockStep, Stopped::block_step)
     }
 
@@ -2522,7 +2564,7 @@ impl RootStopLease {
     /// `resume`, delivering a raw signal number nix cannot name
     /// (`Stopped::resume_raw`).
     pub(crate) fn resume_raw(mut self, signal: i32) -> Result<Running, TraceError> {
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::Cont(signal))?;
         self.transition(task, safeptrace::Transition::Cont(signal), |task| {
             task.resume_raw(signal)
         })
@@ -2530,7 +2572,7 @@ impl RootStopLease {
 
     /// `step`, delivering a raw signal number (`Stopped::step_raw`).
     pub(crate) fn step_raw(mut self, signal: i32) -> Result<Running, TraceError> {
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::Step(signal))?;
         self.transition(task, safeptrace::Transition::Step(signal), |task| {
             task.step_raw(signal)
         })
@@ -2540,7 +2582,7 @@ impl RootStopLease {
     /// (`Stopped::sysemu_step_raw`).
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn sysemu_step_raw(mut self, signal: i32) -> Result<Running, TraceError> {
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::SysemuStep(signal))?;
         self.transition(task, safeptrace::Transition::SysemuStep(signal), |task| {
             task.sysemu_step_raw(signal)
         })
@@ -2548,7 +2590,7 @@ impl RootStopLease {
 
     /// `syscall`, delivering a raw signal number (`Stopped::syscall_raw`).
     pub(crate) fn syscall_raw(mut self, signal: i32) -> Result<Running, TraceError> {
-        let task = self.take_for_transition()?;
+        let task = self.take_for_transition(safeptrace::Transition::Syscall(signal))?;
         self.transition(task, safeptrace::Transition::Syscall(signal), |task| {
             task.syscall_raw(signal)
         })

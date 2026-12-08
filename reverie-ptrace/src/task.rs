@@ -189,6 +189,9 @@ mod gdb_stop;
 mod host_linux;
 mod reserved_input;
 use reserved_input::NativeInputCall;
+pub(crate) mod execution_boundary;
+#[cfg(test)]
+mod execution_boundary_tests;
 mod native_syscall;
 use native_syscall::DeferredNativeCall;
 use native_syscall::NativeCallContext;
@@ -5245,6 +5248,8 @@ pub struct TracedTask<L: Tool> {
     // Shared with the original fatal owner before any callback can suspend.
     // Driver refusals and cancelled adapters keep their exact core here.
     pub(crate) ptracer_waits: Arc<PtracerWaitOwner>,
+    execution_observer:
+        Option<Arc<dyn reverie::ExecutionBoundaryObserver<L::GlobalState, L::ThreadState>>>,
     ordinary_held_stop: Arc<StdMutex<Option<HeldRootStop>>>,
     // Session diagnostics are append-only until every task owner completes.
     // Therefore another task cannot invalidate this private entry index.
@@ -5861,6 +5866,7 @@ impl<L: Tool> TracedTask<L> {
             thread_state,
             process_state,
             global_state,
+            execution_observer: None,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
@@ -6001,6 +6007,7 @@ impl<L: Tool> TracedTask<L> {
             thread_state,
             process_state,
             global_state,
+            execution_observer: None,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: self.ordinary_exec.clone(),
@@ -6157,6 +6164,7 @@ impl<L: Tool> TracedTask<L> {
             thread_state,
             process_state,
             global_state: self.global_state.clone(),
+            execution_observer: None,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
@@ -6905,7 +6913,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                 Some(&native),
             )?;
             owner.native_transition_started(Some(&native));
-            let mut running = RootStopLease::new(task, held_root_stop.clone()).step(None)?;
+            let mut running = RootStopLease::new(task, held_root_stop.clone())
+                .guard_execution(owner.ptracer_waits.execution.get().cloned())
+                .step(None)?;
             owner.native_resume_issued(Some(&native))?;
             #[cfg(test)]
             at_preinit_point(
@@ -6958,15 +6968,18 @@ impl<L: Tool + 'static> TracedTask<L> {
                             )
                             .await;
                         owner.input_continuation(None)?;
-                        running =
-                            RootStopLease::new(task, held_root_stop.clone()).resume_any(sig)?;
+                        running = RootStopLease::new(task, held_root_stop.clone())
+                            .guard_execution(owner.ptracer_waits.execution.get().cloned())
+                            .resume_any(sig)?;
                     }
                     Event::Seccomp => {
                         // Injected mmap trapped. We may not necessarily
                         // intercept a seccomp event here if the tool hasn't
                         // subscribed to the mmap syscall.
                         owner.input_continuation(None)?;
-                        running = RootStopLease::new(task, held_root_stop.clone()).resume(None)?;
+                        running = RootStopLease::new(task, held_root_stop.clone())
+                            .guard_execution(owner.ptracer_waits.execution.get().cloned())
+                            .resume(None)?;
                     }
                     unknown => {
                         panic!("task {} returned unknown event {:?}", task.pid(), unknown);
@@ -7413,6 +7426,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // Publish any unsettled input failure before the exit-drain continuation.
         // Cleanup must still reap the actual task after a fatal publication.
         let _ = self.input_cancelled();
+        self.execution_terminal().await;
         let held_root_stop = self.liteinst_root_stop_slot();
         let mut wait =
             match Self::wait_after_exit_event(stopped, &self.ptracer_waits, held_root_stop).await {
@@ -7681,6 +7695,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         let input_task = self.reserved_input_task;
         let input_session = self.fatal_session();
         let input_pid = self.pid();
+        let execution_guard = self.ptracer_waits.execution.get().cloned();
         let mut step = move |task: Stopped, request: StepRequest| {
             let unit = request.unit;
             if let Err(error) =
@@ -7778,6 +7793,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 safeptrace::ExitProbe::ReportedSiginfo
             };
             let lease = RootStopLease::new(task, held_root_stop.clone())
+                .guard_execution(execution_guard.clone())
                 .guard_exit_stop(guard.then_some(probe));
             match unit {
                 StepUnit::Requeue(sig) => lease.step(Some(sig)),
@@ -10173,6 +10189,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 // own filter) asked for the stop: the policy routes it.
                 // Anything else that failed to decode keeps its error.
                 Ok(raw) if Sysno::new(raw.nr as i32 as usize).is_none() => {
+                    self.refuse_unported_execution("unknown syscall")?;
                     return match self.global_state.subscriptions.unknown_syscall_policy() {
                         // Legacy. Under EnosysFast the kernel answers unknown
                         // numbers inline, so only the guest's own filter can
@@ -10583,6 +10600,17 @@ impl<L: Tool + 'static> TracedTask<L> {
             // instead of continuing past it. Where the call is left
             // to run on the resume, or a signal is held, the resume
             // itself steps.
+            if self.execution_observer.is_some() {
+                if deferred_native.is_some()
+                    || resume.signal.is_some()
+                    || resume.step
+                    || self.gdb_step_in_progress()
+                {
+                    self.refuse_unported_execution("deferred, signal or stepped syscall return")?;
+                }
+                self.execution_boundary(&task, reverie::ExecutionBoundaryKind::ReadyAfterSyscall)
+                    .await?;
+            }
             let wait = if self.gdb_step_in_progress()
                 && deferred_native.is_none()
                 && resume.signal.is_none()
@@ -10895,7 +10923,7 @@ impl<L: Tool + 'static> TracedTask<L> {
 
     fn lease_liteinst_root_stop(&self, task: Stopped) -> RootStopLease {
         let slot = self.liteinst_root_stop_slot();
-        RootStopLease::new(task, slot)
+        RootStopLease::new(task, slot).guard_execution(self.ptracer_waits.execution.get().cloned())
     }
 
     fn resume_stopped<T: Into<Option<Signal>>>(
@@ -11716,6 +11744,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
 
+        self.execution_boundary(&task, reverie::ExecutionBoundaryKind::ReadyAfterStart)
+            .await?;
+
         // Resume the guest for the first time. Note that the root task and
         // child tasks start out in a stopped state for different reasons: The
         // root task is stopped because of the SIGSTOP raised inside of `fork()`
@@ -11767,6 +11798,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             self.ensure_liteinst_wait(&task_state);
             match task_state {
                 Wait::Stopped(stopped, event) => {
+                    self.execution_arrived(&stopped, &event).await?;
                     // Take up gdb's watches before this stop is handled: a
                     // thread whose SIGTRAP state refused arming at its last
                     // stop arms here if the state now allows it, before it
@@ -12283,6 +12315,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // its own post-drop gate. Preserve its registry obligations before
             // publishing a boxed owner or retiring its native generation.
             let _ = self.input_cancelled();
+            self.execution_terminal().await;
             match outcome {
                 Some(None) => {
                     // This former thread became the leader through de_thread
@@ -12712,6 +12745,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // The callback future has been dropped. Settle its retained ledger
         // before terminal ownership can publish or await another task.
         let _ = self.input_cancelled();
+        self.execution_terminal().await;
         match outcome {
             Some(Either::Right(Ok(status))) => {
                 // The run loop consumed the final status itself; this path
@@ -13026,6 +13060,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             )
         };
 
+        self.execution_permit_skip(&task)?;
         let mut running = self.step_stopped(task, None)?;
 
         // After the step, wait for the next transition. Note that this can return
@@ -13034,6 +13069,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         loop {
             let wait = running.next_state_with_owner(&self.ptracer_waits).await?;
             self.arm_liteinst_wait(&wait);
+            self.execution_skipped(&wait)?;
             if ignored {
                 self.note_sigtrap_repair(SigtrapRepair::Ignored);
             }
@@ -18929,6 +18965,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         args: SyscallArgs,
         input: Option<&NativeCallContext>,
     ) -> Result<Result<i64, Errno>, TraceError> {
+        self.refuse_unported_execution("native injection")?;
         self.retain_native_operation_owner(input)?;
         // A Tool's own `rt_sigaction` of SIGTRAP may change whether it is
         // ignored (`sigtrap_ignored`), here or, run in place, on the resume.
@@ -19143,6 +19180,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         args: SyscallArgs,
         native: NativeCallContext,
     ) -> Result<Result<i64, Errno>, TraceError> {
+        self.refuse_unported_execution("native injection")?;
         let tid = self.tid();
         // As for `inner_inject_with_input`: whichever path runs it, and whenever.
         if self.global_state.keeps_sigtrap_state && sets_sigtrap_action(nr, &args) {
@@ -20744,6 +20782,13 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
                 self.inject(syscall).await.map_err(reverie::Error::from)
             }
         }
+    }
+
+    fn install_execution_observer(
+        &mut self,
+        observer: Arc<dyn reverie::ExecutionBoundaryObserver<L::GlobalState, L::ThreadState>>,
+    ) -> Result<(), reverie::Error> {
+        self.install_boundary_observer(observer)
     }
 
     fn reserved_input_control(&self) -> Option<reverie::reserved_input::ReservedInputControl> {

@@ -85,9 +85,13 @@ pub use crate::notifier::PtracerWaitFuture;
 #[cfg(feature = "notifier")]
 pub use crate::notifier::ResumeInterlock;
 #[cfg(feature = "notifier")]
+pub use crate::notifier::ResumeInterlockDriver;
+#[cfg(feature = "notifier")]
 pub use crate::notifier::ResumeInterlockError;
 #[cfg(feature = "notifier")]
 pub use crate::notifier::ResumeInterlockRecovery;
+#[cfg(feature = "notifier")]
+pub use crate::notifier::ResumeInterlockRecoveryDriver;
 #[cfg(feature = "notifier")]
 pub use crate::notifier::ResumeInterlockState;
 #[cfg(feature = "notifier")]
@@ -1220,6 +1224,25 @@ impl Stopped {
         &self,
     ) -> Result<(ResumeInterlock, ResumeInterlockRecovery), ResumeInterlockError> {
         notifier::inhibit_resume(self.0, &self.1)
+    }
+
+    /// Inhibit this existing Native generation under a retained host controller.
+    ///
+    /// The guard must belong to the original ptracer. Acquisition uses only the
+    /// carried Event and authenticates its registered generation and current
+    /// ptrace stop; it never captures a new numeric target or starts a worker.
+    /// The Send drivers preserve that controller, and release checks it again.
+    /// Store recovery outside cancellable work before publishing custody.
+    ///
+    /// Transfer the stop out of any FIFO reservation before calling: as with
+    /// [`Self::inhibit_resume`], acquisition takes the registry and request gate.
+    /// This ordering is a caller responsibility, not a check made by this API.
+    #[cfg(feature = "notifier")]
+    pub fn inhibit_resume_with_guard(
+        &self,
+        guard: &PtracerThreadGuard,
+    ) -> Result<(ResumeInterlockDriver, ResumeInterlockRecoveryDriver), ResumeInterlockError> {
+        notifier::inhibit_resume_with_guard(self.0, &self.1, guard)
     }
 
     /// Returns a future that is notified when the next exit stop occurs. This

@@ -1971,7 +1971,7 @@ const COMPILED_RV_LOCATION_FILES: [&str; 7] = [
 ];
 // Reviewed literal expectations, not hashes generated from the current checkout
 // or bytes embedded after a runtime edit. The qualifier self-hash is separate.
-const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
+const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     (
         "reverie-liteinst-artifact/src/preparation_identity.rs",
         54917,
@@ -2305,8 +2305,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie/src/lib.rs",
-        7201,
-        "1c657bd9280262618b1ce11e0bc7a7aec2af748c409fb9de3b118657cd390cb5",
+        7256,
+        "d5e09cdb61e279d2d3d5c0349e1f2e268f9ab0ec6679b00b9828dc76cd46e737",
     ),
     (
         "reverie/src/perf.rs",
@@ -2355,8 +2355,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie/src/guest.rs",
-        115112,
-        "c03bb40919ed76a1fdaf6dbe3e660d4ead94c113d307c85ba012c06941f14de5",
+        116670,
+        "14efe26af47e139eaf1c2a3fcce1029b84bfe270115ff932dd7722b821681064",
     ),
     (
         "reverie/src/pidfd_self.rs",
@@ -2427,6 +2427,11 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "reverie/src/tool.rs",
         90821,
         "a01f3361fecbb93e230709842872250f4f998876c779a217e9b39d4083159a88",
+    ),
+    (
+        "reverie/src/execution_boundary.rs",
+        5706,
+        "0542d1d3d5aa335b2084f04695f1ae78711a6b766776fbe75c5f9d44f03f38f5",
     ),
 ];
 // Native Detcore's fixed-gate publication ordering is a separately declared
@@ -44965,6 +44970,21 @@ mod tests {
             20696,
             "038ad4974309638cccadee0c0f7cf40ea5139dfd358fa744ca045075b096c3b4",
         ),
+        (
+            "reverie/src/lib.rs",
+            7256,
+            "d5e09cdb61e279d2d3d5c0349e1f2e268f9ab0ec6679b00b9828dc76cd46e737",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116670,
+            "14efe26af47e139eaf1c2a3fcce1029b84bfe270115ff932dd7722b821681064",
+        ),
+        (
+            "reverie/src/execution_boundary.rs",
+            5706,
+            "0542d1d3d5aa335b2084f04695f1ae78711a6b766776fbe75c5f9d44f03f38f5",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45098,6 +45118,10 @@ mod tests {
         (
             145,
             "a5bbf5abc9a08097b749643b331452fd4ad18eb35442fda25d07058c185ace0d",
+        ),
+        (
+            148,
+            "e9ea287d31fff9af1c2924538fd88f87f2be1e78213827208afdf4c7d07425e6",
         ),
     ];
 
@@ -46190,7 +46214,7 @@ mod tests {
         let rv_two = cargo_two.join(suffix);
         // Current compiled bytes are inputs only. Each must independently match
         // the fixed reviewed length/digest catalog before any positive is earned.
-        let compiled_files: [(&str, &[u8]); 90] = [
+        let compiled_files: [(&str, &[u8]); 91] = [
             (
                 "reverie/src/tool_process.rs",
                 include_bytes!("../../reverie/src/tool_process.rs"),
@@ -46270,6 +46294,10 @@ mod tests {
             (
                 "reverie/src/guest.rs",
                 include_bytes!("../../reverie/src/guest.rs"),
+            ),
+            (
+                "reverie/src/execution_boundary.rs",
+                include_bytes!("../../reverie/src/execution_boundary.rs"),
             ),
             (
                 "reverie/src/pidfd_self.rs",
@@ -46552,7 +46580,7 @@ mod tests {
         // These reviewed sources changed for startup or returning-injection contracts,
         // or (Cargo.toml) for workspace membership.
         // Keep the fixed catalog authoritative and reject their prior tuples.
-        assert_eq!(CONTENT_REVERIE_CATALOG.len(), 88);
+        assert_eq!(CONTENT_REVERIE_CATALOG.len(), 89);
         let rejected_prior = [
             (
                 "reverie/src/tool.rs",
@@ -47454,6 +47482,16 @@ mod tests {
                 18119,
                 "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
             ),
+            (
+                "reverie/src/lib.rs",
+                7201,
+                "1c657bd9280262618b1ce11e0bc7a7aec2af748c409fb9de3b118657cd390cb5",
+            ),
+            (
+                "reverie/src/guest.rs",
+                115112,
+                "c03bb40919ed76a1fdaf6dbe3e660d4ead94c113d307c85ba012c06941f14de5",
+            ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
         // Catalogue-rebind enforcement runs here, inside content_source_identity_controls,
@@ -47499,11 +47537,11 @@ mod tests {
             }
         }
         let (rv_inventory, _) = content_reverie_inventory(&rv_one).unwrap();
-        // 88 reviewed sources plus the independently checked qualifier.
-        assert_eq!(rv_inventory.len(), 89);
+        // 89 reviewed sources plus the independently checked qualifier.
+        assert_eq!(rv_inventory.len(), 90);
         let (leaf_inventory, _) =
             content_reverie_inventory_for_image(&rv_one, FixedImageKind::Detcore).unwrap();
-        assert_eq!(leaf_inventory.len(), 90);
+        assert_eq!(leaf_inventory.len(), 91);
         for relative in [
             "reverie-inguest/src/guest/pidfd_self.rs",
             "reverie/src/pidfd_self.rs",

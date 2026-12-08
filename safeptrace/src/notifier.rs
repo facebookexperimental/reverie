@@ -123,8 +123,10 @@ use parking_lot::RwLock;
 use parking_lot::RwLockReadGuard;
 use resume_interlock::ExecutionGate;
 pub use resume_interlock::ResumeInterlock;
+pub use resume_interlock::ResumeInterlockDriver;
 pub use resume_interlock::ResumeInterlockError;
 pub use resume_interlock::ResumeInterlockRecovery;
+pub use resume_interlock::ResumeInterlockRecoveryDriver;
 pub use resume_interlock::ResumeInterlockState;
 use reverie_process::launch_window;
 
@@ -989,6 +991,14 @@ pub(super) fn inhibit_resume(
     token: &TraceeToken,
 ) -> Result<(ResumeInterlock, ResumeInterlockRecovery), ResumeInterlockError> {
     resume_interlock::acquire(pid, token)
+}
+
+pub(super) fn inhibit_resume_with_guard(
+    pid: Pid,
+    token: &TraceeToken,
+    guard: &PtracerThreadGuard,
+) -> Result<(ResumeInterlockDriver, ResumeInterlockRecoveryDriver), ResumeInterlockError> {
+    resume_interlock::acquire_with_guard(pid, token, guard)
 }
 
 #[derive(Debug, Default)]

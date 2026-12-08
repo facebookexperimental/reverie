@@ -249,6 +249,27 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
     /// Process ID of the process containing the guest task.
     fn pid(&self) -> Pid;
 
+    /// Install opt-in local execution-boundary control for this thread.
+    ///
+    /// The backend must retain its original stopped generation and refuse
+    /// unclassified continuations once installed. The next supported Ready
+    /// boundary is reported before application execution; this call itself is
+    /// not a stopped receipt. Installation is one-way and cannot replace an
+    /// earlier observer. Call it as the last operation in a supported callback:
+    /// additional injection or an unsupported return route may refuse the run.
+    ///
+    /// This does not enroll other tasks or certify whole-tree custody. A
+    /// backend without the mechanism returns a named refusal. The default
+    /// performs no registration or other work unless the method is called.
+    fn install_execution_observer(
+        &mut self,
+        _observer: std::sync::Arc<
+            dyn crate::ExecutionBoundaryObserver<T::GlobalState, T::ThreadState>,
+        >,
+    ) -> Result<(), Error> {
+        Err(crate::ExecutionBoundaryRefusal::UnsupportedBackend.into())
+    }
+
     /// Facts for a synchronous controller capture while this task is stopped.
     ///
     /// `Some` additionally certifies that no backend-native child is outside
@@ -1655,6 +1676,10 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
 ///
 /// `T` and `U` must have the same global state. This limitation may be removed
 /// in the future.
+///
+/// Execution-boundary observer installation is not projected through this
+/// wrapper. It returns [`crate::ExecutionBoundaryRefusal::UnsupportedBackend`]
+/// even when the inner Guest supports the mechanism.
 pub struct IntoGuest<'a, G: ?Sized, U> {
     inner: &'a mut G,
     _phantom: core::marker::PhantomData<U>,
@@ -2205,6 +2230,15 @@ where
 
     fn pid(&self) -> Pid {
         self.inner.pid()
+    }
+
+    fn install_execution_observer(
+        &mut self,
+        observer: std::sync::Arc<
+            dyn crate::ExecutionBoundaryObserver<U::GlobalState, U::ThreadState>,
+        >,
+    ) -> Result<(), Error> {
+        self.inner.install_execution_observer(observer)
     }
 
     fn controller_capture_fact(&self) -> Option<ControllerCaptureFact> {

@@ -31,7 +31,7 @@ pub enum ResumeInterlockState {
 /// Refusal to acquire or explicitly release an execution interlock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ResumeInterlockError {
-    /// Acquisition requires an explicit original-ptracer token.
+    /// Acquisition requires a supported token and explicit controller authority.
     #[error("resume-interlock-unsupported-token")]
     UnsupportedToken,
     /// The token has no matching authoritative registered Event.
@@ -80,8 +80,6 @@ struct InterlockOwner {
     generation: Arc<Event>,
     record: Arc<ResumeInterlockRecord>,
     owner: Arc<LegacyWaitOwner>,
-    // Release belongs to the original ptracer, even on native-pidfd hosts.
-    local: PhantomData<Rc<()>>,
 }
 
 impl InterlockOwner {
@@ -142,6 +140,7 @@ impl InterlockOwner {
 #[must_use = "retain recovery before cancellable work; drop leaves execution inhibited"]
 pub struct ResumeInterlock {
     owner: InterlockOwner,
+    local: PhantomData<Rc<()>>,
 }
 
 impl ResumeInterlock {
@@ -174,6 +173,7 @@ impl Drop for ResumeInterlock {
 #[must_use = "retain until explicit release or actual retirement"]
 pub struct ResumeInterlockRecovery {
     owner: InterlockOwner,
+    local: PhantomData<Rc<()>>,
 }
 
 impl ResumeInterlockRecovery {
@@ -184,6 +184,69 @@ impl ResumeInterlockRecovery {
 
     /// End inhibition after the controller has invalidated its prior proof.
     /// This does not assert that the original physical stop still exists.
+    pub fn release(&mut self) -> Result<(), ResumeInterlockError> {
+        self.owner.release()
+    }
+}
+
+/// Send custody for an interlock acquired with a retained controller guard.
+///
+/// Moving this driver does not transfer ptracer authority: explicit release
+/// revalidates the original host task. It has no Future implementation and
+/// cannot resume a tracee. Drop marks abandonment and keeps execution inhibited.
+/// Retain the separately returned recovery driver outside cancellable work.
+/// The Event coverage and physical-stop limitations of [`ResumeInterlock`]
+/// also apply to this driver.
+#[derive(Debug)]
+#[must_use = "retain recovery before cancellable work; drop leaves execution inhibited"]
+pub struct ResumeInterlockDriver {
+    owner: InterlockOwner,
+}
+
+impl ResumeInterlockDriver {
+    /// Observe custody without asserting stoppedness or authorizing execution.
+    pub fn state(&self) -> ResumeInterlockState {
+        self.owner.state()
+    }
+
+    /// Release this exact record only on its original authenticated controller.
+    /// A refusal keeps the same driver and inhibition available for recovery.
+    pub fn release(&mut self) -> Result<(), ResumeInterlockError> {
+        self.owner.release()
+    }
+}
+
+impl Drop for ResumeInterlockDriver {
+    fn drop(&mut self) {
+        let _ = self.owner.record.state.compare_exchange(
+            ACTIVE,
+            ABANDONED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// Send supervisor custody for an active or abandoned guarded interlock.
+///
+/// This is separate from the cancellable primary driver and is not cloneable.
+/// Drop never releases inhibition. Store it durably before exposing cancellable
+/// work; losing both drivers leaves the Event inhibited. Release revalidates the
+/// original controller and does not create a stop or acknowledge terminal work.
+#[derive(Debug)]
+#[must_use = "retain until explicit release or actual retirement"]
+pub struct ResumeInterlockRecoveryDriver {
+    owner: InterlockOwner,
+}
+
+impl ResumeInterlockRecoveryDriver {
+    /// Observe custody without granting original-controller authority.
+    pub fn state(&self) -> ResumeInterlockState {
+        self.owner.state()
+    }
+
+    /// End this exact inhibition after the supervisor invalidates prior proof.
+    /// A foreign host refuses without changing the record or its custody.
     pub fn release(&mut self) -> Result<(), ResumeInterlockError> {
         self.owner.release()
     }
@@ -200,6 +263,44 @@ pub(super) fn acquire(
         .ptracer_owner
         .as_ref()
         .ok_or(ResumeInterlockError::WrongOwner)?;
+    let (primary, recovery) = acquire_owned(pid, token, owner)?;
+    Ok((
+        ResumeInterlock {
+            owner: primary,
+            local: PhantomData,
+        },
+        ResumeInterlockRecovery {
+            owner: recovery,
+            local: PhantomData,
+        },
+    ))
+}
+
+pub(super) fn acquire_with_guard(
+    pid: Pid,
+    token: &TraceeToken,
+    guard: &PtracerThreadGuard,
+) -> Result<(ResumeInterlockDriver, ResumeInterlockRecoveryDriver), ResumeInterlockError> {
+    if token.policy != WaitPolicy::Native {
+        return Err(ResumeInterlockError::UnsupportedToken);
+    }
+    // The explicit guard supplies host authority only. The carried Native
+    // token must already name its target; no numeric capture or policy upgrade.
+    WaitPolicy::Native
+        .check_handle(token.event())
+        .map_err(ResumeInterlockError::Observation)?;
+    let (primary, recovery) = acquire_owned(pid, token, &guard.owner)?;
+    Ok((
+        ResumeInterlockDriver { owner: primary },
+        ResumeInterlockRecoveryDriver { owner: recovery },
+    ))
+}
+
+fn acquire_owned(
+    pid: Pid,
+    token: &TraceeToken,
+    owner: &Arc<LegacyWaitOwner>,
+) -> Result<(InterlockOwner, InterlockOwner), ResumeInterlockError> {
     if !owner
         .is_current()
         .map_err(ResumeInterlockError::Observation)?
@@ -258,14 +359,6 @@ pub(super) fn acquire(
         generation: Arc::clone(&generation),
         record: Arc::clone(&record),
         owner: Arc::clone(owner),
-        local: PhantomData,
     };
-    Ok((
-        ResumeInterlock {
-            owner: make_owner(),
-        },
-        ResumeInterlockRecovery {
-            owner: make_owner(),
-        },
-    ))
+    Ok((make_owner(), make_owner()))
 }
