@@ -1035,15 +1035,20 @@ reverie_inguest_sigalrm_call_handler:
 // The paused guest clock's form of the call above: the guest's handler is
 // guest code, so the runtime's counter is resumed
 // (`ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_ENABLE, 0)` through the trusted
-// gate) immediately before `call` and paused immediately after it returns,
-// with no conditional branch in between on either side. The handler's two
+// gate) and then the timer kick (the same on `PAUSED_KICK_FD`) immediately
+// before `call`, and the counter and then the kick are paused immediately
+// after it returns. No conditional branch runs between the first resume and
+// `call`, or between the handler's `ret` and the second pause, so neither
+// counter counts one of the runtime's here. The kick counts the handler's
+// branches as the clock does; it is held while the handler runs, so a kick
+// that expires there arrives when the handler has returned. The handler's two
 // pointer arguments are kept in this frame's own slots, written before the
 // handler runs and only read after it returns, as the pops read, so nothing
 // is written under whatever rights the handler left until they are restored
-// exactly as above. The pause loads the descriptor word afresh, a read of
+// exactly as above. The pauses load both descriptor words afresh, reads of
 // runtime data like those: a `dup2`, `dup3` or `F_DUPFD` the handler makes
-// onto the counter's number moves the counter and the word with it
-// (`clock::relocate_rcb_counter`), and the old number is then the guest's.
+// onto the counter's or the kick's number moves that event and its word with
+// it (`clock::relocate_rcb_counter`), and the old number is then the guest's.
 core::arch::global_asm!(
     r#"
     .text
@@ -1072,6 +1077,14 @@ reverie_inguest_sigalrm_call_handler_paused:
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_sigalrm_resumed:
     endbr64
+    mov edi, dword ptr [rip + {kick}]
+    mov esi, {resume}
+    xor edx, edx
+    mov eax, {ioctl}
+    lea r12, [rip + .Lreverie_inguest_sigalrm_kick_resumed]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_sigalrm_kick_resumed:
+    endbr64
     mov rdi, r15
     mov rsi, [rsp]
     mov rdx, [rsp + 8]
@@ -1083,6 +1096,14 @@ reverie_inguest_sigalrm_call_handler_paused:
     lea r12, [rip + .Lreverie_inguest_sigalrm_paused]
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_sigalrm_paused:
+    endbr64
+    mov edi, dword ptr [rip + {kick}]
+    mov esi, {pause}
+    xor edx, edx
+    mov eax, {ioctl}
+    lea r12, [rip + .Lreverie_inguest_sigalrm_kick_paused]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_sigalrm_kick_paused:
     endbr64
     test r13, r13
     jz .Lreverie_inguest_sigalrm_rights
@@ -1102,6 +1123,7 @@ reverie_inguest_sigalrm_call_handler_paused:
     .size reverie_inguest_sigalrm_call_handler_paused, .-reverie_inguest_sigalrm_call_handler_paused
 "#,
     fd = sym crate::trap::PAUSED_CLOCK_FD,
+    kick = sym crate::trap::PAUSED_KICK_FD,
     ioctl = const libc::SYS_ioctl,
     resume = const crate::trap::PERF_EVENT_IOC_ENABLE,
     pause = const crate::trap::PERF_EVENT_IOC_DISABLE,

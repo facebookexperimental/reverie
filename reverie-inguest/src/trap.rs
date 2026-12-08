@@ -1175,6 +1175,13 @@ unsafe fn forward_holding_kick(
     const SIGSET: u64 = core::mem::size_of::<u64>() as u64;
     const SYS_IO_PGETEVENTS: i64 = 333;
     let kick = timer_kick_mask();
+    // Linux keeps pending and blocked signals across execve, so a kick held
+    // pending here (raised in this image's guest code, held while the runtime
+    // handles the exec) would start the new image with a SIGSTKFLT pending
+    // under its inherited mask. It belongs to this image's timer: discard it.
+    if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+        discard_pending_signals(kick);
+    }
     // The copies below live in protection key 0 memory, which Linux reads
     // under the guest's rights: a guest whose rights deny key 0 gets its call
     // unchanged. Then only a kick raised before the trap could reach the
@@ -1274,6 +1281,39 @@ unsafe fn forward_holding_kick(
     }
     let _ = (&mask, &sigset);
     result
+}
+
+/// Takes every signal in `set` that is pending for this thread, blocked as
+/// the caller holds them, so none is delivered later: `rt_sigtimedwait` with
+/// a zero timeout, until it finds none (EAGAIN). An interrupted wait is
+/// retried.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn discard_pending_signals(set: u64) {
+    if set == 0 {
+        return;
+    }
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        let taken = unsafe {
+            raw_syscall6(
+                libc::SYS_rt_sigtimedwait,
+                [
+                    (&raw const set) as u64,
+                    0,
+                    (&raw const zero) as u64,
+                    core::mem::size_of::<u64>() as u64,
+                    0,
+                    0,
+                ],
+            )
+        };
+        if taken <= 0 && taken != -i64::from(libc::EINTR) {
+            break;
+        }
+    }
 }
 
 /// [`raw_syscall6_with_result`] exactly as given.
@@ -1645,6 +1685,26 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 // does not return the count marks the clock lost for good
 // ([`paused_clock_lost`]): every interval the counter ran in ends at a
 // runtime entry and is followed by such a read before the next resume.
+//
+// The timer (`Guest::set_timer`) is a second event of the same kind, the
+// kick (`guest::clock`): a sampling event outside the clock's group, whose
+// overflow sends the timer kick. The clock is a counting event, which Linux
+// never throttles (kernel/events/core.c `__perf_event_overflow` reaches the
+// throttle only for sampling events), so however often the kick overflows,
+// the clock stays exact; a throttled kick only arrives later. The same
+// boundaries pause and resume the kick through a second word,
+// [`PAUSED_KICK_FD`]: every entry prefix disables it right after the clock,
+// and the restorer enables it right after the clock, after its one
+// conditional branch, so while a timer is armed the kick counts exactly the
+// branches the clock counts, and no conditional branch of the runtime's:
+// zero per runtime entry. A kick that counted the runtime's branches could
+// expire in runtime code at every return, before any guest instruction ran,
+// and a short period armed again at each kick would then never let the
+// guest progress. The word is -1 while no timer is armed, so the same
+// ioctls fail with EBADF and the kick stays disabled without a branch. A kick
+// the PMU cannot schedule is in the same error state; the same read before
+// the resume finds it, and so does its signal, which then carries
+// `POLL_ERR` ([`paused_kick_lost`]).
 
 /// `PERF_EVENT_IOC_ENABLE` and `_DISABLE`: `_IO('$', 0)` and `_IO('$', 1)`
 /// (include/uapi/linux/perf_event.h).
@@ -1679,6 +1739,36 @@ pub fn paused_clock_descriptor() -> libc::c_int {
 pub(crate) fn set_paused_clock_descriptor(fd: libc::c_int) {
     #[cfg(target_arch = "x86_64")]
     PAUSED_CLOCK_FD.store(fd, Ordering::Release);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = fd;
+}
+
+/// The descriptor of this process's timer kick while a timer is armed, else
+/// -1: the paused boundaries pause and resume it right after the clock (see
+/// the section comment above).
+#[cfg(target_arch = "x86_64")]
+pub(crate) static PAUSED_KICK_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// The kick descriptor the paused boundaries control now (-1 for none), for
+/// diagnostics and tests.
+#[doc(hidden)]
+pub fn paused_kick_descriptor() -> libc::c_int {
+    #[cfg(target_arch = "x86_64")]
+    {
+        PAUSED_KICK_FD.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        -1
+    }
+}
+
+/// Records `fd` as the kick the paused boundaries control (-1 for none: no
+/// timer armed). The same rules as [`set_paused_clock_descriptor`].
+#[cfg(any(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn set_paused_kick_descriptor(fd: libc::c_int) {
+    #[cfg(target_arch = "x86_64")]
+    PAUSED_KICK_FD.store(fd, Ordering::Release);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = fd;
 }
@@ -1776,8 +1866,9 @@ pub(crate) unsafe fn select_paused_clock() {
 /// so the paused-clock restorer resumes counting just before `rt_sigreturn`.
 /// First reads the bound counter once, still paused: a read that does not
 /// return its count (a pinned event in Linux's error state reads as end of
-/// file) marks the clock lost ([`paused_clock_lost`]). Without the paused
-/// clock it changes nothing.
+/// file) marks the clock lost ([`paused_clock_lost`]). An armed kick is read
+/// the same way, and one in the error state marks the timer lost
+/// ([`paused_kick_lost`]). Without the paused clock it changes nothing.
 ///
 /// # Safety
 /// `info` must be the siginfo of this invocation's kernel-created
@@ -1787,17 +1878,12 @@ pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
     #[cfg(target_arch = "x86_64")]
     if paused_clock() {
         let fd = PAUSED_CLOCK_FD.load(Ordering::Acquire);
-        if fd >= 0 {
-            let mut count = 0_u64;
-            let read = unsafe {
-                raw_syscall6(
-                    libc::SYS_read,
-                    [fd as u64, (&raw mut count) as u64, 8, 0, 0, 0],
-                )
-            };
-            if read != 8 {
-                PAUSED_CLOCK_LOST.store(true, Ordering::Release);
-            }
+        if fd >= 0 && !paused_counter_reads(fd) {
+            PAUSED_CLOCK_LOST.store(true, Ordering::Release);
+        }
+        let kick = PAUSED_KICK_FD.load(Ordering::Acquire);
+        if kick >= 0 && !paused_counter_reads(kick) {
+            mark_paused_kick_lost();
         }
         unsafe {
             info.cast::<u8>()
@@ -1810,10 +1896,53 @@ pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
     let _ = info;
 }
 
+/// Whether the paused counter on `fd` returns its count to one read (a
+/// pinned event in Linux's error state reads as end of file).
+#[cfg(any(target_arch = "x86_64", feature = "rcb-clock"))]
+pub(crate) fn paused_counter_reads(fd: libc::c_int) -> bool {
+    let mut count = 0_u64;
+    let read = unsafe {
+        raw_syscall6(
+            libc::SYS_read,
+            [fd as u64, (&raw mut count) as u64, 8, 0, 0, 0],
+        )
+    };
+    read == 8
+}
+
+static PAUSED_KICK_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the paused clock's timer kick was found in Linux's error state (a
+/// pinned event the PMU could not schedule: its read before a resume returned
+/// end of file, or its signal carried `POLL_ERR`). Its every enable would put
+/// it in that state again, with no guest progress, so from then on the
+/// boundaries leave it alone and no timer can be armed
+/// (`guest::clock::arm_timer` says why). Process-wide, like
+/// [`paused_clock_lost`]; a fork child starts its own kick and clears it.
+pub fn paused_kick_lost() -> bool {
+    PAUSED_KICK_LOST.load(Ordering::Acquire)
+}
+
+/// Marks the kick lost ([`paused_kick_lost`]) and stops the boundaries from
+/// controlling it.
+#[cfg(any(target_arch = "x86_64", feature = "rcb-clock"))]
+pub(crate) fn mark_paused_kick_lost() {
+    PAUSED_KICK_LOST.store(true, Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    PAUSED_KICK_FD.store(-1, Ordering::Release);
+}
+
+/// Forgets an inherited kick loss: a fork child creates a fresh kick (the
+/// clock, `rcb-clock`, is its one caller).
+#[cfg(feature = "rcb-clock")]
+pub(crate) fn clear_paused_kick_lost() {
+    PAUSED_KICK_LOST.store(false, Ordering::Release);
+}
+
 /// The paused clock's timer kick: Reverie's perf-timer signal
-/// (`reverie::PERF_EVENT_SIGNAL`, SIGSTKFLT), which the counter's overflow
-/// sends to the thread (`F_SETSIG`). Not a realtime signal, so Linux never
-/// fails to queue it and never falls back to SIGIO (fs/fcntl.c
+/// (`reverie::PERF_EVENT_SIGNAL`, SIGSTKFLT), which the kick counter's
+/// overflow sends to the thread (`F_SETSIG`). Not a realtime signal, so Linux
+/// never fails to queue it and never falls back to SIGIO (fs/fcntl.c
 /// `send_sigio_to_task`, kernel/signal.c: a queue overflow aborts only
 /// realtime signals).
 #[cfg(feature = "rcb-clock")]
@@ -1884,12 +2013,14 @@ pub(crate) unsafe fn start_paused_clock() {
 
 /// Defines a signal entry for the paused clock: pauses the runtime's counter
 /// (`ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_DISABLE, 0)` through the trusted
-/// gate) before any conditional branch, then enters `$target` with the
-/// kernel's three `SA_SIGINFO` arguments. Its one memory access is the load
-/// of the descriptor word, so it serves only entries where Linux's
-/// signal-entry rights reach runtime data. It uses R12 to R15 freely: the
-/// kernel saved the interrupted values in the frame, and the restorer's
-/// `rt_sigreturn` reloads them.
+/// gate) and then the timer kick (the same on [`PAUSED_KICK_FD`]) before any
+/// conditional branch, then enters `$target` with the kernel's three
+/// `SA_SIGINFO` arguments. Between the two ioctls only unconditional
+/// instructions run, so neither counter counts a branch of the runtime's
+/// here. Its only memory accesses are the loads of the two descriptor
+/// words, so it serves only entries where Linux's signal-entry rights reach
+/// runtime data. It uses R12 to R15 freely: the kernel saved the interrupted
+/// values in the frame, and the restorer's `rt_sigreturn` reloads them.
 #[cfg(target_arch = "x86_64")]
 macro_rules! paused_clock_entry {
     ($symbol:literal, $target:path) => {
@@ -1911,12 +2042,21 @@ macro_rules! paused_clock_entry {
             "jmp reverie_inguest_paused_gate",
             concat!(".L", $symbol, "_paused:"),
             "endbr64",
+            "mov edi, dword ptr [rip + {kick}]",
+            "mov esi, {pause}",
+            "xor edx, edx",
+            "mov eax, {ioctl}",
+            concat!("lea r12, [rip + .L", $symbol, "_kick_paused]"),
+            "jmp reverie_inguest_paused_gate",
+            concat!(".L", $symbol, "_kick_paused:"),
+            "endbr64",
             "mov rdi, r13",
             "mov rsi, r14",
             "mov rdx, r15",
             "jmp {target}",
             concat!(".size ", $symbol, ", .-", $symbol),
             fd = sym crate::trap::PAUSED_CLOCK_FD,
+            kick = sym crate::trap::PAUSED_KICK_FD,
             ioctl = const libc::SYS_ioctl,
             pause = const crate::trap::PERF_EVENT_IOC_DISABLE,
             target = sym $target,
@@ -1959,6 +2099,14 @@ reverie_inguest_paused_sigsys_pkru:
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_paused_sigsys_pkru_paused:
     endbr64
+    mov edi, dword ptr [rip + {kick}]
+    mov esi, {pause}
+    xor edx, edx
+    mov eax, {ioctl}
+    lea r12, [rip + .Lreverie_inguest_paused_sigsys_pkru_kick_paused]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_paused_sigsys_pkru_kick_paused:
+    endbr64
     mov rdi, r13
     mov rsi, r14
     mov rdx, r15
@@ -1966,6 +2114,7 @@ reverie_inguest_paused_sigsys_pkru:
     .size reverie_inguest_paused_sigsys_pkru, .-reverie_inguest_paused_sigsys_pkru
     "#,
     fd = sym PAUSED_CLOCK_FD,
+    kick = sym PAUSED_KICK_FD,
     ioctl = const libc::SYS_ioctl,
     pause = const PERF_EVENT_IOC_DISABLE,
     handler = sym sigsys_handler,
@@ -1994,11 +2143,20 @@ reverie_inguest_paused_clock_start:
     jmp reverie_inguest_paused_gate
 .Lreverie_inguest_paused_clock_started:
     endbr64
+    mov edi, dword ptr [rip + {kick}]
+    mov esi, {resume}
+    xor edx, edx
+    mov eax, {ioctl}
+    lea r12, [rip + .Lreverie_inguest_paused_kick_started]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_paused_kick_started:
+    endbr64
     pop r12
     ret
     .size reverie_inguest_paused_clock_start, .-reverie_inguest_paused_clock_start
     "#,
     fd = sym PAUSED_CLOCK_FD,
+    kick = sym PAUSED_KICK_FD,
     ioctl = const libc::SYS_ioctl,
     resume = const PERF_EVENT_IOC_ENABLE,
 );
@@ -2451,6 +2609,52 @@ mod tests {
         assert!(is_runtime_text(crate::signal::signal_restorer()));
         assert!(is_runtime_text(crate::signal::signal_restorer_return_ip()));
         assert!(!is_runtime_text(0x1000));
+    }
+
+    /// The kick held pending when the runtime forwards an exec is taken first,
+    /// because Linux would keep it pending across `execve`:
+    /// `discard_pending_signals` leaves none of its set pending, and only
+    /// those. In a forked child, whose pending signals nothing else shares.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn discarding_pending_signals_takes_exactly_the_given_ones() {
+        crate::guest::protect::tests::in_child(|| {
+            let kick = 1_u64 << (libc::SIGSTKFLT - 1);
+            let other = 1_u64 << (libc::SIGUSR2 - 1);
+            let held = kick | other;
+            let set_size = core::mem::size_of::<u64>() as u64;
+            let blocked = unsafe {
+                raw_syscall6(
+                    libc::SYS_rt_sigprocmask,
+                    [
+                        libc::SIG_BLOCK as u64,
+                        (&raw const held) as u64,
+                        0,
+                        set_size,
+                        0,
+                        0,
+                    ],
+                )
+            };
+            assert_eq!(blocked, 0);
+            let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as u64;
+            let tid = unsafe { raw_syscall6(libc::SYS_gettid, [0; 6]) } as u64;
+            for signal in [libc::SIGSTKFLT, libc::SIGUSR2] {
+                let sent =
+                    unsafe { raw_syscall6(libc::SYS_tgkill, [pid, tid, signal as u64, 0, 0, 0]) };
+                assert_eq!(sent, 0);
+            }
+            discard_pending_signals(kick);
+            let mut pending = 0_u64;
+            let queried = unsafe {
+                raw_syscall6(
+                    libc::SYS_rt_sigpending,
+                    [(&raw mut pending) as u64, set_size, 0, 0, 0, 0],
+                )
+            };
+            assert_eq!(queried, 0);
+            assert_eq!(pending & held, other, "pending {pending:#x}");
+        });
     }
 
     /// The paused clock's resume word, checked on a real kernel frame: the

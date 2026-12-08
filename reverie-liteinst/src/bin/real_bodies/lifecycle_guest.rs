@@ -872,11 +872,26 @@ impl Tool for LifecycleTool {
         })
     }
 
-    /// Counts the timer events and records the clock at the latest.
+    /// Counts the timer events and records the clock at the latest. In
+    /// `timer-rearm` it also records the guest's progress since the last
+    /// event and arms the timer again.
     async fn handle_timer_event<G: Guest<Self>>(&self, guest: &mut G) {
         TIMER_EVENTS.fetch_add(1, Ordering::Relaxed);
-        if let Ok(clock) = guest.read_clock() {
+        let clock = guest.read_clock();
+        if let Ok(clock) = clock {
             TIMER_EVENT_CLOCK.store(clock, Ordering::Relaxed);
+        }
+        if TIMER_REARM_LEFT.load(Ordering::Relaxed) > 0 {
+            let now = clock.unwrap_or(0);
+            let step = now.wrapping_sub(TIMER_REARM_LAST.swap(now, Ordering::Relaxed));
+            TIMER_REARM_MIN_STEP.fetch_min(step, Ordering::Relaxed);
+            if guest
+                .set_timer(TimerSchedule::Rcbs(TIMER_REARM_RCBS))
+                .is_ok()
+            {
+                TIMER_REARMS.fetch_add(1, Ordering::Relaxed);
+                TIMER_REARM_LEFT.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -902,11 +917,18 @@ impl Tool for LifecycleTool {
                     Ordering::Relaxed,
                 );
                 let now = guest.read_clock().unwrap_or(0);
-                TIMER_ARM_OUTCOME.store(
-                    timer_outcome(guest.set_timer(TimerSchedule::Rcbs(rcbs))),
+                let armed = guest.set_timer(TimerSchedule::Rcbs(rcbs));
+                if let Err(error) = &armed
+                    && error.to_string().contains("kick counter could not count")
+                {
+                    TIMER_ARM_LOST_KICK.store(true, Ordering::Relaxed);
+                }
+                TIMER_ARM_OUTCOME.store(timer_outcome(armed), Ordering::Relaxed);
+                TIMER_TARGET_SEEN.store(now + rcbs, Ordering::Relaxed);
+                TIMER_KICK_NUMBER.store(
+                    reverie_inguest::trap::paused_kick_descriptor(),
                     Ordering::Relaxed,
                 );
-                TIMER_TARGET_SEEN.store(now + rcbs, Ordering::Relaxed);
                 if TIMER_PENDING_KICK.swap(false, Ordering::Relaxed) {
                     // The kick, raised on this thread from Tool code: held
                     // while the callback runs, also across a call that
@@ -964,6 +986,10 @@ impl Tool for LifecycleTool {
         if syscall.number() == Sysno::getpid && CLOCK_RECORDING.load(Ordering::Relaxed) {
             let index = record_clock_sample(guest.read_clock());
             if CLOCK_DELIVER_SIGALRM.load(Ordering::Relaxed) && index.is_some_and(|i| i % 3 == 0) {
+                let rcbs = CLOCK_ARM_TIMER_RCBS.load(Ordering::Relaxed);
+                if rcbs != 0 && guest.set_timer(TimerSchedule::Rcbs(rcbs)).is_ok() {
+                    CLOCK_TIMER_ARMED.fetch_add(1, Ordering::Relaxed);
+                }
                 // Delivered as this getpid completes, before the guest's next
                 // instruction (the SIGALRM form).
                 let mut info = [0_u8; 128];
@@ -2300,6 +2326,238 @@ fn timer_kick_sigalrm() {
         KICK_STALE_IN_HANDLER.load(Ordering::Relaxed),
     );
 }
+
+// The long SIGALRM handler of `clock-sigalrm-timer`: as the SIGALRM form's
+// handler, with {long} conditional branches before its getpid.
+global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .type reverie_liteinst_lifecycle_clock_long_alarm_handler,@function
+    .hidden reverie_liteinst_lifecycle_clock_long_alarm_handler
+reverie_liteinst_lifecycle_clock_long_alarm_handler:
+    mov r8, {long}
+2:
+    dec r8
+    jnz 2b
+    mov eax, {getpid}
+    syscall
+    ret
+    .size reverie_liteinst_lifecycle_clock_long_alarm_handler, .-reverie_liteinst_lifecycle_clock_long_alarm_handler
+"#,
+    getpid = const libc::SYS_getpid,
+    long = const CLOCK_LONG_ALARM_HANDLER_BRANCHES,
+);
+
+unsafe extern "C" {
+    fn reverie_liteinst_lifecycle_clock_long_alarm_handler(signal: libc::c_int);
+}
+
+/// The conditional branches `clock-sigalrm-timer`'s long handler retires:
+/// enough to span several timer interrupts (ticks) at any clock rate.
+const CLOCK_LONG_ALARM_HANDLER_BRANCHES: u64 = 4_000_000;
+
+/// With the SIGALRM form, every getpid that commits a SIGALRM also arms
+/// `Guest::set_timer` for this many branches first (0: none).
+static CLOCK_ARM_TIMER_RCBS: AtomicU64 = AtomicU64::new(0);
+/// The timers those getpids armed.
+static CLOCK_TIMER_ARMED: AtomicU64 = AtomicU64::new(0);
+
+/// `clock-sigalrm-timer`: the SIGALRM form with a long guest handler
+/// ([`CLOCK_LONG_ALARM_HANDLER_BRANCHES`]), and a timer armed for 2 branches
+/// at every getpid that commits the SIGALRM. The timer kick is held while
+/// the handler runs, so its counter keeps overflowing there: a clock that
+/// shared it would be throttled by Linux and lose branches. Every delta must
+/// still be exact. Prints a `clock sigalrm-timer` line, then
+/// `sigalrm-timer timer=2 armed=<n> due=<n> stale=<n>`.
+fn clock_sigalrm_timer() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = reverie_liteinst_lifecycle_clock_long_alarm_handler as *const () as usize;
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    const BRANCHES: u64 = 1000;
+    start_clock_recording();
+    CLOCK_ARM_TIMER_RCBS.store(2, Ordering::Relaxed);
+    CLOCK_DELIVER_SIGALRM.store(true, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_clock_alarm(BRANCHES, 20) };
+    CLOCK_DELIVER_SIGALRM.store(false, Ordering::Relaxed);
+    CLOCK_ARM_TIMER_RCBS.store(0, Ordering::Relaxed);
+    CLOCK_RECORDING.store(false, Ordering::Relaxed);
+    let pattern = [CLOCK_LONG_ALARM_HANDLER_BRANCHES, BRANCHES, 1];
+    report_clock_batch(
+        "sigalrm-timer",
+        BRANCHES,
+        |index| pattern[index % 3],
+        &format!(" handler={CLOCK_LONG_ALARM_HANDLER_BRANCHES}"),
+    );
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "sigalrm-timer timer=2 armed={} due={due} stale={stale}",
+        CLOCK_TIMER_ARMED.load(Ordering::Relaxed)
+    );
+}
+
+/// `timer-rearm`: how many more times the timer callback arms the timer
+/// again, for `TIMER_REARM_RCBS` branches, and what it saw.
+static TIMER_REARM_LEFT: AtomicU64 = AtomicU64::new(0);
+const TIMER_REARM_RCBS: u64 = 6;
+static TIMER_REARMS: AtomicU64 = AtomicU64::new(0);
+static TIMER_REARM_LAST: AtomicU64 = AtomicU64::new(0);
+static TIMER_REARM_MIN_STEP: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `timer-rearm`: a getpid arms a timer for 6 branches, and each timer
+/// callback arms it again for 6, 10,000 times in all, while the guest spins
+/// with no syscall. Each callback must find the guest progressed by at least
+/// the period since the last: a kick that counted runtime branches would
+/// expire before the guest ran at all. Prints `timer-rearm armed=<n>
+/// events=<n> min-step=<n> due=<n> stale=<n>`.
+fn timer_rearm() {
+    const TIMERS: u64 = 10_000;
+    TIMER_REARM_LEFT.store(TIMERS - 1, Ordering::Relaxed);
+    TIMER_ARM_RCBS.store(TIMER_REARM_RCBS, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    TIMER_REARM_LAST.store(
+        TIMER_TARGET_SEEN.load(Ordering::Relaxed) - TIMER_REARM_RCBS,
+        Ordering::Relaxed,
+    );
+    unsafe { reverie_liteinst_lifecycle_timer_spin(100_000_000) };
+    TIMER_REARM_LEFT.store(0, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "timer-rearm armed={} events={} min-step={} due={due} stale={stale}",
+        TIMER_REARMS.load(Ordering::Relaxed) + 1,
+        TIMER_EVENTS.load(Ordering::Relaxed),
+        TIMER_REARM_MIN_STEP.load(Ordering::Relaxed),
+    );
+}
+
+/// The descriptor of the kick when a getpid last armed the timer.
+static TIMER_KICK_NUMBER: AtomicI32 = AtomicI32::new(-1);
+
+/// `timer-dup`: a getpid arms a timer far ahead, which shows the kick's
+/// number; the guest then `dup2`s a descriptor of its own onto that number (a
+/// trapped call, so a stop, which cancels the timer), and the runtime answers
+/// by moving the kick (`clock::relocate_rcb_counter`); a second getpid arms a
+/// timer for 1,000,000 branches on the kick at its new number, which must fire
+/// in the 5,000,000 branches that follow. Prints `timer-dup kick=<number>
+/// dup=<result> moved-to=<number> armed=<label> events=<n> at=<clock>
+/// target=<t>`.
+fn timer_dup() {
+    let source = unsafe { libc::dup(libc::STDERR_FILENO) };
+    assert!(source >= 0, "{}", std::io::Error::last_os_error());
+    TIMER_ARM_RCBS.store(1 << 40, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    let kick = TIMER_KICK_NUMBER.load(Ordering::Relaxed);
+    let duplicated = unsafe { libc::dup2(source, kick) };
+    TIMER_ARM_RCBS.store(1_000_000, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    let moved = TIMER_KICK_NUMBER.load(Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_timer_spin(5_000_000) };
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    println!(
+        "timer-dup kick={kick} dup={duplicated} moved-to={moved} armed={} events={} at={} \
+         target={}",
+        timer_label(TIMER_ARM_OUTCOME.load(Ordering::Relaxed)),
+        TIMER_EVENTS.load(Ordering::Relaxed),
+        TIMER_EVENT_CLOCK.load(Ordering::Relaxed),
+        TIMER_TARGET_SEEN.load(Ordering::Relaxed),
+    );
+}
+
+/// Opens a pinned branch counter of the guest's own (user-mode branches of
+/// this thread, enabled); the descriptor, or the negative errno. Branch
+/// events take the general counters the runtime's counter and kick use.
+fn open_pinned_branch_event() -> i64 {
+    // perf_event_attr at PERF_ATTR_SIZE_VER0 (64 bytes): type, size, config,
+    // then the flag word at byte 40 (pinned bit 2, exclude_kernel bit 5,
+    // exclude_hv bit 6).
+    let mut attr = [0_u8; 64];
+    attr[0..4].copy_from_slice(&0_u32.to_ne_bytes()); // PERF_TYPE_HARDWARE
+    attr[4..8].copy_from_slice(&64_u32.to_ne_bytes());
+    attr[8..16].copy_from_slice(&4_u64.to_ne_bytes()); // PERF_COUNT_HW_BRANCH_INSTRUCTIONS
+    attr[40..48].copy_from_slice(&((1_u64 << 2) | (1 << 5) | (1 << 6)).to_ne_bytes());
+    let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 8_u64) };
+    if fd < 0 {
+        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        fd
+    }
+}
+
+/// Before installation, on one CPU: opens pinned branch counters of the
+/// guest's own until one is in Linux's error state (its read is end of file:
+/// the PMU is full), then closes that one and one more. The runtime's clock,
+/// created next, takes the one counter left; its kick, armed later, finds
+/// none. (Opened after installation, through the runtime, a counter would
+/// take the clock's while the clock is paused.) Returns how many stay open,
+/// or `None` when no counter went into the error state.
+fn fill_pmu_but_one() -> Option<usize> {
+    let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_SET(0, &mut cpus) };
+    assert_eq!(
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpus) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let mut events = Vec::new();
+    for _ in 0..64 {
+        let fd = open_pinned_branch_event();
+        if fd < 0 {
+            return None;
+        }
+        let mut count = 0_u64;
+        let read = unsafe { libc::read(fd as libc::c_int, (&raw mut count).cast(), 8) };
+        if read == 0 {
+            unsafe { libc::close(fd as libc::c_int) };
+            let spare = events.pop()?;
+            unsafe { libc::close(spare as libc::c_int) };
+            return Some(events.len());
+        }
+        events.push(fd);
+    }
+    None
+}
+
+/// `timer-pmu-occupied`: with the PMU filled but one counter
+/// ([`fill_pmu_but_one`]), the clock counts and a getpid arms a timer for
+/// 1,000 branches; when the guest resumes, the kick finds no counter. Linux
+/// puts it in its error state and signals `POLL_ERR`; the runtime must name
+/// the loss and deliver the armed timer, not judge the kick stale again at
+/// every return. A second getpid then arms again, which must fail by name.
+/// Prints `pmu-occupied guest-events=<n> filled=<0|1> armed=<label>
+/// events=<n> rearm=<label> rearm-names-kick=<0|1> kick-lost=<0|1>
+/// clock-lost=<0|1>`.
+fn timer_pmu_occupied(filled: Option<usize>) {
+    let events = filled.unwrap_or(0);
+    let filled = filled.is_some();
+    TIMER_ARM_RCBS.store(1_000, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    unsafe { reverie_liteinst_lifecycle_timer_spin(1_000_000) };
+    let first = TIMER_ARM_OUTCOME.load(Ordering::Relaxed);
+    TIMER_ARM_RCBS.store(1_000, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    println!(
+        "pmu-occupied guest-events={} filled={} armed={} events={} rearm={} rearm-names-kick={} \
+         kick-lost={} clock-lost={}",
+        events,
+        u8::from(filled),
+        timer_label(first),
+        TIMER_EVENTS.load(Ordering::Relaxed),
+        timer_label(TIMER_ARM_OUTCOME.load(Ordering::Relaxed)),
+        u8::from(TIMER_ARM_LOST_KICK.load(Ordering::Relaxed)),
+        u8::from(reverie_inguest::trap::paused_kick_lost()),
+        u8::from(reverie_inguest::trap::paused_clock_lost()),
+    );
+}
+
+/// Whether a getpid's timer arm failed with the lost kick's own error.
+static TIMER_ARM_LOST_KICK: AtomicBool = AtomicBool::new(false);
 
 fn restart_wait4() {
     let waited = unsafe { libc::waitpid(-1, core::ptr::null_mut(), libc::WNOHANG) };
@@ -3899,6 +4157,12 @@ pub fn main() {
         tool_output_fd(reserved, peer);
         return;
     }
+    if mode == "timer-pmu-occupied" {
+        let filled = fill_pmu_but_one();
+        install_tool();
+        timer_pmu_occupied(filled);
+        return;
+    }
     install_tool();
 
     match mode.to_str() {
@@ -3915,6 +4179,9 @@ pub fn main() {
         Some("timer-pending-kick") => timer_pending_kick(),
         Some("timer-kick-sigalrm") => timer_kick_sigalrm(),
         Some("timer-at-syscall") => timer_at_syscall(),
+        Some("timer-rearm") => timer_rearm(),
+        Some("timer-dup") => timer_dup(),
+        Some("clock-sigalrm-timer") => clock_sigalrm_timer(),
         Some("clock-exact") => clock_exact(),
         Some("clock-exact-fork") => clock_exact_fork(),
         Some("clock-exact-prctl") => clock_exact_prctl(),

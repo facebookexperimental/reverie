@@ -66,10 +66,12 @@ reverie_inguest_signal_restorer_return_ip:
 // handler's `ret` pops `pretcode`, RSP points at the frame's ucontext, and
 // the siginfo follows it. A frame the handler marked as returning to guest
 // code (`crate::trap::resume_guest_counting`) resumes the runtime's counter,
-// `ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_ENABLE, 0)` through the trusted gate.
-// The compare and branch run while the counter is still paused; between the
-// resuming syscall and `rt_sigreturn` no conditional branch runs, so the
-// counter sees none of the runtime's.
+// `ioctl(PAUSED_CLOCK_FD, PERF_EVENT_IOC_ENABLE, 0)` through the trusted gate,
+// and then the timer kick, the same on `PAUSED_KICK_FD` (-1 while no timer is
+// armed, an ioctl that fails with EBADF). The compare and branch, the one
+// conditional branch here, run while both are still paused; from the first
+// resuming syscall to `rt_sigreturn` no conditional branch runs, so neither
+// counter sees one of the runtime's.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
@@ -82,6 +84,14 @@ reverie_inguest_paused_signal_restorer:
     cmp qword ptr [rsp + {resume_word}], 0
     je .Lreverie_inguest_paused_signal_return
     mov edi, dword ptr [rip + {fd}]
+    mov esi, {resume}
+    xor edx, edx
+    mov eax, {ioctl}
+    lea r12, [rip + .Lreverie_inguest_paused_kick_resume]
+    jmp reverie_inguest_paused_gate
+.Lreverie_inguest_paused_kick_resume:
+    endbr64
+    mov edi, dword ptr [rip + {kick}]
     mov esi, {resume}
     xor edx, edx
     mov eax, {ioctl}
@@ -99,6 +109,7 @@ reverie_inguest_paused_signal_restorer_return_ip:
 "#,
     resume_word = const crate::trap::SIGFRAME_UCONTEXT_BYTES + crate::trap::RESUME_COUNTING_OFFSET,
     fd = sym crate::trap::PAUSED_CLOCK_FD,
+    kick = sym crate::trap::PAUSED_KICK_FD,
     ioctl = const libc::SYS_ioctl,
     resume = const crate::trap::PERF_EVENT_IOC_ENABLE,
 );

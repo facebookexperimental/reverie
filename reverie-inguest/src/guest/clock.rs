@@ -17,7 +17,11 @@
 //! restorer resumes it only on the way back to guest code. The clock is then
 //! the paused counter's own cumulative value, read with one trusted syscall,
 //! less its origin, plus a restored offset; the handler accounting below keeps
-//! only its depth.
+//! only its depth. The clock is a counting event, which Linux never throttles.
+//! The timer (`Guest::set_timer`) is a second event, the kick: a sampling
+//! event outside the clock's group, paused and resumed at the same boundaries
+//! while a timer is armed, whose overflow sends the timer kick. However often
+//! the kick overflows, and whether Linux throttles it, the clock stays exact.
 
 use core::cell::Cell;
 use core::ptr;
@@ -51,8 +55,10 @@ thread_local! {
     /// The paused clock's armed timer: the guest clock value it expires at,
     /// or 0 for none (a target is always at least 1 past the clock).
     static TIMER_TARGET: Cell<u64> = const { Cell::new(0) };
-    /// Whether the bound counter's overflow arrives as the timer kick.
-    static TIMER_DELIVERY: Cell<bool> = const { Cell::new(false) };
+    /// The paused clock's timer kick ([`bind_kick`]), or null when this
+    /// thread has none whose overflow arrives as the kick.
+    static TIMER_KICK: Cell<*mut reverie::InGuestRcbCounter> =
+        const { Cell::new(ptr::null_mut()) };
 }
 
 /// The guest counter value at a saved accounting boundary.
@@ -72,15 +78,12 @@ pub struct RcbClockSnapshot {
 ///
 /// With the paused guest clock (a fork child binding its own clock) the
 /// counter is created paused, at zero: the restorer's resume on the child's
-/// first return to guest code starts it.
+/// first return to guest code starts it. Its timer kick is created with it.
 pub fn initialize_rcb_clock() -> io::Result<()> {
     initialize_rcb_clock_with(
         || unsafe {
             if paused() {
-                // A sampling event, so its overflow can be the timer.
-                reverie::InGuestRcbCounter::current_thread_disabled_sampling_with_syscall_gate(
-                    raw_syscall6,
-                )
+                reverie::InGuestRcbCounter::current_thread_disabled_with_syscall_gate(raw_syscall6)
             } else {
                 reverie::InGuestRcbCounter::current_thread_with_syscall_gate(raw_syscall6)
             }
@@ -126,8 +129,9 @@ fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
 /// Switches the installing thread's clock to the paused guest clock: pauses
 /// the bound counter (an ioctl on its own descriptor, which no guest event
 /// shares), takes the count reached as the clock's origin, so the guest clock
-/// starts at zero when installation resumes counting, and records the
-/// descriptor for the paused boundaries (`crate::trap::PAUSED_CLOCK_FD`).
+/// starts at zero when installation resumes counting, records the descriptor
+/// for the paused boundaries (`crate::trap::PAUSED_CLOCK_FD`), and creates
+/// the timer kick ([`bind_kick`]).
 ///
 /// The clock stays optional, as [`initialize_rcb_clock`] keeps it: a counter
 /// that cannot be paused or read here (a pinned event the PMU could not
@@ -143,75 +147,103 @@ fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
 #[cfg(feature = "coordinator-rpc")]
 pub(crate) unsafe fn pause_rcb_clock_for_installation() {
     crate::trap::set_paused_clock_descriptor(-1);
+    crate::trap::set_paused_kick_descriptor(-1);
     TIMER_TARGET.set(0);
-    TIMER_DELIVERY.set(false);
+    TIMER_KICK.set(ptr::null_mut());
     let current = RCB_CLOCK.get();
     if current.is_null() {
         return;
     }
-    // The paused clock's counter is also its timer, so it must be a sampling
-    // event (a period-0 counting event cannot take an overflow period later),
-    // created paused: it replaces the counting clock installation bound.
-    let Some(mut counter) = (unsafe {
-        reverie::InGuestRcbCounter::current_thread_disabled_sampling_with_syscall_gate(raw_syscall6)
-    })
-    .ok() else {
-        return paused_clock_unavailable();
-    };
     // SAFETY: the installing thread's own bound counter.
-    let replaced = unsafe { &*current }.descriptor();
-    if place_in_place_of(&mut counter, replaced).is_err() {
-        return paused_clock_unavailable();
-    }
-    let Ok(origin) = read_paused(&counter) else {
-        return paused_clock_unavailable();
+    let clock = unsafe { &*current };
+    let paused = unsafe {
+        raw_syscall6(
+            libc::SYS_ioctl,
+            [
+                clock.descriptor() as u64,
+                u64::from(crate::trap::PERF_EVENT_IOC_DISABLE),
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
     };
-    // SAFETY: the replaced counter's record now names the new descriptor,
-    // and nothing borrows the old counter; its drop closes its descriptor
-    // through its own gate.
-    drop(unsafe { Box::from_raw(current) });
-    let descriptor = counter.descriptor();
-    RCB_CLOCK.set(Box::into_raw(Box::new(counter)));
+    let origin = if paused == 0 {
+        read_paused(clock).ok()
+    } else {
+        None
+    };
+    let Some(origin) = origin else {
+        // Unbound, not freed: its descriptor stays recorded as the runtime's.
+        RCB_CLOCK.set(ptr::null_mut());
+        RCB_CLOCK_AVAILABILITY.set(ClockAvailability::Unavailable);
+        return;
+    };
     RCB_COUNTER_ORIGIN.set(origin);
     RCB_HANDLER_ENTRY.set(0);
     RCB_HANDLER_DEDUCTION.set(0);
-    TIMER_DELIVERY.set(deliver_overflows_as_kick(descriptor));
-    crate::trap::set_paused_clock_descriptor(descriptor);
+    crate::trap::set_paused_clock_descriptor(clock.descriptor());
+    bind_kick();
 }
 
-/// Leaves the paused clock unavailable at installation, as every other
-/// clock setup failure does: the counter is unbound, not freed (a descriptor
-/// the runtime recorded stays the runtime's), and the boundaries control no
-/// descriptor.
-#[cfg(feature = "coordinator-rpc")]
-fn paused_clock_unavailable() {
-    RCB_CLOCK.set(ptr::null_mut());
-    RCB_CLOCK_AVAILABILITY.set(ClockAvailability::Unavailable);
-    crate::trap::set_paused_clock_descriptor(-1);
+/// Creates this thread's timer kick: an event of the clock's kind, created
+/// disabled as a sampling event whose period is too long to overflow
+/// (`reverie::InGuestRcbCounter::current_thread_disabled_sampling_with_syscall_gate`),
+/// in a group of its own, whose overflow is sent to this thread as the timer
+/// kick ([`deliver_overflows_as_kick`]). It moves to
+/// the runtime's range and is recorded as the runtime's, as the clock is. It
+/// stays disabled until a timer is armed, when its descriptor becomes the
+/// boundaries' kick word (`crate::trap::PAUSED_KICK_FD`). Without it no timer
+/// can be armed (`EOPNOTSUPP`); a kick created but unable to deliver its
+/// overflow stays recorded and unbound, as an unusable clock does.
+fn bind_kick() {
+    TIMER_KICK.set(ptr::null_mut());
+    // SAFETY: created on this thread for this thread, with the runtime's gate.
+    let Ok(mut kick) = (unsafe {
+        reverie::InGuestRcbCounter::current_thread_disabled_sampling_with_syscall_gate(raw_syscall6)
+    }) else {
+        return;
+    };
+    if place_runtime_counter(&mut kick).is_err() {
+        return;
+    }
+    if !deliver_overflows_as_kick(kick.descriptor()) {
+        std::mem::forget(kick);
+        return;
+    }
+    TIMER_KICK.set(Box::into_raw(Box::new(kick)));
 }
 
-/// Moves `counter`'s descriptor to the runtime's range, as
-/// [`initialize_rcb_clock`] places one, and records it in place of
-/// `replaced`, all with signals blocked.
-#[cfg(feature = "coordinator-rpc")]
-fn place_in_place_of(
-    counter: &mut reverie::InGuestRcbCounter,
-    replaced: libc::c_int,
-) -> io::Result<()> {
+/// Moves `counter`'s descriptor to the runtime's range where a number there
+/// is free ([`crate::guest::protect::runtime_fd_minimums`]) and records it as
+/// the runtime's ([`crate::guest::protect::record_runtime_fd`]), so the guest
+/// cannot close, duplicate onto or otherwise reach it; all with signals
+/// blocked, from the move's close of the first number to the check of that
+/// number (`protect::record_if_open`).
+fn place_runtime_counter(counter: &mut reverie::InGuestRcbCounter) -> io::Result<()> {
     let _blocked = crate::guest::protect::block_all_signals()?;
     let created = counter.descriptor();
     for minimum in crate::guest::protect::runtime_fd_minimums() {
         // SAFETY: the counter was just created on this thread and nothing
-        // borrows its descriptor.
+        // borrows its descriptor. Where no number is free in the runtime's
+        // range it keeps the one perf_event_open gave it.
         let moved = unsafe { counter.move_descriptor_at_least(minimum) };
         if moved.is_ok() || counter.descriptor() != created {
             break;
         }
     }
     if counter.descriptor() != created {
+        // The counter moved. Its first number is the same perf event, so if
+        // it did not close (a seccomp filter the guest installed can fail
+        // close, or report success without running it), the runtime keeps it
+        // as its own too rather than leave it reachable.
         crate::guest::protect::record_if_open(created)?;
     }
-    crate::guest::protect::replace_recorded_fd(replaced, counter.descriptor())
+    // Recorded before the guard restores the mask: a signal held during the
+    // move is delivered then, and its handler must already find the counter
+    // protected.
+    crate::guest::protect::record_runtime_fd(counter.descriptor())
 }
 
 /// `fcntl` commands and the owner type for overflow signal delivery
@@ -223,11 +255,11 @@ const F_OWNER_TID: libc::c_int = 0;
 /// `PERF_EVENT_IOC_PERIOD`: `_IOW('$', 4, __u64)` (include/uapi/linux/perf_event.h).
 const PERF_EVENT_IOC_PERIOD: u64 = 0x4008_2404;
 
-/// The period that keeps the paused clock's counter from ever overflowing:
-/// Linux reloads a period beyond the hardware counter's width without an
-/// overflow notification (x86 `x86_perf_event_set_period` clamps to
-/// `max_period`).
-const NO_TIMER_PERIOD: u64 = 1 << 60;
+/// The `si_code` of an `F_SETSIG` signal for an error condition
+/// (include/uapi/asm-generic/siginfo.h `POLL_ERR`): perf sends it when it puts
+/// a pinned event it cannot schedule in the error state (kernel/events/core.c
+/// sets `pending_kill = POLL_ERR` there).
+const POLL_ERR: libc::c_int = 4;
 
 /// Makes the counter on `fd` send its overflow to the calling thread as the
 /// timer kick (`crate::trap::TIMER_KICK_SIGNAL`), through the trusted gate:
@@ -256,9 +288,9 @@ fn deliver_overflows_as_kick(fd: libc::c_int) -> bool {
         && fcntl(F_SETSIG, crate::trap::TIMER_KICK_SIGNAL as u64) == 0
 }
 
-/// Gives the paused counter on `fd` the overflow period `period`
+/// Gives the paused kick on `fd` the overflow period `period`
 /// (`PERF_EVENT_IOC_PERIOD`). Linux restarts the countdown from the full
-/// period at the counter's next resume (kernel/events/core.c
+/// period at the event's next resume (kernel/events/core.c
 /// `__perf_event_period` clears `period_left`), and keeps the count.
 fn set_overflow_period(fd: libc::c_int, period: u64) -> io::Result<()> {
     let mut period = period;
@@ -285,10 +317,14 @@ fn set_overflow_period(fd: libc::c_int, period: u64) -> io::Result<()> {
 /// Arms this thread's single imprecise timer (`Guest::set_timer`): the kick
 /// arrives once the guest has retired at least `rcbs` more conditional
 /// branches, at the guest instruction it interrupts, and the runtime then runs
-/// `Tool::handle_timer_event` there. Arming again replaces the timer, and the
-/// next Tool callback of any kind cancels it. `EINVAL` for 0; `ENOSYS`
-/// without the paused clock; `EOPNOTSUPP` when the counter cannot deliver its
-/// overflow; the clock's own error when it is unavailable or lost.
+/// `Tool::handle_timer_event` there. The kick gets the period `rcbs` while it
+/// is paused, and its descriptor becomes the boundaries' kick word, so it
+/// counts from the next return to guest code exactly the branches the clock
+/// counts. Arming again replaces the timer, and the next Tool callback of any
+/// kind cancels it. `EINVAL` for 0; `ENOSYS` without the paused clock;
+/// `EOPNOTSUPP` when no kick can deliver its overflow; the lost kick's error
+/// ([`lost_kick`]) once Linux could not schedule it; the clock's own error
+/// when it is unavailable or lost.
 pub fn arm_timer(rcbs: u64) -> io::Result<()> {
     if !paused() {
         return Err(io::Error::from_raw_os_error(libc::ENOSYS));
@@ -296,29 +332,54 @@ pub fn arm_timer(rcbs: u64) -> io::Result<()> {
     if rcbs == 0 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let Some(clock) = rcb_clock()? else {
+    if rcb_clock()?.is_none() {
         return Err(unavailable_clock());
-    };
-    if !TIMER_DELIVERY.get() {
+    }
+    if crate::trap::paused_kick_lost() {
+        return Err(lost_kick());
+    }
+    let kick = TIMER_KICK.get();
+    if kick.is_null() {
         return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
+    // SAFETY: this thread's own bound kick, borrowed only here.
+    let kick = unsafe { &*kick }.descriptor();
+    // A kick Linux put in its error state at an earlier enable, without a
+    // signal that reached its handler, reads as end of file here, paused.
+    if !crate::trap::paused_counter_reads(kick) {
+        crate::trap::mark_paused_kick_lost();
+        return Err(lost_kick());
     }
     let now = read_guest_rcb_clock()?;
     let target = now
         .checked_add(rcbs)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    set_overflow_period(clock.descriptor(), rcbs)?;
+    set_overflow_period(kick, rcbs)?;
     TIMER_TARGET.set(target);
+    crate::trap::set_paused_kick_descriptor(kick);
     Ok(())
 }
 
 /// Cancels an armed timer: a Tool callback of any kind is a stop, and the
-/// `Guest::set_timer` contract cancels the timer at every stop.
-fn cancel_timer(clock: &reverie::InGuestRcbCounter) {
+/// `Guest::set_timer` contract cancels the timer at every stop. The kick
+/// word goes back to -1, so the boundaries no longer resume the kick, which
+/// the entry that began this stop has already paused.
+fn cancel_timer() {
     if TIMER_TARGET.get() != 0 {
         TIMER_TARGET.set(0);
-        // A failure leaves a period armed whose kick is judged stale.
-        let _ = set_overflow_period(clock.descriptor(), NO_TIMER_PERIOD);
+        crate::trap::set_paused_kick_descriptor(-1);
     }
+}
+
+/// Forgets the timer a fork child inherited: its copy of the kick's
+/// descriptor names its parent's event, which the child's boundaries must
+/// never pause or resume, and its parent's armed target is not its own. The
+/// child creates its own kick when it binds its clock ([`initialize_rcb_clock`]).
+/// The inherited kick is unbound, not freed: its descriptor stays recorded.
+pub(crate) fn forget_inherited_timer() {
+    TIMER_TARGET.set(0);
+    TIMER_KICK.set(ptr::null_mut());
+    crate::trap::set_paused_kick_descriptor(-1);
 }
 
 static DUE_KICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -368,14 +429,18 @@ const KICK_MALFORMED: &[u8] = b"reverie-inguest: the timer kick's handler was en
 the kick's own frame; the process ends\n";
 
 /// The handler of the paused clock's timer kick, entered through the
-/// paused-clock prefix (`reverie_inguest_paused_timer_kick`), so the counter
-/// is already paused. The runtime holds the kick in every context of its own,
-/// so it can interrupt only guest code; anything else ends the process
-/// ([`interrupted_runtime`]). A kick is due when a timer is armed and the
-/// clock has reached its target: the frame then enters the continuation,
-/// which runs `Tool::handle_timer_event` in ordinary context and resumes the
-/// guest where it was. Any other kick is stale (the timer was cancelled, or
-/// armed again after the overflow), and the guest resumes at once.
+/// paused-clock prefix (`reverie_inguest_paused_timer_kick`), so the clock
+/// and the kick are already paused. The runtime holds the kick in every
+/// context of its own, so it can interrupt only guest code; anything else
+/// ends the process ([`interrupted_runtime`]). A kick is due when a timer is
+/// armed and the clock has reached its target: the frame then enters the
+/// continuation, which runs `Tool::handle_timer_event` in ordinary context and
+/// resumes the guest where it was. Any other kick is stale (the timer was
+/// cancelled, or armed again after the overflow), and the guest resumes at
+/// once. A kick Linux could not schedule sends this signal with `POLL_ERR`
+/// at each enable, without counting: the kick is then lost by name
+/// (`crate::trap::paused_kick_lost`), and a timer armed now is due, rather
+/// than waiting for a kick that cannot come.
 ///
 /// # Safety
 /// Only the kernel calls this, on the kick it delivers to this thread.
@@ -391,10 +456,15 @@ pub(crate) unsafe extern "C" fn timer_kick_handler(
     if let Some(message) = unsafe { interrupted_runtime(context) } {
         timer_kick_in_runtime(message);
     }
+    // SAFETY: this invocation's own kernel siginfo.
+    let errored = unsafe { (*info).si_code } == POLL_ERR;
+    if errored {
+        crate::trap::mark_paused_kick_lost();
+    }
     let target = TIMER_TARGET.get();
     // A clock that cannot be read counts as expired: the callback then sees
     // the clock's own error rather than a timer that never fires.
-    let due = target != 0 && read_guest_rcb_clock().map_or(true, |now| now >= target);
+    let due = target != 0 && (errored || read_guest_rcb_clock().map_or(true, |now| now >= target));
     if !due {
         STALE_KICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // SAFETY: this invocation's own frame, which resumes the guest.
@@ -491,6 +561,15 @@ fn lost_clock() -> io::Error {
     )
 }
 
+/// The error every timer arm returns once the kick was found unable to count
+/// (`crate::trap::paused_kick_lost`).
+fn lost_kick() -> io::Error {
+    io::Error::other(
+        "the timer's RCB kick counter could not count while guest code ran (a pinned perf \
+         event the PMU could not schedule), so no timer can be delivered",
+    )
+}
+
 /// Bind an explicitly disabled clock for the authenticated no-RCB private image.
 /// This does not probe hardware or pretend that a PMU setup attempt failed.
 ///
@@ -583,13 +662,15 @@ fn initialize_rcb_clock_with(
     RCB_CLOCK_RESTORED.set(false);
     if paused() {
         // A fork child binding its own counter: until it is bound the
-        // boundaries control nothing (the fork already cleared the word), and
-        // a loss its parent recorded is not this counter's. Its parent's
-        // timer is not its own either.
+        // boundaries control nothing (the fork already cleared the words),
+        // and a loss its parent recorded is not this counter's or this kick's.
+        // Its parent's timer is not its own either.
         crate::trap::set_paused_clock_descriptor(-1);
+        crate::trap::set_paused_kick_descriptor(-1);
         crate::trap::clear_paused_clock_lost();
+        crate::trap::clear_paused_kick_lost();
         TIMER_TARGET.set(0);
-        TIMER_DELIVERY.set(false);
+        TIMER_KICK.set(ptr::null_mut());
     }
     let mut clock = match create() {
         Ok(clock) => clock,
@@ -599,30 +680,7 @@ fn initialize_rcb_clock_with(
         Err(_) => return Ok(()),
     };
     if place {
-        // Signals stay blocked from the move's close of the first number to
-        // the check of that number (protect::record_if_open).
-        let _blocked = crate::guest::protect::block_all_signals()?;
-        let created = clock.descriptor();
-        for minimum in crate::guest::protect::runtime_fd_minimums() {
-            // SAFETY: the counter was just created on this thread and nothing
-            // borrows its descriptor. Where no number is free in the runtime's
-            // range it keeps the one perf_event_open gave it.
-            let moved = unsafe { clock.move_descriptor_at_least(minimum) };
-            if moved.is_ok() || clock.descriptor() != created {
-                break;
-            }
-        }
-        if clock.descriptor() != created {
-            // The counter moved. Its first number is the same perf event, so
-            // if it did not close (a seccomp filter the guest installed can
-            // fail close, or report success without running it), the runtime
-            // keeps it as its own too rather than leave it reachable.
-            crate::guest::protect::record_if_open(created)?;
-        }
-        // Recorded before the guard restores the mask: a signal held during
-        // the move is delivered then, and its handler must already find the
-        // counter protected.
-        crate::guest::protect::record_runtime_fd(clock.descriptor())?;
+        place_runtime_counter(&mut clock)?;
     } else {
         crate::guest::protect::record_runtime_fd(clock.descriptor())?;
     }
@@ -636,10 +694,10 @@ fn initialize_rcb_clock_with(
     };
     if paused() {
         // Created paused: the restorer's resume on this thread's next return
-        // to guest code starts it, through this descriptor. Its overflow is
-        // this thread's timer kick.
-        TIMER_DELIVERY.set(deliver_overflows_as_kick(clock.descriptor()));
+        // to guest code starts it, through this descriptor. The kick is
+        // created with it, disabled until a timer is armed.
         crate::trap::set_paused_clock_descriptor(clock.descriptor());
+        bind_kick();
     }
     RCB_CLOCK.set(Box::into_raw(Box::new(clock)));
     RCB_CLOCK_OWNER.set(owner);
@@ -654,40 +712,49 @@ fn initialize_rcb_clock_with(
 /// guest `dup2`, `dup3` or `F_DUPFD` is about to take
 /// (protect::make_room_for_guest_descriptor), to a free number in the
 /// runtime's range, closing `fd` and recording the new number in its place.
-/// Returns the new number, or `None` when `fd` is not this thread's bound
-/// counter (an inherited copy in a fork child that has not re-bound yet is
-/// not). Fails, moving nothing, when no number is free. The caller blocks
-/// every signal (protect::block_all_signals); every syscall here goes through
-/// the counter's own syscall gate.
+/// The counter is the clock or the paused clock's timer kick, and its
+/// boundary word follows it. Returns the new number, or `None` when `fd` is
+/// neither of this thread's bound counters (an inherited copy in a fork child
+/// that has not re-bound yet is not). Fails, moving nothing, when no number is
+/// free. The caller blocks every signal (protect::block_all_signals); every
+/// syscall here goes through the counter's own syscall gate.
 pub fn relocate_rcb_counter(fd: libc::c_int) -> io::Result<Option<libc::c_int>> {
     let owner = unsafe { raw_syscall6(libc::SYS_gettid, [0; 6]) } as libc::pid_t;
     let current = RCB_CLOCK.get();
     if current.is_null() || RCB_CLOCK_OWNER.get() != owner {
         return Ok(None);
     }
-    // SAFETY: the bound counter belongs to this thread (threads are refused
-    // on these backends), and no borrow of it is live while the runtime
-    // dispatches a guest syscall: rcb_clock's callers read through it and
-    // return before the dispatch reaches the descriptor protections.
-    let clock = unsafe { &mut *current };
-    if clock.descriptor() != fd {
+    let kick = TIMER_KICK.get();
+    // SAFETY: the bound counter and kick belong to this thread (threads are
+    // refused on these backends), and no borrow of either is live while the
+    // runtime dispatches a guest syscall: their readers return before the
+    // dispatch reaches the descriptor protections.
+    let (counter, is_kick) = if unsafe { &*current }.descriptor() == fd {
+        (unsafe { &mut *current }, false)
+    } else if !kick.is_null() && unsafe { &*kick }.descriptor() == fd {
+        (unsafe { &mut *kick }, true)
+    } else {
         return Ok(None);
-    }
+    };
     for minimum in crate::guest::protect::runtime_fd_minimums() {
         // SAFETY: as above; no boundary_fd borrow is held outside tests.
-        let moved = unsafe { clock.move_descriptor_at_least(minimum) };
-        if moved.is_ok() || clock.descriptor() != fd {
+        let moved = unsafe { counter.move_descriptor_at_least(minimum) };
+        if moved.is_ok() || counter.descriptor() != fd {
             break;
         }
     }
-    let moved = clock.descriptor();
+    let moved = counter.descriptor();
     if moved == fd {
         return Err(io::Error::from_raw_os_error(libc::EMFILE));
     }
-    if paused() {
-        // Before the caller lets signals in again: the old number is about to
-        // be the guest's, and the boundaries must control the counter, never
-        // whatever the guest puts there.
+    // Before the caller lets signals in again: the old number is about to be
+    // the guest's, and the boundaries must control the counter and the kick,
+    // never whatever the guest puts there.
+    if is_kick {
+        if crate::trap::paused_kick_descriptor() == fd {
+            crate::trap::set_paused_kick_descriptor(moved);
+        }
+    } else if paused() {
         crate::trap::set_paused_clock_descriptor(moved);
     }
     crate::guest::protect::replace_recorded_fd(fd, moved)?;
@@ -802,7 +869,7 @@ pub fn enter_rcb_handler() -> io::Result<()> {
         // The paused counter already excludes the callback. The outermost
         // callback is a stop, which cancels an armed timer.
         if RCB_HANDLER_DEPTH.get() == 0 {
-            cancel_timer(clock);
+            cancel_timer();
         }
         RCB_HANDLER_DEPTH.set(RCB_HANDLER_DEPTH.get().saturating_add(1));
         return Ok(());

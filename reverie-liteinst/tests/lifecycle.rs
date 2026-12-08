@@ -2364,6 +2364,136 @@ async fn timer_kicks_at_a_trapped_syscall_are_judged_once_each() {
     println!("{fields:?}");
 }
 
+/// A timer armed for 2 branches at every getpid that commits a SIGALRM, with
+/// a guest handler of 4,000,000 branches: the kick is held while the handler
+/// runs, so its event keeps overflowing there, and Linux throttles it. The
+/// clock is a separate counting event, so every clock delta stays exact: the
+/// handler's branches, the loop's, then 1. (When one sampling event served as
+/// both, the throttle stopped the clock too, and the handler's deltas fell
+/// short.)
+#[tokio::test(flavor = "current_thread")]
+async fn paused_clock_stays_exact_across_a_long_handler_with_a_short_timer_armed() {
+    let (output, batches) = run_clock_mode_with(
+        "clock-sigalrm-timer",
+        false,
+        &[(reverie_liteinst::SIGALRM_HANDLERS_ENV, "1")],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(batches.len(), 1, "{output:?}");
+    let batch = &batches[0];
+    assert_eq!(
+        (batch.label.as_str(), batch.branches),
+        ("sigalrm-timer", 1000),
+        "{}",
+        batch.line
+    );
+    assert_eq!(batch.failures, 0, "{}", batch.line);
+    assert_eq!(batch.calls, 60, "{}", batch.line);
+    assert_eq!(batch.deltas, 59, "{}", batch.line);
+    let fields = line_fields(&output, "sigalrm-timer ");
+    assert_eq!(
+        fields["armed"], "20",
+        "a timer is armed before every handler: {fields:?}"
+    );
+    assert_eq!(
+        batch.exact, batch.deltas,
+        "every delta must be the handler's 4000000, the loop's 1000 or 1: {}",
+        batch.line
+    );
+    println!("{}", batch.line);
+}
+
+/// A getpid arms a timer for 6 branches, and each timer callback arms it again
+/// for 6, 10,000 times, while the guest spins with no syscall. The kick
+/// counts no branch of the runtime's (its pause and resume sit next to the
+/// clock's, outside every conditional branch of the boundaries), so it
+/// overflows only after the guest has retired the 6 branches: every kick is
+/// due, none stale, and each callback finds the guest at least 6 branches
+/// further than the last. A kick that counted the runtime's branches would
+/// overflow early, before the guest reached the target (a stale kick), and
+/// with a residue of 6 or more in runtime code at every return, before any
+/// guest instruction, never let the guest on.
+#[tokio::test(flavor = "current_thread")]
+async fn a_timer_armed_again_at_every_callback_sees_guest_progress_each_time() {
+    let (output, _) = run_clock_mode("timer-rearm", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "timer-rearm ");
+    let number = |name: &str| fields[name].parse::<u64>().unwrap();
+    assert_eq!(number("armed"), 10_000, "{fields:?}");
+    assert_eq!(number("events"), 10_000, "every timer fires: {fields:?}");
+    assert_eq!(number("due"), 10_000, "{fields:?}");
+    assert_eq!(
+        number("stale"),
+        0,
+        "no kick overflows before the guest retires the period: {fields:?}"
+    );
+    assert!(
+        number("min-step") >= 6,
+        "each callback finds the guest a full period on: {fields:?}"
+    );
+    println!("{fields:?}");
+}
+
+/// A guest `dup2` onto the kick's number: the runtime moves the kick, so the
+/// guest gets its number and the next timer, armed on the kick at its new
+/// number, still fires. (A kick closed and forgotten there would leave the
+/// next arm on the guest's descriptor.)
+#[tokio::test(flavor = "current_thread")]
+async fn a_guest_dup2_onto_the_kick_moves_it_and_the_next_timer_fires() {
+    let (output, _) = run_clock_mode("timer-dup", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "timer-dup ");
+    let number = |name: &str| fields[name].parse::<i64>().unwrap();
+    assert!(number("kick") >= 0, "a timer was armed: {fields:?}");
+    assert_eq!(
+        number("dup"),
+        number("kick"),
+        "the guest gets its number: {fields:?}"
+    );
+    assert!(
+        number("moved-to") >= 0 && number("moved-to") != number("kick"),
+        "the kick moved: {fields:?}"
+    );
+    assert_eq!(fields["armed"], "accepted", "{fields:?}");
+    assert_eq!(number("events"), 1, "the timer fires: {fields:?}");
+    assert!(number("at") >= number("target"), "{fields:?}");
+    println!("{fields:?}");
+}
+
+/// With the PMU filled by the guest's own pinned counters, the armed kick
+/// cannot be scheduled: Linux puts it in its error state at its enable and
+/// signals `POLL_ERR`. The runtime names the loss, delivers the armed timer
+/// once, and refuses the next arm by name, instead of judging the kick stale
+/// at every return with no guest progress. The clock itself still counts.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kick_the_pmu_cannot_schedule_is_lost_by_name() {
+    let (output, _) = run_clock_mode("timer-pmu-occupied", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "pmu-occupied ");
+    assert_eq!(
+        fields["filled"], "1",
+        "host limitation: the guest could not fill this host's PMU with pinned branch \
+         counters: {fields:?}"
+    );
+    assert_eq!(fields["armed"], "accepted", "{fields:?}");
+    assert_eq!(
+        fields["events"], "1",
+        "the armed timer is delivered: {fields:?}"
+    );
+    assert_eq!(
+        fields["rearm-names-kick"], "1",
+        "the next arm fails by name: {fields:?}"
+    );
+    assert_eq!(fields["kick-lost"], "1", "{fields:?}");
+    assert_eq!(fields["clock-lost"], "0", "{fields:?}");
+    println!("{fields:?}");
+}
+
 /// Runs the lifecycle guest in one of its clock modes with LiteInst site
 /// patching off (the paused guest clock) or on (the sampled clock), while two
 /// threads keep this host's CPUs busy, and returns the run and its `clock`

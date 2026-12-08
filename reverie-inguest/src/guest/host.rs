@@ -4937,12 +4937,16 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         physical.result
     };
     if result == 0 {
-        // The child, a copy-on-write fork: its copy of the paused clock's
-        // descriptor names its parent's counter, which a runtime entry here
-        // would pause. Its boundaries control nothing until it binds its own
-        // counter (`clock::initialize_rcb_clock`), before its first return
-        // to guest code.
+        // The child, a copy-on-write fork: its copies of the paused clock's
+        // and the kick's descriptors name its parent's events, which a runtime
+        // entry here would pause. Its boundaries control nothing until it
+        // binds its own counter and kick (`clock::initialize_rcb_clock`),
+        // before its first return to guest code, and its parent's armed timer
+        // is not its own.
         crate::trap::set_paused_clock_descriptor(-1);
+        crate::trap::set_paused_kick_descriptor(-1);
+        #[cfg(feature = "rcb-clock")]
+        crate::guest::clock::forget_inherited_timer();
     }
     if Some(number) == crate::arch::SYS_VFORK && result > 0 {
         let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
@@ -6148,7 +6152,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
     // TODO-HUMAN-REVIEW(PR-326): Review the coarse
     // syscall-boundary clock until the minimal ptrace supervisor wires PMU delivery.
     fn set_timer(&mut self, sched: TimerSchedule) -> Result<(), Error> {
-        // The paused guest clock's runtime arms its counter's overflow and
+        // The paused guest clock's runtime arms its kick counter's overflow and
         // dispatches `Tool::handle_timer_event` when it expires
         // (`clock::arm_timer`); every other runtime refuses with ENOSYS, as
         // reverie-dbt does, so a Tool that needs preemption fails closed
