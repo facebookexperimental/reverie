@@ -6352,23 +6352,29 @@ impl<L: Tool> TracedTask<L> {
 
     /// Read-only diagnostic on the existing ptracer's counting clock. Enabled
     /// only with `rcb-observation` and its tracing target, never logging alone.
+    ///
+    /// It never fails the stop it observes. Whether it runs depends on that
+    /// tracing target, so an error it returned would end, with the target
+    /// enabled, a run that continues without it (a run with no counting clock
+    /// would fail at its first syscall). A register or counter read that fails
+    /// is reported in its own record instead.
     #[cfg(feature = "rcb-observation")]
-    fn observe_guest_rcb(
-        &self,
-        task: &Stopped,
-        boundary: &str,
-        number: i64,
-    ) -> Result<(), TraceError> {
+    fn observe_guest_rcb(&self, task: &Stopped, boundary: &str, number: i64) {
         if tracing::enabled!(target: "reverie_ptrace::guest_rcb", tracing::Level::DEBUG) {
-            let regs = task.getregs()?;
-            let (event, rcbs) = self.timer.observe_rcb()?;
-            tracing::debug!(target: "reverie_ptrace::guest_rcb",
-                metric = "retired_conditional_branches",
-                tid = self.tid.as_raw(), boundary, number, event, rcbs,
-                ip = regs.ip(), sp = regs.stack_ptr(),
-                "GUEST_RCB");
+            match (task.getregs(), self.timer.observe_rcb()) {
+                (Ok(regs), Ok((event, rcbs))) => tracing::debug!(
+                    target: "reverie_ptrace::guest_rcb",
+                    metric = "retired_conditional_branches",
+                    tid = self.tid.as_raw(), boundary, number, event, rcbs,
+                    ip = regs.ip(), sp = regs.stack_ptr(),
+                    "GUEST_RCB"),
+                (regs, rcbs) => tracing::debug!(
+                    target: "reverie_ptrace::guest_rcb",
+                    tid = self.tid.as_raw(), boundary, number,
+                    regs_error = ?regs.err(), rcb_error = ?rcbs.err(),
+                    "GUEST_RCB unavailable"),
+            }
         }
-        Ok(())
     }
 
     fn get_syscall(&self, task: &Stopped) -> Result<Syscall, TraceError> {
@@ -9847,7 +9853,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // The clock uses enable_on_exec; pre-init only executes branch-free
         // syscall/int3 stubs. The observer requires this raw origin to be zero.
         #[cfg(feature = "rcb-observation")]
-        self.observe_guest_rcb(&task, "exec_entry", -1)?;
+        self.observe_guest_rcb(&task, "exec_entry", -1);
 
         if initial_command {
             self.timer.finish_initial_exec();
@@ -10161,8 +10167,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // Original syscall admission, including exit/exit_group, before Tool
         // handling or any injected repair. Injection uses a separate owner path.
         #[cfg(feature = "rcb-observation")]
-        self.observe_guest_rcb(&task, "syscall_entry", nr as i64)
-            .tracee_context(tid, "observe original syscall RCB")?;
+        self.observe_guest_rcb(&task, "syscall_entry", nr as i64);
         // Whatever this thread's own tracer filter state: a sibling sharing
         // the table may keep SIGTRAP.
         if self.global_state.keeps_sigtrap_state || self.global_state.gdb_traces_signal_state {
@@ -10609,8 +10614,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             "intercepting guest syscall with an unknown number"
         );
         #[cfg(feature = "rcb-observation")]
-        self.observe_guest_rcb(&task, "syscall_entry", raw.nr as i64)
-            .tracee_context(tid, "observe original syscall RCB")?;
+        self.observe_guest_rcb(&task, "syscall_entry", raw.nr as i64);
         // A SIGTRAP action that a Reverie trap reset is written back before
         // the Tool or the syscall can read it, as at any seccomp stop. The
         // legacy vsyscall page issues only known numbers, so it needs no
