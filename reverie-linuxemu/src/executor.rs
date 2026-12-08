@@ -540,6 +540,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             cwd_fd: std::fs::File::open(cwd).unwrap(),
             umask: 0o022,
             root: None,
+            pivots_followed: 0,
         },
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
@@ -2198,7 +2199,12 @@ mod tests {
         }
         // The O_PATH directory: accepted, as on Linux.
         assert_eq!(
-            syscall_result(&mut memory, &mut state, libc::SYS_fchdir, [7, 0, 0, 0, 0, 0]),
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fchdir,
+                [7, 0, 0, 0, 0, 0]
+            ),
             0
         );
         assert_fchdir_location(&mut memory, &mut state, &root.0.join("target"), b"target");
@@ -3004,6 +3010,179 @@ mod tests {
             unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
         assert_eq!(removed, 0, "{}", std::io::Error::last_os_error());
         std::mem::forget(dir);
+    }
+
+    /// Makes `new` under `dir` the root of a fresh namespace of this thread,
+    /// through `state`, as the probe does: unshare, a private tree, a bind
+    /// of `new` onto itself, chdir into it and `pivot_root(".", "old")`.
+    fn pivot_into(memory: &mut GuestMemory, state: &mut LoadedStaticElf, new: &std::path::Path) {
+        write_c_string(memory, 0x200, "/");
+        let private = libc::MS_REC | libc::MS_PRIVATE;
+        assert_eq!(
+            syscall_result(memory, state, libc::SYS_mount, [0, 0x200, 0, private, 0, 0]),
+            0
+        );
+        write_c_string(memory, 0x300, new.to_str().unwrap());
+        let bind = libc::MS_BIND | libc::MS_REC;
+        assert_eq!(
+            syscall_result(
+                memory,
+                state,
+                libc::SYS_mount,
+                [0x300, 0x300, 0, bind, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall_result(memory, state, libc::SYS_chdir, [0x300, 0, 0, 0, 0, 0]),
+            0
+        );
+        write_c_string(memory, 0x400, ".");
+        write_c_string(memory, 0x500, "old");
+        assert_eq!(
+            syscall_result(
+                memory,
+                state,
+                libc::SYS_pivot_root,
+                [0x400, 0x500, 0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    /// Removes `dir`, made before a pivot, through handles opened before
+    /// it, once the old root is detached from `old` (a test helper for the
+    /// pivoting tests, whose directory path no longer names it).
+    fn remove_pivoted_directory(dir: TestDir, held: &std::fs::File, parent: &std::fs::File) {
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(
+            unsafe { libc::umount2(c"/old".as_ptr(), libc::MNT_DETACH) },
+            0
+        );
+        for (path, flags) in [
+            (c"new/file", 0),
+            (c"new/old", libc::AT_REMOVEDIR),
+            (c"new", libc::AT_REMOVEDIR),
+        ] {
+            // SAFETY: the path is NUL-terminated and held is a directory.
+            let removed = unsafe { libc::unlinkat(held.as_raw_fd(), path.as_ptr(), flags) };
+            assert_eq!(removed, 0, "{path:?}: {}", std::io::Error::last_os_error());
+        }
+        let name = CString::new(dir.0.file_name().unwrap().as_bytes()).unwrap();
+        // SAFETY: the name is NUL-terminated and parent is a directory.
+        let removed =
+            unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        assert_eq!(removed, 0, "{}", std::io::Error::last_os_error());
+        std::mem::forget(dir);
+    }
+
+    /// A pivot_root moves the working directory of another task of the
+    /// namespace that was the old root, as Linux's `chroot_fs_refs` does, at
+    /// that task's next call: its relative lookups then start at the new
+    /// root. Runs as root in a user and mount namespace of its own.
+    #[test]
+    fn pivot_root_moves_another_tasks_working_directory() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "pivot_root_moves_another_tasks_working_directory",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let new_root = dir.0.join("new");
+        std::fs::create_dir_all(new_root.join("old")).unwrap();
+        std::fs::write(new_root.join("file"), b"pivoted").unwrap();
+        let held = std::fs::File::open(&dir.0).unwrap();
+        let parent = std::fs::File::open(dir.0.parent().unwrap()).unwrap();
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let mut pivoting = test_state(&dir.0);
+        let unshare = [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0];
+        assert_eq!(
+            syscall_result(&mut memory, &mut pivoting, libc::SYS_unshare, unshare),
+            0
+        );
+        // Another task of the namespace, working in its root.
+        let mut other = test_state(std::path::Path::new("/"));
+        pivot_into(&mut memory, &mut pivoting, &new_root);
+        assert_eq!(
+            read_whole(&mut memory, &mut other, "file").unwrap(),
+            b"pivoted"
+        );
+        let length = syscall_result(
+            &mut memory,
+            &mut other,
+            libc::SYS_getcwd,
+            [0x600, 64, 0, 0, 0, 0],
+        );
+        assert_eq!(length, 2, "getcwd: {length}");
+        remove_pivoted_directory(dir, &held, &parent);
+    }
+
+    /// After a pivot_root into a root with no /proc, a call this executor
+    /// makes by a path through the supervisor's /proc (truncate's held
+    /// descriptor link) is refused by name, and one it makes through its
+    /// /proc handle (the descriptor link getcwd reads) is answered as on
+    /// Linux. Runs as root in a user and mount namespace of its own.
+    #[test]
+    fn a_path_only_call_after_a_pivot_without_proc_is_refused_by_name() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_path_only_call_after_a_pivot_without_proc_is_refused_by_name",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let new_root = dir.0.join("new");
+        std::fs::create_dir_all(new_root.join("old")).unwrap();
+        std::fs::write(new_root.join("file"), b"pivoted").unwrap();
+        let held = std::fs::File::open(&dir.0).unwrap();
+        let parent = std::fs::File::open(dir.0.parent().unwrap()).unwrap();
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&dir.0), false);
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(
+                    libc::SYS_unshare as u64,
+                    [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0]
+                ),
+                &memory
+            ),
+            0
+        );
+        pivot_into(&mut memory, &mut executor.state, &new_root);
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_getcwd as u64, [0x600, 64, 0, 0, 0, 0]),
+                &memory
+            ),
+            2
+        );
+        write_c_string(&mut memory, 0x700, "/file");
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_truncate as u64, [0x700, 1, 0, 0, 0, 0]),
+                &memory
+            ),
+            negative_errno(libc::ENOSYS)
+        );
+        let refusal = executor
+            .take_unsupported_refusal()
+            .expect("a named refusal");
+        assert_eq!(
+            refusal.operation,
+            reverie::UnsupportedOperation::MountNamespace
+        );
+        assert!(
+            refusal.diagnostic.contains("truncate"),
+            "{}",
+            refusal.diagnostic
+        );
+        assert_eq!(
+            std::fs::read("/file").unwrap(),
+            b"pivoted",
+            "truncate changed the file"
+        );
+        remove_pivoted_directory(dir, &held, &parent);
     }
 
     /// `pivot_root` where this provider does not carry it is refused by

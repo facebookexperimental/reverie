@@ -424,7 +424,7 @@ fn exec_base_path(state: &LoadedStaticElf, base: &ExecBase) -> Result<Option<Vec
     let Some(host_dirfd) = base.host_dirfd(state) else {
         return Ok(Some(b"/".to_vec()));
     };
-    let path = match std::fs::read_link(format!("/proc/self/fd/{host_dirfd}")) {
+    let path = match crate::host_proc::read_link(&format!("self/fd/{host_dirfd}")) {
         Ok(path) => path,
         Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => return Ok(None),
         Err(error) => return Err(io_error(error)),
@@ -559,8 +559,9 @@ fn read_opened_exec_file(
     refusal: &mut Option<reverie::UnsupportedRefusal>,
 ) -> Result<(Vec<u8>, std::fs::File), i64> {
     use std::io::Read;
-    let mut file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
-        .map_err(|error| exec_step_io_error(error, opening, refusal))?;
+    let mut file =
+        crate::host_proc::open(&format!("self/fd/{}", pinned.as_raw_fd()), libc::O_RDONLY)
+            .map_err(|error| exec_step_io_error(error, opening, refusal))?;
     let length = file.metadata().ok().map(|metadata| metadata.len());
     if let (Some(cap), Some(length)) = (cap, length)
         && length > cap
@@ -1362,7 +1363,7 @@ fn admit_host_read_zero(file: &std::fs::File, guest_fd: i32, address: u64) -> cr
         return Ok(());
     }
     if filesystem.f_type == ANON_INODE_FS_MAGIC {
-        let target = std::fs::read_link(format!("/proc/self/fd/{host_fd}"))?;
+        let target = crate::host_proc::read_link(&format!("self/fd/{host_fd}"))?;
         if matches!(
             target.as_os_str().as_bytes(),
             b"anon_inode:[eventfd]" | b"anon_inode:[timerfd]" | b"anon_inode:[signalfd]"

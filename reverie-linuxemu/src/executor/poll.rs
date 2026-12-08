@@ -417,7 +417,7 @@ pub(super) fn release_epoll_transfers(state: &LoadedStaticElf, epolls: &[Arc<Epo
 
 /// Whether host descriptor `fd` is an epoll.
 fn is_epoll(fd: RawFd) -> bool {
-    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+    crate::host_proc::read_link(&format!("self/fd/{fd}"))
         .is_ok_and(|target| target.as_os_str() == "anon_inode:[eventpoll]")
 }
 

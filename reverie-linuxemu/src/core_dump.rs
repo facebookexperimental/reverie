@@ -77,7 +77,7 @@ static CORE_PATTERN: OnceLock<CorePattern> = OnceLock::new();
 /// a run judges every death under the pattern it started with.
 pub fn host_core_pattern() -> CorePattern {
     *CORE_PATTERN.get_or_init(|| {
-        std::fs::read("/proc/sys/kernel/core_pattern").map_or(CorePattern::NoDump, |contents| {
+        crate::host_proc::read("sys/kernel/core_pattern").map_or(CorePattern::NoDump, |contents| {
             CorePattern::from_contents(&contents)
         })
     })

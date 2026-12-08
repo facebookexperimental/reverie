@@ -2577,7 +2577,7 @@ fn describe(file: std::fs::File) -> std::sync::Arc<dyn super::vfs_file::FileDesc
         // Anonymous inodes have no file-type bits; the fd link name is the
         // kind (anon_inode:[eventfd] and friends), as in inotify detection.
         Ok(metadata) if metadata.mode() & libc::S_IFMT == 0 => {
-            let link = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            let link = crate::host_proc::read_link(&format!("self/fd/{}", file.as_raw_fd()))
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if link.contains("[eventfd]") {

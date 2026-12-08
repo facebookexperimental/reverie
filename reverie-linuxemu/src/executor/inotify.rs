@@ -235,8 +235,15 @@ pub(super) fn inotify_add_watch(
     // stops there, so a concurrent rename cannot substitute another inode.
     // IN_DONT_FOLLOW would instead select the proc link, so it is not passed.
     // IN_ONLYDIR and the read-permission check still apply to the held object.
-    let target = CString::new(format!("/proc/self/fd/{}", held.as_raw_fd()))
-        .expect("host descriptor path has no NUL");
+    // inotify_add_watch(2) takes only a path, so the link must be below this
+    // thread's root (`crate::host_proc::path_only`).
+    let target = match crate::host_proc::path_only(
+        &format!("self/fd/{}", held.as_raw_fd()),
+        "inotify_add_watch",
+    ) {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
     // SAFETY: target is NUL-terminated and resolves only the held descriptor.
     let watch =
         unsafe { libc::inotify_add_watch(host_fd, target.as_ptr(), mask & !libc::IN_DONT_FOLLOW) };

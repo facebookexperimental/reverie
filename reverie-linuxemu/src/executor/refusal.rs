@@ -774,6 +774,33 @@ pub(super) fn refuse_mount_namespace(diagnostic: &'static str) -> i64 {
     negative_errno(libc::ENOSYS)
 }
 
+/// The answer to a call that names a file only by path, which this executor
+/// makes through the supervisor's `/proc` (`crate::host_proc::path_only`),
+/// by a task whose root `pivot_root` moved to one that does not reach that
+/// `/proc`: ENOSYS, with the typed refusal naming `call`.
+pub(crate) fn refuse_without_host_procfs(call: &'static str) -> i64 {
+    static KEPT: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let diagnostic = match kept.iter().find(|(name, _)| *name == call) {
+        Some((_, diagnostic)) => *diagnostic,
+        None => {
+            // Intentional bounded leak: one text per call name this executor
+            // passes, a handful, kept for the process lifetime.
+            let diagnostic: &'static str = Box::leak(
+                format!(
+                    "KVM does not implement {call} by a task whose root pivot_root moved to one \
+                     without the supervisor's /proc, through which this executor names the file"
+                )
+                .into_boxed_str(),
+            );
+            kept.push((call, diagnostic));
+            diagnostic
+        }
+    };
+    drop(kept);
+    refuse_mount_namespace(diagnostic)
+}
+
 /// The typed refusal of a call `refuse_mount_namespace` refused, which this
 /// takes.
 pub(super) fn mount_namespace_refusal(result: i64) -> Option<reverie::UnsupportedRefusal> {

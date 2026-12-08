@@ -207,7 +207,7 @@ impl ProcessProcFile {
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-kvm): Review the guest's user-namespace files on KVM.
 fn user_namespace_file(name: &str) -> Result<Vec<u8>, i64> {
-    std::fs::read(format!("/proc/self/{name}")).map_err(io_error)
+    crate::host_proc::read(&format!("self/{name}")).map_err(io_error)
 }
 
 /// The process cells rendered into `/proc/<pid>/status`. The parent

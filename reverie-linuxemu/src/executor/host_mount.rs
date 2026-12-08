@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
@@ -289,7 +288,7 @@ fn parse_mountinfo(contents: &[u8]) -> Option<Vec<MountInfoRow>> {
 fn read_mountinfo() -> std::io::Result<(File, Vec<MountInfoRow>)> {
     #[cfg(test)]
     MOUNTINFO_READS.with(|reads| reads.set(reads.get() + 1));
-    let mut file = File::open("/proc/thread-self/mountinfo")?;
+    let mut file = crate::host_proc::open("thread-self/mountinfo", libc::O_RDONLY)?;
     let mut contents = Vec::new();
     file.read_to_end(&mut contents)?;
     let rows = parse_mountinfo(&contents).ok_or_else(|| {
@@ -395,7 +394,7 @@ impl MountTable {
 
 /// The inode of the calling thread's mount namespace.
 fn current_namespace() -> std::io::Result<u64> {
-    Ok(std::fs::metadata("/proc/thread-self/ns/mnt")?.ino())
+    Ok(crate::host_proc::stat("thread-self/ns/mnt")?.st_ino)
 }
 
 #[cfg(test)]
@@ -418,6 +417,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
 
     use super::*;
 

@@ -162,8 +162,12 @@ pub(super) fn truncate(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u6
 
     // Truncating through a held O_PATH descriptor preserves kernel target-type
     // validation without opening a FIFO for write and potentially blocking.
-    let target = CString::new(format!("/proc/self/fd/{target_fd}"))
-        .expect("host descriptor path has no NUL");
+    // truncate(2) takes only a path, so the link must be below this thread's
+    // root (`crate::host_proc::path_only`).
+    let target = match crate::host_proc::path_only(&format!("self/fd/{target_fd}"), "truncate") {
+        Ok(target) => target,
+        Err(error) => return error,
+    };
     // SAFETY: target is NUL-terminated and resolves only a held host descriptor.
     let result = unsafe { libc::truncate(target.as_ptr(), length) };
     if result == 0 {
@@ -634,16 +638,15 @@ pub(super) fn guest_fd_metadata(
 // TODO-HUMAN-REVIEW(PR-114): Review fresh open-file-description semantics.
 // TODO-HUMAN-REVIEW(PR-136): Review procfd object-identity propagation.
 pub(super) fn open_host_fd_path(source_host_fd: RawFd, flags: u64) -> Result<std::fs::File, i64> {
-    let proc_path =
-        CString::new(format!("/proc/self/fd/{source_host_fd}")).expect("host fd path has no NUL");
+    let proc_path = crate::host_proc::ProcName::fd(source_host_fd);
     let host_flags = (flags | libc::O_CLOEXEC as u64) as libc::c_int;
     // SAFETY: proc_path is NUL-terminated and live for the call. The source fd
     // remains owned by state, and Linux validates the requested open flags.
     let reopened = unsafe {
         libc::syscall(
             libc::SYS_openat,
-            libc::AT_FDCWD,
-            proc_path.as_ptr(),
+            proc_path.dirfd,
+            proc_path.c_path().as_ptr(),
             host_flags,
             0,
         )
@@ -1394,13 +1397,12 @@ pub(super) fn link_at(
     if follows_source {
         // Resolve the trusted held descriptor, not the guest pathname, so a
         // source swap cannot redirect AT_SYMLINK_FOLLOW into supervisor procfs.
-        let proc_path = CString::new(format!("/proc/self/fd/{}", old_file.as_raw_fd()))
-            .expect("supervisor fd path has no NUL");
+        let proc_path = crate::host_proc::ProcName::fd(old_file.as_raw_fd());
         // SAFETY: proc_path names old_file and the destination was translated.
         return zero_or_errno(unsafe {
             libc::linkat(
-                libc::AT_FDCWD,
-                proc_path.as_ptr(),
+                proc_path.dirfd,
+                proc_path.c_path().as_ptr(),
                 new_host_dirfd,
                 new_path.as_ptr(),
                 libc::AT_SYMLINK_FOLLOW,
@@ -1589,10 +1591,10 @@ pub(super) fn fchmodat(
         // Hosts before fchmodat2 can still mutate the held, checked inode
         // through a supervisor-generated descriptor path. This never
         // re-resolves guest-controlled path components.
-        let proc_path = CString::new(format!("/proc/self/fd/{target_fd}"))
-            .expect("supervisor fd path has no NUL");
+        let proc_path = crate::host_proc::ProcName::fd(target_fd);
         // SAFETY: proc_path identifies the descriptor held above.
-        result = unsafe { libc::fchmodat(libc::AT_FDCWD, proc_path.as_ptr(), mode, 0) } as _;
+        result =
+            unsafe { libc::fchmodat(proc_path.dirfd, proc_path.c_path().as_ptr(), mode, 0) } as _;
     }
     zero_or_errno(result as libc::c_int)
 }
@@ -1748,11 +1750,16 @@ pub(super) fn utimensat(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u
             Some(libc::ENOSYS | libc::EINVAL)
         )
     {
-        let proc_path = CString::new(format!("/proc/self/fd/{target_fd}"))
-            .expect("supervisor fd path has no NUL");
+        let proc_path = crate::host_proc::ProcName::fd(target_fd);
         // SAFETY: proc_path identifies the checked descriptor kept live above.
-        result =
-            unsafe { libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0) } as _;
+        result = unsafe {
+            libc::utimensat(
+                proc_path.dirfd,
+                proc_path.c_path().as_ptr(),
+                times.as_ptr(),
+                0,
+            )
+        } as _;
     }
     drop(opened_path);
     zero_or_errno(result as libc::c_int)
@@ -1901,7 +1908,7 @@ pub(super) fn open_cwd_directory(
 
 /// Commit `directory` as the new working directory, recording its canonical
 /// path in `state.fs_context.cwd` for the callers that still read the string.
-fn set_cwd(state: &mut LoadedStaticElf, directory: std::fs::File) -> i64 {
+pub(super) fn set_cwd(state: &mut LoadedStaticElf, directory: std::fs::File) -> i64 {
     match canonical_fd_path(directory.as_raw_fd()) {
         Ok(path) => {
             state.fs_context.cwd = path;

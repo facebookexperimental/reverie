@@ -84,30 +84,11 @@ pub(crate) const FIRST_NAMESPACE_PIVOT_REFUSAL: &str = "KVM: pivot_root in the r
      mount namespace, which the supervisor uses, is refused; a task's own namespace \
      (unshare(CLONE_NEWNS)) can pivot";
 
-/// The supervisor's `/proc`, opened before any task of this process can
-/// change the mount namespace its host thread is in: the first `unshare`
-/// opens it, before it unshares. A host thread's root moves when a task of
-/// its namespace calls `pivot_root`, and the new root need not hold a
-/// `/proc`; the handle reaches the same procfs whatever the thread's root.
-static HOST_PROCFS: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-
-/// [`HOST_PROCFS`], opened on first use.
+/// The supervisor's `/proc` (`crate::host_proc`), which the first `unshare`
+/// opens before it unshares, so that it is open before any task can move a
+/// root.
 pub(super) fn host_procfs() -> Option<RawFd> {
-    HOST_PROCFS
-        .get_or_init(|| {
-            // SAFETY: the path is NUL-terminated and the flags are a valid
-            // O_PATH set.
-            let fd = unsafe {
-                libc::open(
-                    c"/proc".as_ptr(),
-                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            // SAFETY: open returned a new owned descriptor.
-            (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
-        })
-        .as_ref()
-        .map(|file| file.as_raw_fd())
+    crate::host_proc::handle()
 }
 
 /// The identity (device and inode) of the mount namespace of the task named
@@ -220,33 +201,35 @@ struct MountPath {
 }
 
 impl MountPath {
-    fn of(state: &LoadedStaticElf, path: &[u8]) -> Result<Self, i64> {
+    /// `call` names the call, for its refusal where the name must go through
+    /// the supervisor's `/proc` and this thread's root does not reach it
+    /// (`crate::host_proc::path_only`).
+    fn of(state: &LoadedStaticElf, path: &[u8], call: &'static str) -> Result<Self, i64> {
         if path.is_empty() {
             return Err(negative_errno(libc::ENOENT));
         }
         if state.fs_context.root.is_some() {
             let (host_dirfd, below_root) = host_dirfd_and_path(state, libc::AT_FDCWD, path)?;
             let held = open_host_metadata_path(state, host_dirfd, &below_root, false)?;
-            let path = CString::new(format!("/proc/self/fd/{}", held.as_raw_fd()))
-                .expect("descriptor path has no NUL");
+            let path = crate::host_proc::path_only(&format!("self/fd/{}", held.as_raw_fd()), call)?;
             return Ok(Self {
                 _held: Some(held),
                 path,
             });
         }
         let path = if path.starts_with(b"/") {
-            path.to_vec()
+            CString::new(path).map_err(|_| negative_errno(libc::EINVAL))?
         } else {
-            [
-                format!("/proc/self/fd/{}/", state.fs_context.cwd_fd.as_raw_fd()).as_bytes(),
-                path,
-            ]
-            .concat()
+            crate::host_proc::path_only_bytes(
+                &[
+                    format!("self/fd/{}/", state.fs_context.cwd_fd.as_raw_fd()).as_bytes(),
+                    path,
+                ]
+                .concat(),
+                call,
+            )?
         };
-        Ok(Self {
-            _held: None,
-            path: CString::new(path).map_err(|_| negative_errno(libc::EINVAL))?,
-        })
+        Ok(Self { _held: None, path })
     }
 }
 
@@ -280,13 +263,13 @@ pub(super) fn mount(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 
         Ok(strings) => strings,
         Err(error) => return error,
     };
-    let target = match MountPath::of(state, &target) {
+    let target = match MountPath::of(state, &target, "mount") {
         Ok(target) => target,
         Err(error) => return error,
     };
     let source = match source {
         Some(source) if flags & (libc::MS_BIND | libc::MS_MOVE) != 0 => {
-            match MountPath::of(state, &source) {
+            match MountPath::of(state, &source, "mount") {
                 Ok(source) => Some(source),
                 Err(error) => return error,
             }
@@ -338,7 +321,7 @@ pub(super) fn umount2(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64
         Ok(None) => return negative_errno(libc::EFAULT),
         Err(error) => return error,
     };
-    let target = match MountPath::of(state, &target) {
+    let target = match MountPath::of(state, &target, "umount2") {
         Ok(target) => target,
         Err(error) => return error,
     };
@@ -348,6 +331,95 @@ pub(super) fn umount2(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64
     } else {
         io_error(std::io::Error::last_os_error())
     }
+}
+
+/// A directory's identity as `chroot_fs_refs` compares paths: the mount
+/// (`STATX_MNT_ID_UNIQUE`, never reused) and the inode on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DirectoryIdentity {
+    mount: u64,
+    device: (u32, u32),
+    inode: u64,
+}
+
+impl DirectoryIdentity {
+    fn of(fd: RawFd) -> Option<Self> {
+        const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+        // SAFETY: an all-zero statx is a valid output buffer.
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        // SAFETY: the path is NUL-terminated and stat is writable.
+        let result = unsafe {
+            libc::statx(
+                fd,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_INO | STATX_MNT_ID_UNIQUE,
+                &mut stat,
+            )
+        };
+        (result == 0).then_some(Self {
+            mount: stat.stx_mnt_id,
+            device: (stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+        })
+    }
+}
+
+/// One `pivot_root`'s move of the tasks of its namespace whose root or
+/// working directory was the old root, which each such task other than the
+/// caller makes at its next call (`follow_pivots`).
+struct PivotMove {
+    /// The mount namespace (`mount_namespace_of`) the pivot changed.
+    namespace: (u64, u64),
+    old_root: DirectoryIdentity,
+    /// An `O_PATH` handle on the new root.
+    new_root: std::fs::File,
+}
+
+/// Every `pivot_root` of the run, in order; [`PIVOT_COUNT`] is its length.
+static PIVOTS: std::sync::Mutex<Vec<PivotMove>> = std::sync::Mutex::new(Vec::new());
+static PIVOT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Moves this task's root and working-directory handles as each `pivot_root`
+/// of its namespace it has not yet followed moved them on Linux: to that
+/// pivot's new root, where they were its old root (`chroot_fs_refs`). Runs
+/// before each of the task's calls; costs one atomic load when no pivot is
+/// new.
+pub(super) fn follow_pivots(state: &mut LoadedStaticElf) {
+    let count = PIVOT_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    if state.fs_context.pivots_followed < count {
+        follow_pivots_from(state, count);
+    }
+}
+
+fn follow_pivots_from(state: &mut LoadedStaticElf, count: usize) {
+    let namespace = mount_namespace_of(c"thread-self");
+    let pivots = PIVOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for pivot in &pivots[state.fs_context.pivots_followed..count] {
+        if Some(pivot.namespace) != namespace {
+            continue;
+        }
+        let duplicate = || pivot.new_root.try_clone().ok();
+        if DirectoryIdentity::of(state.fs_context.cwd_fd.as_raw_fd()) == Some(pivot.old_root)
+            && let Some(directory) = duplicate()
+        {
+            let _ = set_cwd(state, directory);
+        }
+        if state
+            .fs_context
+            .root
+            .as_ref()
+            .is_some_and(|root| DirectoryIdentity::of(root.dir.as_raw_fd()) == Some(pivot.old_root))
+            && let Some(directory) = duplicate()
+        {
+            state.fs_context.root = Some(std::sync::Arc::new(crate::elf::GuestRoot {
+                dir: directory,
+            }));
+        }
+    }
+    state.fs_context.pivots_followed = count;
 }
 
 /// `pivot_root(new_root, put_old)` in this task's mount namespace, on its
@@ -385,17 +457,45 @@ pub(super) fn pivot_root(
         let put_old =
             optional_string(memory, args[1])?.ok_or_else(|| negative_errno(libc::EFAULT))?;
         Ok::<_, i64>((
-            MountPath::of(state, &new_root)?,
-            MountPath::of(state, &put_old)?,
+            MountPath::of(state, &new_root, "pivot_root")?,
+            MountPath::of(state, &put_old, "pivot_root")?,
         ))
     })();
     let (new_root, put_old) = match paths {
         Ok(paths) => paths,
         Err(error) => return error,
     };
-    // Whether the task's working directory is the old root, which the
-    // kernel moves for its host thread but not for this handle.
-    let cwd_was_root = same_directory(state.fs_context.cwd_fd.as_raw_fd(), c"/");
+    // The old root, which the kernel moves for host threads but not for
+    // this provider's handles: the tasks of the namespace follow the move
+    // at their next calls (`follow_pivots`), this one now.
+    let open_root = || {
+        // SAFETY: the path is NUL-terminated and the flags are a valid
+        // O_PATH set.
+        let fd = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        // SAFETY: open returned a new owned descriptor.
+        (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
+    };
+    let (Some(old_root), Some(namespace)) = (
+        open_root().and_then(|root| DirectoryIdentity::of(root.as_raw_fd())),
+        mount_namespace_of(c"thread-self"),
+    ) else {
+        return end_run_for_descriptors(
+            "pivot_root: no descriptor left to identify the old root and the namespace".to_owned(),
+        );
+    };
+    let mut pivots = PIVOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A reservation first: once the kernel has pivoted, recording the move
+    // must not fail.
+    if pivots.try_reserve(1).is_err() {
+        return negative_errno(libc::ENOMEM);
+    }
     // SAFETY: both paths are NUL-terminated and live for the call.
     let result = unsafe {
         libc::syscall(
@@ -407,43 +507,27 @@ pub(super) fn pivot_root(
     if result != 0 {
         return io_error(std::io::Error::last_os_error());
     }
-    if cwd_was_root {
-        // SAFETY: the path is NUL-terminated and the flags are a valid
-        // O_PATH set.
-        let fd = unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: open returned a new owned descriptor.
-            state.fs_context.cwd_fd = unsafe { std::fs::File::from_raw_fd(fd) };
+    match open_root() {
+        Some(new_root) => pivots.push(PivotMove {
+            namespace,
+            old_root,
+            new_root,
+        }),
+        // No handle on the new root: the other tasks' handles that were the
+        // old root cannot move, and their next lookups would differ from
+        // Linux's. The run stops by name instead.
+        None => {
+            return end_run_for_descriptors(
+                "pivot_root: no descriptor left for a handle on the new root, which the \
+                 namespace's other tasks move to"
+                    .to_owned(),
+            );
         }
     }
+    PIVOT_COUNT.store(pivots.len(), std::sync::atomic::Ordering::Release);
+    drop(pivots);
+    follow_pivots(state);
     0
-}
-
-/// Whether descriptor `fd` and the host path `path`, looked up from this
-/// host thread's root, name the same directory on the same mount.
-fn same_directory(fd: RawFd, path: &std::ffi::CStr) -> bool {
-    let identity = |stat: &libc::statx| {
-        (
-            stat.stx_mnt_id,
-            stat.stx_ino,
-            stat.stx_dev_major,
-            stat.stx_dev_minor,
-        )
-    };
-    // SAFETY: all-zero statx buffers are valid outputs.
-    let mut by_fd: libc::statx = unsafe { std::mem::zeroed() };
-    let mut by_path: libc::statx = unsafe { std::mem::zeroed() };
-    let mask = libc::STATX_INO | libc::STATX_MNT_ID;
-    // SAFETY: the paths are NUL-terminated and the buffers writable.
-    let fd_ok =
-        unsafe { libc::statx(fd, c"".as_ptr(), libc::AT_EMPTY_PATH, mask, &mut by_fd) } == 0;
-    let path_ok = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, mask, &mut by_path) } == 0;
-    fd_ok && path_ok && identity(&by_fd) == identity(&by_path)
 }
 
 /// The guest's `struct mnt_id_req` at `address`, as its own size field

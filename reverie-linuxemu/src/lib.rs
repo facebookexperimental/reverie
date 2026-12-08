@@ -50,6 +50,7 @@ pub mod credentials;
 pub mod elf;
 pub mod executor;
 pub mod extension;
+pub(crate) mod host_proc;
 pub mod native_exit_broker;
 pub(crate) mod proc_mechanics;
 pub mod provider;

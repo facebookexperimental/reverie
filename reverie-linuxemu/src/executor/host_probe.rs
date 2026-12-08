@@ -137,7 +137,7 @@ pub(crate) fn probe(
         // The file could not be mapped at the window.
         return None;
     }
-    let smaps = std::fs::File::open("/proc/self/smaps").ok()?;
+    let smaps = crate::host_proc::open("self/smaps", libc::O_RDONLY).ok()?;
     let block = probed_block(std::io::BufReader::new(smaps), held.window, held.window_end);
     drop(held);
     block
@@ -303,7 +303,7 @@ pub(crate) fn thp_eligible(
 fn lowest_address() -> Option<u64> {
     static LOWEST: OnceLock<Option<u64>> = OnceLock::new();
     *LOWEST.get_or_init(|| {
-        let minimum: u64 = std::fs::read_to_string("/proc/sys/vm/mmap_min_addr")
+        let minimum: u64 = crate::host_proc::read_to_string("sys/vm/mmap_min_addr")
             .ok()?
             .trim()
             .parse()

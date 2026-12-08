@@ -242,7 +242,7 @@ fn file_name(fd: libc::c_int) -> Option<Vec<u8>> {
     if FILE_NAME_FAILS_TEST_HOOK.with(std::cell::Cell::get) {
         return None;
     }
-    let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    let path = crate::host_proc::read_link(&format!("self/fd/{fd}")).ok()?;
     let mut name = Vec::new();
     for byte in path.as_os_str().as_bytes() {
         if *byte == b'\n' {

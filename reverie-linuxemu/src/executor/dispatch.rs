@@ -155,6 +155,9 @@ pub(super) fn execute_basic_syscall_with_read_context(
         reverie::SignalTaskIdentity,
     )>,
 ) -> SyscallAction {
+    // A pivot_root of another task of this namespace may have moved this
+    // task's root or working directory on Linux.
+    mount_ns::follow_pivots(state);
     let action = execute_basic_syscall_dispatch(
         memory,
         state,
@@ -1155,6 +1158,9 @@ impl ElfExecutor {
         // executes without reading it (the unsubscribed direct path) must not
         // leave it for the next caller's injection to report.
         self.unsupported_refusal = None;
+        // Process actions (an exec's lookup among them) run before the basic
+        // dispatch, which follows pivots too.
+        mount_ns::follow_pivots(&mut self.state);
         self.state.signal_refusal = None;
         self.state.pidfd_refusal = None;
         take_receive_refused_for_descriptors();

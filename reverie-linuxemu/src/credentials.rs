@@ -113,7 +113,7 @@ impl LauncherCredentials {
 pub fn last_capability() -> u64 {
     static LAST: OnceLock<u64> = OnceLock::new();
     *LAST.get_or_init(|| {
-        std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        crate::host_proc::read_to_string("sys/kernel/cap_last_cap")
             .ok()
             .and_then(|text| text.trim().parse::<u64>().ok())
             .filter(|last| *last < 64)
@@ -234,7 +234,7 @@ pub const UNIMPLEMENTED_LAUNCHER_PERSONALITY: u32 = PERSONALITY_EXECUTION_DOMAIN
 /// The umask from /proc/self/status, which reads it without the set and
 /// restore that umask(2) needs.
 fn read_umask() -> std::io::Result<libc::mode_t> {
-    let status = std::fs::read_to_string("/proc/self/status")?;
+    let status = crate::host_proc::read_to_string("self/status")?;
     status
         .lines()
         .find_map(|line| line.strip_prefix("Umask:"))

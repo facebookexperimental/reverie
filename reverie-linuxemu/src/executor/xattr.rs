@@ -128,9 +128,15 @@ impl XattrTarget {
         let result = match self {
             XattrTarget::Fd(fd) => on_fd(*fd),
             XattrTarget::Path(file) => {
-                let link = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                    .expect("descriptor path has no NUL");
-                on_path(&link)
+                // The path forms take only a path, so the link must be below
+                // this thread's root (`crate::host_proc::path_only`).
+                match crate::host_proc::path_only(
+                    &format!("self/fd/{}", file.as_raw_fd()),
+                    "an extended-attribute call by path",
+                ) {
+                    Ok(link) => on_path(&link),
+                    Err(error) => return error,
+                }
             }
             _ => unreachable!("only a host target is called"),
         };

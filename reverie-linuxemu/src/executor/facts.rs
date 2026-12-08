@@ -214,7 +214,7 @@ fn supervisor_output(host: RawFd) -> bool {
 /// is longer than [`FDINFO_LIMIT`]. Only the procfs file is opened and
 /// closed.
 fn read_own_fdinfo(host: RawFd) -> std::io::Result<Option<Vec<u8>>> {
-    let source = std::fs::File::open(format!("/proc/self/fdinfo/{host}"))?;
+    let source = crate::host_proc::open(&format!("self/fdinfo/{host}"), libc::O_RDONLY)?;
     let mut text = Vec::new();
     std::io::Read::read_to_end(
         &mut std::io::Read::take(source, FDINFO_LIMIT + 1),

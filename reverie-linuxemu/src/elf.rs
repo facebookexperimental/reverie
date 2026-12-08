@@ -1128,6 +1128,11 @@ pub struct FsContext {
     /// `None` for the root this executor runs with. Fork and clone copy it
     /// and exec keeps it, as Linux copies and keeps `fs_struct`.
     pub root: Option<std::sync::Arc<GuestRoot>>,
+    /// How many of this process's `pivot_root` moves the task has followed
+    /// (Linux moves every task's root and working directory at the
+    /// pivot; this provider moves another task's handles at its next call,
+    /// before it can observe them). Fork and exec keep it, with the handles.
+    pub pivots_followed: usize,
 }
 
 /// A directory a task made its root with `chroot(2)`: an `O_PATH` handle on
@@ -1575,6 +1580,7 @@ impl LoadedStaticElf {
                 cwd_fd: cwd_fd.into_file(),
                 umask: self.fs_context.umask,
                 root: self.fs_context.root.clone(),
+                pivots_followed: self.fs_context.pivots_followed,
             },
             files: private_copy_gate.bind(
                 files
@@ -1845,6 +1851,7 @@ impl LoadedStaticElf {
         self.fs_context.umask = previous.fs_context.umask;
         // An exec keeps the task's root (fs_struct survives execve).
         self.fs_context.root = previous.fs_context.root;
+        self.fs_context.pivots_followed = previous.fs_context.pivots_followed;
         self.linux_personality = previous.linux_personality;
         self.ids_per_task = previous.ids_per_task;
         self.host_metadata_timestamps = previous.host_metadata_timestamps;
@@ -2112,8 +2119,8 @@ pub fn load_static_elf_file_with_execfn(
     // by; `argv[0]` may be anything (`exec -a`).
     let invoked_path = match execfn {
         Some(_) => None,
-        None => Some(std::fs::read_link(format!(
-            "/proc/self/fd/{}",
+        None => Some(crate::host_proc::read_link(&format!(
+            "self/fd/{}",
             file.as_raw_fd()
         ))?),
     };
@@ -2253,7 +2260,7 @@ fn load_executable(
         let script_path = if let Some(name) = script_name {
             PathBuf::from(name)
         } else if let Some(file) = executable_file.as_ref() {
-            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+            crate::host_proc::read_link(&format!("self/fd/{}", file.as_raw_fd()))?
         } else {
             resolve_executable_path(argv0, envp, cwd.path())?
         };
@@ -2582,7 +2589,7 @@ fn load_executable(
     };
 
     let executable_path = if let Some(file) = executable_file.as_ref() {
-        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+        crate::host_proc::read_link(&format!("self/fd/{}", file.as_raw_fd()))?
     } else if let CwdSource::HostPath(path) = cwd {
         resolve_executable_path(argv0, envp, path).unwrap_or_else(|_| PathBuf::from(argv0))
     } else {
@@ -2643,6 +2650,7 @@ fn load_executable(
             // An exec's image takes the execing task's root when it commits
             // (`inherit_process_state_locked`).
             root: None,
+            pivots_followed: 0,
         },
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
