@@ -743,8 +743,33 @@ mod tests {
         fn startup_failed(&self) {}
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn guarded_ordinary_child_captures_distinct_stdout_and_stderr() {
+    /// Runs the test `name`'s `body` on a current-thread runtime in a fresh
+    /// process. The bounded `wait_with_output` reads both pipes to EOF, which
+    /// needs the shell's copies of their writers to be the last ones; in the
+    /// shared libtest process another test's fork can hold a copy. (Not a
+    /// fork: tokio and tracing keep process-wide state.)
+    fn in_exec_child_runtime<F: std::future::Future<Output = ()>>(
+        name: &str,
+        body: impl FnOnce() -> F,
+    ) {
+        crate::guest::protect::tests::in_exec_child(name, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(body());
+        });
+    }
+
+    #[test]
+    fn guarded_ordinary_child_captures_distinct_stdout_and_stderr() {
+        in_exec_child_runtime(
+            "launcher::native::tests::guarded_ordinary_child_captures_distinct_stdout_and_stderr",
+            captures_distinct_stdout_and_stderr,
+        );
+    }
+
+    async fn captures_distinct_stdout_and_stderr() {
         // A real ordinary child tests this guard's borrowed wait/read ownership.
         // It does not install a native frontend or exercise native exec proof.
         let mut command = Command::new("/bin/sh");
@@ -866,8 +891,15 @@ mod tests {
         command.spawn().unwrap()
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn guarded_ordinary_child_preserves_nonzero_exit_and_diagnostic() {
+    #[test]
+    fn guarded_ordinary_child_preserves_nonzero_exit_and_diagnostic() {
+        in_exec_child_runtime(
+            "launcher::native::tests::guarded_ordinary_child_preserves_nonzero_exit_and_diagnostic",
+            preserves_nonzero_exit_and_diagnostic,
+        );
+    }
+
+    async fn preserves_nonzero_exit_and_diagnostic() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf known-exit >&2; exit 73"]);
         command

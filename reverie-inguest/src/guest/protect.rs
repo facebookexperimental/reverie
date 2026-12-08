@@ -1943,15 +1943,37 @@ pub(crate) mod tests {
     /// Runs `body` in a forked child and requires it to finish without
     /// panicking. The registry and the descriptor table are process-wide, so a
     /// test that records a descriptor or changes the limit does it in a child,
-    /// where it cannot reach a test running beside it. The child's SIGALRM ends
-    /// it after 60 seconds, so a child stuck on a lock another test thread held
-    /// at the fork fails the test instead of hanging it.
+    /// where it cannot reach a test running beside it. The same holds for a
+    /// test that asserts on the table: a number being closed, or a peer seeing
+    /// its last close. Beside it, another test's fork or spawn copies the
+    /// table and its syscalls can name any number, but in the child only
+    /// `body` runs, so the descriptors it opens are its alone. The fork copies
+    /// every other thread's locks as they stand, so `body` must use plain
+    /// syscalls and std only; a body on tokio, tracing or another library
+    /// with process-wide state runs in `in_exec_child` instead. The child's
+    /// SIGALRM ends it after 60 seconds, so a child stuck on a lock another
+    /// test thread held at the fork fails the test instead of hanging it. A
+    /// panic's message goes to stderr: the harness's output capture stays in
+    /// the child.
     pub(crate) fn in_child(body: impl FnOnce()) {
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
             unsafe { libc::alarm(60) };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+            if let Err(payload) = &result {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("(payload is not a string)");
+                let line = format!(
+                    "in_child: {} panicked: {message}\n",
+                    std::thread::current().name().unwrap_or("(unnamed)")
+                );
+                // Best effort: the exit status below fails the test either way.
+                let _ = unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+            }
             unsafe { libc::_exit(if result.is_ok() { 0 } else { 125 }) };
         }
         let mut status = 0;
@@ -1962,9 +1984,95 @@ pub(crate) mod tests {
         );
     }
 
-    /// [`in_child`] with the child's soft `RLIMIT_NOFILE` set to `soft`.
+    /// Runs `body` as the only test of a fresh process: this test binary,
+    /// executed again to run the test named `name` (its full libtest path) on
+    /// one thread. This gives the same private descriptor table as
+    /// [`in_child`], for a body whose libraries keep process-wide state that a
+    /// fork would copy mid-use. In the parent, this requires the child to
+    /// pass that test within 60 seconds; in the child, it runs `body`. Its
+    /// callers all need `coordinator-rpc`, so it is gated with them.
+    #[cfg(feature = "coordinator-rpc")]
+    pub(crate) fn in_exec_child(name: &str, body: impl FnOnce()) {
+        const CHILD: &str = "REVERIE_INGUEST_EXEC_CHILD_TEST";
+        if std::env::var(CHILD).ok().as_deref() == Some(name) {
+            body();
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD, name)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                panic!("{name} in a fresh process exceeded 60 seconds: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{name} in a fresh process: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == format!("test {name} ... ok")),
+            "{name} did not run in the fresh process: {stdout}"
+        );
+    }
+
+    /// Closes every descriptor this child inherited above stderr. A body that
+    /// asserts on chosen numbers (closed ones, or where a placement lands
+    /// below the limit) then sees only the descriptors it opens: the fork
+    /// copied the descriptors other tests held at that moment, onto any
+    /// numbers. Only a freshly forked child calls this. Nothing it
+    /// inherited records one of those descriptors, because the tests that
+    /// record descriptors do so in children.
+    pub(crate) fn close_inherited_descriptors() {
+        close_inherited_descriptors_except(&[]);
+    }
+
+    /// [`close_inherited_descriptors`], keeping the numbers in `own`: the
+    /// descriptors the test itself opened before the fork and hands to the
+    /// child.
+    pub(crate) fn close_inherited_descriptors_except(own: &[libc::c_int]) {
+        let mut own = own.to_vec();
+        own.sort_unstable();
+        let mut first = 3_u64;
+        for fd in own {
+            let fd = u64::try_from(fd).expect("a kept descriptor number");
+            assert!(fd >= 3, "kept descriptor {fd} is a standard stream");
+            if fd > first {
+                close_numbers(first, fd - 1);
+            }
+            first = first.max(fd + 1);
+        }
+        close_numbers(first, u64::from(u32::MAX));
+    }
+
+    fn close_numbers(first: u64, last: u64) {
+        let closed = unsafe { raw_syscall6(libc::SYS_close_range, [first, last, 0, 0, 0, 0]) };
+        assert_eq!(
+            closed, 0,
+            "close_range({first}, {last}) of inherited descriptors"
+        );
+    }
+
+    /// [`in_child`] with the child's soft `RLIMIT_NOFILE` set to `soft`, in
+    /// a table holding only the child's own descriptors
+    /// ([`close_inherited_descriptors`]).
     pub(crate) fn in_child_with_soft_nofile(soft: libc::rlim_t, body: impl FnOnce()) {
         in_child(|| {
+            close_inherited_descriptors();
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,

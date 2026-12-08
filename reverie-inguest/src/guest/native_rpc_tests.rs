@@ -72,8 +72,18 @@ fn native_rpc_real_socket_keeps_context_config_short_io_and_primary_fd_protected
     fixture::close_test_primary(&owner, &second);
 }
 
+/// Asserts that the independent connection's number is closed, so it runs in a
+/// fresh process: in the shared libtest process another test can reopen the
+/// number between the close and the check. (Not a fork: the server runs tokio.)
 #[test]
 fn native_capture_release_is_once_non_io_and_unusable_primary_stays_reserved() {
+    crate::guest::protect::tests::in_exec_child(
+        "guest::native_rpc::tests::native_capture_release_is_once_non_io_and_unusable_primary_stays_reserved",
+        capture_release_is_once_non_io_and_unusable_primary_stays_reserved,
+    );
+}
+
+fn capture_release_is_once_non_io_and_unusable_primary_stays_reserved() {
     let server = Server::new();
     let owner = owner(&server);
     let callback = Callback::new(1);

@@ -91,9 +91,21 @@ fn prepared_stdio_keeps_streams_distinct_at_the_original_exec_stop() {
     assert!(stop.cancel().unwrap().confirmed);
 }
 
+/// The POLLHUP that `complete_bytes` requires within a second needs the
+/// child's copies of the writers to be the last ones; in the shared libtest
+/// process any other test's fork can hold a copy, so the observing tests run
+/// in a fresh process (not a fork: the exec-stop owner keeps process-wide
+/// state). They still take the guard, as before.
 #[test]
 fn prepared_stdio_returns_real_input_output_and_status() {
     let _guard = forked_child_test_guard();
+    crate::guest::protect::tests::in_exec_child(
+        "launcher::exec_stop::stdio_tests::prepared_stdio_returns_real_input_output_and_status",
+        stdio_returns_real_input_output_and_status,
+    );
+}
+
+fn stdio_returns_real_input_output_and_status() {
     let mut stop = ExecStop::spawn(
         request(
             "/bin/sh",
@@ -128,6 +140,13 @@ fn prepared_stdio_returns_real_input_output_and_status() {
 #[test]
 fn prepared_stdio_eof_does_not_wait_for_the_retained_request() {
     let _guard = forked_child_test_guard();
+    crate::guest::protect::tests::in_exec_child(
+        "launcher::exec_stop::stdio_tests::prepared_stdio_eof_does_not_wait_for_the_retained_request",
+        stdio_eof_does_not_wait_for_the_retained_request,
+    );
+}
+
+fn stdio_eof_does_not_wait_for_the_retained_request() {
     let mut stop = ExecStop::spawn(
         request("/bin/true", &["stdio-retained-request"]),
         CleanupReceipt::default(),
@@ -147,6 +166,13 @@ fn prepared_stdio_eof_does_not_wait_for_the_retained_request() {
 #[test]
 fn prepared_stdio_failed_exec_preserves_parent_endpoints_without_writers() {
     let _guard = forked_child_test_guard();
+    crate::guest::protect::tests::in_exec_child(
+        "launcher::exec_stop::stdio_tests::prepared_stdio_failed_exec_preserves_parent_endpoints_without_writers",
+        stdio_failed_exec_preserves_parent_endpoints_without_writers,
+    );
+}
+
+fn stdio_failed_exec_preserves_parent_endpoints_without_writers() {
     let mut failure = match ExecStop::spawn(
         request("/__reverie_missing_stdio_exec__", &["stdio-missing"]),
         CleanupReceipt::default(),

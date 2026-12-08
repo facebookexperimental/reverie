@@ -122,8 +122,17 @@ fn coordinator() -> (CoordinatorRpc<Remote>, std::thread::JoinHandle<()>) {
     (rpc, server)
 }
 
+/// Each coordinator's server thread requires EOF after `drop(host)`, which
+/// needs that close to be the client's last one: in the shared libtest process
+/// another test's fork can hold a copy, so this runs in a forked child.
 #[test]
 fn retained_configuration_is_shared_by_rpc_host_and_fork_constructor() {
+    crate::guest::protect::tests::in_child(
+        configuration_is_shared_by_rpc_host_and_fork_constructor,
+    );
+}
+
+fn configuration_is_shared_by_rpc_host_and_fork_constructor() {
     // These are distinct modeled application process/thread identities. The
     // live coordinator connection is stamped with this test's actual TID.
     let pid = Pid::from_raw(31);
@@ -245,76 +254,81 @@ fn retained_configuration_preflight_failure_never_constructs_the_tool() {
     use crate::stats::GuestStatsHooks;
     const TEST: &str = "guest::host::tool_configuration_tests::retained_configuration_preflight_failure_never_constructs_the_tool";
     let Some(phase) = std::env::var_os(PREFLIGHT_CHILD) else {
-        for phase in ["before-selection", "after-selection", "instruction-denied"] {
-            let (mut witness, child_witness) = UnixStream::pair().unwrap();
-            witness
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-                .env(PREFLIGHT_CHILD, phase)
-                .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
-                    child_witness,
-                )))
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                if child.try_wait().unwrap().is_some() {
-                    break;
+        // The witness EOF below needs the subprocess's copy of its end to be
+        // the last one; in the shared libtest process another test's fork can
+        // hold a copy, so this side runs in a forked child.
+        crate::guest::protect::tests::in_child(|| {
+            for phase in ["before-selection", "after-selection", "instruction-denied"] {
+                let (mut witness, child_witness) = UnixStream::pair().unwrap();
+                witness
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                    .env(PREFLIGHT_CHILD, phase)
+                    .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                        child_witness,
+                    )))
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if child.try_wait().unwrap().is_some() {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("preflight control exceeded ten seconds");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                if std::time::Instant::now() >= deadline {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!("preflight control exceeded ten seconds");
+                let socket_directory =
+                    std::env::temp_dir().join(format!("reverie-config-preflight-{}", child.id()));
+                let output = child.wait_with_output().unwrap();
+                if socket_directory.exists() {
+                    std::fs::remove_file(socket_directory.join("socket")).unwrap();
+                    std::fs::remove_dir(socket_directory).unwrap();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            let socket_directory =
-                std::env::temp_dir().join(format!("reverie-config-preflight-{}", child.id()));
-            let output = child.wait_with_output().unwrap();
-            if socket_directory.exists() {
-                std::fs::remove_file(socket_directory.join("socket")).unwrap();
-                std::fs::remove_dir(socket_directory).unwrap();
-            }
-            let mut events = Vec::new();
-            witness.read_to_end(&mut events).unwrap();
-            let expected: &[u8] = match phase {
-                "before-selection" => b"",
-                // Denial returns by name and the child survives to witness
-                // it; swallowed by gate publication it would die at 127
-                // with no witness byte.
-                "instruction-denied" => b"D",
-                _ => b"S",
-            };
-            assert_eq!(
-                events,
-                expected,
-                "selection/constructor witness for {phase}, child status {:?}",
-                output.status.code()
-            );
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            let summaries: Vec<_> = stdout
-                .lines()
-                .filter(|line| line.starts_with("test result: "))
-                .collect();
-            if cfg!(feature = "fixed-syscall-gates") && phase == "after-selection" {
-                assert_eq!(output.status.code(), Some(127));
-                assert!(
-                    summaries.is_empty(),
-                    "failed install must not return: {stdout}"
+                let mut events = Vec::new();
+                witness.read_to_end(&mut events).unwrap();
+                let expected: &[u8] = match phase {
+                    "before-selection" => b"",
+                    // Denial returns by name and the child survives to witness
+                    // it; swallowed by gate publication it would die at 127
+                    // with no witness byte.
+                    "instruction-denied" => b"D",
+                    _ => b"S",
+                };
+                assert_eq!(
+                    events,
+                    expected,
+                    "selection/constructor witness for {phase}, child status {:?}",
+                    output.status.code()
                 );
-            } else {
-                assert!(output.status.success(), "child failed: {stdout}");
-                assert!(
-                    matches!(summaries.as_slice(), [summary] if summary.starts_with(
-                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
-                    )),
-                    "expected exactly one completed child test: {stdout}"
-                );
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let summaries: Vec<_> = stdout
+                    .lines()
+                    .filter(|line| line.starts_with("test result: "))
+                    .collect();
+                if cfg!(feature = "fixed-syscall-gates") && phase == "after-selection" {
+                    assert_eq!(output.status.code(), Some(127));
+                    assert!(
+                        summaries.is_empty(),
+                        "failed install must not return: {stdout}"
+                    );
+                } else {
+                    assert!(output.status.success(), "child failed: {stdout}");
+                    assert!(
+                        matches!(summaries.as_slice(), [summary] if summary.starts_with(
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                        )),
+                        "expected exactly one completed child test: {stdout}"
+                    );
+                }
             }
-        }
+        });
         return;
     };
     struct RefusingHost {
@@ -491,48 +505,53 @@ fn trap_host_installs_and_answers_a_trapped_syscall() {
     const TEST: &str =
         "guest::host::tool_configuration_tests::trap_host_installs_and_answers_a_trapped_syscall";
     if std::env::var_os(TRAP_HOST_CHILD).is_none() {
-        // A short literal socket path: sun_path is bounded, and the
-        // slot TMPDIR used for builds is far too long for it.
-        let path = std::path::PathBuf::from(format!("/tmp/rt-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let (mut witness, child_witness) = UnixStream::pair().unwrap();
-        witness
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-            .env(TRAP_HOST_CHILD, "1")
-            .env(TRAP_HOST_SOCKET, &path)
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
-                child_witness,
-            )))
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        let bytes = encode(&71_u64).unwrap();
-        server
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .unwrap();
-        server.write_all(&bytes).unwrap();
-        let mut events = Vec::new();
-        witness.read_to_end(&mut events).unwrap();
-        let output = child.wait_with_output().unwrap();
-        // The child exits through the gate after its second answer;
-        // only then may the coordinator connection close.
-        let mut sink = Vec::new();
-        let _ = server.read_to_end(&mut sink);
-        drop(server);
-        drop(listener);
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "child failed: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        assert_eq!(events, b"SNICC");
+        // The witness EOF below needs the subprocess's copy of its end to be
+        // the last one; in the shared libtest process another test's fork can
+        // hold a copy, so this side runs in a forked child.
+        crate::guest::protect::tests::in_child(|| {
+            // A short literal socket path: sun_path is bounded, and the
+            // slot TMPDIR used for builds is far too long for it.
+            let path = std::path::PathBuf::from(format!("/tmp/rt-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let (mut witness, child_witness) = UnixStream::pair().unwrap();
+            witness
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(TRAP_HOST_CHILD, "1")
+                .env(TRAP_HOST_SOCKET, &path)
+                .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                    child_witness,
+                )))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let bytes = encode(&71_u64).unwrap();
+            server
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            server.write_all(&bytes).unwrap();
+            let mut events = Vec::new();
+            witness.read_to_end(&mut events).unwrap();
+            let output = child.wait_with_output().unwrap();
+            // The child exits through the gate after its second answer;
+            // only then may the coordinator connection close.
+            let mut sink = Vec::new();
+            let _ = server.read_to_end(&mut sink);
+            drop(server);
+            drop(listener);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "child failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_eq!(events, b"SNICC");
+        });
         return;
     }
     let path = std::path::PathBuf::from(std::env::var_os(TRAP_HOST_SOCKET).unwrap());

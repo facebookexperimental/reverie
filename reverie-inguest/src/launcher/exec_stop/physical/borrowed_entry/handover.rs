@@ -802,8 +802,24 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn finite_wait_expires_but_live_wait_retains_same_driver_past_that_deadline() {
+    /// `cat` must see EOF within 2 s of `drop(held.stdin)`, which needs that
+    /// close to be the writer's last one; in the shared libtest process another
+    /// test's fork can hold a copy, so this runs in a fresh process. (Not a
+    /// fork: tokio keeps process-wide state.)
+    #[test]
+    fn finite_wait_expires_but_live_wait_retains_same_driver_past_that_deadline() {
+        const NAME: &str = "launcher::exec_stop::physical::borrowed_entry::handover::tests::\
+                            finite_wait_expires_but_live_wait_retains_same_driver_past_that_deadline";
+        crate::guest::protect::tests::in_exec_child(NAME, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(wait_expires_but_live_wait_retains_same_driver_past_that_deadline());
+        });
+    }
+
+    async fn wait_expires_but_live_wait_retains_same_driver_past_that_deadline() {
         use std::time::Duration;
         let (mut held, mut driver) = HeldChild::spawn();
         let generation = driver.as_ref().unwrap().generation().unwrap();

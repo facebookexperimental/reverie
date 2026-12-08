@@ -401,8 +401,18 @@ fn native_actual_entries_preserve_initialized_lifecycle_and_event_order() {
     fixture::close_test_primary(&rpc, &callback);
 }
 
+/// Asserts that the independent connection's number is closed, so it runs in a
+/// fresh process: in the shared libtest process another test can reopen the
+/// number between the close and the check. (Not a fork: the server runs tokio.)
 #[test]
 fn native_real_tool_rpc_allows_sibling_progress_while_primary_waits() {
+    crate::guest::protect::tests::in_exec_child(
+        "guest::host::native_entry_tests::native_real_tool_rpc_allows_sibling_progress_while_primary_waits",
+        real_tool_rpc_allows_sibling_progress_while_primary_waits,
+    );
+}
+
+fn real_tool_rpc_allows_sibling_progress_while_primary_waits() {
     let server = Server::new();
     let (host, _peer) = make_host();
     let rpc = NativeRpc::new(server.path.clone(), host.rpc.shared_config()).unwrap();

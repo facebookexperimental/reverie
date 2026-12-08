@@ -266,7 +266,19 @@ mod tests {
 
     // Actual framing/FD/fixed-gate tests. WireModel and its byte payloads are
     // protocol fixtures only, not an exec driver or native admission proof.
+    // The parent's `eof` needs the forked child's copy of `client` to be the
+    // last one, so the pair is made in a forked child of its own: in the shared
+    // libtest process another test's fork can copy it.
     fn fixture(
+        fixed: bool,
+        child: impl FnOnce(&CoordinatorRpc<WireModel>),
+        parent: impl FnOnce(&mut UnixStream),
+        expected: i32,
+    ) {
+        crate::guest::protect::tests::in_child(|| fixture_in_child(fixed, child, parent, expected));
+    }
+
+    fn fixture_in_child(
         fixed: bool,
         child: impl FnOnce(&CoordinatorRpc<WireModel>),
         parent: impl FnOnce(&mut UnixStream),
@@ -284,11 +296,28 @@ mod tests {
         // Unchanged BlockingRpcClient's real bincode config handshake.
         server.write_all(&8_u32.to_be_bytes()).unwrap();
         server.write_all(&73_u64.to_le_bytes()).unwrap();
+        // Another test may have installed a SIGCHLD handler in the libtest
+        // process. This child has one thread, so that handler would run here
+        // when the forked child exits, and the reads below are never restarted
+        // (they have SO_RCVTIMEO): `eof` would fail with EINTR. waitpid does
+        // not need the signal, so it stays blocked here and only here.
+        let mut sigchld: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::sigemptyset(&mut sigchld) }, 0);
+        assert_eq!(unsafe { libc::sigaddset(&mut sigchld, libc::SIGCHLD) }, 0);
+        assert_eq!(
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &sigchld, &mut previous) },
+            0
+        );
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
             drop(server);
             let status = if std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let restored = unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut())
+                };
+                assert_eq!(restored, 0, "restore the signal mask in the forked child");
                 if fixed {
                     unsafe { crate::trap::prepare_fixed_gates() }.unwrap();
                 }

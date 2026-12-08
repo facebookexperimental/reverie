@@ -1572,8 +1572,14 @@ mod tests {
         );
     }
 
+    /// The EOF below needs the peer's last close at `drop(peer)`, so this runs
+    /// in a forked child too (see the callback socket test below).
     #[test]
     fn ordinary_adapter_preserves_real_stream_partial_io_and_eof() {
+        crate::guest::protect::tests::in_child(adapter_preserves_real_stream_partial_io_and_eof);
+    }
+
+    fn adapter_preserves_real_stream_partial_io_and_eof() {
         let (client, mut peer) = UnixStream::pair().unwrap();
         let fd = client.as_raw_fd();
         let mut stream = GuestRpcStream::from(client);
@@ -1604,8 +1610,18 @@ mod tests {
         operation()
     }
 
+    /// The EPIPE below needs the peer's last close at `drop(peer)`, and libtest
+    /// runs the other tests as threads sharing this process's descriptor
+    /// table: a fork or spawn there copies the peer, and a syscall naming its
+    /// number holds the file, so the close is not the last one and the write
+    /// returns 0. The sockets therefore live in a forked child, whose table no
+    /// other test can copy or name.
     #[test]
     fn callback_socket_keeps_short_io_empty_calls_and_kernel_errors() {
+        crate::guest::protect::tests::in_child(socket_keeps_short_io_empty_calls_and_kernel_errors);
+    }
+
+    fn socket_keeps_short_io_empty_calls_and_kernel_errors() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let fd = socket.as_raw_fd();

@@ -556,10 +556,19 @@ mod tests {
     use crate::guest::event::SyscallEvent;
 
     fn isolated(expected: i32, work: impl FnOnce()) {
+        isolated_keeping(expected, &[], work);
+    }
+
+    /// Runs `work` in a forked child that keeps, of the descriptors it
+    /// inherited above stderr, only `own` (the test's, opened before the
+    /// fork). The bootstrap lease needs exact numbers free, and the fork
+    /// copies whatever the other libtest threads held, onto any numbers.
+    fn isolated_keeping(expected: i32, own: &[libc::c_int], work: impl FnOnce()) {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                crate::guest::protect::tests::close_inherited_descriptors_except(own);
                 unsafe { crate::trap::prepare_fixed_gates() }.unwrap();
                 work();
             }));
@@ -805,7 +814,8 @@ mod tests {
         }
         let (detlog, detlog_peer) = seqpacket();
         let (observer, observer_peer) = seqpacket();
-        isolated(0, move || {
+        let own = [detlog.as_raw_fd(), observer.as_raw_fd()];
+        isolated_keeping(0, &own, move || {
             let (bindings, _other_peers) = install_sockets(detlog, observer);
             let mut lease = unsafe { BootstrapFdLease::reserve() }.unwrap();
             lease.prepare_socket_inheritance(bindings).unwrap();
@@ -896,7 +906,7 @@ mod tests {
         for mutation in 0..5 {
             let (witness, witness_peer) = seqpacket();
             let witness_byte = 0xf0_u8 + mutation;
-            isolated(122, || {
+            isolated_keeping(122, &[witness.as_raw_fd()], || {
                 let (bindings, _peers) = socket_fixture();
                 let (replacement, _peer) = seqpacket();
                 let mut lease = inheritance_value_or_exit(unsafe { BootstrapFdLease::reserve() });
@@ -962,7 +972,7 @@ mod tests {
     #[test]
     fn native_socket_inheritance_abandonment_remains_terminal() {
         let (witness, witness_peer) = seqpacket();
-        isolated(122, || {
+        isolated_keeping(122, &[witness.as_raw_fd()], || {
             let (bindings, _peers) = socket_fixture();
             let mut lease = inheritance_value_or_exit(unsafe { BootstrapFdLease::reserve() });
             inheritance_value_or_exit(lease.prepare_socket_inheritance(bindings));
