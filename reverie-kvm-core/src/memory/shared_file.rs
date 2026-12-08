@@ -755,7 +755,7 @@ impl GuestMemory {
             let recorded = *self.mapping.sync_mmu.lock().unwrap();
             let supported = match recorded {
                 Some(supported) => Ok(supported),
-                None => Kvm::new().map(|kvm| kvm.check_extension(Cap::SyncMmu)),
+                None => crate::kvm_device::kvm().map(|kvm| kvm.check_extension(Cap::SyncMmu)),
             };
             if !matches!(supported, Ok(true)) {
                 drop(reservation);
