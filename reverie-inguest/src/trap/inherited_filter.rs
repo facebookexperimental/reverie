@@ -29,9 +29,23 @@
 //! handler runs (kernel/signal.c `force_sig_info_to_task`), so it still ends
 //! by SIGSYS, unnamed.
 //!
-//! A terminal reason goes to standard error through a write that never waits
-//! for a reader ([`report_terminal_reason`]): a full pipe must not keep an
-//! ending process alive.
+//! Two more deaths stay unnamed:
+//! - An inherited filter that kills (`SECCOMP_RET_KILL_THREAD` or
+//!   `_KILL_PROCESS`) a syscall the runtime makes ends the process by SIGSYS
+//!   before any code of the process runs. Naming it needs the embedder to
+//!   learn the inherited filter count at installation and to name a later
+//!   SIGSYS death itself (design r2 section 2.1); that is not built.
+//! - The reporter guards installation only from its start
+//!   (`guest::tool_install`). A trap of a syscall that an embedder's
+//!   constructor makes before it calls the installer (Hermit's Detcore
+//!   constructor lists `/proc/self/fd` first) meets the process's own SIGSYS
+//!   action, by default death by SIGSYS, unnamed.
+//!
+//! A terminal reason goes out without the process ever waiting for a reader
+//! ([`report_terminal_reason`]): a full pipe must not keep an ending process
+//! alive. It goes to standard error, written by the file's kind, and, when
+//! standard error cannot take it, to the Tool output socket if the embedder
+//! reserved one.
 
 #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 use std::io;
@@ -109,7 +123,8 @@ pub(crate) enum TrapPhase {
 }
 
 /// Ends the process for `trap`, a syscall the runtime made that a filter the
-/// process inherited traps, after naming the call on standard error.
+/// process inherited traps, after naming the call
+/// ([`report_terminal_reason`]).
 ///
 /// # Safety
 /// Ends the process at once; no destructor runs. Signal context is fine.
@@ -133,10 +148,26 @@ pub(crate) unsafe fn refuse_trapped_runtime_call(trap: &SeccompTrap, phase: Trap
     }
 }
 
-/// Writes `message`, one terminal line, to standard error without waiting
-/// for a reader ([`write_without_waiting`]), after blocking every signal of
-/// the calling thread: a SIGPIPE from a reader that is gone must not end the
-/// process before its caller does.
+/// The longest terminal line [`report_terminal_reason`] writes, its newline
+/// included.
+const TERMINAL_LINE_BYTES: usize = 512;
+
+/// Reports `message`, one terminal line, without ever waiting for a reader,
+/// after blocking every signal of the calling thread (a SIGPIPE from a
+/// reader that is gone must not end the process before its caller does):
+/// - standard error gets the line, written by the file's kind
+///   ([`write_without_waiting`]). The runtime's other refusals and an
+///   embedder's own constructor refusals go there too.
+/// - When standard error did not take the whole line (a full pipe or
+///   socket, a closed or unwritable descriptor) and the embedder reserved a
+///   Tool output socket (`guest::protect::reserve_tool_output_fd`; Hermit
+///   reads its records from one under `--verify`), the same line goes there
+///   in one send that does not wait ([`send_without_waiting`]).
+///
+/// Nothing else can take the line without waiting, so with neither it is
+/// lost; the exit status still says that the process ended this way.
+///
+/// The line always ends in one newline ([`terminal_line`]).
 ///
 /// # Safety
 /// Blocks every signal for good: call it only on the way to ending the
@@ -155,46 +186,66 @@ pub unsafe fn report_terminal_reason(message: &[u8]) {
                 0,
             ],
         );
-        write_without_waiting(libc::STDERR_FILENO, message);
+    }
+    let (line, length) = terminal_line(message);
+    // SAFETY: descriptor writes only; the caller ends the process.
+    unsafe {
+        report_line(
+            libc::STDERR_FILENO,
+            crate::guest::protect::tool_output_fd(),
+            &line[..length],
+        )
+    };
+}
+
+/// `message` as one terminal line and its length: as it is when it ends in
+/// a newline and fits, otherwise cut to `TERMINAL_LINE_BYTES - 1` bytes and
+/// given a newline. A reason that filled its [`StackLine`] has lost its own,
+/// and whatever the process's reader prints next must start a line of its
+/// own.
+fn terminal_line(message: &[u8]) -> ([u8; TERMINAL_LINE_BYTES], usize) {
+    let body = message.strip_suffix(b"\n").unwrap_or(message);
+    let body = &body[..body.len().min(TERMINAL_LINE_BYTES - 1)];
+    let mut line = [0_u8; TERMINAL_LINE_BYTES];
+    line[..body.len()].copy_from_slice(body);
+    line[body.len()] = b'\n';
+    (line, body.len() + 1)
+}
+
+/// Writes `line` to `stderr` without waiting ([`write_without_waiting`]) and,
+/// when that did not take the whole line, sends it on `tool_output`, if there
+/// is one, without waiting ([`send_without_waiting`]).
+///
+/// # Safety
+/// As [`write_without_waiting`], for both descriptors.
+unsafe fn report_line(stderr: libc::c_int, tool_output: Option<libc::c_int>, line: &[u8]) {
+    let delivered = unsafe { write_without_waiting(stderr, line) };
+    if !delivered && let Some(socket) = tool_output {
+        unsafe { send_without_waiting(socket, line) };
     }
 }
 
-/// One write of `bytes` to `fd` that cannot wait for a reader. First
-/// `pwritev2(RWF_NOWAIT)` at the current position (pipes, sockets,
-/// `/dev/null` and files on file systems that support it; a full pipe
-/// answers EAGAIN and is left unwritten). Where the file takes no
-/// non-waiting write (EOPNOTSUPP: a terminal, a named FIFO, an ext4 file): a
-/// regular file gets a plain write, which waits for no reader, and a
-/// terminal or FIFO a write through a non-blocking description of its own,
-/// `/proc/self/fd/N` opened `O_NONBLOCK`, which leaves the guest's
-/// description as it is. Nothing else is written; a short write is not
-/// resumed.
+/// One write of `bytes` to `fd` that cannot wait for a reader, chosen by
+/// the file's kind (`fstat` first), and whether it wrote all of `bytes`:
+/// - a regular file or block device: one plain `write`, which waits for
+///   storage, never for a reader. Not the non-waiting form: btrfs answers
+///   `RWF_NOWAIT` on a copy-on-write file with EAGAIN (fs/btrfs/file.c
+///   `btrfs_write_check`), which would lose the line where no reader exists.
+/// - a socket: one send that does not wait ([`send_without_waiting`]).
+/// - a pipe, FIFO or character device (a terminal, `/dev/null`): one
+///   `pwritev2(RWF_NOWAIT)` at the current position; a full pipe answers
+///   EAGAIN and is left unwritten. Where the file takes no non-waiting write
+///   (EOPNOTSUPP: a terminal, a named FIFO), one write through a
+///   non-blocking description of its own, `/proc/self/fd/N` opened
+///   `O_NONBLOCK`, which leaves the guest's description as it is.
+/// - anything else (a closed number, a directory, an `O_PATH` descriptor):
+///   nothing.
+///
+/// A short write is not resumed.
 ///
 /// # Safety
 /// `fd` is any descriptor number; the calls go through the trusted gate.
-pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) {
-    let vector = libc::iovec {
-        iov_base: bytes.as_ptr() as *mut libc::c_void,
-        iov_len: bytes.len(),
-    };
-    // The offset -1 writes at the current position, as write(2) does
-    // (fs/read_write.c pwritev2 with pos -1).
-    let written = unsafe {
-        raw_syscall6(
-            libc::SYS_pwritev2,
-            [
-                fd as u64,
-                (&raw const vector) as u64,
-                1,
-                u64::MAX,
-                0,
-                libc::RWF_NOWAIT as u64,
-            ],
-        )
-    };
-    if written != -i64::from(libc::EOPNOTSUPP) {
-        return;
-    }
+pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) -> bool {
     let mut status = core::mem::MaybeUninit::<libc::stat>::zeroed();
     if unsafe {
         raw_syscall6(
@@ -203,12 +254,12 @@ pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) {
         )
     } != 0
     {
-        return;
+        return false;
     }
     // SAFETY: fstat filled the whole structure.
     let kind = unsafe { status.assume_init() }.st_mode & libc::S_IFMT;
-    if kind == libc::S_IFREG {
-        unsafe {
+    let written = match kind {
+        libc::S_IFREG | libc::S_IFBLK => unsafe {
             raw_syscall6(
                 libc::SYS_write,
                 [
@@ -220,42 +271,105 @@ pub(crate) unsafe fn write_without_waiting(fd: libc::c_int, bytes: &[u8]) {
                     0,
                 ],
             )
-        };
-    } else if kind == libc::S_IFCHR || kind == libc::S_IFIFO {
-        let mut path = StackLine::new();
-        path.push_bytes(b"/proc/self/fd/");
-        path.push_unsigned(fd as u64);
-        path.push_bytes(b"\0");
-        let own = unsafe {
-            raw_syscall6(
-                libc::SYS_openat,
-                [
-                    libc::AT_FDCWD as u64,
-                    path.as_bytes().as_ptr() as u64,
-                    (libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC) as u64,
-                    0,
-                    0,
-                    0,
-                ],
-            )
-        };
-        if own >= 0 {
-            unsafe {
+        },
+        libc::S_IFSOCK => return unsafe { send_without_waiting(fd, bytes) },
+        libc::S_IFIFO | libc::S_IFCHR => {
+            let vector = libc::iovec {
+                iov_base: bytes.as_ptr() as *mut libc::c_void,
+                iov_len: bytes.len(),
+            };
+            // The offset -1 writes at the current position, as write(2) does
+            // (fs/read_write.c pwritev2 with pos -1).
+            let written = unsafe {
                 raw_syscall6(
-                    libc::SYS_write,
+                    libc::SYS_pwritev2,
                     [
-                        own as u64,
-                        bytes.as_ptr() as u64,
-                        bytes.len() as u64,
+                        fd as u64,
+                        (&raw const vector) as u64,
+                        1,
+                        u64::MAX,
                         0,
-                        0,
-                        0,
+                        libc::RWF_NOWAIT as u64,
                     ],
-                );
-                raw_syscall6(libc::SYS_close, [own as u64, 0, 0, 0, 0, 0]);
+                )
+            };
+            if written == -i64::from(libc::EOPNOTSUPP) {
+                unsafe { write_through_own_description(fd, bytes) }
+            } else {
+                written
             }
         }
+        _ => return false,
+    };
+    written == bytes.len() as i64
+}
+
+/// One write of `bytes` to the pipe, FIFO or character device `fd` names,
+/// through a description of its own opened `O_NONBLOCK`
+/// (`/proc/self/fd/N`), so the guest's description keeps its flags. The
+/// write's result, or the open's error.
+///
+/// # Safety
+/// As [`write_without_waiting`].
+unsafe fn write_through_own_description(fd: libc::c_int, bytes: &[u8]) -> i64 {
+    let mut path = StackLine::new();
+    path.push_bytes(b"/proc/self/fd/");
+    path.push_unsigned(fd as u64);
+    path.push_bytes(b"\0");
+    let own = unsafe {
+        raw_syscall6(
+            libc::SYS_openat,
+            [
+                libc::AT_FDCWD as u64,
+                path.as_bytes().as_ptr() as u64,
+                (libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC) as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    if own < 0 {
+        return own;
     }
+    unsafe {
+        let written = raw_syscall6(
+            libc::SYS_write,
+            [
+                own as u64,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        );
+        raw_syscall6(libc::SYS_close, [own as u64, 0, 0, 0, 0, 0]);
+        written
+    }
+}
+
+/// One `sendto(MSG_DONTWAIT | MSG_NOSIGNAL)` of `bytes` on `socket`, and
+/// whether it sent all of them: a full socket answers EAGAIN, and one whose
+/// reader is gone EPIPE, without SIGPIPE.
+///
+/// # Safety
+/// As [`write_without_waiting`].
+pub(crate) unsafe fn send_without_waiting(socket: libc::c_int, bytes: &[u8]) -> bool {
+    let sent = unsafe {
+        raw_syscall6(
+            libc::SYS_sendto,
+            [
+                socket as u64,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    sent == bytes.len() as i64
 }
 
 /// The SIGSYS action the runtime holds while it installs, until its own
@@ -527,14 +641,27 @@ mod tests {
         }
     }
 
+    /// Removes a file a test made, when the test ends.
+    struct Unlink(std::path::PathBuf);
+
+    impl Drop for Unlink {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     /// On a pipe with room the line arrives whole; on a full pipe whose
-    /// writing end blocks, the write returns at once and leaves the pipe as
-    /// it was. In a forked child with an alarm of its own, so a write that
-    /// waited would end the child by SIGALRM instead of hanging the harness.
+    /// writing end blocks, the write returns at once, says it wrote nothing,
+    /// and leaves the pipe as it was. In a forked child with an alarm of its
+    /// own, so a write that waited would end the child by SIGALRM instead of
+    /// hanging the harness.
     #[test]
     fn a_full_blocking_pipe_does_not_hold_the_write() {
         let (reader, writer) = pipe(libc::O_CLOEXEC);
-        unsafe { write_without_waiting(writer.as_raw_fd(), b"reason\n") };
+        assert!(
+            unsafe { write_without_waiting(writer.as_raw_fd(), b"reason\n") },
+            "a pipe with room did not take the whole line"
+        );
         assert_eq!(read_all(&reader), b"reason\n");
 
         fill(&writer);
@@ -543,18 +670,120 @@ mod tests {
         if child == 0 {
             unsafe {
                 libc::alarm(20);
-                write_without_waiting(writer.as_raw_fd(), b"reason\n");
-                libc::_exit(0);
+                let wrote = write_without_waiting(writer.as_raw_fd(), b"reason\n");
+                libc::_exit(if wrote { 4 } else { 0 });
             }
         }
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "the write waited on a full pipe: {status:#x}"
+            "the write waited on a full pipe, or said it wrote to one: {status:#x}"
         );
         let held = read_all(&reader);
         assert!(!held.is_empty() && held.iter().all(|&byte| byte == b'x'));
+    }
+
+    /// A regular file gets the whole line through a plain write, whatever its
+    /// file system. The temporary directory on this project's hosts is btrfs,
+    /// which answers an `RWF_NOWAIT` write to a copy-on-write file with EAGAIN
+    /// (fs/btrfs/file.c `btrfs_write_check`): a non-waiting write would leave
+    /// the file empty.
+    #[test]
+    fn a_regular_file_gets_the_whole_line() {
+        let path = std::env::temp_dir().join(format!(
+            "reverie-inguest-terminal-file-{}",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let _unlink = Unlink(path.clone());
+        assert!(
+            unsafe { write_without_waiting(file.as_raw_fd(), b"reason\n") },
+            "a regular file did not take the whole line"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"reason\n");
+    }
+
+    /// What a Tool output socket holds, without waiting: its one queued
+    /// message, or nothing.
+    fn received(socket: &OwnedFd) -> Vec<u8> {
+        let mut message = [0_u8; TERMINAL_LINE_BYTES];
+        let count = unsafe {
+            libc::recv(
+                socket.as_raw_fd(),
+                message.as_mut_ptr().cast(),
+                message.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        message[..count.max(0) as usize].to_vec()
+    }
+
+    /// With standard error a full pipe, the line goes whole to the Tool
+    /// output socket, and the pipe is left as it was; with room on standard
+    /// error, the line goes there and the socket gets nothing. In this
+    /// process, on descriptors of the test's own, so that no fork can hold a
+    /// copy of another test's descriptors.
+    #[test]
+    fn a_full_standard_error_sends_the_line_to_the_tool_output_socket() {
+        let mut pair = [-1; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let (sender, receiver) =
+            unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+
+        let (reader, writer) = pipe(libc::O_CLOEXEC);
+        fill(&writer);
+        unsafe { report_line(writer.as_raw_fd(), Some(sender.as_raw_fd()), b"reason\n") };
+        assert_eq!(
+            received(&receiver),
+            b"reason\n",
+            "the Tool output socket did not get the line"
+        );
+        let held = read_all(&reader);
+        assert!(!held.is_empty() && held.iter().all(|&byte| byte == b'x'));
+
+        let (reader, writer) = pipe(libc::O_CLOEXEC);
+        unsafe { report_line(writer.as_raw_fd(), Some(sender.as_raw_fd()), b"reason\n") };
+        assert_eq!(read_all(&reader), b"reason\n");
+        assert_eq!(
+            received(&receiver),
+            b"",
+            "the line went to the socket although standard error took it"
+        );
+    }
+
+    /// A terminal line always ends in one newline: a reason that filled its
+    /// line (no newline left) is cut to one byte short of the bound and given
+    /// one, a reason without a newline gets one, and a line that has its
+    /// newline stays as it is.
+    #[test]
+    fn a_terminal_line_always_ends_in_one_newline() {
+        let mut cut = vec![b'r'; TERMINAL_LINE_BYTES - 1];
+        cut.push(b'\n');
+        for (message, expected) in [
+            (vec![b'r'; TERMINAL_LINE_BYTES], cut.clone()),
+            (vec![b'r'; TERMINAL_LINE_BYTES + 88], cut),
+            (b"reason".to_vec(), b"reason\n".to_vec()),
+            (b"reason\n".to_vec(), b"reason\n".to_vec()),
+        ] {
+            let (line, length) = terminal_line(&message);
+            assert_eq!(&line[..length], expected.as_slice(), "{message:?}");
+        }
     }
 
     /// A named FIFO takes no RWF_NOWAIT write (EOPNOTSUPP): the line goes
@@ -568,12 +797,6 @@ mod tests {
         ));
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        struct Unlink(std::path::PathBuf);
-        impl Drop for Unlink {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
         let _unlink = Unlink(path);
         let reader = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
         assert!(reader >= 0);
@@ -594,7 +817,10 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EOPNOTSUPP)
         );
-        unsafe { write_without_waiting(writer.as_raw_fd(), b"reason\n") };
+        assert!(
+            unsafe { write_without_waiting(writer.as_raw_fd(), b"reason\n") },
+            "a named FIFO with room did not take the whole line"
+        );
         assert_eq!(read_all(&reader), b"reason\n");
         let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_NONBLOCK, 0);

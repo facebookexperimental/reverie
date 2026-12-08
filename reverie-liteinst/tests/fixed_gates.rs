@@ -255,6 +255,39 @@ fn an_inherited_filter_trapping_the_installation_is_named() {
     );
 }
 
+/// A filter the process inherited that traps only the ioctl with which
+/// installation pauses the guest clock's counter (number 16, the filter's
+/// data 44). Installation makes it after preparing the guest's signal state,
+/// which resets the reporter's action with every other one and blocks every
+/// signal; the reporter, armed again after that preparation, names the call
+/// and ends the process with status 127. Without that second arming the trap
+/// meets SIGSYS's default action and the process dies by SIGSYS, unnamed.
+#[test]
+fn an_inherited_filter_trapping_installation_after_signal_preparation_is_named() {
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let mut command = Command::new(binary);
+    command
+        .arg("fixed-gate-inherited-rearm-trap-filter")
+        .arg(&socket);
+    let output = bounded_output(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        stderr.starts_with(
+            "reverie-inguest: a seccomp filter this process inherited traps syscall 16 \
+             (filter data 44) at 0x"
+        ) && stderr.ends_with(
+            ", which the runtime makes while it installs; the runtime cannot serve this \
+             process under that filter, so it ends\n"
+        ),
+        "{output:?}"
+    );
+}
+
 /// A filter the process inherited that traps getppid, which installation
 /// does not make: installation completes, and when the Tool forwards the
 /// guest's getppid through the runtime's gate, the runtime's SIGSYS handler
@@ -341,4 +374,160 @@ fn failed_published_installation_exits_even_with_saturated_stderr() {
     };
     assert_eq!(status.code(), Some(127));
     drop(reader);
+}
+
+/// The reason a failure after publication names in the
+/// `fixed-gate-install-failure` modes.
+const PUBLISHED_FAILURE: &str = "reverie-inguest: installation failed after the fixed syscall \
+                                 gates were published, so the process ends: in-guest signal \
+                                 delivery refuses a runtime with site patching on\n";
+
+/// Waits for `child`, at most 20 seconds.
+fn wait_bounded(child: &mut Coordinator) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "fixed-gate guest timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pipe whose blocking writing end has no room left: (reader, writer).
+fn full_pipe() -> (std::fs::File, std::fs::File) {
+    use std::os::fd::FromRawFd;
+    let mut descriptors = [-1; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+        0
+    );
+    let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+    let buffer = [b'x'; 4096];
+    while unsafe { libc::write(descriptors[1], buffer.as_ptr().cast(), buffer.len()) } > 0 {}
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    let flags = unsafe { libc::fcntl(descriptors[1], libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(descriptors[1], libc::F_SETFL, flags & !libc::O_NONBLOCK) },
+        0
+    );
+    (reader, writer)
+}
+
+/// A failure after publication whose standard error is a regular file names
+/// its reason there, whole. The file lies in the temporary directory, btrfs
+/// on this project's hosts, which answers a non-waiting (`RWF_NOWAIT`) write
+/// to a copy-on-write file with EAGAIN; the plain write a regular file gets
+/// takes it.
+#[test]
+fn failed_published_installation_names_its_reason_in_a_regular_file() {
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let path = directory.path().join("stderr");
+    let mut child = Coordinator(
+        Command::new(binary)
+            .arg("fixed-gate-install-failure")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(wait_bounded(&mut child).code(), Some(127));
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(&path).unwrap()),
+        PUBLISHED_FAILURE
+    );
+}
+
+/// A failure after publication whose standard error is a full pipe sends its
+/// reason, whole, to the Tool output socket the guest reserved (where Hermit
+/// reads records under `--verify`), leaves the pipe as it was, and waits for
+/// nothing.
+#[test]
+fn failed_published_installation_sends_its_reason_to_the_tool_output_socket() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt;
+    // The number at which the guest finds its end of the socket.
+    const GUEST_SOCKET: libc::c_int = 100;
+    let (mut reader, writer) = full_pipe();
+    let mut pair = [-1; 2];
+    assert_eq!(
+        unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        },
+        0
+    );
+    let (guest_end, receiver) =
+        unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+    let guest_end_number = guest_end.as_raw_fd();
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let mut command = Command::new(binary);
+    command
+        .arg("fixed-gate-install-failure-tool-output")
+        .arg(&socket)
+        .arg(GUEST_SOCKET.to_string())
+        .stdout(Stdio::null())
+        .stderr(writer);
+    // SAFETY: dup2 and fcntl are async-signal-safe. They give the child its
+    // end of the socket at GUEST_SOCKET without close-on-exec.
+    unsafe {
+        command.pre_exec(move || {
+            let placed = if guest_end_number == GUEST_SOCKET {
+                libc::fcntl(GUEST_SOCKET, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(guest_end_number, GUEST_SOCKET)
+            };
+            if placed < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = Coordinator(command.spawn().unwrap());
+    drop(command);
+    drop(guest_end);
+    assert_eq!(wait_bounded(&mut child).code(), Some(127));
+    let mut message = [0_u8; 512];
+    let count = unsafe {
+        libc::recv(
+            receiver.as_raw_fd(),
+            message.as_mut_ptr().cast(),
+            message.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&message[..count.max(0) as usize]),
+        PUBLISHED_FAILURE,
+        "recv returned {count}"
+    );
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let mut held = Vec::new();
+    let _ = reader.read_to_end(&mut held);
+    assert!(!held.is_empty() && held.iter().all(|&byte| byte == b'x'));
 }

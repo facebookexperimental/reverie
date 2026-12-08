@@ -3532,6 +3532,9 @@ pub fn main() {
         Some("fixed-gate-inherited-late-trap-filter") => {
             fixed_gates_guest::inherited_late_trap_filter(Path::new(&path))
         }
+        Some("fixed-gate-inherited-rearm-trap-filter") => {
+            fixed_gates_guest::inherited_rearm_trap_filter(Path::new(&path))
+        }
         Some("fixed-gate-invalid-site-patching") => {
             fixed_gates_guest::invalid_site_patching(Path::new(&path))
         }
@@ -3539,6 +3542,17 @@ pub fn main() {
             fixed_gates_guest::invalid_straddler_ticks(Path::new(&path))
         }
         Some("fixed-gate-install-failure") => fixed_gates_guest::install_failure(Path::new(&path)),
+        Some("fixed-gate-install-failure-tool-output") => {
+            fixed_gates_guest::install_failure_with_tool_output(
+                Path::new(&path),
+                args.next()
+                    .expect("Tool output socket")
+                    .to_str()
+                    .expect("UTF-8 descriptor number")
+                    .parse()
+                    .expect("descriptor number"),
+            )
+        }
         Some("fixed-gate-connect-failure") => fixed_gates_guest::connect_failure(Path::new(&path)),
         Some("guest") => guest(Path::new(&path)),
         Some("same-tool") => same_tool_guest::run(

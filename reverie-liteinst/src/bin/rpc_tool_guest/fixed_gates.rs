@@ -123,6 +123,44 @@ fn install_foreign_filter(rules: &[(libc::c_long, u32)]) {
         jf: 0,
         k: libc::SECCOMP_RET_ALLOW,
     });
+    load_foreign_filter(&mut program);
+}
+
+/// `PERF_EVENT_IOC_DISABLE`, `_IO('$', 1)` (include/uapi/linux/perf_event.h):
+/// the request with which installation pauses the guest clock's counter.
+const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
+
+/// Installs a filter of the process's own that gives `action` to an `ioctl`
+/// whose request (the low half of its second argument) is `request`, and
+/// allows every other syscall.
+fn install_foreign_ioctl_filter(request: u32, action: u32) {
+    // Offsets in `struct seccomp_data` (include/uapi/linux/seccomp.h): `nr`
+    // at 0, `args[1]` at 24, its low half first on x86-64.
+    const NR: u32 = 0;
+    const ARGUMENT_1_LOW: u32 = 24;
+    let statement = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let ret = libc::BPF_RET | libc::BPF_K;
+    let mut program = vec![
+        statement(load, NR, 0, 0),
+        statement(equal, libc::SYS_ioctl as u32, 0, 3),
+        statement(load, ARGUMENT_1_LOW, 0, 0),
+        statement(equal, request, 0, 1),
+        statement(ret, action, 0, 0),
+        statement(ret, libc::SECCOMP_RET_ALLOW, 0, 0),
+    ];
+    load_foreign_filter(&mut program);
+}
+
+/// Loads `program` as a seccomp filter of the process's own, after
+/// `PR_SET_NO_NEW_PRIVS`, as an unprivileged sandbox does.
+fn load_foreign_filter(program: &mut [libc::sock_filter]) {
     let filter = libc::sock_fprog {
         len: program.len() as u16,
         filter: program.as_mut_ptr(),
@@ -240,6 +278,24 @@ pub fn inherited_trap_filter(path: &Path) {
         let _ = reverie_liteinst::install_tool::<FixedGateTool>(path);
     }
     panic!("installation under a filter that traps its getpid returned");
+}
+
+/// The caller supplies a live coordinator. An inherited filter that traps
+/// only the ioctl with which installation pauses the guest clock's counter
+/// (`PERF_EVENT_IOC_DISABLE`, filter data 0x2c), a call installation makes
+/// after preparing the guest's signal state, which resets the reporter's
+/// action with every other one and blocks every signal: the reporter, armed
+/// again after that, names the call and ends the process with status 127.
+/// (Under fixed gates with site patching off, installation runs the paused
+/// guest clock, which issues this ioctl once, on the installing thread.)
+pub fn inherited_rearm_trap_filter(path: &Path) {
+    refuse_core_dumps();
+    install_foreign_ioctl_filter(PERF_EVENT_IOC_DISABLE, libc::SECCOMP_RET_TRAP | 0x2c);
+    unsafe {
+        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
+        let _ = reverie_liteinst::install_tool::<FixedGateTool>(path);
+    }
+    panic!("installation under a filter that traps its counter pause returned");
 }
 
 /// A Tool that forwards the guest's getppid.
@@ -372,6 +428,15 @@ pub fn install_failure(path: &Path) {
     }
     let _ = unsafe { reverie_liteinst::install_tool::<FixedGateDeliversTool>(path) };
     panic!("a failed published installation resumed the caller");
+}
+
+/// [`install_failure`] in a process whose embedder reserved a Tool output
+/// socket, as Hermit reserves its DETLOG socket: the caller passes the
+/// socket at descriptor number `socket`.
+pub fn install_failure_with_tool_output(path: &Path, socket: libc::c_int) {
+    unsafe { reverie_liteinst::reserve_tool_output_fd(socket, b"retired\n") }
+        .expect("reserve the Tool output socket");
+    install_failure(path);
 }
 
 pub fn connect_failure(path: &Path) {
