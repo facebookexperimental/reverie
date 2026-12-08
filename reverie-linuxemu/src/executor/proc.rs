@@ -166,21 +166,48 @@ pub(super) enum SeqProcSource {
 }
 
 /// The per-process `/proc/<pid>` files whose content Linux generates on read
-/// and that the executor still renders: `status` only. `stat` followed
-/// Detcore (package K slice D4c-1), which renders every spelling of a
-/// process's own `/proc/<pid>/stat` from its own process table.
+/// and that the executor still renders: `status`, and the user namespace's
+/// `uid_map`, `gid_map` and `setgroups`. `stat` followed Detcore (package K
+/// slice D4c-1), which renders every spelling of a process's own
+/// `/proc/<pid>/stat` from its own process table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProcessProcFile {
     Status,
+    /// `uid_map`, `gid_map` and `setgroups` describe the process's user
+    /// namespace. This executor creates none (clone and unshare with
+    /// CLONE_NEWUSER are refused), so every guest process is in the
+    /// namespace the executor itself runs in, and these are that
+    /// namespace's files as the kernel shows them to a process inside it
+    /// ([`user_namespace_file`]).
+    UidMap,
+    GidMap,
+    Setgroups,
 }
 
 impl ProcessProcFile {
     pub(super) fn from_normalized_path(path: &[u8]) -> Option<Self> {
         match path {
             b"/proc/self/status" => Some(Self::Status),
+            b"/proc/self/uid_map" => Some(Self::UidMap),
+            b"/proc/self/gid_map" => Some(Self::GidMap),
+            b"/proc/self/setgroups" => Some(Self::Setgroups),
             _ => None,
         }
     }
+}
+
+/// A file of the user namespace every guest process is in, the executor's
+/// own ([`ProcessProcFile::UidMap`]), read at the guest's read as the
+/// executor's `/proc/self/<name>`: the kernel shows a reader inside a
+/// namespace the same text for every process of it (kernel/user_namespace.c:
+/// `uid_m_show` and `gid_m_show` print the lower ids relative to the parent
+/// namespace when the reader is in the namespace itself, and
+/// `proc_setgroups_show` prints "allow" or "deny"). An error is the
+/// kernel's answer to that read.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm): Review the guest's user-namespace files on KVM.
+fn user_namespace_file(name: &str) -> Result<Vec<u8>, i64> {
+    std::fs::read(format!("/proc/self/{name}")).map_err(io_error)
 }
 
 /// The process cells rendered into `/proc/<pid>/status`. The parent
@@ -229,9 +256,12 @@ impl ProcessProcView {
         name[..length].to_vec()
     }
 
-    fn render(&self, file: ProcessProcFile) -> Vec<u8> {
+    fn render(&self, file: ProcessProcFile) -> Result<Vec<u8>, i64> {
         match file {
-            ProcessProcFile::Status => self.status(),
+            ProcessProcFile::Status => Ok(self.status()),
+            ProcessProcFile::UidMap => user_namespace_file("uid_map"),
+            ProcessProcFile::GidMap => user_namespace_file("gid_map"),
+            ProcessProcFile::Setgroups => user_namespace_file("setgroups"),
         }
     }
 
@@ -265,7 +295,7 @@ impl ProcessProcView {
 impl FdinfoDescription {
     fn observe(&self) -> Result<Vec<u8>, i64> {
         match &self.source {
-            SeqProcSource::Process { file, view } => Ok(view.render(*file)),
+            SeqProcSource::Process { file, view } => view.render(*file),
         }
     }
 }

@@ -2554,6 +2554,40 @@ mod tests {
     // served end-to-end by reverie-kvm's procfs acceptance tests
     // (extension_serves_maps_while_core_serves_status_without_it).
 
+    /// A guest process's `uid_map`, `gid_map` and `setgroups` are those of
+    /// the user namespace this executor runs in, which it never leaves for a
+    /// guest (CLONE_NEWUSER is refused): the kernel's text for that
+    /// namespace, byte for byte, through `/proc/self` and the process's own
+    /// `/proc/<pid>`, with no extension registered, and size 0 in a path stat
+    /// like every read-time file.
+    #[test]
+    fn user_namespace_files_are_the_executor_namespace_s() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        state.install_extension_table(Arc::new(crate::extension::ExtensionTable::empty()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let own = format!("/proc/{}", state.pid);
+        for name in ["uid_map", "gid_map", "setgroups"] {
+            let expected = std::fs::read(format!("/proc/self/{name}")).unwrap();
+            assert!(!expected.is_empty(), "{name}");
+            for path in [format!("/proc/self/{name}"), format!("{own}/{name}")] {
+                let fd = open_readonly(&mut memory, &mut state, &path);
+                assert!(fd >= 0, "{path}: {fd}");
+                assert_eq!(
+                    read_fd_to_end(&mut memory, &mut state, fd),
+                    expected,
+                    "{path}"
+                );
+                assert_eq!(close(&mut state, fd as u64), 0);
+                assert_eq!(
+                    synthetic_proc_stat_size(&state, path.as_bytes()).map(|(_, size)| size),
+                    Some(0),
+                    "{path}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn synthetic_proc_without_registration_refuses_by_name() {
         // Acceptance for the S2-R4 claim move: with no procfs
