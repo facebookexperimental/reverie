@@ -832,10 +832,11 @@ pub(super) fn mount_namespace_refusal(result: i64) -> Option<reverie::Unsupporte
 }
 
 thread_local! {
-    /// Whether this thread's call answered a lookup that reached procfs with
-    /// EACCES (`refuse_procfs_lookup`), until the call's end takes it
-    /// (`procfs_lookup_refusal`).
-    static PROCFS_LOOKUP_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The device of the procfs instance a lookup that this thread's call
+    /// answered with EACCES reached (`refuse_procfs_lookup`), until the
+    /// call's end takes it (`procfs_lookup_refusal`).
+    static PROCFS_LOOKUP_REFUSED: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Diagnostic of this provider's refusal of a path lookup that reaches
@@ -844,26 +845,28 @@ pub(crate) const PROCFS_LOOKUP_REFUSAL: &str = "KVM: a lookup that reaches procf
      with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs file \
      system to identify, bind or mount from";
 
-/// The answer to a path lookup that reached procfs, which this provider does
-/// not expose (see `ensure_not_procfs`): EACCES, with the typed refusal the
-/// call's end records (`procfs_lookup_refusal`), so that a tool can tell it
-/// from an EACCES Linux gives.
-pub(super) fn refuse_procfs_lookup() -> i64 {
-    PROCFS_LOOKUP_REFUSED.with(|refused| refused.set(true));
+/// The answer to a path lookup that reached an object on procfs, which this
+/// provider does not expose (see `ensure_not_procfs`), on the procfs instance
+/// whose device is `device`: EACCES, with the typed refusal the call's end
+/// records (`procfs_lookup_refusal`), so that a tool can tell it from an
+/// EACCES Linux gives, and which procfs it was.
+pub(super) fn refuse_procfs_lookup(device: u64) -> i64 {
+    PROCFS_LOOKUP_REFUSED.with(|refused| refused.set(Some(device)));
     negative_errno(libc::EACCES)
 }
 
 /// The typed refusal of a call whose lookup `refuse_procfs_lookup` refused,
-/// which this takes: only for a call that ended with that EACCES.
+/// naming the device of the procfs instance reached, which this takes: only
+/// for a call that ended with that EACCES.
 pub(super) fn procfs_lookup_refusal(result: i64) -> Option<reverie::UnsupportedRefusal> {
-    (PROCFS_LOOKUP_REFUSED.with(|refused| refused.replace(false))
-        && result == negative_errno(libc::EACCES))
-    .then(|| {
+    let device = PROCFS_LOOKUP_REFUSED.with(|refused| refused.take())?;
+    (result == negative_errno(libc::EACCES)).then(|| {
         reverie::UnsupportedRefusal::new(
             reverie::UnsupportedOperation::Procfs,
             reverie::Errno::EACCES,
             PROCFS_LOOKUP_REFUSAL,
         )
+        .with_object_device(device)
     })
 }
 

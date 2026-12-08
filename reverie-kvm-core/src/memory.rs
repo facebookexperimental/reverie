@@ -19,7 +19,6 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use kvm_ioctls::Cap;
-use kvm_ioctls::Kvm;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 
@@ -2540,7 +2539,7 @@ impl GuestMemory {
             });
         }
         self.checked_offset(guest_address, PAGE_SIZE)?;
-        let kvm = Kvm::new()?;
+        let kvm = crate::kvm_device::kvm()?;
         if !kvm.check_extension(Cap::SyncMmu) {
             return Err(Error::SynchronousMmuUnsupported);
         }
@@ -9342,7 +9341,7 @@ mod tests {
 
     #[test]
     fn writable_alias_uses_installed_backings_across_page_boundaries() {
-        match Kvm::new() {
+        match kvm_ioctls::Kvm::new() {
             Ok(_) => {}
             Err(error) if matches!(error.errno(), libc::ENOENT | libc::EACCES | libc::EPERM) => {
                 assert!(

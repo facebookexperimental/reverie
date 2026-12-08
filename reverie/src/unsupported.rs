@@ -170,7 +170,8 @@ pub enum UnsupportedOperation {
     /// (`EACCES`), where Linux would find the object, and opened nothing. A
     /// tool that identifies the object, for example as a mount's source, can
     /// name the refusal rather than hand the guest that errno as Linux's
-    /// answer.
+    /// answer. The refusal names the device of the procfs instance reached
+    /// ([`UnsupportedRefusal::object_device`]), where the backend read it.
     Procfs,
 }
 
@@ -196,6 +197,14 @@ pub struct UnsupportedRefusal {
     /// or, for a default trait method, the operation, for the tool's
     /// diagnostics.
     pub diagnostic: &'static str,
+    /// The device number (`st_dev`) of the file-system object a refused
+    /// lookup reached, where the backend read it: for
+    /// [`UnsupportedOperation::Procfs`], which procfs instance the lookup
+    /// reached. Each `mount -t proc` makes an instance with a device of its
+    /// own, and a bind mount, or a mount namespace's copy of a mount, has its
+    /// source's, so a tool can tell a procfs it knows from another one.
+    /// `None` where the refusal names no object.
+    pub object_device: Option<u64>,
 }
 
 impl UnsupportedRefusal {
@@ -209,6 +218,16 @@ impl UnsupportedRefusal {
             operation,
             errno,
             diagnostic,
+            object_device: None,
+        }
+    }
+
+    /// This refusal, naming the device of the object its lookup reached
+    /// ([`Self::object_device`]).
+    pub const fn with_object_device(self, device: u64) -> Self {
+        Self {
+            object_device: Some(device),
+            ..self
         }
     }
 }
