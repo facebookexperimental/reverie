@@ -2066,8 +2066,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-        54161,
-        "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
+        55991,
+        "6e835055771ba75647e79a6e63c7eee40000a46d095bd05482780f354a28bee1",
     ),
     (
         "Cargo.toml",
@@ -45243,6 +45243,11 @@ mod tests {
             95051,
             "16beb12b5dd730c77e7689a0c68cb7b5903243f2dd3495afc6453567577336b9",
         ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            55991,
+            "6e835055771ba75647e79a6e63c7eee40000a46d095bd05482780f354a28bee1",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45432,6 +45437,10 @@ mod tests {
         (
             198,
             "c6bc75252739f0c8243e0bcd9266aa41628d5fb2b743d33e09d5677a35bdb47f",
+        ),
+        (
+            199,
+            "0ccb65090df441fc31411ce99b93c4491c387c01687a85073531b2a77f5be856",
         ),
     ];
 
@@ -48052,6 +48061,11 @@ mod tests {
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
                 95051,
                 "2ca23c5c264e1c90be0026f9b219209d7304e13b4cf502bd8f058ba9176320e4",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                54161,
+                "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
