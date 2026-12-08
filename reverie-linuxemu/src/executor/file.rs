@@ -839,15 +839,36 @@ fn fd_filesystem_type(fd: RawFd) -> Result<libc::c_long, i64> {
     Ok(unsafe { statfs.assume_init() }.f_type as libc::c_long)
 }
 
-/// The device (`st_dev`) of the object `fd` is open on.
-fn fd_device(fd: RawFd) -> Result<u64, i64> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: stat is writable and fd is live.
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+/// The identity of the object `fd` is open on, for the refusal that names it
+/// (`reverie::RefusedObject`): its device and mode, the unique ID of the mount
+/// it was reached on where the kernel gives one, and whether it is that
+/// mount's root.
+fn fd_refused_object(fd: RawFd) -> Result<reverie::RefusedObject, i64> {
+    let mut status = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: statx of the descriptor itself writes at most one statx, read
+    // only on success; the path is NUL-terminated and fd is live.
+    if unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_MNT_ID_UNIQUE,
+            status.as_mut_ptr(),
+        )
+    } != 0
+    {
         return Err(io_error(std::io::Error::last_os_error()));
     }
-    // SAFETY: fstat initialized stat on success.
-    Ok(unsafe { stat.assume_init() }.st_dev)
+    // SAFETY: statx succeeded.
+    let status = unsafe { status.assume_init() };
+    let mount_root_bit = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    Ok(reverie::RefusedObject::new(
+        libc::makedev(status.stx_dev_major, status.stx_dev_minor),
+        u32::from(status.stx_mode),
+        (status.stx_mask & libc::STATX_MNT_ID_UNIQUE != 0).then_some(status.stx_mnt_id),
+        status.stx_attributes_mask & mount_root_bit != 0
+            && status.stx_attributes & mount_root_bit != 0,
+    ))
 }
 
 /// Whether the object `fd` is open on, of file system type `filesystem`, is
@@ -880,10 +901,9 @@ fn fd_is_tool_directory(
 enum PathObject {
     /// Neither of the two below.
     Ordinary,
-    /// An object on procfs, with the device (`st_dev`) of the procfs instance
-    /// it is on, which its refusal names
-    /// (`reverie::UnsupportedRefusal::object_device`).
-    Procfs { device: u64 },
+    /// An object on procfs, with its identity, which its refusal names
+    /// (`reverie::UnsupportedRefusal::object`).
+    Procfs { object: reverie::RefusedObject },
     /// The Tool's reserved directory (`LoadedStaticElf::tool_directory`).
     ToolDirectory,
 }
@@ -898,7 +918,7 @@ impl PathObject {
     fn refusal(self) -> i64 {
         match self {
             PathObject::Ordinary => 0,
-            PathObject::Procfs { device } => refuse_procfs_lookup(device),
+            PathObject::Procfs { object } => refuse_procfs_lookup(object),
             PathObject::ToolDirectory => negative_errno(libc::ENOENT),
         }
     }
@@ -916,7 +936,7 @@ fn classify_path_object(state: &LoadedStaticElf, fd: RawFd) -> Result<PathObject
     let filesystem = fd_filesystem_type(fd)?;
     if filesystem == PROC_SUPER_MAGIC {
         return Ok(PathObject::Procfs {
-            device: fd_device(fd)?,
+            object: fd_refused_object(fd)?,
         });
     }
     if fd_is_tool_directory(state, fd, filesystem)? {

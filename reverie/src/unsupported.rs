@@ -170,8 +170,9 @@ pub enum UnsupportedOperation {
     /// (`EACCES`), where Linux would find the object, and opened nothing. A
     /// tool that identifies the object, for example as a mount's source, can
     /// name the refusal rather than hand the guest that errno as Linux's
-    /// answer. The refusal names the device of the procfs instance reached
-    /// ([`UnsupportedRefusal::object_device`]), where the backend read it.
+    /// answer. The refusal names the object reached
+    /// ([`UnsupportedRefusal::object`]), where the backend read it: which
+    /// procfs instance, which mount, and whether it is that mount's root.
     Procfs,
 }
 
@@ -197,14 +198,11 @@ pub struct UnsupportedRefusal {
     /// or, for a default trait method, the operation, for the tool's
     /// diagnostics.
     pub diagnostic: &'static str,
-    /// The device number (`st_dev`) of the file-system object a refused
-    /// lookup reached, where the backend read it: for
-    /// [`UnsupportedOperation::Procfs`], which procfs instance the lookup
-    /// reached. Each `mount -t proc` makes an instance with a device of its
-    /// own, and a bind mount, or a mount namespace's copy of a mount, has its
-    /// source's, so a tool can tell a procfs it knows from another one.
-    /// `None` where the refusal names no object.
-    pub object_device: Option<u64>,
+    /// The file-system object a refused lookup reached, as the backend read
+    /// it from the object itself, for
+    /// [`UnsupportedOperation::Procfs`]. `None` where the refusal names no
+    /// object.
+    pub object: Option<RefusedObject>,
 }
 
 impl UnsupportedRefusal {
@@ -218,16 +216,52 @@ impl UnsupportedRefusal {
             operation,
             errno,
             diagnostic,
-            object_device: None,
+            object: None,
         }
     }
 
-    /// This refusal, naming the device of the object its lookup reached
-    /// ([`Self::object_device`]).
-    pub const fn with_object_device(self, device: u64) -> Self {
+    /// This refusal, naming the object its lookup reached
+    /// ([`Self::object`]).
+    pub const fn with_object(self, object: RefusedObject) -> Self {
         Self {
-            object_device: Some(device),
+            object: Some(object),
             ..self
+        }
+    }
+}
+
+/// The file-system object a backend's refused lookup reached
+/// ([`UnsupportedRefusal::object`]), as the backend read it from the object it
+/// opened. It is enough for a tool to tell which object it was without a
+/// lookup of its own, which the backend would refuse again. For example, a
+/// tool can identify a mount operand on a procfs it serves.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct RefusedObject {
+    /// Its device number (`st_dev`). For procfs this says which instance it
+    /// is on: each `mount -t proc` makes an instance with a device of its
+    /// own, while a bind mount, or a mount namespace's copy of a mount, has
+    /// its source's device. So a tool can tell a procfs it knows from another
+    /// one.
+    pub device: u64,
+    /// Its mode (`st_mode`): its file type and permission bits.
+    pub mode: u32,
+    /// The unique ID of the mount it was reached on (`STATX_MNT_ID_UNIQUE`),
+    /// where the kernel reports one.
+    pub mount_id: Option<u64>,
+    /// Whether it is the root of that mount (`STATX_ATTR_MOUNT_ROOT`).
+    pub mount_root: bool,
+}
+
+impl RefusedObject {
+    /// An object on `device` with `mode`, reached on the mount `mount_id`,
+    /// whose root it is where `mount_root` says so.
+    pub const fn new(device: u64, mode: u32, mount_id: Option<u64>, mount_root: bool) -> Self {
+        Self {
+            device,
+            mode,
+            mount_id,
+            mount_root,
         }
     }
 }

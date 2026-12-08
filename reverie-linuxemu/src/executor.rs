@@ -3272,12 +3272,32 @@ mod tests {
     /// A path lookup that reaches procfs, which this provider does not
     /// expose, answers EACCES with a typed refusal that tells it from an
     /// EACCES Linux gives, so that a tool can name it (for example for a
-    /// mount's source), and that names the device of the procfs instance
-    /// reached; the next call carries no stale refusal.
+    /// mount's source). The refusal names the object reached, as the kernel
+    /// describes `/proc` to this test: its device, a directory, the root of
+    /// its mount, and that mount's unique ID. The next call carries no stale
+    /// refusal.
     #[test]
     fn a_lookup_that_reaches_procfs_is_a_typed_refusal() {
         let procfs_device =
             std::os::unix::fs::MetadataExt::dev(&std::fs::metadata("/proc").unwrap());
+        let procfs_mount_id = {
+            let mut status = std::mem::MaybeUninit::<libc::statx>::zeroed();
+            // SAFETY: a NUL-terminated path and one writable statx, read only
+            // on success.
+            let result = unsafe {
+                libc::statx(
+                    libc::AT_FDCWD,
+                    c"/proc".as_ptr(),
+                    0,
+                    libc::STATX_MNT_ID_UNIQUE,
+                    status.as_mut_ptr(),
+                )
+            };
+            assert_eq!(result, 0);
+            // SAFETY: statx succeeded.
+            let status = unsafe { status.assume_init() };
+            (status.stx_mask & libc::STATX_MNT_ID_UNIQUE != 0).then_some(status.stx_mnt_id)
+        };
         let root = TestDir::new();
         let mut executor = ElfExecutor::new(test_state(&root.0), false);
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
@@ -3319,7 +3339,13 @@ mod tests {
             assert_eq!(refusal.operation, reverie::UnsupportedOperation::Procfs);
             assert_eq!(refusal.errno, reverie::Errno::EACCES);
             assert_eq!(refusal.diagnostic, PROCFS_LOOKUP_REFUSAL);
-            assert_eq!(refusal.object_device, Some(procfs_device));
+            let object = refusal
+                .object
+                .expect("the refusal names the object reached");
+            assert_eq!(object.device, procfs_device);
+            assert_eq!(object.mode & libc::S_IFMT, libc::S_IFDIR);
+            assert!(object.mount_root, "/proc is the root of its mount");
+            assert_eq!(object.mount_id, procfs_mount_id);
         }
         assert_eq!(executor.execute(&statx(0x300), &memory), 0);
         assert_eq!(executor.take_unsupported_refusal(), None);
