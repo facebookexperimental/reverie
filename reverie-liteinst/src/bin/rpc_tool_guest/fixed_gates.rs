@@ -69,10 +69,71 @@ fn fixed_addresses() {
     assert_eq!(scalar.return_ip, BASE + 0x82);
     assert_eq!(guest.syscall_ip, BASE + 0x200);
     assert_eq!(guest.return_ip, BASE + 0x202);
-    assert_eq!(reverie_inguest::signal::signal_restorer(), BASE + 0x300);
+    // Site patching is off, so installation selects the paused guest clock,
+    // and every runtime action names the page's paused restorer, which
+    // returns through the page's one rt_sigreturn.
+    assert!(reverie_inguest::trap::paused_clock());
+    assert_eq!(reverie_inguest::signal::signal_restorer(), BASE + 0x320);
     assert_eq!(
         reverie_inguest::signal::signal_restorer_return_ip(),
         BASE + 0x30b
+    );
+}
+
+/// Keeps Linux from dumping this process's core if it dies by a signal (a
+/// runtime without the inherited-filter report dies by SIGSYS): a core limit
+/// of 1 aborts even a piped core_pattern (fs/coredump.c `coredump_pipe`).
+/// `PR_SET_DUMPABLE` 0 would not do: it makes the process's own
+/// `/proc/self/auxv` unreadable to it, which installation reads.
+fn refuse_core_dumps() {
+    let limit = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }, 0);
+}
+
+/// Installs a filter of the process's own before the runtime installs, as a
+/// parent's sandbox would have: each listed syscall gets its action, every
+/// other syscall is allowed.
+fn install_foreign_filter(rules: &[(libc::c_long, u32)]) {
+    let mut program = vec![libc::sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }];
+    for &(number, action) in rules {
+        program.push(libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 1,
+            k: number as u32,
+        });
+        program.push(libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: action,
+        });
+    }
+    program.push(libc::sock_filter {
+        code: (libc::BPF_RET | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k: libc::SECCOMP_RET_ALLOW,
+    });
+    let filter = libc::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_mut_ptr(),
+    };
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+        0
+    );
+    assert_eq!(
+        unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &filter) },
+        0
     );
 }
 
@@ -133,32 +194,90 @@ pub fn collision(path: &Path) {
     println!("fixed gate collision: EEXIST original-page=preserved dispatcher=absent");
 }
 
+/// The caller supplies a live coordinator. A filter the process inherited
+/// that traps none of the runtime's own calls is stacked beneath the
+/// runtime's: the guest's subscribed call still reaches the Tool, and a call
+/// the runtime forwards meets the inherited filter's verdict, as it would
+/// without the runtime.
 pub fn inherited_filter(path: &Path) {
-    let mut instruction = libc::sock_filter {
-        code: (libc::BPF_RET | libc::BPF_K) as u16,
-        jt: 0,
-        jf: 0,
-        k: libc::SECCOMP_RET_ALLOW,
-    };
-    let filter = libc::sock_fprog {
-        len: 1,
-        filter: &mut instruction,
-    };
+    // A parent's sandbox: mkdir and mkdirat fail with EPERM, every other call
+    // is allowed.
+    let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    install_foreign_filter(&[(libc::SYS_mkdir, eperm), (libc::SYS_mkdirat, eperm)]);
+    unsafe {
+        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
+        reverie_liteinst::install_tool::<FixedGateTool>(path).unwrap();
+    }
+    fixed_addresses();
     assert_eq!(
-        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
-        0
+        unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() },
+        Some(2)
     );
+    let private = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(guest_getpid(), private);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    let directory =
+        std::env::temp_dir().join(format!("fixed-gate-inherited-{}", std::process::id()));
+    let name = std::ffi::CString::new(directory.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkdir(name.as_ptr(), 0o700) }, -1);
     assert_eq!(
-        unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &filter) },
-        0
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
     );
-    let error = unsafe { reverie_liteinst::install_tool::<FixedGateTool>(path) }.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(!reverie_inguest::trap::fixed_gates_published());
-    assert!(!reverie_inguest::trap::has_dispatcher());
-    reserve_page();
-    release_page();
-    println!("fixed gate inherited filter: refused page=absent dispatcher=absent");
+    assert!(!directory.exists());
+    println!("fixed gate inherited filter: stacked page=fixed filters=2 guest=trapped mkdir=EPERM");
+}
+
+/// The caller supplies a live coordinator. An inherited filter that traps
+/// getpid, which installation makes itself: the installation's reporter names
+/// the call and ends the process with status 127.
+pub fn inherited_trap_filter(path: &Path) {
+    refuse_core_dumps();
+    install_foreign_filter(&[(libc::SYS_getpid, libc::SECCOMP_RET_TRAP | 0x2a)]);
+    unsafe {
+        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
+        let _ = reverie_liteinst::install_tool::<FixedGateTool>(path);
+    }
+    panic!("installation under a filter that traps its getpid returned");
+}
+
+/// A Tool that forwards the guest's getppid.
+#[derive(Default)]
+struct ForwardingTool;
+
+#[reverie::tool]
+impl Tool for ForwardingTool {
+    type GlobalState = super::CounterGlobal;
+    type ThreadState = ();
+
+    fn subscriptions(_: &()) -> Subscription {
+        [Sysno::getppid].into_iter().collect()
+    }
+
+    async fn handle_syscall_event<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Syscall,
+    ) -> Result<i64, Error> {
+        Ok(guest.inject(syscall).await?)
+    }
+}
+
+/// The caller supplies a live coordinator. An inherited filter that traps
+/// getppid, which installation does not make: the guest's getppid reaches
+/// the Tool, whose forward through the runtime's gate the filter traps; the
+/// runtime's SIGSYS handler names the call and ends the process with status
+/// 127.
+pub fn inherited_late_trap_filter(path: &Path) {
+    refuse_core_dumps();
+    install_foreign_filter(&[(libc::SYS_getppid, libc::SECCOMP_RET_TRAP | 0x2b)]);
+    unsafe {
+        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
+        reverie_liteinst::install_tool::<ForwardingTool>(path).unwrap();
+    }
+    let _ = unsafe { libc::syscall(libc::SYS_getppid) };
+    panic!("a forwarded getppid that an inherited filter traps returned");
 }
 
 pub fn invalid_site_patching(path: &Path) {
@@ -206,7 +325,8 @@ pub fn invalid_straddler_ticks(path: &Path) {
 
 /// A Tool that asks for in-guest signal delivery: with site patching on,
 /// installation refuses it after fixed-gate publication and Tool
-/// construction, so the guard must terminate the process silently.
+/// construction, so the guard must terminate the process, reporting the
+/// reason without waiting on standard error.
 #[derive(Default)]
 struct FixedGateDeliversTool;
 
@@ -245,7 +365,8 @@ pub fn install_failure(path: &Path) {
     // The caller supplies a live coordinator. With site patching on, the
     // signal-delivery Tool is refused only after irreversible publication
     // and construction, so the failed installation must terminate through
-    // the fixed gate without resuming the caller or writing diagnostics.
+    // the fixed gate without resuming the caller, its reason written to
+    // standard error without waiting.
     unsafe {
         std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "1");
     }

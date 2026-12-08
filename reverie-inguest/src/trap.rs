@@ -50,6 +50,7 @@ pub mod frame;
 #[cfg(not(target_arch = "x86_64"))]
 #[path = "trap/frame_aarch64.rs"]
 pub mod frame;
+pub(crate) mod inherited_filter;
 mod panic_report;
 #[cfg(target_arch = "x86_64")]
 mod pkru;
@@ -74,6 +75,11 @@ pub const FIXED_GUEST_ENTRY: u64 = FIXED_GATE_BASE + 0x100;
 pub const FIXED_SIGNAL_RESTORER_ENTRY: u64 = FIXED_GATE_BASE + 0x300;
 #[doc(hidden)]
 pub const FIXED_SIGNAL_RESTORER_RETURN_IP: u64 = FIXED_GATE_BASE + 0x30b;
+/// The paused guest clock's restorer on the fixed page: it resumes the
+/// counter a marked frame names, then returns through the same
+/// `rt_sigreturn` (at [`FIXED_SIGNAL_RESTORER_RETURN_IP`]) as the plain one.
+#[doc(hidden)]
+pub const FIXED_PAUSED_SIGNAL_RESTORER_ENTRY: u64 = FIXED_GATE_BASE + 0x320;
 
 /// Whether this process permanently selected the fully sealed fixed gate page.
 pub fn fixed_gates_published() -> bool {
@@ -147,9 +153,11 @@ pub fn is_runtime_text(addr: u64) -> bool {
 ///
 /// # Safety
 /// The owner must call at its single FullTool installation boundary, before
-/// any kernel-visible runtime signal action or filter is installed and
-/// before any patched site can be reached, while no other thread can
-/// prepare or alter the mapping. No inherited/foreign filter is admitted.
+/// any kernel-visible runtime signal action that can return or filter is
+/// installed and before any patched site can be reached, while no other
+/// thread can prepare or alter the mapping. A filter the process inherited
+/// may lie beneath: the runtime's filter, installed over it, admits only the
+/// page's gates (`inherited_filter`).
 /// Later installation failure must terminate through the selected gate; the
 /// page must never be unmapped or reverted after successful publication.
 pub unsafe fn prepare_fixed_gates() -> io::Result<()> {
@@ -1381,6 +1389,19 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
         return;
     }
 
+    // A filter the process inherited trapped a syscall the runtime made
+    // through its own gate or restorer, which the runtime cannot go on
+    // without (`inherited_filter`).
+    let trap = unsafe { inherited_filter::SeccompTrap::from_siginfo(info) };
+    if inherited_filter::trapped_runtime_call(&trap) {
+        unsafe {
+            inherited_filter::refuse_trapped_runtime_call(
+                &trap,
+                inherited_filter::TrapPhase::Running,
+            )
+        };
+    }
+
     // Reentrancy guard: a trapped syscall inside the handler is a bug (the
     // dispatcher must use the trusted gate). Fail closed rather than recurse.
     if IN_HANDLER.get() {
@@ -1477,8 +1498,9 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 // fails with EBADF and changes nothing. The ioctls go through the trusted gate
 // (which returns to R12), the only syscall instructions the filter admits
 // for them, reached by an unconditional jump to `reverie_inguest_paused_gate`:
-// the legacy gate (where fixed gates are compiled the paused clock is never
-// selected and the target is a trap; see `reverie_inguest_paused_gate`).
+// the legacy gate, or the fixed page's native entry where fixed gates are
+// compiled (installation selects the paused clock there only once the page
+// is published, `guest::tool_install::paused_clock_route`).
 //
 // The word is runtime memory, so the protection-key entry opens every key
 // before it loads it; the other entries run where Linux's signal-entry rights
@@ -1491,9 +1513,12 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 // must not be installed in the kernel directly (only the runtime's SIGALRM
 // trampoline is), and no patched site may jump between guest code and the
 // runtime, so it is chosen only with site patching off and without the
-// signal-delivery gate. It is never chosen where fixed gates are compiled
-// (`select_paused_clock` does not exist there): every action then names the
-// fixed page's restorer, which does not resume the counter.
+// signal-delivery gate. With fixed gates published, every action names the
+// fixed page's paused restorer ([`FIXED_PAUSED_SIGNAL_RESTORER_ENTRY`]),
+// which cannot load the descriptor word of this image (the page holds the
+// same bytes in every image), so the marked frame carries the descriptor
+// itself ([`resume_counting_word`]); the page then returns through the same
+// `rt_sigreturn` as its plain restorer.
 //
 // A pinned counter the PMU could not schedule enters Linux's error state,
 // which accrues neither enabled nor running time and reads as end of file;
@@ -1525,12 +1550,10 @@ pub(crate) fn set_paused_clock_descriptor(fd: libc::c_int) {
     let _ = fd;
 }
 
-// The gate the paused clock's stubs jump to. Without fixed gates it is the
-// legacy gate. Where fixed gates are compiled the paused clock is never
-// selected (`select_paused_clock` does not exist there), so the stubs never
-// run and the target is a trap; selecting it with fixed gates needs the fixed
-// page's native entry here (`movabs r11, FIXED_NATIVE_ENTRY; jmp r11`) and a
-// restorer that resumes the counter, built and tested together.
+// The gate the paused clock's stubs jump to: the legacy gate, or, where fixed
+// gates are compiled, the fixed page's native entry, the only gate the filter
+// admits once the page is published (the paused clock is selected there only
+// after publication).
 #[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
 core::arch::global_asm!(
     r#"
@@ -1553,19 +1576,14 @@ core::arch::global_asm!(
     .hidden reverie_inguest_paused_gate
     .type reverie_inguest_paused_gate,@function
 reverie_inguest_paused_gate:
-    ud2
+    // SYSCALL clobbers R11 anyway. The native entry is `endbr64; syscall;
+    // jmp r12`.
+    movabs r11, {native}
+    jmp r11
     .size reverie_inguest_paused_gate, .-reverie_inguest_paused_gate
-    "#
+    "#,
+    native = const FIXED_NATIVE_ENTRY,
 );
-// The static half of the rule above: no paused clock where fixed gates are
-// compiled (`guest::tool_install::paused_clock_route` agrees).
-#[cfg(all(
-    target_arch = "x86_64",
-    feature = "coordinator-rpc",
-    feature = "rcb-clock",
-    feature = "fixed-syscall-gates"
-))]
-const _: () = assert!(!crate::guest::tool_install::PAUSED_CLOCK_COMPILED);
 
 /// Offset, in the `siginfo` of a kernel `rt_sigframe`, of the word that tells
 /// the paused-clock restorer to resume counting. Linux copies the 48-byte
@@ -1587,6 +1605,29 @@ const _: () = {
     assert!(RESUME_COUNTING_OFFSET >= 48 && RESUME_COUNTING_OFFSET + 8 <= 128);
 };
 
+/// The high half of a word that marks a frame to resume counting
+/// ([`resume_counting_word`]). The fixed page's paused restorer resumes only
+/// for a word that carries it, so a word it was never meant to read (a
+/// frame built without `SA_SIGINFO`, whose siginfo Linux leaves unwritten)
+/// almost never resumes anything.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const RESUME_COUNTING_MARKER: u32 = 0x5245_534d;
+
+/// The word [`resume_guest_counting`] writes at [`RESUME_COUNTING_OFFSET`]:
+/// [`RESUME_COUNTING_MARKER`] over the counter's descriptor `fd`, or 0 (stay
+/// paused) when no counter is bound. The cdylib's restorer resumes for any
+/// nonzero word and loads the descriptor itself; the fixed page's restorer
+/// takes the descriptor from the word, since the page cannot address this
+/// image's data.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resume_counting_word(fd: libc::c_int) -> u64 {
+    if fd < 0 {
+        0
+    } else {
+        (u64::from(RESUME_COUNTING_MARKER) << 32) | u64::from(fd as u32)
+    }
+}
+
 static PAUSED_CLOCK: AtomicBool = AtomicBool::new(false);
 
 /// Whether this process runs the paused guest clock: its runtime signal
@@ -1602,13 +1643,13 @@ pub fn paused_clock() -> bool {
 /// Once, on the installing thread, before any runtime signal action or
 /// syscall filter is installed (they select the paused entries and restorer
 /// from this), and only for a runtime that meets the mode's requirements
-/// (see the section comment above). It does not exist where fixed gates are
-/// compiled, so the paused clock can never be selected there.
+/// (see the section comment above): where fixed gates are compiled, after
+/// they are published, since the stubs' gate and the restorer are on the
+/// page.
 #[cfg(all(
     target_arch = "x86_64",
     feature = "coordinator-rpc",
-    feature = "rcb-clock",
-    not(feature = "fixed-syscall-gates")
+    feature = "rcb-clock"
 ))]
 pub(crate) unsafe fn select_paused_clock() {
     PAUSED_CLOCK.store(true, Ordering::Release);
@@ -1645,7 +1686,7 @@ pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
             info.cast::<u8>()
                 .add(RESUME_COUNTING_OFFSET)
                 .cast::<u64>()
-                .write_unaligned(1)
+                .write_unaligned(resume_counting_word(fd))
         };
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1949,6 +1990,18 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
         || unsafe { (*info).si_code } != SYS_SECCOMP_CODE
     {
         unsafe { exit_now(126) };
+    }
+
+    // As on x86-64: a filter the process inherited trapped the runtime's own
+    // syscall (`inherited_filter`).
+    let trap = unsafe { inherited_filter::SeccompTrap::from_siginfo(info) };
+    if inherited_filter::trapped_runtime_call(&trap) {
+        unsafe {
+            inherited_filter::refuse_trapped_runtime_call(
+                &trap,
+                inherited_filter::TrapPhase::Running,
+            )
+        };
     }
 
     // Reentrancy guard: a trapped syscall inside the handler is a bug (the
@@ -2291,11 +2344,7 @@ mod tests {
     /// created (its thread would return to guest code with no counter of its
     /// own resumed). In a forked child, since the choice is process-wide.
     #[test]
-    #[cfg(all(
-        feature = "coordinator-rpc",
-        feature = "rcb-clock",
-        not(feature = "fixed-syscall-gates")
-    ))]
+    #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
     fn a_thread_birth_is_refused_under_the_paused_clock() {
         let child = unsafe { libc::fork() };
         assert!(child >= 0);

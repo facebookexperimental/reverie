@@ -1523,17 +1523,6 @@ where
     // admission below; private-initial installs adopt their page instead.
     #[cfg(feature = "fixed-syscall-gates")]
     let mut fixed_install = FixedGateInstallation { complete: false };
-    // SAFETY: the installing thread, before application threads; the count
-    // issues raw syscalls through the trusted gate.
-    #[cfg(feature = "fixed-syscall-gates")]
-    if !private_initial
-        && unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() } != Some(0)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-        ));
-    }
     install_try!(crate::syscall_fallback::initialize());
     #[cfg(feature = "exec-private-init")]
     let mut restored_tool = None;
@@ -1653,19 +1642,12 @@ where
     install_try!(runtime::preflight_instruction_faulting(
         instruction_subscriptions
     ));
-    // Publish only after faulting admission, re-checking the filter state
-    // Tool code in the window could have changed. Still before vDSO
-    // patching, signal-state preparation and every runtime signal action
-    // or filter, which must select this page.
+    // Publish only after faulting admission. Still before vDSO patching,
+    // signal-state preparation and every runtime signal action or filter,
+    // which must select this page. A filter the process inherited stays
+    // beneath the runtime's, as in the shared installer.
     #[cfg(feature = "fixed-syscall-gates")]
     if !private_initial {
-        // SAFETY: as the early check above, on the installing thread.
-        if unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() } != Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-            ));
-        }
         install_try!(unsafe { reverie_inguest::trap::prepare_fixed_gates() });
     }
     // A launcher that sends tool data puts the selection in the bootstrap,

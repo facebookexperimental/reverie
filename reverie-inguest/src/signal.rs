@@ -121,10 +121,17 @@ unsafe extern "C" {
 ///
 /// Every runtime signal handler returns through it (`SA_RESTORER`), so a
 /// syscall filter can admit `rt_sigreturn` only at
-/// [`signal_restorer_return_ip`] (signal phase 1, design section 3).
+/// [`signal_restorer_return_ip`] (signal phase 1, design section 3). Once
+/// fixed gates are published it is on the fixed page: its plain restorer, or
+/// with the paused clock its paused one, which returns through the same
+/// `rt_sigreturn`.
 pub fn signal_restorer() -> u64 {
     #[cfg(feature = "fixed-syscall-gates")]
     if crate::trap::fixed_gates_published() {
+        #[cfg(target_arch = "x86_64")]
+        if crate::trap::paused_clock() {
+            return crate::trap::FIXED_PAUSED_SIGNAL_RESTORER_ENTRY;
+        }
         return crate::trap::FIXED_SIGNAL_RESTORER_ENTRY;
     }
     #[cfg(target_arch = "x86_64")]

@@ -123,8 +123,11 @@ fn full_tool_uses_fixed_gates_and_protects_them_across_fork() {
     assert_eq!(output.stdout, b"fixed FullTool: private=untrapped guest=trapped legacy=trapped errno=EBADF mappings=8-refused outside=usable brk=unchanged fork=inherited restorer=fixed\n");
 }
 
+/// A collision and invalid selectors are refused by name; a filter the
+/// process inherited that traps none of the runtime's calls is stacked
+/// beneath the runtime's (its verdict on a forwarded call is the guest's).
 #[test]
-fn fixed_gate_installation_refuses_collisions_and_inherited_filters() {
+fn fixed_gate_installation_refuses_collisions_and_stacks_on_inherited_filters() {
     for (mode, expected) in [
         (
             "fixed-gate-collision",
@@ -132,7 +135,7 @@ fn fixed_gate_installation_refuses_collisions_and_inherited_filters() {
         ),
         (
             "fixed-gate-inherited-filter",
-            "fixed gate inherited filter: refused page=absent dispatcher=absent\n",
+            "fixed gate inherited filter: stacked page=fixed filters=2 guest=trapped mkdir=EPERM\n",
         ),
         (
             "fixed-gate-invalid-site-patching",
@@ -153,15 +156,17 @@ fn fixed_gate_installation_refuses_collisions_and_inherited_filters() {
         let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
         let directory = tempfile::tempdir().unwrap();
         // Collision is detected at publication, after the coordinator
-        // connect and faulting admission, so only it gets a live server;
-        // every other case refuses before connecting.
-        let (socket, _coordinator) = if mode == "fixed-gate-collision" {
-            let socket = directory.path().join("coordinator.sock");
-            let coordinator = start_coordinator(binary, &socket);
-            (socket, Some(coordinator))
-        } else {
-            (directory.path().join("no-server"), None)
-        };
+        // connect and faulting admission, and a stacked installation
+        // completes, so only they get a live server; every other case
+        // refuses before connecting.
+        let (socket, _coordinator) =
+            if mode == "fixed-gate-collision" || mode == "fixed-gate-inherited-filter" {
+                let socket = directory.path().join("coordinator.sock");
+                let coordinator = start_coordinator(binary, &socket);
+                (socket, Some(coordinator))
+            } else {
+                (directory.path().join("no-server"), None)
+            };
         let mut command = Command::new(binary);
         command.arg(mode).arg(&socket);
         let output = bounded_output(command);
@@ -202,6 +207,8 @@ fn preflight_refusal_never_connects() {
     );
 }
 
+/// A failure after publication ends the process through the fixed gate with
+/// status 127, and names its reason on standard error.
 #[test]
 fn failed_installation_after_publication_terminates_through_fixed_gate() {
     let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
@@ -213,7 +220,71 @@ fn failed_installation_after_publication_terminates_through_fixed_gate() {
     let output = bounded_output(command);
     assert_eq!(output.status.code(), Some(127), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "reverie-inguest: installation failed after the fixed syscall gates were published, \
+         so the process ends: in-guest signal delivery refuses a runtime with site patching on\n",
+        "{output:?}"
+    );
+}
+
+/// A filter the process inherited that traps getpid, a syscall installation
+/// makes itself: the installation's SIGSYS reporter names the call (number
+/// 39, the filter's data 42) and ends the process with status 127.
+#[test]
+fn an_inherited_filter_trapping_the_installation_is_named() {
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let mut command = Command::new(binary);
+    command.arg("fixed-gate-inherited-trap-filter").arg(&socket);
+    let output = bounded_output(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        stderr.starts_with(
+            "reverie-inguest: a seccomp filter this process inherited traps syscall 39 \
+             (filter data 42) at 0x"
+        ) && stderr.ends_with(
+            ", which the runtime makes while it installs; the runtime cannot serve this \
+             process under that filter, so it ends\n"
+        ),
+        "{output:?}"
+    );
+}
+
+/// A filter the process inherited that traps getppid, which installation
+/// does not make: installation completes, and when the Tool forwards the
+/// guest's getppid through the runtime's gate, the runtime's SIGSYS handler
+/// names the trapped call (number 110, data 43, at the return address of one
+/// of the fixed page's two gates) and ends the process with status 127.
+#[test]
+fn an_inherited_filter_trapping_a_forwarded_call_is_named() {
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let mut command = Command::new(binary);
+    command
+        .arg("fixed-gate-inherited-late-trap-filter")
+        .arg(&socket);
+    let output = bounded_output(command);
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        ["0x500000000082", "0x500000000202"].iter().any(|gate| {
+            stderr
+                == format!(
+                    "reverie-inguest: a seccomp filter this process inherited traps syscall \
+                     110 (filter data 43) at {gate}, which the runtime makes through its own \
+                     gate; the runtime cannot serve this process under that filter, so it ends\n"
+                )
+        }),
+        "{output:?}"
+    );
 }
 
 #[test]

@@ -21,7 +21,11 @@
 //! The order of the steps below is the shared installation order every
 //! host runs; a step a host does not need is a no-op. Fixed gates publish
 //! only after instruction-faulting admission (the guard exists from
-//! `preflight` on), before any kernel-visible signal action or filter.
+//! `preflight` on), before any kernel-visible signal action or filter that
+//! can return. The one action installed earlier is the installation's SIGSYS
+//! reporter (`trap::inherited_filter::InstallReporter`), which never
+//! returns: a filter the process inherited is admitted beneath the runtime's,
+//! and the reporter names one that traps a syscall the installation makes.
 
 use std::io;
 use std::path::Path;
@@ -60,6 +64,7 @@ use crate::guest::trap_dispatch::InGuestDispatcher;
 use crate::lifecycle::InProcessSeccomp;
 use crate::lifecycle::RuntimeConfig;
 use crate::stats::GuestStatsHooks;
+use crate::trap::inherited_filter::InstallReporter;
 use crate::trap::raw_syscall6;
 
 /// A backend's part in [`install_tool_with`]: its patcher, the steps that
@@ -75,7 +80,8 @@ use crate::trap::raw_syscall6;
 /// guest code or install a seccomp filter. No step before fixed-gate
 /// publication (through [`Self::prepare_entries`]) may install a
 /// kernel-visible signal action or publish a reachable patched site: every
-/// runtime action and filter must select the published page. A signal
+/// runtime action that can return, and the filter, must select the
+/// published page. A signal
 /// handler a later step installs (such as LiteInst's SIGTRAP guard router)
 /// must use the runtime's raw signal operations and return through its
 /// private restorer.
@@ -295,37 +301,42 @@ where
     // Everything installation allocates lives in the runtime's private Tool
     // heap, never in the guest's own malloc heap; see LiteInst's installer.
     let _private_allocations = crate::guest::alloc::enter_dispatch();
+    // Until the runtime's own SIGSYS handler comes with its filter, a seccomp
+    // SIGSYS can come only from a filter the process inherited, trapping a
+    // syscall this installation makes; the reporter names it and ends the
+    // process. Any other inherited filter is admitted: the runtime's filter
+    // stacks on it (`trap::inherited_filter`). In a process where an earlier
+    // installation already installed the runtime's filter, its handler stays.
+    // SAFETY: the installing thread, before any runtime signal action.
+    let reporter = if crate::seccomp::runtime_filter_installed() {
+        None
+    } else {
+        Some(unsafe { InstallReporter::arm()? })
+    };
     host.preflight()?;
     // The guard exists from here on: in a process whose page an earlier
     // install already published, every later failure must still terminate
-    // through it. In a fresh process it is inert until publication below.
-    #[cfg(feature = "fixed-syscall-gates")]
-    let mut fixed_install = FixedGateInstallation { complete: false };
-    // SAFETY: the installing thread, before application threads; the count
-    // issues raw syscalls through the trusted gate.
-    #[cfg(feature = "fixed-syscall-gates")]
-    if unsafe { crate::guest::sigalrm::seccomp_filter_count() } != Some(0) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-        ));
-    }
-    host.initialize_continuation()?;
-    let rpc = CoordinatorRpc::<T::GlobalState>::connect(
+    // through it, and each reports its reason (`reported`). In a fresh
+    // process it is inert until publication below.
+    let mut fixed_install = FixedGateInstallation::default();
+    fixed_install.reported(host.initialize_continuation())?;
+    let rpc = fixed_install.reported(CoordinatorRpc::<T::GlobalState>::connect(
         coordinator,
         crate::guest::protect::replace_coordinator_fd,
-    )?;
+    ))?;
     // The coordinator supplies the actual typed configuration. Admit this
     // concrete Tool before selecting subscriptions, constructing it or
     // publishing its runtime; Config flags cannot substitute for its role.
-    T::facility_admission(rpc.config()).map_err(io::Error::other)?;
-    crate::guest::protect::reserve_coordinator_fd(rpc.raw_fd())?;
+    fixed_install.reported(T::facility_admission(rpc.config()).map_err(io::Error::other))?;
+    fixed_install.reported(crate::guest::protect::reserve_coordinator_fd(rpc.raw_fd()))?;
     let stats = if let Some(stats_coordinator) = crate::bootstrap::bootstrap_stats_coordinator() {
-        crate::stats::initialize_guest_stats(stats_coordinator)?
+        fixed_install.reported(crate::stats::initialize_guest_stats(stats_coordinator))?
     } else if let Some(stats_coordinator) =
         std::env::var_os(crate::bootstrap::STATS_COORDINATOR_ENV)
     {
-        let stats = crate::stats::initialize_guest_stats(Path::new(&stats_coordinator))?;
+        let stats = fixed_install.reported(crate::stats::initialize_guest_stats(Path::new(
+            &stats_coordinator,
+        )))?;
         // SAFETY: tool installation runs before application-created threads.
         unsafe { std::env::remove_var(crate::bootstrap::STATS_COORDINATOR_ENV) };
         stats
@@ -334,8 +345,8 @@ where
     };
     // Complete the patcher's entries before the guest counter starts, so
     // their setup is not charged to guest progress.
-    host.prepare_entries()?;
-    crate::guest::clock::initialize_rcb_clock()?;
+    fixed_install.reported(host.prepare_entries())?;
+    fixed_install.reported(crate::guest::clock::initialize_rcb_clock())?;
     // The raw syscall, not libc's interposable getpid.
     let pid = Pid::from_raw(unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as i32);
     let configuration = ToolConfiguration::<T>::select(rpc.shared_config());
@@ -351,28 +362,34 @@ where
         cpuid: subscriptions.has_cpuid(),
         rdtsc: subscriptions.has_rdtsc(),
     };
-    crate::guest::instruction::preflight_instruction_faulting(instruction_subscriptions)?;
+    fixed_install.reported(crate::guest::instruction::preflight_instruction_faulting(
+        instruction_subscriptions,
+    ))?;
     // Publish fixed gates only after faulting admission, so an Unsupported
-    // refusal in a fresh process returns by name instead of through the
-    // guard's silent exit. Still before signal-state preparation, Tool
-    // publication and every runtime signal action or filter, which must
-    // select this page. Re-check the filter state here: Tool code ran in
-    // the window since the early check, and publication admits no filter.
+    // refusal in a fresh process returns by name to the caller. Still before
+    // signal-state preparation, Tool publication and every runtime signal
+    // action that can return or filter, which must select this page. A
+    // filter the process inherited stays beneath: the runtime's filter,
+    // installed over it, admits only this page's gates, and on a call the
+    // runtime forwards the inherited filter's verdict is the one the guest
+    // gets without the runtime.
     #[cfg(feature = "fixed-syscall-gates")]
-    unsafe {
-        if crate::guest::sigalrm::seccomp_filter_count() != Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-            ));
-        }
-        crate::trap::prepare_fixed_gates()?;
+    fixed_install.reported(unsafe { crate::trap::prepare_fixed_gates() })?;
+    let site_patching = fixed_install.reported(host.site_patching())?;
+    let vdso_sites = fixed_install.reported(
+        NativeIsa::patch_current_vdso(subscriptions, site_patching)
+            .map_err(|error| io::Error::other(crate::guest::host::describe_reverie_error(&error))),
+    )?;
+    let _signal_state = fixed_install.reported(
+        crate::guest::signal::prepare_guest_signal_state(instruction_subscriptions),
+    )?;
+    // That reset the reporter with every other inherited handler and blocked
+    // every signal until installation ends: install it again and let SIGSYS
+    // through, as the mask restored at the end does.
+    // SAFETY: the installing thread, before any runtime signal action.
+    if let Some(reporter) = &reporter {
+        fixed_install.reported(unsafe { reporter.rearm() })?;
     }
-    let site_patching = host.site_patching()?;
-    let vdso_sites = NativeIsa::patch_current_vdso(subscriptions, site_patching)
-        .map_err(|error| io::Error::other(crate::guest::host::describe_reverie_error(&error)))?;
-    let _signal_state =
-        crate::guest::signal::prepare_guest_signal_state(instruction_subscriptions)?;
     let syscall_subscriptions = subscriptions.iter_syscalls().collect();
     if remove_coordinator_environment {
         // SAFETY: tool installation runs before application-created threads.
@@ -389,18 +406,18 @@ where
     );
     #[cfg(all(feature = "test-thread-admission", feature = "exec-private-init"))]
     crate::guest::exec_private::tool_tls_slots::note_thread_admission_requested(
-        host.thread_admission()?,
+        fixed_install.reported(host.thread_admission())?,
     );
     if let Some(initialize) = initialize {
-        tool_host.prepare_ordinary_root_state(initialize)?;
+        fixed_install.reported(tool_host.prepare_ordinary_root_state(initialize))?;
     }
     if delivers && site_patching {
         // A patched site reaches the Tool without the fallback continuation,
         // which keeps the guest's mask apart from the runtime's.
-        return Err(io::Error::new(
+        return fixed_install.reported(Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "in-guest signal delivery refuses a runtime with site patching on",
-        ));
+        )));
     }
     let paused = paused_clock_route(site_patching, delivers);
     if paused {
@@ -413,14 +430,14 @@ where
         unsafe { crate::guest::clock::pause_rcb_clock_for_installation() };
         // SAFETY: as above; the route meets the mode's requirements
         // (`paused_clock_route`).
-        #[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             crate::trap::select_paused_clock()
         };
     }
     // SAFETY: the one installing thread publishes the one host, before any
     // dispatch or controller activation.
-    unsafe { installed_tool::publish_tool(tool_host)? };
+    fixed_install.reported(unsafe { installed_tool::publish_tool(tool_host) })?;
     // The Tool's signal-delivery predicate, read once for this process image,
     // before any runtime signal action exists: with it the runtime runs under
     // its own mask and keeps the guest's apart (`runtime_mask`). A fork child
@@ -461,10 +478,8 @@ where
             Ok(())
         }
     });
-    #[cfg(feature = "fixed-syscall-gates")]
-    {
-        fixed_install.complete = result.is_ok();
-    }
+    let result = fixed_install.reported(result);
+    fixed_install.complete = result.is_ok();
     if paused && result.is_ok() {
         // Installation's own state goes first, so as little runtime code as
         // possible runs after the counter resumes. What still runs before the
@@ -476,6 +491,8 @@ where
         // bodies are pinned by layout elsewhere, so the start is not moved
         // into them. The lifecycle tests require that offset to be the same
         // in every run (`paused_guest_clock_starts_at_the_same_count_in_every_run`).
+        drop(fixed_install);
+        drop(reporter);
         drop(vdso_sites);
         drop(_signal_state);
         drop(_private_allocations);
@@ -490,25 +507,21 @@ where
 }
 
 /// Whether installation runs the paused guest clock
-/// (`crate::trap::paused_clock`): on x86-64 without fixed gates compiled
-/// (with them, every runtime action names the fixed page's restorer, which
-/// does not resume the counter, and `trap::select_paused_clock` does not
-/// exist), site patching off (no patched
-/// site jumps between guest code and the runtime outside a signal frame) and
-/// without the signal-delivery gate (which delivers guest signals to guest
-/// handlers through frames the runtime does not mark). Thread admission is
-/// off on these routes, and a thread birth refuses under the paused clock
-/// (`trap::thread_clone`). Every other route keeps the sampled clock, which
-/// subtracts each callback's branches.
+/// (`crate::trap::paused_clock`): on x86-64; where fixed gates are compiled,
+/// once they are published (the stubs' gate and the restorer every runtime
+/// action then names, `trap::FIXED_PAUSED_SIGNAL_RESTORER_ENTRY`, are on the
+/// page); site patching off (no patched site jumps between guest code and the
+/// runtime outside a signal frame) and without the signal-delivery gate
+/// (which delivers guest signals to guest handlers through frames the runtime
+/// does not mark). Thread admission is off on these routes, and a thread
+/// birth refuses under the paused clock (`trap::thread_clone`). Every other
+/// route keeps the sampled clock, which subtracts each callback's branches.
 fn paused_clock_route(site_patching: bool, delivers: bool) -> bool {
-    PAUSED_CLOCK_COMPILED && !site_patching && !delivers
+    cfg!(target_arch = "x86_64")
+        && (!cfg!(feature = "fixed-syscall-gates") || crate::trap::fixed_gates_published())
+        && !site_patching
+        && !delivers
 }
-
-/// Whether this build can select the paused guest clock at all: x86-64
-/// without fixed gates (`trap.rs` asserts it is false where they are
-/// compiled).
-pub(crate) const PAUSED_CLOCK_COMPILED: bool =
-    cfg!(target_arch = "x86_64") && !cfg!(feature = "fixed-syscall-gates");
 
 /// The runtime's activation once the Tool is published: option selection,
 /// SIGALRM admission, the patcher's preparation, the instruction handler, the
@@ -582,20 +595,57 @@ fn activate_runtime(
 }
 
 /// A published fixed gate cannot be rolled back while an installed action or
-/// filter can still name it. A failed install must not resume guest code.
-#[cfg(feature = "fixed-syscall-gates")]
+/// filter can still name it. A failed install must not resume guest code:
+/// once the page is published, a failure ends the process here, after its
+/// reason ([`Self::reported`]) goes to standard error through a write that
+/// never waits (`trap::inherited_filter::report_terminal_reason`), since
+/// standard error may be a full blocking pipe. Without published fixed gates
+/// it does nothing.
+#[derive(Default)]
 struct FixedGateInstallation {
     complete: bool,
+    reason: Option<String>,
 }
 
-#[cfg(feature = "fixed-syscall-gates")]
+impl FixedGateInstallation {
+    /// `result`, unchanged; its error, if any, is the reason a published
+    /// installation reports as it ends.
+    fn reported<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(error) = &result {
+            self.reason = Some(crate::guest::support::describe_io_error(error));
+        }
+        result
+    }
+}
+
 impl Drop for FixedGateInstallation {
     fn drop(&mut self) {
         if !self.complete && crate::trap::fixed_gates_published() {
+            let mut line = crate::guest::support::StackLine::new();
+            line.push_bytes(
+                b"reverie-inguest: installation failed after the fixed syscall gates were \
+                  published, so the process ends: ",
+            );
+            line.push_bytes(
+                self.reason
+                    .as_deref()
+                    .unwrap_or("installation did not complete")
+                    .as_bytes(),
+            );
+            line.push_bytes(b"\n");
             unsafe {
-                // Even stderr may be a full blocking pipe. Publication has
-                // made returning unsafe, so diagnostics cannot precede exit.
-                raw_syscall6(libc::SYS_exit_group, [127, 0, 0, 0, 0, 0]);
+                crate::trap::inherited_filter::report_terminal_reason(line.as_bytes());
+                raw_syscall6(
+                    libc::SYS_exit_group,
+                    [
+                        crate::trap::inherited_filter::TERMINAL_STATUS as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
                 crate::arch::trap_unreachable();
             }
         }

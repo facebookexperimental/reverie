@@ -114,10 +114,42 @@ macro_rules! emit_fixed_gate_pages {
     endbr64
     mov eax, 15
     .org \begin + 0x309, 0xcc
+.Lfixed_signal_syscall\@:
     syscall
     .org \begin + 0x30b, 0xcc
 .Lfixed_signal_return\@:
     ud2
+    // The paused guest clock's restorer. A frame the runtime marked as
+    // returning to guest code holds (marker << 32) | counter descriptor in
+    // its siginfo tail; any other word leaves the counter paused. CMOVNE
+    // selects without a branch. The resume is ioctl(descriptor,
+    // PERF_EVENT_IOC_ENABLE, 0) at the native syscall, whose `jmp r12`
+    // returns to the shared tail, and the tail's rt_sigreturn is the one at
+    // 0x309: no conditional branch runs after the resume.
+    .org \begin + 0x320, 0xcc
+.Lfixed_paused_restorer\@:
+    endbr64
+    mov rdi, qword ptr [rsp + {resume_word}]
+    mov rax, rdi
+    shr rax, 32
+    cmp eax, {resume_marker}
+    lea r12, [rip + .Lfixed_paused_return\@]
+    lea r11, [rip + .Lfixed_paused_resume\@]
+    cmovne r11, r12
+    jmp r11
+    .org \begin + 0x360, 0xcc
+.Lfixed_paused_resume\@:
+    endbr64
+    mov edi, edi
+    mov esi, {perf_enable}
+    xor edx, edx
+    mov eax, {sys_ioctl}
+    jmp .Lfixed_native_syscall\@
+    .org \begin + 0x380, 0xcc
+.Lfixed_paused_return\@:
+    endbr64
+    mov eax, 15
+    jmp .Lfixed_signal_syscall\@
     .org \begin + 4096, 0xcc
     .global \end
     .hidden \end
@@ -157,6 +189,10 @@ reverie_inguest_fixed_trusted_syscall:
     .size reverie_inguest_fixed_trusted_syscall, .-reverie_inguest_fixed_trusted_syscall
 "#,
             native_gate = const super::FIXED_NATIVE_ENTRY,
+            resume_word = const super::SIGFRAME_UCONTEXT_BYTES + super::RESUME_COUNTING_OFFSET,
+            resume_marker = const super::RESUME_COUNTING_MARKER,
+            perf_enable = const super::PERF_EVENT_IOC_ENABLE,
+            sys_ioctl = const libc::SYS_ioctl,
         );
     };
 }
@@ -296,6 +332,23 @@ fn template_scalar() -> Result<&'static [u8], GateError> {
         || byte(0x30c) != 0x0b
     {
         return Err(GateError::ReturnBytes);
+    }
+    // The paused restorer's entry and both targets its selection jumps to.
+    let mut index = 0_usize;
+    while index < 3 {
+        let entry = match index {
+            0 => 0x320,
+            1 => 0x360,
+            _ => 0x380,
+        };
+        if byte(entry) != 0xf3
+            || byte(entry + 1) != 0x0f
+            || byte(entry + 2) != 0x1e
+            || byte(entry + 3) != 0xfa
+        {
+            return Err(GateError::Entry);
+        }
+        index = index.wrapping_add(1);
     }
     // SAFETY: same exact permanent checked extent, no allocation or copy.
     Ok(unsafe { core::slice::from_raw_parts(base, FIXED_GATE_BYTES as usize) })
@@ -628,6 +681,113 @@ reverie_inguest_fixed_gate_core_alternate:
             &[
                 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b
             ]
+        );
+        // The paused restorer: an entry at each indirect target, and no
+        // syscall instruction of its own (it resumes through 0x80 and returns
+        // through the rt_sigreturn at 0x309).
+        for entry in [0x320, 0x360, 0x380] {
+            assert_eq!(
+                &bytes[entry..entry + 4],
+                &[0xf3, 0x0f, 0x1e, 0xfa],
+                "{entry:#x}"
+            );
+        }
+        assert!(
+            !bytes[0x30d..0x400]
+                .windows(2)
+                .any(|pair| pair == [0x0f, 0x05])
+        );
+    }
+
+    /// The paused clock's fixed restorer resumes the counter a frame names,
+    /// and only for a frame that carries the resume marker: on a disabled
+    /// software counter of the test's own thread (task clock), in a forked
+    /// child, whose SIGURG handler writes one word into each frame's siginfo
+    /// tail before it returns through the restorer.
+    #[test]
+    fn fixed_paused_restorer_resumes_only_a_marked_frame() {
+        static WORD: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn mark(_: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+            unsafe {
+                info.cast::<u8>()
+                    .add(super::super::RESUME_COUNTING_OFFSET)
+                    .cast::<u64>()
+                    .write_unaligned(WORD.load(Ordering::SeqCst))
+            };
+        }
+        // The counter's count after the restorer returned and some work ran:
+        // 0 while it stays paused; u64::MAX if it cannot be read.
+        unsafe fn count_after_work(fd: i64) -> u64 {
+            let mut spin = 0_u64;
+            for step in 0..2_000_000_u64 {
+                spin = std::hint::black_box(spin.wrapping_add(step));
+            }
+            let mut value = 0_u64;
+            let read = unsafe {
+                super::super::raw_syscall6(
+                    libc::SYS_read,
+                    [fd as u64, (&raw mut value) as u64, 8, 0, 0, 0],
+                )
+            };
+            if read == 8 { value } else { u64::MAX }
+        }
+        // Raises SIGURG with `word` in its frame; the count afterwards.
+        unsafe fn raise_with(word: u64, fd: i64) -> u64 {
+            WORD.store(word, Ordering::SeqCst);
+            if unsafe { crate::signal::raw_raise(libc::SIGURG) }.is_err() {
+                return u64::MAX;
+            }
+            unsafe { count_after_work(fd) }
+        }
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // No panic or allocation in the child: report by exit status.
+            let status = unsafe {
+                // perf_event_attr, version 0 (64 bytes): PERF_TYPE_SOFTWARE,
+                // PERF_COUNT_SW_TASK_CLOCK, created disabled, user time only.
+                let mut attr = [0_u64; 8];
+                attr[0] = 1 | (64 << 32);
+                attr[1] = 1;
+                attr[5] = 1 | (1 << 5) | (1 << 6);
+                let fd = super::super::raw_syscall6(
+                    libc::SYS_perf_event_open,
+                    [attr.as_ptr() as u64, 0, u64::MAX, u64::MAX, 8, 0],
+                );
+                let action = crate::signal::KernelSigaction {
+                    handler: mark as *const () as u64,
+                    flags: (libc::SA_SIGINFO | crate::signal::SA_RESTORER) as u64,
+                    restorer: super::super::FIXED_PAUSED_SIGNAL_RESTORER_ENTRY,
+                    mask: 0,
+                };
+                if prepare().is_err()
+                    || fd < 0
+                    || crate::signal::raw_sigaction(libc::SIGURG, Some(&action), None).is_err()
+                {
+                    2
+                } else if raise_with(0, fd) != 0 {
+                    3
+                } else if raise_with(fd as u64, fd) != 0 {
+                    4
+                } else if !(1..u64::MAX).contains(&raise_with(
+                    super::super::resume_counting_word(fd as i32),
+                    fd,
+                )) {
+                    5
+                } else {
+                    0
+                }
+            };
+            unsafe { libc::_exit(status) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status), "{status:#x}");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "2 setup, 3 an unmarked frame resumed, 4 a word without the marker resumed, \
+             5 a marked frame left the counter paused"
         );
     }
 
