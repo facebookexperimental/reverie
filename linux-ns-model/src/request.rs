@@ -765,7 +765,7 @@ pub(crate) enum Plan {
     Bind(crate::bind::BindPlan),
     Umount(crate::umount::UmountPlan),
     /// A transition committed through the uniform table engine.
-    Table(crate::transition::TablePlan),
+    Table(alloc::boxed::Box<crate::transition::TablePlan>),
 }
 
 /// An admitted, uncommitted transition. It borrows the model
@@ -806,7 +806,7 @@ impl Pending<'_> {
                 crate::umount::commit_umount(self.model, plan, observed)
             }
             (Plan::Table(plan), observed) => {
-                crate::transition::commit_table(self.model, plan, observed, ids, clock)
+                crate::transition::commit_table(self.model, *plan, observed, ids, clock)
             }
         }
     }

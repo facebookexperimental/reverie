@@ -26,6 +26,7 @@ use crate::Errno;
 use crate::errno;
 use crate::injected::Clock;
 use crate::injected::IdSource;
+use crate::injected::Presentation;
 use crate::model::Model;
 use crate::model::join_path;
 use crate::model::relative_below;
@@ -77,6 +78,7 @@ pub(crate) enum TableOp {
     NewNs(crate::newns::NewNsPlan),
     Pivot(crate::pivot::PivotPlan),
     Remount(crate::remount::RemountPlan),
+    NewFs(crate::newfs::NewFsPlan),
 }
 
 /// A transition committed through the table engine.
@@ -147,6 +149,11 @@ pub(crate) struct Deferred {
     /// A bind's root within its source filesystem, as the kernel
     /// reports it.
     pub(crate) bind_root: Option<Vec<u8>>,
+    /// For a new filesystem: the new mount's root as the kernel
+    /// reports it, and the existing superblock the kernel reused
+    /// (keyed filesystem types only).
+    pub(crate) new_root: Option<Vec<u8>>,
+    pub(crate) reused_sb: Option<crate::types::SbId>,
 }
 
 /// Identifiers for the scratch run: drawn downward from the top of
@@ -215,6 +222,7 @@ fn apply(
             changed: crate::remount::apply(model, p),
             ..Applied::default()
         },
+        TableOp::NewFs(p) => apply_new_fs(model, p, deferred, ids, clock),
     };
     if applied.observed_ns.is_none() {
         applied.observed_ns = Some(plan.ns);
@@ -249,7 +257,120 @@ fn deferred_facts(
             })?;
         d.bind_root = Some(row.root.clone());
     }
+    if let TableOp::NewFs(p) = &plan.op {
+        let parent_k = model.mounts[&p.parent].kernel_id.ok_or_else(|| {
+            divergence("mount target has no kernel ID; sync its namespace first".into())
+        })?;
+        let row = rows
+            .iter()
+            .filter(|r| {
+                r.parent_id == parent_k
+                    && r.mount_point == p.target_visible
+                    && !model.by_kernel.contains_key(&r.mount_id)
+            })
+            .min_by_key(|r| r.mount_id)
+            .ok_or_else(|| {
+                divergence(format!(
+                    "no new mount at the mount target {} in the kernel table",
+                    String::from_utf8_lossy(&p.target_visible)
+                ))
+            })?;
+        d.new_root = Some(row.root.clone());
+        if crate::newfs::KEYED.contains(&p.fs_type.as_slice()) {
+            d.reused_sb = rows
+                .iter()
+                .filter(|r| r.superblock == row.superblock && r.mount_id != row.mount_id)
+                .filter_map(|r| model.by_kernel.get(&r.mount_id))
+                .map(|mid| model.mounts[mid].sb)
+                .next();
+        }
+    }
     Ok(d)
+}
+
+/// Create a new filesystem's mount (and its propagation copies).
+fn apply_new_fs(
+    model: &mut Model,
+    plan: &crate::newfs::NewFsPlan,
+    deferred: &Deferred,
+    ids: &mut dyn IdSource,
+    clock: &mut dyn Clock,
+) -> Applied {
+    let sb = match deferred.reused_sb {
+        Some(sb) => sb,
+        None => {
+            let sb = crate::types::SbId(model.next_sb);
+            model.next_sb += 1;
+            let dev_minor = ids.next_id(IdKind::DeviceMinor) as u32;
+            let fsid = ids.next_id(IdKind::FilesystemId);
+            model.superblocks.insert(
+                sb,
+                crate::mount::Superblock {
+                    id: sb,
+                    dev_major: plan.facts.dev_major,
+                    dev_minor,
+                    fsid,
+                    facts: plan.facts.clone(),
+                    owner_user_ns: model
+                        .mounts
+                        .get(&plan.parent)
+                        .and_then(|m| model.namespaces.get(&m.ns))
+                        .and_then(|n| n.owner_user_ns),
+                    kernel_fs_type: Some(plan.fs_type.clone()),
+                    created_with: Some(crate::mount::CreatedWith {
+                        requested: plan.requested.clone(),
+                        effective: plan.effective.clone(),
+                    }),
+                },
+            );
+            sb
+        }
+    };
+    let group = plan.parent_shared.then(|| ids.next_id(IdKind::PeerGroup));
+    let created_at = clock.now();
+    let root = deferred.new_root.clone().unwrap_or_else(|| b"/".to_vec());
+    let mut sets: Vec<(MountId, Vec<u8>, Option<crate::model::ReceiverKind>)> =
+        alloc::vec![(plan.parent, plan.rel.clone(), None)];
+    for c in &plan.copies {
+        sets.push((c.parent, c.rel.clone(), Some(c.kind)));
+    }
+    let mut created = Vec::new();
+    for (parent, at, kind) in sets {
+        let id = MountId(ids.next_id(IdKind::Mount));
+        let propagation = match (group, kind) {
+            (None, _) => Propagation::Private,
+            (Some(g), Some(crate::model::ReceiverKind::Slave)) => Propagation::Slave(Some(g)),
+            (Some(g), _) => Propagation::Shared(g),
+        };
+        let seq = model.next_seq;
+        model.next_seq += 1;
+        let ns = model.mounts[&parent].ns;
+        model.mounts.insert(
+            id,
+            Mount {
+                id,
+                kernel_id: None,
+                ns,
+                parent,
+                mountpoint_in_parent: at,
+                root: root.clone(),
+                kernel_root: root.clone(),
+                sb,
+                mount_options: crate::attrs::render_mount_options(plan.attrs),
+                attrs: plan.attrs,
+                locks: MountLocks::default(),
+                propagation,
+                state: MountState::Visible,
+                created: created_at,
+                seq,
+            },
+        );
+        created.push(id);
+    }
+    Applied {
+        created,
+        ..Applied::default()
+    }
 }
 
 /// Commit a table-planned transition (see the module comment).
@@ -539,6 +660,7 @@ pub(crate) fn plan(
     caller: &CallerContext,
     request: &Request,
     lookups: &[Result<IdentifiedPath, Errno>],
+    presentation: Option<&dyn Presentation>,
 ) -> Result<Result<Plan, Refusal>, Divergence> {
     match request {
         Request::Bind(req) => {
@@ -555,7 +677,14 @@ pub(crate) fn plan(
                     lookups.len()
                 )));
             }
-            plan_mount(model, caller, &m, Some(&lookups[0]), &lookups[1])
+            plan_mount(
+                model,
+                caller,
+                &m,
+                Some(&lookups[0]),
+                &lookups[1],
+                presentation,
+            )
         }
         Request::Mount(req) => match req.kind() {
             MountKind::Bind { .. } | MountKind::Move => plan_mount(
@@ -564,8 +693,9 @@ pub(crate) fn plan(
                 req,
                 Some(lookup(lookups, 0)?),
                 lookup(lookups, 1)?,
+                presentation,
             ),
-            _ => plan_mount(model, caller, req, None, lookup(lookups, 0)?),
+            _ => plan_mount(model, caller, req, None, lookup(lookups, 0)?, presentation),
         },
         Request::Umount(req) => {
             // ksys_umount: flag validity first, then the lookup.
@@ -592,6 +722,7 @@ fn plan_mount(
     req: &MountRequest,
     source: Option<&Result<IdentifiedPath, Errno>>,
     target: &Result<IdentifiedPath, Errno>,
+    presentation: Option<&dyn Presentation>,
 ) -> Result<Result<Plan, Refusal>, Divergence> {
     // do_mount: the target lookup comes first; then path_mount's
     // MS_NOUSER check and may_mount.
@@ -632,10 +763,10 @@ fn plan_mount(
             };
             let is_root = tgt.is_mount_root && tgt.below_mount_root.is_empty();
             match crate::propagation::plan(target, is_root, flags) {
-                Ok(p) => Ok(Ok(Plan::Table(TablePlan::new(
+                Ok(p) => Ok(Ok(Plan::Table(alloc::boxed::Box::new(TablePlan::new(
                     caller.mount_ns,
                     TableOp::Propagation(p),
-                )))),
+                ))))),
                 Err(r) => Ok(Err(r)),
             }
         }
@@ -659,14 +790,66 @@ fn plan_mount(
                     if let TableOp::Remount(p) = &t.op {
                         t.busy_ok = crate::remount::may_be_busy(model, p);
                     }
-                    Ok(Ok(Plan::Table(t)))
+                    Ok(Ok(Plan::Table(alloc::boxed::Box::new(t))))
                 }
                 Err(r) => Ok(Err(r)),
             }
         }
         MountKind::Move => refuse(errno::EPERM, RefuseReason::Unsupported("move-mount")),
         MountKind::NewFilesystem => {
-            refuse(errno::EPERM, RefuseReason::Unsupported("new-filesystem"))
+            if let Err(r) = crate::newfs::classify(req.fs_type.as_deref()) {
+                return Ok(Err(r));
+            }
+            let Some(presentation) = presentation else {
+                return refuse(
+                    errno::EPERM,
+                    RefuseReason::Unsupported("new-filesystem-needs-presentation"),
+                );
+            };
+            let fs_type = req.fs_type.clone().unwrap_or_default();
+            let (facts, effective) = match crate::newfs::facts(
+                &fs_type,
+                req.source.as_deref().unwrap_or_default(),
+                req.data.as_deref(),
+                flags,
+                presentation,
+            ) {
+                Ok(v) => v,
+                Err(r) => return Ok(Err(r)),
+            };
+            let parent = match resolve_in_ns(model, caller, tgt, "target")? {
+                Ok(id) => id,
+                Err(r) => return Ok(Err(r)),
+            };
+            if tgt.file_type != crate::types::FileType::Directory {
+                return refuse(errno::ENOTDIR, RefuseReason::TypeMismatch);
+            }
+            let rel = tgt.below_mount_root.clone();
+            let target_visible = join_path(
+                &model
+                    .visible_path(parent)
+                    .ok_or_else(|| divergence("target mount has no visible path".into()))?,
+                &rel,
+            );
+            let copies = crate::bind::receivers_at(model, parent, &rel);
+            let parent_shared = model.mounts[&parent].propagation.peer_group().is_some();
+            let mut t = TablePlan::new(
+                caller.mount_ns,
+                TableOp::NewFs(crate::newfs::NewFsPlan {
+                    parent,
+                    rel,
+                    target_visible,
+                    fs_type,
+                    facts,
+                    attrs: crate::attrs::requested_attrs(flags, None),
+                    requested: req.data.clone(),
+                    effective: effective.clone(),
+                    copies,
+                    parent_shared,
+                }),
+            );
+            t.effective_data = effective;
+            Ok(Ok(Plan::Table(alloc::boxed::Box::new(t))))
         }
         MountKind::InvalidFlags => unreachable!("handled above"),
     }
@@ -676,5 +859,5 @@ fn plan_mount(
 pub(crate) fn table_plan(ns: NsId, op: TableOp, positive_ok: bool) -> Plan {
     let mut t = TablePlan::new(ns, op);
     t.positive_ok = positive_ok;
-    Plan::Table(t)
+    Plan::Table(alloc::boxed::Box::new(t))
 }

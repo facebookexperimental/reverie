@@ -760,7 +760,26 @@ impl Model {
         request: &Request,
         lookups: &[Result<IdentifiedPath, Errno>],
     ) -> Result<Decision<'_>, Divergence> {
-        let planned = crate::transition::plan(self, caller, request, lookups)?;
+        let planned = crate::transition::plan(self, caller, request, lookups, None)?;
+        Ok(match planned {
+            Ok(plan) => Decision::Admit(Pending { model: self, plan }),
+            Err(refusal) => Decision::Refuse(refusal),
+        })
+    }
+
+    /// [`Model::admit_lookups`] with the consumer's presentation,
+    /// which filesystem-creating mounts need (the presented facts of
+    /// the new filesystem, and the memory size behind tmpfs
+    /// defaults). Without it those mounts are refused by name; every
+    /// other request decides the same either way.
+    pub fn admit_with_presentation(
+        &mut self,
+        caller: &CallerContext,
+        request: &Request,
+        lookups: &[Result<IdentifiedPath, Errno>],
+        presentation: &dyn Presentation,
+    ) -> Result<Decision<'_>, Divergence> {
+        let planned = crate::transition::plan(self, caller, request, lookups, Some(presentation))?;
         Ok(match planned {
             Ok(plan) => Decision::Admit(Pending { model: self, plan }),
             Err(refusal) => Decision::Refuse(refusal),
