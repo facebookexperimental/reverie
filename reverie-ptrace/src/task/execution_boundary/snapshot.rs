@@ -49,6 +49,8 @@ fn pending_refusal(reason: PendingReason) -> Refusal {
         PendingReason::OwnerInTransition
         | PendingReason::OwnerNotHeld
         | PendingReason::RetainedVforkChild => Refusal::SnapshotMemberNotHeld,
+        // Future readiness reasons still cannot authorize strict capture.
+        _ => Refusal::SnapshotMemberNotHeld,
     }
 }
 
@@ -100,26 +102,36 @@ pub(super) fn capture(receipt: &Receipt) -> Result<Snapshot, Refusal> {
             receipt.custody.refuse(error.clone());
             Err(error)
         }
-        Err(error) => {
-            // These refusals already preceded reservation in the strict API.
-            // All other strict failures retain its abort-on-failure contract.
-            if !matches!(
-                error,
-                Refusal::SnapshotAlreadyHeld | Refusal::IdentityExhausted
-            ) && receipt
-                .custody
-                .session
-                .upgrade()
-                .is_some_and(|session| !session.is_failed())
-            {
-                receipt.custody.refuse(error.clone());
-            }
-            Err(error)
-        }
+        Err(error) => Err(error),
     }
 }
 
 pub(super) fn try_capture(receipt: &Receipt) -> Result<Attempt, Refusal> {
+    let result = receipt
+        .check_current()
+        .and_then(|()| try_capture_checked(receipt));
+    if let Err(error) = &result {
+        // Only ordinary readiness is retryable. Detected owner/stop invariant
+        // failures end the run even before pinning. These two refusals already
+        // preceded reservation in the strict API and leave existing custody
+        // untouched. Publish outside every inventory, custody and ledger lock;
+        // a failure after pinning has already been published by Snapshot::fail.
+        if !matches!(
+            error,
+            Refusal::SnapshotAlreadyHeld | Refusal::IdentityExhausted
+        ) && receipt
+            .custody
+            .session
+            .upgrade()
+            .is_some_and(|session| !session.is_failed())
+        {
+            receipt.custody.refuse(error.clone());
+        }
+    }
+    result
+}
+
+fn try_capture_checked(receipt: &Receipt) -> Result<Attempt, Refusal> {
     let session = receipt
         .custody
         .session
@@ -290,7 +302,7 @@ fn preflight_states(
             return Err(Refusal::SnapshotAlreadyHeld);
         }
         match state.phase {
-            Phase::Aborted | Phase::Retired => return Err(Refusal::SnapshotMemberNotHeld),
+            Phase::Aborted => return Err(Refusal::SnapshotMemberNotHeld),
             Phase::Observing(sequence) => {
                 if !state
                     .observed
@@ -302,7 +314,15 @@ fn preflight_states(
                     return Err(Refusal::SnapshotMemberNotHeld);
                 }
             }
-            _ => return Ok(Some(PendingReason::OwnerNotHeld)),
+            // Terminal recovery precedes the asynchronous Tool exit hook and
+            // removal from the retained inventory. A normally retiring owner
+            // is not a corrupt owner merely because another callback ran now.
+            Phase::Retired
+            | Phase::Installed
+            | Phase::Authorized
+            | Phase::Running
+            | Phase::Effect
+            | Phase::Skipping { .. } => return Ok(Some(PendingReason::OwnerNotHeld)),
         }
     }
     Ok(None)

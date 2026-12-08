@@ -281,7 +281,6 @@ impl ExecutionBoundary for Receipt {
     fn capture_retained_tasks(
         &self,
     ) -> Result<Box<dyn reverie::RetainedTaskSnapshot + '_>, Refusal> {
-        self.check_current()?;
         snapshot::capture(self)
             .map(|snapshot| Box::new(snapshot) as Box<dyn reverie::RetainedTaskSnapshot>)
     }
@@ -289,7 +288,6 @@ impl ExecutionBoundary for Receipt {
     fn try_capture_retained_tasks(
         &self,
     ) -> Result<reverie::RetainedTaskCaptureAttempt<'_>, Refusal> {
-        self.check_current()?;
         snapshot::try_capture(self).map(|attempt| match attempt {
             snapshot::Attempt::NotReady(reason) => {
                 reverie::RetainedTaskCaptureAttempt::NotReady(reason)

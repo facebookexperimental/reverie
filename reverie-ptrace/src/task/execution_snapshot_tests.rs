@@ -22,12 +22,14 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use reverie::BackendFailure;
 use reverie::Errno;
 use reverie::Error;
 use reverie::ExecutionBoundary;
 use reverie::ExecutionBoundaryKind;
 use reverie::ExecutionBoundaryObserver;
 use reverie::ExitStatus;
+use reverie::GlobalRPC;
 use reverie::GlobalTool;
 use reverie::Guest;
 use reverie::MappingBacking;
@@ -77,6 +79,8 @@ enum Case {
     VforkRetained,
     AttemptEffectSibling,
     AttemptNativeClose,
+    AttemptRetiringSibling,
+    StrictRetiringSibling,
 }
 
 impl Case {
@@ -99,6 +103,13 @@ impl Case {
 
     fn attempts_capture(self) -> bool {
         matches!(self, Self::AttemptEffectSibling | Self::AttemptNativeClose)
+    }
+
+    fn retires_sibling(self) -> bool {
+        matches!(
+            self,
+            Self::AttemptRetiringSibling | Self::StrictRetiringSibling
+        )
     }
 }
 
@@ -294,6 +305,27 @@ struct AttemptEvidence {
 }
 
 #[derive(Default)]
+struct RetirementEvidence {
+    child: AtomicI32,
+    root_held: AtomicBool,
+    thread_hook_waiting: AtomicBool,
+    thread_hook_released: AtomicBool,
+    thread_hook_release: Notify,
+    process_hook_returned: AtomicBool,
+    failures: Mutex<Vec<BackendFailure>>,
+}
+
+struct ReleaseRetiringHook<'a>(&'a Notify);
+
+impl Drop for ReleaseRetiringHook<'_> {
+    fn drop(&mut self) {
+        // Both a deliberate release and a failed assertion let the actual
+        // consuming exit hook return; neither fabricates its owner retirement.
+        self.0.notify_one();
+    }
+}
+
+#[derive(Default)]
 struct Evidence {
     boundaries: Mutex<Vec<BoundarySeen>>,
     captures: Mutex<Vec<u64>>,
@@ -316,6 +348,7 @@ struct Evidence {
     native_completion: Mutex<Option<NativeOperationCompletion>>,
     rename: Option<(usize, PathBuf, PathBuf)>,
     attempt: AttemptEvidence,
+    retirement: RetirementEvidence,
 }
 
 thread_local! {
@@ -336,6 +369,12 @@ impl GlobalTool for Global {
     }
 
     async fn receive_rpc(&self, _: Pid, _: ()) {}
+
+    fn report_backend_failure(&self, event: BackendFailure) {
+        if self.0.retirement.child.load(Ordering::SeqCst) > 0 {
+            self.0.retirement.failures.lock().unwrap().push(event);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -603,7 +642,9 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
             | Case::InstalledEffectSibling
             | Case::VforkRetained
             | Case::AttemptEffectSibling
-            | Case::AttemptNativeClose => unreachable!(),
+            | Case::AttemptNativeClose
+            | Case::AttemptRetiringSibling
+            | Case::StrictRetiringSibling => unreachable!(),
         }
         Ok(())
     }
@@ -735,6 +776,7 @@ fn expect_pending(
             panic!("retry capture granted custody before the owner was ready");
         }
         Err(error) => panic!("retry capture fatally refused a pending owner: {error}"),
+        Ok(_) => panic!("retry capture returned an unknown capture outcome"),
     };
     assert_eq!(pending, expected);
     evidence.attempt.pending.lock().unwrap().push(pending);
@@ -754,6 +796,7 @@ fn expect_first_capture<'a>(
             panic!("retry capture stayed pending after authentic readiness: {reason:?}");
         }
         Err(error) => panic!("retry capture refused after authentic readiness: {error}"),
+        Ok(_) => panic!("retry capture returned an unknown capture outcome"),
     };
     // The ptrace registry starts at zero. An earlier NotReady must neither
     // reserve a collection nor consume the first published capture identity.
@@ -1003,6 +1046,171 @@ async fn handle_attempt_syscall<G: Guest<SnapshotTool>>(
     Ok(701)
 }
 
+struct RetirementObserver {
+    config: Config,
+    root: bool,
+}
+
+#[async_trait::async_trait]
+impl ExecutionBoundaryObserver<Global, usize> for RetirementObserver {
+    async fn observe(
+        &self,
+        global: &Global,
+        state: &usize,
+        boundary: &dyn ExecutionBoundary,
+    ) -> Result<(), Error> {
+        let evidence = &global.0;
+        assert!(self.config.case.retires_sibling());
+        assert_eq!(*state, 1);
+        assert_eq!(
+            self.root,
+            boundary.tid().as_raw() == evidence.root.load(Ordering::SeqCst)
+        );
+        boundary.check_current().unwrap();
+        {
+            let mut rows = evidence.attempt.boundaries.lock().unwrap();
+            assert!(
+                rows.len() < 3,
+                "retirement fixture boundary budget exhausted"
+            );
+            if let Some(previous) = rows.iter().find(|row| row.tid == boundary.tid()) {
+                assert!(boundary.sequence() > previous.sequence);
+            }
+            rows.push(BoundarySeen {
+                tid: boundary.tid(),
+                pid: boundary.pid(),
+                sequence: boundary.sequence(),
+                kind: boundary.kind(),
+                ticks: boundary.clock_ticks(),
+            });
+        }
+
+        if boundary.kind() == ExecutionBoundaryKind::ArrivedAtSyscall {
+            assert!(self.root);
+            assert_eq!(self.config.case, Case::AttemptRetiringSibling);
+            assert!(evidence.capture_released.load(Ordering::SeqCst));
+            assert!(
+                evidence
+                    .retirement
+                    .process_hook_returned
+                    .load(Ordering::SeqCst)
+            );
+            assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 1);
+            assert_eq!(word(self.config.words, 1).load(Ordering::SeqCst), 1);
+            return Err(anyhow::anyhow!(FINISHED).into());
+        }
+
+        assert_eq!(boundary.kind(), ExecutionBoundaryKind::ReadyAfterSyscall);
+        if !self.root {
+            assert_eq!(
+                evidence.retirement.child.compare_exchange(
+                    0,
+                    boundary.tid().as_raw(),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ),
+                Ok(0)
+            );
+            wait_for(evidence, || {
+                evidence.retirement.root_held.load(Ordering::SeqCst)
+            })
+            .await;
+            // Return the real continuation. The child writes its marker and
+            // exits normally before the consuming Tool hook parks its owner.
+            return Ok(());
+        }
+
+        evidence.retirement.root_held.store(true, Ordering::SeqCst);
+        evidence.changed.notify_waiters();
+        let release_hook = ReleaseRetiringHook(&evidence.retirement.thread_hook_release);
+        wait_for(evidence, || {
+            evidence
+                .retirement
+                .thread_hook_waiting
+                .load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+        assert_eq!(word(self.config.words, 1).load(Ordering::SeqCst), 1);
+        assert!(
+            !evidence
+                .retirement
+                .thread_hook_released
+                .load(Ordering::SeqCst)
+        );
+        assert!(
+            !evidence
+                .retirement
+                .process_hook_returned
+                .load(Ordering::SeqCst)
+        );
+        assert!(evidence.retirement.failures.lock().unwrap().is_empty());
+        if self.config.case == Case::StrictRetiringSibling {
+            let captured = boundary.capture_retained_tasks();
+            // Release even if the strict-publication assertion below fails.
+            // This LocalSet cannot poll the child until this callback yields.
+            drop(release_hook);
+            let refused = match captured {
+                Ok(snapshot) => {
+                    snapshot.release().unwrap();
+                    panic!("strict capture accepted an owner still in its exit hook");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(refused.to_string(), MEMBER_NOT_HELD);
+            {
+                let failures = evidence.retirement.failures.lock().unwrap();
+                assert_eq!(
+                    failures.len(),
+                    1,
+                    "strict retirement refusal was not published before returning to the observer"
+                );
+                assert_eq!(failures[0].pid, boundary.pid());
+                assert_eq!(failures[0].tid, boundary.tid());
+                assert_eq!(failures[0].phase, "ptrace execution boundary");
+            }
+            assert!(
+                boundary.check_current().is_err(),
+                "strict retirement refusal did not fail the run"
+            );
+            evidence.refusals.lock().unwrap().push(refused.to_string());
+            return Err(refused.into());
+        }
+
+        expect_pending(boundary, evidence, RetainedTaskPendingReason::OwnerNotHeld);
+        assert!(evidence.retirement.failures.lock().unwrap().is_empty());
+        assert!(evidence.captures.lock().unwrap().is_empty());
+        drop(release_hook);
+        wait_for(evidence, || {
+            evidence
+                .retirement
+                .process_hook_returned
+                .load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(
+            evidence
+                .retirement
+                .thread_hook_released
+                .load(Ordering::SeqCst)
+        );
+        // All traced task bodies use the same LocalSet. Once the child's final
+        // Tool hook below returns, tool_exit_ordinary and session.finished run
+        // without another await before this notified callback can be polled.
+        let snapshot = expect_first_capture(boundary, evidence, 1);
+        assert_eq!(snapshot.members()[0].tid, boundary.tid());
+        assert_ne!(
+            snapshot.members()[0].tid.as_raw(),
+            evidence.retirement.child.load(Ordering::SeqCst)
+        );
+        assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+        snapshot.release().unwrap();
+        boundary.check_current().unwrap();
+        evidence.capture_released.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[reverie::tool]
 impl Tool for SnapshotTool {
     type GlobalState = Global;
@@ -1040,6 +1248,16 @@ impl Tool for SnapshotTool {
         call: Syscall,
     ) -> Result<i64, Error> {
         let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
+        if self.0.case.retires_sibling() {
+            assert_eq!(call.number(), Sysno::getpid);
+            assert_eq!(*guest.thread_state(), 0);
+            *guest.thread_state_mut() = 1;
+            guest.install_execution_observer(Arc::new(RetirementObserver {
+                config: self.0.clone(),
+                root: guest.is_root_process(),
+            }))?;
+            return Ok(701);
+        }
         if self.0.case.attempts_capture() {
             return handle_attempt_syscall(&self.0, guest, call, &evidence).await;
         }
@@ -1107,9 +1325,82 @@ impl Tool for SnapshotTool {
         }
         Ok(701)
     }
+
+    async fn on_exit_thread<G: GlobalRPC<Self::GlobalState>>(
+        &self,
+        tid: Pid,
+        _: &G,
+        thread_state: usize,
+        status: ExitStatus,
+    ) -> Result<(), Error> {
+        if !self.0.case.retires_sibling() {
+            return Ok(());
+        }
+        let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
+        if tid.as_raw() == evidence.root.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        assert_eq!(
+            tid.as_raw(),
+            evidence.retirement.child.load(Ordering::SeqCst)
+        );
+        assert_eq!(thread_state, 1);
+        assert_eq!(status, ExitStatus::Exited(37));
+        assert_eq!(word(self.0.words, 1).load(Ordering::SeqCst), 1);
+        assert!(
+            !evidence
+                .retirement
+                .thread_hook_waiting
+                .swap(true, Ordering::SeqCst)
+        );
+        evidence.changed.notify_waiters();
+        evidence.retirement.thread_hook_release.notified().await;
+        evidence
+            .retirement
+            .thread_hook_released
+            .store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn on_exit_process<G: GlobalRPC<Self::GlobalState>>(
+        self,
+        pid: Pid,
+        _: &G,
+        status: ExitStatus,
+    ) -> Result<(), Error> {
+        if !self.0.case.retires_sibling() {
+            return Ok(());
+        }
+        let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
+        if pid.as_raw() == evidence.root.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        assert_eq!(
+            pid.as_raw(),
+            evidence.retirement.child.load(Ordering::SeqCst)
+        );
+        assert_eq!(status, ExitStatus::Exited(37));
+        assert!(
+            evidence
+                .retirement
+                .thread_hook_released
+                .load(Ordering::SeqCst)
+        );
+        assert!(
+            !evidence
+                .retirement
+                .process_hook_returned
+                .swap(true, Ordering::SeqCst)
+        );
+        evidence.changed.notify_waiters();
+        Ok(())
+    }
 }
 
 fn guest(config: Config) {
+    if config.case.retires_sibling() {
+        return retirement_guest(config);
+    }
     if config.case.attempts_capture() {
         return attempt_guest(config);
     }
@@ -1182,6 +1473,32 @@ fn attempt_guest(config: Config) {
                 libc::syscall(libc::SYS_getppid);
                 libc::_exit(99);
             }
+        }
+        assert_eq!(libc::syscall(libc::SYS_getpid), 701);
+        word(config.words, 0).store(1, Ordering::SeqCst);
+        libc::syscall(libc::SYS_getppid);
+        libc::_exit(99);
+    }
+}
+
+fn retirement_guest(config: Config) {
+    unsafe {
+        // Set the real disposition before birth or observer installation.
+        // This fixture tests owner retirement, not the unported delivery of a
+        // parent's SIGCHLD through an enrolled execution boundary.
+        let mut ignore: libc::sigaction = std::mem::zeroed();
+        ignore.sa_sigaction = libc::SIG_IGN;
+        assert_eq!(libc::sigemptyset(&mut ignore.sa_mask), 0);
+        assert_eq!(
+            libc::sigaction(libc::SIGCHLD, &ignore, std::ptr::null_mut()),
+            0
+        );
+        let child = libc::fork();
+        assert!(child >= 0);
+        if child == 0 {
+            assert_eq!(libc::syscall(libc::SYS_getpid), 701);
+            word(config.words, 1).store(1, Ordering::SeqCst);
+            libc::_exit(37);
         }
         assert_eq!(libc::syscall(libc::SYS_getpid), 701);
         word(config.words, 0).store(1, Ordering::SeqCst);
@@ -1512,4 +1829,81 @@ fn retry_capture_waits_for_a_real_open_operation_to_close() {
             .unwrap()
             .effects_complete()
     );
+}
+
+#[test]
+fn retry_capture_waits_for_a_normal_exited_owners_consuming_hook() {
+    let (words, evidence, completed) = run(Case::AttemptRetiringSibling);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert_eq!(words.read(0), 1);
+    assert_eq!(words.read(1), 1);
+    assert_eq!(evidence.captures.lock().unwrap().as_slice(), [1]);
+    assert_eq!(
+        evidence.attempt.pending.lock().unwrap().as_slice(),
+        [RetainedTaskPendingReason::OwnerNotHeld]
+    );
+    assert!(evidence.retirement.child.load(Ordering::SeqCst) > 0);
+    assert!(evidence.retirement.root_held.load(Ordering::SeqCst));
+    assert!(
+        evidence
+            .retirement
+            .thread_hook_waiting
+            .load(Ordering::SeqCst)
+    );
+    assert!(
+        evidence
+            .retirement
+            .thread_hook_released
+            .load(Ordering::SeqCst)
+    );
+    assert!(
+        evidence
+            .retirement
+            .process_hook_returned
+            .load(Ordering::SeqCst)
+    );
+    assert!(evidence.capture_released.load(Ordering::SeqCst));
+    assert_eq!(evidence.attempt.boundaries.lock().unwrap().len(), 3);
+    assert!(evidence.refusals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn strict_capture_still_fails_while_a_normal_exited_owner_is_retained() {
+    let (words, evidence, completed) = run(Case::StrictRetiringSibling);
+    let error = completed.result.unwrap_err();
+    assert_eq!(error.primary().to_string(), MEMBER_NOT_HELD);
+    assert_eq!(words.read(0), 0);
+    assert_eq!(words.read(1), 1);
+    assert_eq!(
+        evidence.refusals.lock().unwrap().as_slice(),
+        [MEMBER_NOT_HELD]
+    );
+    assert!(evidence.retirement.child.load(Ordering::SeqCst) > 0);
+    assert!(
+        evidence
+            .retirement
+            .thread_hook_waiting
+            .load(Ordering::SeqCst)
+    );
+    assert!(
+        evidence
+            .retirement
+            .thread_hook_released
+            .load(Ordering::SeqCst)
+    );
+    assert!(
+        evidence
+            .retirement
+            .process_hook_returned
+            .load(Ordering::SeqCst)
+    );
+    assert!(evidence.captures.lock().unwrap().is_empty());
+    assert!(evidence.attempt.pending.lock().unwrap().is_empty());
+    assert!(!evidence.capture_released.load(Ordering::SeqCst));
+    assert_eq!(evidence.attempt.boundaries.lock().unwrap().len(), 2);
 }

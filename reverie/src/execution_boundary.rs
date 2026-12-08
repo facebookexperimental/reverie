@@ -86,8 +86,10 @@ pub trait ExecutionBoundary: Send + Sync {
     /// release fails the run and retains terminal recovery.
     /// Failure after reserving a collection also fails the run, including a
     /// partial capture; it is not permission to retry or release captured peers.
-    /// Unsupported capture or an already-held collection can refuse before
-    /// making a new reservation.
+    /// Unsupported capture, an already-held collection or checked collection
+    /// identity exhaustion can refuse without failing the run or making a new
+    /// reservation. Detected owner/stop invariant failures fail the run even
+    /// before reservation.
     ///
     /// This strict operation fails the run when an owner is not ready, even
     /// before any pin is installed. Do not use it to poll readiness; use
@@ -116,10 +118,13 @@ pub trait ExecutionBoundary: Send + Sync {
     /// Not-ready reasons are observations, not scheduling order or a promise
     /// that waiting will make progress. Coordinate actual owner transitions;
     /// do not busy-poll or turn the number of attempts into guest-visible state.
-    /// Identity/stop failures are not not-ready results. Failure after pinning
-    /// still fails the run and retains terminal recovery, and may synchronously
-    /// reenter [`crate::GlobalTool::report_backend_failure`]. Hold no lock that
-    /// callback may acquire, including when dropping a successful capture.
+    /// Detected owner/stop invariant failures are not not-ready results: they
+    /// fail the run even before pinning and retain terminal recovery. Unsupported
+    /// capture, an already-held collection and checked collection identity
+    /// exhaustion refuse without failing the run or reserving a new collection.
+    /// Failure after pinning also fails the run. Failure publication can
+    /// synchronously reenter [`crate::GlobalTool::report_backend_failure`]. Hold
+    /// no lock that callback may acquire, including when dropping a capture.
     fn try_capture_retained_tasks(
         &self,
     ) -> Result<RetainedTaskCaptureAttempt<'_>, ExecutionBoundaryRefusal> {
@@ -130,11 +135,13 @@ pub trait ExecutionBoundary: Send + Sync {
 /// Why an attempt cannot yet capture the backend's complete retained inventory.
 /// These reasons convey no execution permission or physical-membership proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RetainedTaskPendingReason {
     /// Registration, initialization or retirement has not produced matching
     /// complete retained-owner inventories.
     OwnerInTransition,
-    /// An owner has no installed observer or is outside its held callback.
+    /// An owner has no installed observer or is outside its held callback,
+    /// including a normally retired owner still retained during its exit hook.
     OwnerNotHeld,
     /// A retained native operation is not affirmatively closed and complete.
     NativeWorkUnsettled,
@@ -144,6 +151,7 @@ pub enum RetainedTaskPendingReason {
 }
 
 /// Either an observation without custody changes, or an actual live capture.
+#[non_exhaustive]
 pub enum RetainedTaskCaptureAttempt<'a> {
     /// No pin, reservation, sequence or execution grant was changed.
     NotReady(RetainedTaskPendingReason),
