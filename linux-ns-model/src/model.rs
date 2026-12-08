@@ -896,6 +896,59 @@ impl Model {
         Ok(detached)
     }
 
+    /// Apply removals made outside the model's transitions while a call was
+    /// performed (between the consumer's reading before it and the reading
+    /// back after it), the way [`Model::detach_vanished`] applies them
+    /// between calls: each of `roots`, with its subtree, is detached, as
+    /// `detach_mounts` detaches it everywhere. `observed` is the reading
+    /// back, which also holds the call's own effects, so it is not checked
+    /// as a whole here (the call's commit checks it next); each detached
+    /// mount must be a visible mount of `ns` bound to a kernel ID the
+    /// reading lacks. Anything else is a [`Divergence`] and leaves the model
+    /// unchanged. Returns the detached mounts, roots first.
+    pub fn detach_vanished_during_call(
+        &mut self,
+        ns: NsId,
+        roots: &[MountId],
+        observed: &[KernelMount],
+    ) -> Result<Vec<MountId>, Divergence> {
+        let listed: BTreeMap<u64, ()> = observed.iter().map(|k| (k.mount_id, ())).collect();
+        let mut detached: Vec<MountId> = Vec::new();
+        for root in roots {
+            for id in crate::propagation::subtree_preorder(self, *root) {
+                let m = &self.mounts[&id];
+                if m.ns != ns || m.state != MountState::Visible {
+                    return Err(Divergence {
+                        detail: format!(
+                            "a mount detached during the call is not a visible mount of the \
+                             namespace (kernel {:?})",
+                            m.kernel_id
+                        ),
+                    });
+                }
+                match m.kernel_id {
+                    Some(k) if !listed.contains_key(&k) => {}
+                    _ => {
+                        return Err(Divergence {
+                            detail: format!(
+                                "a mount below one detached during the call is still listed or \
+                                 was never read (kernel {:?})",
+                                m.kernel_id
+                            ),
+                        });
+                    }
+                }
+                if !detached.contains(&id) {
+                    detached.push(id);
+                }
+            }
+        }
+        for id in &detached {
+            self.mounts.get_mut(id).expect("visible mount").state = MountState::Detached;
+        }
+        Ok(detached)
+    }
+
     /// Whether a caller whose user namespace is `caller`, holding a
     /// capability there, holds it in user namespace `target` too
     /// (`ns_capable(target, ...)`): `cap_capable` (security/commoncap.c)
@@ -913,6 +966,30 @@ impl Model {
             }
         }
         false
+    }
+
+    /// Follow a change the host made, outside the model's transitions, to
+    /// the kernel's name for the root of `mount`: when the host replaces or
+    /// removes the file or directory a bind's root is (a rename over it, an
+    /// unlink), the mount stays attached on the old dentry and Linux names
+    /// its root with a `//deleted` suffix from then on (`d_path` of an
+    /// unlinked dentry). Nothing else about the mount changes, and the
+    /// presented root (`Mount::root`) is the consumer's to keep. A mount the
+    /// model does not hold, or that is not visible, is a [`Divergence`].
+    pub fn follow_kernel_root(
+        &mut self,
+        mount: MountId,
+        kernel_root: Vec<u8>,
+    ) -> Result<(), Divergence> {
+        match self.mounts.get_mut(&mount) {
+            Some(m) if m.state == MountState::Visible => {
+                m.kernel_root = kernel_root;
+                Ok(())
+            }
+            _ => Err(Divergence {
+                detail: format!("a root change names mount {mount:?}, which is not visible"),
+            }),
+        }
     }
 
     /// Bind a kernel ID to a model mount that has none.

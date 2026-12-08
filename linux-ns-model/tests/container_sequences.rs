@@ -852,6 +852,114 @@ fn unshare_copies_an_unbindable_mount_as_private() {
     assert_eq!(done.created.len(), 2);
 }
 
+/// A removal made outside the model while a call is performed:
+/// `detach_vanished_during_call` detaches the named subtrees that the
+/// reading back lacks, whatever else that reading holds (the call's own new
+/// mounts), and refuses, unchanged, a subtree a mount of which is still
+/// listed.
+#[test]
+fn a_mount_removed_during_a_call_detaches_its_subtree() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let table = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+        row(1002, 1001, "/run/user/7", "/", 3),
+        row(1003, 1002, "/run/user/7/doc", "/", 4),
+    ];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let user7 = model.mount_by_kernel(1002).unwrap();
+    let doc = model.mount_by_kernel(1003).unwrap();
+    // The reading back holds a new mount of the call's, and still lists the
+    // submount: refused, nothing changes.
+    let still_listed = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+        row(1003, 1002, "/run/user/7/doc", "/", 4),
+        row(1004, 1000, "/mnt", "/", 5),
+    ];
+    assert!(
+        model
+            .detach_vanished_during_call(ns, &[user7], &still_listed)
+            .is_err()
+    );
+    assert_eq!(model.mount(user7).unwrap().state, MountState::Visible);
+    // The subtree is gone from the reading back: detached, roots first.
+    let after = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+        row(1004, 1000, "/mnt", "/", 5),
+    ];
+    let detached = model
+        .detach_vanished_during_call(ns, &[user7], &after)
+        .expect("fits");
+    assert_eq!(detached, vec![user7, doc]);
+    assert_eq!(model.mount(doc).unwrap().state, MountState::Detached);
+    assert!(model.visible_path(user7).is_none());
+}
+
+/// The host replaces the file a bind's root is: the kernel then names the
+/// root `<path>//deleted`. `follow_kernel_root` records the new name, after
+/// which a reading with it agrees with the model again; before it, the
+/// reading is a divergence.
+#[test]
+fn a_root_the_host_replaced_is_followed() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let table = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/etc/state", "/etc/state", 1),
+    ];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let replaced = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/etc/state", "/etc/state//deleted", 1),
+    ];
+    assert!(model.sync_table(ns, &replaced).is_err());
+    let state = model.mount_by_kernel(1001).unwrap();
+    model
+        .follow_kernel_root(state, b"/etc/state//deleted".to_vec())
+        .expect("visible");
+    assert!(model.sync_table(ns, &replaced).is_ok());
+    assert_eq!(model.mount(state).unwrap().root, b"/etc/state".to_vec());
+}
+
 /// A mount whose mount point is removed outside the model's transitions
 /// (a host that removes a user's runtime directory after unmounting its own
 /// copy) is detached with its subtree in every namespace (`detach_mounts`,
