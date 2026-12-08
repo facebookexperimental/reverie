@@ -48,6 +48,28 @@ const PRELOAD_BOOTSTRAP_HEADER_BYTES_V2: usize = PRELOAD_BOOTSTRAP_MAGIC_V2.len(
 const PRELOAD_BOOTSTRAP_MAGIC_V3: &[u8; 16] = b"REVERIE-LI-V3\0\0\0";
 const PRELOAD_BOOTSTRAP_HEADER_BYTES_V3: usize = PRELOAD_BOOTSTRAP_MAGIC_V3.len() + 7;
 const PRELOAD_BOOTSTRAP_MAX_BYTES: usize = 4096;
+/// Version 4 is the bootstrap a process that executes a new image hands to
+/// that image's runtime ([`SuccessorRecord`]). Its memfd starts with one page,
+/// [`SUCCESSOR_GATE_PAGE_BYTES`] long, that holds the runtime's gate page, so
+/// a launcher can map that page into the new image from this descriptor; the
+/// record follows: the version 3 fields, then the successor's.
+const PRELOAD_BOOTSTRAP_MAGIC_V4: &[u8; 16] = b"REVERIE-LI-V4\0\0\0";
+/// The magic; the coordinator, statistics and tool-data lengths (u16 each);
+/// the site-patching byte; the exec socket, runtime and selector lengths (u16
+/// each); the handoff length (u32); the inherited filter count (u32); the
+/// guest-filter byte; the Tool-output descriptor (i32, -1 for none).
+const PRELOAD_BOOTSTRAP_HEADER_BYTES_V4: usize = PRELOAD_BOOTSTRAP_MAGIC_V4.len() + 26;
+/// Page 0 of a version 4 memfd, which holds the gate page.
+pub const SUCCESSOR_GATE_PAGE_BYTES: usize = 4096;
+/// The largest opaque Tool handoff a version 4 record carries.
+pub const SUCCESSOR_HANDOFF_MAX_BYTES: usize = 2 * 1024 * 1024;
+const PRELOAD_BOOTSTRAP_V4_MAX_BYTES: usize = SUCCESSOR_GATE_PAGE_BYTES
+    + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+    + 6 * u16::MAX as usize
+    + SUCCESSOR_HANDOFF_MAX_BYTES;
+const _: () = assert!(
+    PRELOAD_BOOTSTRAP_MAX_BYTES < SUCCESSOR_GATE_PAGE_BYTES + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+);
 
 /// The statistics coordinator named by the bootstrap this process image took.
 static BOOTSTRAP_STATS_COORDINATOR: OnceLock<PathBuf> = OnceLock::new();
@@ -82,6 +104,33 @@ pub struct PreloadBootstrap {
     pub stats_coordinator: Option<PathBuf>,
     /// The launcher's site-patching selection, when it made one.
     pub site_patching: Option<bool>,
+    /// What the process that executed this image handed to its runtime
+    /// (version 4), or `None` for an image a launcher started.
+    pub successor: Option<SuccessorRecord>,
+}
+
+/// What a process's runtime hands, across an exec, to the runtime of the image
+/// the exec starts (bootstrap version 4), beyond the launcher's own fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuccessorRecord {
+    /// The launcher's exec socket, which the new image's own execs use.
+    pub exec_socket: PathBuf,
+    /// The runtime library the new image's own execs put in `LD_PRELOAD`.
+    pub runtime: PathBuf,
+    /// `Seccomp_filters` of the executing process: the filters the new image
+    /// inherits, the runtime's own included.
+    pub seccomp_filters: u32,
+    /// Whether one of those filters is the guest's own (one the runtime admitted).
+    pub guest_filter: bool,
+    /// The descriptor of the reserved Tool-output socket in the new image, when
+    /// the embedder reserved one.
+    pub tool_output_fd: Option<i32>,
+    /// The executing runtime's snapshot of its settings, in the backend's own
+    /// encoding, so the new image does not read them from its environment.
+    pub selectors: Vec<u8>,
+    /// The Tool's opaque handoff for the new image (`Guest::set_exec_handoff`),
+    /// at most [`SUCCESSOR_HANDOFF_MAX_BYTES`]; empty when the Tool set none.
+    pub handoff: Vec<u8>,
 }
 
 // TODO-HUMAN-REVIEW(PR-139): Review the public inherited preload bootstrap consumer.
@@ -157,28 +206,38 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
     }
     let size = match usize::try_from(unsafe { stat.assume_init() }.st_size) {
         Ok(size)
-            if (PRELOAD_BOOTSTRAP_HEADER_BYTES..=PRELOAD_BOOTSTRAP_MAX_BYTES).contains(&size) =>
+            if (PRELOAD_BOOTSTRAP_HEADER_BYTES..=PRELOAD_BOOTSTRAP_MAX_BYTES).contains(&size)
+                || (SUCCESSOR_GATE_PAGE_BYTES + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+                    ..=PRELOAD_BOOTSTRAP_V4_MAX_BYTES)
+                    .contains(&size) =>
         {
             size
         }
         _ => return Ok(None),
     };
     let mut packet = vec![0_u8; size];
-    let read = unsafe {
-        raw_syscall6(
-            libc::SYS_pread64,
-            [
-                fd as u64,
-                packet.as_mut_ptr() as u64,
-                packet.len() as u64,
-                0,
-                0,
-                0,
-            ],
-        )
-    };
-    if read != size as i64 {
-        return Ok(None);
+    let mut done = 0_usize;
+    while done < size {
+        let read = unsafe {
+            raw_syscall6(
+                libc::SYS_pread64,
+                [
+                    fd as u64,
+                    packet[done..].as_mut_ptr() as u64,
+                    (size - done) as u64,
+                    done as u64,
+                    0,
+                    0,
+                ],
+            )
+        };
+        if read <= 0 {
+            return Ok(None);
+        }
+        done += read as usize;
+    }
+    if size > PRELOAD_BOOTSTRAP_MAX_BYTES {
+        return parse_successor_packet(&packet);
     }
     let magic = packet.get(..PRELOAD_BOOTSTRAP_MAGIC.len());
     let (header, version) = if magic == Some(PRELOAD_BOOTSTRAP_MAGIC) {
@@ -228,7 +287,252 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
         stats_coordinator: (stats_len > 0)
             .then(|| PathBuf::from(OsString::from_vec(packet[path_end..stats_end].to_vec()))),
         site_patching,
+        successor: None,
     }))
+}
+
+/// Decode a version 4 packet: the gate page, then the record. `Ok(None)` when
+/// the record does not carry the version 4 magic; `InvalidData` when it does
+/// but its fields are inconsistent.
+fn parse_successor_packet(packet: &[u8]) -> io::Result<Option<PreloadBootstrap>> {
+    let Some(record) = packet.get(SUCCESSOR_GATE_PAGE_BYTES..) else {
+        return Ok(None);
+    };
+    if record.get(..PRELOAD_BOOTSTRAP_MAGIC_V4.len()) != Some(PRELOAD_BOOTSTRAP_MAGIC_V4)
+        || record.len() < PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+    {
+        return Ok(None);
+    }
+    let invalid = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid LiteInst successor bootstrap: {what}"),
+        )
+    };
+    let fields = &record[PRELOAD_BOOTSTRAP_MAGIC_V4.len()..PRELOAD_BOOTSTRAP_HEADER_BYTES_V4];
+    let u16_at = |offset: usize| u16::from_le_bytes([fields[offset], fields[offset + 1]]) as usize;
+    let u32_at = |offset: usize| {
+        u32::from_le_bytes([
+            fields[offset],
+            fields[offset + 1],
+            fields[offset + 2],
+            fields[offset + 3],
+        ])
+    };
+    let path_len = u16_at(0);
+    let stats_len = u16_at(2);
+    let data_len = u16_at(4);
+    let site_patching = match fields[6] {
+        0 => None,
+        1 => Some(true),
+        2 => Some(false),
+        _ => return Err(invalid("site-patching byte")),
+    };
+    let exec_len = u16_at(7);
+    let runtime_len = u16_at(9);
+    let selectors_len = u16_at(11);
+    let handoff_len = u32_at(13) as usize;
+    let seccomp_filters = u32_at(17);
+    let guest_filter = match fields[21] {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid("guest-filter byte")),
+    };
+    let tool_output_fd = match u32_at(22) as i32 {
+        -1 => None,
+        fd if fd >= 0 => Some(fd),
+        _ => return Err(invalid("Tool-output descriptor")),
+    };
+    if path_len == 0 || exec_len == 0 || runtime_len == 0 {
+        return Err(invalid("empty path"));
+    }
+    if handoff_len > SUCCESSOR_HANDOFF_MAX_BYTES {
+        return Err(invalid("handoff length"));
+    }
+    let lengths = [
+        path_len,
+        stats_len,
+        data_len,
+        exec_len,
+        runtime_len,
+        selectors_len,
+        handoff_len,
+    ];
+    if record.len() != PRELOAD_BOOTSTRAP_HEADER_BYTES_V4 + lengths.iter().sum::<usize>() {
+        return Err(invalid("lengths"));
+    }
+    let mut parts = Vec::with_capacity(lengths.len());
+    let mut start = PRELOAD_BOOTSTRAP_HEADER_BYTES_V4;
+    for length in lengths {
+        parts.push(&record[start..start + length]);
+        start += length;
+    }
+    let path = |bytes: &[u8]| PathBuf::from(OsString::from_vec(bytes.to_vec()));
+    Ok(Some(PreloadBootstrap {
+        coordinator: path(parts[0]),
+        stats_coordinator: (stats_len > 0).then(|| path(parts[1])),
+        tool_data: parts[2].to_vec(),
+        site_patching,
+        successor: Some(SuccessorRecord {
+            exec_socket: path(parts[3]),
+            runtime: path(parts[4]),
+            seccomp_filters,
+            guest_filter,
+            tool_output_fd,
+            selectors: parts[5].to_vec(),
+            handoff: parts[6].to_vec(),
+        }),
+    }))
+}
+
+/// Build the sealed version 4 bootstrap that a process executing a new image
+/// hands to that image's runtime: `gate_page` (exactly
+/// [`SUCCESSOR_GATE_PAGE_BYTES`], the runtime's gate page) at offset 0, then the
+/// launcher's fields this image took and `successor`.
+///
+/// The memfd is executable (`MFD_EXEC`), so a launcher can map its first page
+/// with `PROT_EXEC`, sealed against writes and resizing, and not close-on-exec,
+/// so the new image inherits it; the caller places the descriptor. Raw syscalls
+/// only: this runs inside the guest.
+pub fn create_successor_bootstrap(
+    coordinator: &std::path::Path,
+    stats: Option<&std::path::Path>,
+    site_patching: Option<bool>,
+    tool_data: &[u8],
+    successor: &SuccessorRecord,
+    gate_page: &[u8],
+) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use crate::trap::raw_syscall6;
+    let too_long = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("LiteInst successor bootstrap: {what} exceeds its limit"),
+        )
+    };
+    if gate_page.len() != SUCCESSOR_GATE_PAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LiteInst successor bootstrap: the gate page is not one page",
+        ));
+    }
+    let path = coordinator.as_os_str().as_bytes();
+    let stats = stats.map_or(&[][..], |stats| stats.as_os_str().as_bytes());
+    let exec_socket = successor.exec_socket.as_os_str().as_bytes();
+    let runtime = successor.runtime.as_os_str().as_bytes();
+    if path.is_empty() || exec_socket.is_empty() || runtime.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LiteInst successor bootstrap: a path is empty",
+        ));
+    }
+    let short = |bytes: &[u8], what: &str| {
+        u16::try_from(bytes.len())
+            .map(u16::to_le_bytes)
+            .map_err(|_| too_long(what))
+    };
+    if successor.handoff.len() > SUCCESSOR_HANDOFF_MAX_BYTES {
+        return Err(too_long("the Tool handoff"));
+    }
+    let mut record = Vec::with_capacity(
+        PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+            + path.len()
+            + stats.len()
+            + tool_data.len()
+            + exec_socket.len()
+            + runtime.len()
+            + successor.selectors.len()
+            + successor.handoff.len(),
+    );
+    record.extend_from_slice(PRELOAD_BOOTSTRAP_MAGIC_V4);
+    record.extend_from_slice(&short(path, "the coordinator path")?);
+    record.extend_from_slice(&short(stats, "the statistics path")?);
+    record.extend_from_slice(&short(tool_data, "the tool data")?);
+    record.push(match site_patching {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    });
+    record.extend_from_slice(&short(exec_socket, "the exec socket path")?);
+    record.extend_from_slice(&short(runtime, "the runtime path")?);
+    record.extend_from_slice(&short(&successor.selectors, "the selectors")?);
+    record.extend_from_slice(&(successor.handoff.len() as u32).to_le_bytes());
+    record.extend_from_slice(&successor.seccomp_filters.to_le_bytes());
+    record.push(u8::from(successor.guest_filter));
+    record.extend_from_slice(&successor.tool_output_fd.unwrap_or(-1).to_le_bytes());
+    for part in [
+        path,
+        stats,
+        tool_data,
+        exec_socket,
+        runtime,
+        &successor.selectors[..],
+        &successor.handoff[..],
+    ] {
+        record.extend_from_slice(part);
+    }
+    // MFD_EXEC (include/uapi/linux/memfd.h): executable even where
+    // vm.memfd_noexec makes memfds non-executable by default.
+    const MFD_EXEC: libc::c_uint = 0x0010;
+    let raw = unsafe {
+        raw_syscall6(
+            libc::SYS_memfd_create,
+            [
+                c"reverie-liteinst-successor".as_ptr() as u64,
+                (libc::MFD_ALLOW_SEALING | MFD_EXEC) as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::from_raw_os_error(-raw as i32));
+    }
+    // SAFETY: memfd_create returned this new descriptor, owned here only.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+    for (offset, bytes) in [(0, gate_page), (SUCCESSOR_GATE_PAGE_BYTES, &record[..])] {
+        let mut done = 0_usize;
+        while done < bytes.len() {
+            let wrote = unsafe {
+                raw_syscall6(
+                    libc::SYS_pwrite64,
+                    [
+                        raw as u64,
+                        bytes[done..].as_ptr() as u64,
+                        (bytes.len() - done) as u64,
+                        (offset + done) as u64,
+                        0,
+                        0,
+                    ],
+                )
+            };
+            if wrote <= 0 {
+                return Err(if wrote < 0 {
+                    io::Error::from_raw_os_error(-wrote as i32)
+                } else {
+                    io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "LiteInst successor bootstrap: short write",
+                    )
+                });
+            }
+            done += wrote as usize;
+        }
+    }
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    let sealed = unsafe {
+        raw_syscall6(
+            libc::SYS_fcntl,
+            [raw as u64, libc::F_ADD_SEALS as u64, seals as u64, 0, 0, 0],
+        )
+    };
+    if sealed < 0 {
+        return Err(io::Error::from_raw_os_error(-sealed as i32));
+    }
+    Ok(fd)
 }
 
 /// The sealed bootstrap naming the Tool coordinator, and the statistics
@@ -326,4 +630,187 @@ pub(crate) fn create_preload_bootstrap(
         return Err(io::Error::last_os_error());
     }
     Ok(file.into())
+}
+
+#[cfg(test)]
+mod tests {
+    // The module imports it at the top only with the launcher feature.
+    #[cfg(not(feature = "launcher"))]
+    use std::os::fd::AsRawFd as _;
+    use std::path::Path;
+
+    use super::*;
+
+    const SEALS: libc::c_int =
+        libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+
+    fn successor(handoff: Vec<u8>) -> SuccessorRecord {
+        SuccessorRecord {
+            exec_socket: PathBuf::from("/launch/exec.sock"),
+            runtime: PathBuf::from("/runtime/libtool.so"),
+            seccomp_filters: 2,
+            guest_filter: true,
+            tool_output_fd: Some(1027),
+            selectors: vec![1, 0, 1, 0, 1],
+            handoff,
+        }
+    }
+
+    fn gate_page() -> Vec<u8> {
+        (0..SUCCESSOR_GATE_PAGE_BYTES)
+            .map(|index| (index % 251) as u8)
+            .collect()
+    }
+
+    fn contents(fd: &OwnedFd) -> Vec<u8> {
+        let mut stat = MaybeUninit::<libc::stat>::uninit();
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) }, 0);
+        let mut bytes = vec![0_u8; unsafe { stat.assume_init() }.st_size as usize];
+        let read =
+            unsafe { libc::pread(fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        assert_eq!(read, bytes.len() as isize);
+        bytes
+    }
+
+    fn sealed_memfd(bytes: &[u8]) -> OwnedFd {
+        let raw = unsafe {
+            libc::memfd_create(
+                c"successor-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(raw >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let wrote = unsafe { libc::pwrite(raw, bytes.as_ptr().cast(), bytes.len(), 0) };
+        assert_eq!(wrote, bytes.len() as isize);
+        assert_eq!(unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, SEALS) }, 0);
+        fd
+    }
+
+    /// Every field survives the round trip, page 0 holds the gate page byte
+    /// for byte, and the descriptor is sealed, inherited across exec and
+    /// mappable with PROT_EXEC, as a launcher maps the gate page from it.
+    #[test]
+    fn successor_bootstrap_round_trips_and_keeps_the_gate_page() {
+        let record = successor((0..100_000_u32).map(|index| index as u8).collect());
+        let fd = create_successor_bootstrap(
+            Path::new("/launch/coordinator.sock"),
+            Some(Path::new("/launch/stats.sock")),
+            Some(false),
+            b"tool data",
+            &record,
+            &gate_page(),
+        )
+        .unwrap();
+        let decoded = read_preload_bootstrap(fd.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(
+            decoded.coordinator,
+            PathBuf::from("/launch/coordinator.sock")
+        );
+        assert_eq!(
+            decoded.stats_coordinator,
+            Some(PathBuf::from("/launch/stats.sock"))
+        );
+        assert_eq!(decoded.site_patching, Some(false));
+        assert_eq!(decoded.tool_data, b"tool data");
+        assert_eq!(decoded.successor, Some(record));
+        assert_eq!(
+            &contents(&fd)[..SUCCESSOR_GATE_PAGE_BYTES],
+            &gate_page()[..]
+        );
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_eq!(seals & SEALS, SEALS);
+        assert_eq!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SUCCESSOR_GATE_PAGE_BYTES,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        assert_eq!(
+            unsafe { libc::munmap(mapped, SUCCESSOR_GATE_PAGE_BYTES) },
+            0
+        );
+    }
+
+    /// No statistics path, no site-patching selection, no tool data, no
+    /// Tool-output socket, no selectors and no handoff.
+    #[test]
+    fn successor_bootstrap_without_optional_fields() {
+        let mut record = successor(Vec::new());
+        record.tool_output_fd = None;
+        record.guest_filter = false;
+        record.selectors.clear();
+        let fd = create_successor_bootstrap(
+            Path::new("/c.sock"),
+            None,
+            None,
+            b"",
+            &record,
+            &gate_page(),
+        )
+        .unwrap();
+        let decoded = read_preload_bootstrap(fd.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(decoded.stats_coordinator, None);
+        assert_eq!(decoded.site_patching, None);
+        assert!(decoded.tool_data.is_empty());
+        assert_eq!(decoded.successor, Some(record));
+    }
+
+    #[test]
+    fn successor_bootstrap_refuses_an_oversize_handoff_and_a_partial_page() {
+        let error = create_successor_bootstrap(
+            Path::new("/c.sock"),
+            None,
+            None,
+            b"",
+            &successor(vec![0; SUCCESSOR_HANDOFF_MAX_BYTES + 1]),
+            &gate_page(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("the Tool handoff"), "{error}");
+        let error = create_successor_bootstrap(
+            Path::new("/c.sock"),
+            None,
+            None,
+            b"",
+            &successor(Vec::new()),
+            &gate_page()[..100],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("the gate page"), "{error}");
+    }
+
+    /// A sealed memfd carrying the version 4 magic whose record claims a
+    /// handoff it does not hold is refused as invalid data, not ignored.
+    #[test]
+    fn successor_bootstrap_with_inconsistent_lengths_is_invalid() {
+        let fd = create_successor_bootstrap(
+            Path::new("/c.sock"),
+            None,
+            None,
+            b"",
+            &successor(Vec::new()),
+            &gate_page(),
+        )
+        .unwrap();
+        let mut bytes = contents(&fd);
+        // The handoff length's low byte (record offset: magic + 13).
+        bytes[SUCCESSOR_GATE_PAGE_BYTES + PRELOAD_BOOTSTRAP_MAGIC_V4.len() + 13] = 5;
+        let bad = sealed_memfd(&bytes);
+        let Err(error) = read_preload_bootstrap(bad.as_raw_fd()) else {
+            panic!("an inconsistent version 4 record was accepted or ignored");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("lengths"), "{error}");
+    }
 }
