@@ -502,7 +502,7 @@ pub(super) fn take_signal_event_locked(
     let mut thread = state.thread_signals.lock();
     let generations = process.pending_generations;
     let blocked = thread.blocked;
-    let eligible = |pending: &crate::signal::StandardPendingSignals| match selection {
+    let eligible = |pending: &crate::signal::PendingSignals| match selection {
         SignalSelection::Delivery => pending.any_eligible(blocked, &generations),
         SignalSelection::SignalFd(mask) | SignalSelection::TimedWait(mask) => {
             pending.any_matching(mask, &generations)
@@ -551,7 +551,7 @@ pub(super) fn take_signal_event_locked(
     } else {
         None
     };
-    let take = |pending: &mut crate::signal::StandardPendingSignals| match selection {
+    let take = |pending: &mut crate::signal::PendingSignals| match selection {
         SignalSelection::Delivery => pending.take_eligible(blocked, &generations),
         SignalSelection::SignalFd(mask) => pending.take_signalfd_matching(mask, &generations),
         SignalSelection::TimedWait(mask) => pending.take_matching(mask, &generations),

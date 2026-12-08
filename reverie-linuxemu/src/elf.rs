@@ -504,6 +504,16 @@ impl TaskLifecycleTable {
             .and_then(SharedThreadSignalState::upgrade)
     }
 
+    /// The signal states of the live threads of process `tgid` a sender can
+    /// reach ([`Self::signal_target`]), in thread id order.
+    pub(crate) fn signal_targets_of(&self, tgid: i32) -> Vec<SharedThreadSignalState> {
+        self.tasks
+            .iter()
+            .filter(|(_, task)| task.tgid == tgid)
+            .filter_map(|(tid, _)| self.signal_target(*tid))
+            .collect()
+    }
+
     pub(crate) fn ensure_registered(
         &mut self,
         tid: i32,

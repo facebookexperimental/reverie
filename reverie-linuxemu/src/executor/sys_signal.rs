@@ -70,7 +70,13 @@ impl ElfExecutor {
             && signal == libc::SIGKILL
             && code == libc::SI_USER
             && matches!(event.target(), reverie::SignalTarget::Process { .. });
-        if signal > 31
+        // A real-time signal a thread sent to a thread of its process
+        // (tkill, tgkill: SI_TKILL) is queued as the guest's send queued it
+        // (`decide_thread_signal`); any other real-time provenance is not.
+        let thread_directed_realtime = crate::signal::is_realtime(signal)
+            && code == libc::SI_TKILL
+            && matches!(event.target(), reverie::SignalTarget::Thread { .. });
+        if (signal > 31 && !thread_directed_realtime)
             || (matches!(signal, libc::SIGKILL | libc::SIGSTOP | libc::SIGCHLD)
                 && !published_sigkill)
             || !supported_provenance
@@ -3777,7 +3783,13 @@ fn decide_thread_signal(
                 refusal,
             );
         }
-        if signal > 31 || signal == libc::SIGCHLD {
+        // A real-time signal to this thread or a sibling is queued as Linux
+        // queues it (`crate::signal::PendingSignals`), with the SI_TKILL
+        // siginfo tkill and tgkill give. A caller-supplied siginfo
+        // (rt_tgsigqueueinfo) for one, and a sent SIGCHLD, stay refused, as
+        // do process-directed real-time signals and real-time signals to
+        // another process (dh-so50ml).
+        if signal == libc::SIGCHLD || (crate::signal::is_realtime(signal) && info.is_some()) {
             return refuse_signal(refusal, SignalRefusal::REALTIME_OR_SIGCHLD).into();
         }
         if signal == libc::SIGKILL {
@@ -3810,6 +3822,11 @@ fn decide_thread_signal(
         );
         if disposition == SignalDisposition::Stop {
             return refuse_signal(refusal, SignalRefusal::STOP).into();
+        }
+        if crate::signal::is_realtime(signal)
+            && realtime_queue_full(state, &lifecycle, &process_signals)
+        {
+            return continue_with(negative_errno(libc::EAGAIN)).into();
         }
         let event = match info {
             Some(info) => reverie::SignalEvent::new(
@@ -3850,6 +3867,49 @@ fn decide_thread_signal(
 /// not block, where no Tool observes ignored signals. Wakes a wait of the
 /// thread's for a signalfd that covers the signal. The caller holds the
 /// target process's transaction and its signal lock, `process_signals`.
+/// Whether one more real-time instance for a thread of this process would
+/// pass `RLIMIT_SIGPENDING`, so that tkill and tgkill fail with EAGAIN as
+/// Linux's do (`__send_signal_locked`: a real-time signal with SI_TKILL is
+/// not queued past the limit). The count is the instances pending in this
+/// process, in its shared queue and every thread's own
+/// (`PendingSignals::count`). Linux counts every pending entry of the
+/// target's user, across its processes (`inc_rlimit_get_ucounts`). Here
+/// only this process's are counted, so a run whose processes together hold
+/// more than the limit can still queue. The limit is this process's soft
+/// limit, the one a guest that is a host process inherits and the kernel
+/// enforces for it.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-rt-signals): real-time signals to a
+// thread of the caller's process, queued and bounded as Linux bounds them.
+fn realtime_queue_full(
+    state: &LoadedStaticElf,
+    lifecycle: &crate::elf::TaskLifecycleTable,
+    process_signals: &crate::signal::ProcessSignalState,
+) -> bool {
+    let generations = &process_signals.pending_generations;
+    let mut threads = lifecycle.signal_targets_of(state.pid);
+    if !threads
+        .iter()
+        .any(|thread| thread.same(&state.thread_signals))
+    {
+        threads.push(state.thread_signals.clone());
+    }
+    let pending = process_signals.shared_pending.count(generations)
+        + threads
+            .iter()
+            .map(|thread| thread.lock().pending.count(generations))
+            .sum::<usize>();
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+    // SAFETY: getrlimit writes one rlimit, read only on success.
+    let limit = if unsafe { libc::getrlimit(libc::RLIMIT_SIGPENDING, limit.as_mut_ptr()) } == 0 {
+        // SAFETY: getrlimit succeeded.
+        unsafe { limit.assume_init() }.rlim_cur
+    } else {
+        libc::RLIM_INFINITY
+    };
+    limit != libc::RLIM_INFINITY && pending as u64 >= limit
+}
+
 fn queue_thread_signal(
     process_signals: &crate::signal::ProcessSignalState,
     target: &crate::signal::SharedThreadSignalState,

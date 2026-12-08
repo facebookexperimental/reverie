@@ -1614,18 +1614,27 @@ pub trait Tool: Send + Sync + Default {
     /// delivers it.
     ///
     /// The default is a compatibility bridge to [`Self::handle_signal_event`]
-    /// for signal numbers represented by [`Signal`]. It preserves the complete
-    /// event when the legacy hook keeps it and preserves suppression when that
-    /// hook drops it. Legacy signal-number replacement and raw real-time signal
-    /// numbers are rejected with `ENOSYS`, because neither path can produce
-    /// coherent replacement `siginfo_t`; a structured override must do that
-    /// rather than silently losing information in the legacy enum.
+    /// for signal numbers represented by [`Signal`], and to
+    /// [`Self::handle_raw_signal_event`] for a real-time signal (32 to 64),
+    /// which [`Signal`] cannot name, as a backend that reports raw numbers
+    /// reports it. It preserves the complete event when the legacy hook keeps
+    /// it and preserves suppression when that hook drops it. A legacy
+    /// replacement by another signal number is rejected with `ENOSYS`,
+    /// because that path cannot produce a coherent replacement `siginfo_t`; a
+    /// structured override must do that rather than silently losing
+    /// information in the legacy enum.
     async fn handle_structured_signal_event<T: Guest<Self>>(
         &self,
         guest: &mut T,
         event: SignalEvent,
     ) -> Result<Option<SignalEvent>, Errno> {
-        let signal = Signal::try_from(event.signal()).map_err(|_| Errno::ENOSYS)?;
+        let Ok(signal) = Signal::try_from(event.signal()) else {
+            return match self.handle_raw_signal_event(guest, event.signal()).await? {
+                None => Ok(None),
+                Some(replacement) if replacement == event.signal() => Ok(Some(event)),
+                Some(_) => Err(Errno::ENOSYS),
+            };
+        };
         match self.handle_signal_event(guest, signal).await? {
             None => Ok(None),
             Some(replacement) if replacement as i32 == event.signal() => Ok(Some(event)),

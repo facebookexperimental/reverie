@@ -45841,6 +45841,52 @@ mod tests {
         );
     }
 
+    /// A real-time signal a thread sends to a sibling (tgkill) is queued
+    /// once per send, in order, each instance with the SI_TKILL siginfo
+    /// Linux gives (`prepare_kill_siginfo`): the sender's pid and uid 0, the
+    /// guest's fixed uid. The receiver takes both, oldest first, and the
+    /// leader takes none. A sent SIGCHLD stays refused (dh-so50ml).
+    #[test]
+    fn a_realtime_signal_to_a_sibling_queues_every_instance() {
+        let root = TestDir::new();
+        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut receiver = leader.thread_child(7).unwrap();
+        let signal = libc::SIGRTMIN() + 1;
+        receiver.state.thread_signals.lock().blocked.insert(signal);
+        for _ in 0..2 {
+            assert_eq!(
+                result_of(kill_signal(
+                    &mut leader.state,
+                    libc::SYS_tgkill as u64,
+                    &[1, 7, signal as u64, 0, 0, 0]
+                )),
+                0
+            );
+        }
+        assert_eq!(leader.take_pending_signal(), None);
+        assert_eq!(receiver.take_pending_signal(), None, "blocked");
+        receiver.state.thread_signals.lock().blocked.remove(signal);
+        for _ in 0..2 {
+            let pending = receiver.take_pending_signal().expect("a queued instance");
+            assert_eq!(pending.event.signal(), signal);
+            assert_eq!(pending.domain, PendingSignalDomain::Thread);
+            let info = pending.event.siginfo();
+            let field = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().unwrap());
+            assert_eq!(field(8), libc::SI_TKILL, "si_code");
+            assert_eq!(field(16), 1, "si_pid: the sender's process");
+            assert_eq!(field(20), 0, "si_uid");
+        }
+        assert_eq!(receiver.take_pending_signal(), None);
+        assert_eq!(
+            result_of(kill_signal(
+                &mut leader.state,
+                libc::SYS_tgkill as u64,
+                &[1, 7, libc::SIGCHLD as u64, 0, 0, 0]
+            )),
+            -i64::from(libc::ENOSYS)
+        );
+    }
+
     #[test]
     fn sibling_signal_identity_errors_and_probes_have_no_pending_effect() {
         let root = TestDir::new();
@@ -45856,7 +45902,6 @@ mod tests {
             (1, 7, libc::SIGKILL, -libc::ENOSYS),
             (1, 7, libc::SIGSTOP, -libc::ENOSYS),
             (1, 7, libc::SIGCHLD, -libc::ENOSYS),
-            (1, 7, libc::SIGRTMIN(), -libc::ENOSYS),
             (1, 7, 65, -libc::EINVAL),
             (0, 7, libc::SIGUSR1, -libc::EINVAL),
             (1, -1, libc::SIGUSR1, -libc::EINVAL),

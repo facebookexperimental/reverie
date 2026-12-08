@@ -51,45 +51,89 @@ pub(crate) type PendingSignalGenerations = [u64; PENDING_SIGNAL_GENERATION_COUNT
 
 #[derive(Clone, Debug)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Eq, PartialEq))]
-struct QueuedStandardSignal {
+struct QueuedSignal {
     event: SignalEvent,
     generation: u64,
 }
 
-/// One coalescing standard-signal pending domain.
+/// The first real-time signal, `SIGRTMIN` as the kernel numbers it (32; the C
+/// library reserves the first few for itself and reports a larger
+/// `SIGRTMIN`).
+pub(crate) const FIRST_REALTIME_SIGNAL: i32 = 32;
+
+/// The last signal, `SIGRTMAX` (`_NSIG`, 64).
+pub(crate) const LAST_SIGNAL: i32 = 64;
+
+/// Whether `signal` is a real-time signal (`SIGRTMIN` to `SIGRTMAX`).
+pub(crate) fn is_realtime(signal: i32) -> bool {
+    (FIRST_REALTIME_SIGNAL..=LAST_SIGNAL).contains(&signal)
+}
+
+/// One pending domain, a thread's private queue or a process's shared one,
+/// as Linux keeps it (`struct sigpending`). A standard signal (1 to 31) is
+/// pending at most once: a second instance coalesces into the first, whose
+/// siginfo is kept (`legacy_queue`). Every instance of a real-time signal (32
+/// to 64) is queued with its own siginfo, in the order sent, and each is
+/// dequeued on its own (`__send_signal_locked`, `collect_signal`).
+///
+/// Each instance carries the pending generation of its signal when it was
+/// queued. A flush of the signal (an ignored disposition) moves the
+/// generation on, and an instance of an older generation is no longer
+/// pending: Linux discards every queued instance then (`flush_sigqueue_mask`).
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Eq, PartialEq))]
-pub(crate) struct StandardPendingSignals(BTreeMap<i32, QueuedStandardSignal>);
+pub(crate) struct PendingSignals {
+    standard: BTreeMap<i32, QueuedSignal>,
+    realtime: BTreeMap<i32, std::collections::VecDeque<QueuedSignal>>,
+}
 
-impl StandardPendingSignals {
-    /// Enqueues a standard signal once. The first siginfo is retained when a
-    /// second instance coalesces, matching Linux's standard-signal rule.
+impl PendingSignals {
+    /// Enqueues `event`: a standard signal once, keeping the first siginfo
+    /// when a second instance coalesces; every instance of a real-time
+    /// signal, after the instances an earlier generation left behind, which
+    /// a flush discarded. `Ok(true)` where a new instance is pending.
     pub(crate) fn enqueue(&mut self, event: SignalEvent, generation: u64) -> Result<bool, Errno> {
-        if event.signal() > 31 {
-            return Err(Errno::ENOSYS);
+        let signal = event.signal();
+        if is_realtime(signal) {
+            let queue = self.realtime.entry(signal).or_default();
+            queue.retain(|queued| queued.generation == generation);
+            queue.push_back(QueuedSignal { event, generation });
+            return Ok(true);
         }
-        match self.0.entry(event.signal()) {
+        if !(1..FIRST_REALTIME_SIGNAL).contains(&signal) {
+            return Err(Errno::EINVAL);
+        }
+        match self.standard.entry(signal) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(QueuedStandardSignal { event, generation });
+                entry.insert(QueuedSignal { event, generation });
                 Ok(true)
             }
             std::collections::btree_map::Entry::Occupied(mut entry)
                 if entry.get().generation != generation =>
             {
-                entry.insert(QueuedStandardSignal { event, generation });
+                entry.insert(QueuedSignal { event, generation });
                 Ok(true)
             }
             std::collections::btree_map::Entry::Occupied(_) => Ok(false),
         }
     }
 
+    /// Removes `signal`'s pending instance, the oldest for a real-time one.
     pub(crate) fn remove(&mut self, signal: i32) -> Option<SignalEvent> {
-        self.0.remove(&signal).map(|pending| pending.event)
+        if is_realtime(signal) {
+            let queue = self.realtime.get_mut(&signal)?;
+            let event = queue.pop_front().map(|queued| queued.event);
+            if queue.is_empty() {
+                self.realtime.remove(&signal);
+            }
+            return event;
+        }
+        self.standard.remove(&signal).map(|pending| pending.event)
     }
 
     #[cfg(test)]
     pub(crate) fn contains(&self, signal: i32) -> bool {
-        self.0.contains_key(&signal)
+        self.standard.contains_key(&signal) || self.realtime.contains_key(&signal)
     }
 
     pub(crate) fn take_eligible(
@@ -120,8 +164,9 @@ impl StandardPendingSignals {
     }
 
     /// Matches Linux next_signal(): synchronous-number priority first, then
-    /// ascending signal number within each class. This ordering applies to
-    /// ordinary delivery, sigtimedwait, and signalfd dequeue alike.
+    /// ascending signal number, so every standard signal before the real-time
+    /// ones. This ordering applies to ordinary delivery, sigtimedwait, and
+    /// signalfd dequeue alike.
     fn next_matching(
         &self,
         generations: &PendingSignalGenerations,
@@ -139,17 +184,30 @@ impl StandardPendingSignals {
             .into_iter()
             .find(|signal| selected(*signal) && self.is_current(*signal, generations));
         synchronous.or_else(|| {
-            self.0
-                .keys()
-                .copied()
+            self.signals()
                 .find(|signal| selected(*signal) && self.is_current(*signal, generations))
         })
     }
 
+    /// Every signal with an instance here, in ascending order.
+    fn signals(&self) -> impl Iterator<Item = i32> + '_ {
+        self.standard.keys().chain(self.realtime.keys()).copied()
+    }
+
+    /// Whether `signal` is pending: its instance, the oldest for a real-time
+    /// signal, is of the signal's current generation.
     fn is_current(&self, signal: i32, generations: &PendingSignalGenerations) -> bool {
-        self.0.get(&signal).is_some_and(|pending| {
-            pending.generation == generations[usize::try_from(signal).expect("positive signal")]
-        })
+        let generation = generations[usize::try_from(signal).expect("positive signal")];
+        if is_realtime(signal) {
+            return self
+                .realtime
+                .get(&signal)
+                .and_then(|queue| queue.front())
+                .is_some_and(|pending| pending.generation == generation);
+        }
+        self.standard
+            .get(&signal)
+            .is_some_and(|pending| pending.generation == generation)
     }
 
     pub(crate) fn any_matching(
@@ -157,9 +215,8 @@ impl StandardPendingSignals {
         selected: KernelSigset,
         generations: &PendingSignalGenerations,
     ) -> bool {
-        self.0
-            .keys()
-            .any(|signal| selected.contains(*signal) && self.is_current(*signal, generations))
+        self.signals()
+            .any(|signal| selected.contains(signal) && self.is_current(signal, generations))
     }
 
     pub(crate) fn any_eligible(
@@ -167,14 +224,13 @@ impl StandardPendingSignals {
         blocked: KernelSigset,
         generations: &PendingSignalGenerations,
     ) -> bool {
-        self.0
-            .keys()
-            .any(|signal| !blocked.contains(*signal) && self.is_current(*signal, generations))
+        self.signals()
+            .any(|signal| !blocked.contains(signal) && self.is_current(signal, generations))
     }
 
     pub(crate) fn pending_mask(&self, generations: &PendingSignalGenerations) -> KernelSigset {
         let mut mask = KernelSigset::default();
-        for signal in self.0.keys().copied() {
+        for signal in self.signals() {
             if self.is_current(signal, generations) {
                 mask.insert(signal);
             }
@@ -182,9 +238,34 @@ impl StandardPendingSignals {
         mask
     }
 
+    /// The pending instances here, as Linux counts its queued entries against
+    /// `RLIMIT_SIGPENDING`: one per pending standard signal, and each
+    /// real-time instance of its signal's current generation.
+    pub(crate) fn count(&self, generations: &PendingSignalGenerations) -> usize {
+        let current = |signal: i32, queued: &QueuedSignal| {
+            queued.generation == generations[usize::try_from(signal).expect("positive signal")]
+        };
+        let standard = self
+            .standard
+            .iter()
+            .filter(|(signal, queued)| current(**signal, queued))
+            .count();
+        let realtime: usize = self
+            .realtime
+            .iter()
+            .map(|(signal, queue)| {
+                queue
+                    .iter()
+                    .filter(|queued| current(*signal, queued))
+                    .count()
+            })
+            .sum();
+        standard + realtime
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.standard.is_empty() && self.realtime.is_empty()
     }
 }
 
@@ -311,7 +392,7 @@ impl Eq for SignalFdWaiter {}
 #[cfg_attr(any(test, feature = "test-support"), derive(Eq, PartialEq))]
 pub struct ProcessSignalState {
     pub(crate) dispositions: BTreeMap<i32, KernelSigaction>,
-    pub(crate) shared_pending: StandardPendingSignals,
+    pub(crate) shared_pending: PendingSignals,
     pub(crate) signalfd_masks: BTreeMap<i32, Arc<KernelSigset>>,
     pub(crate) signalfd_carriers: BTreeMap<i32, SignalFdCarrier>,
     pub(crate) pending_generations: PendingSignalGenerations,
@@ -327,7 +408,7 @@ impl Default for ProcessSignalState {
     fn default() -> Self {
         Self {
             dispositions: BTreeMap::new(),
-            shared_pending: StandardPendingSignals::default(),
+            shared_pending: PendingSignals::default(),
             signalfd_masks: BTreeMap::new(),
             signalfd_carriers: BTreeMap::new(),
             pending_generations: [0; PENDING_SIGNAL_GENERATION_COUNT],
@@ -355,7 +436,7 @@ impl ProcessSignalState {
     pub(crate) fn for_fork(&self) -> Self {
         Self {
             dispositions: self.dispositions.clone(),
-            shared_pending: StandardPendingSignals::default(),
+            shared_pending: PendingSignals::default(),
             signalfd_masks: self.signalfd_masks.clone(),
             signalfd_carriers: self.signalfd_carriers.clone(),
             pending_generations: self.pending_generations,
@@ -406,7 +487,7 @@ pub(crate) struct ThreadSignalState {
     /// `sas_ss_flags` and `sas_ss_size`), with `None` for the disabled stack
     /// Linux starts with and resets to: no address or size and SS_DISABLE.
     pub(crate) altstack: Option<GuestStack>,
-    pub(crate) pending: StandardPendingSignals,
+    pub(crate) pending: PendingSignals,
     /// A Tool observes eligible ignored signals before the final disposition,
     /// just as a ptrace signal-delivery stop does. Plain execution discards an
     /// unblocked ignored signal when it is generated.
@@ -432,7 +513,7 @@ impl ThreadSignalState {
         Self {
             blocked: self.blocked,
             altstack: self.altstack,
-            pending: StandardPendingSignals::default(),
+            pending: PendingSignals::default(),
             observe_ignored: self.observe_ignored,
             saved_sigmask: None,
             dequeue_identity: None,
@@ -446,7 +527,7 @@ impl ThreadSignalState {
         Self {
             blocked: self.blocked,
             altstack: None,
-            pending: StandardPendingSignals::default(),
+            pending: PendingSignals::default(),
             observe_ignored: self.observe_ignored,
             saved_sigmask: None,
             dequeue_identity: None,
@@ -486,6 +567,11 @@ impl ThreadSignalState {
 pub struct SharedThreadSignalState(Arc<Mutex<ThreadSignalState>>);
 
 impl SharedThreadSignalState {
+    /// Whether the two are one thread's state.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn lock(&self) -> MutexGuard<'_, ThreadSignalState> {
         self.0
             .lock()
@@ -603,8 +689,8 @@ mod tests {
     fn standard_pending_coalesces_per_domain_and_preserves_first_siginfo() {
         let first = thread_event(libc::SIGUSR1, 0x11);
         let duplicate = thread_event(libc::SIGUSR1, 0x22);
-        let mut thread = StandardPendingSignals::default();
-        let mut shared = StandardPendingSignals::default();
+        let mut thread = PendingSignals::default();
+        let mut shared = PendingSignals::default();
 
         assert_eq!(thread.enqueue(first, 0), Ok(true));
         assert_eq!(thread.enqueue(duplicate, 0), Ok(false));
@@ -634,7 +720,7 @@ mod tests {
         let stale = thread_event(signal, 0x11);
         let current = thread_event(signal, 0x22);
         let mut generations = [0; PENDING_SIGNAL_GENERATION_COUNT];
-        let mut pending = StandardPendingSignals::default();
+        let mut pending = PendingSignals::default();
         assert_eq!(pending.enqueue(stale, 0), Ok(true));
 
         generations[signal as usize] = 1;
@@ -658,7 +744,7 @@ mod tests {
         );
 
         let mut priority_generations = [0; PENDING_SIGNAL_GENERATION_COUNT];
-        let mut priority = StandardPendingSignals::default();
+        let mut priority = PendingSignals::default();
         priority
             .enqueue(thread_event(libc::SIGSEGV, 0x33), 0)
             .unwrap();
@@ -710,7 +796,7 @@ mod tests {
         blocked.insert(libc::SIGUSR2);
 
         let pending = || {
-            let mut pending = StandardPendingSignals::default();
+            let mut pending = PendingSignals::default();
             pending.enqueue(thread_event(libc::SIGUSR1, 1), 0).unwrap();
             pending.enqueue(thread_event(libc::SIGSEGV, 2), 0).unwrap();
             pending
@@ -740,8 +826,8 @@ mod tests {
     }
 
     #[test]
-    fn blocked_pending_signal_remains_queued_and_realtime_is_refused() {
-        let mut pending = StandardPendingSignals::default();
+    fn blocked_pending_signal_remains_queued() {
+        let mut pending = PendingSignals::default();
         let event = thread_event(libc::SIGUSR2, 1);
         pending.enqueue(event, 0).unwrap();
         let mut mask = KernelSigset::default();
@@ -751,7 +837,82 @@ mod tests {
             None
         );
         assert!(pending.contains(libc::SIGUSR2));
-        assert_eq!(pending.enqueue(thread_event(32, 2), 0), Err(Errno::ENOSYS),);
+    }
+
+    /// Every instance of a real-time signal is queued with its own siginfo
+    /// and dequeued on its own, oldest first; standard signals come before
+    /// real-time ones, a synchronous one first of all (`next_signal`); and the
+    /// count is Linux's queued entries.
+    #[test]
+    fn realtime_instances_queue_in_order_after_standard_signals() {
+        let generations = [0; PENDING_SIGNAL_GENERATION_COUNT];
+        let mut pending = PendingSignals::default();
+        let rt = FIRST_REALTIME_SIGNAL + 1;
+        assert_eq!(pending.enqueue(thread_event(rt, 0x01), 0), Ok(true));
+        assert_eq!(pending.enqueue(thread_event(rt, 0x02), 0), Ok(true));
+        assert_eq!(
+            pending.enqueue(thread_event(FIRST_REALTIME_SIGNAL, 0x03), 0),
+            Ok(true)
+        );
+        assert_eq!(
+            pending.enqueue(thread_event(libc::SIGUSR1, 0x04), 0),
+            Ok(true)
+        );
+        assert_eq!(
+            pending.enqueue(thread_event(libc::SIGUSR1, 0x05), 0),
+            Ok(false)
+        );
+        assert_eq!(
+            pending.enqueue(thread_event(libc::SIGSEGV, 0x06), 0),
+            Ok(true)
+        );
+        assert_eq!(pending.count(&generations), 5);
+        let mask = pending.pending_mask(&generations);
+        assert!(mask.contains(rt) && mask.contains(FIRST_REALTIME_SIGNAL));
+        let order: Vec<(i32, u8)> = std::iter::from_fn(|| {
+            pending
+                .take_eligible(KernelSigset::default(), &generations)
+                .map(|event| (event.signal(), event.siginfo()[127]))
+        })
+        .collect();
+        assert_eq!(
+            order,
+            [
+                (libc::SIGSEGV, 0x06),
+                (libc::SIGUSR1, 0x04),
+                (FIRST_REALTIME_SIGNAL, 0x03),
+                (rt, 0x01),
+                (rt, 0x02),
+            ]
+        );
+        assert!(pending.is_empty());
+        assert_eq!(pending.count(&generations), 0);
+    }
+
+    /// A flush of a real-time signal (its generation moved on) discards
+    /// every queued instance: none is pending or counted, and the next
+    /// instance queued is alone.
+    #[test]
+    fn a_flushed_realtime_signal_leaves_no_instance() {
+        let rt = FIRST_REALTIME_SIGNAL + 1;
+        let mut generations = [0; PENDING_SIGNAL_GENERATION_COUNT];
+        let mut pending = PendingSignals::default();
+        pending.enqueue(thread_event(rt, 0x01), 0).unwrap();
+        pending.enqueue(thread_event(rt, 0x02), 0).unwrap();
+        generations[usize::try_from(rt).unwrap()] = 1;
+        assert!(!pending.any_eligible(KernelSigset::default(), &generations));
+        assert_eq!(pending.count(&generations), 0);
+        assert_eq!(
+            pending.take_eligible(KernelSigset::default(), &generations),
+            None
+        );
+        pending.enqueue(thread_event(rt, 0x03), 1).unwrap();
+        assert_eq!(pending.count(&generations), 1);
+        let event = pending
+            .take_eligible(KernelSigset::default(), &generations)
+            .unwrap();
+        assert_eq!(event.siginfo()[127], 0x03);
+        assert!(pending.is_empty());
     }
 
     #[test]

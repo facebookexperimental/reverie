@@ -2564,8 +2564,8 @@ mod signal_sets_tests {
     }
 
     /// An action that discards a signal ends its pending instances, which
-    /// are then neither pending nor counted, as in Linux. A real-time signal
-    /// is refused, so it is never pending here.
+    /// are then neither pending nor counted, as in Linux: every queued
+    /// instance of a real-time signal too.
     #[test]
     fn discarded_and_refused_signals_are_not_pending() {
         let directory = Directory::new();
@@ -2600,9 +2600,22 @@ mod signal_sets_tests {
                 libc::SYS_tgkill,
                 [pid, tid, realtime as u64, 0, 0, 0]
             ),
-            -(libc::ENOSYS as i64)
+            0
         );
-        assert_eq!(own(&executor).unwrap().pending, 0);
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_tgkill,
+                [pid, tid, realtime as u64, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(own(&executor).unwrap().pending, bit(realtime));
+        assert_eq!(act(&mut executor, &mut memory, realtime, 1), 0);
+        let sets = own(&executor).unwrap();
+        assert_eq!(sets.pending, 0);
+        assert_eq!(sets.ignored & bit(realtime), bit(realtime));
     }
 
     /// Another live thread of the process answers with its own mask and
