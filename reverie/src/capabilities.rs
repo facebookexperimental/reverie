@@ -269,11 +269,13 @@ pub struct BackendCapabilities {
     /// At a syscall stop the backend hands the kernel's signal delivery a
     /// restart errno (such as `ERESTARTNOHAND`), which the kernel turns into
     /// `EINTR` or a restart as Linux does, and it reports a thread's signal
-    /// state in `/proc` (measured on ptrace,
-    /// <https://github.com/rrnewton/hermit/issues/3146>). A tool may then let a
-    /// guest signal end a blocked wait the way Linux ends it. Without it a
-    /// restart errno could reach guest code, so a tool keeps such waits from
-    /// being interrupted by signals.
+    /// state: in `/proc` (measured on ptrace,
+    /// <https://github.com/rrnewton/hermit/issues/3146>), or through
+    /// `Guest::signal_sets` where guest threads are not host tasks and the
+    /// backend's own delivery takes the restart errno at the call's return
+    /// (KVM). A tool may then let a guest signal end a blocked wait the way
+    /// Linux ends it. Without it a restart errno could reach guest code, so a
+    /// tool keeps such waits from being interrupted by signals.
     pub supports_blocked_wait_signal_interruption: bool,
 
     /// The kernel's signal state for a guest thread (actions, mask, pending
@@ -608,7 +610,12 @@ impl BackendCapabilities {
         reports_child_exit_publication: false,
         // No run has shown the kernel's own child-exit copy reaching the tool.
         reports_kernel_child_exit_signals: false,
-        supports_blocked_wait_signal_interruption: false,
+        // A Tool's restart errno at a syscall stop goes to the backend's own
+        // signal delivery at that syscall's return, which turns it into EINTR
+        // or a restart as Linux's `handle_signal` does (reverie-kvm
+        // `RestartClass`), and the Tool reads each thread's signal sets from
+        // the backend (`Guest::signal_sets`).
+        supports_blocked_wait_signal_interruption: true,
         kernel_signal_state_is_guests: false,
         // The backend chooses no receiver for a process-directed signal: under
         // Tool-controlled signal delivery a thread takes one only with the
@@ -810,7 +817,6 @@ mod tests {
                 "emulates_child_waits": true,
                 "reports_child_exit_publication": false,
                 "reports_kernel_child_exit_signals": false,
-                "supports_blocked_wait_signal_interruption": false,
                 "kernel_signal_state_is_guests": false,
                 "host_task_reads_reach_guest_threads": false,
                 "host_timed_signals_are_physical": false,
