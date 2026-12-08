@@ -1847,11 +1847,13 @@ pub(super) fn fchdir(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     let Some(file) = state.files.get(&fd) else {
         return negative_errno(libc::EBADF);
     };
-    // Rejects non-directories (ENOTDIR) and O_PATH descriptors (EBADF), matching
-    // this backend's current readable-directory restriction, not Linux's
-    // O_PATH fchdir behavior.
-    if let Err(error) = ensure_directory(file) {
-        return error;
+    // Linux takes a descriptor of any directory, an O_PATH one included
+    // (fs/open.c `ksys_fchdir`: `S_ISDIR`, then search permission, which the
+    // reopen below checks): ENOTDIR for anything else.
+    match file_mode(file) {
+        Ok(mode) if mode & libc::S_IFMT == libc::S_IFDIR => {}
+        Ok(_) => return negative_errno(libc::ENOTDIR),
+        Err(error) => return error,
     }
     // Reopen the directory itself ("." relative to the guest's own descriptor)
     // as an independent O_PATH cwd handle so a later guest `close(fd)` cannot
@@ -1941,10 +1943,22 @@ pub(super) fn fd_link_target_is<const N: usize>(fd: RawFd, expected: &[u8; N]) -
 /// `readlink` truncates).
 pub(super) fn read_fd_link_into(fd: RawFd, buffer: &mut [u8]) -> Result<usize, i64> {
     let proc_path = ProcSelfFdPath::new(fd);
-    // SAFETY: proc_path is NUL-terminated and buffer is writable for its length.
+    // A task's pivot_root can move its host thread's root to one without a
+    // /proc: read the link through the supervisor's procfs handle, by its
+    // name below /proc (`mount_ns::host_procfs`).
+    let (dirfd, path) = match mount_ns::host_procfs() {
+        // SAFETY: the path starts with "/proc/", so the name after it is
+        // still within the NUL-terminated buffer.
+        Some(procfs) => (procfs, unsafe {
+            proc_path.as_c_str().as_ptr().add(b"/proc/".len())
+        }),
+        None => (libc::AT_FDCWD, proc_path.as_c_str().as_ptr()),
+    };
+    // SAFETY: path is NUL-terminated and buffer is writable for its length.
     let count = unsafe {
-        libc::readlink(
-            proc_path.as_c_str().as_ptr(),
+        libc::readlinkat(
+            dirfd,
+            path,
             buffer.as_mut_ptr().cast::<libc::c_char>(),
             buffer.len(),
         )

@@ -139,6 +139,7 @@ use read_write::*;
 mod root;
 use root::*;
 mod file;
+mod mount_ns;
 use file::*;
 mod event_fds;
 use event_fds::*;
@@ -2127,6 +2128,7 @@ mod tests {
         let root = TestDir::new();
         std::fs::write(root.0.join("marker"), b"base").unwrap();
         std::fs::create_dir(root.0.join("target")).unwrap();
+        std::fs::write(root.0.join("target/marker"), b"target").unwrap();
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, 0x2000).unwrap();
         // These live low slots make stripping bit 31 an observable wrong success.
@@ -2165,10 +2167,10 @@ mod tests {
                 (0xffff_ffff, libc::EBADF),
                 (libc::AT_FDCWD as u32, libc::EBADF),
                 (6, libc::ENOTDIR),
-                // Existing backend policy: Linux accepts O_PATH directories
-                // and reports ENOTDIR for O_PATH regular files.
-                (7, libc::EBADF),
-                (8, libc::EBADF),
+                // Linux accepts an O_PATH directory (descriptor 7, below)
+                // and reports ENOTDIR for an O_PATH regular file
+                // (fs/open.c `ksys_fchdir`).
+                (8, libc::ENOTDIR),
                 (9, libc::EACCES),
             ] {
                 for unused in [0, u64::MAX] {
@@ -2194,6 +2196,12 @@ mod tests {
                 }
             }
         }
+        // The O_PATH directory: accepted, as on Linux.
+        assert_eq!(
+            syscall_result(&mut memory, &mut state, libc::SYS_fchdir, [7, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_fchdir_location(&mut memory, &mut state, &root.0.join("target"), b"target");
     }
 
     #[test]
@@ -2789,6 +2797,257 @@ mod tests {
         );
         assert!(!root.0.join("new-root/sock").exists());
         assert!(!root.0.join("sock").exists());
+    }
+
+    /// The unique ID (`STATX_MNT_ID_UNIQUE`) of the mount `path` is on, as
+    /// this host thread sees it.
+    fn unique_mount_id(path: &std::path::Path) -> u64 {
+        const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: an all-zero statx is a valid output buffer.
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        // SAFETY: path is NUL-terminated and stat is writable.
+        let result = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                0,
+                STATX_MNT_ID_UNIQUE,
+                &mut stat,
+            )
+        };
+        assert_eq!(result, 0, "statx: {}", std::io::Error::last_os_error());
+        stat.stx_mnt_id
+    }
+
+    /// A task's mount namespace is its host thread's: after the task's
+    /// `unshare(CLONE_NEWNS)`, its tmpfs mount is in the namespace the
+    /// thread reads in `/proc/thread-self/mountinfo` and not in the one the
+    /// process's first thread is still in; `listmount` lists it below the
+    /// mount it was made on; `umount2` removes it, and a second one is
+    /// Linux's EINVAL. Runs as root in a user and mount namespace of its own.
+    #[test]
+    fn a_task_mount_namespace_is_its_host_threads() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_task_mount_namespace_is_its_host_threads",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let target = dir.0.join("m");
+        std::fs::create_dir(&target).unwrap();
+        let mut state = test_state(&dir.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let unshare = [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0];
+        assert_eq!(
+            syscall_result(&mut memory, &mut state, libc::SYS_unshare, unshare),
+            0
+        );
+        assert!(super::mount_ns::in_task_mount_namespace());
+        write_c_string(&mut memory, 0x200, "none");
+        write_c_string(&mut memory, 0x300, target.to_str().unwrap());
+        write_c_string(&mut memory, 0x400, "tmpfs");
+        let mount = [0x200, 0x300, 0x400, 0, 0, 0];
+        assert_eq!(
+            syscall_result(&mut memory, &mut state, libc::SYS_mount, mount),
+            0
+        );
+        let row = format!(" {} ", target.display());
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(own.contains(&row), "{own}");
+        assert!(
+            !first.contains(&row),
+            "the task's mount reached the process's first thread's namespace: {first}"
+        );
+
+        // listmount(2) of the mount the tmpfs was made on lists it.
+        let parent = unique_mount_id(&dir.0);
+        let tmpfs = unique_mount_id(&target);
+        let mut request = [0u8; 24];
+        request[..4].copy_from_slice(&24u32.to_ne_bytes());
+        request[8..16].copy_from_slice(&parent.to_ne_bytes());
+        memory.write(0x500, &request).unwrap();
+        let listed = syscall_result(&mut memory, &mut state, 458, [0x500, 0x600, 64, 0, 0, 0]);
+        assert!(listed > 0, "listmount: {listed}");
+        let mut ids = vec![0u8; listed as usize * 8];
+        memory.read(0x600, &mut ids).unwrap();
+        let ids: Vec<u64> = ids
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|id| u64::from_ne_bytes(*id))
+            .collect();
+        assert!(ids.contains(&tmpfs), "{tmpfs} not in {ids:?}");
+
+        let umount = [0x300, 0, 0, 0, 0, 0];
+        assert_eq!(
+            syscall_result(&mut memory, &mut state, libc::SYS_umount2, umount),
+            0
+        );
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(!own.contains(&row), "{own}");
+        assert_eq!(
+            syscall_result(&mut memory, &mut state, libc::SYS_umount2, umount),
+            negative_errno(libc::EINVAL)
+        );
+    }
+
+    /// `pivot_root(".", "old")` from a bind of a directory onto itself, in
+    /// the task's own namespace, makes that directory the task's root: its
+    /// file reads at `/`, its working directory is `/`, and the old root is
+    /// at `/old`. Runs as root in a user and mount namespace of its own.
+    #[test]
+    fn pivot_root_moves_the_task_into_its_new_root() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "pivot_root_moves_the_task_into_its_new_root",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        let new_root = dir.0.join("new");
+        std::fs::create_dir_all(new_root.join("old")).unwrap();
+        std::fs::write(new_root.join("file"), b"pivoted").unwrap();
+        // The test directory and its parent, held for its removal after the
+        // pivot, when its path no longer names it.
+        let held = std::fs::File::open(&dir.0).unwrap();
+        let parent = std::fs::File::open(dir.0.parent().unwrap()).unwrap();
+        let mut state = test_state(&dir.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let unshare = [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0];
+        assert_eq!(
+            syscall_result(&mut memory, &mut state, libc::SYS_unshare, unshare),
+            0
+        );
+        write_c_string(&mut memory, 0x200, "/");
+        let private = libc::MS_REC | libc::MS_PRIVATE;
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_mount,
+                [0, 0x200, 0, private, 0, 0]
+            ),
+            0
+        );
+        write_c_string(&mut memory, 0x300, new_root.to_str().unwrap());
+        let bind = libc::MS_BIND | libc::MS_REC;
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_mount,
+                [0x300, 0x300, 0, bind, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chdir,
+                [0x300, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        write_c_string(&mut memory, 0x400, ".");
+        write_c_string(&mut memory, 0x500, "old");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_pivot_root,
+                [0x400, 0x500, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            read_whole(&mut memory, &mut state, "/file").unwrap(),
+            b"pivoted"
+        );
+        let length = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_getcwd,
+            [0x600, 64, 0, 0, 0, 0],
+        );
+        assert_eq!(length, 2, "getcwd: {length}");
+        let mut cwd = [0u8; 2];
+        memory.read(0x600, &mut cwd).unwrap();
+        assert_eq!(&cwd, b"/\0");
+        let old_file = std::path::Path::new("/old")
+            .join(new_root.strip_prefix("/").unwrap())
+            .join("file");
+        assert_eq!(std::fs::read(&old_file).unwrap(), b"pivoted");
+        // Remove the test directory through the handle: detach the old root
+        // from `old`, whose directory it is mounted on, then remove each
+        // entry. The bind is the namespace's root now, mounted nowhere.
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(
+            unsafe { libc::umount2(c"/old".as_ptr(), libc::MNT_DETACH) },
+            0
+        );
+        for (path, flags) in [
+            (c"new/file", 0),
+            (c"new/old", libc::AT_REMOVEDIR),
+            (c"new", libc::AT_REMOVEDIR),
+        ] {
+            // SAFETY: the path is NUL-terminated and held is a directory.
+            let removed = unsafe { libc::unlinkat(held.as_raw_fd(), path.as_ptr(), flags) };
+            assert_eq!(removed, 0, "{path:?}: {}", std::io::Error::last_os_error());
+        }
+        let name = CString::new(dir.0.file_name().unwrap().as_bytes()).unwrap();
+        // SAFETY: the name is NUL-terminated and parent is a directory.
+        let removed =
+            unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        assert_eq!(removed, 0, "{}", std::io::Error::last_os_error());
+        std::mem::forget(dir);
+    }
+
+    /// `pivot_root` where this provider does not carry it is refused by
+    /// name before anything changes: in the namespace the run started in,
+    /// which the process's first thread shares, and by a task whose root
+    /// `chroot` changed.
+    #[test]
+    fn pivot_root_is_refused_by_name_where_it_is_not_carried() {
+        let root = TestDir::new();
+        std::fs::create_dir_all(root.0.join("new/old")).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "new");
+        write_c_string(&mut memory, 0x300, "new/old");
+        let pivot = SyscallRequest::new(libc::SYS_pivot_root as u64, [0x200, 0x300, 0, 0, 0, 0]);
+        for (setup, diagnostic) in [
+            (false, super::mount_ns::FIRST_NAMESPACE_PIVOT_REFUSAL),
+            (true, super::mount_ns::CHANGED_ROOT_PIVOT_REFUSAL),
+        ] {
+            if setup {
+                assert_eq!(
+                    executor.execute(
+                        &SyscallRequest::new(libc::SYS_chroot as u64, [0x200, 0, 0, 0, 0, 0]),
+                        &memory
+                    ),
+                    0
+                );
+                write_c_string(&mut memory, 0x200, "/");
+                write_c_string(&mut memory, 0x300, "/old");
+            }
+            assert_eq!(
+                executor.execute(&pivot, &memory),
+                negative_errno(libc::ENOSYS)
+            );
+            let refusal = executor
+                .take_unsupported_refusal()
+                .expect("a named refusal");
+            assert_eq!(
+                refusal.operation,
+                reverie::UnsupportedOperation::MountNamespace
+            );
+            assert_eq!(refusal.diagnostic, diagnostic);
+        }
+        assert!(root.0.join("new/old").is_dir());
     }
 
     /// An open of the caller's own `exe` link for reading opens the program

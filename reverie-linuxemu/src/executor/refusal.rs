@@ -758,6 +758,37 @@ pub(super) fn changed_root_refusal(result: i64) -> Option<reverie::UnsupportedRe
     })
 }
 
+thread_local! {
+    /// The diagnostic of this thread's call that a mount-namespace operation
+    /// refused (`refuse_mount_namespace`), until the call's end takes it
+    /// (`mount_namespace_refusal`).
+    static MOUNT_NAMESPACE_REFUSED: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The answer to a mount-namespace operation this provider carries for other
+/// tasks but not for the caller: ENOSYS, with the typed refusal naming
+/// `diagnostic` that the call's end records (`mount_namespace_refusal`).
+pub(super) fn refuse_mount_namespace(diagnostic: &'static str) -> i64 {
+    MOUNT_NAMESPACE_REFUSED.with(|refused| refused.set(Some(diagnostic)));
+    negative_errno(libc::ENOSYS)
+}
+
+/// The typed refusal of a call `refuse_mount_namespace` refused, which this
+/// takes.
+pub(super) fn mount_namespace_refusal(result: i64) -> Option<reverie::UnsupportedRefusal> {
+    MOUNT_NAMESPACE_REFUSED
+        .with(|refused| refused.take())
+        .filter(|_| result == negative_errno(libc::ENOSYS))
+        .map(|diagnostic| {
+            reverie::UnsupportedRefusal::new(
+                reverie::UnsupportedOperation::MountNamespace,
+                reverie::Errno::ENOSYS,
+                diagnostic,
+            )
+        })
+}
+
 /// Diagnostic for this backend's refusal of a consuming receive from a Unix
 /// datagram or seqpacket socket into a buffer that is not all writable while
 /// a right it tracks is in flight (`refuse_unwritable_record_buffer`).

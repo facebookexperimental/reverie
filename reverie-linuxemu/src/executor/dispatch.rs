@@ -780,6 +780,16 @@ fn execute_basic_syscall_inner(
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchdir(state, args)
         }
+        _ if number == libc::SYS_unshare as u64 => {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task mount namespaces on KVM.
+            mount_ns::unshare(state, args)
+        }
+        _ if number == libc::SYS_mount as u64 => mount_ns::mount(memory, state, args),
+        _ if number == libc::SYS_umount2 as u64 => mount_ns::umount2(memory, state, args),
+        _ if number == libc::SYS_pivot_root as u64 => mount_ns::pivot_root(memory, state, args),
+        _ if number == 458 => mount_ns::listmount(memory, args),
+        _ if number == 457 => mount_ns::statmount(memory, args),
         _ if number == libc::SYS_chroot as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(nested-containers-kvm-chroot): Review chroot's per-task root on KVM.
@@ -1150,6 +1160,8 @@ impl ElfExecutor {
         take_receive_refused_for_descriptors();
         // Forget a changed-root refusal no call's end took.
         let _ = changed_root_refusal(0);
+        // And a mount-namespace one.
+        let _ = mount_namespace_refusal(0);
         take_receive_refused_for_unwritable_buffer();
         take_run_failure();
         // The copies this call reaches stay its own until it returns, and
@@ -1336,6 +1348,7 @@ impl ElfExecutor {
                     .or_else(|| unwritable_record_buffer_refusal(result))
                     .or_else(|| userfaultfd_refusal(request, result))
                     .or_else(|| changed_root_refusal(result))
+                    .or_else(|| mount_namespace_refusal(result))
                 {
                     self.unsupported_refusal = Some(refusal);
                 }

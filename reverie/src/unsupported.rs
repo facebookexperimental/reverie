@@ -157,6 +157,12 @@ pub enum UnsupportedOperation {
     /// would reach a file outside the task's root. A backend that refuses it
     /// changed nothing; the refusal's diagnostic names the call.
     ChangedRoot,
+    /// A mount-namespace operation (`unshare(CLONE_NEWNS)`, `pivot_root`)
+    /// that the backend carries for some tasks but not for this one, for
+    /// example a task whose namespace the backend's own threads share. A
+    /// backend that refuses it changed no namespace, mount or root; the
+    /// refusal's diagnostic names why.
+    MountNamespace,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,
