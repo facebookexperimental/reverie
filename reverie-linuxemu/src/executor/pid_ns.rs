@@ -56,6 +56,9 @@ struct PidNamespaceState {
     members: BTreeMap<i32, i32>,
     /// The other way.
     by_local: BTreeMap<i32, i32>,
+    /// The outermost pid of each process made here or below, by its pid here
+    /// (thread group leaders only): the processes its init's exit kills.
+    processes: BTreeMap<i32, i32>,
 }
 
 impl PidNamespace {
@@ -95,6 +98,22 @@ impl PidNamespace {
         chain
     }
 
+    /// Records the task with outermost pid `outermost`, pid `local` here, as a
+    /// process (a thread group leader).
+    fn note_process(&self, local: i32, outermost: i32) {
+        self.lock().processes.insert(local, outermost);
+    }
+
+    /// The outermost pid of every process made here or below, but its init.
+    fn processes_but_init(&self) -> Vec<i32> {
+        self.lock()
+            .processes
+            .iter()
+            .filter(|(local, _)| **local != 1)
+            .map(|(_, outermost)| *outermost)
+            .collect()
+    }
+
     /// The outermost pid of the task with pid `local` here, if one has it.
     pub fn outermost_of(&self, local: i32) -> Option<i32> {
         self.lock().by_local.get(&local).copied()
@@ -117,9 +136,6 @@ pub struct TaskPids {
     tids: Vec<i32>,
     /// Its thread group leader's, the same way (its process's pids).
     tgids: Vec<i32>,
-    /// Its parent's pid in the task's own namespace when it was created, or
-    /// 0 when the parent is not visible there (it is in an ancestor).
-    parent: i32,
     /// After `unshare(CLONE_NEWPID)`: the namespace this task's next children
     /// are created in (`pid_ns_for_children`), not its own.
     for_children: Option<Arc<PidNamespace>>,
@@ -149,10 +165,12 @@ impl TaskPids {
         self.tids.last().copied().unwrap_or(outermost)
     }
 
-    /// `getppid`'s answer for a nested task (`None` for one in the
-    /// outermost, whose answer is the run's own).
-    pub fn own_parent(&self) -> Option<i32> {
-        self.is_nested().then_some(self.parent)
+    /// `getppid`'s answer, given the outermost pid of the task's current
+    /// parent (its creator, or the reaper an exit moved it to): that
+    /// parent's pid in the task's own namespace, 0 where it is not visible
+    /// there, as for a namespace's init, whose creator is outside it.
+    pub fn own_parent(&self, parent: i32) -> i32 {
+        self.local_of(parent)
     }
 
     /// The pid, in this task's own namespace, of the task with outermost pid
@@ -201,21 +219,14 @@ impl TaskPids {
         };
         let mut tids = Vec::with_capacity(namespace.level);
         for level in namespace.chain() {
-            tids.push(level.allocate(child)?);
+            let pid = level.allocate(child)?;
+            level.note_process(pid, child);
+            tids.push(pid);
         }
-        // The creator's pid in the child's namespace: 0 for a new namespace's
-        // init, whose creator is outside it, and for a creator in an
-        // ancestor of it (after its unshare(CLONE_NEWPID)).
-        let creator = self.tgids.last().copied();
-        let parent = match (&self.namespace, creator) {
-            (Some(own), Some(pid)) if Arc::ptr_eq(own, &namespace) => pid,
-            _ => 0,
-        };
         Some(TaskPids {
             namespace: Some(namespace),
             tgids: tids.clone(),
             tids,
-            parent,
             for_children: None,
         })
     }
@@ -234,9 +245,19 @@ impl TaskPids {
             namespace: Some(namespace.clone()),
             tids,
             tgids: self.tgids.clone(),
-            parent: self.parent,
             for_children: None,
         })
+    }
+
+    /// When this task's process exits: if it is its PID namespace's init,
+    /// the outermost pid of every other process of that namespace, and of the
+    /// namespaces below it, which Linux then kills (`zap_pid_ns_processes`,
+    /// kernel/pid_namespace.c); none otherwise.
+    pub fn ended_by_exit(&self) -> Vec<i32> {
+        match (&self.namespace, self.tgids.last()) {
+            (Some(namespace), Some(1)) => namespace.processes_but_init(),
+            _ => Vec::new(),
+        }
     }
 
     /// `unshare(CLONE_NEWPID)`: a new namespace, made in this task's own,
@@ -263,10 +284,10 @@ mod tests {
         let init = outermost.for_new_process(5, true).unwrap();
         assert_eq!(init.namespace_pids(5), vec![5, 1]);
         assert_eq!((init.own_tgid(5), init.own_tid(5)), (1, 1));
-        assert_eq!(init.own_parent(), Some(0));
+        assert_eq!(init.own_parent(2), 0);
         let child = init.for_new_process(7, false).unwrap();
         assert_eq!(child.namespace_pids(7), vec![7, 2]);
-        assert_eq!(child.own_parent(), Some(1));
+        assert_eq!(child.own_parent(5), 1);
         assert_eq!(child.outermost_of(1), Some(5));
         assert_eq!(init.local_of(7), 2);
         assert_eq!(child.local_of(9), 0);
@@ -286,6 +307,19 @@ mod tests {
         );
     }
 
+    /// A namespace's init's exit ends every other process of its namespace
+    /// and of the ones below, not its threads, and another process's exit
+    /// ends none.
+    #[test]
+    fn an_init_s_exit_ends_the_other_processes_of_its_namespace() {
+        let init = TaskPids::default().for_new_process(5, true).unwrap();
+        let child = init.for_new_process(7, false).unwrap();
+        let _thread = child.for_new_thread(9).unwrap();
+        let _nested = child.for_new_process(11, true).unwrap();
+        assert_eq!(init.ended_by_exit(), vec![7, 11]);
+        assert!(child.ended_by_exit().is_empty());
+    }
+
     /// After `unshare(CLONE_NEWPID)` the task stays in its namespace and its
     /// next child is the init of the new one.
     #[test]
@@ -295,6 +329,6 @@ mod tests {
         assert!(!task.is_nested());
         let child = task.for_new_process(3, false).unwrap();
         assert_eq!(child.namespace_pids(3), vec![3, 1]);
-        assert_eq!(child.own_parent(), Some(0));
+        assert_eq!(child.own_parent(1), 0);
     }
 }
