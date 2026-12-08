@@ -352,6 +352,117 @@ fn storage_chroot_prologue_same_user_namespace() {
     assert_eq!(view(&model, host_ns, &at(host_root, "")), host_before);
 }
 
+/// The pivot_root(2) man-page sequence, as systemd's `mount_switch_root`
+/// runs it: `fchdir(new_root); pivot_root(".", "."); umount2(".",
+/// MNT_DETACH)`. The pivot stacks the old root on the new root's root, and
+/// `.` names the new root's root, under it; `umount2` looks its path up
+/// with LOOKUP_MOUNTPOINT, which steps onto the stacked old root, so the
+/// old root is what is detached.
+#[test]
+fn pivot_root_dot_dot_then_umount_dot_detaches_the_old_root() {
+    let (mut model, host_ns, user, mut ids) = seed_host();
+    let host_root = model.namespace_root(host_ns).unwrap();
+    model.register_task(TaskKey(7), host_ns);
+    let caller = ctx(&model, 7, host_ns, at(host_root, ""), at(host_root, ""));
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::NewNs(NewNsRequest {
+            flags: CLONE_NEWNS,
+            caller_user_ns: user,
+            via: NsVia::Unshare,
+        }),
+        &[],
+        vec![
+            shared(row(2000, 1999, "/", "/", 1), 1),
+            attrs(
+                row(2001, 2000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            shared(row(2002, 2000, "/storage", "/", 3), 2),
+        ],
+    );
+    let ns = done.new_mount_ns.expect("new namespace");
+    let r = model.mount_by_kernel(2000).expect("copy bound");
+    let proc_attrs = MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
+    let mut caller = ctx(&model, 7, ns, at(r, ""), at(r, ""));
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(Vec::new()),
+            target: b"/".to_vec(),
+            fs_type: Some(Vec::new()),
+            flags: MS_SLAVE | MS_REC,
+            data: None,
+        }),
+        &[dir(2000, "")],
+        vec![
+            slave(row(2000, 1999, "/", "/", 1), 1),
+            attrs(row(2001, 2000, "/proc", "/", 2), proc_attrs),
+            slave(row(2002, 2000, "/storage", "/", 3), 2),
+        ],
+    );
+    let path = "/storage/rootfs";
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(path.as_bytes().to_vec()),
+            target: path.as_bytes().to_vec(),
+            fs_type: Some(b"bind".to_vec()),
+            flags: MS_BIND | MS_REC,
+            data: Some(Vec::new()),
+        }),
+        &[dir(2002, "rootfs"), dir(2002, "rootfs")],
+        vec![
+            slave(row(2000, 1999, "/", "/", 1), 1),
+            attrs(row(2001, 2000, "/proc", "/", 2), proc_attrs),
+            slave(row(2002, 2000, "/storage", "/", 3), 2),
+            slave(row(2100, 2002, path, "/rootfs", 3), 2),
+        ],
+    );
+    let n = done.created[0];
+    // fchdir(new_root); pivot_root(".", ".").
+    caller = ctx(&model, 7, ns, at(r, ""), at(n, ""));
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::PivotRoot(PivotRootRequest {
+            new_root: b".".to_vec(),
+            put_old: b".".to_vec(),
+        }),
+        &[dir(2100, ""), dir(2100, "")],
+        vec![
+            slave(row(2000, 2100, "/", "/", 1), 1),
+            attrs(row(2001, 2000, "/proc", "/", 2), proc_attrs),
+            slave(row(2002, 2000, "/storage", "/", 3), 2),
+            slave(row(2100, 1999, "/", "/rootfs", 3), 2),
+        ],
+    );
+    assert_eq!(model.namespace_root(ns), Some(n));
+    caller = ctx(&model, 7, ns, at(n, ""), at(n, ""));
+    // umount2(".", MNT_DETACH): statx(".") names the new root (2100).
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Umount(UmountRequest {
+            target: b".".to_vec(),
+            flags: MNT_DETACH,
+        }),
+        &[dir(2100, "")],
+        vec![slave(row(2100, 1999, "/", "/rootfs", 3), 2)],
+    );
+    assert!(done.removed.contains(&r), "{:?}", done.removed);
+    let text = view(&model, ns, &at(n, ""));
+    assert_eq!(text.lines().count(), 1, "{text}");
+}
+
 /// The same prologue when the unshare also creates a user namespace
 /// (the copies are owned by a less privileged user namespace):
 /// mount_namespaces(7) "Restrictions on mount namespaces" — shared
@@ -795,17 +906,21 @@ fn a_mount_point_removed_outside_a_transition_detaches_its_subtree() {
     ];
     assert!(model.detach_vanished(ns, &partial).is_err());
     // The mount and its subtree vanished: both are detached, the rest stays.
-    let after = vec![
-        row(1000, 999, "/", "/", 1),
-        row(1001, 1000, "/run", "/", 2),
-    ];
+    let after = vec![row(1000, 999, "/", "/", 1), row(1001, 1000, "/run", "/", 2)];
     let detached = model.detach_vanished(ns, &after).expect("fits");
     assert_eq!(detached.len(), 2);
     let user7 = model.mount_by_kernel(1002).unwrap();
     assert_eq!(detached[0], user7);
     assert_eq!(model.mount(user7).unwrap().state, MountState::Detached);
     assert!(model.visible_path(user7).is_none());
-    assert_eq!(model.mounts_in(ns).iter().filter(|m| m.state == MountState::Visible).count(), 2);
+    assert_eq!(
+        model
+            .mounts_in(ns)
+            .iter()
+            .filter(|m| m.state == MountState::Visible)
+            .count(),
+        2
+    );
     // The namespace root cannot vanish this way.
     assert!(model.detach_vanished(ns, &[]).is_err());
 }
