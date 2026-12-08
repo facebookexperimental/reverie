@@ -524,6 +524,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         &self,
         input: Option<&NativeCallContext>,
     ) -> Result<(), TraceError> {
+        self.native_continuation(input)?;
         if let (Some(control), Some(task)) = (self.input_control(), self.reserved_input_task) {
             control
                 .backend_continuation(

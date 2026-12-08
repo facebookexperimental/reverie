@@ -137,6 +137,7 @@ pub(super) struct NativeOperationOwner {
 pub(super) struct NativeAttempt {
     owner: safeptrace::TerminalCleanup,
     call: NativeSyscallCall,
+    completion_requirement: NativeCompletionRequirement,
     activity: Option<NativeOperationAttempt>,
     observers: Vec<Arc<dyn NativeSyscallObserver>>,
     state: StdMutex<AttemptState>,
@@ -236,6 +237,27 @@ impl<L: Tool + 'static> NativeSyscallFacts for PtraceNativeFacts<'_, L> {
 }
 
 impl FatalSession {
+    /// An unfinished required attempt authorizes only its own transport, never
+    /// an unrelated injection or ordinary user continuation. Callback Drop does
+    /// not remove this retained owner or prove its effects ended.
+    pub(super) fn native_continuation(
+        &self,
+        owner: &safeptrace::TerminalCleanup,
+        transport: Option<&Arc<NativeAttempt>>,
+    ) -> Result<(), &'static str> {
+        let attempts = self.native_attempts.lock().unwrap();
+        if attempts.iter().any(|attempt| {
+            attempt.owner.same_generation(owner)
+                && attempt.completion_requirement == NativeCompletionRequirement::BeforeGuestResume
+                && !transport.is_some_and(|transport| Arc::ptr_eq(transport, attempt))
+                && *attempt.state.lock().unwrap() != AttemptState::Settled
+        }) {
+            Err("native-completion-required-before-continuation")
+        } else {
+            Ok(())
+        }
+    }
+
     /// The caller supplies an already authenticated effects-ended boundary for
     /// this exact retained generation. No host observation or wait happens here.
     pub(super) fn complete_native_effects(
@@ -303,6 +325,19 @@ impl FatalSession {
 }
 
 impl<L: Tool + 'static> TracedTask<L> {
+    pub(super) fn native_continuation(
+        &self,
+        context: Option<&NativeCallContext>,
+    ) -> Result<(), TraceError> {
+        let transport = context.and_then(|context| context.attempt.lock().unwrap().clone());
+        self.fatal_session()
+            .native_continuation(
+                &self.assume_stopped().terminal_cleanup(),
+                transport.as_ref(),
+            )
+            .map_err(|error| self.input_failure(error))
+    }
+
     pub(super) fn retain_native_operation_owner(
         &self,
         context: Option<&NativeCallContext>,
@@ -313,6 +348,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         let Some(operation) = &context.operation else {
             return Ok(());
         };
+        if !self.supports_native_completion(operation.completion_requirement()) {
+            return Err(self.input_failure("native-completion-requirement-unsupported"));
+        }
         let activity = match context.activity.as_ref() {
             Some(Ok(activity)) => activity.0.clone(),
             Some(Err(error)) => return Err(self.input_failure(error)),
@@ -361,6 +399,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         nr: Sysno,
         args: SyscallArgs,
     ) -> Result<NativeOperation, reverie::Error> {
+        if !self.supports_native_completion(operation.completion_requirement()) {
+            return Err(anyhow::anyhow!("native-completion-requirement-unsupported").into());
+        }
         let control = self
             .input_control()
             .ok_or_else(|| anyhow::anyhow!("native-request-control-unavailable"))?;
@@ -728,6 +769,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         let attempt = Arc::new(NativeAttempt {
             owner: stop.terminal_cleanup(),
+            completion_requirement: context.operation.as_ref().map_or(
+                NativeCompletionRequirement::AllowUnobserved,
+                NativeOperation::completion_requirement,
+            ),
             activity: context
                 .activity
                 .as_ref()

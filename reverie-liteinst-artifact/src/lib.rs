@@ -2355,8 +2355,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie/src/guest.rs",
-        113811,
-        "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
+        115112,
+        "c03bb40919ed76a1fdaf6dbe3e660d4ead94c113d307c85ba012c06941f14de5",
     ),
     (
         "reverie/src/pidfd_self.rs",
@@ -2410,8 +2410,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie/src/native_syscall.rs",
-        18119,
-        "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
+        20696,
+        "038ad4974309638cccadee0c0f7cf40ea5139dfd358fa744ca045075b096c3b4",
     ),
     (
         "reverie/src/reserved_input/mod.rs",
@@ -44955,6 +44955,16 @@ mod tests {
             129308,
             "bb28ab47adcb8b52ec950dac8b0de058b88b7d3228758e678d2ae9a0a57d9acd",
         ),
+        (
+            "reverie/src/guest.rs",
+            115112,
+            "c03bb40919ed76a1fdaf6dbe3e660d4ead94c113d307c85ba012c06941f14de5",
+        ),
+        (
+            "reverie/src/native_syscall.rs",
+            20696,
+            "038ad4974309638cccadee0c0f7cf40ea5139dfd358fa744ca045075b096c3b4",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45084,6 +45094,10 @@ mod tests {
         (
             143,
             "0256661e841328b92de3c4a698397fd4f5895e1bbfff616c708d6a56c32677b6",
+        ),
+        (
+            145,
+            "a5bbf5abc9a08097b749643b331452fd4ad18eb35442fda25d07058c185ace0d",
         ),
     ];
 
@@ -47429,6 +47443,16 @@ mod tests {
                 "reverie-rpc-transport/src/server.rs",
                 129298,
                 "8aca80d978e602a386f46c0331b31653b7adb7bbe0a83b097670168686754f34",
+            ),
+            (
+                "reverie/src/guest.rs",
+                113811,
+                "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
+            ),
+            (
+                "reverie/src/native_syscall.rs",
+                18119,
+                "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

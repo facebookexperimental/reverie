@@ -7663,6 +7663,17 @@ impl<L: Tool + 'static> TracedTask<L> {
         let input_pid = self.pid();
         let mut step = move |task: Stopped, request: StepRequest| {
             let unit = request.unit;
+            if let Err(error) = input_session.native_continuation(&task.terminal_cleanup(), None) {
+                input_session.fail_at(
+                    BackendFailure {
+                        pid: input_pid,
+                        tid: task.pid(),
+                        phase: "ptrace native completion timer continuation",
+                    },
+                    anyhow::anyhow!(error).into(),
+                );
+                return Err(Errno::ECANCELED.into());
+            }
             if let (Some(control), Some(identity)) = (&input_control, input_task)
                 && let Err(error) = control.backend_continuation(identity, None)
             {
@@ -19175,7 +19186,25 @@ impl<L: Tool + 'static> TracedTask<L> {
         // argument registers, so it keeps the private transport.
         match self.pending_syscall.take() {
             Some(original) if original == (nr, args) => {
-                self.defer_pending_to_resume(&task, nr, native)
+                if native.operation.as_ref().is_some_and(|operation| {
+                    operation.completion_requirement()
+                        == reverie::native_syscall::NativeCompletionRequirement::BeforeGuestResume
+                }) {
+                    let result = self
+                        .run_pending_in_place(task, nr, args, false, Some(&native))
+                        .await?;
+                    // A returning Tool callback normally writes this result.
+                    // A tail cancels that callback instead. In particular, a
+                    // signal before native issue proves NotRun and synthesizes
+                    // ERESTARTSYS, which the kernel must see when resumed.
+                    set_ret(
+                        &self.assume_stopped(),
+                        result.unwrap_or_else(|errno| -(errno.into_raw() as i64)) as u64,
+                    )?;
+                    Ok(result)
+                } else {
+                    self.defer_pending_to_resume(&task, nr, native)
+                }
             }
             Some(_) => {
                 self.private_inject(
@@ -20721,6 +20750,18 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
 
     fn supports_native_operations(&self) -> bool {
         true
+    }
+
+    fn supports_native_completion(
+        &self,
+        requirement: reverie::native_syscall::NativeCompletionRequirement,
+    ) -> bool {
+        match requirement {
+            reverie::native_syscall::NativeCompletionRequirement::AllowUnobserved => true,
+            reverie::native_syscall::NativeCompletionRequirement::BeforeGuestResume => {
+                cfg!(target_arch = "x86_64")
+            }
+        }
     }
 
     fn bind_native_request<S: SyscallInfo>(

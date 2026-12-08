@@ -37,6 +37,11 @@ enum Mode {
     Exec,
     ExecPrivate,
     ExecPreparing,
+    RequiredTail,
+    RequiredDirectTail,
+    RequiredPrivateTail,
+    RequiredExit,
+    RequiredExec,
 }
 impl Mode {
     fn binds_request(self) -> bool {
@@ -47,6 +52,24 @@ impl Mode {
                 | Self::RequestChangedArgument
                 | Self::ExecPreparing
         )
+    }
+
+    fn operation(self, owner: Arc<dyn NativeOperationObserver>) -> NativeOperation {
+        if matches!(
+            self,
+            Self::RequiredTail
+                | Self::RequiredDirectTail
+                | Self::RequiredPrivateTail
+                | Self::RequiredExit
+                | Self::RequiredExec
+        ) {
+            NativeOperation::new_with_completion(
+                owner,
+                NativeCompletionRequirement::BeforeGuestResume,
+            )
+        } else {
+            NativeOperation::new(owner)
+        }
     }
 }
 
@@ -189,7 +212,10 @@ impl Tool for NativeTool {
     }
     fn subscriptions(mode: &Mode) -> Subscription {
         let mut calls = vec![Sysno::getpid, Sysno::getppid];
-        if matches!(mode, Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing) {
+        if matches!(
+            mode,
+            Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing | Mode::RequiredExec
+        ) {
             calls.push(Sysno::execve);
         }
         if matches!(mode, Mode::Exec) {
@@ -235,7 +261,7 @@ impl Tool for NativeTool {
     async fn handle_post_exec<G: Guest<Self>>(&self, _: &mut G) -> Result<(), Errno> {
         if matches!(
             self.mode,
-            Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing
+            Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing | Mode::RequiredExec
         ) {
             let evidence = evidence();
             let (completion, unrelated) = {
@@ -270,7 +296,7 @@ impl Tool for NativeTool {
         }
         if matches!(
             self.mode,
-            Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing
+            Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing | Mode::RequiredExec
         ) && call.into_parts().0 == Sysno::execve
         {
             if matches!(self.mode, Mode::Exec) {
@@ -283,7 +309,7 @@ impl Tool for NativeTool {
                 );
             }
             let owner = evidence();
-            let operation = NativeOperation::new(Arc::new(Operation(owner.clone())));
+            let operation = self.mode.operation(Arc::new(Operation(owner.clone())));
             {
                 let mut seen = owner.lock().unwrap();
                 seen.completion = Some(operation.completion());
@@ -406,6 +432,28 @@ impl Tool for NativeTool {
             }
             log.tail_boundary_observed = true;
         }
+        if matches!(
+            self.mode,
+            Mode::RequiredTail | Mode::RequiredDirectTail | Mode::RequiredPrivateTail
+        ) && call.into_parts().0 == Sysno::getppid
+        {
+            let owner = evidence();
+            let mut log = owner.lock().unwrap();
+            let owned = log
+                .events
+                .iter()
+                .filter(|event| event.operation)
+                .collect::<Vec<_>>();
+            assert_eq!(owned.len(), 2, "{owned:?}");
+            assert_eq!(owned[0].event, NativeSyscallEvent::ResumeIssued);
+            assert!(matches!(
+                owned[1].event,
+                NativeSyscallEvent::NativeResult(Ok(_))
+            ));
+            assert_eq!(owned[0].call.id, owned[1].call.id);
+            assert!(log.completion.as_ref().unwrap().effects_complete());
+            log.tail_boundary_observed = true;
+        }
         if call.into_parts().0 != Sysno::getpid {
             return Ok(guest.inject(call).await?);
         }
@@ -414,7 +462,8 @@ impl Tool for NativeTool {
             | Mode::UnobservedDefault
             | Mode::Exec
             | Mode::ExecPrivate
-            | Mode::ExecPreparing => Ok(guest.inject(call).await?),
+            | Mode::ExecPreparing
+            | Mode::RequiredExec => Ok(guest.inject(call).await?),
             Mode::Request | Mode::RequestChangedNumber | Mode::RequestChangedArgument => {
                 unreachable!()
             }
@@ -427,6 +476,24 @@ impl Tool for NativeTool {
             }
             Mode::Private => Ok(guest.inject(Getuid::default()).await?),
             Mode::Tail => guest.tail_inject(call).await,
+            Mode::RequiredTail | Mode::RequiredDirectTail | Mode::RequiredPrivateTail => {
+                let owner = evidence();
+                let operation = self.mode.operation(Arc::new(Operation(owner.clone())));
+                let _close = CloseOperation {
+                    operation: operation.clone(),
+                    evidence: owner,
+                };
+                if matches!(self.mode, Mode::RequiredDirectTail) {
+                    guest
+                        .tail_inject_with_native_operation(call, operation)
+                        .await
+                }
+                let mut bound = NativeOperationGuest::<_, Self>::new(guest, operation)?;
+                if matches!(self.mode, Mode::RequiredPrivateTail) {
+                    bound.tail_inject(Getuid::default()).await
+                }
+                bound.tail_inject(call).await
+            }
             Mode::Emulated => Ok(1234),
             Mode::Errno => {
                 assert_eq!(
@@ -475,14 +542,19 @@ impl Tool for NativeTool {
                 guest.inject(Close::default().with_fd(fd as i32)).await?;
                 Ok(43)
             }
-            Mode::Exit => {
+            Mode::Exit | Mode::RequiredExit => {
                 let owner = evidence();
-                let operation = NativeOperation::new(Arc::new(Operation(owner.clone())));
+                let operation = self.mode.operation(Arc::new(Operation(owner.clone())));
                 let _close = CloseOperation {
                     operation: operation.clone(),
                     evidence: owner,
                 };
                 let mut guest = NativeOperationGuest::<_, Self>::new(guest, operation)?;
+                if matches!(self.mode, Mode::RequiredExit) {
+                    guest
+                        .tail_inject(reverie::syscalls::ExitGroup::default())
+                        .await
+                }
                 guest
                     .inject(reverie::syscalls::ExitGroup::default())
                     .await?;
@@ -492,13 +564,48 @@ impl Tool for NativeTool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe fn tail_register_probe() -> i64 {
+    let mut arguments = [11u64, 13, 17, 19, 23, 29];
+    let result: i64;
+    let returned_ip: u64;
+    let expected_ip: u64;
+    let returned_flags: u64;
+    let expected_flags: u64;
+    // SAFETY: getpid ignores all six integer arguments. The probe observes
+    // syscall's native rcx/r11 clobbers and the untouched argument registers.
+    unsafe {
+        std::arch::asm!(
+            "lea {expected_ip}, [rip + 2f]",
+            "pushfq",
+            "pop {expected_flags}",
+            "syscall",
+            "2:",
+            expected_ip = out(reg) expected_ip,
+            expected_flags = out(reg) expected_flags,
+            inlateout("rax") Sysno::getpid as u64 => result,
+            inout("rdi") arguments[0], inout("rsi") arguments[1],
+            inout("rdx") arguments[2], inout("r10") arguments[3],
+            inout("r8") arguments[4], inout("r9") arguments[5],
+            lateout("rcx") returned_ip, lateout("r11") returned_flags,
+        );
+    }
+    assert_eq!(arguments, [11, 13, 17, 19, 23, 29]);
+    assert_eq!(returned_ip, expected_ip);
+    assert_eq!(returned_flags, expected_flags);
+    result
+}
+
 fn run_attempt(mode: Mode) -> Result<(), String> {
     EVIDENCE.with(|value| *value.borrow_mut() = Arc::default());
     crate::testing::run_tokio_test(async move {
         let tracer = crate::tracer::spawn_fn_with_config::<NativeTool, _>(
             move || unsafe {
                 let uid = libc::getuid() as i64;
-                if matches!(mode, Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing) {
+                if matches!(
+                    mode,
+                    Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing | Mode::RequiredExec
+                ) {
                     let argv = [c"/bin/true".as_ptr(), std::ptr::null()];
                     libc::execv(argv[0], argv.as_ptr());
                     panic!("native exec returned");
@@ -516,21 +623,44 @@ fn run_attempt(mode: Mode) -> Result<(), String> {
                         .load()
                         .unwrap();
                 }
+                #[cfg(target_arch = "x86_64")]
+                let result = if matches!(
+                    mode,
+                    Mode::RequiredTail | Mode::RequiredDirectTail | Mode::RequiredPrivateTail
+                ) {
+                    tail_register_probe()
+                } else {
+                    libc::syscall(libc::SYS_getpid) as i64
+                };
+                #[cfg(not(target_arch = "x86_64"))]
                 let result = libc::syscall(libc::SYS_getpid) as i64;
                 match mode {
                     Mode::Exact | Mode::UnobservedDefault => assert!(result > 0),
                     Mode::NotRun => assert_eq!(result, 44),
-                    Mode::Tail => {
-                        assert!(result > 0);
-                        // Existing next syscall-entry is the effects-ended
-                        // witness; the tail still has no invented exit stop.
+                    Mode::Tail
+                    | Mode::RequiredTail
+                    | Mode::RequiredDirectTail
+                    | Mode::RequiredPrivateTail => {
+                        if matches!(mode, Mode::RequiredPrivateTail) {
+                            assert_eq!(result, uid);
+                        } else {
+                            assert!(result > 0);
+                        }
+                        // The next guest marker checks the observations: the
+                        // default tail has no result stop, whereas required
+                        // tails already reported their native result.
                         assert!(libc::syscall(libc::SYS_getppid) > 0);
                     }
                     Mode::Private | Mode::Operation => assert_eq!(result, uid),
                     Mode::Emulated => assert_eq!(result, 1234),
                     Mode::Errno => assert_eq!(result, 42),
                     Mode::Open => assert_eq!(result, 43),
-                    Mode::Exit | Mode::Exec | Mode::ExecPrivate | Mode::ExecPreparing => {
+                    Mode::Exit
+                    | Mode::Exec
+                    | Mode::ExecPrivate
+                    | Mode::ExecPreparing
+                    | Mode::RequiredExit
+                    | Mode::RequiredExec => {
                         panic!("native terminal operation returned to guest")
                     }
                     Mode::Request => assert_eq!(result, 45),
@@ -637,6 +767,47 @@ fn native_operation_binding_survives_forwarding_without_becoming_a_next_call_slo
     );
     assert_eq!(owned[0].call.id, owned[1].call.id);
     assert!(evidence().lock().unwrap().operation_readmitted);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn required_tail_observes_its_result_before_the_next_guest_marker() {
+    for mode in [
+        Mode::RequiredTail,
+        Mode::RequiredDirectTail,
+        Mode::RequiredPrivateTail,
+    ] {
+        let events = run(mode);
+        assert!(evidence().lock().unwrap().tail_boundary_observed);
+        assert!(!events.iter().any(|event| event.operation
+            && event.event == NativeSyscallEvent::ResultUnobserved));
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn required_nonreturning_calls_keep_authenticated_lifecycle_completion() {
+    let events = run(Mode::RequiredExec);
+    let owned = events
+        .iter()
+        .filter(|event| event.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(owned.len(), 2, "{owned:?}");
+    assert_eq!(owned[0].event, NativeSyscallEvent::ResumeIssued);
+    assert_eq!(owned[1].event, NativeSyscallEvent::NativeResult(Ok(0)));
+    assert!(evidence().lock().unwrap().post_exec_complete);
+
+    let events = run(Mode::RequiredExit);
+    let owned = events
+        .iter()
+        .filter(|event| event.operation)
+        .collect::<Vec<_>>();
+    assert_eq!(owned.len(), 3, "{owned:?}");
+    assert_eq!(owned[0].event, NativeSyscallEvent::ResumeIssued);
+    assert_eq!(owned[1].event, NativeSyscallEvent::ResultUnobserved);
+    assert_eq!(owned[1].operation_complete, Some(false));
+    assert_eq!(owned[2].event, NativeSyscallEvent::EffectsComplete);
+    assert_eq!(owned[2].operation_complete, Some(true));
 }
 
 #[test]
@@ -801,3 +972,6 @@ mod register_edits;
 mod held_signal;
 
 mod setup_origin;
+
+#[cfg(target_arch = "x86_64")]
+mod completion_required;

@@ -174,6 +174,22 @@ pub struct NativeOperation {
     request: Option<Arc<NativeRequestBinding>>,
 }
 
+/// Required stopping behavior for every attempt bound to one operation.
+///
+/// This governs the originating tracee's ordinary user continuation. It does
+/// not serialize other tracees, authorize effects, close the caller operation,
+/// or retire its later copyout/readmission obligations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCompletionRequirement {
+    /// A tail may resume without a result stop and retain an uncertain attempt
+    /// until a later authenticated boundary proves its native effects ended.
+    AllowUnobserved,
+    /// Before ordinary user execution continues, establish a native result,
+    /// affirmative no-issue proof, or authenticated end of the native owner's
+    /// lifetime. Cancellation alone never satisfies this requirement.
+    BeforeGuestResume,
+}
+
 /// Immutable physical request captured while its caller still owns its grant.
 /// This is a description, not authority to issue or to reinterpret another ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +212,7 @@ struct NativeRequestBinding {
 #[derive(Debug)]
 struct NativeOperationState {
     observer: Arc<dyn NativeOperationObserver>,
+    completion_requirement: NativeCompletionRequirement,
     calls: Arc<Mutex<NativeOperationCalls>>,
 }
 #[derive(Debug, Default)]
@@ -269,13 +286,31 @@ impl NativeOperationAttempt {
 impl NativeOperation {
     /// Bind an already-created caller operation; this does not grant execution.
     pub fn new(owner: Arc<dyn NativeOperationObserver>) -> Self {
+        Self::new_with_completion(owner, NativeCompletionRequirement::AllowUnobserved)
+    }
+
+    /// Bind an operation with an immutable completion requirement. Clones and
+    /// request-constrained views retain this same requirement and completion
+    /// identity. A supporting backend must enforce it before native issue;
+    /// [`crate::NativeOperationGuest`] refuses unsupported requirements.
+    pub fn new_with_completion(
+        owner: Arc<dyn NativeOperationObserver>,
+        completion_requirement: NativeCompletionRequirement,
+    ) -> Self {
         Self {
             state: Arc::new(NativeOperationState {
                 observer: owner,
+                completion_requirement,
                 calls: Arc::new(Mutex::new(NativeOperationCalls::default())),
             }),
             request: None,
         }
+    }
+
+    /// The immutable requirement of the originating operation, including from
+    /// cloned or request-constrained views.
+    pub fn completion_requirement(&self) -> NativeCompletionRequirement {
+        self.state.completion_requirement
     }
     /// Inspect this exact explicitly bound owner, without a task-global lookup.
     /// The returned reference grants no native execution or settlement authority.
@@ -425,6 +460,30 @@ mod tests {
         assert!(operation.bind_request_from_backend(first, 11u64).is_err());
         assert!(a.effects_complete());
         assert!(b.effects_complete());
+    }
+
+    #[test]
+    fn completion_requirement_belongs_to_the_original_operation() {
+        let operation = NativeOperation::new_with_completion(
+            Arc::new(Empty),
+            NativeCompletionRequirement::BeforeGuestResume,
+        );
+        let request = NativeSyscallRequest {
+            abi: NativeSyscallAbi::Unverified,
+            number: 1,
+            args: [2; 6],
+        };
+        let bound = operation.bind_request_from_backend(request, 11u64).unwrap();
+        for view in [operation.clone(), bound, operation] {
+            assert_eq!(
+                view.completion_requirement(),
+                NativeCompletionRequirement::BeforeGuestResume
+            );
+        }
+        assert_eq!(
+            NativeOperation::new(Arc::new(Empty)).completion_requirement(),
+            NativeCompletionRequirement::AllowUnobserved
+        );
     }
 
     #[test]

@@ -67,6 +67,9 @@ mod reserved_input_signals;
 #[path = "gdbstub_breakpoints/reserved_input_interrupts.rs"]
 mod reserved_input_interrupts;
 
+#[path = "gdbstub_breakpoints/native_completion.rs"]
+mod native_completion;
+
 #[derive(Default)]
 struct NoopTool;
 
@@ -275,6 +278,12 @@ impl Remote {
     }
 
     async fn recv(&mut self) -> String {
+        self.recv_until_closed()
+            .await
+            .expect("the GDB server closed the connection")
+    }
+
+    async fn recv_until_closed(&mut self) -> Option<String> {
         loop {
             // Acknowledgements the server sent before no-ack mode.
             while self.received.first() == Some(&b'+') {
@@ -293,7 +302,7 @@ impl Remote {
                     let data = String::from_utf8(self.received[1..hash].to_vec())
                         .expect("the GDB server's reply is text");
                     self.received.drain(..hash + 3);
-                    return data;
+                    return Some(data);
                 }
             }
             let mut chunk = [0u8; 4096];
@@ -302,7 +311,9 @@ impl Remote {
                 .read(&mut chunk)
                 .await
                 .expect("receive from the GDB server");
-            assert!(len > 0, "the GDB server closed the connection");
+            if len == 0 {
+                return None;
+            }
             self.received.extend_from_slice(&chunk[..len]);
         }
     }

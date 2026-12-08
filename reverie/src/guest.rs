@@ -503,6 +503,20 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         false
     }
 
+    /// Whether this backend enforces the operation's requested stopping
+    /// behavior. Supporting ordinary ownership does not imply support for a
+    /// stronger completion requirement. Direct native-operation methods must
+    /// refuse unsupported requirements before any native effects too.
+    fn supports_native_completion(
+        &self,
+        requirement: crate::native_syscall::NativeCompletionRequirement,
+    ) -> bool {
+        matches!(
+            requirement,
+            crate::native_syscall::NativeCompletionRequirement::AllowUnobserved
+        ) && self.supports_native_operations()
+    }
+
     /// Bind this exact physical request while the caller still owns its live
     /// execution grant, before releasing coverage for a background operation.
     /// The result retains the same operation owner/completion proof. Later
@@ -1792,6 +1806,12 @@ where
     fn supports_native_operations(&self) -> bool {
         self.inner.supports_native_operations()
     }
+    fn supports_native_completion(
+        &self,
+        requirement: crate::native_syscall::NativeCompletionRequirement,
+    ) -> bool {
+        self.inner.supports_native_completion(requirement)
+    }
     fn bind_native_request<S: SyscallInfo>(
         &self,
         operation: &crate::native_syscall::NativeOperation,
@@ -2129,6 +2149,13 @@ impl<'a, G: Guest<U> + ?Sized, U: Tool> NativeOperationGuest<'a, G, U> {
         if operation.is_some() && !guest.supports_native_operations() {
             return Err(Error::Tool(anyhow::anyhow!("native-operation-unsupported")));
         }
+        if let Some(operation) = &operation
+            && !guest.supports_native_completion(operation.completion_requirement())
+        {
+            return Err(Error::Tool(anyhow::anyhow!(
+                "native-completion-requirement-unsupported"
+            )));
+        }
         Ok(Self {
             inner: guest,
             operation,
@@ -2279,6 +2306,12 @@ where
 
     fn supports_native_operations(&self) -> bool {
         self.inner.supports_native_operations()
+    }
+    fn supports_native_completion(
+        &self,
+        requirement: crate::native_syscall::NativeCompletionRequirement,
+    ) -> bool {
+        self.inner.supports_native_completion(requirement)
     }
     fn bind_native_request<S: SyscallInfo>(
         &self,
