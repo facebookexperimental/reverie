@@ -43,7 +43,8 @@ enum Case {
     Cancel,
     InjectionAfterInstall,
     DeferredTail,
-    InterruptedSkip,
+    SharedQueuedSigtrap,
+    ThreadQueuedSigtrap,
     Fork,
     Exec,
     Signal,
@@ -285,13 +286,44 @@ impl Tool for BoundaryTool {
         let before = evidence.handlers.fetch_add(1, Ordering::SeqCst);
         assert_eq!(*guest.thread_state(), before);
         *guest.thread_state_mut() += 1;
-        if self.config.case == Case::InterruptedSkip && before == 0 {
+        if matches!(
+            self.config.case,
+            Case::SharedQueuedSigtrap | Case::ThreadQueuedSigtrap
+        ) && before == 0
+        {
             assert_eq!(number, Sysno::getpid);
-            // A real SIGTRAP queued at the intercepted syscall can absorb
-            // SINGLESTEP's own report. It is not proof the skip completed.
+            let shared = self.config.case == Case::SharedQueuedSigtrap;
+            // kill queues in the process-shared set, separately from the
+            // step's private trap. tgkill queues in the thread-private set,
+            // where its standard SIGTRAP absorbs the step's own report.
+            let sent = unsafe {
+                if shared {
+                    libc::kill(guest.pid().as_raw(), libc::SIGTRAP) as libc::c_long
+                } else {
+                    libc::syscall(
+                        libc::SYS_tgkill,
+                        guest.pid().as_raw(),
+                        guest.tid().as_raw(),
+                        libc::SIGTRAP,
+                    )
+                }
+            };
+            assert_eq!(sent, 0);
+            let stopped = safeptrace::Stopped::try_new_current_unchecked(guest.tid()).unwrap();
+            let flags = shared.then_some(safeptrace::PeekSigInfoFlags::SHARED);
+            let pending = stopped.peeksiginfo(flags).unwrap();
+            let traps = pending
+                .iter()
+                .filter(|info| info.si_signo == libc::SIGTRAP)
+                .collect::<Vec<_>>();
+            assert_eq!(traps.len(), 1);
             assert_eq!(
-                unsafe { libc::kill(guest.tid().as_raw(), libc::SIGTRAP) },
-                0
+                traps[0].si_code,
+                if shared {
+                    libc::SI_USER
+                } else {
+                    libc::SI_TKILL
+                }
             );
         }
         if self.config.case == Case::DeferredTail {
@@ -548,6 +580,17 @@ fn assert_unclassified(case: Case, marker_limit: usize) {
         diagnostic.contains("execution-boundary-unclassified-continuation"),
         "{case:?}: {diagnostic}"
     );
+    let exact_reason = match case {
+        Case::SharedQueuedSigtrap => Some("queued siginfo"),
+        Case::ThreadQueuedSigtrap => Some("syscall skip changed syscall identity"),
+        _ => None,
+    };
+    if let Some(reason) = exact_reason {
+        assert_eq!(
+            diagnostic,
+            format!("execution-boundary-unclassified-continuation: {reason}")
+        );
+    }
     if case == Case::Timer {
         // The unsupported timer may be refused before the first application
         // continuation or at its actual notification. Neither permits the
@@ -565,13 +608,16 @@ fn assert_unclassified(case: Case, marker_limit: usize) {
     }
     assert_eq!(
         evidence.handlers.load(Ordering::SeqCst),
-        usize::from(matches!(case, Case::DeferredTail | Case::InterruptedSkip)),
+        usize::from(matches!(
+            case,
+            Case::DeferredTail | Case::SharedQueuedSigtrap | Case::ThreadQueuedSigtrap
+        )),
         "{case:?} dispatched an unexpected syscall handler"
     );
     if case != Case::Timer {
         let expected_boundaries = match case {
             Case::InjectionAfterInstall => 0,
-            Case::DeferredTail | Case::InterruptedSkip => 2,
+            Case::DeferredTail | Case::SharedQueuedSigtrap | Case::ThreadQueuedSigtrap => 2,
             Case::Fork | Case::Exec | Case::Signal => 1,
             _ => unreachable!("not an unclassified-continuation fixture"),
         };
@@ -579,7 +625,7 @@ fn assert_unclassified(case: Case, marker_limit: usize) {
             evidence.boundaries.lock().unwrap().len(),
             expected_boundaries
         );
-        if case == Case::InterruptedSkip {
+        if matches!(case, Case::SharedQueuedSigtrap | Case::ThreadQueuedSigtrap) {
             assert_eq!(
                 evidence
                     .boundaries
@@ -613,8 +659,14 @@ fn deferred_tail_is_not_a_completed_syscall_boundary() {
 }
 
 #[test]
-fn external_sigtrap_cannot_complete_the_intercepted_syscall_skip() {
-    assert_unclassified(Case::InterruptedSkip, 1);
+fn shared_queued_sigtrap_refuses_ready_after_the_syscall_skip() {
+    assert_unclassified(Case::SharedQueuedSigtrap, 1);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn thread_queued_sigtrap_cannot_authenticate_the_syscall_skip() {
+    assert_unclassified(Case::ThreadQueuedSigtrap, 1);
 }
 
 #[test]
@@ -635,4 +687,312 @@ fn unported_signal_does_not_resume_the_application() {
 #[test]
 fn unported_timer_does_not_dispatch_its_callback() {
     assert_unclassified(Case::Timer, 1);
+}
+
+#[cfg(target_arch = "x86_64")]
+mod skip_signature {
+    use nix::sys::signal::Signal;
+    use safeptrace::Event;
+    use safeptrace::Stopped;
+    use safeptrace::Wait;
+    use tokio::sync::broadcast;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::regs::RegAccess;
+    use crate::task::TracedTask;
+    use crate::task::TracedTaskOptions;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Check {
+        Unchanged,
+        InstructionPointer,
+        StackPointer,
+        ReturnValue,
+        OriginalSyscall,
+        RetiredClock,
+    }
+
+    struct Child(libc::pid_t);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                // Panic cleanup only. The successful path consumes this child's
+                // terminal status through its retained PtracerWaitOwner.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    loop {
+                        let mut status = 0;
+                        let result = libc::waitpid(self.0, &mut status, libc::__WALL);
+                        if result == self.0
+                            && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
+                        {
+                            break;
+                        }
+                        if result < 0 && *libc::__errno_location() != libc::EINTR {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct CountObserver(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl ExecutionBoundaryObserver<(), ()> for CountObserver {
+        async fn observe(&self, _: &(), _: &(), _: &dyn ExecutionBoundary) -> Result<(), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn assert_case(check: Check) {
+        let progress = Marker::new();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        crate::testing::run_tokio_test(async {
+            tokio::time::timeout(std::time::Duration::from_secs(600), async {
+                // Only getpid traps, and the filter lives only in the child.
+                // Every tested return is an actual kernel seccomp-skip stop.
+                let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+                let filter = [
+                    instruction(0x20, 0, 0, 0),
+                    instruction(0x15, 0, 1, libc::SYS_getpid as u32),
+                    instruction(0x06, 0, 0, libc::SECCOMP_RET_TRACE),
+                    instruction(0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+                ];
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_ptr().cast_mut(),
+                };
+                let raw = unsafe { libc::fork() };
+                assert!(raw >= 0);
+                if raw == 0 {
+                    // No allocator, Rust assertions, or locks after fork.
+                    unsafe {
+                        if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0
+                            || libc::raise(libc::SIGSTOP) != 0
+                            || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                            || libc::prctl(libc::PR_SET_SECCOMP, 2, &program) != 0
+                        {
+                            libc::_exit(70);
+                        }
+                        marker(progress.0).store(1, Ordering::SeqCst);
+                        libc::syscall(libc::SYS_getpid);
+                        marker(progress.0).store(2, Ordering::SeqCst);
+                        libc::_exit(0);
+                    }
+                }
+                let mut child = Child(raw);
+                let mut status = 0;
+                assert_eq!(unsafe { libc::waitpid(raw, &mut status, 0) }, raw);
+                assert!(libc::WIFSTOPPED(status));
+                assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+                assert_eq!(progress.read(), 0);
+                assert_eq!(
+                    unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_SETOPTIONS,
+                            raw,
+                            0,
+                            libc::PTRACE_O_TRACESECCOMP | libc::PTRACE_O_EXITKILL,
+                        )
+                    },
+                    0
+                );
+                let pid = Pid::from_raw(raw);
+                let original = Stopped::new_unchecked_on_ptracer_thread(pid).unwrap();
+                let generation = original.generation();
+                let events = Subscription::none();
+                let (orphanage, _orphans) = mpsc::channel(1);
+                let (daemon_kill, _) = broadcast::channel(1);
+                let mut traced = TracedTask::<()>::new(
+                    pid,
+                    (),
+                    Arc::new(()),
+                    TracedTaskOptions {
+                        reserved_input: None,
+                        command_bootstrap: false,
+                        events: &events,
+                        injected_syscall_trap: None,
+                        backend_stats: None,
+                        final_resume_signal_for_test: None,
+                        pre_syscall_for_test: None,
+                        preinit_point_for_test: None,
+                    },
+                    orphanage,
+                    daemon_kill,
+                    None,
+                );
+                traced.ptracer_waits.bind_stopped(&original);
+                let running = original.resume(None).unwrap();
+                let (stopped, event) = traced
+                    .ptracer_waits
+                    .wait_running(running)
+                    .await
+                    .unwrap()
+                    .assume_stopped();
+                assert_eq!(event, Event::Seccomp);
+                assert_eq!(stopped.generation(), generation);
+                assert_eq!(progress.read(), 1);
+                traced.arm_liteinst_root_stop(&stopped, &event);
+                // Installing during the first intercepted syscall is supported:
+                // the first reported boundary is its completed return.
+                traced
+                    .install_boundary_observer(Arc::new(CountObserver(callbacks.clone())))
+                    .unwrap();
+                let mut registers = stopped.getregs().unwrap();
+                assert_eq!(registers.orig_syscall(), libc::SYS_getpid as u64);
+                let expected_ip = registers.ip();
+                let expected_sp = registers.stack_ptr();
+                *registers.orig_syscall_mut() = -1i64 as u64;
+                stopped.setregs(&registers).unwrap();
+                traced.execution_permit_skip(&stopped).unwrap();
+                let running = traced.step_stopped(stopped, None).unwrap();
+                let wait = traced.ptracer_waits.wait_running(running).await.unwrap();
+                traced.arm_liteinst_wait(&wait);
+                let Wait::Stopped(stopped, event) = &wait else {
+                    panic!("{check:?}: skip did not return a real stopped child");
+                };
+                assert_eq!(*event, Event::Signal(Signal::SIGTRAP));
+                assert_eq!(stopped.generation(), generation);
+                let mut registers = stopped.getregs().unwrap();
+                // Establish all five authentic fields before changing exactly
+                // one. These mutations model tracer corruption, not guest
+                // execution or a forged Event/custody state.
+                assert_eq!(registers.ip(), expected_ip);
+                assert_eq!(registers.stack_ptr(), expected_sp);
+                assert_eq!(registers.ret() as i64, -(libc::ENOSYS as i64));
+                assert_eq!(registers.orig_syscall() as i64, -1);
+                assert_eq!(stopped.getsiginfo().unwrap().si_code, libc::TRAP_BRKPT);
+                assert_eq!(progress.read(), 1);
+                match check {
+                    Check::InstructionPointer => *registers.ip_mut() += 1,
+                    Check::StackPointer => *registers.stack_ptr_mut() += 8,
+                    Check::ReturnValue => *registers.ret_mut() = 0,
+                    Check::OriginalSyscall => {
+                        *registers.orig_syscall_mut() = libc::SYS_getpid as u64;
+                    }
+                    Check::Unchanged | Check::RetiredClock => {}
+                }
+                stopped.setregs(&registers).unwrap();
+                let observed = stopped.getregs().unwrap();
+                assert_eq!(observed.ip(), registers.ip());
+                assert_eq!(observed.stack_ptr(), registers.stack_ptr());
+                assert_eq!(observed.ret(), registers.ret());
+                assert_eq!(observed.orig_syscall(), registers.orig_syscall());
+                assert_eq!(stopped.getsiginfo().unwrap().si_code, libc::TRAP_BRKPT);
+                let result = traced.execution_skipped(&wait);
+                match check {
+                    Check::Unchanged | Check::RetiredClock => {
+                        result.unwrap();
+                        assert!(traced.fatal_session().failure_snapshot().is_none());
+                    }
+                    _ => {
+                        assert!(result.is_err(), "{check:?}: corrupted stop was accepted");
+                        let reason = if matches!(check, Check::OriginalSyscall) {
+                            "syscall skip changed syscall identity"
+                        } else {
+                            "syscall skip did not stop at kernel return"
+                        };
+                        assert_eq!(
+                            traced
+                                .fatal_session()
+                                .failure_snapshot()
+                                .unwrap()
+                                .primary()
+                                .to_string(),
+                            format!("execution-boundary-unclassified-continuation: {reason}")
+                        );
+                    }
+                }
+                if matches!(check, Check::RetiredClock) {
+                    // Retire actual owned counters at an authenticated completed
+                    // skip, then request the supported post-syscall boundary.
+                    // This is a resource-failure fixture, not a no-PMU claim.
+                    traced.timer.read_clock();
+                    assert!(traced.timer.close_after_failure().is_empty());
+                    assert!(
+                        traced
+                            .execution_boundary(stopped, ExecutionBoundaryKind::ReadyAfterSyscall)
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(
+                        traced
+                            .fatal_session()
+                            .failure_snapshot()
+                            .unwrap()
+                            .primary()
+                            .to_string(),
+                        format!(
+                            "execution-boundary-stop-unproved: clock read: {}",
+                            reverie::Errno::ENODEV
+                        )
+                    );
+                    // The clock refusal must precede interlock acquisition.
+                    let guard = traced.ptracer_waits.execution_guard().unwrap();
+                    let (mut primary, recovery) =
+                        stopped.inhibit_resume_with_guard(&guard).unwrap();
+                    primary.release().unwrap();
+                    assert_eq!(recovery.state(), safeptrace::ResumeInterlockState::Released);
+                }
+                assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(progress.read(), 1);
+                // A poisoned custody lock would panic here. Repeated explicit
+                // recovery must remain usable after the named refusal.
+                let custody = traced.ptracer_waits.execution.get().unwrap();
+                custody.recover_for_terminal().unwrap();
+                custody.recover_for_terminal().unwrap();
+                assert_eq!(unsafe { libc::kill(raw, libc::SIGKILL) }, 0);
+                let (stopped, _) = wait.assume_stopped();
+                let terminal = traced
+                    .ptracer_waits
+                    .wait_owned_stopped(stopped)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    terminal,
+                    Wait::Exited(tid, ExitStatus::Signaled(Signal::SIGKILL, false)) if tid == pid
+                ));
+                child.0 = 0;
+                assert_eq!(progress.read(), 1);
+                assert!(traced.timer.close_after_failure().is_empty());
+            })
+            .await
+            .expect("real syscall-skip fixture wall backstop");
+        });
+    }
+
+    #[test]
+    fn unchanged_kernel_return_signature_is_accepted() {
+        assert_case(Check::Unchanged);
+    }
+
+    #[test]
+    fn changed_instruction_pointer_refuses_kernel_return() {
+        assert_case(Check::InstructionPointer);
+    }
+
+    #[test]
+    fn changed_stack_pointer_refuses_kernel_return() {
+        assert_case(Check::StackPointer);
+    }
+
+    #[test]
+    fn changed_return_value_refuses_kernel_return() {
+        assert_case(Check::ReturnValue);
+    }
+
+    #[test]
+    fn changed_original_syscall_refuses_kernel_return() {
+        assert_case(Check::OriginalSyscall);
+    }
+
+    #[test]
+    fn retired_clock_refuses_ready_without_poisoning_custody() {
+        assert_case(Check::RetiredClock);
+    }
 }

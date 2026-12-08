@@ -771,6 +771,17 @@ impl Timer {
         self.inner().read_clock()
     }
 
+    /// Observe the same thread-local clock without panicking when its counter
+    /// is unavailable or cannot be read. Optional execution custody must refuse
+    /// before retaining an interlock if it cannot capture this observation.
+    pub(crate) fn try_read_clock(&self) -> Result<u64, Errno> {
+        self.inner
+            .as_ref()
+            .ok_or(Errno::ENODEV)?
+            .clock
+            .ctr_value_fast()
+    }
+
     /// Observe the existing counting clock without changing a timer request.
     /// The diagnostic refuses missing/descheduled counters rather than reporting zero.
     #[cfg(feature = "rcb-observation")]
@@ -6773,6 +6784,12 @@ mod tests {
         let mut timer = super::Timer { inner: None };
         assert!(timer.close_after_failure().is_empty());
         assert!(timer.close_after_failure().is_empty());
+    }
+
+    #[test]
+    fn fallible_clock_refuses_missing_counter_without_fabricating_time() {
+        let timer = super::Timer { inner: None };
+        assert_eq!(timer.try_read_clock(), Err(reverie::Errno::ENODEV));
     }
 
     #[test]

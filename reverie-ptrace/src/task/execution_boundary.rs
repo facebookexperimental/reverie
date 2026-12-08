@@ -344,6 +344,13 @@ impl<L: Tool + 'static> TracedTask<L> {
             if kind != Kind::ArrivedAtSyscall {
                 check_no_queued_siginfo(task)?;
             }
+            // A missing or failed perf counter must refuse before the custody
+            // mutex or interlock is acquired. The ordinary infallible timer
+            // API can panic; using it here would poison terminal recovery.
+            let clock = self
+                .timer
+                .try_read_clock()
+                .map_err(|error| Refusal::StopUnproved(format!("clock read: {error}")))?;
             let mut state = custody.state.lock().unwrap();
             let allowed = match kind {
                 Kind::ReadyAfterStart => state.phase == Phase::Installed,
@@ -370,7 +377,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                     observation: Arc::new(task.observation()),
                     sequence,
                     kind,
-                    clock: self.timer.read_clock(),
+                    clock,
                 },
                 primary: Some(primary),
                 settled: false,

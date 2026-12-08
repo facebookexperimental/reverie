@@ -9,6 +9,9 @@
 //! Opt-in control at the boundary between application execution and handling
 //! an intercepted event. This is local execution custody, not an assertion
 //! that another task, the kernel, or an external process cannot change memory.
+//! The read-only receipt limits the capabilities supplied by this API. It is
+//! not a sandbox for Tool code: separate raw host capabilities can still write
+//! registers or memory, and an execution interlock does not prevent those writes.
 
 use async_trait::async_trait;
 
