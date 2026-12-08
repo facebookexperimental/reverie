@@ -409,6 +409,25 @@ fn script() -> Vec<Step> {
             OpWant::Admit,
         ),
         op_umount("detach-moved-shared", "/ms1/d", MNT_DETACH, OpWant::Admit),
+        // A move into a tree the moved mount is bound to: /mi1 is shared and
+        // /mi2 its peer. Moving /mi1 to /mi2/a propagates a copy to every
+        // peer of /mi2, /mi1 among them, which receives it at its own a: the
+        // copy is made from the tree before any copy (`propagate_mnt`), so
+        // /mi2/a/a appears once. A lazy unmount of /mi2/a takes both.
+        Step::Seed("setup-move-into-self"),
+        op_mount(
+            "move-into-its-own-propagation",
+            "/mi1",
+            "/mi2/a",
+            MS_MOVE,
+            OpWant::Admit,
+        ),
+        op_umount(
+            "detach-moved-into-self",
+            "/mi2/a",
+            MNT_DETACH,
+            OpWant::Admit,
+        ),
         // Keyed superblocks: mqueue has one per IPC namespace (made with
         // the namespace, `mq_init_ns`), cgroup2 one for the whole host
         // (`fc->global`). Every mount of either shares it, yet shows the
@@ -756,6 +775,15 @@ mod child {
                             mount("tmpfs", &p("/msrc"), Some("tmpfs"), 0).unwrap();
                             std::fs::create_dir_all(p("/msrc/sub")).unwrap();
                             mount("tmpfs", &p("/msrc/sub"), Some("tmpfs"), 0).unwrap();
+                        }
+                        "setup-move-into-self" => {
+                            for d in ["/mi1", "/mi2"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/mi1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/mi1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/mi1/a")).unwrap();
+                            mount(&p("/mi1"), &p("/mi2"), None, MS_BIND).unwrap();
                         }
                         "setup-tuck" => {
                             for d in ["/t1", "/tsrc"] {

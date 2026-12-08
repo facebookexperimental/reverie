@@ -23,8 +23,9 @@
 //! destination every mount of the moved tree without a peer group gets
 //! a new one (`invent_group_ids`), and copies of the tree propagate to
 //! the destination's receivers as a recursive bind's would
-//! (`transition::apply_move`). A receiver inside the moved tree itself
-//! is refused by name.
+//! (`transition::apply_move`). A receiver inside the moved tree itself,
+//! a peer of the destination that moves with it, receives a copy too,
+//! made from the tree as it was before any copy (`propagate_mnt`).
 
 use alloc::vec::Vec;
 
@@ -105,14 +106,6 @@ pub(crate) fn plan(
     } else {
         Vec::new()
     };
-    // A receiver inside the moved tree would receive a copy of the tree it
-    // belongs to; the model does not follow that.
-    if copies.iter().any(|c| tree.contains(&c.parent)) {
-        return refuse(
-            errno::EPERM,
-            RefuseReason::Unsupported("move-into-its-own-propagation"),
-        );
-    }
     Ok(MovePlan {
         moved,
         dest,
