@@ -21,7 +21,6 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::model::Model;
-use crate::model::join_path;
 use crate::mount::Mount;
 use crate::mount::MountState;
 use crate::mount::Propagation;
@@ -41,6 +40,21 @@ fn escape(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// `path` below `dir` (both below one mount's root, without a leading
+/// slash, empty for the root itself): the rest without its leading
+/// slash, empty when they are equal, `None` when `path` is not `dir` or
+/// below it.
+fn below_dir<'p>(dir: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
+    if dir.is_empty() {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(dir)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix(b"/")
+}
+
 /// One mount as a viewer sees it: the mount, its shown root field,
 /// and its shown mount point (relative to the viewer's root).
 struct ViewRow<'a> {
@@ -50,78 +64,75 @@ struct ViewRow<'a> {
 }
 
 impl Model {
-    /// Whether `mount` is reachable from a viewer rooted at
-    /// `containing`: every step of its parent chain must be the
-    /// mount a lookup would land on (not covered by a stack).
-    fn reachable(&self, mount: MountId, containing: MountId) -> bool {
-        let mut cur = mount;
-        for _ in 0..=self.mounts.len() {
-            if cur == containing {
-                return true;
-            }
-            let m = &self.mounts[&cur];
-            if m.parent == cur {
-                return false;
-            }
-            // The child must be in the stack that lookup reaches
-            // at its mount point under its parent.
-            let Some(top) = self.topmost_at(m.parent, &m.mountpoint_in_parent) else {
-                return false;
-            };
-            let mut s = top;
-            let in_stack = loop {
-                if s == cur {
-                    break true;
-                }
-                let sm = &self.mounts[&s];
-                if sm.parent == s || !sm.mountpoint_in_parent.is_empty() {
-                    break false;
-                }
-                s = sm.parent;
-            };
-            if !in_stack {
-                return false;
-            }
-            cur = m.parent;
+    /// The mount point a reader rooted at `viewer_root` is shown for
+    /// `mount`, as `seq_path_root` writes it (fs/seq_file.c) from
+    /// `__prepend_path` (fs/d_path.c): walk up from the mount's root
+    /// through each mount point to the parent mount, and within the
+    /// parent through each directory up to its root, until the walk
+    /// meets the reader's root (the path below it is the mount point)
+    /// or the namespace's root mount (`None`: the mount is outside the
+    /// reader's root and `show_mountinfo` skips it, `SEQ_SKIP`).
+    /// Covering does not matter: a mount another one hides is shown as
+    /// long as its walk passes the reader's root. A reader rooted below
+    /// the root of its root's mount (a `chroot` to a plain directory) is
+    /// not shown that mount, and a mount stacked at its root is shown as
+    /// `/`.
+    pub(crate) fn shown_mount_point(
+        &self,
+        mount: MountId,
+        viewer_root: &PathInNs,
+    ) -> Option<Vec<u8>> {
+        let mut cur = self.mounts.get(&mount)?;
+        if cur.state != MountState::Visible {
+            return None;
         }
-        false
+        if cur.id == viewer_root.mount && viewer_root.below_root.is_empty() {
+            return Some(b"/".to_vec());
+        }
+        // Mount points crossed so far, lowest first.
+        let mut crossed: Vec<&[u8]> = Vec::new();
+        for _ in 0..=self.mounts.len() {
+            if cur.parent == cur.id {
+                return None;
+            }
+            let parent = self.mounts.get(&cur.parent)?;
+            if parent.state != MountState::Visible {
+                return None;
+            }
+            let at = cur.mountpoint_in_parent.as_slice();
+            if parent.id == viewer_root.mount
+                && let Some(rest) = below_dir(&viewer_root.below_root, at)
+            {
+                let mut out: Vec<u8> = Vec::new();
+                for segment in core::iter::once(rest).chain(crossed.iter().rev().copied()) {
+                    if !segment.is_empty() {
+                        out.push(b'/');
+                        out.extend_from_slice(segment);
+                    }
+                }
+                if out.is_empty() {
+                    out.push(b'/');
+                }
+                return Some(out);
+            }
+            crossed.push(at);
+            cur = parent;
+        }
+        None
     }
 
     fn view_rows(&self, ns: NsId, viewer_root: &PathInNs) -> Vec<ViewRow<'_>> {
-        let Some(root_visible) = self.path_visible(viewer_root) else {
-            return Vec::new();
-        };
         let mut rows: Vec<ViewRow<'_>> = Vec::new();
         for mount in self.mounts_in(ns) {
-            if mount.state != MountState::Visible {
+            let Some(mount_point) = self.shown_mount_point(mount.id, viewer_root) else {
                 continue;
-            }
-            if mount.id == viewer_root.mount {
-                rows.push(ViewRow {
-                    mount,
-                    root_field: join_path(&mount.root, &viewer_root.below_root),
-                    mount_point: b"/".to_vec(),
-                });
-                continue;
-            }
-            let Some(visible) = self.visible_path(mount.id) else {
-                continue;
-            };
-            let under_root = visible.len() > root_visible.len()
-                && visible.starts_with(&root_visible)
-                && (root_visible == b"/" || visible[root_visible.len()] == b'/');
-            if !under_root || !self.reachable(mount.id, viewer_root.mount) {
-                continue;
-            }
-            let rel = if root_visible == b"/" {
-                visible.clone()
-            } else {
-                visible[root_visible.len()..].to_vec()
             };
             rows.push(ViewRow {
                 mount,
+                // `show_path` of the mount's root within its filesystem,
+                // whoever reads.
                 root_field: mount.root.clone(),
-                mount_point: rel,
+                mount_point,
             });
         }
         rows
@@ -141,29 +152,13 @@ impl Model {
                 .collect();
             if members
                 .iter()
-                .any(|m| m.ns == ns && self.visible_from(m.id, viewer_root))
+                .any(|m| m.ns == ns && self.shown_mount_point(m.id, viewer_root).is_some())
             {
                 return Some(g);
             }
             group = members.first().and_then(|m| m.propagation.master());
         }
         None
-    }
-
-    /// Whether a viewer rooted at `viewer_root` can reach `mount`.
-    fn visible_from(&self, mount: MountId, viewer_root: &PathInNs) -> bool {
-        if mount == viewer_root.mount {
-            return true;
-        }
-        let (Some(root_visible), Some(visible)) =
-            (self.path_visible(viewer_root), self.visible_path(mount))
-        else {
-            return false;
-        };
-        let under = visible.len() > root_visible.len()
-            && visible.starts_with(&root_visible)
-            && (root_visible == b"/" || visible[root_visible.len()] == b'/');
-        under && self.reachable(mount, viewer_root.mount)
     }
 
     fn optional_fields(&self, ns: NsId, viewer_root: &PathInNs, mount: &Mount) -> String {

@@ -1084,3 +1084,96 @@ fn umount_steps_onto_the_mount_covering_the_lookup_end() {
     );
     assert_eq!(done.removed, created);
 }
+
+/// `mountinfo` follows the reader's root as `show_mountinfo` does
+/// (fs/proc_namespace.c): `seq_path_root` writes each mount point relative
+/// to the root of the task the file names, and skips a mount whose walk up
+/// through its mount points never meets that root (`__prepend_path`,
+/// fs/d_path.c, `SEQ_SKIP`). Field 4 is the mount's own root in its
+/// filesystem whoever reads (`show_path`). A reader rooted at a plain
+/// directory is not shown the mount holding it, and is shown a mount
+/// stacked there later as `/`, with what lies below it.
+#[test]
+fn mountinfo_follows_the_readers_root() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let table = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/proc", "/", 2),
+        row(1002, 1000, "/storage", "/", 3),
+        // A bind of /storage/rootfs onto itself, and proc inside it.
+        row(1003, 1002, "/storage/rootfs", "/rootfs", 3),
+        row(1004, 1003, "/storage/rootfs/proc", "/", 2),
+        // /jail/sub mounted first, then a mount stacked on /jail itself,
+        // which covers /jail/sub.
+        row(1006, 1000, "/jail/sub", "/", 4),
+        row(1005, 1000, "/jail", "/", 5),
+    ];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let id = |kernel: u64| model.mount_by_kernel(kernel).expect("seeded");
+    let shown = |root: PathInNs| -> Vec<(u64, String, String)> {
+        let by_model: std::collections::BTreeMap<u64, u64> = table
+            .iter()
+            .map(|r| (id(r.mount_id).0, r.mount_id))
+            .collect();
+        view(&model, ns, &root)
+            .lines()
+            .map(|line| {
+                let f: Vec<&str> = line.split(' ').collect();
+                let model_id: u64 = f[0].parse().unwrap();
+                (by_model[&model_id], f[3].to_owned(), f[4].to_owned())
+            })
+            .collect()
+    };
+    let row_of = |k: u64, root: &str, point: &str| (k, root.to_owned(), point.to_owned());
+    // The namespace's root: every mount, at its namespace path.
+    assert_eq!(
+        shown(at(id(1000), "")),
+        vec![
+            row_of(1000, "/", "/"),
+            row_of(1001, "/", "/proc"),
+            row_of(1002, "/", "/storage"),
+            row_of(1003, "/rootfs", "/storage/rootfs"),
+            row_of(1004, "/", "/storage/rootfs/proc"),
+            row_of(1006, "/", "/jail/sub"),
+            row_of(1005, "/", "/jail"),
+        ]
+    );
+    // Rooted at the bind's root (chroot into a mount root).
+    assert_eq!(
+        shown(at(id(1003), "")),
+        vec![row_of(1003, "/rootfs", "/"), row_of(1004, "/", "/proc")]
+    );
+    // Rooted at /storage/rootfs on the storage mount, the directory the
+    // bind covers: the bind is shown as `/`, the storage mount is not.
+    assert_eq!(
+        shown(at(id(1002), "rootfs")),
+        vec![row_of(1003, "/rootfs", "/"), row_of(1004, "/", "/proc")]
+    );
+    // Rooted at /jail on the root mount before the mount stacked there:
+    // that mount is `/`, and /jail/sub below it, covered or not.
+    assert_eq!(
+        shown(at(id(1000), "jail")),
+        vec![row_of(1006, "/", "/sub"), row_of(1005, "/", "/")]
+    );
+    // Rooted at a directory nothing is mounted under.
+    assert_eq!(shown(at(id(1001), "self")), vec![]);
+}
