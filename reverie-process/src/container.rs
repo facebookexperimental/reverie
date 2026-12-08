@@ -45,6 +45,7 @@ use super::fd::Fd;
 use super::fd::pipe;
 use super::fd::write_bytes;
 use super::id_map::make_id_map;
+use super::id_map::make_nested_id_map;
 use super::mount::Mount;
 use super::namespace::Namespace;
 use super::net::IfName;
@@ -88,6 +89,9 @@ pub struct Container {
     /// The core number to which the new process, and descendents, will be
     /// pinned.
     affinity: Option<usize>,
+    /// Whether the setup locks the container's mounts in a nested user
+    /// namespace once they are made ([`Container::lock_mounts`]).
+    lock_mounts: bool,
 }
 
 impl Default for Container {
@@ -110,6 +114,7 @@ impl Default for Container {
             seccomp_notify: false,
             pty: None,
             affinity: None,
+            lock_mounts: false,
         }
     }
 }
@@ -138,6 +143,7 @@ impl Container {
             seccomp_notify,
             pty,
             affinity,
+            lock_mounts,
         } = self;
 
         let mut blockers = Vec::new();
@@ -177,6 +183,9 @@ impl Container {
         }
         if affinity.is_some() {
             blockers.push("CPU affinity");
+        }
+        if *lock_mounts {
+            blockers.push("mount locking");
         }
 
         blockers
@@ -662,6 +671,36 @@ impl Container {
         self
     }
 
+    /// Lock the container's mounts once its setup has made them, as the
+    /// runtime of an unprivileged container does: after the mounts and the
+    /// network configuration, and before `chroot` and `chdir`, the container
+    /// enters a user namespace nested in its own, with a copy of its mount
+    /// namespace and of its UTS namespace. Copying a mount namespace into a
+    /// less privileged user namespace locks every mount of the copy but its
+    /// root (`copy_mnt_ns` and `lock_mnt_tree`, fs/namespace.c): the process
+    /// can no longer unmount, move, or `pivot_root` onto any of them (Linux
+    /// answers EINVAL), nor clear their read-only, `nodev`, `nosuid`,
+    /// `noexec` or atime settings (EPERM), and a lazy unmount of an ancestor,
+    /// or the end of the namespace, leaves them attached to their parents. A
+    /// mount below another one thus stays covered whatever the process does.
+    ///
+    /// Each ID the container's maps name keeps its value one level down (it
+    /// is mapped to itself). A process may write only a one-line map for
+    /// itself, so this requires a user namespace (`Namespace::USER`) whose
+    /// maps name one ID each, as [`Container::map_root`] makes. Superblocks
+    /// the setup made stay owned by the container's user namespace, so the
+    /// process cannot reconfigure them either (`ns_capable(sb->s_user_ns)`);
+    /// it makes and owns new ones as before. The other namespaces the
+    /// container made (PID, IPC, network) stay owned by its user namespace:
+    /// what needs privilege over them, such as configuring its network or
+    /// mounting a `proc` or `sysfs` instance of them, is refused to the
+    /// process (EPERM). The UTS namespace is copied so that the process keeps
+    /// setting its host name.
+    pub fn lock_mounts(&mut self) -> &mut Self {
+        self.lock_mounts = true;
+        self
+    }
+
     pub(super) fn validate_pinned_clone(&self) -> Result<(), Errno> {
         let shared = libc::CLONE_VM | libc::CLONE_FILES | libc::CLONE_VFORK | libc::CLONE_THREAD;
         if self.namespace.bits() & shared != 0 && self.mounts.iter().any(Mount::has_pinned_source) {
@@ -750,19 +789,9 @@ impl Container {
             mount.mount()?;
         }
 
-        // Change root directory. Note that we do this *after* mounting anything
-        // so that bind mounts sources that live outside of the chroot directory
-        // can work.
-        if let Some(chroot) = &self.chroot {
-            Error::result(unsafe { libc::chroot(chroot.as_ptr()) }, Context::Chroot)?;
-        }
-
-        // Set working directory, if any.
-        if let Some(current_dir) = &self.current_dir {
-            Error::result(unsafe { libc::chdir(current_dir.as_ptr()) }, Context::Chdir)?;
-        }
-
-        // Configure networking.
+        // Configure networking, before the mounts are locked: it needs
+        // privilege over the network namespace, which stays owned by the
+        // container's user namespace.
         // TODO: Generalize this a bit to allow more complex configuration.
         if self.local_networking_only {
             // Need a socket to access the network interface.
@@ -775,6 +804,37 @@ impl Container {
             let flags = loopback.get_flags(&sock).context(Context::Network)?;
             let flags = flags | libc::IFF_UP as i16;
             loopback.set_flags(&sock, flags).context(Context::Network)?;
+        }
+
+        // Lock every mount made so far, before chroot: Linux refuses a new
+        // user namespace to a process whose root is not its mount
+        // namespace's (`current_chrooted`, in `create_user_ns`).
+        if self.lock_mounts && self.namespace.contains(Namespace::USER) {
+            context.lock_mounts().context(Context::LockMounts)?;
+            // The copy keeps no mount unbindable (each is private there), so
+            // make unbindable again what the setup made so. A later mount of
+            // the setup may have covered one (its path then names no mount
+            // point: EINVAL), and no lookup reaches a covered mount.
+            for mount in &mut self.mounts {
+                if mount.is_unbindable_change() {
+                    match mount.mount() {
+                        Err(error) if error.errno() == Errno::EINVAL => {}
+                        other => other?,
+                    }
+                }
+            }
+        }
+
+        // Change root directory. Note that we do this *after* mounting anything
+        // so that bind mounts sources that live outside of the chroot directory
+        // can work.
+        if let Some(chroot) = &self.chroot {
+            Error::result(unsafe { libc::chroot(chroot.as_ptr()) }, Context::Chroot)?;
+        }
+
+        // Set working directory, if any.
+        if let Some(current_dir) = &self.current_dir {
+            Error::result(unsafe { libc::chdir(current_dir.as_ptr()) }, Context::Chdir)?;
         }
 
         if let Some(cpu) = self.affinity {
@@ -868,6 +928,8 @@ impl Container {
 
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
 
         let context = ChildContext {
             // TODO: Honor stdio options. For now, always inherit from the
@@ -877,6 +939,8 @@ impl Container {
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
 
@@ -1031,12 +1095,16 @@ impl Container {
             StartupSocket::pair(deadline).map_err(StartupRunError::BeforeClone)?;
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (mut reader, writer) =
@@ -1283,12 +1351,16 @@ impl Container {
         let (parent_socket, child_socket) = StartupSocket::pair(deadline).map_err(before)?;
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
@@ -1402,12 +1474,16 @@ impl Container {
         }
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
@@ -1494,12 +1570,16 @@ impl Container {
         let clone_flags = self.namespace.bits() | libc::SIGCHLD;
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (mut reader, writer) = pipe()?;
@@ -2739,6 +2819,10 @@ pub(super) struct ChildContext<'a> {
     pub stderr: Option<&'a Fd>,
     pub uid_map: &'a [u8],
     pub gid_map: &'a [u8],
+    /// The maps of the nested user namespace [`Container::lock_mounts`]
+    /// enters (`make_nested_id_map`), prepared before the clone.
+    pub nested_uid_map: &'a [u8],
+    pub nested_gid_map: &'a [u8],
     pub seccomp_fd: Option<&'a core::sync::atomic::AtomicI32>,
 }
 
@@ -2751,12 +2835,74 @@ impl<'a> ChildContext<'a> {
         write_bytes(b"/proc/self/gid_map\0", self.gid_map)
     }
 
+    /// Enter the nested user namespace, with copies of the mount and UTS
+    /// namespaces, that [`Container::lock_mounts`] asks for, and map each ID
+    /// to itself there. Async-signal-safe: system calls and writes of
+    /// prepared bytes only.
+    fn lock_mounts(&self) -> Result<(), Errno> {
+        Errno::result(unsafe {
+            libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWUTS)
+        })?;
+        // The container's own namespace denies setgroups, which a process
+        // must do before it writes a group map for itself; the nested one
+        // inherits the denial, and writing it again is what the kernel asks.
+        if !self.nested_gid_map.is_empty() {
+            self.setgroups(false)?;
+        }
+        if !self.nested_uid_map.is_empty() {
+            write_bytes(b"/proc/self/uid_map\0", self.nested_uid_map)?;
+        }
+        if !self.nested_gid_map.is_empty() {
+            write_bytes(b"/proc/self/gid_map\0", self.nested_gid_map)?;
+        }
+        Ok(())
+    }
+
     fn setgroups(&self, allow: bool) -> Result<(), Errno> {
         write_bytes(
             b"/proc/self/setgroups\0",
             if allow { b"allow\0" } else { b"deny\0" },
         )
     }
+}
+
+/// Lock the mounts of the calling process's mount namespace, as
+/// [`Container::lock_mounts`] does in a container's setup, for a process past
+/// its setup: enter a user namespace nested in its own, with copies of its
+/// mount and UTS namespaces, and map each ID it maps to itself there. Every
+/// mount of the copy but its root is locked (`lock_mnt_tree`); each is a new
+/// mount, with a new ID. Linux requires the process to be single-threaded
+/// (EINVAL), its root to be its mount namespace's (EPERM), and each map one
+/// line, of its own IDs (EPERM).
+pub fn lock_mounts_of_current_process() -> Result<(), Errno> {
+    let nested = |path: &str| -> Result<Vec<u8>, Errno> {
+        let map = std::fs::read_to_string(path)
+            .map_err(|error| Errno::new(error.raw_os_error().unwrap_or(libc::EIO)))?;
+        let lines: Vec<(libc::uid_t, libc::uid_t, u32)> = map
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<u32> = line
+                    .split_whitespace()
+                    .filter_map(|field| field.parse().ok())
+                    .collect();
+                (fields.len() == 3).then(|| (fields[0], fields[1], fields[2]))
+            })
+            .collect();
+        Ok(make_nested_id_map(&lines))
+    };
+    let nested_uid_map = nested("/proc/self/uid_map")?;
+    let nested_gid_map = nested("/proc/self/gid_map")?;
+    ChildContext {
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        uid_map: &[],
+        gid_map: &[],
+        nested_uid_map: &nested_uid_map,
+        nested_gid_map: &nested_gid_map,
+        seccomp_fd: None,
+    }
+    .lock_mounts()
 }
 
 /// An error that ocurred while running a containerized function.

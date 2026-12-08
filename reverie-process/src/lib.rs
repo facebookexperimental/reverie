@@ -67,6 +67,7 @@ pub use container::RunError;
 pub use container::StartupError;
 pub use container::StartupOwnedFailure;
 pub use container::StartupRunError;
+pub use container::lock_mounts_of_current_process;
 pub use error::Context;
 pub use error::Error;
 pub use error::MountFailure;
@@ -1044,6 +1045,82 @@ mod tests {
         // Should be totally empty since we mounted a new tmpfs.
         assert_eq!(output.stderr, b"");
         assert_eq!(output.stdout, b"");
+    }
+
+    /// `lock_mounts` locks the mounts the setup made: Linux refuses to
+    /// unmount one (EINVAL) or to clear its `nosuid` (EPERM), which an
+    /// unlocked container allows, while the process keeps its IDs (each
+    /// mapped to itself one level down) and still sets its host name in its
+    /// copy of the UTS namespace.
+    #[test]
+    fn lock_mounts_locks_the_containers_mounts() {
+        if crate::test_runs_in_own_process() {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("covered");
+        fs::create_dir(&target).unwrap();
+        let path = CString::new(target.as_os_str().as_bytes()).unwrap();
+        let errno_of = |result: libc::c_int| {
+            if result == 0 {
+                0
+            } else {
+                Errno::last().into_raw()
+            }
+        };
+        let probe = |lock: bool| {
+            let mut container = Container::new();
+            container
+                .unshare(Namespace::USER | Namespace::MOUNT | Namespace::UTS)
+                .map_root()
+                .mount(Mount::tmpfs(&target).flags(MountFlags::MS_NOSUID));
+            if lock {
+                container.lock_mounts();
+            }
+            container
+                .run(|| {
+                    let uid_map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+                    let uid_map: Vec<String> =
+                        uid_map.split_whitespace().map(str::to_owned).collect();
+                    let hostname =
+                        errno_of(unsafe { libc::sethostname(b"locked".as_ptr().cast(), 6) });
+                    // MS_REMOUNT | MS_BIND without MS_NOSUID clears nosuid.
+                    let remount = errno_of(unsafe {
+                        libc::mount(
+                            std::ptr::null(),
+                            path.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REMOUNT | libc::MS_BIND,
+                            std::ptr::null(),
+                        )
+                    });
+                    let umount = errno_of(unsafe { libc::umount2(path.as_ptr(), 0) });
+                    (
+                        unsafe { libc::getuid() },
+                        uid_map,
+                        hostname,
+                        remount,
+                        umount,
+                    )
+                })
+                .unwrap()
+        };
+        let host_uid = unsafe { libc::geteuid() }.to_string();
+        assert_eq!(
+            probe(false),
+            (0, vec!["0".to_owned(), host_uid, "1".to_owned()], 0, 0, 0)
+        );
+        assert_eq!(
+            probe(true),
+            (
+                0,
+                vec!["0".to_owned(), "0".to_owned(), "1".to_owned()],
+                0,
+                libc::EPERM,
+                libc::EINVAL
+            )
+        );
     }
 
     #[tokio::test]

@@ -15,3 +15,14 @@ pub fn make_id_map(map: &[(libc::uid_t, libc::uid_t, u32)]) -> Vec<u8> {
     }
     v
 }
+
+/// The ID map of a user namespace nested in one whose map is `map`: every ID
+/// that one maps is mapped to itself, so an ID keeps its value one level down
+/// ([`super::Container::lock_mounts`]).
+pub fn make_nested_id_map(map: &[(libc::uid_t, libc::uid_t, u32)]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for (inside, _outside, count) in map {
+        writeln!(v, "{} {} {}", inside, inside, count).unwrap();
+    }
+    v
+}

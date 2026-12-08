@@ -171,6 +171,18 @@ impl Mount {
         mount
     }
 
+    /// Whether this mount only makes its target unbindable (`MS_UNBINDABLE`,
+    /// perhaps with `MS_REC`): no source, filesystem type or data. A copy of
+    /// a mount namespace does not keep a mount unbindable (the copy is
+    /// private), so [`super::Container::lock_mounts`] makes it so again.
+    pub(super) fn is_unbindable_change(&self) -> bool {
+        self.source.is_none()
+            && self.fstype.is_none()
+            && self.data.is_none()
+            && self.flags.contains(MountFlags::MS_UNBINDABLE)
+            && (self.flags - (MountFlags::MS_UNBINDABLE | MountFlags::MS_REC)).is_empty()
+    }
+
     pub(super) fn has_pinned_source(&self) -> bool {
         self.pinned_source.is_some()
     }

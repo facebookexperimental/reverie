@@ -488,12 +488,16 @@ impl Container {
         let mut child = Some(child);
         let uid_map = &make_id_map(&self.uid_map);
         let gid_map = &make_id_map(&self.gid_map);
+        let nested_uid_map = &make_nested_id_map(&self.uid_map);
+        let nested_gid_map = &make_nested_id_map(&self.gid_map);
         let context = ChildContext {
             stdin: None,
             stdout: None,
             stderr: None,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
             seccomp_fd: None,
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;

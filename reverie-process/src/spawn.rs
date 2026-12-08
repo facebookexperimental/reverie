@@ -24,6 +24,7 @@ use super::error::MAX_ERROR_WIRE_BYTES;
 use super::fd::Fd;
 use super::fd::pipe;
 use super::id_map::make_id_map;
+use super::id_map::make_nested_id_map;
 use super::launch_window::Launch;
 use super::launch_window::TransientOpen;
 use super::seccomp::SeccompNotif;
@@ -41,6 +42,8 @@ struct Prepared {
     env: CStringArray,
     uid_map: Vec<u8>,
     gid_map: Vec<u8>,
+    nested_uid_map: Vec<u8>,
+    nested_gid_map: Vec<u8>,
 }
 
 impl Command {
@@ -114,6 +117,8 @@ impl Command {
             env: self.container.env.array(),
             uid_map: make_id_map(&self.container.uid_map),
             gid_map: make_id_map(&self.container.gid_map),
+            nested_uid_map: make_nested_id_map(&self.container.uid_map),
+            nested_gid_map: make_nested_id_map(&self.container.gid_map),
         }
     }
 
@@ -135,6 +140,8 @@ impl Command {
             env,
             uid_map,
             gid_map,
+            nested_uid_map,
+            nested_gid_map,
         } = prepared;
 
         let clone_flags = self.container.namespace.bits() | libc::SIGCHLD;
@@ -163,6 +170,8 @@ impl Command {
                 stderr: child_stderr.as_ref(),
                 uid_map: &uid_map,
                 gid_map: &gid_map,
+                nested_uid_map: &nested_uid_map,
+                nested_gid_map: &nested_gid_map,
                 seccomp_fd: seccomp_fd.as_ref().map(|x| x.as_ref()),
             };
 
