@@ -2298,6 +2298,7 @@ struct ClockBatch {
     exact: u64,
     deltas: u64,
     first: u64,
+    moves: u64,
     failures: u64,
     prctl: Option<(i32, i32)>,
 }
@@ -2314,6 +2315,7 @@ impl ClockBatch {
             exact: 0,
             deltas: 0,
             first: 0,
+            moves: 0,
             failures: u64::MAX,
             prctl: None,
         };
@@ -2329,6 +2331,7 @@ impl ClockBatch {
                 }
                 "failures" => batch.failures = value.parse().ok()?,
                 "first" => batch.first = value.parse().ok()?,
+                "moves" => batch.moves = value.parse().ok()?,
                 "prctl" => {
                     let (disable, enable) = value.split_once(',')?;
                     batch.prctl = Some((disable.parse().ok()?, enable.parse().ok()?));
@@ -2463,11 +2466,13 @@ async fn guest_perf_events_prctls_neither_stop_nor_start_the_paused_clock() {
 
 /// A perf event the guest opens itself (user-mode instructions of its own
 /// thread, created disabled) across the paused clock's boundaries: it stays
-/// at 0 while the guest keeps it disabled, counts while the guest enables
-/// it, and stops when the guest disables it again, across 1,500 runtime
-/// entries and returns. The runtime pauses and resumes only its own counter
-/// (an ioctl on that counter's descriptor), never the guest's events, and the
-/// clock stays exact meanwhile.
+/// at 0 while the guest keeps it disabled; while the guest enables it, it
+/// counts over 500 and then 1,000 runtime round trips, about twice as much
+/// for twice the work (a task-wide pause at the runtime's entries would
+/// freeze it after the first); and it stops when the guest disables it again.
+/// The runtime pauses and resumes only its own counter (an ioctl on that
+/// counter's descriptor), never the guest's events, and the clock stays exact
+/// meanwhile.
 #[tokio::test(flavor = "current_thread")]
 async fn paused_guest_clock_leaves_the_guests_own_perf_events_alone() {
     let (output, batches) = run_clock_mode("clock-guest-event", false).await;
@@ -2489,20 +2494,62 @@ async fn paused_guest_clock_leaves_the_guests_own_perf_events_alone() {
         "0",
         "a disabled guest event stays at 0: {line}"
     );
+    let enabled_500 = field("enabled-500").parse::<u64>().unwrap();
+    let enabled_1000 = field("enabled-1000").parse::<u64>().unwrap();
+    assert!(enabled_500 > 0, "the guest's enabled event counts: {line}");
+    // Twice the runtime round trips, about twice the count: the event counts
+    // through every one of them, not only up to the first runtime entry.
     assert!(
-        field("enabled-delta").parse::<u64>().unwrap() > 0,
-        "the guest's enabled event counts: {line}"
+        enabled_1000 > enabled_500 + enabled_500 / 2,
+        "the guest's enabled event counts across every runtime round trip: {line}"
     );
     assert_eq!(
         field("disabled-again-delta"),
         "0",
         "the guest's disabled event stays stopped: {line}"
     );
-    assert_eq!(batches.len(), 3, "{output:?}");
+    assert_eq!(
+        batches.iter().map(|batch| batch.calls).collect::<Vec<_>>(),
+        [500, 500, 1000, 500],
+        "{output:?}"
+    );
     for batch in &batches {
-        batch.assert_exact(500, &output);
+        batch.assert_exact(batch.calls, &output);
     }
     println!("{line}");
+}
+
+/// The SIGALRM form with a handler that `dup2`s a descriptor of the guest's
+/// own onto the runtime counter's current number, 50 times: each `dup2` moves
+/// the counter while the handler runs, and the pause after the handler
+/// returns still reaches the counter at its new number, so every delta stays
+/// exactly the handler's 300 and then the loop's 1,000.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_guest_clock_follows_a_counter_a_sigalrm_handler_moves() {
+    let (output, batches) = run_clock_mode_with(
+        "clock-sigalrm-dup",
+        false,
+        &[(reverie_liteinst::SIGALRM_HANDLERS_ENV, "1")],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(batches.len(), 1, "{output:?}");
+    let batch = &batches[0];
+    assert_eq!(batch.label, "sigalrm-dup", "{}", batch.line);
+    assert_eq!(batch.failures, 0, "{}", batch.line);
+    assert_eq!(
+        batch.moves, 50,
+        "every dup2 moves the counter: {}",
+        batch.line
+    );
+    assert_eq!(batch.deltas, 100, "{}", batch.line);
+    assert_eq!(
+        batch.exact, batch.deltas,
+        "every delta must be the handler's 300 or the loop's 1,000: {}",
+        batch.line
+    );
+    println!("{}", batch.line);
 }
 
 /// The first clock sample after installation, at a fixed guest point (the

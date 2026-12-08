@@ -1540,6 +1540,20 @@ pub(crate) const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
 #[cfg(target_arch = "x86_64")]
 pub(crate) static PAUSED_CLOCK_FD: AtomicI32 = AtomicI32::new(-1);
 
+/// The descriptor the paused boundaries control now (-1 for none), for
+/// diagnostics and tests.
+#[doc(hidden)]
+pub fn paused_clock_descriptor() -> libc::c_int {
+    #[cfg(target_arch = "x86_64")]
+    {
+        PAUSED_CLOCK_FD.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        -1
+    }
+}
+
 /// Records `fd` as the counter the paused boundaries control (-1 for none).
 /// Call with signals that could reach a runtime entry excluded or before any
 /// is installed, on the counter's own thread. (Its callers are the clock and

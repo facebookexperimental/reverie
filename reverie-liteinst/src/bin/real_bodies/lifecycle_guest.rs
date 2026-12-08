@@ -8,6 +8,7 @@ mod shared_handler;
 use core::arch::global_asm;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -362,13 +363,42 @@ reverie_liteinst_lifecycle_clock_alarm_handler:
     syscall
     ret
     .size reverie_liteinst_lifecycle_clock_alarm_handler, .-reverie_liteinst_lifecycle_clock_alarm_handler
+
+    // The same handler with a `dup2(CLOCK_DUP_SOURCE, CLOCK_DUP_TARGET)`
+    // before its getpid (no conditional branch): with the target the
+    // runtime counter's number, the runtime moves the counter while the
+    // handler runs.
+    .p2align 4
+    .type reverie_liteinst_lifecycle_clock_alarm_dup_handler,@function
+    .hidden reverie_liteinst_lifecycle_clock_alarm_dup_handler
+reverie_liteinst_lifecycle_clock_alarm_dup_handler:
+    mov r8, {alarm}
+2:
+    dec r8
+    jnz 2b
+    mov eax, {dup2}
+    mov edi, dword ptr [rip + {dup_source}]
+    mov esi, dword ptr [rip + {dup_target}]
+    syscall
+    mov eax, {getpid}
+    syscall
+    ret
+    .size reverie_liteinst_lifecycle_clock_alarm_dup_handler, .-reverie_liteinst_lifecycle_clock_alarm_dup_handler
 "#,
     getpid = const libc::SYS_getpid,
     prctl = const libc::SYS_prctl,
     disable = const libc::PR_TASK_PERF_EVENTS_DISABLE,
     enable = const libc::PR_TASK_PERF_EVENTS_ENABLE,
     alarm = const CLOCK_ALARM_HANDLER_BRANCHES,
+    dup2 = const libc::SYS_dup2,
+    dup_source = sym CLOCK_DUP_SOURCE,
+    dup_target = sym CLOCK_DUP_TARGET,
 );
+
+/// The `dup2` the SIGALRM dup form's handler makes: from the guest's own
+/// descriptor onto the runtime counter's current number.
+static CLOCK_DUP_SOURCE: AtomicI32 = AtomicI32::new(-1);
+static CLOCK_DUP_TARGET: AtomicI32 = AtomicI32::new(-1);
 
 unsafe extern "C" {
     fn reverie_liteinst_lifecycle_clock_spin(branches: u64, calls: u64);
@@ -376,6 +406,7 @@ unsafe extern "C" {
     fn reverie_liteinst_lifecycle_clock_spin_cpuid(branches: u64, calls: u64);
     fn reverie_liteinst_lifecycle_clock_alarm(branches: u64, iterations: u64);
     fn reverie_liteinst_lifecycle_clock_alarm_handler(signal: libc::c_int);
+    fn reverie_liteinst_lifecycle_clock_alarm_dup_handler(signal: libc::c_int);
 }
 
 /// The conditional branches the SIGALRM form's guest handler retires.
@@ -575,11 +606,13 @@ fn guest_perf_event_count(fd: i64) -> u64 {
 }
 
 /// `clock-guest-event`: a perf event of the guest's own across the paused
-/// clock's boundaries. It stays at 0 while the guest keeps it disabled, counts
-/// while the guest enables it, and stops again when the guest disables it,
-/// across hundreds of runtime entries and returns: the runtime's pause and
-/// resume reach only its own counter. Prints `guest-event open=<fd or errno>
-/// disabled=<count> enabled-delta=<delta> disabled-again-delta=<delta>`.
+/// clock's boundaries. It stays at 0 while the guest keeps it disabled; while
+/// the guest enables it, it counts over 500 and then 1,000 runtime round
+/// trips (twice the work, so about twice the count: a pause the runtime made
+/// task-wide would freeze it at the first entry); and it stops again when the
+/// guest disables it: the runtime's pause and resume reach only its own
+/// counter. Prints `guest-event open=<fd or errno> disabled=<count>
+/// enabled-500=<delta> enabled-1000=<delta> disabled-again-delta=<delta>`.
 fn clock_guest_event() {
     let fd = open_guest_perf_event();
     if fd < 0 {
@@ -593,6 +626,9 @@ fn clock_guest_event() {
         0
     );
     clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
+    let after_500 = guest_perf_event_count(fd);
+    clock_batch("guest-event", 17, 1000, ClockLoop::Getpid);
+    let after_1500 = guest_perf_event_count(fd);
     assert_eq!(
         unsafe { libc::ioctl(fd as libc::c_int, 0x2401 as _, 0) }, // PERF_EVENT_IOC_DISABLE
         0
@@ -601,9 +637,76 @@ fn clock_guest_event() {
     clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
     let again = guest_perf_event_count(fd);
     println!(
-        "guest-event open=ok disabled={disabled} enabled-delta={} disabled-again-delta={}",
-        enabled - disabled,
+        "guest-event open=ok disabled={disabled} enabled-500={} enabled-1000={} \
+         disabled-again-delta={}",
+        after_500 - disabled,
+        after_1500 - after_500,
         again - enabled
+    );
+}
+
+/// `clock-sigalrm-dup`: the SIGALRM form, once per iteration, with a handler
+/// that first `dup2`s a descriptor of the guest's own onto the runtime
+/// counter's current number, so the runtime moves the counter while the
+/// handler runs. Consecutive samples must still differ by exactly the
+/// handler's branches and then the loop's: the pause after the handler finds
+/// the counter at its new number. Prints a `clock sigalrm-dup` line with
+/// `moves=<iterations whose dup2 moved the counter>`.
+fn clock_sigalrm_dup() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = reverie_liteinst_lifecycle_clock_alarm_dup_handler as *const () as usize;
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let source = unsafe { libc::dup(libc::STDERR_FILENO) };
+    assert!(source >= 0, "{}", std::io::Error::last_os_error());
+    CLOCK_DUP_SOURCE.store(source, Ordering::Relaxed);
+    const ITERATIONS: u64 = 50;
+    const BRANCHES: u64 = 1000;
+    let (mut exact, mut deltas, mut moves, mut failures) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let (mut min, mut max) = (u64::MAX, 0_u64);
+    for _ in 0..ITERATIONS {
+        let before = reverie_inguest::trap::paused_clock_descriptor();
+        CLOCK_DUP_TARGET.store(before, Ordering::Relaxed);
+        start_clock_recording();
+        CLOCK_DELIVER_SIGALRM.store(true, Ordering::Relaxed);
+        unsafe { reverie_liteinst_lifecycle_clock_alarm(BRANCHES, 1) };
+        CLOCK_DELIVER_SIGALRM.store(false, Ordering::Relaxed);
+        CLOCK_RECORDING.store(false, Ordering::Relaxed);
+        if reverie_inguest::trap::paused_clock_descriptor() != before {
+            moves += 1;
+        }
+        failures += CLOCK_READ_FAILURES.load(Ordering::Relaxed);
+        let count = CLOCK_SAMPLE_COUNT.load(Ordering::Relaxed);
+        if count != 3 {
+            failures += 1;
+            continue;
+        }
+        let samples: Vec<u64> = CLOCK_SAMPLES[..3]
+            .iter()
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .collect();
+        for (delta, expected) in [
+            (
+                samples[1].wrapping_sub(samples[0]),
+                CLOCK_ALARM_HANDLER_BRANCHES,
+            ),
+            (samples[2].wrapping_sub(samples[1]), BRANCHES),
+        ] {
+            deltas += 1;
+            exact += u64::from(delta == expected);
+            min = min.min(delta);
+            max = max.max(delta);
+        }
+    }
+    println!(
+        "clock sigalrm-dup branches={BRANCHES} calls={} exact={exact}/{deltas} min={min} \
+         max={max} first=0 failures={failures} handler={CLOCK_ALARM_HANDLER_BRANCHES} \
+         moves={moves}",
+        ITERATIONS * 3
     );
 }
 
@@ -3554,6 +3657,7 @@ pub fn main() {
         Some("clock-exact-prctl") => clock_exact_prctl(),
         Some("clock-sigalrm") => clock_sigalrm(),
         Some("clock-guest-event") => clock_guest_event(),
+        Some("clock-sigalrm-dup") => clock_sigalrm_dup(),
         Some("restart-wait4") => restart_wait4(),
         Some("restart-read") => restart_read(),
         Some("nested-hook") => nested_hook(),

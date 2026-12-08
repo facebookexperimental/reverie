@@ -2021,8 +2021,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/sigalrm.rs",
-        59199,
-        "13edfed0dfddc620f20263a8e8765bb622bd279e23653e53ae4d36faed23de62",
+        59426,
+        "2116f8320c479f19ff24f62af74ebcb108a433da886b5d22c2e471a9f0713592",
     ),
     (
         "reverie-inguest/src/guest/signal.rs",
@@ -45169,6 +45169,11 @@ mod tests {
             "4301167f56bdead317d4b8c4369f0b229cc443d104f57d72f9f13ea22bc0ac6e",
         ),
         (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            59426,
+            "2116f8320c479f19ff24f62af74ebcb108a433da886b5d22c2e471a9f0713592",
+        ),
+        (
             "reverie-inguest/src/guest/tool_install.rs",
             38323,
             "4f7331c0c6615ebcc4ce0fe9b18442505b66106a27f69019322eab77bd9506ff",
@@ -45355,8 +45360,12 @@ mod tests {
             "6b6b483993fe23882365bf5c73808196a1edfe6ad5f4e5cf4879a40a9bd9b6fe",
         ),
         (
-            187,
-            "0897e03cf9c7fda52d563751cfb3329d7d94597cbd7b3beefac202628cf649d2",
+            184,
+            "f7dcb07963120757737f9720f0a2fd8b1ba524cbb9c2031891bb1be9ca68d70f",
+        ),
+        (
+            188,
+            "ac026ee69a3678e9c8156859a6e3162b7bd5c3ab7dcfed1321a44287934403c6",
         ),
     ];
 
@@ -47902,6 +47911,11 @@ mod tests {
                 "reverie-inguest/src/signal.rs",
                 15576,
                 "4c18763f8dc440f7355c032f6da3e3b0cfc39cb9f32b23a00819ce4fd50e3b90",
+            ),
+            (
+                "reverie-inguest/src/guest/sigalrm.rs",
+                59199,
+                "13edfed0dfddc620f20263a8e8765bb622bd279e23653e53ae4d36faed23de62",
             ),
             (
                 "reverie-inguest/src/guest/tool_install.rs",
