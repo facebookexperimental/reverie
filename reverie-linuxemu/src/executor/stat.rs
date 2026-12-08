@@ -416,9 +416,27 @@ pub(super) fn statx(
             &synthetic_captured_output_statx(capture.identity(alias)),
         );
     }
+    // `/proc/self/exe` and its spellings, followed: the retained executable,
+    // as the newfstatat family answers it (`fstatat_impl`).
+    let executable = if flags & libc::AT_SYMLINK_NOFOLLOW == 0 {
+        match crate::proc_mechanics::classify_exe_path(&path, &|tid| {
+            live_thread_in_process(state, tid)
+        }) {
+            Some(true) => match state.executable_file.as_ref() {
+                Some(file) => Some(file.as_raw_fd()),
+                None => return negative_errno(libc::ENOENT),
+            },
+            Some(false) => return negative_errno(libc::ENOENT),
+            None => None,
+        }
+    } else {
+        None
+    };
     let opened_file;
     let host_fd = if let Some(metadata) = guest_path {
         metadata.host_fd
+    } else if let Some(descriptor) = executable {
+        descriptor
     } else if path.is_empty() {
         let Ok((host_fd, _)) = host_dirfd_and_path(state, args[0] as libc::c_int, &path) else {
             return negative_errno(libc::EBADF);
@@ -463,7 +481,52 @@ pub(super) fn statx(
     if let Some(fd) = descriptor {
         sanitize_guest_fd_statx(state, fd, &mut stat);
     }
-    write_struct(&mut ProviderMemory(memory), args[4], &stat)
+    if executable.is_some() {
+        copy_executable_statx(memory, state, args[4], &stat)
+    } else {
+        write_struct(&mut ProviderMemory(memory), args[4], &stat)
+    }
+}
+
+/// [`copy_executable_stat`] for `statx`: a copy that faults leaves no stored
+/// host timestamp in the prefix it wrote.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(https://github.com/rrnewton/reverie/issues/924):
+// Review host metadata timestamps for Tool runs.
+fn copy_executable_statx(
+    memory: &mut GuestMemory,
+    state: &LoadedStaticElf,
+    output_address: u64,
+    stat: &libc::statx,
+) -> i64 {
+    let copy = |memory: &mut GuestMemory, stat: &libc::statx| {
+        // SAFETY: libc::statx is initialized plain data. The byte view is
+        // bounded to stat and copied into guest memory before stat is dropped.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(stat).cast::<u8>(),
+                std::mem::size_of::<libc::statx>(),
+            )
+        };
+        memory.user().copy_to_user(output_address, bytes).is_ok()
+    };
+    if !state.host_metadata_timestamps {
+        return if copy(memory, stat) {
+            0
+        } else {
+            negative_errno(libc::EFAULT)
+        };
+    }
+    let mut fixed = *stat;
+    set_statx_timestamps(&mut fixed, DETERMINISTIC_METADATA_SECONDS);
+    if !copy(memory, &fixed) {
+        return negative_errno(libc::EFAULT);
+    }
+    if !copy(memory, stat) {
+        copy(memory, &fixed);
+        return negative_errno(libc::EFAULT);
+    }
+    0
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
@@ -678,5 +741,66 @@ fn faccessat_impl(
         0
     } else {
         io_error(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    /// statx follows the caller's own `exe` link to the program it runs, as
+    /// the newfstatat family does (Linux's `proc_exe_link`), where its lookup
+    /// refused the magic link with ELOOP: a mount model identifies a bind's
+    /// source (crun binds /proc/self/exe) by statx. Another process's link
+    /// keeps its answer.
+    #[test]
+    fn statx_follows_the_own_exe_link_to_the_running_program() {
+        const PATH: u64 = 0x100;
+        const STAT: u64 = 0x400;
+        let cwd = std::env::current_dir().unwrap();
+        let mut state = crate::executor::test_state(&cwd);
+        let image = std::fs::canonicalize("/bin/sh").unwrap();
+        state.executable_path = image.clone();
+        state.executable_file = Some(std::sync::Arc::new(std::fs::File::open(&image).unwrap()));
+        let native = std::fs::metadata(&image).unwrap();
+        let mut memory = GuestMemory::new(0, 0x2000).unwrap();
+        let mut statx_of = |path: &str| {
+            let mut bytes = path.as_bytes().to_vec();
+            bytes.push(0);
+            memory.write(PATH, &bytes).unwrap();
+            let mask = (libc::STATX_BASIC_STATS | libc::STATX_MNT_ID) as u64;
+            let args = [libc::AT_FDCWD as u64, PATH, 0, mask, STAT, 0];
+            let result = statx(&mut memory, &state, &args, None);
+            let mut answer = std::mem::MaybeUninit::<libc::statx>::zeroed();
+            // SAFETY: answer is writable for exactly size_of::<statx>() bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    answer.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of::<libc::statx>(),
+                )
+            };
+            memory.read(STAT, bytes).unwrap();
+            // SAFETY: zeroed storage holds a plain-data value.
+            (result, unsafe { answer.assume_init() })
+        };
+        let own = format!("/proc/{}/exe", state.pid);
+        for path in ["/proc/self/exe", "/proc/thread-self/exe", own.as_str()] {
+            let (result, answer) = statx_of(path);
+            assert_eq!(result, 0, "{path}");
+            assert_eq!(answer.stx_ino, native.ino(), "{path}");
+            assert_eq!(
+                libc::makedev(answer.stx_dev_major, answer.stx_dev_minor),
+                native.dev(),
+                "{path}"
+            );
+            assert_eq!(
+                u32::from(answer.stx_mode) & libc::S_IFMT,
+                libc::S_IFREG,
+                "{path}"
+            );
+        }
+        assert_eq!(statx_of("/proc/99999/exe").0, negative_errno(libc::ENOENT));
     }
 }
