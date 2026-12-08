@@ -3778,8 +3778,9 @@ async fn drive_handler_completion<T>(
 
 enum HandlerFailureOrder {
     BeforeCallback,
-    // Consuming signal cleanup keeps an already-ready result after failure.
-    // A pending cleanup still cancels before releasing any child-start gate.
+    // Consuming signal cleanup keeps an already-ready result after failure,
+    // or after another thread's exec. A pending cleanup still cancels before
+    // releasing any child-start gate.
     AfterReadyCleanup,
 }
 
@@ -3897,8 +3898,13 @@ async fn drive_handler_completion_inner<T>(
             return select(terminal());
         }
         // Another thread's exec has killed this worker: its callback is not
-        // polled again, as a thread SIGKILLed in a wait never runs on.
-        if exec.is_some_and(ExecCancellation::cancelled) {
+        // polled again, as a thread SIGKILLed in a wait never runs on. A
+        // consuming cleanup (`HandlerFailureOrder::AfterReadyCleanup`) is
+        // still polled, as for a failure, so one that is ready keeps its
+        // result; one that is not ends below.
+        if matches!(failure_order, HandlerFailureOrder::BeforeCallback)
+            && exec.is_some_and(ExecCancellation::cancelled)
+        {
             return select(HandlerOutcome::ThreadCancelled);
         }
         let result = future

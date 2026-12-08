@@ -949,6 +949,25 @@ impl Model {
         Ok(detached)
     }
 
+    /// Whether a caller whose user namespace is `caller`, holding a
+    /// capability there, holds it in user namespace `target` too
+    /// (`ns_capable(target, ...)`): `cap_capable` (security/commoncap.c)
+    /// walks from `target` up through its parents and grants the
+    /// capability where it meets the caller's namespace, so `caller` must
+    /// be `target` or an ancestor of it. A `target` of `None` is owned
+    /// outside the model's tree, above every namespace in it: never.
+    pub(crate) fn capable_over(&self, target: Option<NsId>, caller: NsId) -> bool {
+        let mut cur = target;
+        for _ in 0..=self.namespaces.len() {
+            match cur {
+                Some(u) if u == caller => return true,
+                Some(u) => cur = self.namespaces.get(&u).and_then(|n| n.parent),
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Bind a kernel ID to a model mount that has none.
     pub(crate) fn bind_kernel(&mut self, mount: MountId, kernel_id: u64) {
         let m = self.mounts.get_mut(&mount).expect("bound mount exists");

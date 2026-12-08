@@ -1819,6 +1819,22 @@ impl ElfExecutor {
         }
     }
 
+    /// The thread, other than this executor's, that owns the first removal of
+    /// this process still waiting for its Tool's acknowledgment, if any. Once
+    /// an exec has retired every other thread of the process, such a removal
+    /// belonged to a thread that died before its Tool acknowledged it.
+    pub fn unacknowledged_signal_removal_of_another_thread(&self) -> Option<reverie::Pid> {
+        let owner = self.admitted_signal_identity();
+        self.state
+            .process_signals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dequeue_journal
+            .iter()
+            .find(|entry| entry.owner != owner)
+            .map(|entry| entry.owner.tid)
+    }
+
     /// First removal owned by this executor, even when a predecessor must ack.
     pub fn signal_dequeue_front(&self) -> Option<reverie::SignalDequeue> {
         let owner = self.admitted_signal_identity();

@@ -134,6 +134,23 @@ pub(crate) fn path_at_or_below(p: &[u8], base: &[u8]) -> bool {
         || (p.len() > base.len() && p.starts_with(base) && p[base.len()] == b'/')
 }
 
+/// Whether `copy_tree` (fs/namespace.c) fails `EPERM` copying the subtree
+/// of `mount`, a child of the source mount whose mount point is at or
+/// below the source (`is_subdir`; the other children are never visited):
+/// it walks the subtree in order and skips an unbindable mount with its
+/// whole subtree (`skip_mnt_tree`), unless that mount is also locked to
+/// its parent, since skipping it would reveal what it covers.
+fn copy_meets_locked_unbindable(model: &Model, mount: MountId) -> bool {
+    let m = &model.mounts[&mount];
+    if m.propagation == Propagation::Unbindable {
+        return m.locks.to_parent;
+    }
+    model
+        .children(mount)
+        .into_iter()
+        .any(|c| copy_meets_locked_unbindable(model, c))
+}
+
 fn refuse(errno: crate::Errno, reason: RefuseReason) -> Result<Plan, Refusal> {
     Err(Refusal { errno, reason })
 }
@@ -195,23 +212,19 @@ pub(crate) fn plan_bind(
     if !recursive && has_locked_children(model, src_mount.id, &src_fact.below_mount_root) {
         return Ok(refuse(errno::EINVAL, RefuseReason::LockedChildren));
     }
-    if recursive {
-        // copy_tree: an unbindable submount is skipped, unless it is
-        // also locked to its parent (skipping it would reveal what
-        // it covers): EPERM.
-        let locked_unbindable = crate::propagation::subtree_preorder(model, src_mount.id)
+    if recursive
+        && model
+            .children(src_mount.id)
             .into_iter()
-            .skip(1)
-            .any(|id| {
-                let m = &model.mounts[&id];
-                m.propagation == Propagation::Unbindable
-                    && m.locks.to_parent
-                    && (m.parent != src_mount.id
-                        || path_at_or_below(&m.mountpoint_in_parent, &src_fact.below_mount_root))
-            });
-        if locked_unbindable {
-            return Ok(refuse(errno::EPERM, RefuseReason::LockedMount));
-        }
+            .filter(|c| {
+                path_at_or_below(
+                    &model.mounts[c].mountpoint_in_parent,
+                    &src_fact.below_mount_root,
+                )
+            })
+            .any(|c| copy_meets_locked_unbindable(model, c))
+    {
+        return Ok(refuse(errno::EPERM, RefuseReason::LockedMount));
     }
     if !src_fact.file_type.bind_compatible(tgt_fact.file_type) {
         return Ok(refuse(errno::ENOTDIR, RefuseReason::TypeMismatch));

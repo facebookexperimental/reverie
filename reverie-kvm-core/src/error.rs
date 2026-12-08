@@ -550,8 +550,14 @@ pub enum Error {
     #[error("KVM host metadata timestamps require a Tool that owns every guest thread")]
     HostMetadataTimestampsRequireToolThreads,
 
-    /// Replacing the process image from a guest thread is not implemented.
-    #[error("KVM guest threads cannot replace the process image")]
+    /// An exec by a thread other than its process's first thread (a guest
+    /// worker thread), refused by name before the image changes. Linux
+    /// performs it: the exec kills every other thread, the leader included,
+    /// and the thread that execs takes over the process's pid (fs/exec.c
+    /// `de_thread`); this backend does not implement that hand-over.
+    #[error(
+        "unsupported KVM exec: a thread other than its process's first thread cannot replace the process image"
+    )]
     GuestThreadExecUnsupported,
 
     /// A Tool's timer-event callback (`Tool::handle_timer_event`) injected a
@@ -577,6 +583,23 @@ pub enum Error {
     /// error; no old or replacement guest continuation remains available.
     #[error(transparent)]
     ExecWorkerTeardown(Box<Error>),
+
+    /// Another thread's exec killed thread `tid` while a signal it had taken
+    /// off a pending queue was still waiting for its Tool's acknowledgment
+    /// (`Tool::handle_signal_dequeue` had not returned). Linux's exec kills the
+    /// thread wherever it is, and the signal it took is lost with it, but only
+    /// the removing thread can finish the Tool's record of that removal, so
+    /// the exec cannot go on faithfully. Refused by name rather than waiting
+    /// for an acknowledgment that may itself be waiting for the exec to
+    /// finish; a killed thread that can still report its removals attaches
+    /// them (`Error::SignalEffects`).
+    #[error(
+        "unsupported KVM exec: another thread's exec killed thread {tid} before its Tool acknowledged a signal the thread had taken"
+    )]
+    ExecDuringSignalAcknowledgment {
+        /// The killed thread that took the signal.
+        tid: i32,
+    },
 
     /// The fixed long-mode bootstrap layout does not fit in guest memory.
     #[error("guest memory is too small for the long-mode bootstrap")]
@@ -657,8 +680,10 @@ impl Error {
     /// ends this way as a refusal under its fail-closed policy, not as a
     /// failure of its own. The refusals are [`Self::PotentiallyBlockingZeroRead`],
     /// [`Self::BlockingInotifyRead`], [`Self::LateReceiveFault`],
-    /// [`Self::UnseenRightDiscard`] and [`Self::UnsupportedSharedFile`];
-    /// every other variant is a failure,
+    /// [`Self::UnseenRightDiscard`], [`Self::UnsupportedSharedFile`],
+    /// [`Self::ExecDuringSignalAcknowledgment`] and
+    /// [`Self::GuestThreadExecUnsupported`]; every other variant is a
+    /// failure,
     /// [`Self::SharedFileCapability`] among them, since it also reports the
     /// backend's internal guards.
     pub fn is_named_refusal(&self) -> bool {
@@ -669,6 +694,8 @@ impl Error {
                 | Self::LateReceiveFault { .. }
                 | Self::UnseenRightDiscard
                 | Self::UnsupportedSharedFile { .. }
+                | Self::ExecDuringSignalAcknowledgment { .. }
+                | Self::GuestThreadExecUnsupported
         )
     }
 }

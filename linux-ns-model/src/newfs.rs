@@ -11,9 +11,10 @@
 //! `do_new_mount`).
 //!
 //! After the target lookup and the capability check: a NULL
-//! *filesystemtype* is `EINVAL`; a type Linux does not know is
-//! `ENODEV`; a known type the model does not cover, or one the
-//! consumer does not present, is refused by name (`EPERM`). Modeled:
+//! *filesystemtype* is `EINVAL`; a dotted name on a modeled type is
+//! `ENODEV` (see [`classify`]); every other type the model does not
+//! create, or one the consumer does not present, is refused by name
+//! (`EPERM`). Modeled:
 //! `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`, `cgroup2`,
 //! `overlay`. For tmpfs the *data* options are parsed as the kernel
 //! parses them (`mm/shmem.c` `shmem_parse_one`: `EINVAL` for a bad
@@ -268,8 +269,33 @@ pub(crate) fn tmpfs_effective(data: Option<&[u8]>, memory: u64) -> Result<Vec<u8
     Ok(out.join(&b","[..]))
 }
 
+/// Types that take a subtype after a dot (`FS_HAS_SUBTYPE`; in Linux
+/// 7.1 only these two, `fs/fuse/inode.c`): `fuse.sshfs` resolves to
+/// `fuse`.
+const HAS_SUBTYPE: &[&str] = &["fuse", "fuseblk"];
+
+/// The refusal name for a type outside the model's two lists.
+const UNMODELED: &str = "new-filesystem:unmodeled";
+
 /// Classify a filesystem type: `Ok(())` when the model creates it;
 /// the refusal otherwise.
+///
+/// Linux resolves the type in `do_new_mount` with `get_fs_type`
+/// (`fs/filesystems.c`): it looks up the name up to its first `.`
+/// among the registered types, loading `fs-<name>` with
+/// `request_module` if none is registered, and rejects a dotted
+/// name unless the type it found has `FS_HAS_SUBTYPE`; no type is
+/// `ENODEV`. Which types a kernel registers, or can load, depends on
+/// its configuration and its module tree (`cpuset` needs
+/// `CONFIG_CPUSETS_V1`, `binder` `CONFIG_ANDROID_BINDERFS`, `bcachefs`
+/// an out-of-tree module since Linux 6.18), so `ENODEV` for a name
+/// is a host fact the model cannot predict, except where it holds
+/// whether or not the type is registered: a dotted name whose base
+/// is a modeled type, none of which has `FS_HAS_SUBTYPE`
+/// (`get_fs_type` returns NULL either way). Every other type outside
+/// the modeled set is refused by name: a known type with its own
+/// name (`fuse.<subtype>` as `fuse`), anything else as
+/// `new-filesystem:unmodeled`.
 pub(crate) fn classify(fs_type: Option<&[u8]>) -> Result<(), Refusal> {
     let Some(t) = fs_type else {
         return Err(Refusal {
@@ -277,18 +303,28 @@ pub(crate) fn classify(fs_type: Option<&[u8]>) -> Result<(), Refusal> {
             reason: RefuseReason::MissingFsType,
         });
     };
-    if MODELED.iter().any(|m| m.as_bytes() == t) {
+    let (base, dotted) = match t.iter().position(|b| *b == b'.') {
+        Some(dot) => (&t[..dot], true),
+        None => (t, false),
+    };
+    let modeled = MODELED.iter().any(|m| m.as_bytes() == base);
+    if modeled && !dotted {
         return Ok(());
     }
-    if let Some((_, name)) = KNOWN_UNMODELED.iter().find(|(k, _)| k.as_bytes() == t) {
+    if modeled {
         return Err(Refusal {
-            errno: errno::EPERM,
-            reason: RefuseReason::Unsupported(name),
+            errno: errno::ENODEV,
+            reason: RefuseReason::UnknownFsType,
         });
     }
+    let named = KNOWN_UNMODELED
+        .iter()
+        .find(|(k, _)| k.as_bytes() == base)
+        .filter(|(k, _)| !dotted || HAS_SUBTYPE.contains(k))
+        .map(|(_, name)| *name);
     Err(Refusal {
-        errno: errno::ENODEV,
-        reason: RefuseReason::UnknownFsType,
+        errno: errno::EPERM,
+        reason: RefuseReason::Unsupported(named.unwrap_or(UNMODELED)),
     })
 }
 
