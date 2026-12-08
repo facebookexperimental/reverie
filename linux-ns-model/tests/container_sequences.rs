@@ -555,3 +555,130 @@ fn table_surprise_is_a_divergence() {
         "a divergence leaves the model unchanged"
     );
 }
+
+fn decide(
+    model: &mut Model,
+    caller: &CallerContext,
+    req: &Request,
+    facts: &[IdentifiedPath],
+) -> Result<(), (Errno, &'static str)> {
+    match model.admit(caller, req, facts).expect("no divergence") {
+        Decision::Admit(p) => {
+            p.abort();
+            Ok(())
+        }
+        Decision::Refuse(r) => Err((r.errno, r.reason.name())),
+    }
+}
+
+/// MS_MOVE: mount(2) "Moving a mount" and its EINVAL/ELOOP rules,
+/// then a move committed from the table.
+#[test]
+fn move_mount_rules_and_commit() {
+    let (mut model, ns, _user, mut ids) = seed_host();
+    let root = model.namespace_root(ns).unwrap();
+    let caller = ctx(&model, 7, ns, at(root, ""), at(root, ""));
+    let mv = |src: &str, tgt: &str| {
+        Request::Mount(MountRequest {
+            source: Some(src.as_bytes().to_vec()),
+            target: tgt.as_bytes().to_vec(),
+            fs_type: None,
+            flags: MS_MOVE,
+            data: None,
+        })
+    };
+    // The parent of /storage (/) is shared: mount(2) EINVAL ("the
+    // mount's parent is shared", sharedsubtree.rst 5d).
+    assert_eq!(
+        decide(
+            &mut model,
+            &caller,
+            &mv("/storage", "/mnt"),
+            &[dir(1002, ""), dir(1000, "mnt")]
+        ),
+        Err((errno::EINVAL, "shared-propagation"))
+    );
+    // Make the tree private, then check the remaining rules.
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: None,
+            target: b"/".to_vec(),
+            fs_type: None,
+            flags: MS_PRIVATE | MS_REC,
+            data: None,
+        }),
+        &[dir(1000, "")],
+        vec![
+            row(1000, 999, "/", "/", 1),
+            attrs(
+                row(1001, 1000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            row(1002, 1000, "/storage", "/", 3),
+        ],
+    );
+    assert_eq!(
+        decide(
+            &mut model,
+            &caller,
+            &mv("/storage/x", "/mnt"),
+            &[dir(1002, "x"), dir(1000, "mnt")]
+        ),
+        Err((errno::EINVAL, "not-mount-point")),
+        "mount(2) MS_MOVE: source must be a mount point"
+    );
+    assert_eq!(
+        decide(
+            &mut model,
+            &caller,
+            &mv("/storage", "/storage/sub"),
+            &[dir(1002, ""), dir(1002, "sub")]
+        ),
+        Err((errno::ELOOP, "mount-loop")),
+        "mount(2) ERRORS ELOOP: target is a descendant of the source"
+    );
+    assert_eq!(
+        decide(
+            &mut model,
+            &caller,
+            &mv("/storage", "/file"),
+            &[
+                dir(1002, ""),
+                fact(1000, b"file", FileType::RegularFile, false)
+            ]
+        ),
+        Err((errno::EINVAL, "type-mismatch")),
+        "do_move_mount: directory onto non-directory is EINVAL"
+    );
+    assert_eq!(
+        decide(
+            &mut model,
+            &caller,
+            &mv("", "/mnt"),
+            &[dir(1000, ""), dir(1000, "mnt")]
+        ),
+        Err((errno::EINVAL, "path-lookup")),
+        "do_move_mount_old: empty source"
+    );
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &mv("/storage", "/mnt/storage"),
+        &[dir(1002, ""), dir(1000, "mnt/storage")],
+        vec![
+            row(1000, 999, "/", "/", 1),
+            attrs(
+                row(1001, 1000, "/proc", "/", 2),
+                MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            ),
+            row(1002, 1000, "/mnt/storage", "/", 3),
+        ],
+    );
+    let moved = model.mount_by_kernel(1002).unwrap();
+    assert_eq!(done.changed, vec![moved]);
+    assert_eq!(model.visible_path(moved).unwrap(), b"/mnt/storage");
+}

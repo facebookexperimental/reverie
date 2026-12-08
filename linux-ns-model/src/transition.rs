@@ -79,6 +79,7 @@ pub(crate) enum TableOp {
     Pivot(crate::pivot::PivotPlan),
     Remount(crate::remount::RemountPlan),
     NewFs(crate::newfs::NewFsPlan),
+    Move(crate::move_mount::MovePlan),
 }
 
 /// A transition committed through the table engine.
@@ -223,6 +224,10 @@ fn apply(
             ..Applied::default()
         },
         TableOp::NewFs(p) => apply_new_fs(model, p, deferred, ids, clock),
+        TableOp::Move(p) => Applied {
+            changed: crate::move_mount::apply(model, p),
+            ..Applied::default()
+        },
     };
     if applied.observed_ns.is_none() {
         applied.observed_ns = Some(plan.ns);
@@ -795,7 +800,31 @@ fn plan_mount(
                 Err(r) => Ok(Err(r)),
             }
         }
-        MountKind::Move => refuse(errno::EPERM, RefuseReason::Unsupported("move-mount")),
+        MountKind::Move => {
+            if req.source.as_deref().is_none_or(<[u8]>::is_empty) {
+                return refuse(errno::EINVAL, RefuseReason::PathLookup);
+            }
+            let src = match source {
+                Some(Ok(f)) => f,
+                Some(Err(e)) => return refuse(*e, RefuseReason::PathLookup),
+                None => return Err(divergence("move admission without a source operand".into())),
+            };
+            let moved = match resolve_in_ns(model, caller, src, "source")? {
+                Ok(id) => id,
+                Err(r) => return Ok(Err(r)),
+            };
+            let dest = match resolve_in_ns(model, caller, tgt, "target")? {
+                Ok(id) => id,
+                Err(r) => return Ok(Err(r)),
+            };
+            match crate::move_mount::plan(model, moved, src, dest, tgt) {
+                Ok(p) => Ok(Ok(Plan::Table(alloc::boxed::Box::new(TablePlan::new(
+                    caller.mount_ns,
+                    TableOp::Move(p),
+                ))))),
+                Err(r) => Ok(Err(r)),
+            }
+        }
         MountKind::NewFilesystem => {
             if let Err(r) = crate::newfs::classify(req.fs_type.as_deref()) {
                 return Ok(Err(r));
