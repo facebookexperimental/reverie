@@ -1724,6 +1724,14 @@ impl LoadedStaticElf {
                 }
             })
             .collect();
+        // Linux's exec closes the close-on-exec descriptors upwards
+        // (`do_close_on_exec`, fs/file.c), but each close queues its final
+        // fput as task work, which runs last in, first out before the new
+        // image starts (fs/file_table.c, kernel/task_work.c): the highest
+        // descriptor's file is released first, and standard input's, added
+        // below, last. A reader sees the order, as in the order an epoll
+        // lists pipes whose write ends the exec closed.
+        retired.reverse();
         let fd_entry_ids = previous
             .fd_entry_ids
             .into_iter()
