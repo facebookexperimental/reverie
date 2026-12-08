@@ -607,6 +607,39 @@ impl ProcessActionOutcome {
 
 pub(crate) type GuestCancellationSubscription = Shared<oneshot::Receiver<()>>;
 
+/// What a worker thread's Tool callback watches for an exec by another thread
+/// of its group. A successful exec kills every other thread of the process
+/// (Linux's `de_thread` sends each SIGKILL, which ends any wait it is in, and
+/// then waits for them to exit), so a worker's callback that is still
+/// suspended when the exec cancels the workers ends then, as if the Tool had
+/// called `Guest::cancel_current_thread`: it is never polled again, and the
+/// worker retires through its ordinary cancelled-thread exit. A callback
+/// waiting for something only another thread's progress brings would
+/// otherwise never finish, and the exec would wait for it forever.
+#[derive(Clone)]
+pub(crate) struct ExecCancellation {
+    group: Arc<GuestThreadGroup>,
+}
+
+impl ExecCancellation {
+    /// Subscribe before checking `cancelled`, so that a cancellation after
+    /// the check still wakes the subscriber.
+    pub(crate) fn subscribe(&self) -> GuestCancellationSubscription {
+        self.group.subscribe_cancellation()
+    }
+
+    /// Whether an exec has cancelled the group's workers.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.group.cancelled_by_exec.load(Ordering::Acquire)
+    }
+
+    /// A worker's view of `group`, for unit tests of the callback driver.
+    #[cfg(test)]
+    pub(crate) fn of_group_for_test(group: Arc<GuestThreadGroup>) -> Self {
+        Self { group }
+    }
+}
+
 struct CancellationWake {
     sender: oneshot::Sender<()>,
     receiver: GuestCancellationSubscription,
@@ -627,6 +660,10 @@ impl Default for CancellationWake {
 pub(crate) struct GuestThreadGroup {
     cancelled: AtomicBool,
     cancelled_after_failure: AtomicBool,
+    // Whether this cancellation is another thread's exec killing the group's
+    // workers (`KvmBackend::cancel_guest_threads_for_exec`). Set before
+    // `cancelled` and its wake, and cleared with it by the exec's rearm.
+    cancelled_by_exec: AtomicBool,
     cancellation_wake: Mutex<CancellationWake>,
     // AUTONOMOUS-BOT-IMPLEMENTED: Propagate worker exit_group to the root vCPU.
     // TODO-HUMAN-REVIEW(PR-177): Review KVM thread-group exit ordering.
@@ -1192,6 +1229,23 @@ impl GuestThreadGroup {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = WorkerFailureState::default();
         self.cancelled.store(false, Ordering::Release);
         self.cancelled_after_failure.store(false, Ordering::Release);
+        self.cancelled_by_exec.store(false, Ordering::Release);
+    }
+
+    /// Cancels the workers for an exec by one of the group's threads:
+    /// marks the cancellation as the exec's, so that a worker's suspended
+    /// Tool callback ends (`ExecCancellation`), then cancels as
+    /// `cancel_workers` does, whose wake follows the mark.
+    pub(crate) fn cancel_workers_for_exec(&self) {
+        self.cancelled_by_exec.store(true, Ordering::Release);
+        self.cancel_workers();
+    }
+
+    /// `cancel_workers`, for unit tests outside this module: a cancellation
+    /// that is not an exec's (a failure's, or a teardown's).
+    #[cfg(test)]
+    pub(crate) fn cancel_workers_for_test(&self) {
+        self.cancel_workers();
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED: Reuse syscall transports after guest threads exit.
@@ -2427,6 +2481,15 @@ impl KvmBackend {
 
     pub(crate) fn guest_thread_is_cancelled(&self) -> bool {
         self.is_guest_thread && self.thread_group.cancelled.load(Ordering::Acquire)
+    }
+
+    /// The exec cancellation a Tool callback of this thread watches: a
+    /// worker's, which another thread's exec kills; none for a process's
+    /// own thread, which is the one that execs.
+    pub(crate) fn exec_cancellation(&self) -> Option<ExecCancellation> {
+        self.is_guest_thread.then(|| ExecCancellation {
+            group: self.thread_group.clone(),
+        })
     }
 
     /// Makes this backend a worker of its thread group and cancels the group's
@@ -7288,7 +7351,12 @@ impl KvmBackend {
         &self,
         mut stop: Pin<&mut (dyn Future<Output = ()> + Send + '_)>,
     ) -> Result<()> {
-        self.thread_group.cancel_workers();
+        // Linux's de_thread SIGKILLs every other thread, which ends whatever
+        // wait each is in, and then waits for them to exit. A worker suspended
+        // in a Tool callback (a blocking syscall the Tool is waiting out, for
+        // one) has that callback cancelled (`ExecCancellation`), so the join
+        // below waits for each worker to retire, never for its wait to end.
+        self.thread_group.cancel_workers_for_exec();
         #[cfg(test)]
         exec_cancellation_observation::cancelled();
         let watch = self.entry_driver_watch();
