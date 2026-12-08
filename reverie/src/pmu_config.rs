@@ -579,6 +579,14 @@ impl PmuConfig {
         self
     }
 
+    /// Whether an explicit skid-margin override owns notification placement.
+    /// Transport policies must not hide this fault-injection setting with a
+    /// more conservative margin.
+    #[doc(hidden)]
+    pub fn has_skid_margin_override(&self) -> bool {
+        self.skid_margin_override.is_some()
+    }
+
     /// Replaces the interrupt latency that staged precise events leave room
     /// for (see [`Self::stages`]). `0` stages no event.
     pub fn with_skid_latency_budget_ns(mut self, budget_ns: u64) -> Self {

@@ -41,7 +41,9 @@
 //!
 //! Where nothing continues an event across a stop that the Tool does not
 //! see, the stop keeps the event only while the guest is more than
-//! `PmuConfig::keep_margin()` RCBs short of its target. That margin is the
+//! `PmuConfig::keep_margin()` RCBs short of its target by default. Opted-in
+//! compute regions retain the larger keep point of their original Tool
+//! request across every notification stage. The default margin is the
 //! largest skid margin of any processor in the PMU table, plus the single
 //! steps of an artificial notification, so the same guest clock keeps or
 //! cancels the event on every supported processor; only a skid margin
@@ -700,6 +702,15 @@ impl Timer {
     /// Create a new timer monitoring the specified thread.
     pub fn new(guest_pid: Pid, guest_tid: Tid) -> Self {
         Self::with_initial_command(guest_pid, guest_tid, false)
+    }
+
+    /// Select the conservative notification transport before this task's first
+    /// Tool request. Repeating the selection after exec is harmless: it does
+    /// not touch the continuous counter, active event, or its retained guard.
+    pub(crate) fn use_retained_compute_transport(&mut self) {
+        if let Some(timer) = self.inner_mut_noinit() {
+            timer.transport_policy = PreciseTransportPolicy::RetainedCompute;
+        }
     }
 
     pub(crate) fn for_initial_command(guest_pid: Pid, guest_tid: Tid) -> Self {
@@ -1362,6 +1373,73 @@ fn count_host_timed(update: impl FnOnce(&mut HostTimedTimerEvents)) {
     });
 }
 
+/// Notification placement only: neither variant changes a requested target,
+/// instruction offset, clock counter, or the late-notification refusal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PreciseTransportPolicy {
+    #[default]
+    Default,
+    RetainedCompute,
+}
+
+/// Bound to a Tool request, not a host-timed notification stage. In particular
+/// `keep_margin` must survive staging, halving and spurious rearming: a stage's
+/// arrival must not decide whether a later Tool-invisible stop cancels a timer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RetainedComputeGuard {
+    first_margin: u64,
+    final_margin: u64,
+    keep_margin: u64,
+    staged: bool,
+}
+
+impl PreciseTransportPolicy {
+    fn request_guard(
+        self,
+        config: &PmuConfig,
+        ticks: u64,
+        ordinary: bool,
+    ) -> Option<RetainedComputeGuard> {
+        if self == Self::Default || config.has_skid_margin_override() {
+            return None;
+        }
+        // Explicit prototype transport policy, not a bound on host latency.
+        // The final runway is twice the largest supported-table margin (or a
+        // larger CPU margin); the first leaves 1/32 of a long request. A late
+        // notification still cannot be repaired and keeps its named refusal.
+        let final_margin = config.first_stage_margin().saturating_mul(2);
+        let distance_allows_staging = ticks
+            > final_margin
+                .saturating_mul(2)
+                .saturating_add(SINGLESTEP_TIMEOUT_RCBS);
+        // The cancellation point uses the potential first runway even when
+        // staging is disabled. Environment choices about physical transport
+        // must not change which ignored stops keep the same Tool request.
+        let potential_first_margin = if distance_allows_staging {
+            final_margin
+                .saturating_mul(8)
+                .max(ticks.div_ceil(32))
+                .min(ticks / 2)
+        } else {
+            final_margin
+        };
+        let staged = ordinary && config.skid_latency_budget_ns() != 0 && distance_allows_staging;
+        let first_margin = if staged {
+            potential_first_margin
+        } else {
+            final_margin
+        };
+        Some(RetainedComputeGuard {
+            first_margin,
+            final_margin,
+            keep_margin: config
+                .keep_margin()
+                .max(potential_first_margin.saturating_add(SINGLESTEP_TIMEOUT_RCBS)),
+            staged,
+        })
+    }
+}
+
 /// The lazy-initialized part of a `Timer` that holds the functionality.
 #[derive(Debug)]
 struct TimerImpl {
@@ -1427,9 +1505,17 @@ struct TimerImpl {
     /// How many RCBs short of the active precise event's target its latest
     /// programming put the notification, or, for a halved programming, its
     /// last one (see [`PmuConfig::halves`]): the first stage margin while a
-    /// staged event's first stage is programmed, and at most that (see
-    /// [`PmuConfig::stages`]).
+    /// staged event's first stage is programmed, and at most that. Retained
+    /// compute transport uses its request's conservative margins instead of
+    /// the default [`PmuConfig::stages`] margins.
     event_margin: u64,
+
+    /// Fixed for this task before its first Tool request; off-mode is Default.
+    transport_policy: PreciseTransportPolicy,
+
+    /// The current precise Tool request's immutable transport guard. Backend
+    /// rearming preserves it; a successful new Tool request replaces it.
+    retained_request_guard: Option<RetainedComputeGuard>,
 
     /// The programming of the active precise event's first stage, if it is
     /// staged, programmed whole, and that programming's notification has not
@@ -1957,6 +2043,8 @@ impl TimerImpl {
             unnotified_overflows: 0,
             overflow_point: None,
             event_margin: get_pmu_config().skid_margin(),
+            transport_policy: PreciseTransportPolicy::Default,
+            retained_request_guard: None,
             first_stage: None,
             halved: None,
             #[cfg(target_arch = "x86_64")]
@@ -2014,20 +2102,56 @@ impl TimerImpl {
     }
 
     pub fn request_event(&mut self, evt: TimerEventRequest) -> Result<(), Errno> {
+        let guard = match evt {
+            TimerEventRequest::Precise(ticks) | TimerEventRequest::PreciseInstruction(ticks, _) => {
+                self.transport_policy.request_guard(
+                    get_pmu_config(),
+                    ticks,
+                    self.initial_command == InitialCommand::Ordinary,
+                )
+            }
+            TimerEventRequest::Imprecise(_) => None,
+        };
+        self.request_event_with_guard(evt, guard)
+    }
+
+    fn request_event_with_guard(
+        &mut self,
+        evt: TimerEventRequest,
+        guard: Option<RetainedComputeGuard>,
+    ) -> Result<(), Errno> {
         let config = get_pmu_config();
         let (delivery, margin, staged) = match evt {
             TimerEventRequest::Precise(ticks) | TimerEventRequest::PreciseInstruction(ticks, _) => {
-                let staged =
-                    self.initial_command == InitialCommand::Ordinary && config.stages(ticks);
-                (
-                    ticks,
-                    if staged {
-                        config.first_stage_margin()
-                    } else {
-                        config.skid_margin()
-                    },
-                    staged,
-                )
+                if let Some(guard) = guard {
+                    // A backend rearm may be closer than the original first
+                    // runway; it uses the final runway, with the same target
+                    // and the original keep point.
+                    let staged = guard.staged
+                        && self.initial_command == InitialCommand::Ordinary
+                        && ticks > guard.first_margin.saturating_add(SINGLESTEP_TIMEOUT_RCBS);
+                    (
+                        ticks,
+                        if staged {
+                            guard.first_margin
+                        } else {
+                            guard.final_margin
+                        },
+                        staged,
+                    )
+                } else {
+                    let staged =
+                        self.initial_command == InitialCommand::Ordinary && config.stages(ticks);
+                    (
+                        ticks,
+                        if staged {
+                            config.first_stage_margin()
+                        } else {
+                            config.skid_margin()
+                        },
+                        staged,
+                    )
+                }
             }
             TimerEventRequest::Imprecise(ticks) => (ticks, 0, false),
         };
@@ -2052,6 +2176,7 @@ impl TimerImpl {
             self.event_margin = margin;
             self.overflow_point = None;
             self.event = Self::event_at(evt, self.read_clock() + delivery);
+            self.retained_request_guard = guard;
             self.held_initial_event = Some(self.event);
             self.set_status(EventStatus::Scheduled);
             debug_assert!(!self.send_artificial_signal);
@@ -2068,6 +2193,7 @@ impl TimerImpl {
         let clock = self.read_clock();
         self.overflow_point = self.overflow_period.map(|period| clock + period);
         self.event = Self::event_at(evt, clock + delivery);
+        self.retained_request_guard = guard;
         self.set_status(EventStatus::Scheduled);
         if kept_programming_checks() {
             self.armed_programming = self.overflow_point.map(|overflow_point| ArmedProgramming {
@@ -2103,7 +2229,10 @@ impl TimerImpl {
             .filter(|&time| time > first_stage.programmed_ns)
             .map(|time| time - first_stage.programmed_ns);
         let rcbs = clock.saturating_sub(first_stage.programmed_clock);
-        let margin = config.second_stage_margin(rcbs, elapsed_ns);
+        let margin = self.retained_request_guard.map_or_else(
+            || config.second_stage_margin(rcbs, elapsed_ns),
+            |guard| guard.final_margin,
+        );
         let remaining = clock_target.saturating_sub(clock);
         debug!(
             rcbs,
@@ -2233,7 +2362,7 @@ impl TimerImpl {
             .event
             .reschedule_if_spurious_wakeup(ctr, self.max_single_step_count())?;
         debug!("Spurious wakeup - rescheduling new timer event");
-        Some(self.request_event(request))
+        Some(self.request_event_with_guard(request, self.retained_request_guard))
     }
 
     /// What a notification found at `ctr`, before any step toward the target,
@@ -2912,11 +3041,12 @@ impl TimerImpl {
         let clock = self.read_clock();
         if clock < clock_target {
             let ticks = clock_target - clock;
-            return self.request_event(if offset == 0 {
+            let request = if offset == 0 {
                 TimerEventRequest::Precise(ticks)
             } else {
                 TimerEventRequest::PreciseInstruction(ticks, offset)
-            });
+            };
+            return self.request_event_with_guard(request, self.retained_request_guard);
         }
         if scheduled && target_reached(clock, clock_target) {
             return self.request_event(TimerEventRequest::Precise(1));
@@ -3003,18 +3133,20 @@ impl TimerImpl {
 
     /// Whether a stop that nothing continues must cancel the active event
     /// (see [`Timer::disregard_stop_before_period`]): for a precise event,
-    /// whether the guest's clock is within [`PmuConfig::keep_margin`] of its
-    /// target, which does not depend on the processor; otherwise, whether
-    /// the programming has passed its period.
+    /// whether the guest's clock is within the Tool request's immutable keep
+    /// margin of its target. The default is [`PmuConfig::keep_margin`]; the
+    /// retained-compute policy binds a larger point to the original request,
+    /// independently of its host-timed physical stage. Otherwise, whether the
+    /// programming has passed its period.
     fn past_keep_point(&self) -> Result<bool, Errno> {
         match self.event {
             ActiveEvent::Precise { clock_target, .. }
                 if self.initial_command == InitialCommand::Ordinary =>
             {
-                Ok(
-                    self.read_clock()
-                        >= clock_target.saturating_sub(get_pmu_config().keep_margin()),
-                )
+                let margin = self
+                    .retained_request_guard
+                    .map_or_else(|| get_pmu_config().keep_margin(), |guard| guard.keep_margin);
+                Ok(self.read_clock() >= clock_target.saturating_sub(margin))
             }
             _ => self.current_overflow(),
         }
@@ -6740,6 +6872,8 @@ mod tests {
                 unnotified_overflows: 0,
                 overflow_point: None,
                 event_margin: get_pmu_config().skid_margin(),
+                transport_policy: PreciseTransportPolicy::Default,
+                retained_request_guard: None,
                 first_stage: None,
                 halved: None,
                 #[cfg(target_arch = "x86_64")]
@@ -6926,6 +7060,179 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn retained_compute_guard_honors_stage_switches_and_fault_injection() {
+        use super::PreciseTransportPolicy;
+
+        let base = PmuConfig::from_family_model(0x1a, 0x11);
+        for halved in [false, true] {
+            for latency in [0, super::DEFAULT_SKID_LATENCY_BUDGET_NS] {
+                let config = base
+                    .clone()
+                    .with_halved_stages(halved)
+                    .with_skid_latency_budget_ns(latency);
+                let guard = PreciseTransportPolicy::RetainedCompute
+                    .request_guard(&config, 20_000_000, true)
+                    .unwrap();
+                assert_eq!(guard.final_margin, 20_000, "exact-alignment runway");
+                assert_eq!(guard.staged, latency != 0, "stage switch respected");
+                assert_eq!(
+                    guard.first_margin,
+                    if latency == 0 { 20_000 } else { 625_000 },
+                    "first notification leaves the declared runway"
+                );
+                assert_eq!(
+                    guard.keep_margin, 625_005,
+                    "stage and halving settings must not change the keep point"
+                );
+                assert_eq!(
+                    config.halves(20_000_000 - guard.first_margin, guard.first_margin),
+                    halved,
+                    "the transport policy does not override halving"
+                );
+                assert_eq!(
+                    PreciseTransportPolicy::Default.request_guard(&config, 20_000_000, true),
+                    None,
+                    "default transport is not opted in"
+                );
+                for margin in [0, 7, 2_000, 50_000] {
+                    assert_eq!(
+                        PreciseTransportPolicy::RetainedCompute.request_guard(
+                            &config.clone().with_skid_margin_override(margin),
+                            20_000_000,
+                            true,
+                        ),
+                        None,
+                        "explicit fault injection must win unchanged"
+                    );
+                }
+            }
+        }
+        for ticks in [1, 20_000, 40_005, 40_006, 320_000, u64::MAX] {
+            let guard = PreciseTransportPolicy::RetainedCompute
+                .request_guard(&base, ticks, true)
+                .unwrap();
+            if guard.staged {
+                assert!(guard.first_margin <= ticks / 2);
+                assert!(guard.first_margin >= guard.final_margin);
+            } else {
+                assert_eq!(guard.first_margin, guard.final_margin);
+            }
+        }
+        let initial = PreciseTransportPolicy::RetainedCompute
+            .request_guard(&base, 20_000_000, false)
+            .unwrap();
+        assert!(!initial.staged);
+        assert_eq!(initial.first_margin, 20_000);
+        assert_eq!(
+            initial.keep_margin, 625_005,
+            "initial hold changed the keep point"
+        );
+    }
+
+    /// Real perf programming, with the counting clock held fixed like a
+    /// stopped task. This checks request identity and keep-point retention;
+    /// the compute-region control separately drives a live notification.
+    #[test]
+    fn retained_compute_rearming_preserves_the_tool_request_and_keep_point() {
+        use super::*;
+
+        let _halving = HalvingForTest::set(false);
+        block_timer_signal();
+        let pid = Pid::from_raw(unsafe { libc::getpid() });
+        let tid = Pid::from_raw(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+        let mut timer = TimerImpl::new(pid, tid, false).expect("control requires a working PMU");
+        timer.clock.disable().unwrap();
+        timer.transport_policy = PreciseTransportPolicy::RetainedCompute;
+        let clock = timer.read_clock();
+        timer
+            .request_event(TimerEventRequest::PreciseInstruction(20_000_000, 3))
+            .unwrap();
+        timer.timer.disable().unwrap();
+        let event = timer.event;
+        let guard = timer.retained_request_guard.expect("opt-in guard selected");
+        assert_eq!(
+            event,
+            ActiveEvent::Precise {
+                clock_target: clock + 20_000_000,
+                offset: 3
+            }
+        );
+        assert_eq!(
+            timer.overflow_point,
+            Some(clock + 20_000_000 - guard.first_margin)
+        );
+
+        if let Some(stage) = timer.first_stage {
+            assert!(timer.rearm_second_stage(stage, clock, None).unwrap());
+            timer.timer.disable().unwrap();
+            assert_eq!(timer.event_margin, guard.final_margin);
+            assert_eq!(timer.retained_request_guard, Some(guard));
+            assert_eq!(timer.event, event, "staging moved the delivery point");
+        }
+        // Advance the real counting clock while notification delivery is
+        // disabled. The remaining request is now much shorter, so rebuilding
+        // its guard would change its keep point. Stand between the original
+        // first-stage point and the final stage's point to distinguish them.
+        timer.clock.enable().unwrap();
+        crate::perf::do_branches(19_500_000);
+        timer.clock.disable().unwrap();
+        let current = timer.read_clock();
+        let remaining = (clock + 20_000_000).checked_sub(current).unwrap();
+        assert!(remaining > guard.final_margin + SINGLESTEP_TIMEOUT_RCBS);
+        if guard.staged {
+            assert!(remaining < guard.first_margin);
+            assert!(
+                timer.past_keep_point().unwrap(),
+                "final-stage margin changed the original keep point"
+            );
+        }
+        assert!(timer.reschedule_spurious_wakeup(current).unwrap().is_ok());
+        timer.timer.disable().unwrap();
+        assert_eq!(
+            timer.retained_request_guard,
+            Some(guard),
+            "spurious rearm moved the keep point"
+        );
+        assert_eq!(
+            timer.event, event,
+            "spurious rearm moved the delivery point"
+        );
+
+        timer
+            .request_again(UndeliveredEvent {
+                clock_target: clock + 20_000_000,
+                offset: 3,
+                scheduled: true,
+            })
+            .unwrap();
+        timer.timer.disable().unwrap();
+        assert_eq!(
+            timer.retained_request_guard,
+            Some(guard),
+            "sigreturn rearm moved the keep point"
+        );
+        assert_eq!(
+            timer.event, event,
+            "sigreturn rearm moved the delivery point"
+        );
+        timer.request_event(TimerEventRequest::Precise(1)).unwrap();
+        timer.timer.disable().unwrap();
+        assert_eq!(
+            timer.event,
+            ActiveEvent::Precise {
+                clock_target: current + 1,
+                offset: 0
+            }
+        );
+        assert_eq!(
+            timer.retained_request_guard.unwrap().keep_margin,
+            guard.final_margin + SINGLESTEP_TIMEOUT_RCBS,
+            "new Tool request did not replace the keep point"
+        );
     }
 
     // A notification that finds the clock more than the programming's steps

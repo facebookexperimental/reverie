@@ -902,6 +902,12 @@ pub trait Tool: Send + Sync + Default {
     /// This is independent of the retained execution-boundary observer. It
     /// does not prove isolation, complete interception, or ownership of other
     /// tasks. The Tool must supply those policies before releasing a region.
+    /// Ptrace also selects an earlier precise-timer notification transport for
+    /// these tasks, retaining the requested branch target and instruction
+    /// offset. Its larger exact-alignment runway costs more stepping; a finite
+    /// runway cannot bound arbitrary host interrupt delay, and a notification
+    /// already at/past its target keeps the existing overshoot report/refusal.
+    /// Explicit skid-margin fault injection still controls notification placement.
     fn observes_compute_regions(_config: &<Self::GlobalState as GlobalTool>::Config) -> bool {
         false
     }

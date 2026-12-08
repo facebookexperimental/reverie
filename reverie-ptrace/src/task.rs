@@ -12253,6 +12253,9 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     async fn ordinary_start(&mut self, start: OrdinaryStart) -> Result<ExitStatus, reverie::Error> {
+        if self.observes_compute_regions() {
+            self.timer.use_retained_compute_transport();
+        }
         let child = match start {
             OrdinaryStart::Exec(child) => {
                 self.apply_compute_affinity()?;

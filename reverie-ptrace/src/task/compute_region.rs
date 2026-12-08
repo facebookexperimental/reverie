@@ -144,6 +144,7 @@ mod tests {
     use reverie::Error;
     use reverie::ExitStatus;
     use reverie::GlobalRPC;
+    use reverie::GlobalTool;
     use reverie::Guest;
     use reverie::Pid;
     use reverie::Subscription;
@@ -165,22 +166,34 @@ mod tests {
     #[derive(Default)]
     struct AlignedRegionTool;
 
+    #[derive(Default)]
+    struct AlignmentGlobal;
+
+    #[reverie::global_tool]
+    impl GlobalTool for AlignmentGlobal {
+        type Config = u64;
+        type Request = ();
+        type Response = ();
+
+        async fn receive_rpc(&self, _: Pid, _: ()) {}
+    }
+
     #[reverie::tool]
     impl Tool for AlignedRegionTool {
-        type GlobalState = ();
+        type GlobalState = AlignmentGlobal;
         type ThreadState = State;
 
-        fn subscriptions(_: &()) -> Subscription {
+        fn subscriptions(_: &u64) -> Subscription {
             let mut events = Subscription::all_syscalls();
             events.set_unknown_syscall_policy(UnknownSyscallPolicy::TrapToTool);
             events
         }
 
-        fn observes_compute_regions(_: &()) -> bool {
+        fn observes_compute_regions(_: &u64) -> bool {
             true
         }
 
-        fn observes_sigreturns(_: &()) -> bool {
+        fn observes_sigreturns(_: &u64) -> bool {
             true
         }
 
@@ -191,13 +204,14 @@ mod tests {
             assert!(!guest.thread_state().open, "Ready replaced an open region");
             guest.thread_state_mut().open = true;
             if guest.thread_state().target.is_none() {
-                let target = guest.read_clock()?.checked_add(1).unwrap();
+                let ticks = *guest.config();
+                let target = guest.read_clock()?.checked_add(ticks).unwrap();
                 guest.thread_state_mut().target = Some(target);
-                // This request uses an artificial notification before the
-                // first branch, then alignment must run that branch. Arming
-                // inside Ready avoids an earlier syscall transport consuming
-                // the notification before the region starts.
-                guest.set_timer_precise(TimerSchedule::Rcbs(1))?;
+                // Arming inside Ready avoids an earlier syscall transport
+                // consuming the notification before the region starts. One
+                // branch uses an artificial kick; the larger control drives
+                // actual PMU notifications and the conservative runway.
+                guest.set_timer_precise(TimerSchedule::Rcbs(ticks))?;
             }
             Ok(())
         }
@@ -254,24 +268,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn precise_alignment_stays_inside_the_released_compute_region() {
+    fn alignment_control(ticks: u64, branches: u64) {
         // This control requires a working branch counter; inability to create
         // one remains a test failure for the runner to classify, not a pass.
         crate::testing::run_tokio_test(async {
             let tracer = crate::spawn_fn_with_config::<AlignedRegionTool, _>(
-                || crate::testing::do_branches(1_000),
-                (),
+                move || crate::testing::do_branches(branches),
+                ticks,
                 false,
             )
             .await
             .expect("spawn compute-region precise-alignment control");
-            let (status, ()) =
+            let (status, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(600), tracer.wait())
                     .await
                     .expect("compute-region alignment control wall backstop")
                     .expect("compute-region alignment control failed");
             assert_eq!(status, ExitStatus::Exited(0));
         });
+    }
+
+    #[test]
+    fn precise_alignment_stays_inside_the_released_compute_region() {
+        alignment_control(1, 1_000);
+    }
+
+    #[test]
+    fn retained_compute_notifications_reach_the_original_precise_target() {
+        alignment_control(60_000, 80_000);
     }
 }

@@ -2325,8 +2325,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     // at its target, with any instruction offset, as a late delivery.
     (
         "reverie/src/pmu_config.rs",
-        80031,
-        "bcbe9c0182cec89f26761b4aaa261b1463335cc1179ccd5a83acab72316bdec6",
+        80343,
+        "6e6f69e0b0824abe71fa6d3e5b095b63ba26f86cf48696aafc96f3ac0c64e189",
     ),
     (
         "reverie/src/in_guest_rcb.rs",
@@ -2425,8 +2425,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     ),
     (
         "reverie/src/tool.rs",
-        93656,
-        "71f18bd68f53a86851f6ed8085d98e46374af94578418c749eb36a240e9bd3dd",
+        94134,
+        "c8c4254cd539074f1e5e2f362e01f72bf68d61364f0dfa1b35aa7f684a631dd2",
     ),
     (
         "reverie/src/execution_boundary.rs",
@@ -45020,6 +45020,16 @@ mod tests {
             93656,
             "71f18bd68f53a86851f6ed8085d98e46374af94578418c749eb36a240e9bd3dd",
         ),
+        (
+            "reverie/src/tool.rs",
+            94134,
+            "c8c4254cd539074f1e5e2f362e01f72bf68d61364f0dfa1b35aa7f684a631dd2",
+        ),
+        (
+            "reverie/src/pmu_config.rs",
+            80343,
+            "6e6f69e0b0824abe71fa6d3e5b095b63ba26f86cf48696aafc96f3ac0c64e189",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45185,6 +45195,14 @@ mod tests {
         (
             155,
             "c071f101ef7ae567203dce8dd4ceb4f13338d2885911e52c2676f0f541e0fd82",
+        ),
+        (
+            156,
+            "43bc1168bd2ef81e6579d9550e9c5ac912eda25ea46df41ffd7c1444410a3d2f",
+        ),
+        (
+            157,
+            "ecc99321a9075745dabc2ffe83f0a07bca07dba9b8715ecc5894788b513a1f5c",
         ),
     ];
 
@@ -47589,6 +47607,16 @@ mod tests {
                 "reverie/src/tool.rs",
                 92688,
                 "7db7ba4a913e892f2bdff60d9532a830556baef1bea4c1eee0c5cfce85f6221f",
+            ),
+            (
+                "reverie/src/tool.rs",
+                93656,
+                "71f18bd68f53a86851f6ed8085d98e46374af94578418c749eb36a240e9bd3dd",
+            ),
+            (
+                "reverie/src/pmu_config.rs",
+                80031,
+                "bcbe9c0182cec89f26761b4aaa261b1463335cc1179ccd5a83acab72316bdec6",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
