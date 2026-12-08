@@ -3242,6 +3242,58 @@ mod tests {
         );
     }
 
+    /// A path lookup that reaches procfs, which this provider does not
+    /// expose, answers EACCES with a typed refusal that tells it from an
+    /// EACCES Linux gives, so that a tool can name it (for example for a
+    /// mount's source); the next call carries no stale refusal.
+    #[test]
+    fn a_lookup_that_reaches_procfs_is_a_typed_refusal() {
+        let root = TestDir::new();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "/proc");
+        write_c_string(&mut memory, 0x300, ".");
+        let statx = |path: u64| {
+            SyscallRequest::new(
+                libc::SYS_statx as u64,
+                [
+                    libc::AT_FDCWD as u64,
+                    path,
+                    0,
+                    libc::STATX_TYPE as u64,
+                    0x1000,
+                    0,
+                ],
+            )
+        };
+        let open_path = SyscallRequest::new(
+            libc::SYS_openat as u64,
+            [
+                libc::AT_FDCWD as u64,
+                0x200,
+                (libc::O_PATH | libc::O_CLOEXEC) as u64,
+                0,
+                0,
+                0,
+            ],
+        );
+        let chdir = SyscallRequest::new(libc::SYS_chdir as u64, [0x200, 0, 0, 0, 0, 0]);
+        for request in [statx(0x200), open_path, chdir] {
+            assert_eq!(
+                executor.execute(&request, &memory),
+                negative_errno(libc::EACCES)
+            );
+            let refusal = executor
+                .take_unsupported_refusal()
+                .expect("a typed refusal");
+            assert_eq!(refusal.operation, reverie::UnsupportedOperation::Procfs);
+            assert_eq!(refusal.errno, reverie::Errno::EACCES);
+            assert_eq!(refusal.diagnostic, PROCFS_LOOKUP_REFUSAL);
+        }
+        assert_eq!(executor.execute(&statx(0x300), &memory), 0);
+        assert_eq!(executor.take_unsupported_refusal(), None);
+    }
+
     /// On a thread not marked as a task's own (`mark_task_thread`), such as
     /// the one that drives the run and runs its first process, unshare of a
     /// mount namespace is refused by name before anything changes; and in the

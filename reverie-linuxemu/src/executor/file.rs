@@ -870,13 +870,15 @@ enum PathObject {
 
 impl PathObject {
     /// The answer to a guest path call that reaches the object: none for an
-    /// ordinary one; `EACCES` for procfs (see [`ensure_not_procfs`]); and
-    /// `ENOENT` for the reserved directory, which the guest is to see as
-    /// absent: the call fails as a lookup of a name that does not exist.
+    /// ordinary one; `EACCES` for procfs (see [`ensure_not_procfs`]), with
+    /// the typed refusal that tells it from Linux's own
+    /// (`refuse_procfs_lookup`); and `ENOENT` for the reserved directory,
+    /// which the guest is to see as absent: the call fails as a lookup of a
+    /// name that does not exist.
     fn refusal(self) -> i64 {
         match self {
             PathObject::Ordinary => 0,
-            PathObject::Procfs => negative_errno(libc::EACCES),
+            PathObject::Procfs => refuse_procfs_lookup(),
             PathObject::ToolDirectory => negative_errno(libc::ENOENT),
         }
     }

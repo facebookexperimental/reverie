@@ -831,6 +831,42 @@ pub(super) fn mount_namespace_refusal(result: i64) -> Option<reverie::Unsupporte
         })
 }
 
+thread_local! {
+    /// Whether this thread's call answered a lookup that reached procfs with
+    /// EACCES (`refuse_procfs_lookup`), until the call's end takes it
+    /// (`procfs_lookup_refusal`).
+    static PROCFS_LOOKUP_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostic of this provider's refusal of a path lookup that reaches
+/// procfs (`refuse_procfs_lookup`).
+pub(crate) const PROCFS_LOOKUP_REFUSAL: &str = "KVM: a lookup that reaches procfs is refused \
+     with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs file \
+     system to identify, bind or mount from";
+
+/// The answer to a path lookup that reached procfs, which this provider does
+/// not expose (see `ensure_not_procfs`): EACCES, with the typed refusal the
+/// call's end records (`procfs_lookup_refusal`), so that a tool can tell it
+/// from an EACCES Linux gives.
+pub(super) fn refuse_procfs_lookup() -> i64 {
+    PROCFS_LOOKUP_REFUSED.with(|refused| refused.set(true));
+    negative_errno(libc::EACCES)
+}
+
+/// The typed refusal of a call whose lookup `refuse_procfs_lookup` refused,
+/// which this takes: only for a call that ended with that EACCES.
+pub(super) fn procfs_lookup_refusal(result: i64) -> Option<reverie::UnsupportedRefusal> {
+    (PROCFS_LOOKUP_REFUSED.with(|refused| refused.replace(false))
+        && result == negative_errno(libc::EACCES))
+    .then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Procfs,
+            reverie::Errno::EACCES,
+            PROCFS_LOOKUP_REFUSAL,
+        )
+    })
+}
+
 /// Diagnostic for this backend's refusal of a consuming receive from a Unix
 /// datagram or seqpacket socket into a buffer that is not all writable while
 /// a right it tracks is in flight (`refuse_unwritable_record_buffer`).

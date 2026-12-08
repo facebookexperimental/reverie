@@ -163,6 +163,15 @@ pub enum UnsupportedOperation {
     /// backend that refuses it changed no namespace, mount or root; the
     /// refusal's diagnostic names why.
     MountNamespace,
+    /// A path lookup that reaches procfs, on a backend that exposes no procfs
+    /// file system to the guest (it may synthesize some procfs files itself):
+    /// for example a lookup of `/proc` itself, or of a file under a procfs
+    /// the guest mounted. The backend answers it with the refusal's errno
+    /// (`EACCES`), where Linux would find the object, and opened nothing. A
+    /// tool that identifies the object, for example as a mount's source, can
+    /// name the refusal rather than hand the guest that errno as Linux's
+    /// answer.
+    Procfs,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,

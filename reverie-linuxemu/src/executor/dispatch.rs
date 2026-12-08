@@ -1166,8 +1166,9 @@ impl ElfExecutor {
         take_receive_refused_for_descriptors();
         // Forget a changed-root refusal no call's end took.
         let _ = changed_root_refusal(0);
-        // And a mount-namespace one.
+        // And a mount-namespace one, and a procfs lookup's.
         let _ = mount_namespace_refusal(0);
+        let _ = procfs_lookup_refusal(0);
         take_receive_refused_for_unwritable_buffer();
         take_run_failure();
         // The copies this call reaches stay its own until it returns, and
@@ -1355,6 +1356,7 @@ impl ElfExecutor {
                     .or_else(|| userfaultfd_refusal(request, result))
                     .or_else(|| changed_root_refusal(result))
                     .or_else(|| mount_namespace_refusal(result))
+                    .or_else(|| procfs_lookup_refusal(result))
                 {
                     self.unsupported_refusal = Some(refusal);
                 }
