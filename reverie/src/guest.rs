@@ -115,6 +115,28 @@ pub struct ControllerCaptureFact {
     pub procfs_inode: u64,
 }
 
+/// What a backend reports about a task whose next successful exec it can
+/// carry opaque Tool bytes into ([`Guest::exec_handoff_supported`],
+/// [`Guest::set_exec_handoff`]).
+///
+/// The backend reads every field from the live task when it answers. None of
+/// them is copied from the Tool's own records, so a Tool may compare them with
+/// those records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExecHandoffSite {
+    /// The task's thread ID as the kernel names it, read by the backend from
+    /// the live task (for example with a raw `gettid`).
+    pub physical_tid: Pid,
+}
+
+impl ExecHandoffSite {
+    /// The facts a backend read from the live task.
+    pub fn new(physical_tid: Pid) -> Self {
+        Self { physical_tid }
+    }
+}
+
 /// The logical kind of a guest memory region reported by
 /// [`Guest::detlog_memory_regions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1348,6 +1370,33 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         None
     }
 
+    /// Whether this backend can carry opaque bytes from the Tool into the
+    /// image that this task's next successful `execve` or `execveat` starts
+    /// ([`Guest::set_exec_handoff`]), and if so, what it read from the live
+    /// task for that purpose.
+    ///
+    /// `Some` holds only while the backend has an exec route armed for this
+    /// task that carries such bytes. `None`, the default, means it has none:
+    /// the Tool then handles the exec exactly as it would without this method.
+    /// The answer belongs to the current callback and can change between
+    /// callbacks.
+    fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+        None
+    }
+
+    /// Give the backend opaque bytes for the image that this task's next
+    /// successful exec starts, while [`Guest::exec_handoff_supported`] answers
+    /// `Some`.
+    ///
+    /// The backend carries the bytes unchanged into that image and only into
+    /// it. When the exec fails, it drops them, and a later exec carries none
+    /// unless the Tool sets them again. A second call before the exec replaces
+    /// the bytes. The default, for a backend without such a route, refuses
+    /// with `ENOSYS` and keeps nothing.
+    fn set_exec_handoff(&mut self, _bytes: Vec<u8>) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
     /// How many syscalls this guest has handed to the backend through
     /// [`Guest::inject`] and its variants so far, counting each attempt,
     /// refused or retried ones included; `None` when the backend does not
@@ -1703,6 +1752,14 @@ where
 
     fn controller_capture_fact(&self) -> Option<ControllerCaptureFact> {
         self.inner.controller_capture_fact()
+    }
+
+    fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+        self.inner.exec_handoff_supported()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        self.inner.set_exec_handoff(bytes)
     }
 
     fn ppid(&self) -> Option<Pid> {
@@ -2182,6 +2239,14 @@ where
 
     fn controller_capture_fact(&self) -> Option<ControllerCaptureFact> {
         self.inner.controller_capture_fact()
+    }
+
+    fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+        self.inner.exec_handoff_supported()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        self.inner.set_exec_handoff(bytes)
     }
 
     fn ppid(&self) -> Option<Pid> {
