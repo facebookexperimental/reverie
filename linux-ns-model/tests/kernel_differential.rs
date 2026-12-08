@@ -723,7 +723,10 @@ fn seed_from(rows: &[KRow]) -> (Model, NsId, CounterIds) {
                 nsec: 0,
             },
             locks: MountLocks::default(),
-            sb_owner: None,
+            // Every mount under the sandbox was made inside the child's
+            // user namespace (`unshare(CLONE_NEWUSER | CLONE_NEWNS)` first),
+            // so that namespace owns each superblock (`sb->s_user_ns`).
+            sb_owner: Some(user),
         });
     }
     model.seed_mounts(ns, &seeds, &mut ids).expect("seed");

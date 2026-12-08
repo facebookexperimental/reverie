@@ -332,15 +332,18 @@ fn umount_admission_table() {
             expect: Expect::Admit,
         },
         UmountCase {
-            name: "MNT_FORCE accepted off NFS",
-            cite: "umount2(2) MNT_FORCE (only for NFS mounts; accepted without effect elsewhere, verified)",
+            name: "MNT_FORCE on a superblock owned above the caller's user namespace",
+            cite: "can_umount (fs/namespace.c): MNT_FORCE needs ns_capable(sb->s_user_ns, \
+                   CAP_SYS_ADMIN), and this fixture's superblocks are owned outside the model's \
+                   tree (sb_owner None); the capable case, accepted without effect off NFS, is \
+                   container_sequences' superblock_capability_runs_from_the_superblocks_owner_up",
             flags: MNT_FORCE,
             cap: true,
             kernel: kid::SHARED,
             below: b"",
             is_root: true,
             final_symlink: false,
-            expect: Expect::Admit,
+            expect: Expect::Refuse(errno::EPERM, "superblock-not-capable"),
         },
         UmountCase {
             name: "unknown flag bit",
@@ -813,4 +816,84 @@ fn operations_on_a_detached_mount_are_einval() {
         )
         .expect("no divergence");
     assert_eq!(refused(decision), (errno::EINVAL, "not-in-namespace"));
+}
+
+/// A recursive bind fails `EPERM` only on a locked unbindable mount
+/// `copy_tree` (fs/namespace.c) reaches: it visits only the source mount's
+/// children whose mount point is at or below the source (`is_subdir`), and
+/// skips an unbindable mount with its whole subtree (`skip_mnt_tree`)
+/// unless it is also locked to its parent.
+#[test]
+fn rbind_eperm_is_raised_only_where_copy_tree_walks() {
+    let mount = |kernel: u64, parent: u64, at: &str, prop: Propagation, locked: bool| SeedMount {
+        kernel_mount_id: kernel,
+        parent_kernel_mount_id: Some(parent),
+        mountpoint_in_parent: at.as_bytes().to_vec(),
+        root: b"/".to_vec(),
+        mount_options: b"rw,relatime".to_vec(),
+        propagation: prop,
+        superblock: kernel,
+        fs: tmpfs_facts(),
+        created: Timespec {
+            sec: 1_800_000_000,
+            nsec: 0,
+        },
+        locks: MountLocks {
+            to_parent: locked,
+            ..MountLocks::default()
+        },
+        sb_owner: None,
+    };
+    let seeded = |with_reached: bool| {
+        let mut model = Model::new();
+        let mut ids = CounterIds::default();
+        let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+        let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+        let mut root = mount(10, 0, "", Propagation::Private, false);
+        root.parent_kernel_mount_id = None;
+        let mut seeds = vec![
+            root,
+            // The source mount, bound from its directory `a`.
+            mount(20, 10, "src", Propagation::Private, false),
+            // Below `a`: a plain child, and an unbindable one copy_tree skips
+            // with the locked unbindable mount under it.
+            mount(22, 20, "a/x", Propagation::Private, false),
+            mount(26, 20, "a/y", Propagation::Unbindable, false),
+            mount(27, 26, "u", Propagation::Unbindable, true),
+            // Outside `a`: never visited, nor what lies under it.
+            mount(24, 20, "b", Propagation::Private, false),
+            mount(25, 24, "u", Propagation::Unbindable, true),
+        ];
+        if with_reached {
+            // Under the plain child below `a`: reached.
+            seeds.push(mount(23, 22, "u", Propagation::Unbindable, true));
+        }
+        model.seed_mounts(ns, &seeds, &mut ids).expect("seed");
+        (model, ns)
+    };
+    let req = Request::Bind(BindRequest {
+        source: b"/src/a".to_vec(),
+        target: b"/dst".to_vec(),
+        flags: MS_BIND | MS_REC,
+    });
+    let facts = [
+        fact(20, b"a", FileType::Directory, false),
+        fact(10, b"dst", FileType::Directory, false),
+    ];
+    let (mut model, ns) = seeded(false);
+    let ctx = caller(&model, ns, true);
+    match model.admit(&ctx, &req, &facts).expect("no divergence") {
+        Decision::Admit(p) => p.abort(),
+        Decision::Refuse(r) => panic!(
+            "refused {} {}: no locked unbindable mount is on copy_tree's walk",
+            r.errno.code(),
+            r.reason.name()
+        ),
+    }
+    let (mut model, ns) = seeded(true);
+    let ctx = caller(&model, ns, true);
+    let Decision::Refuse(r) = model.admit(&ctx, &req, &facts).expect("no divergence") else {
+        panic!("admitted a copy that reaches a locked unbindable mount");
+    };
+    assert_eq!((r.errno, r.reason.name()), (errno::EPERM, "locked-mount"));
 }

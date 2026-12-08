@@ -19,7 +19,8 @@
 //!   the owning user namespace (`EPERM`); the target must be a mount
 //!   root (`EINVAL`; with `UMOUNT_NOFOLLOW` a final symlink is the
 //!   target itself, never one), of the caller's namespace (`EINVAL`),
-//!   and not locked to its parent (`EINVAL`);
+//!   and not locked to its parent (`EINVAL`); `MNT_FORCE` needs
+//!   `CAP_SYS_ADMIN` over the superblock's user namespace (`EPERM`);
 //! - then `do_umount`'s: `MNT_EXPIRE` on the caller's root mount or
 //!   with `MNT_DETACH` or `MNT_FORCE` is `EINVAL`, and otherwise valid
 //!   Linux the model does not cover (it needs the kernel's expiry
@@ -145,6 +146,19 @@ pub(crate) fn plan_umount(
     }
     if victim.locks.to_parent {
         return Ok(refuse(errno::EINVAL, RefuseReason::LockedMount));
+    }
+    // can_umount: MNT_FORCE needs CAP_SYS_ADMIN over the superblock's user
+    // namespace (the owner of the caller's mount namespace standing for its
+    // user namespace).
+    if req.flags & crate::request::MNT_FORCE != 0 {
+        let sb_owner = model.superblocks[&victim.sb].owner_user_ns;
+        let caller_user = model
+            .namespaces
+            .get(&caller.mount_ns)
+            .and_then(|n| n.owner_user_ns);
+        if !caller_user.is_some_and(|u| model.capable_over(sb_owner, u)) {
+            return Ok(refuse(errno::EPERM, RefuseReason::SuperblockNotCapable));
+        }
     }
     // do_umount: MNT_EXPIRE, then the caller's root mount, then a mount
     // without a parent.

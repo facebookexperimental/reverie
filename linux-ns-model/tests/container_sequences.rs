@@ -1177,3 +1177,100 @@ fn mountinfo_follows_the_readers_root() {
     // Rooted at a directory nothing is mounted under.
     assert_eq!(shown(at(id(1001), "self")), vec![]);
 }
+
+/// `ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)`, which a plain remount
+/// (`do_remount`) and `MNT_FORCE` (`can_umount`) need, holds when the
+/// caller's user namespace is the superblock's owner or an ancestor of it:
+/// `cap_capable` (security/commoncap.c) walks up from the owner. A caller in
+/// a user namespace below the owner is refused `EPERM`; a caller above an
+/// owner below it is not.
+#[test]
+fn superblock_capability_runs_from_the_superblocks_owner_up() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let child_user = model.add_namespace(NsKind::User, Some(user), Some(user), &mut ids);
+    let parent_ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let child_ns = model.add_namespace(NsKind::Mount, Some(parent_ns), Some(child_user), &mut ids);
+    // In each namespace: /up on a superblock the outer user namespace
+    // owns, /down on one the inner user namespace owns.
+    let seed = |model: &mut Model, ns: NsId, base: u64, ids: &mut CounterIds| {
+        let table = vec![
+            row(base, base - 1, "/", "/", base),
+            row(base + 1, base, "/up", "/", base + 1),
+            row(base + 2, base, "/down", "/", base + 2),
+        ];
+        model
+            .seed_from_kernel(
+                ns,
+                &table,
+                &mut |r: &KernelMount| KernelSeed {
+                    fs: tmpfs_facts(),
+                    root: None,
+                    locks: MountLocks::default(),
+                    sb_owner: Some(if r.mount_id == base + 2 {
+                        child_user
+                    } else {
+                        user
+                    }),
+                    created: Timespec {
+                        sec: 1_800_000_000,
+                        nsec: 0,
+                    },
+                },
+                ids,
+            )
+            .expect("seed");
+    };
+    seed(&mut model, parent_ns, 1000, &mut ids);
+    seed(&mut model, child_ns, 2000, &mut ids);
+    let decide = |model: &mut Model, ns: NsId, req: Request, kernel: u64| -> Result<(), String> {
+        let root = model.namespace_root(ns).unwrap();
+        let caller = ctx(model, 7, ns, at(root, ""), at(root, ""));
+        match model
+            .admit(&caller, &req, &[dir(kernel, "")])
+            .expect("no divergence")
+        {
+            Decision::Admit(p) => {
+                p.abort();
+                Ok(())
+            }
+            Decision::Refuse(r) => Err(format!("{} {}", r.errno.code(), r.reason.name())),
+        }
+    };
+    let remount = |target: &str| {
+        Request::Mount(MountRequest {
+            source: None,
+            target: target.as_bytes().to_vec(),
+            fs_type: None,
+            flags: MS_REMOUNT,
+            data: None,
+        })
+    };
+    let force = |target: &str| {
+        Request::Umount(UmountRequest {
+            target: target.as_bytes().to_vec(),
+            flags: MNT_FORCE,
+        })
+    };
+    let not_capable = Err("1 superblock-not-capable".to_owned());
+    // From the outer namespace: capable over both owners.
+    assert_eq!(decide(&mut model, parent_ns, remount("/up"), 1001), Ok(()));
+    assert_eq!(
+        decide(&mut model, parent_ns, remount("/down"), 1002),
+        Ok(())
+    );
+    assert_eq!(decide(&mut model, parent_ns, force("/up"), 1001), Ok(()));
+    assert_eq!(decide(&mut model, parent_ns, force("/down"), 1002), Ok(()));
+    // From the inner namespace: only over its own superblock.
+    assert_eq!(
+        decide(&mut model, child_ns, remount("/up"), 2001),
+        not_capable
+    );
+    assert_eq!(decide(&mut model, child_ns, remount("/down"), 2002), Ok(()));
+    assert_eq!(
+        decide(&mut model, child_ns, force("/up"), 2001),
+        not_capable
+    );
+    assert_eq!(decide(&mut model, child_ns, force("/down"), 2002), Ok(()));
+}
