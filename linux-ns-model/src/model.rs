@@ -896,6 +896,59 @@ impl Model {
         Ok(detached)
     }
 
+    /// Apply removals made outside the model's transitions while a call was
+    /// performed (between the consumer's reading before it and the reading
+    /// back after it), the way [`Model::detach_vanished`] applies them
+    /// between calls: each of `roots`, with its subtree, is detached, as
+    /// `detach_mounts` detaches it everywhere. `observed` is the reading
+    /// back, which also holds the call's own effects, so it is not checked
+    /// as a whole here (the call's commit checks it next); each detached
+    /// mount must be a visible mount of `ns` bound to a kernel ID the
+    /// reading lacks. Anything else is a [`Divergence`] and leaves the model
+    /// unchanged. Returns the detached mounts, roots first.
+    pub fn detach_vanished_during_call(
+        &mut self,
+        ns: NsId,
+        roots: &[MountId],
+        observed: &[KernelMount],
+    ) -> Result<Vec<MountId>, Divergence> {
+        let listed: BTreeMap<u64, ()> = observed.iter().map(|k| (k.mount_id, ())).collect();
+        let mut detached: Vec<MountId> = Vec::new();
+        for root in roots {
+            for id in crate::propagation::subtree_preorder(self, *root) {
+                let m = &self.mounts[&id];
+                if m.ns != ns || m.state != MountState::Visible {
+                    return Err(Divergence {
+                        detail: format!(
+                            "a mount detached during the call is not a visible mount of the \
+                             namespace (kernel {:?})",
+                            m.kernel_id
+                        ),
+                    });
+                }
+                match m.kernel_id {
+                    Some(k) if !listed.contains_key(&k) => {}
+                    _ => {
+                        return Err(Divergence {
+                            detail: format!(
+                                "a mount below one detached during the call is still listed or \
+                                 was never read (kernel {:?})",
+                                m.kernel_id
+                            ),
+                        });
+                    }
+                }
+                if !detached.contains(&id) {
+                    detached.push(id);
+                }
+            }
+        }
+        for id in &detached {
+            self.mounts.get_mut(id).expect("visible mount").state = MountState::Detached;
+        }
+        Ok(detached)
+    }
+
     /// Bind a kernel ID to a model mount that has none.
     pub(crate) fn bind_kernel(&mut self, mount: MountId, kernel_id: u64) {
         let m = self.mounts.get_mut(&mount).expect("bound mount exists");
