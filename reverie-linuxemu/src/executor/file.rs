@@ -2443,11 +2443,24 @@ pub(super) fn host_dirfd_and_path(
 
 // TODO-HUMAN-REVIEW(PR-136): Review descriptor object-identity cleanup.
 pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
-    let transaction = state.signal_transaction.clone();
-    let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     // Linux consumes the low unsigned-int descriptor word from the syscall
     // register. The guest table uses c_int keys, so preserve those exact bits.
-    let fd = raw_fd as libc::c_int;
+    match take_descriptor(state, raw_fd as libc::c_int) {
+        Some(retired) => {
+            state.file_retirement.retire(retired);
+            0
+        }
+        None => negative_errno(libc::EBADF),
+    }
+}
+
+/// Closes `fd` in the guest's table and every side table, and returns the
+/// file whose release the close owes (none for a standard descriptor that
+/// has none), for the caller to retire once it holds no guard. `None` when
+/// `fd` is not open.
+fn take_descriptor(state: &mut LoadedStaticElf, fd: libc::c_int) -> Option<Option<std::fs::File>> {
+    let transaction = state.signal_transaction.clone();
+    let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(retired) = state.remove_file(fd) {
         // A removed guest stdio slot must not revive the supervisor stream.
         if (0..=2).contains(&fd) {
@@ -2461,9 +2474,7 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
         set_output_alias(state, fd, None);
-        drop(_transaction);
-        state.file_retirement.retire([retired]);
-        return 0;
+        return Some(Some(retired));
     }
     if is_open_standard(state, fd) {
         let retired = if fd == libc::STDIN_FILENO {
@@ -2477,11 +2488,9 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
         set_output_alias(state, fd, None);
-        drop(_transaction);
-        state.file_retirement.retire(retired);
-        return 0;
+        return Some(retired);
     }
-    negative_errno(libc::EBADF)
+    None
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -2548,11 +2557,22 @@ pub(super) fn close_range(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
         return 0;
     }
 
+    // Linux closes the range upwards (`__range_close`, fs/file.c), but each
+    // close queues its file's final fput as task work, which runs last in,
+    // first out when the call returns (fs/file_table.c `fput`,
+    // kernel/task_work.c `task_work_run`): the highest descriptor's file is
+    // released first and the lowest's last. A reader sees the order, as in
+    // the order an epoll lists pipes whose write ends the call closed. So
+    // take the descriptors upwards through the single-fd close path, which
+    // keeps every side table consistent, and release their files downwards.
+    targets.sort_unstable();
+    targets.dedup();
+    let mut released = Vec::with_capacity(targets.len());
     for fd in targets {
-        // Reuse the single-fd close path so every descriptor side table stays
-        // consistent. Each fd is known open here, so close never returns EBADF.
-        close(state, u64::from(fd as u32));
+        // Each fd is known open here, so it is always taken.
+        released.extend(take_descriptor(state, fd).flatten());
     }
+    state.file_retirement.retire(released.into_iter().rev());
     0
 }
 

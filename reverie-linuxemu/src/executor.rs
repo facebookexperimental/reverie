@@ -24874,6 +24874,88 @@ mod tests {
         }
     }
 
+    /// The closes of one call release their files highest descriptor first
+    /// and standard input last, in the task's own copies and in the
+    /// published table, as Linux runs the closes' final fputs as task work,
+    /// last in, first out (`close_range` in file.rs): a close_range from 0,
+    /// and an exec's close-on-exec descriptors including standard input.
+    #[test]
+    fn one_calls_closes_release_the_highest_descriptor_first() {
+        for exec in [false, true] {
+            let mut f = FdinfoFixture::new(false);
+            let flags = if exec {
+                libc::O_RDWR | libc::O_CLOEXEC
+            } else {
+                libc::O_RDWR
+            };
+            let opened: Vec<i32> = ["a", "b", "c"]
+                .into_iter()
+                .map(|name| f.open(name, flags) as i32)
+                .collect();
+            assert!(
+                opened[0] >= 3 && opened.windows(2).all(|pair| pair[0] < pair[1]),
+                "{opened:?}"
+            );
+            if exec {
+                assert_eq!(
+                    f.call(
+                        libc::SYS_fcntl,
+                        [0, libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0]
+                    ),
+                    0
+                );
+            }
+            // The host descriptors of each kind of copy, in the order their
+            // releases must come.
+            let local: Vec<i32> = opened
+                .iter()
+                .rev()
+                .map(|fd| f.executor.state.files[fd].as_raw_fd())
+                .chain(f.executor.state.stdin.as_ref().map(|file| file.as_raw_fd()))
+                .collect();
+            let shared: Vec<i32> = {
+                let table = f.executor.file_table.lock().unwrap();
+                opened
+                    .iter()
+                    .rev()
+                    .map(|fd| table.files[fd].as_raw_fd())
+                    .chain(table.stdin.as_ref().map(|file| file.as_raw_fd()))
+                    .collect()
+            };
+            assert_eq!(local.len(), 4, "exec={exec}: no private stdin");
+            let observed = observe_unlocked_retirement(&f.executor);
+            if exec {
+                f.executor
+                    .replace_after_exec(test_state(&f.root.0))
+                    .unwrap();
+            } else {
+                let last = *opened.last().unwrap() as u64;
+                assert_eq!(f.call(libc::SYS_close_range, [0, last, 0, 0, 0, 0]), 0);
+            }
+            f.executor.state.file_retirement.set_probe(None);
+            // Each of these host descriptors was open until the call, so its
+            // first appearance is its own release.
+            let retired = observed_retired_fds(&observed);
+            for copies in [&local, &shared] {
+                let positions: Vec<usize> = copies
+                    .iter()
+                    .map(|fd| {
+                        retired
+                            .iter()
+                            .position(|released| released == fd)
+                            .unwrap_or_else(|| {
+                                panic!("exec={exec}: {fd} was not released: {retired:?}")
+                            })
+                    })
+                    .collect();
+                assert!(
+                    positions.windows(2).all(|pair| pair[0] < pair[1]),
+                    "exec={exec}: released {retired:?}, but {copies:?} must go in this order"
+                );
+            }
+        }
+    }
+
     #[test]
     fn descriptor_retirement_install_error_releases_both_guards() {
         let mut f = FdinfoFixture::new(false);

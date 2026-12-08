@@ -71,8 +71,12 @@ pub struct ProcTransfer {
 }
 
 impl FileTableState {
+    /// Releases the entries one publication retired: those one guest call
+    /// closed or replaced, such as a close_range's or an exec's close-on-exec
+    /// descriptors. Highest descriptor first and standard input last, the
+    /// order Linux releases one call's closes in (`close_range` in file.rs).
     fn retire(self, retirement: &crate::elf::FileRetirement) {
-        retirement.retire(self.stdin.into_iter().chain(self.files.into_values()));
+        retirement.retire(self.files.into_values().rev().chain(self.stdin));
     }
 
     /// The shared open description published for `fd`, if one was derived.
