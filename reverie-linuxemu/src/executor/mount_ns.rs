@@ -8,7 +8,8 @@
 
 //! Mount namespaces: `unshare(CLONE_NEWNS)`, `mount`, `umount2`,
 //! `pivot_root`, `listmount` and `statmount`, performed by the kernel for the
-//! calling task.
+//! calling task; and the IPC and cgroup namespaces of `unshare`, carried the
+//! same way (`HOST_THREAD_NAMESPACES`).
 //!
 //! Every guest task's calls run on a host thread of its own, and Linux keeps
 //! a mount namespace per task (`nsproxy`), not per process: `unshare` with
@@ -60,8 +61,12 @@
 //! (`follow_pivots`).
 //!
 //! Not carried yet, each refused before it changes anything (ENOSYS, which
-//! the caller names): `setns`, any other namespace flag of `unshare`, and
-//! `pivot_root` by a task with a changed root.
+//! the caller names): `setns`, the PID and network flags of `unshare`, the
+//! namespace flags of `clone` and `clone3`, and `pivot_root` by a task with
+//! a changed root. A PID namespace is not a host thread's to carry: this
+//! provider's pids are its own, run-wide, so a PID namespace is a
+//! translation of them at every place a pid crosses into the guest, with the
+//! semantics from the composition's model.
 
 use super::*;
 
@@ -80,7 +85,7 @@ const STATMOUNT_MAX_BUFFER: usize = 1 << 20;
 
 /// Diagnostics of this provider's mount-namespace refusals
 /// (`refuse_mount_namespace`).
-pub(crate) const FIRST_PROCESS_UNSHARE_REFUSAL: &str = "KVM: unshare(CLONE_NEWNS) on a thread \
+pub(crate) const FIRST_PROCESS_UNSHARE_REFUSAL: &str = "KVM: unshare of a namespace on a thread \
      the supervisor also uses (the run's first process runs on the thread that drives the run) \
      is refused: the namespace would be the supervisor's too; a process it starts can unshare";
 pub(crate) const NO_HOST_PROCFS_REFUSAL: &str =
@@ -152,19 +157,32 @@ pub(super) fn in_task_mount_namespace() -> bool {
     }
 }
 
-/// `unshare(flags)` for the flags this provider carries: `CLONE_NEWNS`
-/// (with the `CLONE_FS` it implies) moves the task to a new mount namespace;
+/// The namespace kinds this provider carries as the namespaces of the task's
+/// own host thread, each kept per task by Linux (`nsproxy`): mount, System V
+/// IPC (with POSIX message queues) and cgroup namespaces. An IPC object the
+/// task makes, and the root of a cgroup2 mount it makes, are then the host
+/// thread's namespace's, as Linux's are the task's.
+const HOST_THREAD_NAMESPACES: libc::c_int =
+    libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP;
+
+/// `unshare(flags)` for the flags this provider carries
+/// ([`HOST_THREAD_NAMESPACES`]), all in one host call: `CLONE_NEWNS` (with
+/// the `CLONE_FS` it implies) moves the task to a new mount namespace and
+/// its working-directory and root handles to their copies; `CLONE_NEWIPC`
+/// and `CLONE_NEWCGROUP` move it to a new IPC or cgroup namespace;
 /// `CLONE_FS` alone changes nothing, since every task here already has its
 /// own working directory and root. Any other flag is not carried: ENOSYS,
-/// before anything changes.
+/// before anything changes (`CLONE_NEWUTS` never reaches here from Detcore,
+/// which keeps the UTS namespace itself).
 // AUTONOMOUS-BOT-IMPLEMENTED
-// TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task mount namespaces on KVM.
+// TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task namespaces on KVM.
 pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     let flags = args[0] as libc::c_int;
-    if flags & !(libc::CLONE_NEWNS | libc::CLONE_FS) != 0 {
+    if flags & !(HOST_THREAD_NAMESPACES | libc::CLONE_FS) != 0 {
         return negative_errno(libc::ENOSYS);
     }
-    if flags & libc::CLONE_NEWNS == 0 {
+    let namespaces = flags & HOST_THREAD_NAMESPACES;
+    if namespaces == 0 {
         return 0;
     }
     // The run's first process runs on the thread that drives the run (the
@@ -176,22 +194,32 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     if !is_task_thread() {
         return refuse_mount_namespace(FIRST_PROCESS_UNSHARE_REFUSAL);
     }
-    if host_procfs().is_none() {
+    let new_mounts = namespaces & libc::CLONE_NEWNS != 0;
+    if new_mounts && host_procfs().is_none() {
         return refuse_mount_namespace(NO_HOST_PROCFS_REFUSAL);
     }
     // The paths of the task's working directory and root, which the new
     // namespace's copies of their mounts take over (`copy_mnt_ns`).
-    let cwd = canonical_fd_path(state.fs_context.cwd_fd.as_raw_fd()).ok();
-    let root = match guest_root_fd(state) {
-        Some(root_fd) => match canonical_fd_path(root_fd) {
-            Ok(path) => Some(path),
-            Err(error) => return error,
-        },
-        None => None,
+    let (cwd, root) = if new_mounts {
+        let cwd = canonical_fd_path(state.fs_context.cwd_fd.as_raw_fd()).ok();
+        let root = match guest_root_fd(state) {
+            Some(root_fd) => match canonical_fd_path(root_fd) {
+                Ok(path) => Some(path),
+                Err(error) => return error,
+            },
+            None => None,
+        };
+        (cwd, root)
+    } else {
+        (None, None)
     };
+    // Every kind in one call, as Linux applies one unshare's bits together.
     // SAFETY: unshare takes no pointers; it changes only this thread.
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+    if unsafe { libc::unshare(namespaces) } != 0 {
         return io_error(std::io::Error::last_os_error());
+    }
+    if !new_mounts {
+        return 0;
     }
     let reopen = |path: &std::path::Path| -> Option<std::fs::File> {
         let path = CString::new(path.as_os_str().as_bytes()).ok()?;

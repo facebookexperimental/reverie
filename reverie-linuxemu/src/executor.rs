@@ -3198,6 +3198,50 @@ mod tests {
         remove_pivoted_directory(dir, &held, &parent);
     }
 
+    /// A task's IPC and cgroup namespaces are its host thread's, as Linux
+    /// keeps them per task: after the task's unshare of both, its thread's
+    /// `ns/ipc` and `ns/cgroup` links name new namespaces while the process's
+    /// first thread keeps its own. Runs as root in a user and mount namespace
+    /// of its own.
+    #[test]
+    fn ipc_and_cgroup_namespaces_are_the_task_threads() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "ipc_and_cgroup_namespaces_are_the_task_threads",
+        ) {
+            return;
+        }
+        super::mount_ns::mark_task_thread();
+        let link =
+            |task: &str, kind: &str| std::fs::read_link(format!("/proc/{task}/ns/{kind}")).unwrap();
+        let before = (link("thread-self", "ipc"), link("thread-self", "cgroup"));
+        let dir = TestDir::new();
+        let mut state = test_state(&dir.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let flags = (libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP) as u64;
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_unshare,
+                [flags, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_ne!(link("thread-self", "ipc"), before.0);
+        assert_ne!(link("thread-self", "cgroup"), before.1);
+        assert_eq!(
+            link("self", "ipc"),
+            before.0,
+            "the process's first thread moved"
+        );
+        assert_eq!(
+            link("self", "cgroup"),
+            before.1,
+            "the process's first thread moved"
+        );
+    }
+
     /// On a thread not marked as a task's own (`mark_task_thread`), such as
     /// the one that drives the run and runs its first process, unshare of a
     /// mount namespace is refused by name before anything changes; and in the
@@ -3217,6 +3261,20 @@ mod tests {
                 SyscallRequest::new(
                     libc::SYS_unshare as u64,
                     [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0],
+                ),
+                super::mount_ns::FIRST_PROCESS_UNSHARE_REFUSAL,
+            ),
+            (
+                SyscallRequest::new(
+                    libc::SYS_unshare as u64,
+                    [
+                        (libc::CLONE_NEWIPC | libc::CLONE_NEWCGROUP) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
                 ),
                 super::mount_ns::FIRST_PROCESS_UNSHARE_REFUSAL,
             ),
