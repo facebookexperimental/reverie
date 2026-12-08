@@ -550,8 +550,14 @@ pub enum Error {
     #[error("KVM host metadata timestamps require a Tool that owns every guest thread")]
     HostMetadataTimestampsRequireToolThreads,
 
-    /// Replacing the process image from a guest thread is not implemented.
-    #[error("KVM guest threads cannot replace the process image")]
+    /// An exec by a thread other than its process's first thread (a guest
+    /// worker thread), refused by name before the image changes. Linux
+    /// performs it: the exec kills every other thread, the leader included,
+    /// and the thread that execs takes over the process's pid (fs/exec.c
+    /// `de_thread`); this backend does not implement that hand-over.
+    #[error(
+        "unsupported KVM exec: a thread other than its process's first thread cannot replace the process image"
+    )]
     GuestThreadExecUnsupported,
 
     /// A Tool's timer-event callback (`Tool::handle_timer_event`) injected a
@@ -674,8 +680,9 @@ impl Error {
     /// ends this way as a refusal under its fail-closed policy, not as a
     /// failure of its own. The refusals are [`Self::PotentiallyBlockingZeroRead`],
     /// [`Self::BlockingInotifyRead`], [`Self::LateReceiveFault`],
-    /// [`Self::UnseenRightDiscard`], [`Self::UnsupportedSharedFile`] and
-    /// [`Self::ExecDuringSignalAcknowledgment`]; every other variant is a
+    /// [`Self::UnseenRightDiscard`], [`Self::UnsupportedSharedFile`],
+    /// [`Self::ExecDuringSignalAcknowledgment`] and
+    /// [`Self::GuestThreadExecUnsupported`]; every other variant is a
     /// failure,
     /// [`Self::SharedFileCapability`] among them, since it also reports the
     /// backend's internal guards.
@@ -688,6 +695,7 @@ impl Error {
                 | Self::UnseenRightDiscard
                 | Self::UnsupportedSharedFile { .. }
                 | Self::ExecDuringSignalAcknowledgment { .. }
+                | Self::GuestThreadExecUnsupported
         )
     }
 }

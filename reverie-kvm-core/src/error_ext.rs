@@ -300,6 +300,7 @@ mod tests {
                 reason: "hugetlbfs file views need huge page placement, length and reservation",
             },
             Error::ExecDuringSignalAcknowledgment { tid: 7 },
+            Error::GuestThreadExecUnsupported,
         ] {
             assert!(refusal.is_named_refusal(), "{refusal}");
             let refusal = wrapped(refusal);
