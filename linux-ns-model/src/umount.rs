@@ -106,11 +106,23 @@ pub(crate) fn plan_umount(
         return Ok(refuse(errno::EPERM, RefuseReason::NotCapable));
     }
     let fact = &facts[0];
-    let Some(victim_id) = model.mount_by_kernel(fact.kernel_mount_id) else {
+    let Some(identified) = model.mount_by_kernel(fact.kernel_mount_id) else {
         return Err(divergence(format!(
             "target fact names unknown kernel mount id {}",
             fact.kernel_mount_id
         )));
+    };
+    // `ksys_umount` looks its path up with LOOKUP_MOUNTPOINT, so
+    // `handle_lookup_down` steps onto the topmost mount stacked at the final
+    // position (fs/namei.c `path_lookupat`). A walk that ends in "." or at
+    // the caller's root crosses no mount by itself, so the identified mount
+    // can carry mounts stacked on its root: after `pivot_root(".", ".")`
+    // the old root, which `umount2(".", MNT_DETACH)` detaches
+    // (pivot_root(2)).
+    let victim_id = if fact.is_mount_root && fact.below_mount_root.is_empty() {
+        topmost_stacked(model, identified)
+    } else {
+        identified
     };
     let victim = &model.mounts[&victim_id];
     if req.flags & UMOUNT_NOFOLLOW != 0 && fact.final_is_symlink {
@@ -236,4 +248,18 @@ pub(crate) fn apply_umount(model: &mut Model, plan: &UmountPlan) {
             }
         }
     }
+}
+
+/// The topmost mount stacked on the root of `mount` (each mounted on the
+/// root of the one below it), or `mount` itself when none is.
+fn topmost_stacked(model: &Model, mut mount: MountId) -> MountId {
+    while let Some(above) = model
+        .children(mount)
+        .into_iter()
+        .rev()
+        .find(|c| model.mounts[c].mountpoint_in_parent.is_empty())
+    {
+        mount = above;
+    }
+    mount
 }
