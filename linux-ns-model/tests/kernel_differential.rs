@@ -394,6 +394,21 @@ fn script() -> Vec<Step> {
             OpWant::Admit,
         ),
         op_umount("umount-through-a-slave-chain", "/sc1/x", 0, OpWant::Admit),
+        // A move under a shared destination (`attach_recursive_mnt` with a
+        // mount that has a parent): /ms1 is shared, /ms2 its peer, /ms3 its
+        // slave; /msrc is a private tmpfs with a private tmpfs on /msrc/sub.
+        // Moved to /ms1/d, every mount of the tree gets a new peer group
+        // (`invent_group_ids`), and copies of the tree propagate: peers at
+        // /ms2/d, slaves at /ms3/d. A lazy unmount of /ms1/d takes them all.
+        Step::Seed("setup-move-shared"),
+        op_mount(
+            "move-under-shared",
+            "/msrc",
+            "/ms1/d",
+            MS_MOVE,
+            OpWant::Admit,
+        ),
+        op_umount("detach-moved-shared", "/ms1/d", MNT_DETACH, OpWant::Admit),
         // Keyed superblocks: mqueue has one per IPC namespace (made with
         // the namespace, `mq_init_ns`), cgroup2 one for the whole host
         // (`fc->global`). Every mount of either shares it, yet shows the
@@ -727,6 +742,20 @@ mod child {
                                     mount("", &p(to), None, MS_SHARED).unwrap();
                                 }
                             }
+                        }
+                        "setup-move-shared" => {
+                            for d in ["/ms1", "/ms2", "/ms3", "/msrc"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/ms1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/ms1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/ms1/d")).unwrap();
+                            mount(&p("/ms1"), &p("/ms2"), None, MS_BIND).unwrap();
+                            mount(&p("/ms1"), &p("/ms3"), None, MS_BIND).unwrap();
+                            mount("", &p("/ms3"), None, MS_SLAVE).unwrap();
+                            mount("tmpfs", &p("/msrc"), Some("tmpfs"), 0).unwrap();
+                            std::fs::create_dir_all(p("/msrc/sub")).unwrap();
+                            mount("tmpfs", &p("/msrc/sub"), Some("tmpfs"), 0).unwrap();
                         }
                         "setup-tuck" => {
                             for d in ["/t1", "/tsrc"] {
