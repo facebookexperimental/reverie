@@ -3864,8 +3864,28 @@ fn report_pre_exec_capability_error(message: &'static [u8]) -> Errno {
 /// every parent outside it as 0 and cannot make the check; for it the signal
 /// alone applies.
 ///
+/// Returns the signal the child had before, for the disarm to put back: a
+/// caller's own `pre_exec` callbacks run before Reverie's, and one of them
+/// may have set it.
+///
 /// Async-signal-safe: system calls only, no allocation and no locks.
-fn arm_launch_parent_death(tracer: libc::pid_t) -> Result<(), Errno> {
+fn arm_launch_parent_death(tracer: libc::pid_t) -> Result<libc::c_int, Errno> {
+    let mut prior: libc::c_int = 0;
+    // SAFETY: prctl writes one int through the pointer it is given.
+    let read = unsafe {
+        libc::prctl(
+            libc::PR_GET_PDEATHSIG,
+            &mut prior as *mut libc::c_int,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if read != 0 {
+        return Err(report_pre_exec_capability_error(
+            b"ERROR: Reverie could not read the launch's parent-death signal with prctl(PR_GET_PDEATHSIG)\n",
+        ));
+    }
     // SAFETY: prctl takes integer arguments only.
     let armed = unsafe {
         libc::prctl(
@@ -3898,30 +3918,33 @@ fn arm_launch_parent_death(tracer: libc::pid_t) -> Result<(), Errno> {
             libc::_exit(1);
         }
     }
-    Ok(())
+    Ok(prior)
 }
 
-/// Clears [`arm_launch_parent_death`]'s signal once the tracer has resumed
-/// the child from its launch stop, so the program it executes does not
-/// inherit it: Linux clears the setting at `execve` only for a program that
-/// gains privileges. From that stop on, `PTRACE_O_EXITKILL`, which the
-/// tracer set there before resuming it, ends the child if the tracer exits.
+/// Puts back the parent-death signal [`arm_launch_parent_death`] found,
+/// `prior`, once the tracer has resumed the child from its launch stop: 0,
+/// unless the caller's own `pre_exec` set one. The program the child executes
+/// then runs with what it would have without Reverie, since Linux clears the
+/// setting at `execve` only for a program that gains privileges; the launch's
+/// SIGKILL would otherwise reach every guest. `PTRACE_O_EXITKILL`, which the
+/// tracer sets at the launch stop before it resumes the child from it, ends
+/// the child if the tracer exits after that.
 ///
 /// Async-signal-safe: one system call.
-fn disarm_launch_parent_death() -> Result<(), Errno> {
+fn disarm_launch_parent_death(prior: libc::c_int) -> Result<(), Errno> {
     // SAFETY: prctl takes integer arguments only.
-    let disarmed = unsafe {
+    let restored = unsafe {
         libc::prctl(
             libc::PR_SET_PDEATHSIG,
-            0 as libc::c_ulong,
+            prior as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
         )
     };
-    if disarmed != 0 {
+    if restored != 0 {
         return Err(report_pre_exec_capability_error(
-            b"ERROR: Reverie could not clear the launch's parent-death signal with prctl(PR_SET_PDEATHSIG)\n",
+            b"ERROR: Reverie could not restore the launch's parent-death signal with prctl(PR_SET_PDEATHSIG)\n",
         ));
     }
     Ok(())
@@ -3935,7 +3958,7 @@ fn init_tracee(intercept_rdtsc: bool, tracer: libc::pid_t) -> Result<(), Errno> 
     // Allocating between a fork() and execve() can cause deadlocks in glibc
     // when using jemalloc.
 
-    arm_launch_parent_death(tracer)?;
+    let prior_death_signal = arm_launch_parent_death(tracer)?;
 
     // hardcoded because `libc` does not export this.
     const ADDR_NO_RANDOMIZE: u64 = 0x0004_0000;
@@ -3994,7 +4017,7 @@ fn init_tracee(intercept_rdtsc: bool, tracer: libc::pid_t) -> Result<(), Errno> 
     }
 
     safeptrace::traceme_and_stop()?;
-    disarm_launch_parent_death()?;
+    disarm_launch_parent_death(prior_death_signal)?;
 
     unsafe {
         signal::sigaction(
