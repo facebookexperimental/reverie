@@ -210,6 +210,7 @@ fn apply(
             crate::umount::apply_umount(model, p);
             Applied {
                 removed: p.victims.clone(),
+                changed: p.reparents.iter().map(|(over, _, _)| *over).collect(),
                 ..Applied::default()
             }
         }
@@ -340,7 +341,9 @@ fn apply_new_fs(
         sets.push((c.parent, c.rel.clone(), Some(c.kind)));
     }
     let mut created = Vec::new();
+    let mut changed = Vec::new();
     for (parent, at, kind) in sets {
+        let tucked = model.attached_at(parent, &at);
         let id = MountId(ids.next_id(IdKind::Mount));
         let propagation = match (group, kind) {
             (None, _) => Propagation::Private,
@@ -377,9 +380,14 @@ fn apply_new_fs(
             },
         );
         created.push(id);
+        if let Some(q) = tucked {
+            tuck(model, q, id, kind.is_none());
+            changed.push(q);
+        }
     }
     Applied {
         created,
+        changed,
         ..Applied::default()
     }
 }
@@ -492,6 +500,34 @@ fn push_subtree(model: &Model, id: MountId, parent: usize, at: Vec<u8>, out: &mu
     }
 }
 
+/// Linux's tuck (`attach_recursive_mnt`): a mount attached where `q` is
+/// already attached (a propagation copy reaching a receiver whose mount
+/// point a mount already covers) takes `q`'s place, and `q` moves onto the
+/// root of the topmost mount stacked on the new mount's root
+/// (`mnt_change_mountpoint(topmost_overmount(child), root, q)`), so that
+/// a lookup there still ends on what it ended on. A locked `q` hands its
+/// lock to the new mount, which then hides what `q` hid; `q` keeps it
+/// under a propagation copy, which goes when the original is unmounted,
+/// and loses it under the mount the caller placed.
+fn tuck(model: &mut Model, q: MountId, placed: MountId, primary: bool) {
+    let top = model.topmost_overmount(placed);
+    let locked = model.mounts[&q].locks.to_parent;
+    let moved = model.mounts.get_mut(&q).expect("the mount to tuck");
+    moved.parent = top;
+    moved.mountpoint_in_parent = Vec::new();
+    if locked {
+        if primary {
+            moved.locks.to_parent = false;
+        }
+        model
+            .mounts
+            .get_mut(&placed)
+            .expect("the placed mount")
+            .locks
+            .to_parent = true;
+    }
+}
+
 /// Create a bind's mounts (the primary tree and its propagation
 /// copies) given the root the kernel resolved.
 fn apply_bind(
@@ -572,7 +608,9 @@ fn apply_bind(
         sets.push((c.parent, c.rel.clone(), Some(c.kind)));
     }
     let mut created: Vec<MountId> = Vec::new();
+    let mut changed: Vec<MountId> = Vec::new();
     for (set_parent, set_rel, kind) in sets {
+        let tucked = model.attached_at(set_parent, &set_rel);
         let mut ids_of: Vec<MountId> = Vec::with_capacity(tree.len());
         for (i, node) in tree.iter().enumerate() {
             let s = &sources[i];
@@ -622,9 +660,14 @@ fn apply_bind(
             ids_of.push(id);
             created.push(id);
         }
+        if let Some(q) = tucked {
+            tuck(model, q, ids_of[0], kind.is_none());
+            changed.push(q);
+        }
     }
     Ok(Applied {
         created,
+        changed,
         ..Applied::default()
     })
 }

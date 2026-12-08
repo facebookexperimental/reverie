@@ -355,6 +355,29 @@ fn script() -> Vec<Step> {
             },
             want: OpWant::Unsupported,
         },
+        // Tucking (`attach_recursive_mnt`): /t1 is shared and /t1/c a bind
+        // of itself, which joins /t1's peer group. A bind onto /t1/c lands
+        // on that bind's root and propagates to /t1, whose /t1/c the bind
+        // already covers: the copy goes beneath, and the bind moves onto
+        // the copy's root. The unmount of /t1/c then takes the copy too and
+        // slides the bind back down (`propagate_umount`, `reparent`); the
+        // next unmount takes the bind.
+        Step::Seed("setup-tuck"),
+        op_mount(
+            "bind-tucks-beneath",
+            "/tsrc",
+            "/t1/c",
+            MS_BIND,
+            OpWant::Admit,
+        ),
+        op_umount("umount-untucks", "/t1/c", 0, OpWant::Admit),
+        op_umount("umount-the-self-bind", "/t1/c", 0, OpWant::Admit),
+        // The same with a new filesystem's mount (the test presents
+        // mqueue's), undone under MNT_DETACH.
+        op_mount("self-bind-again", "/t1/c", "/t1/c", MS_BIND, OpWant::Admit),
+        op_new_fs("mqueue-tucks-beneath", "mqT", "/t1/c", "mqueue"),
+        op_umount("detach-untucks", "/t1/c", MNT_DETACH, OpWant::Admit),
+        op_umount("umount-the-second-self-bind", "/t1/c", 0, OpWant::Admit),
         // Keyed superblocks: mqueue has one per IPC namespace (made with
         // the namespace, `mq_init_ns`), cgroup2 one for the whole host
         // (`fc->global`). Every mount of either shares it, yet shows the
@@ -669,6 +692,15 @@ mod child {
                             for d in ["/q1", "/q2", "/c1", "/c2"] {
                                 std::fs::create_dir_all(p(d)).unwrap();
                             }
+                        }
+                        "setup-tuck" => {
+                            for d in ["/t1", "/tsrc"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/t1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/t1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/t1/c")).unwrap();
+                            mount(&p("/t1/c"), &p("/t1/c"), None, MS_BIND).unwrap();
                         }
                         other => panic!("unknown seed {other}"),
                     }
@@ -1073,6 +1105,27 @@ fn identify(rows: &[KRow], path: &str, ty: FileType) -> IdentifiedPath {
     }
 }
 
+/// Each row's depth in the stack at its mount point: how many of its
+/// ancestors, followed through the table's own parent links, are mounted
+/// at the same place.
+fn stack_depths(rows: &[KRow]) -> BTreeMap<u64, usize> {
+    let by_id: BTreeMap<u64, &KRow> = rows.iter().map(|r| (r.id, r)).collect();
+    rows.iter()
+        .map(|r| {
+            let mut depth = 0;
+            let mut at = r;
+            while let Some(parent) = by_id.get(&at.parent).filter(|p| p.id != at.id) {
+                if parent.mnt != r.mnt {
+                    break;
+                }
+                depth += 1;
+                at = parent;
+            }
+            (r.id, depth)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Mappings {
     k2m_id: BTreeMap<u64, u64>,
@@ -1121,16 +1174,33 @@ impl Mappings {
             "{tag}: row counts differ\nmodel:\n{model_text}\nkernel rows: {}",
             kernel.len()
         );
-        // Stacked mounts share a mount point; this script avoids
-        // ambiguous stacks, so (mnt, root) pairs identify rows.
-        let by_key: BTreeMap<(String, String), &KRow> = model_rows
+        // Stacked mounts share a mount point: a row is identified by its
+        // mount point, its root, and its depth in the stack there (how
+        // many of its ancestors are mounted at the same place), each side
+        // counting through its own parent links. Two stacks pair up only
+        // when they are built alike (a tucked mount sits on the copy that
+        // went beneath it).
+        let model_depths = stack_depths(&model_rows);
+        let kernel_depths = stack_depths(kernel);
+        let by_key: BTreeMap<(String, String, usize), &KRow> = model_rows
             .iter()
-            .map(|r| ((r.mnt.clone(), r.root.clone()), r))
+            .map(|r| ((r.mnt.clone(), r.root.clone(), model_depths[&r.id]), r))
             .collect();
+        assert_eq!(
+            by_key.len(),
+            model_rows.len(),
+            "{tag}: model rows that no mount point, root and stack depth tell apart\nmodel:\n{model_text}"
+        );
         for k in kernel {
+            let depth = kernel_depths[&k.id];
             let m = by_key
-                .get(&(k.mnt.clone(), k.root.clone()))
-                .unwrap_or_else(|| panic!("{tag}: no model row for {} root {}", k.mnt, k.root));
+                .get(&(k.mnt.clone(), k.root.clone(), depth))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{tag}: no model row for {} root {} at stack depth {depth}\nmodel:\n{model_text}",
+                        k.mnt, k.root
+                    )
+                });
             assert_eq!(m.opts, k.opts, "{tag} {} opts", k.mnt);
             assert_eq!(m.fstype, k.fstype, "{tag} {} fstype", k.mnt);
             assert_eq!(m.source, k.source, "{tag} {} source", k.mnt);
@@ -1204,12 +1274,26 @@ fn compare_mounts(model_text: &str, kernel: &[MRow], tag: &str) {
         kernel.len(),
         "{tag}: mounts row counts differ\nmodel:\n{model_text}"
     );
-    let by_target: BTreeMap<&str, &MRow> =
-        model_rows.iter().map(|r| (r.target.as_str(), r)).collect();
+    // Rows of one target, in table order: `/proc/self/mounts` lists a
+    // namespace's mounts in the order they were made, which the model's
+    // rendering keeps, so the mounts stacked at one place pair up in turn.
+    let mut by_target: BTreeMap<&str, Vec<&MRow>> = BTreeMap::new();
+    for r in &model_rows {
+        by_target.entry(r.target.as_str()).or_default().push(r);
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for k in kernel {
+        let turn = seen.entry(k.target.as_str()).or_default();
         let m = by_target
             .get(k.target.as_str())
-            .unwrap_or_else(|| panic!("{tag}: no model mounts row for {}", k.target));
+            .and_then(|rows| rows.get(*turn))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{tag}: no model mounts row {turn} for {}\nmodel:\n{model_text}",
+                    k.target
+                )
+            });
+        *turn += 1;
         assert_eq!(m.source, k.source, "{tag} {} mounts source", k.target);
         assert_eq!(m.fstype, k.fstype, "{tag} {} mounts fstype", k.target);
         assert_eq!(m.opts, k.opts, "{tag} {} mounts options", k.target);
