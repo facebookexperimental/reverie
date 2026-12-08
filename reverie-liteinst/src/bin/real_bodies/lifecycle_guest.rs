@@ -872,12 +872,95 @@ impl Tool for LifecycleTool {
         })
     }
 
+    /// Counts the timer events and records the clock at the latest.
+    async fn handle_timer_event<G: Guest<Self>>(&self, guest: &mut G) {
+        TIMER_EVENTS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(clock) = guest.read_clock() {
+            TIMER_EVENT_CLOCK.store(clock, Ordering::Relaxed);
+        }
+    }
+
     async fn handle_syscall_event<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
     ) -> Result<i64, Error> {
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if syscall.number() == Sysno::getpid && TIMER_AT_SYSCALL.load(Ordering::Relaxed) {
+            if guest.set_timer(TimerSchedule::Rcbs(2)).is_ok() {
+                TIMER_AT_SYSCALL_ARMED.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(0);
+        }
+        if syscall.number() == Sysno::getpid {
+            let rcbs = TIMER_ARM_RCBS.swap(0, Ordering::Relaxed);
+            if rcbs != 0 {
+                // `set_timer_precise` is not delivered: probe it first, so its
+                // refusal cannot disturb the timer armed below.
+                TIMER_PRECISE_OUTCOME.store(
+                    timer_outcome(guest.set_timer_precise(TimerSchedule::Rcbs(rcbs))),
+                    Ordering::Relaxed,
+                );
+                let now = guest.read_clock().unwrap_or(0);
+                TIMER_ARM_OUTCOME.store(
+                    timer_outcome(guest.set_timer(TimerSchedule::Rcbs(rcbs))),
+                    Ordering::Relaxed,
+                );
+                TIMER_TARGET_SEEN.store(now + rcbs, Ordering::Relaxed);
+                if TIMER_PENDING_KICK.swap(false, Ordering::Relaxed) {
+                    // The kick, raised on this thread from Tool code: held
+                    // while the callback runs, also across a call that
+                    // installs a mask.
+                    let pid = guest.pid().as_raw();
+                    let tid = guest.tid().as_raw();
+                    unsafe {
+                        reverie_inguest::trap::raw_syscall6(
+                            libc::SYS_tgkill,
+                            [
+                                pid as u64,
+                                tid as u64,
+                                reverie_inguest::trap::TIMER_KICK_SIGNAL as u64,
+                                0,
+                                0,
+                                0,
+                            ],
+                        )
+                    };
+                    let empty = (&raw const TIMER_EMPTY_SET) as usize;
+                    let result = guest
+                        .inject(
+                            reverie::syscalls::RtSigprocmask::new()
+                                .with_how(libc::SIG_SETMASK)
+                                .with_set(reverie::syscalls::Addr::from_raw(empty))
+                                .with_oldset(reverie::syscalls::AddrMut::from_raw(0))
+                                .with_sigsetsize(core::mem::size_of::<u64>()),
+                        )
+                        .await;
+                    TIMER_MASK_RESULT.store(
+                        result.unwrap_or_else(|errno| -i64::from(errno.into_raw())),
+                        Ordering::Relaxed,
+                    );
+                }
+                if TIMER_DELIVER_SIGALRM.swap(false, Ordering::Relaxed) {
+                    // Delivered as this getpid completes, with the kick
+                    // raised above still pending (the SIGALRM form).
+                    let mut info = [0_u8; 128];
+                    info[0..4].copy_from_slice(&libc::SIGALRM.to_ne_bytes());
+                    info[8..12].copy_from_slice(&0x80_i32.to_ne_bytes());
+                    let event = reverie::SignalEvent::new(
+                        libc::SIGALRM,
+                        info,
+                        reverie::SignalTarget::Process { pid: guest.pid() },
+                    )
+                    .expect("a SIGALRM event");
+                    guest
+                        .defer_signal_delivery(event)
+                        .await
+                        .expect("the SIGALRM form's delivery");
+                }
+                return Ok(4321);
+            }
+        }
         if syscall.number() == Sysno::getpid && CLOCK_RECORDING.load(Ordering::Relaxed) {
             let index = record_clock_sample(guest.read_clock());
             if CLOCK_DELIVER_SIGALRM.load(Ordering::Relaxed) && index.is_some_and(|i| i % 3 == 0) {
@@ -2039,6 +2122,182 @@ fn timer_refused() {
         "set_timer={} set_timer_precise={}",
         timer_label(SET_TIMER_OUTCOME.load(Ordering::Relaxed)),
         timer_label(SET_TIMER_PRECISE_OUTCOME.load(Ordering::Relaxed)),
+    );
+}
+
+// The timer modes' spin: exactly `branches` conditional branches and no
+// syscall (rdi = branches >= 1).
+global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .type reverie_liteinst_lifecycle_timer_spin,@function
+    .hidden reverie_liteinst_lifecycle_timer_spin
+reverie_liteinst_lifecycle_timer_spin:
+    mov rcx, rdi
+2:
+    dec rcx
+    jnz 2b
+    ret
+    .size reverie_liteinst_lifecycle_timer_spin, .-reverie_liteinst_lifecycle_timer_spin
+"#
+);
+
+// `timer-at-syscall`'s loop (rdi = iterations >= 1): a trapped getpid, then
+// exactly two conditional branches, the second immediately before the next
+// getpid. r8 counts, since `syscall` overwrites rcx and r11.
+global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .type reverie_liteinst_lifecycle_timer_at_syscall,@function
+    .hidden reverie_liteinst_lifecycle_timer_at_syscall
+reverie_liteinst_lifecycle_timer_at_syscall:
+    mov r8, rdi
+    xor r9d, r9d
+2:
+    mov eax, {getpid}
+    syscall
+    test r9, r9
+    jnz 3f
+    dec r8
+    jnz 2b
+3:
+    ret
+    .size reverie_liteinst_lifecycle_timer_at_syscall, .-reverie_liteinst_lifecycle_timer_at_syscall
+"#,
+    getpid = const libc::SYS_getpid,
+);
+
+unsafe extern "C" {
+    fn reverie_liteinst_lifecycle_timer_spin(branches: u64);
+    fn reverie_liteinst_lifecycle_timer_at_syscall(iterations: u64);
+}
+
+/// `timer-at-syscall`: every getpid callback arms a timer for 2 branches.
+static TIMER_AT_SYSCALL: AtomicBool = AtomicBool::new(false);
+static TIMER_AT_SYSCALL_ARMED: AtomicU64 = AtomicU64::new(0);
+
+/// The timer modes: the next getpid callback arms `Guest::set_timer` for
+/// `TIMER_ARM_RCBS` branches when that is nonzero (after probing
+/// `set_timer_precise`), and records the target; with `TIMER_PENDING_KICK` it
+/// then raises the kick on its own thread and injects a call that installs a
+/// signal mask.
+static TIMER_ARM_RCBS: AtomicU64 = AtomicU64::new(0);
+static TIMER_PENDING_KICK: AtomicBool = AtomicBool::new(false);
+static TIMER_ARM_OUTCOME: AtomicI64 = AtomicI64::new(TIMER_NOT_PROBED);
+static TIMER_PRECISE_OUTCOME: AtomicI64 = AtomicI64::new(TIMER_NOT_PROBED);
+static TIMER_TARGET_SEEN: AtomicU64 = AtomicU64::new(0);
+static TIMER_EVENTS: AtomicU64 = AtomicU64::new(0);
+static TIMER_EVENT_CLOCK: AtomicU64 = AtomicU64::new(0);
+static TIMER_MASK_RESULT: AtomicI64 = AtomicI64::new(i64::MIN);
+static TIMER_EMPTY_SET: u64 = 0;
+/// With `TIMER_PENDING_KICK`, the same getpid callback also defers a SIGALRM
+/// to the guest's handler (`timer-kick-sigalrm`).
+static TIMER_DELIVER_SIGALRM: AtomicBool = AtomicBool::new(false);
+/// The `timer-kick-sigalrm` handler's runs, and the stale kicks it saw.
+static KICK_SIGALRM_RUNS: AtomicU64 = AtomicU64::new(0);
+static KICK_STALE_IN_HANDLER: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `timer-kick`: a timer armed for 1,000,000 branches, then 5,000,000
+/// branches with no syscall: the kick fires inside the spin and the Tool's
+/// timer callback runs there, at a clock at or past the target. Then the
+/// same spin with no timer armed: nothing fires. Prints `timer armed=<label>
+/// precise=<label> target=<t> events=<n> at=<clock> unarmed-events=<n>
+/// due=<n> stale=<n>`.
+fn timer_kick() {
+    TIMER_ARM_RCBS.store(1_000_000, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    unsafe { reverie_liteinst_lifecycle_timer_spin(5_000_000) };
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    let events = TIMER_EVENTS.load(Ordering::Relaxed);
+    let at = TIMER_EVENT_CLOCK.load(Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_timer_spin(5_000_000) };
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    let unarmed = TIMER_EVENTS.load(Ordering::Relaxed) - events;
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "timer armed={} precise={} target={} events={events} at={at} unarmed-events={unarmed} \
+         due={due} stale={stale}",
+        timer_label(TIMER_ARM_OUTCOME.load(Ordering::Relaxed)),
+        timer_label(TIMER_PRECISE_OUTCOME.load(Ordering::Relaxed)),
+        TIMER_TARGET_SEEN.load(Ordering::Relaxed),
+    );
+}
+
+/// `timer-pending-kick`: a getpid callback arms a timer far ahead, raises
+/// the kick on this thread itself (held: the callback is runtime code) and
+/// injects `rt_sigprocmask(SIG_SETMASK, {})`, a call that installs a mask;
+/// the getpid is answered first, and the kick, delivered as the guest
+/// resumes, is judged stale. Prints `pending-kick answered=<result>
+/// mask=<result> events=<n> due=<n> stale=<n>`.
+fn timer_pending_kick() {
+    TIMER_PENDING_KICK.store(true, Ordering::Relaxed);
+    TIMER_ARM_RCBS.store(1 << 40, Ordering::Relaxed);
+    let answered = unsafe { reverie_liteinst_lifecycle_getpid() };
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "pending-kick answered={answered} mask={} events={} due={due} stale={stale}",
+        TIMER_MASK_RESULT.load(Ordering::Relaxed),
+        TIMER_EVENTS.load(Ordering::Relaxed),
+    );
+}
+
+/// `timer-at-syscall`: 20,000 trapped getpids, each of whose callbacks arms a
+/// timer for the 2 branches that follow, the second of which is the last
+/// instruction but one before the next getpid. Every timer overflows: its kick
+/// either interrupts the guest before that getpid (due: the timer callback
+/// runs) or, with the interrupt's skid, is still pending when the getpid traps,
+/// is held while the runtime handles it, and is judged stale after (the
+/// callback cancelled the timer and armed the next). Prints `timer-at-syscall
+/// iterations=<n> armed=<n> events=<n> due=<n> stale=<n>`.
+fn timer_at_syscall() {
+    const ITERATIONS: u64 = 20_000;
+    TIMER_AT_SYSCALL.store(true, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_timer_at_syscall(ITERATIONS) };
+    TIMER_AT_SYSCALL.store(false, Ordering::Relaxed);
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "timer-at-syscall iterations={ITERATIONS} armed={} events={} due={due} stale={stale}",
+        TIMER_AT_SYSCALL_ARMED.load(Ordering::Relaxed),
+        TIMER_EVENTS.load(Ordering::Relaxed),
+    );
+}
+
+/// The `timer-kick-sigalrm` guest handler: counts its runs and records how
+/// many kicks were judged stale before it ran (two atomic loads).
+extern "C" fn timer_kick_sigalrm_handler(_signal: libc::c_int) {
+    KICK_SIGALRM_RUNS.fetch_add(1, Ordering::Relaxed);
+    let (_, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    KICK_STALE_IN_HANDLER.store(stale, Ordering::Relaxed);
+}
+
+/// `timer-kick-sigalrm`: as `timer-pending-kick`, and the same getpid
+/// callback also defers a SIGALRM to the guest's handler, so the SIGALRM and
+/// the held kick are both pending as the getpid completes. The SIGALRM goes
+/// first (the lower number); its trampoline holds the kick, which arrives
+/// only after the handler has returned, and is judged stale. Prints
+/// `kick-sigalrm answered=<r> runs=<n> stale-in-handler=<n> due=<n>
+/// stale=<n>`.
+fn timer_kick_sigalrm() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = timer_kick_sigalrm_handler as *const () as usize;
+    // glibc's sigaction adds SA_RESTORER with its own `__restore_rt`.
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    TIMER_PENDING_KICK.store(true, Ordering::Relaxed);
+    TIMER_DELIVER_SIGALRM.store(true, Ordering::Relaxed);
+    TIMER_ARM_RCBS.store(1 << 40, Ordering::Relaxed);
+    let answered = unsafe { reverie_liteinst_lifecycle_getpid() };
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "kick-sigalrm answered={answered} runs={} stale-in-handler={} due={due} stale={stale}",
+        KICK_SIGALRM_RUNS.load(Ordering::Relaxed),
+        KICK_STALE_IN_HANDLER.load(Ordering::Relaxed),
     );
 }
 
@@ -3652,6 +3911,10 @@ pub fn main() {
         Some("fast-path") => fast_path(),
         Some("patching-off") => patching_off(),
         Some("timer-refused") => timer_refused(),
+        Some("timer-kick") => timer_kick(),
+        Some("timer-pending-kick") => timer_pending_kick(),
+        Some("timer-kick-sigalrm") => timer_kick_sigalrm(),
+        Some("timer-at-syscall") => timer_at_syscall(),
         Some("clock-exact") => clock_exact(),
         Some("clock-exact-fork") => clock_exact_fork(),
         Some("clock-exact-prctl") => clock_exact_prctl(),

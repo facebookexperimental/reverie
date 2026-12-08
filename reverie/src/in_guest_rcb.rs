@@ -15,7 +15,9 @@ use crate::pmu_config::PmuConfig;
 /// The disabled constructor supports trusted enable/disable boundaries that
 /// exclude runtime work. `read_paused_once()` reads the cumulative count with
 /// one trusted syscall while the event is disabled, without resetting it or
-/// subtracting handler branches. This counter does not deliver timer signals.
+/// subtracting handler branches. Only the disabled sampling constructor's
+/// counter can be given an overflow period later; none delivers a signal
+/// unless its owner configures delivery on the descriptor.
 #[derive(Debug)]
 pub struct InGuestRcbCounter {
     counter: PerfCounter,
@@ -39,6 +41,31 @@ impl InGuestRcbCounter {
     ) -> Result<Self, Errno> {
         // SAFETY: this public unsafe constructor requires the retained gate contract.
         unsafe { Self::create_with_config(PmuConfig::try_new(), Some(raw_syscall)) }
+    }
+
+    /// The disabled clock of [`Self::current_thread_disabled_with_syscall_gate`]
+    /// created as a sampling event with an effectively infinite period
+    /// ([`PerfCounter::DISABLE_SAMPLE_PERIOD`]): it counts and reads exactly
+    /// as that clock does, and, unlike a period-0 counting event, it can
+    /// later be given a finite overflow period (`PERF_EVENT_IOC_PERIOD`) on
+    /// its descriptor, so one counter serves as both the clock and an
+    /// overflow timer. Overflow delivery is the caller's to configure on the
+    /// descriptor; none is set here.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::current_thread_disabled_with_syscall_gate`].
+    pub unsafe fn current_thread_disabled_sampling_with_syscall_gate(
+        raw_syscall: unsafe fn(i64, [u64; 6]) -> i64,
+    ) -> Result<Self, Errno> {
+        // SAFETY: this public unsafe constructor requires the retained gate contract.
+        unsafe {
+            Self::create_with_config_and_period(
+                PmuConfig::try_new(),
+                Some(raw_syscall),
+                PerfCounter::DISABLE_SAMPLE_PERIOD,
+            )
+        }
     }
 
     /// Borrow this clock's descriptor for trusted assembly boundary controls.
@@ -146,10 +173,22 @@ impl InGuestRcbCounter {
         config: Option<PmuConfig>,
         raw_syscall: Option<unsafe fn(i64, [u64; 6]) -> i64>,
     ) -> Result<Self, Errno> {
+        // SAFETY: forwarded unchanged; period 0 keeps the counting event.
+        unsafe { Self::create_with_config_and_period(config, raw_syscall, 0) }
+    }
+
+    /// # Safety
+    /// As [`Self::create_with_config`]; `sample_period` 0 creates a counting
+    /// event, any other value a sampling event with that period.
+    unsafe fn create_with_config_and_period(
+        config: Option<PmuConfig>,
+        raw_syscall: Option<unsafe fn(i64, [u64; 6]) -> i64>,
+        sample_period: u64,
+    ) -> Result<Self, Errno> {
         let config = config.ok_or(Errno::ENODEV)?;
         let mut builder = Builder::new(0, -1);
         builder
-            .sample_period(0)
+            .sample_period(sample_period)
             .event(config.rcb_event())
             .fast_reads(true);
         let counter = if let Some(raw_syscall) = raw_syscall {

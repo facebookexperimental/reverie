@@ -1851,7 +1851,12 @@ fn sigalrm_virtual_guest(path: &Path) {
     );
     assert_eq!(physical.flags & libc::SA_ONSTACK as u64, 0);
     assert_ne!(physical.flags & libc::SA_RESTART as u64, 0);
-    assert_eq!(physical.mask, (1 << (libc::SIGUSR2 - 1)) | alarm);
+    // Plus the paused clock's timer kick, which the trampoline holds where
+    // that clock runs (0 elsewhere).
+    assert_eq!(
+        physical.mask,
+        (1 << (libc::SIGUSR2 - 1)) | alarm | reverie_inguest::trap::timer_kick_mask()
+    );
 
     // The mask: the guest sees its own; the physical one always blocks SIGALRM.
     let old = guest_mask_call(libc::SIG_BLOCK, Some(usr1));

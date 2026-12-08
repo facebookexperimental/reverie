@@ -35,7 +35,9 @@ pub fn reserved_signal_mask() -> u64 {
     if any_instruction_subscribed() {
         reserved |= 1_u64 << (libc::SIGSEGV - 1);
     }
-    reserved
+    // The paused clock's timer kick: a guest that blocked it would never be
+    // preempted (`crate::trap::timer_kick_mask`).
+    reserved | crate::trap::timer_kick_mask()
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -143,6 +145,15 @@ pub fn signal_action_supported(number: i64, args: [u64; 6]) -> bool {
     }
     if signal == libc::SIGSYS || (signal == libc::SIGSEGV && any_instruction_subscribed()) {
         return false;
+    }
+    // Under the paused clock the timer kick is the runtime's own signal (its
+    // counter's overflow arrives as it), but the guest's call on it is not
+    // refused here: Reverie reserves this signal for its perf timers on every
+    // backend, and the Tool decides what the guest sees. Only a forward that
+    // would install a new action for it is refused, where every forward is
+    // guarded (`host::injected_syscall_guard`).
+    if crate::trap::is_timer_kick(signal) {
+        return true;
     }
 
     let mut handler = 0_u64;

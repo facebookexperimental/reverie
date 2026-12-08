@@ -461,6 +461,17 @@ where
             Ok(())
         }
     });
+    // The paused clock's timer: an expired one runs through the continuation,
+    // and the kick has the runtime's own action, held like the others.
+    #[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
+    let result = result.and_then(|()| {
+        if paused {
+            // SAFETY: the installing thread, before the guest runs.
+            unsafe { install_paused_timer() }
+        } else {
+            Ok(())
+        }
+    });
     #[cfg(feature = "fixed-syscall-gates")]
     {
         fixed_install.complete = result.is_ok();
@@ -478,6 +489,11 @@ where
         // in every run (`paused_guest_clock_starts_at_the_same_count_in_every_run`).
         drop(vdso_sites);
         drop(_signal_state);
+        // The mask the guard restored is the guest's inherited one, which may
+        // block the timer kick; guest code never runs with it blocked.
+        let kick = crate::trap::timer_kick_mask();
+        // SAFETY: the installing thread's own mask; nothing else changes it.
+        let _ = unsafe { crate::signal::raw_sigprocmask(libc::SIG_UNBLOCK, Some(&kick), None) };
         drop(_private_allocations);
         // SAFETY: the installing thread, as installation's last act, with
         // the paused clock selected above.
@@ -487,6 +503,34 @@ where
         };
     }
     result
+}
+
+/// Registers the continuation's timer handler and installs the timer kick's
+/// action for the paused clock: its paused-clock entry, the runtime actions'
+/// mask (which holds the kick itself), on the alternate stack where there is
+/// one.
+///
+/// # Safety
+/// Once, on the installing thread, after the paused clock is selected and
+/// before the guest runs.
+#[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
+unsafe fn install_paused_timer() -> io::Result<()> {
+    // SAFETY: the timer handler runs on the interrupted guest thread with its
+    // continuation register block, as `register_handlers`' handlers do.
+    unsafe {
+        crate::guest::continuation::register_timer_handler(
+            crate::guest::installed_tool::dispatch_saved_timer,
+        )
+    }?;
+    // SAFETY: a valid SA_SIGINFO entry; installation owns the disposition.
+    unsafe {
+        crate::signal::install_masked_runtime_handler(
+            crate::trap::TIMER_KICK_SIGNAL,
+            crate::guest::clock::timer_kick_entry(),
+            libc::SA_ONSTACK | libc::SA_RESTART,
+            crate::guest::runtime_mask::runtime_action_mask(),
+        )
+    }
 }
 
 /// Whether installation runs the paused guest clock
@@ -821,6 +865,10 @@ impl HostRuntime for TrapRuntime {
 
     fn read_clock(&self) -> io::Result<u64> {
         crate::guest::clock::read_guest_rcb_clock()
+    }
+
+    fn arm_timer(&self, rcbs: u64) -> io::Result<()> {
+        crate::guest::clock::arm_timer(rcbs)
     }
 
     fn signal_action_supported(&self, number: i64, args: [u64; 6]) -> bool {

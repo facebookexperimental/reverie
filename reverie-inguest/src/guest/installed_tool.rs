@@ -48,6 +48,9 @@ trait ToolHandler: Send + Sync {
         kind: InstructionEventKind,
         context: &mut RegisterContext,
     );
+    /// Only the paused clock's timer (`rcb-clock`) dispatches here.
+    #[cfg(feature = "rcb-clock")]
+    unsafe fn dispatch_timer(&self, context: &mut RegisterContext);
     fn rpc(&self) -> &dyn std::any::Any;
     fn relocate_coordinator(&self, from: libc::c_int) -> io::Result<libc::c_int>;
     #[cfg(feature = "exec-private-successor")]
@@ -83,6 +86,13 @@ impl<T: Tool + 'static, R: HostRuntime> ToolHandler for ToolHost<T, R> {
         // SAFETY: the caller supplies this guest instruction's real, unique
         // saved context under the existing native/accounting/callback guards.
         unsafe { ToolHost::dispatch_instruction(self, kind, context) };
+    }
+
+    #[cfg(feature = "rcb-clock")]
+    unsafe fn dispatch_timer(&self, context: &mut RegisterContext) {
+        // SAFETY: the caller supplies the interrupted guest's real, unique
+        // saved context under the existing accounting/callback guards.
+        unsafe { ToolHost::dispatch_timer(self, context) };
     }
 
     fn rpc(&self) -> &dyn std::any::Any {
@@ -473,6 +483,39 @@ pub unsafe fn dispatch_saved_instruction(
     }
 }
 
+/// Run the Tool's timer callback (`Tool::handle_timer_event`) for an expired
+/// timer, from the interrupted guest's saved register context, which the
+/// continuation entered from the timer kick's frame. The context resumes
+/// unchanged after the callback unless the Tool changes it.
+///
+/// # Safety
+/// The caller must be on the genuine interrupted guest thread, after runtime
+/// activation, with the installed Tool, and `context` must be its unique live
+/// saved frame, used by nobody else until return (the continuation's timer
+/// handler, registered with `continuation::register_timer_handler`).
+#[cfg(feature = "rcb-clock")]
+pub unsafe fn dispatch_saved_timer(context: *mut RegisterContext) {
+    use super::clock::enter_rcb_handler;
+    use super::clock::leave_rcb_handler;
+    use super::support::ToolCallbackGuard;
+    use super::support::exit_now;
+
+    // The callback's extent: entering it also cancels the expired timer
+    // (`clock::enter_rcb_handler`), which the Tool may arm again.
+    if context.is_null() || enter_rcb_handler().is_err() {
+        unsafe { exit_now(122) };
+    }
+    let context = unsafe { &mut *context };
+    {
+        let _tool_callback = ToolCallbackGuard::enter();
+        // SAFETY: the caller's provenance: the genuine interrupted context.
+        unsafe { instruction_handler().dispatch_timer(context) };
+    }
+    if leave_rcb_handler().is_err() {
+        unsafe { exit_now(122) };
+    }
+}
+
 /// Dispatch an intercepted syscall and write its result into the saved frame.
 ///
 /// This is the common ordinary-context entry for patched jumps and the signal
@@ -739,6 +782,10 @@ mod tests {
                 _context: &mut RegisterContext,
             ) {
                 unreachable!("counting handler receives no instruction events");
+            }
+            #[cfg(feature = "rcb-clock")]
+            unsafe fn dispatch_timer(&self, _context: &mut RegisterContext) {
+                unreachable!("counting handler receives no timer events");
             }
             fn rpc(&self) -> &dyn std::any::Any {
                 &()

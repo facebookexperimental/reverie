@@ -226,13 +226,25 @@ pub fn physical_mask(virtual_mask: u64, handled: bool, reserved: u64) -> u64 {
 /// The physical action for an admitted guest SIGALRM action: the trampoline,
 /// `SA_SIGINFO`, the runtime's restorer, the guest's `SA_RESTART` only, and
 /// a mask of the guest's `sa_mask` plus SIGALRM, without the reserved
-/// signals. `SA_ONSTACK` is never set: phase 1 refuses a guest stack.
+/// signals, plus the paused clock's timer kick when it is on
+/// (`crate::trap::timer_kick_mask`). `SA_ONSTACK` is never set: phase 1
+/// refuses a guest stack.
 pub fn physical_action(guest: &KernelSigaction, trampoline: u64, reserved: u64) -> KernelSigaction {
     KernelSigaction {
         handler: trampoline,
         flags: (libc::SA_SIGINFO | SA_RESTORER) as u64 | (guest.flags & libc::SA_RESTART as u64),
         restorer: crate::signal::signal_restorer(),
-        mask: physical_mask(guest.mask, true, reserved),
+        // The trampoline is runtime code around the guest's handler, so the
+        // kernel holds the kick from the trampoline's first instruction to
+        // its return, added here explicitly: `physical_mask` leaves out the
+        // reserved signals, the kick among them. A kick that falls due
+        // meanwhile (the counter counts the guest's handler) arrives once the
+        // activation has returned to the code the delivery interrupted, so a
+        // guest SIGALRM handler is preempted only after it returns. That is
+        // within an imprecise timer's contract (`Guest::set_timer` may fire
+        // late); a precise timer (`Guest::set_timer_precise`, not delivered
+        // here) could not be held past its target this way.
+        mask: physical_mask(guest.mask, true, reserved) | crate::trap::timer_kick_mask(),
     }
 }
 
@@ -408,7 +420,10 @@ fn current_physical_mask() -> Result<u64, i32> {
     }
     let mut mask = 0_u64;
     unsafe { raw_sigprocmask(libc::SIG_BLOCK, None, Some(&mut mask)) }?;
-    Ok(mask)
+    // The paused clock's timer kick is the runtime's: the kernel's mask holds
+    // it while runtime code runs (a callback reads this mask), but it is never
+    // part of the guest's.
+    Ok(mask & !crate::trap::timer_kick_mask())
 }
 
 fn install_physical_mask(virtual_mask: u64, handled: bool, reserved: u64) -> Result<(), i32> {
@@ -421,6 +436,10 @@ fn install_physical_mask(virtual_mask: u64, handled: bool, reserved: u64) -> Res
         }
         return Ok(());
     }
+    // This runs in runtime code, so the paused clock's timer kick stays held
+    // (`crate::trap::timer_kick_mask`); the completion gives the guest the
+    // mask without it.
+    let physical = physical | crate::trap::timer_kick_mask();
     unsafe { raw_sigprocmask(libc::SIG_SETMASK, Some(&physical), None) }?;
     // Read it back into a sentinel: a call that reported success without
     // running (a seccomp filter's errno of 0) leaves the sentinel.
@@ -728,9 +747,15 @@ const SI_QUEUE: i32 = -1;
 
 /// The window mask for a thread whose virtual mask is `virtual_mask`: the
 /// physical mask without SIGALRM, so the queued instance is delivered as soon
-/// as the completion marker's frame returns.
+/// as the completion marker's frame returns, with the paused clock's timer
+/// kick held (`crate::trap::timer_kick_mask`). The window is the runtime's,
+/// and it opens SIGALRM alone: Linux takes a thread's own pending signals
+/// before its process's, so a kick pending there would be delivered first,
+/// the SIGALRM frame would be built on top of the kick's, and the kick's
+/// return would then put this window's mask back on the guest. Held, the kick
+/// arrives once the trampoline has returned with the guest's mask.
 pub fn window_mask(virtual_mask: u64, reserved: u64) -> u64 {
-    physical_mask(virtual_mask, true, reserved) & !SIGALRM_BIT
+    (physical_mask(virtual_mask, true, reserved) & !SIGALRM_BIT) | crate::trap::timer_kick_mask()
 }
 
 /// The guest's mask while its handler runs, as Linux computes it without
@@ -854,6 +879,9 @@ fn stack_fields(stack: &[u8; 24]) -> (u64, u64, u64) {
 /// alternate stack.
 pub fn entry_frame_matches(mask: u64, stack: &[u8; 24]) -> bool {
     let reserved = RESERVED.load(Ordering::Acquire);
+    // The paused clock's timer kick is the runtime's, held inside a SIGALRM
+    // activation (`physical_action`): it is not part of the guest's mask.
+    let mask = mask & !crate::trap::timer_kick_mask();
     RUNTIME_STACK_RECORDED.load(Ordering::Acquire)
         && mask == physical_mask(virtual_mask(), true, reserved)
         && stack_fields(stack)
@@ -1110,6 +1138,13 @@ unsafe extern "C" {
         info: *mut libc::siginfo_t,
         context: *mut libc::c_void,
     );
+}
+
+/// Whether `ip` is the first instruction of the paused clock's SIGALRM entry
+/// (`crate::trap::is_paused_runtime_entry`).
+#[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
+pub(crate) fn is_paused_trampoline_entry(ip: u64) -> bool {
+    ip == reverie_inguest_paused_sigalrm_trampoline as *const () as u64
 }
 
 /// The current PKRU; only with OSPKE.

@@ -122,6 +122,9 @@ enum PendingKind {
     /// A faulting CPUID/RDTSC/RDTSCP with no patchable site, whose kernel
     /// `SIGSEGV` frame still points at the instruction itself.
     Instruction(InstructionEventKind),
+    /// An expired timer (the paused clock's kick), whose frame points at the
+    /// guest instruction it interrupted, which then runs on unchanged.
+    Timer,
 }
 
 impl PendingKind {
@@ -129,7 +132,7 @@ impl PendingKind {
     fn frame_offset(self) -> u64 {
         match self {
             Self::Syscall => NativeIsa::SYSCALL_LEN,
-            Self::Instruction(_) => 0,
+            Self::Instruction(_) | Self::Timer => 0,
         }
     }
 
@@ -138,8 +141,39 @@ impl PendingKind {
         match self {
             Self::Syscall => NativeIsa::SYSCALL_LEN,
             Self::Instruction(kind) => kind.encoded_len(),
+            Self::Timer => 0,
         }
     }
+}
+
+/// The timer handler the continuation runs for [`PendingKind::Timer`],
+/// registered with [`register_timer_handler`].
+static TIMER_HANDLER: OnceLock<unsafe fn(context: *mut RegisterContext)> = OnceLock::new();
+
+/// Records the handler that runs an expired timer's callback from the
+/// interrupted guest's register context, in ordinary context on the
+/// continuation's stack. Fails if one is already registered.
+///
+/// # Safety
+/// As [`register_handlers`]'s handlers: sound on the guest thread whose timer
+/// expired, with `context` its continuation register block.
+pub unsafe fn register_timer_handler(
+    handler: unsafe fn(context: *mut RegisterContext),
+) -> io::Result<()> {
+    TIMER_HANDLER.set(handler).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the continuation's timer handler is already registered",
+        )
+    })
+}
+
+/// Whether this thread has a captured call between its first `sigreturn`
+/// and its completion: the continuation is running runtime code for it (for
+/// the timer kick's handler, `guest::clock`).
+#[cfg(feature = "rcb-clock")]
+pub(crate) fn call_in_progress() -> bool {
+    pending_get().is_some()
 }
 
 pub(crate) const CALLBACK_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -324,6 +358,10 @@ pub(crate) struct Continuation {
     /// guest's mask, from the trap frame, which the completion installs; the
     /// calls on the blocked set act on it meanwhile. Unused otherwise.
     guest_mask: u64,
+    /// Under the paused clock: whether the interrupted code had the timer kick
+    /// blocked (only the runtime's SIGALRM trampoline does), which the
+    /// completion puts back. Unused otherwise.
+    kick_held_at_entry: bool,
     phase: Phase,
     entries: u64,
     callbacks: u64,
@@ -560,6 +598,7 @@ pub fn initialize_with_stack_backing(backing: StackBacking) -> io::Result<()> {
             #[cfg(feature = "exec-native-injection")]
             native_exec_resume: None,
             guest_mask: 0,
+            kick_held_at_entry: false,
             phase: Phase::Idle,
             entries: 0,
             callbacks: 0,
@@ -658,6 +697,27 @@ pub unsafe fn prepare_instruction_signal(
     )
 }
 
+/// Capture the frame of the paused clock's timer kick, which interrupted
+/// guest code at its saved resume address, so the registered timer handler
+/// runs the Tool's timer callback in ordinary context; the completion then
+/// resumes the guest where it was.
+///
+/// # Safety
+///
+/// `frame` must be the kick's own kernel frame and the caller its handler,
+/// with the kick having interrupted guest code. The `Ok(Some(entry))`,
+/// `Ok(None)` and `Err` contracts are [`prepare_signal`]'s.
+pub unsafe fn prepare_timer_signal(frame: &mut SignalFrame<'_>) -> Result<Option<u64>, FrameError> {
+    let instruction = NativeIsa::frame_pc(frame);
+    prepare_signal_for(
+        Pending {
+            instruction,
+            kind: PendingKind::Timer,
+        },
+        frame,
+    )
+}
+
 fn prepare_signal_for(
     request: Pending,
     frame: &mut SignalFrame<'_>,
@@ -708,12 +768,22 @@ fn prepare_signal_for(
                 pkru: owner.saved.pkru(),
             });
     }
+    let entry_mask = frame.signal_mask();
     if super::runtime_mask::delivers_signals() {
         // The guest's mask is kept for the completion, and the continuation
         // is entered under the runtime mask, which the SIGSYS and SIGSEGV
         // actions already installed for this handler (`runtime_mask`).
-        owner.guest_mask = frame.signal_mask();
+        owner.guest_mask = entry_mask;
         frame.set_signal_mask(super::runtime_mask::runtime_mask());
+    }
+    if crate::trap::paused_clock() {
+        // The paused clock's timer kick stays blocked while the continuation
+        // runs runtime code (a kick raised just before the trap must not land
+        // in it); the completion puts back whether the interrupted code had
+        // it blocked.
+        let kick = crate::trap::timer_kick_mask();
+        owner.kick_held_at_entry = entry_mask & kick != 0;
+        frame.set_signal_mask(frame.signal_mask() | kick);
     }
     owner.phase = Phase::Captured;
     NativeIsa::prepare_frame_for_entry(frame, owner.stack.top, pointer as usize, &owner.saved)?;
@@ -837,6 +907,11 @@ pub(crate) unsafe extern "C" fn dispatch(pointer: *mut Continuation) {
             // An instruction has no permission effect: the guest's interrupted
             // PKRU is restored unchanged by completion.
             PendingKind::Instruction(kind) => (handlers.instruction)(context, kind),
+            // Nor does a timer: the guest resumes where the kick stopped it.
+            PendingKind::Timer => match TIMER_HANDLER.get() {
+                Some(timer) => timer(context),
+                None => fatal(),
+            },
         }
         *errno = saved_errno;
     }
@@ -905,6 +980,15 @@ pub fn complete(frame: &mut SignalFrame<'_>) -> Result<bool, FrameError> {
         // calls on the blocked set; the kernel delivers what it lets in as
         // this frame returns, before any guest instruction.
         frame.set_signal_mask(owner.guest_mask);
+    }
+    if crate::trap::paused_clock() {
+        // The completion's own frame carries the continuation's mask, kick
+        // held: give the guest back the kick state it was interrupted with
+        // (held only inside the runtime's SIGALRM trampoline; guest masks
+        // never hold it).
+        let kick = crate::trap::timer_kick_mask();
+        let held = if owner.kick_held_at_entry { kick } else { 0 };
+        frame.set_signal_mask((frame.signal_mask() & !kick) | held);
     }
     // Signal phase 1: a prepared SIGALRM delivery opens its window here, so
     // the queued instance arrives as this frame returns, before any guest
@@ -1183,6 +1267,7 @@ mod tests {
             #[cfg(feature = "exec-native-injection")]
             native_exec_resume: None,
             guest_mask: 0,
+            kick_held_at_entry: false,
             phase: Phase::Idle,
             entries: 0,
             callbacks: 0,

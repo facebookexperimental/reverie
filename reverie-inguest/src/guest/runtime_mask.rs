@@ -101,13 +101,19 @@ pub fn runtime_mask() -> u64 {
 }
 
 /// The `sa_mask` of the runtime's SIGSYS and SIGSEGV actions: the runtime
-/// mask under the gate, and no signal otherwise (today's action).
+/// mask under the gate, and no signal otherwise (today's action), plus, on
+/// every route that can arm a timer kick (the paused clock), the kick,
+/// whether or not the gate is on: the kernel then holds it from the first
+/// instruction of every runtime entry (`crate::trap::timer_kick_mask`).
+/// Routes without the paused clock never raise a kick, so their actions are
+/// unchanged.
 pub fn runtime_action_mask() -> u64 {
-    if delivers_signals() {
+    let gate = if delivers_signals() {
         runtime_mask()
     } else {
         0
-    }
+    };
+    gate | crate::trap::timer_kick_mask()
 }
 
 /// Records the gate for this process, once, during installation and before

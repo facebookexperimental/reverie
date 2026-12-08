@@ -1873,13 +1873,16 @@ fn traced_identity_reads(tool: &str, calls: u64) -> (u64, u64) {
 
 // The SIGSYS action's mask is the runtime mask under the gate (every signal
 // but SIGSYS, SIGKILL and SIGSTOP), so the kernel blocks guest signals from
-// the trap's own frame on, and none otherwise, as before. Mutation: "the
-// action keeps an empty mask under the gate".
+// the trap's own frame on. Without the gate it holds only the paused guest
+// clock's timer kick (SIGSTKFLT), on the route this run takes (site patching
+// off), so a kick never interrupts a runtime entry. Mutation: "the action
+// keeps an empty mask under the gate".
 #[test]
 fn signal_gate_sigsys_action_carries_the_runtime_mask() {
+    let kick_only = format!("sigsys-action-mask={:#x}\n", 1_u64 << (libc::SIGSTKFLT - 1));
     for (tool, expected) in [
         ("gated", "sigsys-action-mask=0xffffffffbffbfeff\n"),
-        ("ungated", "sigsys-action-mask=0x0\n"),
+        ("ungated", kick_only.as_str()),
     ] {
         let output = signal_gate_output("signal-gate-actions", &[tool], false);
         assert!(output.status.success(), "{tool}: {output:?}");

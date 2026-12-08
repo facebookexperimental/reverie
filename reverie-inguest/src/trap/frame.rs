@@ -258,6 +258,25 @@ impl<'signal> SignalFrame<'signal> {
         unsafe { Self::from_kernel_frame(context, info) }
     }
 
+    /// Borrow the frame of the paused clock's timer kick
+    /// (`crate::trap::TIMER_KICK_SIGNAL`), which interrupted guest code.
+    ///
+    /// # Safety
+    /// The pointers must come directly from this invocation's kernel-created
+    /// x86-64 SA_SIGINFO frame, with runtime memory access enabled and no
+    /// other reference aliasing the context prefix or its FP allocation while
+    /// the returned frame is alive.
+    #[cfg(feature = "rcb-clock")]
+    pub(crate) unsafe fn from_timer_kick(
+        context: *mut libc::c_void,
+        info: *const libc::siginfo_t,
+    ) -> Result<Self, FrameError> {
+        if info.is_null() || unsafe { (*info).si_signo } != crate::trap::TIMER_KICK_SIGNAL {
+            return Err(FrameError);
+        }
+        unsafe { Self::from_kernel_frame(context, info) }
+    }
+
     /// Validate the parts every kernel `rt_sigframe` shares: the ucontext
     /// prefix is immediately followed by siginfo, and the FP image decodes.
     unsafe fn from_kernel_frame(

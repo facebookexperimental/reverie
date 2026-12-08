@@ -2211,14 +2211,157 @@ async fn in_guest_timer_requests_fail_closed_with_enosys() {
     .unwrap();
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    // Nothing in the guest delivers a timer event, so both requests must be
-    // refused rather than accepted and never fired.
+    // With site patching on (this run's default) nothing in the guest
+    // delivers a timer event, so both requests must be refused rather than
+    // accepted and never fired. The paused clock's timer is tested below.
     assert_eq!(
         output.stdout, b"set_timer=ENOSYS set_timer_precise=ENOSYS\n",
         "{output:?}"
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(global.getpid.load(Ordering::Relaxed), 1);
+}
+
+/// The `key=value` fields of the guest's stdout line that starts with
+/// `prefix`.
+fn line_fields(
+    output: &std::process::Output,
+    prefix: &str,
+) -> std::collections::HashMap<String, String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} line: {output:?}"));
+    line.split(' ')
+        .filter_map(|word| word.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// With the paused clock, a timer armed for 1,000,000 branches fires inside
+/// 5,000,000 branches with no syscall: the Tool's timer callback runs once,
+/// at a clock at or past the target. The same spin with no timer armed fires
+/// nothing, and `set_timer_precise` still refuses with ENOSYS.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_clock_timer_fires_inside_a_spin_without_syscalls() {
+    let (output, _) = run_clock_mode("timer-kick", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "timer ");
+    let number = |name: &str| fields[name].parse::<u64>().unwrap();
+    assert_eq!(fields["armed"], "accepted", "{fields:?}");
+    assert_eq!(fields["precise"], "ENOSYS", "{fields:?}");
+    assert_eq!(
+        number("events"),
+        1,
+        "the armed timer fires once: {fields:?}"
+    );
+    assert!(
+        number("at") >= number("target"),
+        "the callback runs at or past the target: {fields:?}"
+    );
+    assert_eq!(
+        number("unarmed-events"),
+        0,
+        "no timer, no event: {fields:?}"
+    );
+    assert_eq!(number("due"), 1, "{fields:?}");
+    println!("{fields:?} overshoot={}", number("at") - number("target"));
+}
+
+/// A kick raised while a getpid callback runs (the Tool's own `tgkill`)
+/// stays held there, also across an injected `rt_sigprocmask(SIG_SETMASK,
+/// {})`; the getpid is answered first, and the kick, delivered as the guest
+/// resumes, is judged stale (the timer is armed far ahead). A kick that
+/// reached runtime code would end the process
+/// (`TIMER_KICK_IN_RUNTIME_STATUS`).
+#[tokio::test(flavor = "current_thread")]
+async fn a_kick_raised_in_a_callback_is_judged_stale_after_it() {
+    let (output, _) = run_clock_mode("timer-pending-kick", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "pending-kick ");
+    assert_eq!(
+        fields["answered"], "4321",
+        "the getpid is answered: {fields:?}"
+    );
+    assert_eq!(
+        fields["mask"], "0",
+        "the injected mask call succeeds: {fields:?}"
+    );
+    assert_eq!(fields["events"], "0", "{fields:?}");
+    assert_eq!(fields["due"], "0", "{fields:?}");
+    assert_eq!(
+        fields["stale"], "1",
+        "the held kick is judged stale: {fields:?}"
+    );
+}
+
+/// A kick raised in a getpid callback is still pending when that getpid's
+/// completion delivers a SIGALRM to the guest's handler. The SIGALRM goes
+/// first (the lower number), and its trampoline's action holds the kick, so
+/// the kick arrives only after the guest's handler has returned (the handler
+/// sees no kick judged yet) and is then judged stale. Without that hold the
+/// kernel delivers the kick on top of the trampoline's entry, and the kick
+/// handler ends the process (`TIMER_KICK_IN_RUNTIME_STATUS`).
+#[tokio::test(flavor = "current_thread")]
+async fn a_sigalrm_trampoline_holds_a_pending_kick_until_the_handler_returns() {
+    let (output, _) = run_clock_mode_with(
+        "timer-kick-sigalrm",
+        false,
+        &[(reverie_liteinst::SIGALRM_HANDLERS_ENV, "1")],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "kick-sigalrm ");
+    assert_eq!(
+        fields["answered"], "4321",
+        "the getpid is answered: {fields:?}"
+    );
+    assert_eq!(
+        fields["runs"], "1",
+        "the guest's handler runs once: {fields:?}"
+    );
+    assert_eq!(
+        fields["stale-in-handler"], "0",
+        "no kick is judged while the handler runs: {fields:?}"
+    );
+    assert_eq!(fields["due"], "0", "{fields:?}");
+    assert_eq!(
+        fields["stale"], "1",
+        "the kick is judged after it: {fields:?}"
+    );
+}
+
+/// Timers that expire at the branch right before a trapped getpid, 20,000
+/// times: every one overflows and is judged exactly once, due (its kick
+/// interrupted the guest before the getpid and the timer callback ran) or
+/// stale (with the interrupt's skid the kick was still pending when the getpid
+/// trapped; the runtime's actions held it while the call was handled, and the
+/// callback had cancelled the timer). A kick delivered on top of the runtime's
+/// entry would end the process (`TIMER_KICK_IN_RUNTIME_STATUS`).
+#[tokio::test(flavor = "current_thread")]
+async fn timer_kicks_at_a_trapped_syscall_are_judged_once_each() {
+    let (output, _) = run_clock_mode("timer-at-syscall", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "timer-at-syscall ");
+    let number = |name: &str| fields[name].parse::<u64>().unwrap();
+    let iterations = number("iterations");
+    assert_eq!(number("armed"), iterations, "{fields:?}");
+    assert_eq!(
+        number("due") + number("stale"),
+        iterations,
+        "every timer's kick is judged once: {fields:?}"
+    );
+    assert_eq!(
+        number("events"),
+        number("due"),
+        "a due kick runs the timer callback: {fields:?}"
+    );
+    println!("{fields:?}");
 }
 
 /// Runs the lifecycle guest in one of its clock modes with LiteInst site

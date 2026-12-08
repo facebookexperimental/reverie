@@ -1138,7 +1138,149 @@ pub struct NativeSyscallResult {
 /// Original guest pointers are passed unchanged and checked by Linux under the
 /// supplied guest permissions. Caller permissions are restored before the first
 /// return-side memory access, even if Linux changes PKRU or returns an error.
+///
+/// Under the paused clock the call keeps the timer kick held
+/// ([`timer_kick_mask`]): a call that installs a signal mask of its own for
+/// its duration or after it (`rt_sigprocmask`, `rt_sigsuspend`, `ppoll`,
+/// `pselect6`, `epoll_pwait`, `epoll_pwait2`, `io_pgetevents`) gets a copy of
+/// the guest's mask with the kick held (an unblock never releases it), so a
+/// kick already raised cannot be delivered into the runtime code that issued
+/// the call; a call that would let the guest take the kick (`rt_sigtimedwait`,
+/// `signalfd`, `signalfd4`) gets a copy without it; and the masks Linux
+/// returns (`rt_sigprocmask`'s old set, `rt_sigpending`) are given back to the
+/// guest without it. A mask the runtime cannot copy is passed unchanged, and
+/// Linux answers it as it would the guest (EFAULT).
 pub unsafe fn raw_syscall6_with_result(
+    number: i64,
+    args: [u64; 6],
+    guest_pkru: Option<u32>,
+) -> NativeSyscallResult {
+    #[cfg(target_arch = "x86_64")]
+    if paused_clock() {
+        return unsafe { forward_holding_kick(number, args, guest_pkru) };
+    }
+    unsafe { raw_syscall6_with_result_as_given(number, args, guest_pkru) }
+}
+
+/// [`raw_syscall6_with_result`] with the paused clock's kick held.
+///
+/// # Safety
+/// As [`raw_syscall6_with_result`].
+#[cfg(target_arch = "x86_64")]
+unsafe fn forward_holding_kick(
+    number: i64,
+    args: [u64; 6],
+    guest_pkru: Option<u32>,
+) -> NativeSyscallResult {
+    const SIGSET: u64 = core::mem::size_of::<u64>() as u64;
+    const SYS_IO_PGETEVENTS: i64 = 333;
+    let kick = timer_kick_mask();
+    // The copies below live in protection key 0 memory, which Linux reads
+    // under the guest's rights: a guest whose rights deny key 0 gets its call
+    // unchanged. Then only a kick raised before the trap could reach the
+    // runtime, and the kick handler ends the process by name if one does
+    // (`TIMER_KICK_IN_RUNTIME_STATUS`).
+    if guest_pkru.is_some_and(|pkru| pkru & 0b11 != 0) {
+        return unsafe { raw_syscall6_with_result_as_given(number, args, guest_pkru) };
+    }
+    let read = |address: u64| -> Option<u64> {
+        let mut word = 0_u64;
+        crate::guest::sigalrm::copy_within_process(address, (&raw mut word) as u64, 8)
+            .ok()
+            .map(|()| word)
+    };
+    let mut args = args;
+    // The copies the call reads: they live until it returns.
+    let mut mask = 0_u64;
+    let mut sigset = [0_u64; 2];
+    let mut returned = [0_u64; 2];
+    let hold = |set: u64| set | kick;
+    let release = |set: u64| set & !kick;
+    match number {
+        libc::SYS_rt_sigprocmask if args[3] == SIGSET => {
+            if args[1] != 0
+                && let Some(set) = read(args[1])
+            {
+                mask = if args[0] as i32 == libc::SIG_UNBLOCK {
+                    release(set)
+                } else {
+                    hold(set)
+                };
+                args[1] = (&raw const mask) as u64;
+            }
+            returned[0] = args[2];
+        }
+        libc::SYS_rt_sigsuspend if args[1] == SIGSET => {
+            if let Some(set) = read(args[0]) {
+                mask = hold(set);
+                args[0] = (&raw const mask) as u64;
+            }
+        }
+        libc::SYS_ppoll if args[4] == SIGSET && args[3] != 0 => {
+            if let Some(set) = read(args[3]) {
+                mask = hold(set);
+                args[3] = (&raw const mask) as u64;
+            }
+        }
+        libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2 if args[5] == SIGSET && args[4] != 0 => {
+            if let Some(set) = read(args[4]) {
+                mask = hold(set);
+                args[4] = (&raw const mask) as u64;
+            }
+        }
+        // Both take a `{ const sigset_t *, size_t }` pair at their last
+        // argument.
+        libc::SYS_pselect6 | SYS_IO_PGETEVENTS if args[5] != 0 => {
+            if let (Some(pointer), Some(size)) = (read(args[5]), read(args[5].wrapping_add(8)))
+                && pointer != 0
+                && size == SIGSET
+                && let Some(set) = read(pointer)
+            {
+                mask = hold(set);
+                sigset = [(&raw const mask) as u64, SIGSET];
+                args[5] = (&raw const sigset) as u64;
+            }
+        }
+        libc::SYS_rt_sigtimedwait if args[3] == SIGSET => {
+            if let Some(set) = read(args[0]) {
+                mask = release(set);
+                args[0] = (&raw const mask) as u64;
+            }
+        }
+        libc::SYS_signalfd | libc::SYS_signalfd4 if args[2] == SIGSET => {
+            if let Some(set) = read(args[1]) {
+                mask = release(set);
+                args[1] = (&raw const mask) as u64;
+            }
+        }
+        libc::SYS_rt_sigpending if args[1] == SIGSET => returned[1] = args[0],
+        _ => {}
+    }
+    let result = unsafe { raw_syscall6_with_result_as_given(number, args, guest_pkru) };
+    if result.result >= 0 {
+        for address in returned {
+            if address != 0
+                && let Some(set) = read(address)
+                && set & kick != 0
+            {
+                let cleared = release(set);
+                let _ = crate::guest::sigalrm::copy_within_process(
+                    (&raw const cleared) as u64,
+                    address,
+                    8,
+                );
+            }
+        }
+    }
+    let _ = (&mask, &sigset);
+    result
+}
+
+/// [`raw_syscall6_with_result`] exactly as given.
+///
+/// # Safety
+/// As [`raw_syscall6_with_result`].
+unsafe fn raw_syscall6_with_result_as_given(
     number: i64,
     args: [u64; 6],
     guest_pkru: Option<u32>,
@@ -1531,7 +1673,9 @@ pub fn paused_clock_descriptor() -> libc::c_int {
 
 /// Records `fd` as the counter the paused boundaries control (-1 for none).
 /// Call with signals that could reach a runtime entry excluded or before any
-/// is installed, on the counter's own thread.
+/// is installed, on the counter's own thread. Its callers bind the clock
+/// (`rcb-clock`) or fork a child of the Tool host (`coordinator-rpc`).
+#[cfg(any(feature = "coordinator-rpc", feature = "rcb-clock"))]
 pub(crate) fn set_paused_clock_descriptor(fd: libc::c_int) {
     #[cfg(target_arch = "x86_64")]
     PAUSED_CLOCK_FD.store(fd, Ordering::Release);
@@ -1666,6 +1810,45 @@ pub(crate) unsafe fn resume_guest_counting(info: *mut libc::siginfo_t) {
     let _ = info;
 }
 
+/// The paused clock's timer kick: Reverie's perf-timer signal
+/// (`reverie::PERF_EVENT_SIGNAL`, SIGSTKFLT), which the counter's overflow
+/// sends to the thread (`F_SETSIG`). Not a realtime signal, so Linux never
+/// fails to queue it and never falls back to SIGIO (fs/fcntl.c
+/// `send_sigio_to_task`, kernel/signal.c: a queue overflow aborts only
+/// realtime signals).
+#[cfg(feature = "rcb-clock")]
+pub const TIMER_KICK_SIGNAL: libc::c_int = reverie::PERF_EVENT_SIGNAL as libc::c_int;
+
+/// The kick's bit in a signal set while the paused clock is selected, else
+/// 0. The runtime holds it explicitly in every context of its own, whether or
+/// not it delivers signals itself: the runtime actions' `sa_mask`
+/// (`guest::runtime_mask::runtime_action_mask`), the SIGALRM trampoline's
+/// action (`guest::sigalrm::physical_action`), the continuation's mask, and
+/// every forwarded call that installs a mask of its own
+/// ([`raw_syscall6_with_result`]). It keeps the kick out of the guest's
+/// physical masks and actions (`guest::signal::reserved_signal_mask`,
+/// `guest::host::injected_syscall_guard`). So a kick interrupts only guest
+/// code.
+pub fn timer_kick_mask() -> u64 {
+    #[cfg(feature = "rcb-clock")]
+    if paused_clock() {
+        return 1 << (TIMER_KICK_SIGNAL - 1);
+    }
+    0
+}
+
+/// Whether `signal` is the timer kick of a selected paused clock.
+pub fn is_timer_kick(signal: libc::c_int) -> bool {
+    (1..=64).contains(&signal) && timer_kick_mask() & (1 << (signal - 1)) != 0
+}
+
+/// Whether this thread is inside the SIGSYS handler (for the timer kick's
+/// handler, `guest::clock`).
+#[cfg(feature = "rcb-clock")]
+pub(crate) fn in_sigsys_handler() -> bool {
+    IN_HANDLER.get()
+}
+
 static PAUSED_CLOCK_LOST: AtomicBool = AtomicBool::new(false);
 
 /// Whether the paused clock's counter was found unable to count (a read
@@ -1676,7 +1859,9 @@ pub fn paused_clock_lost() -> bool {
     PAUSED_CLOCK_LOST.load(Ordering::Acquire)
 }
 
-/// Forgets an inherited loss: a fork child binds a fresh counter.
+/// Forgets an inherited loss: a fork child binds a fresh counter (the clock,
+/// `rcb-clock`, is its one caller).
+#[cfg(feature = "rcb-clock")]
 pub(crate) fn clear_paused_clock_lost() {
     PAUSED_CLOCK_LOST.store(false, Ordering::Release);
 }
@@ -1844,6 +2029,23 @@ unsafe extern "C" {
 ))]
 unsafe extern "C" {
     fn reverie_inguest_paused_clock_start();
+}
+
+/// Whether `ip` is the first instruction of one of the paused clock's
+/// runtime signal entries (SIGSYS, with or without protection keys,
+/// instruction-fault SIGSEGV, and SIGALRM's trampoline). A signal the kernel
+/// delivers on top of a runtime signal it has just delivered interrupts that
+/// entry there; a timer kick does so only if that runtime action failed to
+/// hold it. For the timer kick's handler (`guest::clock`).
+#[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
+pub(crate) fn is_paused_runtime_entry(ip: u64) -> bool {
+    [
+        reverie_inguest_paused_sigsys as *const () as u64,
+        reverie_inguest_paused_sigsys_pkru as *const () as u64,
+        reverie_inguest_paused_sigsegv as *const () as u64,
+    ]
+    .contains(&ip)
+        || crate::guest::sigalrm::is_paused_trampoline_entry(ip)
 }
 
 /// The `SIGSEGV` entry for instruction faults: the paused-clock prefix

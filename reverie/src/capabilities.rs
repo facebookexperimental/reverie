@@ -541,6 +541,17 @@ impl BackendCapabilities {
         ..Self::PTRACE
     };
 
+    /// `reverie-liteinst`'s in-guest runtime with syscall site patching off:
+    /// every guest syscall traps into the runtime, so it can run the paused
+    /// guest clock (the counter counts only while guest code runs) and arm
+    /// its overflow as an imprecise timer (`Guest::set_timer`). Its own row so
+    /// that a capability only this route has can be stated for it alone.
+    /// Today it states exactly what [`Self::LITEINST_IN_GUEST`] does: in
+    /// particular `delivers_preemption_timer_events` stays false, because
+    /// `Guest::set_timer_precise` is not delivered yet, and a tool that keys
+    /// preemption on that flag also arms precise timers.
+    pub const LITEINST_IN_GUEST_TRAP: Self = Self::LITEINST_IN_GUEST;
+
     /// `reverie-sabre`: the tool runs inside the guest process as a SaBRe
     /// plugin, under a ptrace supervisor that reaps processes.
     pub const SABRE: Self = Self {
@@ -826,6 +837,19 @@ mod tests {
         );
     }
 
+    /// The trap route's row states what in-guest LiteInst's does until a
+    /// capability of its own differs; in particular it claims no preemption
+    /// timer delivery while precise timers are not delivered.
+    #[test]
+    fn liteinst_in_guest_trap_capabilities_are_liteinst_in_guests() {
+        assert_eq!(
+            table(BackendCapabilities::LITEINST_IN_GUEST_TRAP),
+            table(BackendCapabilities::LITEINST_IN_GUEST)
+        );
+        // A property of the constant, so checked when the test compiles.
+        const { assert!(!BackendCapabilities::LITEINST_IN_GUEST_TRAP.delivers_preemption_timer_events) };
+    }
+
     /// A kernel either walks a dying thread's robust list or never does: no
     /// constant claims both, so a tool never marks a word that Linux's own
     /// walk marks again.
@@ -835,6 +859,10 @@ mod tests {
             ("PTRACE", BackendCapabilities::PTRACE),
             ("E9PATCH", BackendCapabilities::E9PATCH),
             ("LITEINST_IN_GUEST", BackendCapabilities::LITEINST_IN_GUEST),
+            (
+                "LITEINST_IN_GUEST_TRAP",
+                BackendCapabilities::LITEINST_IN_GUEST_TRAP,
+            ),
             ("SABRE", BackendCapabilities::SABRE),
             ("DBT", BackendCapabilities::DBT),
             ("KVM", BackendCapabilities::KVM),
@@ -869,6 +897,7 @@ mod tests {
             BackendCapabilities::PTRACE,
             BackendCapabilities::E9PATCH,
             BackendCapabilities::LITEINST_IN_GUEST,
+            BackendCapabilities::LITEINST_IN_GUEST_TRAP,
             BackendCapabilities::SABRE,
             BackendCapabilities::DBT,
             BackendCapabilities::KVM,

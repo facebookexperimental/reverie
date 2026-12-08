@@ -231,3 +231,57 @@ fn hardware_paused_clock_preserves_exact_branch_trajectory() {
     .join()
     .unwrap();
 }
+
+/// The disabled sampling clock counts exactly as the disabled counting clock
+/// does, and, unlike it, takes an overflow period while disabled: Linux
+/// refuses `PERF_EVENT_IOC_PERIOD` on a period-0 counting event (EINVAL,
+/// kernel/events/core.c `_perf_event_period`: not a sampling event).
+#[cfg_attr(
+    fbcode_build,
+    ignore = "fbsource-disabled: sandcastle-env: needs exact PMU branch counts"
+)]
+#[test]
+fn hardware_paused_sampling_clock_counts_exactly_and_takes_a_period() {
+    use perf_event_open_sys::bindings as perf;
+    std::thread::spawn(|| {
+        let clock = unsafe {
+            InGuestRcbCounter::current_thread_disabled_sampling_with_syscall_gate(native_gate)
+        }
+        .expect("hardware PMU clock required; this test does not skip unavailable hosts");
+        let fd = unsafe { clock.boundary_fd() }.as_raw_fd();
+        assert_eq!(unsafe { clock.read_paused_once() }, Ok(0));
+        let mut expected = 0;
+        for branches in [1, 2, 17, 33, 1, 9] {
+            assert_eq!(unsafe { reverie_test_counted_boundary(fd, branches) }, 0);
+            expected += branches;
+            assert_eq!(unsafe { clock.read_paused_once() }, Ok(expected));
+        }
+        let mut period = 1_000_000_u64;
+        let set = |fd: i32, period: &mut u64| unsafe {
+            native_gate(
+                libc::SYS_ioctl,
+                [
+                    fd as u64,
+                    perf::PERIOD as u64,
+                    period as *mut u64 as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        assert_eq!(set(fd, &mut period), 0, "a sampling clock takes a period");
+        assert_eq!(unsafe { clock.read_paused_once() }, Ok(expected));
+        let counting =
+            unsafe { InGuestRcbCounter::current_thread_disabled_with_syscall_gate(native_gate) }
+                .unwrap();
+        let counting_fd = unsafe { counting.boundary_fd() }.as_raw_fd();
+        assert_eq!(
+            set(counting_fd, &mut period),
+            -i64::from(libc::EINVAL),
+            "a counting clock does not"
+        );
+    })
+    .join()
+    .unwrap();
+}

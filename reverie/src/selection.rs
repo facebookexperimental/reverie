@@ -1185,7 +1185,7 @@ pub fn implemented_cells() -> &'static [ImplementedCell] {
                 honors_thread_ownership: false,
                 notes: "preload in-guest trap; dynamic non-AT_SECURE single-thread envelope; thread creation and exec refuse by name",
             },
-            capabilities: BackendCapabilities::LITEINST_IN_GUEST,
+            capabilities: BackendCapabilities::LITEINST_IN_GUEST_TRAP,
             backend: BackendId("reverie-liteinst-preload"),
         },
         ImplementedCell {
@@ -2989,6 +2989,11 @@ mod tests {
         assert_eq!(
             by_id("V4-preload-trap").capabilities,
             BackendCapabilities::LITEINST_IN_GUEST
+        );
+        // The trap route cites its own row, which today states the same values.
+        assert_eq!(
+            by_id("V4-preload-trap").capabilities,
+            BackendCapabilities::LITEINST_IN_GUEST_TRAP
         );
         assert_eq!(
             by_id("V5-preload-patch").capabilities,

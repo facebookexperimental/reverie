@@ -138,6 +138,13 @@ pub trait HostRuntime: Send + Sync + 'static {
     fn exit_process_stats(&self, tid: Pid) -> io::Result<()>;
     /// Reads the guest thread's retired-conditional-branch clock.
     fn read_clock(&self) -> io::Result<u64>;
+    /// Arms the guest thread's single imprecise timer: a timer event, at the
+    /// guest's next instruction once the clock has advanced at least `rcbs`
+    /// past its current value (`Guest::set_timer`). `EINVAL` for 0; by
+    /// default `ENOSYS`, for a runtime that delivers no timer.
+    fn arm_timer(&self, _rcbs: u64) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
     /// Whether a guest `rt_sigaction`-family call may be forwarded.
     fn signal_action_supported(&self, number: i64, args: [u64; 6]) -> bool;
     /// The signals the runtime keeps for itself; stripped from any set the
@@ -2328,6 +2335,113 @@ where
         }
         // The instruction callback can send the guest a signal that ends it;
         // it then ends before the instruction completes.
+        if let Some(ending) = deliver_staged_signals(tool, &mut guest) {
+            drop(guest);
+            drop(tool_arc);
+            finish_ending(self, lease, (tid, pid), ending);
+        }
+    }
+
+    /// Runs the Tool's timer callback (`Tool::handle_timer_event`) for the
+    /// guest thread whose saved registers are `context`, at the point its
+    /// expired timer interrupted it. Nothing is answered: the guest resumes
+    /// where it was, unless the callback changes the context or its staged
+    /// signals end the guest.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::dispatch_instruction`]: on the genuine interrupted guest
+    /// thread, with its unique live saved context.
+    pub unsafe fn dispatch_timer(&self, context: &mut RegisterContext) {
+        if self.native_threads.is_some() {
+            fatal(126);
+        }
+        #[cfg(feature = "exec-private-init")]
+        self.refuse_if_mapped_successor_pending();
+        #[cfg(feature = "exec-private-successor")]
+        self.refuse_if_prepared_exec_pending();
+
+        let _scratch_scope = DispatchScratchScope::enter();
+        let _active = self.begin_dispatch();
+        let (tid, pid) = event_identity();
+        let ppid = (pid != self.root_pid).then(|| raw_pid(libc::SYS_getppid));
+        let tool_arc = self.tool_process().unwrap_or_else(|| fatal(126));
+        let tool: &ToolProcess<T> = &tool_arc;
+        let mut lease = self
+            .states
+            .checkout(tid.as_raw(), || self.new_thread_state(tool, tid))
+            .unwrap_or_else(|| fatal(126));
+        let is_new = lease.is_new();
+        let state = lease.state_mut();
+        let tail = TailResult::default();
+        let mut event = SyscallEvent {
+            number: -1,
+            args: [0; 6],
+            instruction_pointer: NativeIsa::instruction_pointer(context),
+            result: 0,
+            context: context as *mut RegisterContext as usize,
+            dispatch: SyscallDispatch::InstalledHook,
+            guest_pkru: None,
+            unsupported_refusal: None,
+        };
+        let mut guest = InGuest::<T, R> {
+            event: &mut event,
+            tid,
+            pid,
+            ppid,
+            state,
+            rpc: &self.rpc,
+            native: None,
+            tail: &tail,
+            cpuid_interception: self.cpuid_interception,
+            admit_threads: self.admit_threads,
+            thread_birth: self.thread_birth_ops(),
+            fork_parent_state: None,
+            runtime: &self.runtime,
+            staged_signals: Vec::new(),
+            staged_signal_delivery: false,
+            in_syscall_handler: false,
+            #[cfg(feature = "exec-native-injection")]
+            exec: None,
+            #[cfg(feature = "exec-native-injection")]
+            mapping_driver: self.native_exec_driver.as_deref(),
+            #[cfg(feature = "exec-native-injection")]
+            native_exec_admitted: self.native_exec_admitted(),
+            #[cfg(feature = "exec-native-injection")]
+            native_exec_route_active: self.native_exec_admitted(),
+            unsupported_refusal: None,
+            injected_syscalls: 0,
+        };
+        if is_new
+            && self.admit_threads
+            && let Err(error) = self.runtime.verify_thread_admission(tid)
+        {
+            tool_fatal(126, &Error::from(error));
+        }
+        let mut lifecycle =
+            CallbackLifecycle::new(is_new, is_new && tid.as_raw() == self.root_pid.as_raw());
+        if let Err(failure) = enter_tool_callbacks(tool, &mut guest, &mut lifecycle) {
+            match failure {
+                EntryFailure::Tool(error) => tool_fatal(124, &error),
+                EntryFailure::Ending(ending) => {
+                    drop(guest);
+                    drop(tool_arc);
+                    finish_ending(self, lease, (tid, pid), ending);
+                }
+            }
+        }
+        let outcome = drive_callback(
+            tool.as_ref()
+                .expect("checked live Tool")
+                .handle_timer_event(&mut guest),
+            &tail,
+        );
+        if let Err(ending) = callback_result(outcome) {
+            drop(guest);
+            drop(tool_arc);
+            finish_ending(self, lease, (tid, pid), ending);
+        }
+        // The timer callback can send the guest a signal that ends it.
         if let Some(ending) = deliver_staged_signals(tool, &mut guest) {
             drop(guest);
             drop(tool_arc);
@@ -4859,6 +4973,16 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
 }
 
 // TODO-HUMAN-REVIEW(PR-127): Review injected process/signal safety policy.
+/// Whether forwarding `number(args)` would install a new action for the
+/// paused clock's timer kick (`crate::trap::is_timer_kick`). That action is
+/// the runtime's own handler, which delivers the timer: a guest action in its
+/// place would leave timers undelivered, or end the process at the next kick.
+/// The guest's own call is not refused (the Tool sees it and decides what the
+/// guest sees, `signal::signal_action_supported`); only its forward is.
+fn replaces_timer_kick_action(number: i64, args: [u64; 6]) -> bool {
+    number == libc::SYS_rt_sigaction && args[1] != 0 && crate::trap::is_timer_kick(args[0] as i32)
+}
+
 fn injected_syscall_guard(
     runtime: &impl HostRuntime,
     number: i64,
@@ -4928,7 +5052,8 @@ fn injected_syscall_guard(
         (!runtime.signal_action_supported(number, args)
             && !super::sigalrm::decides_action(number, args))
         // AUTONOMOUS-BOT-IMPLEMENTED
-        || (number == libc::SYS_sigaltstack && args[0] != 0);
+        || (number == libc::SYS_sigaltstack && args[0] != 0)
+        || replaces_timer_kick_action(number, args);
 
     if unsupported_process {
         Some(Errno::EOPNOTSUPP)
@@ -6022,13 +6147,32 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
 
     // TODO-HUMAN-REVIEW(PR-326): Review the coarse
     // syscall-boundary clock until the minimal ptrace supervisor wires PMU delivery.
-    fn set_timer(&mut self, _sched: TimerSchedule) -> Result<(), Error> {
-        // Nothing in the guest arms an RCB threshold or dispatches
-        // `Tool::handle_timer_event`. Accepting the request would let a Tool
-        // believe a CPU-bound thread is bounded while it runs unpreempted to
-        // its next syscall, so refuse, as reverie-dbt does, and let a Tool
-        // that needs preemption fail closed. Clock reads still work.
-        Err(Errno::ENOSYS.into())
+    fn set_timer(&mut self, sched: TimerSchedule) -> Result<(), Error> {
+        // The paused guest clock's runtime arms its counter's overflow and
+        // dispatches `Tool::handle_timer_event` when it expires
+        // (`clock::arm_timer`); every other runtime refuses with ENOSYS, as
+        // reverie-dbt does, so a Tool that needs preemption fails closed
+        // rather than believe a CPU-bound thread is bounded. A native image's
+        // services deliver no timer either.
+        if self.native.is_some() {
+            return Err(Errno::ENOSYS.into());
+        }
+        let rcbs = match sched {
+            TimerSchedule::Rcbs(rcbs) | TimerSchedule::RcbsAndInstructions(rcbs, _) => rcbs,
+            // As reverie-ptrace converts a duration (`Timer::as_ticks`):
+            // assume 0.6 conditional branches per nanosecond.
+            TimerSchedule::Time(duration) => duration
+                .as_secs()
+                .saturating_mul(600_000_000)
+                .saturating_add(u64::from(duration.subsec_nanos()) * 6 / 10),
+        };
+        // An errno stays an errno for the Tool, as the refusal always was.
+        self.runtime
+            .arm_timer(rcbs)
+            .map_err(|error| match error.raw_os_error() {
+                Some(raw) => Errno::new(raw).into(),
+                None => Error::from(error),
+            })
     }
 
     fn set_timer_precise(&mut self, _sched: TimerSchedule) -> Result<(), Error> {

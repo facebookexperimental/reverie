@@ -138,6 +138,13 @@ impl HostRuntime for LiteinstRuntime {
         runtime::read_guest_rcb_clock()
     }
 
+    /// The paused guest clock's imprecise timer, where installation selected
+    /// that clock (site patching off); `ENOSYS` everywhere else
+    /// (`reverie_inguest::guest::clock::arm_timer`).
+    fn arm_timer(&self, rcbs: u64) -> io::Result<()> {
+        reverie_inguest::guest::clock::arm_timer(rcbs)
+    }
+
     fn signal_action_supported(&self, number: i64, args: [u64; 6]) -> bool {
         runtime::signal_action_supported(number, args)
     }
