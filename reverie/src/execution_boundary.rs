@@ -89,11 +89,10 @@ pub trait ExecutionBoundary: Send + Sync {
     /// Unsupported capture or an already-held collection can refuse before
     /// making a new reservation.
     ///
-    /// There is currently no nonfatal readiness query. Even a transient owner
-    /// that has not reached its held callback can make a reserved capture fail
-    /// the run before any pin is installed. Tools requiring reproducible run
-    /// outcomes must not use capture to poll readiness: an authenticated
-    /// all-held barrier or a nonfatal readiness mechanism is still required.
+    /// This strict operation fails the run when an owner is not ready, even
+    /// before any pin is installed. Do not use it to poll readiness; use
+    /// [`Self::try_capture_retained_tasks`] to distinguish a not-ready inventory
+    /// from a successful live capture without aborting for host arrival order.
     ///
     /// Capture failure, release failure and abandonment can synchronously call
     /// [`crate::GlobalTool::report_backend_failure`]. Do not hold a lock that
@@ -103,6 +102,54 @@ pub trait ExecutionBoundary: Send + Sync {
     ) -> Result<Box<dyn RetainedTaskSnapshot + '_>, ExecutionBoundaryRefusal> {
         Err(ExecutionBoundaryRefusal::UnsupportedBackend)
     }
+
+    /// Attempt the same checked capture without failing the run merely because
+    /// retained owners have not all reached a capturable state.
+    ///
+    /// [`RetainedTaskCaptureAttempt::NotReady`] changes no custody, collection
+    /// sequence or reservation, installs no pins and publishes no run failure.
+    /// It grants no continuation or admission authority. The backend derives
+    /// readiness from its own owners and native-work records, not caller facts.
+    /// A successful result carries the same live capture and limitations as
+    /// [`Self::capture_retained_tasks`], not a copied readiness assertion.
+    ///
+    /// Not-ready reasons are observations, not scheduling order or a promise
+    /// that waiting will make progress. Coordinate actual owner transitions;
+    /// do not busy-poll or turn the number of attempts into guest-visible state.
+    /// Identity/stop failures are not not-ready results. Failure after pinning
+    /// still fails the run and retains terminal recovery, and may synchronously
+    /// reenter [`crate::GlobalTool::report_backend_failure`]. Hold no lock that
+    /// callback may acquire, including when dropping a successful capture.
+    fn try_capture_retained_tasks(
+        &self,
+    ) -> Result<RetainedTaskCaptureAttempt<'_>, ExecutionBoundaryRefusal> {
+        Err(ExecutionBoundaryRefusal::UnsupportedBackend)
+    }
+}
+
+/// Why an attempt cannot yet capture the backend's complete retained inventory.
+/// These reasons convey no execution permission or physical-membership proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetainedTaskPendingReason {
+    /// Registration, initialization or retirement has not produced matching
+    /// complete retained-owner inventories.
+    OwnerInTransition,
+    /// An owner has no installed observer or is outside its held callback.
+    OwnerNotHeld,
+    /// A retained native operation is not affirmatively closed and complete.
+    NativeWorkUnsettled,
+    /// Retained vfork ownership still excludes capture. This can last until
+    /// final child retirement, including after a successful exec.
+    RetainedVforkChild,
+}
+
+/// Either an observation without custody changes, or an actual live capture.
+pub enum RetainedTaskCaptureAttempt<'a> {
+    /// No pin, reservation, sequence or execution grant was changed.
+    NotReady(RetainedTaskPendingReason),
+    /// Every member is pinned and checked under the snapshot's existing
+    /// contract. Dropping this value without release fails the run.
+    Captured(Box<dyn RetainedTaskSnapshot + 'a>),
 }
 
 /// Read-only facts copied from one retained backend generation. Copying these
@@ -137,7 +184,7 @@ pub struct RetainedTaskFacts {
 pub trait RetainedTaskSnapshot: Send + Sync {
     /// Checked, monotonically increasing collection identity within this run.
     fn sequence(&self) -> u64;
-    /// Every retained task, in host-dependent backend inventory order. Physical
+    /// Every retained task, in host-dependent backend order. Physical
     /// IDs and map identities also depend on the host. A Tool requiring
     /// reproducible decisions must translate those facts and canonicalize by
     /// its own stable identities before any guest-visible use; sorting by a

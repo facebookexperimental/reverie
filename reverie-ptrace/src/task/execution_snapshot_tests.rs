@@ -34,6 +34,8 @@ use reverie::MappingBacking;
 use reverie::MemoryMap;
 use reverie::NativeOperationGuest;
 use reverie::Pid;
+use reverie::RetainedTaskCaptureAttempt;
+use reverie::RetainedTaskPendingReason;
 use reverie::RetainedTaskSnapshot;
 use reverie::Subscription;
 use reverie::Tool;
@@ -73,6 +75,8 @@ enum Case {
     ChildReleasesPeer,
     InstalledEffectSibling,
     VforkRetained,
+    AttemptEffectSibling,
+    AttemptNativeClose,
 }
 
 impl Case {
@@ -91,6 +95,10 @@ impl Case {
 
     fn releases_peer(self) -> bool {
         matches!(self, Self::RootReleasesPeer | Self::ChildReleasesPeer)
+    }
+
+    fn attempts_capture(self) -> bool {
+        matches!(self, Self::AttemptEffectSibling | Self::AttemptNativeClose)
     }
 }
 
@@ -275,6 +283,17 @@ struct BoundarySeen {
 }
 
 #[derive(Default)]
+struct AttemptEvidence {
+    boundaries: Mutex<Vec<BoundarySeen>>,
+    pending: Mutex<Vec<RetainedTaskPendingReason>>,
+    effect_waiting: AtomicBool,
+    handler_release: Notify,
+    ready_after_effect: AtomicBool,
+    native_operation: Mutex<Option<NativeOperation>>,
+    operation_closed: AtomicBool,
+}
+
+#[derive(Default)]
 struct Evidence {
     boundaries: Mutex<Vec<BoundarySeen>>,
     captures: Mutex<Vec<u64>>,
@@ -296,6 +315,7 @@ struct Evidence {
     native_returned: AtomicBool,
     native_completion: Mutex<Option<NativeOperationCompletion>>,
     rename: Option<(usize, PathBuf, PathBuf)>,
+    attempt: AttemptEvidence,
 }
 
 thread_local! {
@@ -581,7 +601,9 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
             | Case::RootReleasesPeer
             | Case::ChildReleasesPeer
             | Case::InstalledEffectSibling
-            | Case::VforkRetained => unreachable!(),
+            | Case::VforkRetained
+            | Case::AttemptEffectSibling
+            | Case::AttemptNativeClose => unreachable!(),
         }
         Ok(())
     }
@@ -696,6 +718,291 @@ impl ExecutionBoundaryObserver<Global, usize> for ContinuationObserver {
     }
 }
 
+struct AttemptObserver {
+    config: Config,
+    root: bool,
+}
+
+fn expect_pending(
+    boundary: &dyn ExecutionBoundary,
+    evidence: &Evidence,
+    expected: RetainedTaskPendingReason,
+) {
+    let pending = match boundary.try_capture_retained_tasks() {
+        Ok(RetainedTaskCaptureAttempt::NotReady(reason)) => reason,
+        Ok(RetainedTaskCaptureAttempt::Captured(snapshot)) => {
+            snapshot.release().unwrap();
+            panic!("retry capture granted custody before the owner was ready");
+        }
+        Err(error) => panic!("retry capture fatally refused a pending owner: {error}"),
+    };
+    assert_eq!(pending, expected);
+    evidence.attempt.pending.lock().unwrap().push(pending);
+    // A readiness miss grants no permission and leaves this actual callback
+    // current. Progress below requires the peer's real handler completion.
+    boundary.check_current().unwrap();
+}
+
+fn expect_first_capture<'a>(
+    boundary: &'a dyn ExecutionBoundary,
+    evidence: &Evidence,
+    count: usize,
+) -> Box<dyn RetainedTaskSnapshot + 'a> {
+    let snapshot = match boundary.try_capture_retained_tasks() {
+        Ok(RetainedTaskCaptureAttempt::Captured(snapshot)) => snapshot,
+        Ok(RetainedTaskCaptureAttempt::NotReady(reason)) => {
+            panic!("retry capture stayed pending after authentic readiness: {reason:?}");
+        }
+        Err(error) => panic!("retry capture refused after authentic readiness: {error}"),
+    };
+    // The ptrace registry starts at zero. An earlier NotReady must neither
+    // reserve a collection nor consume the first published capture identity.
+    assert_eq!(
+        snapshot.sequence(),
+        1,
+        "NotReady consumed a capture sequence"
+    );
+    snapshot.check_current().unwrap();
+    assert_eq!(snapshot.members().len(), count);
+    let observations = evidence.attempt.boundaries.lock().unwrap();
+    let mut tids = Vec::new();
+    for fact in snapshot.members() {
+        let observed = observations
+            .iter()
+            .rev()
+            .find(|row| row.tid == fact.tid)
+            .unwrap();
+        assert_eq!(observed.kind, ExecutionBoundaryKind::ReadyAfterSyscall);
+        assert_eq!(fact.pid, observed.pid);
+        assert_eq!(fact.boundary_sequence, observed.sequence);
+        assert_eq!(fact.kind, observed.kind);
+        assert_eq!(fact.clock_ticks, observed.ticks);
+        assert!(fact.memory_map.complete);
+        fact.memory_map.validate().unwrap();
+        assert!(!fact.memory_map.mappings.is_empty());
+        assert!(
+            !tids.contains(&fact.tid),
+            "duplicate retry capture generation"
+        );
+        tids.push(fact.tid);
+    }
+    evidence.captures.lock().unwrap().push(snapshot.sequence());
+    snapshot
+}
+
+#[async_trait::async_trait]
+impl ExecutionBoundaryObserver<Global, usize> for AttemptObserver {
+    async fn observe(
+        &self,
+        global: &Global,
+        state: &usize,
+        boundary: &dyn ExecutionBoundary,
+    ) -> Result<(), Error> {
+        let evidence = &global.0;
+        assert!(self.config.case.attempts_capture());
+        assert_eq!(
+            self.root,
+            boundary.tid().as_raw() == evidence.root.load(Ordering::SeqCst)
+        );
+        boundary.check_current().unwrap();
+        {
+            let mut rows = evidence.attempt.boundaries.lock().unwrap();
+            let budget = if self.config.case == Case::AttemptEffectSibling {
+                5
+            } else {
+                2
+            };
+            assert!(
+                rows.len() < budget,
+                "retry fixture boundary budget exhausted"
+            );
+            if let Some(previous) = rows.iter().rev().find(|row| row.tid == boundary.tid()) {
+                assert!(boundary.sequence() > previous.sequence);
+            }
+            rows.push(BoundarySeen {
+                tid: boundary.tid(),
+                pid: boundary.pid(),
+                sequence: boundary.sequence(),
+                kind: boundary.kind(),
+                ticks: boundary.clock_ticks(),
+            });
+        }
+        evidence.changed.notify_waiters();
+
+        if boundary.kind() == ExecutionBoundaryKind::ArrivedAtSyscall {
+            if self.config.case == Case::AttemptEffectSibling && *state == 1 {
+                assert!(!self.root);
+                // Return normally, then let the actual syscall handler below
+                // publish that this installed owner is in its Effect phase.
+                return Ok(());
+            }
+            assert_eq!(
+                *state,
+                if self.config.case == Case::AttemptEffectSibling {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(self.root, self.config.case == Case::AttemptNativeClose);
+            assert!(evidence.capture_released.load(Ordering::SeqCst));
+            assert_eq!(
+                word(self.config.words, usize::from(!self.root)).load(Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                word(self.config.words, usize::from(self.root)).load(Ordering::SeqCst),
+                0
+            );
+            return Err(anyhow::anyhow!(FINISHED).into());
+        }
+
+        assert_eq!(boundary.kind(), ExecutionBoundaryKind::ReadyAfterSyscall);
+        if !self.root {
+            assert_eq!(self.config.case, Case::AttemptEffectSibling);
+            if *state == 1 {
+                return Ok(());
+            }
+            assert_eq!(*state, 2);
+            assert!(evidence.attempt.effect_waiting.load(Ordering::SeqCst));
+            assert_eq!(
+                evidence.attempt.pending.lock().unwrap().as_slice(),
+                [RetainedTaskPendingReason::OwnerNotHeld]
+            );
+            evidence
+                .attempt
+                .ready_after_effect
+                .store(true, Ordering::SeqCst);
+            evidence.changed.notify_waiters();
+            evidence.peer_release.notified().await;
+            assert!(evidence.capture_released.load(Ordering::SeqCst));
+            evidence.peer_returned.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        assert_eq!(*state, 1);
+        if self.config.case == Case::AttemptEffectSibling {
+            wait_for(evidence, || {
+                evidence.attempt.effect_waiting.load(Ordering::SeqCst)
+            })
+            .await;
+            expect_pending(boundary, evidence, RetainedTaskPendingReason::OwnerNotHeld);
+            assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+            assert_eq!(word(self.config.words, 1).load(Ordering::SeqCst), 0);
+            evidence.attempt.handler_release.notify_one();
+            wait_for(evidence, || {
+                evidence.attempt.ready_after_effect.load(Ordering::SeqCst)
+            })
+            .await;
+        } else {
+            assert_eq!(self.config.case, Case::AttemptNativeClose);
+            assert!(evidence.native_returned.load(Ordering::SeqCst));
+            assert_eq!(evidence.native_observations.load(Ordering::SeqCst), 1);
+            expect_pending(
+                boundary,
+                evidence,
+                RetainedTaskPendingReason::NativeWorkUnsettled,
+            );
+            assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+            let operation = evidence
+                .attempt
+                .native_operation
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap();
+            assert!(!operation.effects_complete());
+            // The real native result arrived before installation. Closing its
+            // original host-side operation issues no further guest operation.
+            operation.close();
+            assert!(operation.effects_complete());
+            evidence
+                .attempt
+                .operation_closed
+                .store(true, Ordering::SeqCst);
+        }
+
+        let snapshot = expect_first_capture(
+            boundary,
+            evidence,
+            if self.config.case == Case::AttemptEffectSibling {
+                2
+            } else {
+                1
+            },
+        );
+        assert_eq!(word(self.config.words, 0).load(Ordering::SeqCst), 0);
+        assert_eq!(word(self.config.words, 1).load(Ordering::SeqCst), 0);
+        snapshot.release().unwrap();
+        boundary.check_current().unwrap();
+        evidence.capture_released.store(true, Ordering::SeqCst);
+        if self.config.case == Case::AttemptEffectSibling {
+            evidence.peer_release.notify_one();
+            let _pending = PendingCallback(evidence.clone());
+            std::future::pending::<()>().await;
+            unreachable!("retry initiator resumed before the peer's syscall sentinel");
+        }
+        Ok(())
+    }
+}
+
+async fn handle_attempt_syscall<G: Guest<SnapshotTool>>(
+    config: &Config,
+    guest: &mut G,
+    call: Syscall,
+    evidence: &Arc<Evidence>,
+) -> Result<i64, Error> {
+    if call.number() == Sysno::getppid {
+        assert_eq!(config.case, Case::AttemptEffectSibling);
+        assert!(!guest.is_root_process());
+        assert_eq!(*guest.thread_state(), 1);
+        {
+            let rows = evidence.attempt.boundaries.lock().unwrap();
+            let arrived = rows
+                .iter()
+                .rev()
+                .find(|row| row.tid == guest.tid())
+                .unwrap();
+            assert_eq!(arrived.kind, ExecutionBoundaryKind::ArrivedAtSyscall);
+        }
+        *guest.thread_state_mut() = 2;
+        evidence
+            .attempt
+            .effect_waiting
+            .store(true, Ordering::SeqCst);
+        evidence.changed.notify_waiters();
+        evidence.attempt.handler_release.notified().await;
+        assert_eq!(
+            evidence.attempt.pending.lock().unwrap().as_slice(),
+            [RetainedTaskPendingReason::OwnerNotHeld]
+        );
+        return Ok(702);
+    }
+    assert_eq!(call.number(), Sysno::getpid);
+    assert_eq!(*guest.thread_state(), 0);
+    if config.case == Case::AttemptNativeClose {
+        assert!(guest.is_root_process());
+        let operation = NativeOperation::new(Arc::new(ObserverlessOperation(
+            evidence.native_observations.clone(),
+        )));
+        {
+            let mut bound = NativeOperationGuest::new(guest, operation.clone())?;
+            let returned = bound.inject(Getuid::new()).await?;
+            assert_eq!(returned, i64::from(unsafe { libc::getuid() }));
+        }
+        evidence.native_returned.store(true, Ordering::SeqCst);
+        assert!(!operation.effects_complete());
+        *evidence.native_completion.lock().unwrap() = Some(operation.completion());
+        *evidence.attempt.native_operation.lock().unwrap() = Some(operation);
+    }
+    *guest.thread_state_mut() = 1;
+    guest.install_execution_observer(Arc::new(AttemptObserver {
+        config: config.clone(),
+        root: guest.is_root_process(),
+    }))?;
+    Ok(701)
+}
+
 #[reverie::tool]
 impl Tool for SnapshotTool {
     type GlobalState = Global;
@@ -733,6 +1040,9 @@ impl Tool for SnapshotTool {
         call: Syscall,
     ) -> Result<i64, Error> {
         let evidence = EVIDENCE.with(|slot| slot.borrow().clone());
+        if self.0.case.attempts_capture() {
+            return handle_attempt_syscall(&self.0, guest, call, &evidence).await;
+        }
         if call.number() == Sysno::getppid {
             assert!(!guest.is_root_process());
             if self.0.case == Case::InstalledEffectSibling {
@@ -800,6 +1110,9 @@ impl Tool for SnapshotTool {
 }
 
 fn guest(config: Config) {
+    if config.case.attempts_capture() {
+        return attempt_guest(config);
+    }
     unsafe {
         if config.case == Case::VforkRetained {
             let image =
@@ -853,6 +1166,27 @@ fn guest(config: Config) {
             libc::syscall(libc::SYS_getppid);
         }
         libc::_exit(0);
+    }
+}
+
+fn attempt_guest(config: Config) {
+    unsafe {
+        if config.case == Case::AttemptEffectSibling {
+            // As in the strict-capture controls, birth precedes installation.
+            let child = libc::fork();
+            assert!(child >= 0);
+            if child == 0 {
+                assert_eq!(libc::syscall(libc::SYS_getpid), 701);
+                assert_eq!(libc::syscall(libc::SYS_getppid), 702);
+                word(config.words, 1).store(1, Ordering::SeqCst);
+                libc::syscall(libc::SYS_getppid);
+                libc::_exit(99);
+            }
+        }
+        assert_eq!(libc::syscall(libc::SYS_getpid), 701);
+        word(config.words, 0).store(1, Ordering::SeqCst);
+        libc::syscall(libc::SYS_getppid);
+        libc::_exit(99);
     }
 }
 
@@ -1121,4 +1455,61 @@ fn an_execed_vfork_child_remains_in_the_retained_inventory() {
         [MEMBER_NOT_HELD]
     );
     assert!(evidence.captures.lock().unwrap().is_empty());
+}
+
+#[test]
+fn retry_capture_waits_for_a_real_effect_owner_and_preserves_first_sequence() {
+    let (words, evidence, completed) = run(Case::AttemptEffectSibling);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert_eq!(words.read(0), 0);
+    assert_eq!(words.read(1), 1);
+    assert_eq!(evidence.captures.lock().unwrap().as_slice(), [1]);
+    assert_eq!(
+        evidence.attempt.pending.lock().unwrap().as_slice(),
+        [RetainedTaskPendingReason::OwnerNotHeld]
+    );
+    assert!(evidence.attempt.effect_waiting.load(Ordering::SeqCst));
+    assert!(evidence.attempt.ready_after_effect.load(Ordering::SeqCst));
+    assert!(evidence.capture_released.load(Ordering::SeqCst));
+    assert!(evidence.peer_returned.load(Ordering::SeqCst));
+    assert_eq!(evidence.attempt.boundaries.lock().unwrap().len(), 5);
+    assert_eq!(evidence.dropped_callbacks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn retry_capture_waits_for_a_real_open_operation_to_close() {
+    let (words, evidence, completed) = run(Case::AttemptNativeClose);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    assert!(format!("{error:#?}").contains(FINISHED));
+    assert_eq!(words.read(0), 1);
+    assert_eq!(words.read(1), 0);
+    assert_eq!(evidence.captures.lock().unwrap().as_slice(), [1]);
+    assert_eq!(
+        evidence.attempt.pending.lock().unwrap().as_slice(),
+        [RetainedTaskPendingReason::NativeWorkUnsettled]
+    );
+    assert!(evidence.native_returned.load(Ordering::SeqCst));
+    assert_eq!(evidence.native_observations.load(Ordering::SeqCst), 1);
+    assert!(evidence.attempt.operation_closed.load(Ordering::SeqCst));
+    assert!(evidence.capture_released.load(Ordering::SeqCst));
+    assert_eq!(evidence.attempt.boundaries.lock().unwrap().len(), 2);
+    assert!(evidence.attempt.native_operation.lock().unwrap().is_none());
+    assert!(
+        evidence
+            .native_completion
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .effects_complete()
+    );
 }

@@ -9,6 +9,7 @@
 //! Unknown untraced tasks and native/external history remain outside this proof.
 
 use reverie::RetainedTaskFacts;
+use reverie::RetainedTaskPendingReason as PendingReason;
 use reverie::RetainedTaskSnapshot;
 
 use super::*;
@@ -26,6 +27,31 @@ struct Member {
     directory: Arc<FatalGroup>,
 }
 
+struct Candidate {
+    owner: Arc<FatalTaskStop>,
+    custody: Arc<ExecutionCustody>,
+    directory: Arc<FatalGroup>,
+}
+
+enum Preflight<T> {
+    NotReady(PendingReason),
+    Ready(T),
+}
+
+pub(super) enum Attempt {
+    NotReady(PendingReason),
+    Captured(Snapshot),
+}
+
+fn pending_refusal(reason: PendingReason) -> Refusal {
+    match reason {
+        PendingReason::NativeWorkUnsettled => Refusal::SnapshotNativeWorkUnsettled,
+        PendingReason::OwnerInTransition
+        | PendingReason::OwnerNotHeld
+        | PendingReason::RetainedVforkChild => Refusal::SnapshotMemberNotHeld,
+    }
+}
+
 pub(super) struct Snapshot {
     session: Arc<FatalSession>,
     initiator: Arc<ExecutionCustody>,
@@ -41,22 +67,59 @@ impl FatalSession {
             .get_or_init(|| Mutex::new(SnapshotRegistry::default()))
     }
 
-    fn snapshot_owners(&self) -> Result<Vec<Arc<FatalTaskStop>>, Refusal> {
+    fn preflight_snapshot_owners(&self) -> Result<Preflight<Vec<Arc<FatalTaskStop>>>, Refusal> {
         let tree = self.tree.lock().unwrap();
-        if tree.killing
-            || tree.cleanup_refusal.is_some()
-            || tree.tasks.is_empty()
-            || !tree.newborns.is_empty()
-            || !tree.vfork_children.is_empty()
-            || !tree.unconfirmed_newborns.is_empty()
-        {
+        if tree.killing || tree.cleanup_refusal.is_some() {
             return Err(Refusal::SnapshotMemberNotHeld);
         }
-        Ok(tree.tasks.clone())
+        if tree.tasks.is_empty()
+            || !tree.newborns.is_empty()
+            || !tree.unconfirmed_newborns.is_empty()
+        {
+            return Ok(Preflight::NotReady(PendingReason::OwnerInTransition));
+        }
+        if !tree.vfork_children.is_empty() {
+            return Ok(Preflight::NotReady(PendingReason::RetainedVforkChild));
+        }
+        Ok(Preflight::Ready(tree.tasks.clone()))
+    }
+
+    fn snapshot_owners(&self) -> Result<Vec<Arc<FatalTaskStop>>, Refusal> {
+        match self.preflight_snapshot_owners()? {
+            Preflight::Ready(owners) => Ok(owners),
+            Preflight::NotReady(reason) => Err(pending_refusal(reason)),
+        }
     }
 }
 
 pub(super) fn capture(receipt: &Receipt) -> Result<Snapshot, Refusal> {
+    match try_capture(receipt) {
+        Ok(Attempt::Captured(snapshot)) => Ok(snapshot),
+        Ok(Attempt::NotReady(reason)) => {
+            let error = pending_refusal(reason);
+            receipt.custody.refuse(error.clone());
+            Err(error)
+        }
+        Err(error) => {
+            // These refusals already preceded reservation in the strict API.
+            // All other strict failures retain its abort-on-failure contract.
+            if !matches!(
+                error,
+                Refusal::SnapshotAlreadyHeld | Refusal::IdentityExhausted
+            ) && receipt
+                .custody
+                .session
+                .upgrade()
+                .is_some_and(|session| !session.is_failed())
+            {
+                receipt.custody.refuse(error.clone());
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(super) fn try_capture(receipt: &Receipt) -> Result<Attempt, Refusal> {
     let session = receipt
         .custody
         .session
@@ -65,7 +128,39 @@ pub(super) fn capture(receipt: &Receipt) -> Result<Snapshot, Refusal> {
     if session.is_failed() {
         return Err(Refusal::IdentityChanged);
     }
+    // Read an existing registry without creating one on a not-ready attempt.
+    if session
+        .execution_snapshots
+        .get()
+        .is_some_and(|registry| registry.lock().unwrap().active.is_some())
+    {
+        return Err(Refusal::SnapshotAlreadyHeld);
+    }
+    let candidates = match preflight_members(&session, &receipt.custody)? {
+        Preflight::NotReady(reason) => return Ok(Attempt::NotReady(reason)),
+        Preflight::Ready(candidates) => candidates,
+    };
+    // Do not nest native-ledger locks under custody or collection locks. A
+    // second state preflight below covers changes while those locks are free.
+    {
+        let states = lock_candidates(&candidates);
+        if let Some(reason) = preflight_states(&states)? {
+            return Ok(Attempt::NotReady(reason));
+        }
+    }
+    if !session.snapshot_native_work_quiescent() {
+        return Ok(Attempt::NotReady(PendingReason::NativeWorkUnsettled));
+    }
+    let mut members = Vec::with_capacity(candidates.len());
+    let facts = Vec::with_capacity(candidates.len());
     let sequence = {
+        // Candidates have a unique custody each, in private address order only
+        // for lock acquisition. No physical or allocation order is a Tool
+        // scheduling priority. Every state is checked before the first pin.
+        let mut states = lock_candidates(&candidates);
+        if let Some(reason) = preflight_states(&states)? {
+            return Ok(Attempt::NotReady(reason));
+        }
         let mut registry = session.snapshot_registry().lock().unwrap();
         if registry.active.is_some() {
             return Err(Refusal::SnapshotAlreadyHeld);
@@ -74,26 +169,143 @@ pub(super) fn capture(receipt: &Receipt) -> Result<Snapshot, Refusal> {
             .sequence
             .checked_add(1)
             .ok_or(Refusal::IdentityExhausted)?;
+        for (candidate, state) in candidates.iter().zip(states.iter_mut()) {
+            let boundary = state.observed.as_ref().unwrap().clone();
+            state.snapshot = Some(sequence);
+            members.push(Member {
+                owner: candidate.owner.clone(),
+                custody: candidate.custody.clone(),
+                boundary,
+                directory: candidate.directory.clone(),
+            });
+        }
         registry.sequence = sequence;
         registry.active = Some(sequence);
         sequence
     };
-    // From this reservation onward, failure aborts the run. Every installed
-    // pin remains in a custody retained by its original terminal owner. A
-    // failed partial capture never converts those pins into permission.
+    // No lock spans procfs, ptrace or synchronous Tool failure publication.
+    // From the pin/reservation commit onward, failure still aborts the run.
+    // Pins remain with the original terminal owners, never as permission.
     let mut snapshot = Snapshot {
         session,
         initiator: receipt.custody.clone(),
         sequence,
-        members: Vec::new(),
-        facts: Vec::new(),
+        members,
+        facts,
         settled: false,
     };
     if let Err(error) = snapshot.collect() {
         snapshot.fail(&error);
         return Err(error);
     }
-    Ok(snapshot)
+    Ok(Attempt::Captured(snapshot))
+}
+
+fn preflight_members(
+    session: &Arc<FatalSession>,
+    initiator: &Arc<ExecutionCustody>,
+) -> Result<Preflight<Vec<Candidate>>, Refusal> {
+    let owners = match session.preflight_snapshot_owners()? {
+        Preflight::Ready(owners) => owners,
+        Preflight::NotReady(reason) => return Ok(Preflight::NotReady(reason)),
+    };
+    let directories = {
+        let groups = session.groups.lock().unwrap();
+        // A retained root before registration, or an owner still retiring
+        // after leaving the ordinary task list, cannot disappear from this
+        // check. Require a one-to-one match, without using numeric TIDs.
+        if groups.len() != owners.len()
+            || groups.iter().any(|group| {
+                owners
+                    .iter()
+                    .filter(|owner| owner.terminal.same_generation(&group.terminal))
+                    .count()
+                    != 1
+            })
+        {
+            return Ok(Preflight::NotReady(PendingReason::OwnerInTransition));
+        }
+        owners
+            .iter()
+            .map(|owner| {
+                groups
+                    .iter()
+                    .find(|group| group.terminal.same_generation(&owner.terminal))
+                    .cloned()
+                    .ok_or(Refusal::IdentityChanged)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut candidates = Vec::with_capacity(owners.len());
+    for (owner, directory) in owners.into_iter().zip(directories) {
+        let Some(custody) = owner.waits.execution.get().cloned() else {
+            return Ok(Preflight::NotReady(PendingReason::OwnerNotHeld));
+        };
+        if custody.origin.tid != owner.tid
+            || !custody
+                .session
+                .upgrade()
+                .is_some_and(|owner_session| Arc::ptr_eq(&owner_session, session))
+        {
+            return Err(Refusal::IdentityChanged);
+        }
+        candidates.push(Candidate {
+            owner,
+            custody,
+            directory,
+        });
+    }
+    if !candidates
+        .iter()
+        .any(|member| Arc::ptr_eq(&member.custody, initiator))
+    {
+        return Err(Refusal::IdentityChanged);
+    }
+    candidates.sort_unstable_by_key(|candidate| Arc::as_ptr(&candidate.custody));
+    if candidates
+        .windows(2)
+        .any(|pair| Arc::ptr_eq(&pair[0].custody, &pair[1].custody))
+    {
+        // An alias here would both falsify membership and deadlock the
+        // multi-owner lock acquisition. It is never ordinary readiness.
+        return Err(Refusal::IdentityChanged);
+    }
+    Ok(Preflight::Ready(candidates))
+}
+
+fn lock_candidates(candidates: &[Candidate]) -> Vec<std::sync::MutexGuard<'_, State>> {
+    candidates
+        .iter()
+        .map(|candidate| candidate.custody.state.lock().unwrap())
+        .collect()
+}
+
+fn preflight_states(
+    states: &[std::sync::MutexGuard<'_, State>],
+) -> Result<Option<PendingReason>, Refusal> {
+    for state in states {
+        if state.snapshot.is_some() {
+            // A competing successful capture may have pinned these owners
+            // since our early active check. Do not abort that collection.
+            return Err(Refusal::SnapshotAlreadyHeld);
+        }
+        match state.phase {
+            Phase::Aborted | Phase::Retired => return Err(Refusal::SnapshotMemberNotHeld),
+            Phase::Observing(sequence) => {
+                if !state
+                    .observed
+                    .as_ref()
+                    .is_some_and(|observed| observed.sequence == sequence)
+                    || state.recovery.is_none()
+                    || state.grant.is_some()
+                {
+                    return Err(Refusal::SnapshotMemberNotHeld);
+                }
+            }
+            _ => return Ok(Some(PendingReason::OwnerNotHeld)),
+        }
+    }
+    Ok(None)
 }
 
 impl Snapshot {
@@ -103,77 +315,6 @@ impl Snapshot {
     }
 
     fn collect(&mut self) -> Result<(), Refusal> {
-        let owners = self.session.snapshot_owners()?;
-        let directories = {
-            let groups = self.session.groups.lock().unwrap();
-            // A retained root before registration, or an owner still retiring
-            // after leaving the ordinary task list, cannot disappear from this
-            // check. Require a one-to-one match, without using numeric TIDs.
-            if groups.len() != owners.len()
-                || groups.iter().any(|group| {
-                    owners
-                        .iter()
-                        .filter(|owner| owner.terminal.same_generation(&group.terminal))
-                        .count()
-                        != 1
-                })
-            {
-                return Err(Refusal::SnapshotMemberNotHeld);
-            }
-            owners
-                .iter()
-                .map(|owner| {
-                    groups
-                        .iter()
-                        .find(|group| group.terminal.same_generation(&owner.terminal))
-                        .cloned()
-                        .ok_or(Refusal::SnapshotMemberNotHeld)
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for (owner, directory) in owners.into_iter().zip(directories) {
-            let custody = owner
-                .waits
-                .execution
-                .get()
-                .ok_or(Refusal::SnapshotMemberNotHeld)?
-                .clone();
-            if custody.origin.tid != owner.tid
-                || !custody
-                    .session
-                    .upgrade()
-                    .is_some_and(|session| Arc::ptr_eq(&session, &self.session))
-            {
-                return Err(Refusal::IdentityChanged);
-            }
-            let boundary = {
-                let mut state = custody.state.lock().unwrap();
-                let boundary = state
-                    .observed
-                    .as_ref()
-                    .filter(|observed| state.phase == Phase::Observing(observed.sequence))
-                    .ok_or(Refusal::SnapshotMemberNotHeld)?
-                    .clone();
-                if state.recovery.is_none() || state.grant.is_some() || state.snapshot.is_some() {
-                    return Err(Refusal::SnapshotMemberNotHeld);
-                }
-                state.snapshot = Some(self.sequence);
-                boundary
-            };
-            self.members.push(Member {
-                owner,
-                custody,
-                boundary,
-                directory,
-            });
-        }
-        if !self
-            .members
-            .iter()
-            .any(|member| Arc::ptr_eq(&member.custody, &self.initiator))
-        {
-            return Err(Refusal::IdentityChanged);
-        }
         self.check_current()?;
         for member in &self.members {
             // No run, custody, request-gate or status-queue lock spans this

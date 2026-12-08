@@ -2430,8 +2430,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 89] = [
     ),
     (
         "reverie/src/execution_boundary.rs",
-        11727,
-        "7f48480644bc7b6bba6a246e1ba818d95f958856fb6cd968348eebe579dae1dc",
+        14202,
+        "3614ae203baca07cd58fe600c223ef17f6d1271f17d73962ccd69c5e36f738a3",
     ),
 ];
 // Native Detcore's fixed-gate publication ordering is a separately declared
@@ -45000,6 +45000,11 @@ mod tests {
             11727,
             "7f48480644bc7b6bba6a246e1ba818d95f958856fb6cd968348eebe579dae1dc",
         ),
+        (
+            "reverie/src/execution_boundary.rs",
+            14202,
+            "3614ae203baca07cd58fe600c223ef17f6d1271f17d73962ccd69c5e36f738a3",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45149,6 +45154,10 @@ mod tests {
         (
             151,
             "5d9fbadccf28eb9b25bcb00719bca3016cef8e8bf8a1f4f86a6b3fe5c0549aa2",
+        ),
+        (
+            152,
+            "fd791f134a0db94a46f253ef37cb6d18ebf37e3e278ab313d11fd490a3e79e6a",
         ),
     ];
 
@@ -47533,6 +47542,11 @@ mod tests {
                 "reverie/src/execution_boundary.rs",
                 10347,
                 "8885905f291b3ff823dd9ec60eea1afc6361a732e3f3e6c618d0ed4321ed28bc",
+            ),
+            (
+                "reverie/src/execution_boundary.rs",
+                11727,
+                "7f48480644bc7b6bba6a246e1ba818d95f958856fb6cd968348eebe579dae1dc",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
