@@ -3157,6 +3157,53 @@ impl KvmBackend {
         Ok(())
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review the private run
+    // mount namespace declaration.
+    /// Declare that the mount namespace the calling thread is in, where the
+    /// run starts, was made for this run alone: no process outside the run
+    /// uses it, and it ends with the run, as a container's namespace made at
+    /// the container's clone, before any of the run's threads, ends with the
+    /// container. Call it on the thread that will drive the run.
+    ///
+    /// The guest's mounts and unmounts in that namespace are then the run's
+    /// alone, as a ptrace guest's are in the namespace it shares with its
+    /// tracer: the Linux provider lets a task mount and unmount there, and
+    /// lets the run's first process unshare its mount, IPC and cgroup
+    /// namespaces on the thread that drives the run. Without the
+    /// declaration both are refused by name, since the provider cannot know
+    /// what else uses the namespace. The supervisor's threads still share
+    /// the namespace, so the supervisor must reach nothing it relies on by a
+    /// path a guest mount could cover once the guest runs: the provider
+    /// reaches its own state through handles opened before (its `/proc`), as
+    /// a Tool must. `pivot_root` stays refused in the first namespace, and on
+    /// the thread that drives the run.
+    ///
+    /// Fails with [`Error::StaticElfNotInstalled`] without an installed
+    /// image, and with [`Error::HostIo`] where the namespace's identity
+    /// cannot be read from `/proc`.
+    pub fn set_private_mount_namespace(&mut self, private: bool) -> Result<()> {
+        AbandonedRuns::admit(&self.abandoned_runs)?;
+        let namespace = if private {
+            Some(
+                crate::executor::PrivateMountNamespace::of_calling_thread().ok_or_else(|| {
+                    Error::HostIo(std::io::Error::other(
+                        "the calling thread's mount namespace could not be identified through \
+                         /proc/thread-self/ns/mnt",
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
+        let loaded = self
+            .static_elf
+            .as_mut()
+            .ok_or(Error::StaticElfNotInstalled)?;
+        loaded.private_mount_namespace = namespace;
+        Ok(())
+    }
+
     /// Reserve the host directory at the absolute path `path` for the Tool.
     ///
     /// This is the reservation's whole contract; the README and

@@ -142,6 +142,7 @@ mod file;
 mod mount_ns;
 use file::*;
 pub use mount_ns::PivotsFollowed;
+pub use mount_ns::PrivateMountNamespace;
 pub use mount_ns::mark_task_thread;
 mod event_fds;
 use event_fds::*;
@@ -562,6 +563,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         ids_per_task: reverie::task_ids::LINUX_IDS_PER_TASK,
         host_metadata_timestamps: false,
         tool_directory: None,
+        private_mount_namespace: None,
         extension_table: Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",
@@ -3377,6 +3379,134 @@ mod tests {
             assert_eq!(refusal.diagnostic, diagnostic);
         }
         assert!(!super::mount_ns::in_task_mount_namespace());
+    }
+
+    /// Where the embedder made the run's first mount namespace for the run
+    /// alone (`PrivateMountNamespace`), a thread not marked as a task's own,
+    /// such as the one that drives the run and runs its first process, mounts
+    /// and unmounts there as Linux does; it may unshare its mount namespace,
+    /// and mounts in the new one only there; and pivot_root on it stays
+    /// refused by name, in the first namespace and in its own. Runs as root in
+    /// a user and mount namespace of its own, which nothing else uses.
+    #[test]
+    fn a_private_first_mount_namespace_takes_the_first_processs_mounts() {
+        if !super::host_probe_tests::in_namespace(
+            module_path!(),
+            "a_private_first_mount_namespace_takes_the_first_processs_mounts",
+        ) {
+            return;
+        }
+        let dir = TestDir::new();
+        std::fs::create_dir_all(dir.0.join("m")).unwrap();
+        std::fs::create_dir_all(dir.0.join("u")).unwrap();
+        std::fs::create_dir_all(dir.0.join("new/old")).unwrap();
+        let mut state = test_state(&dir.0);
+        state.private_mount_namespace = Some(
+            super::mount_ns::PrivateMountNamespace::of_calling_thread()
+                .expect("this thread's mount namespace"),
+        );
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "none");
+        write_c_string(&mut memory, 0x300, "m");
+        write_c_string(&mut memory, 0x400, "tmpfs");
+        write_c_string(&mut memory, 0x500, "u");
+        let row = |name: &str| format!(" {} ", dir.0.join(name).display());
+        let mount = |target: u64| {
+            SyscallRequest::new(libc::SYS_mount as u64, [0x200, target, 0x400, 0, 0, 0])
+        };
+        let umount =
+            |target: u64| SyscallRequest::new(libc::SYS_umount2 as u64, [target, 0, 0, 0, 0, 0]);
+
+        // In the first namespace: the process's first thread sees the mount.
+        assert_eq!(executor.execute(&mount(0x300), &memory), 0);
+        assert_eq!(executor.take_unsupported_refusal(), None);
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(first.contains(&row("m")), "{first}");
+        assert_eq!(executor.execute(&umount(0x300), &memory), 0);
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!first.contains(&row("m")), "{first}");
+
+        // Its own namespace, from the first: a mount there is its alone.
+        let namespace_before = std::fs::read_link("/proc/thread-self/ns/mnt").unwrap();
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(
+                    libc::SYS_unshare as u64,
+                    [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0]
+                ),
+                &memory
+            ),
+            0
+        );
+        assert_eq!(executor.take_unsupported_refusal(), None);
+        assert_ne!(
+            std::fs::read_link("/proc/thread-self/ns/mnt").unwrap(),
+            namespace_before
+        );
+        assert_eq!(executor.execute(&mount(0x500), &memory), 0);
+        let own = std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert!(own.contains(&row("u")), "{own}");
+        // A thread it starts afterwards starts in its namespace, as the host
+        // thread of a process the guest starts does.
+        let later =
+            std::thread::spawn(|| std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap());
+        assert!(later.join().unwrap().contains(&row("u")));
+        let first = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!first.contains(&row("u")), "{first}");
+
+        // pivot_root on this thread is refused by name in its own namespace.
+        write_c_string(&mut memory, 0x600, "new");
+        write_c_string(&mut memory, 0x700, "new/old");
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_pivot_root as u64, [0x600, 0x700, 0, 0, 0, 0]),
+                &memory
+            ),
+            negative_errno(libc::ENOSYS)
+        );
+        let refusal = executor
+            .take_unsupported_refusal()
+            .expect("a named refusal");
+        assert_eq!(
+            refusal.operation,
+            reverie::UnsupportedOperation::MountNamespace
+        );
+        assert_eq!(
+            refusal.diagnostic,
+            super::mount_ns::DRIVING_THREAD_PIVOT_REFUSAL
+        );
+        // So is a pivot_root in that namespace by a task the driving thread
+        // starts afterwards (the namespace's other task), where the kernel
+        // would move the driving thread's root with the caller's.
+        let child = executor.state.try_clone_for_fork(2).unwrap();
+        let (result, diagnostic) = std::thread::spawn(move || {
+            super::mount_ns::mark_task_thread();
+            let mut child = ElfExecutor::new(child, false);
+            let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+            write_c_string(&mut memory, 0x600, "new");
+            write_c_string(&mut memory, 0x700, "new/old");
+            let result = child.execute(
+                &SyscallRequest::new(libc::SYS_pivot_root as u64, [0x600, 0x700, 0, 0, 0, 0]),
+                &memory,
+            );
+            (
+                result,
+                child
+                    .take_unsupported_refusal()
+                    .map(|refusal| refusal.diagnostic),
+            )
+        })
+        .join()
+        .unwrap();
+        assert_eq!(result, negative_errno(libc::ENOSYS));
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some(super::mount_ns::DRIVING_THREAD_PIVOT_REFUSAL)
+        );
+        // And it unmounts in its own namespace (the test directory is then
+        // removable).
+        assert_eq!(executor.execute(&umount(0x500), &memory), 0);
     }
 
     /// `pivot_root` where this provider does not carry it is refused by

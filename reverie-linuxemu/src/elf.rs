@@ -1264,6 +1264,15 @@ pub struct LoadedStaticElf {
     /// `reverie_kvm::KvmBackend::reserve_tool_directory`; fork, clone and
     /// exec carry it unchanged.
     pub tool_directory: Option<ToolDirectory>,
+    /// The mount namespace the run started in, where the embedder made it
+    /// for the run alone ([`crate::executor::PrivateMountNamespace`]): no
+    /// process outside the run uses it, and it ends with the run. With one,
+    /// a task may mount and unmount in it, and the run's first process may
+    /// unshare namespaces on the thread that drives the run
+    /// (`executor::mount_ns`). `None` by default. Set through
+    /// `reverie_kvm::KvmBackend::set_private_mount_namespace`; fork, clone
+    /// and exec carry it unchanged.
+    pub private_mount_namespace: Option<crate::executor::PrivateMountNamespace>,
     /// The run's optional-extension composition ([`crate::extension`]),
     /// installed on the loaded state before a backend runs it. Empty
     /// by default, and always empty under Hermit, so the seams are
@@ -1608,6 +1617,7 @@ impl LoadedStaticElf {
             ids_per_task: self.ids_per_task,
             host_metadata_timestamps: self.host_metadata_timestamps,
             tool_directory: self.tool_directory.clone(),
+            private_mount_namespace: self.private_mount_namespace.clone(),
             extension_table: self.extension_table.clone(),
             extensions: self.clone_extension_slots(extension_clone),
             thread_name: self.thread_name,
@@ -1866,6 +1876,7 @@ impl LoadedStaticElf {
         self.ids_per_task = previous.ids_per_task;
         self.host_metadata_timestamps = previous.host_metadata_timestamps;
         self.tool_directory = previous.tool_directory;
+        self.private_mount_namespace = previous.private_mount_namespace;
         // The composition survives exec; its per-task slots do not.
         // The previous slots drop with `previous` at the end of this
         // commit, and the new image starts from the factories. A
@@ -2683,6 +2694,7 @@ fn load_executable(
         ids_per_task: reverie::task_ids::LINUX_IDS_PER_TASK,
         host_metadata_timestamps: false,
         tool_directory: None,
+        private_mount_namespace: None,
         extension_table: std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name,
