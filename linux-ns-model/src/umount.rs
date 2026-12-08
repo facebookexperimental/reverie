@@ -10,19 +10,23 @@
 //!
 //! Rules applied here, each verified against the kernel:
 //!
-//! - unknown flag bits, and `MNT_EXPIRE` combined with
-//!   `MNT_DETACH` or `MNT_FORCE`, fail with `EINVAL` (`umount2(2)`
-//!   ERRORS); `MNT_EXPIRE` (with or without `UMOUNT_NOFOLLOW`) is
-//!   valid Linux the model does not cover — it needs the kernel's
-//!   expiry bookkeeping — so it is refused by name;
-//! - the caller needs `CAP_SYS_ADMIN` in the owning user
-//!   namespace (`EPERM`);
-//! - with `UMOUNT_NOFOLLOW` a final symlink is the target itself,
-//!   not a mount point (`EINVAL`); without it the link is
-//!   followed, as every path resolution here is;
-//! - a target that is not a mount root fails with `EINVAL`
-//!   ("target is not a mount point"), as does the root mount of a
-//!   namespace;
+//! - unknown flag bits fail with `EINVAL` before the lookup
+//!   (`ksys_umount`);
+//! - the target is looked up with `LOOKUP_MOUNTPOINT`, so the walk
+//!   steps onto the topmost mount stacked where it ends
+//!   (`handle_lookup_down`), wherever that is;
+//! - then `can_umount`'s order: the caller needs `CAP_SYS_ADMIN` in
+//!   the owning user namespace (`EPERM`); the target must be a mount
+//!   root (`EINVAL`; with `UMOUNT_NOFOLLOW` a final symlink is the
+//!   target itself, never one), of the caller's namespace (`EINVAL`),
+//!   and not locked to its parent (`EINVAL`);
+//! - then `do_umount`'s: `MNT_EXPIRE` on the caller's root mount or
+//!   with `MNT_DETACH` or `MNT_FORCE` is `EINVAL`, and otherwise valid
+//!   Linux the model does not cover (it needs the kernel's expiry
+//!   bookkeeping), so it is refused by name; the caller's root mount
+//!   without `MNT_DETACH` is remounted read-only instead
+//!   (`do_umount_root`), which the model does not cover either; the
+//!   root mount of a namespace fails with `EINVAL`;
 //! - a busy mount fails with `EBUSY`. Submounts make a
 //!   non-detach unmount busy in a way the model can prove, so a
 //!   reported success there is a divergence; open descriptors
@@ -90,18 +94,12 @@ pub(crate) fn plan_umount(
             facts.len()
         )));
     }
+    // ksys_umount (fs/namespace.c): flag validity, then the lookup (whose
+    // errno `transition::plan` returns), then path_umount's checks.
     if req.flags & !UMOUNT_KNOWN_MASK != 0 {
         return Ok(refuse(errno::EINVAL, RefuseReason::InvalidFlags));
     }
-    if req.flags & MNT_EXPIRE != 0 {
-        return Ok(
-            if req.flags & (MNT_DETACH | crate::request::MNT_FORCE) != 0 {
-                refuse(errno::EINVAL, RefuseReason::InvalidFlags)
-            } else {
-                refuse(errno::EPERM, RefuseReason::Unsupported("mnt-expire"))
-            },
-        );
-    }
+    // can_umount: may_mount first.
     if !caller.cap_sys_admin_in_owner {
         return Ok(refuse(errno::EPERM, RefuseReason::NotCapable));
     }
@@ -112,42 +110,65 @@ pub(crate) fn plan_umount(
             fact.kernel_mount_id
         )));
     };
-    // `ksys_umount` looks its path up with LOOKUP_MOUNTPOINT, so
-    // `handle_lookup_down` steps onto the topmost mount stacked at the final
-    // position (fs/namei.c `path_lookupat`). A walk that ends in "." or at
-    // the caller's root crosses no mount by itself, so the identified mount
-    // can carry mounts stacked on its root: after `pivot_root(".", ".")`
-    // the old root, which `umount2(".", MNT_DETACH)` detaches
-    // (pivot_root(2)).
-    let victim_id = if fact.is_mount_root && fact.below_mount_root.is_empty() {
-        topmost_stacked(model, identified)
-    } else {
-        identified
-    };
-    let victim = &model.mounts[&victim_id];
-    if req.flags & UMOUNT_NOFOLLOW != 0 && fact.final_is_symlink {
-        return Ok(refuse(errno::EINVAL, RefuseReason::NoFollowFinalSymlink));
-    }
-    if !fact.is_mount_root {
-        return Ok(refuse(errno::EINVAL, RefuseReason::NotMountPoint));
-    }
-    // `can_umount` checks `check_mnt` after `path_mounted`: a mount outside
-    // the caller's namespace, such as one a lazy unmount detached while the
-    // caller's working directory stayed on it (container runtimes unmount
-    // `.` twice after `pivot_root(".", ".")`), is EINVAL.
-    if victim.ns != caller.mount_ns || victim.state != MountState::Visible {
-        return Ok(refuse(errno::EINVAL, RefuseReason::NotInNamespace));
-    }
-    if !fact.below_mount_root.is_empty() {
+    if fact.is_mount_root && !fact.below_mount_root.is_empty() {
         return Err(divergence(
             "target fact claims a mount root below the mount root".into(),
         ));
     }
-    if victim.parent == victim.id {
-        return Ok(refuse(errno::EINVAL, RefuseReason::NamespaceRoot));
+    if req.flags & UMOUNT_NOFOLLOW != 0 && fact.final_is_symlink {
+        // The path is the link itself, on which nothing is mounted.
+        return Ok(refuse(errno::EINVAL, RefuseReason::NoFollowFinalSymlink));
+    }
+    // `ksys_umount` looks its path up with LOOKUP_MOUNTPOINT: after the walk,
+    // `path_lookupat` calls `handle_lookup_down`, which steps onto the
+    // topmost mount stacked at the final position (`step_into`,
+    // `traverse_mounts`, fs/namei.c), wherever the walk ended. A walk that
+    // ends in "." or "..", at the caller's root, or at a working directory
+    // a later mount covered (`cd /mnt; mount -t tmpfs t /mnt; umount .`)
+    // crosses no mount by itself, so the identified object can be a mount
+    // root with mounts stacked on it (the old root after
+    // `pivot_root(".", ".")`, which `umount2(".", MNT_DETACH)` detaches), or
+    // a directory with a mount on it.
+    let stacked = mounted_at(model, identified, &fact.below_mount_root);
+    let victim_id = stacked.unwrap_or(identified);
+    let victim = &model.mounts[&victim_id];
+    // can_umount: path_mounted, check_mnt, MNT_LOCKED.
+    if !fact.is_mount_root && stacked.is_none() {
+        return Ok(refuse(errno::EINVAL, RefuseReason::NotMountPoint));
+    }
+    // `check_mnt`: a mount outside the caller's namespace, such as one a lazy
+    // unmount detached while the caller's working directory stayed on it
+    // (container runtimes unmount `.` twice after `pivot_root(".", ".")`),
+    // is EINVAL.
+    if victim.ns != caller.mount_ns || victim.state != MountState::Visible {
+        return Ok(refuse(errno::EINVAL, RefuseReason::NotInNamespace));
     }
     if victim.locks.to_parent {
         return Ok(refuse(errno::EINVAL, RefuseReason::LockedMount));
+    }
+    // do_umount: MNT_EXPIRE, then the caller's root mount, then a mount
+    // without a parent.
+    let detach = req.flags & MNT_DETACH != 0;
+    let callers_root = victim_id == caller.root.mount;
+    if req.flags & MNT_EXPIRE != 0 {
+        return Ok(
+            if callers_root || req.flags & (MNT_DETACH | crate::request::MNT_FORCE) != 0 {
+                refuse(errno::EINVAL, RefuseReason::InvalidFlags)
+            } else {
+                refuse(errno::EPERM, RefuseReason::Unsupported("mnt-expire"))
+            },
+        );
+    }
+    if callers_root && !detach {
+        // `do_umount_root`: Linux remounts the superblock read-only, whose
+        // outcome depends on open files the model does not see.
+        return Ok(refuse(
+            errno::EPERM,
+            RefuseReason::Unsupported("umount-caller-root"),
+        ));
+    }
+    if victim.parent == victim.id {
+        return Ok(refuse(errno::EINVAL, RefuseReason::NamespaceRoot));
     }
     // Counterparts: the topmost mount at the same relative path
     // under each propagation receiver of the victim's parent,
@@ -162,7 +183,6 @@ pub(crate) fn plan_umount(
             }
         }
     }
-    let detach = req.flags & MNT_DETACH != 0;
     let success_possible = detach || victims.iter().all(|v| model.children(*v).is_empty());
     let mut removed: Vec<MountId> = Vec::new();
     for v in &victims {
@@ -248,6 +268,22 @@ pub(crate) fn apply_umount(model: &mut Model, plan: &UmountPlan) {
             }
         }
     }
+}
+
+/// The mount `handle_lookup_down` steps onto at (`mount`, `below`), a
+/// position the walk reached without crossing a mount: the topmost mount
+/// stacked there, or `None` when nothing is mounted there.
+fn mounted_at(model: &Model, mount: MountId, below: &[u8]) -> Option<MountId> {
+    if below.is_empty() {
+        let top = topmost_stacked(model, mount);
+        return (top != mount).then_some(top);
+    }
+    model
+        .children(mount)
+        .into_iter()
+        .rev()
+        .find(|c| model.mounts[c].mountpoint_in_parent == below)
+        .map(|c| topmost_stacked(model, c))
 }
 
 /// The topmost mount stacked on the root of `mount` (each mounted on the

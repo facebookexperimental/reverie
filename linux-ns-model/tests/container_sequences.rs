@@ -924,3 +924,163 @@ fn a_mount_point_removed_outside_a_transition_detaches_its_subtree() {
     // The namespace root cannot vanish this way.
     assert!(model.detach_vanished(ns, &[]).is_err());
 }
+
+/// `umount2` looks its target up with LOOKUP_MOUNTPOINT, so the walk steps
+/// onto the topmost mount stacked wherever it ends (`handle_lookup_down`,
+/// fs/namei.c), not only at a mount root: `cd /mnt; mount ... /mnt;
+/// umount .` unmounts what covers the working directory, a second `umount
+/// .` finds nothing mounted there (EINVAL), two stacked mounts go topmost
+/// first, and a caller chrooted to a directory a later mount covers
+/// unmounts that mount with `umount /`. Observed on 7.1.3 in a user
+/// namespace: `cd /m; mount -t tmpfs t2 /m; umount2(".", 0)` returns 0,
+/// then EINVAL; with two tmpfs stacked on /m, 0, 0, then EINVAL.
+#[test]
+fn umount_steps_onto_the_mount_covering_the_lookup_end() {
+    let (mut model, ns, _user, mut ids) = seed_host();
+    let root = model.namespace_root(ns).unwrap();
+    model.register_task(TaskKey(7), ns);
+    let proc_attrs = MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
+    let base = || {
+        vec![
+            row(1000, 999, "/", "/", 1),
+            attrs(row(1001, 1000, "/proc", "/", 2), proc_attrs),
+            row(1002, 1000, "/storage", "/", 3),
+        ]
+    };
+    let with = |extra: &[KernelMount]| {
+        let mut t = base();
+        t.extend_from_slice(extra);
+        t
+    };
+    // The working directory /mnt, taken before anything covers it.
+    let caller = ctx(&model, 7, ns, at(root, ""), at(root, "mnt"));
+    step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &Request::Mount(MountRequest {
+            source: Some(b"none".to_vec()),
+            target: b"/".to_vec(),
+            fs_type: None,
+            flags: MS_REC | MS_PRIVATE,
+            data: None,
+        }),
+        &[dir(1000, "")],
+        base(),
+    );
+    let bind_storage_on_mnt = |model: &mut Model, ids: &mut CounterIds, at_kernel: u64, table| {
+        step(
+            model,
+            ids,
+            &caller,
+            &Request::Mount(MountRequest {
+                source: Some(b"/storage".to_vec()),
+                target: b"/mnt".to_vec(),
+                fs_type: None,
+                flags: MS_BIND,
+                data: None,
+            }),
+            &[
+                dir(1002, ""),
+                dir(at_kernel, if at_kernel == 1000 { "mnt" } else { "" }),
+            ],
+            table,
+        )
+    };
+    let umount_dot = Request::Umount(UmountRequest {
+        target: b".".to_vec(),
+        flags: 0,
+    });
+    // statx(".") does not cross the mount: it names /mnt on the root mount.
+    let cwd_fact = || dir(1000, "mnt");
+
+    // One mount over the working directory.
+    let created = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1000,
+        with(&[row(1003, 1000, "/mnt", "/", 3)]),
+    )
+    .created;
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &umount_dot,
+        &[cwd_fact()],
+        base(),
+    );
+    assert_eq!(done.removed, created);
+    let Decision::Refuse(r) = model
+        .admit(&caller, &umount_dot, &[cwd_fact()])
+        .expect("no divergence")
+    else {
+        panic!("a second umount of a bare directory was admitted");
+    };
+    assert_eq!(
+        (r.errno, r.reason.name()),
+        (errno::EINVAL, "not-mount-point")
+    );
+
+    // Two mounts stacked over it: topmost first.
+    let lower = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1000,
+        with(&[row(1004, 1000, "/mnt", "/", 3)]),
+    )
+    .created;
+    // The second bind's target lookup crosses onto the first mount.
+    let upper = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1004,
+        with(&[
+            row(1004, 1000, "/mnt", "/", 3),
+            row(1005, 1004, "/mnt", "/", 3),
+        ]),
+    )
+    .created;
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &umount_dot,
+        &[cwd_fact()],
+        with(&[row(1004, 1000, "/mnt", "/", 3)]),
+    );
+    assert_eq!(done.removed, upper);
+    let done = step(
+        &mut model,
+        &mut ids,
+        &caller,
+        &umount_dot,
+        &[cwd_fact()],
+        base(),
+    );
+    assert_eq!(done.removed, lower);
+
+    // A caller chrooted to /mnt before a mount covered it: `umount /` ends
+    // at its root, the covered directory, and steps onto the mount there
+    // (not the caller's root mount, which stays the root mount).
+    let chrooted = ctx(&model, 7, ns, at(root, "mnt"), at(root, "mnt"));
+    let created = bind_storage_on_mnt(
+        &mut model,
+        &mut ids,
+        1000,
+        with(&[row(1006, 1000, "/mnt", "/", 3)]),
+    )
+    .created;
+    let done = step(
+        &mut model,
+        &mut ids,
+        &chrooted,
+        &Request::Umount(UmountRequest {
+            target: b"/".to_vec(),
+            flags: 0,
+        }),
+        &[cwd_fact()],
+        base(),
+    );
+    assert_eq!(done.removed, created);
+}

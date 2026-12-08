@@ -420,9 +420,9 @@ fn umount_admission_table() {
             expect: Expect::Refuse(errno::EINVAL, "nofollow-final-symlink"),
         },
         UmountCase {
-            name: "namespace root",
-            cite: "umount2(2) on the namespace root mount (EINVAL, verified)",
-            flags: 0,
+            name: "namespace root, detached",
+            cite: "do_umount (fs/namespace.c): a mount without a parent is EINVAL",
+            flags: MNT_DETACH,
             cap: true,
             kernel: kid::ROOT,
             below: b"",
@@ -430,11 +430,46 @@ fn umount_admission_table() {
             final_symlink: false,
             expect: Expect::Refuse(errno::EINVAL, "namespace-root"),
         },
+        UmountCase {
+            name: "the caller's root mount, not detached",
+            cite: "do_umount: the caller's root mount is remounted read-only (do_umount_root; \
+                   observed on 7.1.3: umount2(\"/\", 0) in a chroot onto a tmpfs returns 0 and \
+                   leaves it read-only), an outcome that depends on open files: refused by name",
+            flags: 0,
+            cap: true,
+            kernel: kid::ROOT,
+            below: b"",
+            is_root: true,
+            final_symlink: false,
+            expect: Expect::Refuse(errno::EPERM, "umount-caller-root"),
+        },
+        UmountCase {
+            name: "MNT_EXPIRE on the caller's root mount",
+            cite: "do_umount: MNT_EXPIRE on current->fs->root.mnt is EINVAL",
+            flags: MNT_EXPIRE,
+            cap: true,
+            kernel: kid::ROOT,
+            below: b"",
+            is_root: true,
+            final_symlink: false,
+            expect: Expect::Refuse(errno::EINVAL, "invalid-flags"),
+        },
+        UmountCase {
+            name: "MNT_EXPIRE with MNT_FORCE without the capability",
+            cite: "can_umount's may_mount (EPERM) comes before do_umount's MNT_EXPIRE check",
+            flags: MNT_EXPIRE | MNT_FORCE,
+            cap: false,
+            kernel: kid::ROOT,
+            below: b"",
+            is_root: true,
+            final_symlink: false,
+            expect: Expect::Refuse(errno::EPERM, "not-capable"),
+        },
     ];
     for case in &cases {
         run_umount_case(case);
     }
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 14);
 }
 
 /// Commit-level behavior the admission table cannot show: the
