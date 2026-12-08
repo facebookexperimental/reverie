@@ -10360,3 +10360,51 @@ fn a_refused_connect_of_a_stream_or_seqpacket_pair_end_keeps_its_pair() {
         }
     }
 }
+
+/// CLONE_PIDFD's pidfd for a new child (`ElfExecutor::open_child_pidfd`): a
+/// close-on-exec pidfd naming the child, opened in the parent's table after
+/// the child's copy of it is made, so the child does not have it, as
+/// copy_process installs it after `copy_files` (kernel/fork.c). It is a
+/// pidfd like `pidfd_open`'s for the child: readable once the child exits.
+#[test]
+fn a_clone_pidfd_names_the_child_in_the_parent_table_only() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (mut parent, mut child) = pidfd_test_family(&root, 2);
+    let fd = parent.open_child_pidfd(2).unwrap();
+    assert!(fd >= 0, "CLONE_PIDFD pidfd: {fd}");
+    assert_eq!(
+        pidfd_test_call(
+            &mut parent,
+            &memory,
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_GETFD as u64, 0, 0, 0, 0],
+        ),
+        i64::from(libc::FD_CLOEXEC)
+    );
+    assert_eq!(
+        pidfd_test_call(
+            &mut child,
+            &memory,
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_GETFD as u64, 0, 0, 0, 0],
+        ),
+        negative_errno(libc::EBADF),
+        "the child has the pidfd its parent opened after the fork"
+    );
+    assert_eq!(pidfd_test_poll(&mut parent, &memory, fd), 0);
+    pidfd_test_exit(&mut parent, &mut child);
+    assert_eq!(pidfd_test_poll(&mut parent, &memory, fd), PIDFD_TEST_EXITED);
+}
+
+/// The parent opens CLONE_PIDFD's pidfd only for a process that exists, as
+/// `pidfd_open` would: none for a pid no process has.
+#[test]
+fn a_clone_pidfd_needs_its_child() {
+    let root = TestDir::new();
+    let (mut parent, _child) = pidfd_test_family(&root, 2);
+    assert_eq!(
+        parent.open_child_pidfd(99).unwrap(),
+        negative_errno(libc::ESRCH)
+    );
+}

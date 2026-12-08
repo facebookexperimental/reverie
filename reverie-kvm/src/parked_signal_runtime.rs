@@ -256,6 +256,7 @@ async fn drive_signal_cleanup<T>(
         pending_children,
         failure,
         None,
+        None,
         HandlerFailureOrder::AfterReadyCleanup,
     )
     .await

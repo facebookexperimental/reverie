@@ -818,10 +818,11 @@ impl ElfExecutor {
             } else {
                 0
             };
-            return Some(self.prepare_fork(None, None, None, None, clone_flags));
+            return Some(self.prepare_fork(None, None, None, None, None, clone_flags));
         }
         if number == libc::SYS_clone as u64 {
             return Some(self.prepare_clone(
+                memory,
                 args[0],
                 (args[1] != 0).then_some(args[1]),
                 args[2],
@@ -852,9 +853,17 @@ impl ElfExecutor {
                                 CLONE_FLAGS_REFUSAL,
                             ))
                         }
-                        Ok(()) => {
-                            self.prepare_fork(request.child_stack, None, None, None, request.flags)
+                        Ok(()) if !pidfd_word_writable(memory, request.pidfd) => {
+                            negative_errno(libc::EFAULT)
                         }
+                        Ok(()) => self.prepare_fork(
+                            request.child_stack,
+                            None,
+                            None,
+                            None,
+                            request.pidfd,
+                            request.flags,
+                        ),
                     },
                     Err(error) => self.refuse_clone3_fields(error),
                 },
@@ -868,6 +877,7 @@ impl ElfExecutor {
 
     fn prepare_clone(
         &mut self,
+        memory: &GuestMemory,
         flags: u64,
         child_stack: Option<u64>,
         parent_tid_address: u64,
@@ -888,13 +898,29 @@ impl ElfExecutor {
         if let Err(refused) = validate_process_clone_flags(flags) {
             return self.refuse_clone_flags(refused);
         }
+        // clone's CLONE_PIDFD writes the pidfd where CLONE_PARENT_SETTID would
+        // write the tid, so kernel_clone refuses the two together.
+        let pidfd = (flags & libc::CLONE_PIDFD as u64 != 0).then_some(parent_tid_address);
+        if pidfd.is_some() && flags & libc::CLONE_PARENT_SETTID as u64 != 0 {
+            return negative_errno(libc::EINVAL);
+        }
+        if !pidfd_word_writable(memory, pidfd) {
+            return negative_errno(libc::EFAULT);
+        }
         let parent_tid =
             (flags & libc::CLONE_PARENT_SETTID as u64 != 0).then_some(parent_tid_address);
         let child_tid = (flags & libc::CLONE_CHILD_SETTID as u64 != 0).then_some(child_tid_address);
         let clear_child_tid = (flags & libc::CLONE_CHILD_CLEARTID as u64 != 0
             && child_tid_address != 0)
             .then_some(child_tid_address);
-        self.prepare_fork(child_stack, parent_tid, child_tid, clear_child_tid, flags)
+        self.prepare_fork(
+            child_stack,
+            parent_tid,
+            child_tid,
+            clear_child_tid,
+            pidfd,
+            flags,
+        )
     }
 
     /// The answer to a clone this backend refuses, recording the typed
@@ -999,6 +1025,7 @@ impl ElfExecutor {
         parent_tid: Option<u64>,
         child_tid: Option<u64>,
         clear_child_tid: Option<u64>,
+        pidfd: Option<u64>,
         clone_flags: u64,
     ) -> i64 {
         if self.process_action.is_some() {
@@ -1032,6 +1059,7 @@ impl ElfExecutor {
             parent_tid,
             child_tid,
             clear_child_tid,
+            pidfd,
             clear_sighand: clone_flags & CLONE_CLEAR_SIGHAND != 0,
             share_address_space: clone_flags & libc::CLONE_VM as u64 != 0,
             clone_flags,
@@ -1275,6 +1303,28 @@ impl ElfExecutor {
     /// [`Self::fork_child`], with the validated clone flags the
     /// staged [`ProcessAction::Fork`] carries, for extension slot
     /// lifecycle.
+    /// CLONE_PIDFD: opens this task's pidfd for its new child `child_pid`,
+    /// once the child's copy of the descriptor table has been made
+    /// (`fork_child_with_clone_flags`), so that the child does not have it,
+    /// as copy_process installs the pidfd after `copy_files`
+    /// (kernel/fork.c). Returns the descriptor, or the negative errno its
+    /// opening met.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-kvm): Review CLONE_PIDFD pidfds for vfork and fork children.
+    pub fn open_child_pidfd(&mut self, child_pid: i32) -> crate::Result<i64> {
+        let _retirement = self.state.file_retirement.hold();
+        let file_table = self.file_table.clone();
+        let mut shared_files = file_table.lock().expect("KVM file-table lock poisoned");
+        if let Err(error) = shared_files.install(&mut self.state) {
+            return Ok(io_error(error));
+        }
+        let fd = clone_pidfd(&mut self.state, child_pid);
+        if fd >= 0 {
+            shared_files.update_from_elf(&self.state)?;
+        }
+        Ok(fd)
+    }
+
     pub fn fork_child_with_clone_flags(
         &self,
         child_pid: i32,
@@ -3238,6 +3288,21 @@ impl Drop for ElfExecutor {
     }
 }
 
+/// Whether CLONE_PIDFD can store the pidfd at `address`: copy_process's
+/// `put_user` fails the clone with EFAULT, before the child exists, where it
+/// cannot (kernel/fork.c). The store itself comes when the fork action
+/// commits, once the descriptor exists (`ElfExecutor::open_child_pidfd`);
+/// this checks the word now by storing its own value back, which no other
+/// task can observe while this call runs. No pidfd requested is no store.
+fn pidfd_word_writable(memory: &GuestMemory, address: Option<u64>) -> bool {
+    let Some(address) = address else {
+        return true;
+    };
+    let memory = ProviderMemory(memory);
+    let mut word = [0; std::mem::size_of::<libc::c_int>()];
+    memory.read_exact(address, &mut word).is_ok() && memory.write_exact(address, &word).is_ok()
+}
+
 /// Every refusal here is for want of support and carries the typed refusal
 /// (`CloneFlagsRefused::unsupported`). Linux accepts any exit signal for a
 /// process from `clone`. Some flag sets declined here Linux refuses too
@@ -3245,6 +3310,12 @@ impl Drop for ElfExecutor {
 /// first sends only the ones Linux would perform.
 pub(super) fn validate_process_clone_flags(flags: u64) -> Result<(), CloneFlagsRefused> {
     let unsupported = |errno| Err(CloneFlagsRefused::unsupported(errno, CLONE_FLAGS_REFUSAL));
+    // copy_process refuses CLONE_PIDFD beside CLONE_DETACHED first, which it
+    // keeps for a later meaning of CLONE_PIDFD (kernel/fork.c).
+    let pidfd_detached = libc::CLONE_PIDFD as u64 | libc::CLONE_DETACHED as u64;
+    if flags & pidfd_detached == pidfd_detached {
+        return Err(CloneFlagsRefused::linux(libc::EINVAL));
+    }
     let signal = flags & 0xff;
     if signal != 0 && signal != libc::SIGCHLD as u64 {
         return unsupported(libc::EINVAL);
@@ -3255,6 +3326,9 @@ pub(super) fn validate_process_clone_flags(flags: u64) -> Result<(), CloneFlagsR
         | libc::CLONE_PARENT_SETTID as u64
         | libc::CLONE_CHILD_SETTID as u64
         | libc::CLONE_CHILD_CLEARTID as u64
+        // The parent's pidfd for the child, opened when the fork action
+        // commits (`ElfExecutor::open_child_pidfd`).
+        | libc::CLONE_PIDFD as u64
         // The fork action clears caught handlers in the child snapshot.
         | CLONE_CLEAR_SIGHAND;
     if flags & !allowed != 0 {
@@ -3325,6 +3399,9 @@ pub(super) struct CloneRequest {
     pub(super) parent_tid: Option<u64>,
     pub(super) child_tid: Option<u64>,
     pub(super) tls: Option<u64>,
+    /// Where CLONE_PIDFD writes the pidfd: the `pidfd` field, read only
+    /// beside that flag.
+    pub(super) pidfd: Option<u64>,
 }
 
 pub(super) fn read_clone3<M: GuestMemoryAccess<Error = crate::Error>>(
@@ -3383,11 +3460,18 @@ pub(super) fn read_clone3<M: GuestMemoryAccess<Error = crate::Error>>(
     if stack != 0 && child_stack.is_none() {
         return Err(negative_errno(libc::EINVAL));
     }
+    // kernel_clone refuses CLONE_PIDFD beside CLONE_PARENT_SETTID when both
+    // name one word, as legacy clone's always do.
+    let pidfd_flags = libc::CLONE_PIDFD as u64 | libc::CLONE_PARENT_SETTID as u64;
+    if flags & pidfd_flags == pidfd_flags && field(8) == field(24) {
+        return Err(negative_errno(libc::EINVAL));
+    }
     Ok(CloneRequest {
         flags,
         child_stack,
         parent_tid: (field(24) != 0).then(|| field(24)),
         child_tid: (field(16) != 0).then(|| field(16)),
         tls: (flags & libc::CLONE_SETTLS as u64 != 0).then(|| field(56)),
+        pidfd: (flags & libc::CLONE_PIDFD as u64 != 0).then(|| field(8)),
     })
 }

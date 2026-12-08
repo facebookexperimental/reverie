@@ -283,6 +283,10 @@ pub enum ProcessAction {
         parent_tid: Option<u64>,
         child_tid: Option<u64>,
         clear_child_tid: Option<u64>,
+        /// Where CLONE_PIDFD stores the parent's pidfd for the child, which
+        /// the action opens once the child's descriptor table is copied
+        /// (`ElfExecutor::open_child_pidfd`).
+        pidfd: Option<u64>,
         // TODO-HUMAN-REVIEW(PR-92): Review CLONE_CLEAR_SIGHAND child state.
         clear_sighand: bool,
         // `vfork` and its clone variants share the parent's address space until exec.
@@ -2549,6 +2553,83 @@ mod tests {
     // S2-R4: pinned by reverie-linuxemu-ext-procfs's render tests and
     // served end-to-end by reverie-kvm's procfs acceptance tests
     // (extension_serves_maps_while_core_serves_status_without_it).
+
+    /// A guest process's `uid_map`, `gid_map` and `setgroups` are those of
+    /// the user namespace this executor runs in, which it never leaves for a
+    /// guest (CLONE_NEWUSER is refused): the kernel's text for that
+    /// namespace, byte for byte, through `/proc/self` and the process's own
+    /// `/proc/<pid>`, with no extension registered, and size 0 in a path stat
+    /// like every read-time file.
+    /// An open of the caller's own `exe` link for reading opens the program
+    /// it runs, as Linux follows `proc_exe_link` (fs/proc/base.c): a new
+    /// description of the retained image at offset 0, through every spelling
+    /// of the caller's own link. O_NOFOLLOW, an open for writing and another
+    /// process's link keep the answers they had.
+    #[test]
+    fn the_own_exe_link_opens_the_running_program_for_reading() {
+        const BUFFER: u64 = 0x800;
+        let root = TestDir::new();
+        let executable = std::env::current_exe().unwrap();
+        let mut state = test_state(&root.0);
+        state.executable_path = executable.clone();
+        state.executable_file = Some(Arc::new(std::fs::File::open(&executable).unwrap()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let own = format!("/proc/{}/exe", state.pid);
+        for path in ["/proc/self/exe", "/proc/thread-self/exe", own.as_str()] {
+            let fd = open_readonly(&mut memory, &mut state, path);
+            assert!(fd >= 0, "{path}: {fd}");
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_read,
+                    [fd as u64, BUFFER, 4, 0, 0, 0]
+                ),
+                4,
+                "{path}"
+            );
+            let mut magic = [0; 4];
+            memory.read(BUFFER, &mut magic).unwrap();
+            assert_eq!(&magic, b"\x7fELF", "{path}");
+            assert_eq!(close(&mut state, fd as u64), 0);
+        }
+        for (path, flags) in [
+            ("/proc/self/exe", libc::O_RDONLY | libc::O_NOFOLLOW),
+            ("/proc/self/exe", libc::O_WRONLY),
+            ("/proc/99/exe", libc::O_RDONLY),
+        ] {
+            let result = open_with_flags(&mut memory, &mut state, path, flags);
+            assert!(result < 0, "{path} {flags:#x}: {result}");
+        }
+    }
+
+    #[test]
+    fn user_namespace_files_are_the_executor_namespace_s() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        state.install_extension_table(Arc::new(crate::extension::ExtensionTable::empty()));
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let own = format!("/proc/{}", state.pid);
+        for name in ["uid_map", "gid_map", "setgroups"] {
+            let expected = std::fs::read(format!("/proc/self/{name}")).unwrap();
+            assert!(!expected.is_empty(), "{name}");
+            for path in [format!("/proc/self/{name}"), format!("{own}/{name}")] {
+                let fd = open_readonly(&mut memory, &mut state, &path);
+                assert!(fd >= 0, "{path}: {fd}");
+                assert_eq!(
+                    read_fd_to_end(&mut memory, &mut state, fd),
+                    expected,
+                    "{path}"
+                );
+                assert_eq!(close(&mut state, fd as u64), 0);
+                assert_eq!(
+                    synthetic_proc_stat_size(&state, path.as_bytes()).map(|(_, size)| size),
+                    Some(0),
+                    "{path}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn synthetic_proc_without_registration_refuses_by_name() {
@@ -40588,6 +40669,117 @@ mod tests {
         assert!(executor.take_process_action().is_none());
     }
 
+    /// CLONE_PIDFD with the shapes Go's os/exec uses, staged with the address
+    /// its pidfd goes to, and Linux's checks before any child exists
+    /// (kernel/fork.c): CLONE_PIDFD beside CLONE_PARENT_SETTID on one word
+    /// (always so for legacy clone) or beside CLONE_DETACHED is EINVAL, and a
+    /// pidfd word that takes no store is EFAULT. None carries a refusal.
+    #[test]
+    fn clone_pidfd_is_staged_with_its_word_and_checked_as_linux_does() {
+        const PIDFD_WORD: u64 = 0x100;
+        const CLONE3_ARGS: u64 = 0x200;
+        const UNMAPPED: u64 = 2 * PAGE_SIZE;
+
+        let root = TestDir::new();
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let pidfd = libc::CLONE_PIDFD as u64;
+        let vfork = libc::CLONE_VM as u64 | libc::CLONE_VFORK as u64;
+        let sigchld = libc::SIGCHLD as u64;
+        let clone = |flags: u64, word: u64| {
+            SyscallRequest::new(libc::SYS_clone as u64, [flags, 0, word, 0, 0, 0])
+        };
+        // Go's checkClonePidfd (exit signal 0) and forkExec shapes.
+        for flags in [vfork | pidfd, vfork | pidfd | sigchld, pidfd | sigchld] {
+            let request = clone(flags, PIDFD_WORD);
+            let child = executor.execute_process_action(&request, &memory);
+            assert!(
+                child.is_some_and(|child| child > 0),
+                "{request:?}: {child:?}"
+            );
+            match executor.take_process_action() {
+                Some(ProcessAction::Fork {
+                    pidfd,
+                    share_address_space,
+                    parent_tid,
+                    clone_flags,
+                    ..
+                }) => {
+                    assert_eq!(pidfd, Some(PIDFD_WORD), "{request:?}");
+                    assert_eq!(share_address_space, flags & vfork != 0, "{request:?}");
+                    assert_eq!(parent_tid, None, "{request:?}");
+                    assert_eq!(clone_flags, flags, "{request:?}");
+                }
+                _ => panic!("{request:?} staged no fork"),
+            }
+            assert_eq!(executor.take_unsupported_refusal(), None, "{request:?}");
+        }
+        for (request, errno) in [
+            (
+                clone(
+                    pidfd | libc::CLONE_PARENT_SETTID as u64 | sigchld,
+                    PIDFD_WORD,
+                ),
+                libc::EINVAL,
+            ),
+            (
+                clone(pidfd | libc::CLONE_DETACHED as u64 | sigchld, PIDFD_WORD),
+                libc::EINVAL,
+            ),
+            (clone(vfork | pidfd | sigchld, UNMAPPED), libc::EFAULT),
+        ] {
+            assert_eq!(
+                executor.execute_process_action(&request, &memory),
+                Some(negative_errno(errno)),
+                "{request:?}"
+            );
+            assert!(executor.take_process_action().is_none(), "{request:?}");
+            assert_eq!(executor.take_unsupported_refusal(), None, "{request:?}");
+        }
+
+        // clone3 takes the word from its `pidfd` field.
+        let clone3 = |memory: &mut GuestMemory, fields: &[(usize, u64)]| {
+            let mut args = [0_u8; 88];
+            for (offset, value) in fields {
+                args[*offset..*offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            memory.write(CLONE3_ARGS, &args).unwrap();
+            SyscallRequest::new(
+                libc::SYS_clone3 as u64,
+                [CLONE3_ARGS, args.len() as u64, 0, 0, 0, 0],
+            )
+        };
+        let request = clone3(
+            &mut memory,
+            &[(0, vfork | pidfd), (8, PIDFD_WORD), (32, sigchld)],
+        );
+        let child = executor.execute_process_action(&request, &memory);
+        assert!(child.is_some_and(|child| child > 0), "clone3: {child:?}");
+        assert!(matches!(
+            executor.take_process_action(),
+            Some(ProcessAction::Fork {
+                pidfd: Some(PIDFD_WORD),
+                share_address_space: true,
+                ..
+            })
+        ));
+        let request = clone3(
+            &mut memory,
+            &[
+                (0, pidfd | libc::CLONE_PARENT_SETTID as u64),
+                (8, PIDFD_WORD),
+                (24, PIDFD_WORD),
+                (32, sigchld),
+            ],
+        );
+        assert_eq!(
+            executor.execute_process_action(&request, &memory),
+            Some(negative_errno(libc::EINVAL))
+        );
+        assert!(executor.take_process_action().is_none());
+        assert_eq!(executor.take_unsupported_refusal(), None);
+    }
+
     #[test]
     fn clone3_tid_flags_remain_explicitly_unsupported() {
         const CLONE3_ARGS: u64 = 0x200;
@@ -43856,7 +44048,7 @@ mod tests {
         assert_eq!(executor.allocate_task_id(), Some(i32::MAX - 1));
         for _ in 0..2 {
             assert_eq!(
-                executor.prepare_fork(None, None, None, None, 0),
+                executor.prepare_fork(None, None, None, None, None, 0),
                 negative_errno(libc::EAGAIN),
             );
             assert_eq!(
