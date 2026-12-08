@@ -78,7 +78,8 @@ int main(void) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_executed_guest_does_not_inherit_the_launch_death_signal() {
-    let mut command = Command::new(pdeathsig_guest());
+    let guest = PdeathsigGuest::compile("default");
+    let mut command = Command::new(&guest.path);
     command.stdout(reverie::process::Stdio::piped());
     let tracer = TracerBuilder::<()>::new(command).spawn().await.unwrap();
     let (output, ()) = tokio::time::timeout(WALL_BACKSTOP, tracer.wait_with_output())
@@ -87,6 +88,55 @@ async fn an_executed_guest_does_not_inherit_the_launch_death_signal() {
         .unwrap();
     assert_eq!(output.status, ExitStatus::Exited(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "pdeathsig=0\n");
+}
+
+/// A launch keeps the parent-death signal its caller's own `pre_exec` set:
+/// the executed guest reads what it reads without Reverie. The caller's
+/// callbacks run before Reverie's, so the launch guard replaces that value
+/// while it lasts, and must put it back.
+#[tokio::test(flavor = "current_thread")]
+async fn an_executed_guest_keeps_the_death_signal_its_caller_set() {
+    let guest = PdeathsigGuest::compile("caller-set");
+    let command = || {
+        let mut command = Command::new(&guest.path);
+        command.stdout(reverie::process::Stdio::piped());
+        // SAFETY: the callback makes one prctl call with integer arguments.
+        unsafe {
+            command.pre_exec(|| {
+                let set = libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGUSR1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
+                if set != 0 {
+                    return Err(Errno::last());
+                }
+                Ok(())
+            });
+        }
+        command
+    };
+    let expected = format!("pdeathsig={}\n", libc::SIGUSR1);
+    let native = command().spawn().unwrap().wait_with_output().await.unwrap();
+    assert_eq!(native.status, ExitStatus::Exited(0), "without Reverie");
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout),
+        expected,
+        "without Reverie"
+    );
+    let tracer = TracerBuilder::<()>::new(command()).spawn().await.unwrap();
+    let (output, ()) = tokio::time::timeout(WALL_BACKSTOP, tracer.wait_with_output())
+        .await
+        .expect("the guest outlived the wall backstop")
+        .unwrap();
+    assert_eq!(output.status, ExitStatus::Exited(0), "under Reverie");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "under Reverie"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -117,20 +167,37 @@ async fn a_function_guest_does_not_inherit_the_launch_death_signal() {
     assert_eq!(output.status, ExitStatus::Exited(0));
 }
 
-/// Compiles [`PDEATHSIG_GUEST`] once per test process.
-fn pdeathsig_guest() -> &'static PathBuf {
-    static GUEST: LazyLock<PathBuf> = LazyLock::new(|| {
-        let directory =
-            std::env::temp_dir().join(format!("reverie-launch-pdeathsig-{}", std::process::id()));
+/// [`PDEATHSIG_GUEST`], compiled for one test in a directory of its own under
+/// the temporary directory, which is removed when this is dropped.
+struct PdeathsigGuest {
+    directory: PathBuf,
+    path: PathBuf,
+}
+
+impl PdeathsigGuest {
+    fn compile(test: &str) -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "reverie-launch-pdeathsig-{}-{test}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
-        let source = directory.join("pdeathsig.c");
+        // Made before anything can fail, so a failure still removes it.
+        let guest = Self {
+            path: directory.join("pdeathsig"),
+            directory,
+        };
+        let source = guest.directory.join("pdeathsig.c");
         std::fs::write(&source, PDEATHSIG_GUEST).unwrap();
-        let guest = directory.join("pdeathsig");
-        let status = crate::compile_c_fixture(&source, &guest);
+        let status = crate::compile_c_fixture(&source, &guest.path);
         assert!(status.success(), "compiling the guest failed: {status}");
         guest
-    });
-    &GUEST
+    }
+}
+
+impl Drop for PdeathsigGuest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 /// Runs this process's part of the test `name`.
