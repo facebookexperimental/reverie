@@ -498,7 +498,7 @@ fn open_file(
         {
             Ok(PathObject::Ordinary) => true,
             Ok(PathObject::ToolDirectory) => return PathObject::ToolDirectory.refusal(),
-            Ok(PathObject::Procfs) | Err(_) => false,
+            Ok(PathObject::Procfs { .. }) | Err(_) => false,
         }
     } else {
         false
@@ -832,6 +832,17 @@ fn fd_filesystem_type(fd: RawFd) -> Result<libc::c_long, i64> {
     Ok(unsafe { statfs.assume_init() }.f_type as libc::c_long)
 }
 
+/// The device (`st_dev`) of the object `fd` is open on.
+fn fd_device(fd: RawFd) -> Result<u64, i64> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: stat is writable and fd is live.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(io_error(std::io::Error::last_os_error()));
+    }
+    // SAFETY: fstat initialized stat on success.
+    Ok(unsafe { stat.assume_init() }.st_dev)
+}
+
 /// Whether the object `fd` is open on, of file system type `filesystem`, is
 /// the Tool's reserved directory (`LoadedStaticElf::tool_directory`). Only
 /// an object on a file system of the directory's type has its identity read.
@@ -862,8 +873,10 @@ fn fd_is_tool_directory(
 enum PathObject {
     /// Neither of the two below.
     Ordinary,
-    /// An object on procfs.
-    Procfs,
+    /// An object on procfs, with the device (`st_dev`) of the procfs instance
+    /// it is on, which its refusal names
+    /// (`reverie::UnsupportedRefusal::object_device`).
+    Procfs { device: u64 },
     /// The Tool's reserved directory (`LoadedStaticElf::tool_directory`).
     ToolDirectory,
 }
@@ -878,7 +891,7 @@ impl PathObject {
     fn refusal(self) -> i64 {
         match self {
             PathObject::Ordinary => 0,
-            PathObject::Procfs => refuse_procfs_lookup(),
+            PathObject::Procfs { device } => refuse_procfs_lookup(device),
             PathObject::ToolDirectory => negative_errno(libc::ENOENT),
         }
     }
@@ -895,7 +908,9 @@ impl PathObject {
 fn classify_path_object(state: &LoadedStaticElf, fd: RawFd) -> Result<PathObject, i64> {
     let filesystem = fd_filesystem_type(fd)?;
     if filesystem == PROC_SUPER_MAGIC {
-        return Ok(PathObject::Procfs);
+        return Ok(PathObject::Procfs {
+            device: fd_device(fd)?,
+        });
     }
     if fd_is_tool_directory(state, fd, filesystem)? {
         return Ok(PathObject::ToolDirectory);
@@ -923,7 +938,7 @@ pub(super) fn ensure_is_tool_directory(
 ) -> Result<(), i64> {
     match classify_path_object(state, file.as_raw_fd())? {
         PathObject::ToolDirectory => Ok(()),
-        PathObject::Procfs => Err(PathObject::Procfs.refusal()),
+        procfs @ PathObject::Procfs { .. } => Err(procfs.refusal()),
         PathObject::Ordinary => Err(PathObject::ToolDirectory.refusal()),
     }
 }

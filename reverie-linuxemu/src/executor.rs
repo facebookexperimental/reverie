@@ -3269,9 +3269,12 @@ mod tests {
     /// A path lookup that reaches procfs, which this provider does not
     /// expose, answers EACCES with a typed refusal that tells it from an
     /// EACCES Linux gives, so that a tool can name it (for example for a
-    /// mount's source); the next call carries no stale refusal.
+    /// mount's source), and that names the device of the procfs instance
+    /// reached; the next call carries no stale refusal.
     #[test]
     fn a_lookup_that_reaches_procfs_is_a_typed_refusal() {
+        let procfs_device =
+            std::os::unix::fs::MetadataExt::dev(&std::fs::metadata("/proc").unwrap());
         let root = TestDir::new();
         let mut executor = ElfExecutor::new(test_state(&root.0), false);
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
@@ -3313,6 +3316,7 @@ mod tests {
             assert_eq!(refusal.operation, reverie::UnsupportedOperation::Procfs);
             assert_eq!(refusal.errno, reverie::Errno::EACCES);
             assert_eq!(refusal.diagnostic, PROCFS_LOOKUP_REFUSAL);
+            assert_eq!(refusal.object_device, Some(procfs_device));
         }
         assert_eq!(executor.execute(&statx(0x300), &memory), 0);
         assert_eq!(executor.take_unsupported_refusal(), None);
