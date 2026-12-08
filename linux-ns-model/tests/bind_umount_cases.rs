@@ -698,3 +698,84 @@ fn render_preserves_non_ascii_path_bytes() {
         "non-ASCII source bytes must stay single raw bytes: {text:?}"
     );
 }
+
+/// A mount a lazy unmount detached keeps its record (a descriptor or a
+/// working directory still reaches it), and an unmount or a bind whose
+/// operand resolves on it is EINVAL, as Linux's `check_mnt` answers in
+/// `can_umount` and `do_loopback`: a guest outcome, not a divergence.
+/// Container runtimes meet it on every container: crun unmounts `.` twice
+/// with MNT_DETACH after `pivot_root(".", ".")` and expects EINVAL from the
+/// second (crun 1.29.1, traced natively).
+#[test]
+fn operations_on_a_detached_mount_are_einval() {
+    let (mut model, ns, mut ids) = seeded_standard();
+    let caller = caller(&model, ns, true);
+    let detach = Request::Umount(UmountRequest {
+        target: b"/shared".to_vec(),
+        flags: MNT_DETACH,
+    });
+    let on_shared = [fact(kid::SHARED, b"", FileType::Directory, true)];
+    let Decision::Admit(pending) = model.admit(&caller, &detach, &on_shared).unwrap() else {
+        panic!("detach refused");
+    };
+    let done = pending
+        .commit(
+            Observed::Umount {
+                removed_kernel_ids: vec![kid::SHARED],
+            },
+            &mut ids,
+            &mut FixedClock,
+        )
+        .expect("commit");
+    assert_eq!(done.guest, Ok(()));
+    assert!(
+        model.mount_by_kernel(kid::SHARED).is_some(),
+        "a detached mount keeps its record"
+    );
+
+    let refused = |decision: Decision<'_>| match decision {
+        Decision::Refuse(r) => (r.errno, r.reason.name()),
+        Decision::Admit(p) => {
+            p.abort();
+            panic!("admitted an operation on a detached mount");
+        }
+    };
+    // The second unmount of `.`, its working directory on the detached root.
+    let again = model
+        .admit(&caller, &detach, &on_shared)
+        .expect("no divergence");
+    assert_eq!(refused(again), (errno::EINVAL, "not-in-namespace"));
+    // A bind onto it, and a bind from it.
+    let onto = Request::Bind(BindRequest {
+        source: b"/shared-peer".to_vec(),
+        target: b"/shared".to_vec(),
+        flags: MS_BIND,
+    });
+    let decision = model
+        .admit(
+            &caller,
+            &onto,
+            &[
+                fact(kid::SHARED_PEER, b"", FileType::Directory, true),
+                fact(kid::SHARED, b"", FileType::Directory, true),
+            ],
+        )
+        .expect("no divergence");
+    assert_eq!(refused(decision), (errno::EINVAL, "not-in-namespace"));
+    let from = Request::Bind(BindRequest {
+        source: b"/shared".to_vec(),
+        target: b"/dst".to_vec(),
+        flags: MS_BIND,
+    });
+    let decision = model
+        .admit(
+            &caller,
+            &from,
+            &[
+                fact(kid::SHARED, b"", FileType::Directory, true),
+                fact(kid::ROOT, b"dst", FileType::Directory, false),
+            ],
+        )
+        .expect("no divergence");
+    assert_eq!(refused(decision), (errno::EINVAL, "not-in-namespace"));
+}
