@@ -409,6 +409,10 @@ impl FatalSession {
 }
 
 impl<L: Tool + 'static> TracedTask<L> {
+    fn retains_compute_native(&self, context: &NativeCallContext) -> bool {
+        self.observes_compute_regions() && context.purpose == NativeSyscallPurpose::Application
+    }
+
     pub(super) fn native_continuation(
         &self,
         context: Option<&NativeCallContext>,
@@ -691,6 +695,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         if !L::observes_native_syscalls(&self.global_state.cfg)
             && deferred.context.operation.is_none()
+            && !self.retains_compute_native(&deferred.context)
         {
             return Ok(None);
         }
@@ -722,7 +727,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         stop: &Stopped,
         context: &NativeCallContext,
     ) -> Result<(), TraceError> {
-        if !L::observes_native_syscalls(&self.global_state.cfg) && context.operation.is_none() {
+        if !L::observes_native_syscalls(&self.global_state.cfg)
+            && context.operation.is_none()
+            && !self.retains_compute_native(context)
+        {
             return Ok(());
         }
         let info = stop
@@ -755,7 +763,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         context: Option<&NativeCallContext>,
     ) -> Result<(), TraceError> {
         if context.is_none_or(|context| {
-            !L::observes_native_syscalls(&self.global_state.cfg) && context.operation.is_none()
+            !L::observes_native_syscalls(&self.global_state.cfg)
+                && context.operation.is_none()
+                && !self.retains_compute_native(context)
         }) {
             return Ok(());
         }
@@ -782,7 +792,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         let Some(context) = context else {
             return Ok(());
         };
-        if !L::observes_native_syscalls(&self.global_state.cfg) && context.operation.is_none() {
+        if !L::observes_native_syscalls(&self.global_state.cfg)
+            && context.operation.is_none()
+            && !self.retains_compute_native(context)
+        {
             return Ok(());
         }
         // Validate before observer publication, page fill or native transition.
@@ -847,15 +860,22 @@ impl<L: Tool + 'static> TracedTask<L> {
             observers.push(observer);
         }
         drop(facts); // All pins close before input initialization or native resume.
-        if observers.is_empty() && context.operation.is_none() {
+        if observers.is_empty()
+            && context.operation.is_none()
+            && !self.retains_compute_native(context)
+        {
             return Ok(());
         }
         let attempt = Arc::new(NativeAttempt {
             owner: stop.terminal_cleanup(),
-            completion_requirement: context.operation.as_ref().map_or(
-                NativeCompletionRequirement::AllowUnobserved,
-                NativeOperation::completion_requirement,
-            ),
+            completion_requirement: if self.retains_compute_native(context) {
+                NativeCompletionRequirement::BeforeGuestResume
+            } else {
+                context.operation.as_ref().map_or(
+                    NativeCompletionRequirement::AllowUnobserved,
+                    NativeOperation::completion_requirement,
+                )
+            },
             activity: context
                 .activity
                 .as_ref()

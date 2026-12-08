@@ -896,6 +896,46 @@ pub trait Tool: Send + Sync + Default {
         false
     }
 
+    /// Opt in to ptrace's ordinary user-execution region callbacks. Other
+    /// backends do not currently implement this optional mechanism.
+    ///
+    /// This is independent of the retained execution-boundary observer. It
+    /// does not prove isolation, complete interception, or ownership of other
+    /// tasks. The Tool must supply those policies before releasing a region.
+    fn observes_compute_regions(_config: &<Self::GlobalState as GlobalTool>::Config) -> bool {
+        false
+    }
+
+    /// The task is stopped immediately before an ordinary, unbounded user
+    /// continuation. The callback may wait before allowing it to resume.
+    /// Native syscall transport, initial launcher setup, and timer alignment
+    /// remain outside these regions. Debugger execution and a rewritten
+    /// syscall trap's native sigreturn continuation are unsupported.
+    ///
+    /// This callback must not inject syscalls or perform guest execution.
+    /// An error fails the run; it is never returned as a guest syscall errno.
+    async fn handle_compute_region_ready<T: Guest<Self>>(
+        &self,
+        _guest: &mut T,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// The first real stop following a released compute region, before any
+    /// ordinary Tool event callback. This closes that region exactly once.
+    /// A timer's first overflow stop can precede its precise endpoint:
+    /// alignment and the ordinary timer callback follow this callback.
+    ///
+    /// This callback must not inject syscalls or perform guest execution.
+    /// It may wait while other released tasks reach their own stops. An error
+    /// fails the run. A task that dies without a stop instead fails the run.
+    async fn handle_compute_region_arrived<T: Guest<Self>>(
+        &self,
+        _guest: &mut T,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Observe an actual request after all guest-capable preparation and before
     /// native issue. The provider cannot inject, resume or await. Returned
     /// cookies are retained by the backend, independently of callback lifetime.

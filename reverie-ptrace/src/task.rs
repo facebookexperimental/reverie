@@ -185,6 +185,7 @@ fn observe_ready_thread_state<T: Tool>(
         })
 }
 
+mod compute_region;
 mod gdb_stop;
 mod host_linux;
 mod reserved_input;
@@ -5253,6 +5254,8 @@ pub struct TracedTask<L: Tool> {
     pub(crate) ptracer_waits: Arc<PtracerWaitOwner>,
     execution_observer:
         Option<Arc<dyn reverie::ExecutionBoundaryObserver<L::GlobalState, L::ThreadState>>>,
+    compute_region_running: bool,
+    in_compute_region_callback: bool,
     ordinary_held_stop: Arc<StdMutex<Option<HeldRootStop>>>,
     // Session diagnostics are append-only until every task owner completes.
     // Therefore another task cannot invalidate this private entry index.
@@ -5870,6 +5873,8 @@ impl<L: Tool> TracedTask<L> {
             process_state,
             global_state,
             execution_observer: None,
+            compute_region_running: false,
+            in_compute_region_callback: false,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
@@ -6011,6 +6016,8 @@ impl<L: Tool> TracedTask<L> {
             process_state,
             global_state,
             execution_observer: None,
+            compute_region_running: false,
+            in_compute_region_callback: false,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: self.ordinary_exec.clone(),
@@ -6168,6 +6175,8 @@ impl<L: Tool> TracedTask<L> {
             process_state,
             global_state: self.global_state.clone(),
             execution_observer: None,
+            compute_region_running: false,
+            in_compute_region_callback: false,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
@@ -8213,6 +8222,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         task: Stopped,
         frame: &InjectedSyscallFrame,
     ) -> Result<Wait, TraceError> {
+        if self.observes_compute_regions() {
+            return Err(self.input_failure("compute-region-injected-sigreturn-unsupported"));
+        }
         let mut regs = task.getregs()?;
         frame.copy_to_user_regs(&mut regs);
         *regs.syscall_mut() = Sysno::rt_sigreturn as Reg;
@@ -8493,7 +8505,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                 task.pid()
             );
             return Ok(HandleSignalResult::SignalSuppressed(
-                self.resume_stopped(task, None)?
+                self.resume_compute_region(task)
+                    .await?
                     .next_state_with_owner(&self.ptracer_waits)
                     .await?,
             ));
@@ -8533,7 +8546,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 Some(unfinished) => self.drive_timer(task, Some(unfinished)).await?.1,
                 None => task,
             };
-            let running = self.resume_stopped(task, None)?;
+            let running = self.resume_compute_region(task).await?;
             return Ok(HandleSignalResult::SignalSuppressed(
                 running.next_state_with_owner(&self.ptracer_waits).await?,
             ));
@@ -8665,7 +8678,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // parent's, `absorb_sigtrap_at_stop`) is queued again before the
             // guest runs.
             let task = self.requeue_stashed_sigtrap(task).await?;
-            let running = self.resume_stopped(task, None)?;
+            let running = self.resume_compute_region(task).await?;
             HandleSignalResult::SignalSuppressed(
                 running.next_state_with_owner(&self.ptracer_waits).await?,
             )
@@ -8739,7 +8752,8 @@ impl<L: Tool + 'static> TracedTask<L> {
         // was frozen, before it runs again.
         self.sync_gdb_watches(&task);
         Ok(HandleSignalResult::SignalSuppressed(
-            self.resume_stopped(task, None)?
+            self.resume_compute_region(task)
+                .await?
                 .next_state_with_owner(&self.ptracer_waits)
                 .await?,
         ))
@@ -8759,7 +8773,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                 let regs = self.handle_cpuid(regs).await?;
                 task.setregs(&regs)?;
                 HandleSignalResult::SignalSuppressed(
-                    self.resume_stopped(task, None)?
+                    self.resume_compute_region(task)
+                        .await?
                         .next_state_with_owner(&self.ptracer_waits)
                         .await?,
                 )
@@ -8769,7 +8784,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                 let regs = self.handle_rdtscs(regs, req).await?;
                 task.setregs(&regs)?;
                 HandleSignalResult::SignalSuppressed(
-                    self.resume_stopped(task, None)?
+                    self.resume_compute_region(task)
+                        .await?
                         .next_state_with_owner(&self.ptracer_waits)
                         .await?,
                 )
@@ -9285,6 +9301,12 @@ impl<L: Tool + 'static> TracedTask<L> {
             task.setsiginfo_bytes(&bytes)?;
         }
         let native = self.prepare_deferred_native(&task, deferred)?;
+        if self.observes_compute_regions() {
+            if deferred.is_some() || step {
+                return Err(self.input_failure("compute-region-unsettled-native-or-step"));
+            }
+            self.compute_region_ready().await?;
+        }
         let running = if step {
             self.step_stopped_any_input(task, signal, native)?
         } else {
@@ -9293,6 +9315,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         // This route deliberately has no syscall exit stop. Do not turn a
         // later unrelated register value into the tail call's return value.
         self.native_unobserved(native)?;
+        self.compute_region_resumed();
         running.next_state_with_owner(&self.ptracer_waits).await
     }
 
@@ -9498,7 +9521,8 @@ impl<L: Tool + 'static> TracedTask<L> {
             // reported again (`is_group_stop_unless_filtered`).
             let task = self.disregard_stop_for_timer(task).await?;
             return self
-                .resume_stopped(task, None)?
+                .resume_compute_region(task)
+                .await?
                 .next_state_with_owner(&self.ptracer_waits)
                 .await;
         }
@@ -9547,7 +9571,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                 let (was_timer, task) = self.handle_timer(task).await?;
                 if was_timer {
                     HandleSignalResult::SignalSuppressed(
-                        self.resume_stopped(task, None)?
+                        self.resume_compute_region(task)
+                            .await?
                             .next_state_with_owner(&self.ptracer_waits)
                             .await?,
                     )
@@ -10087,7 +10112,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                     // stop still goes through ordinary event accounting.
                     self.ordinary_trace_continuation()?;
                     self.timer.finalize_requests();
-                    self.resume_stopped(task, None)?
+                    self.resume_compute_region(task)
+                        .await?
                         .next_state_with_owner(&self.ptracer_waits)
                         .await
                 }
@@ -10146,7 +10172,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                     self.end_actions_changing();
                 }
                 self.native_result_at_stop(&stopped, Some(&native), result, true, false)?;
-                self.resume_stopped(stopped, None)
+                self.resume_compute_region(stopped)
+                    .await
                     .tracee_context(tid, "resume after unsubscribed internal syscall")?
                     .next_state_with_owner(&self.ptracer_waits)
                     .await
@@ -10343,7 +10370,10 @@ impl<L: Tool + 'static> TracedTask<L> {
                 // and traps at the restored instruction), never
                 // continue past it.
                 let stepping = self.gdb_step_in_progress();
-                if self.keeps_segv_state() || self.records_watch_sigtrap() {
+                if self.keeps_segv_state()
+                    || self.records_watch_sigtrap()
+                    || self.observes_compute_regions()
+                {
                     let wait = if stepping {
                         self.step_stopped_input(task, None, Some(&native))
                             .tracee_context(tid, "step rt_sigreturn")?
@@ -10371,7 +10401,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                             )?;
                             self.note_segv_sigreturn_exit(&stopped)
                                 .tracee_context(tid, "look for rt_sigreturn's SIGSEGV")?;
-                            self.resume_stopped(stopped, None)
+                            self.resume_compute_region(stopped)
+                                .await
                                 .tracee_context(tid, "resume after rt_sigreturn")?
                                 .next_state_with_owner(&self.ptracer_waits)
                                 .await
@@ -11588,7 +11619,8 @@ impl<L: Tool + 'static> TracedTask<L> {
                 .await?;
             return running.next_state_with_owner(&self.ptracer_waits).await;
         }
-        self.resume_stopped(stopped, None)?
+        self.resume_compute_region(stopped)
+            .await?
             .next_state_with_owner(&self.ptracer_waits)
             .await
     }
@@ -11799,6 +11831,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // inspecting the status. Accept only that exact generation/status;
             // every ordinary returned transition still requires an empty slot.
             self.ensure_liteinst_wait(&task_state);
+            self.compute_region_arrived(&task_state).await?;
             match task_state {
                 Wait::Stopped(stopped, event) => {
                     self.execution_arrived(&stopped, &event).await?;
@@ -18968,6 +19001,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         args: SyscallArgs,
         input: Option<&NativeCallContext>,
     ) -> Result<Result<i64, Errno>, TraceError> {
+        if self.in_compute_region_callback {
+            return Err(self.input_failure("compute-region-callback-injection-refused"));
+        }
         self.refuse_unported_execution("native injection")?;
         self.retain_native_operation_owner(input)?;
         // A Tool's own `rt_sigaction` of SIGTRAP may change whether it is
@@ -19183,6 +19219,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         args: SyscallArgs,
         native: NativeCallContext,
     ) -> Result<Result<i64, Errno>, TraceError> {
+        if self.in_compute_region_callback {
+            return Err(self.input_failure("compute-region-callback-injection-refused"));
+        }
         self.refuse_unported_execution("native injection")?;
         let tid = self.tid();
         // As for `inner_inject_with_input`: whichever path runs it, and whenever.
@@ -19250,10 +19289,12 @@ impl<L: Tool + 'static> TracedTask<L> {
         // argument registers, so it keeps the private transport.
         match self.pending_syscall.take() {
             Some(original) if original == (nr, args) => {
-                if native.operation.as_ref().is_some_and(|operation| {
-                    operation.completion_requirement()
-                        == reverie::native_syscall::NativeCompletionRequirement::BeforeGuestResume
-                }) {
+                if self.observes_compute_regions()
+                    || native.operation.as_ref().is_some_and(|operation| {
+                        operation.completion_requirement()
+                            == reverie::native_syscall::NativeCompletionRequirement::BeforeGuestResume
+                    })
+                {
                     let result = self
                         .run_pending_in_place(task, nr, args, false, Some(&native))
                         .await?;
@@ -19642,7 +19683,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         signal_origin: GdbResumeSignalOrigin,
     ) -> Result<Running, TraceError> {
         if !self.attached_by_gdb {
-            return self.resume_stopped(task, None);
+            return self.resume_compute_region(task).await;
+        }
+        if self.observes_compute_regions() {
+            return Err(self.input_failure("compute-region-debugger-unsupported"));
         }
         let (resume, released_by_session) = self.wait_for_gdb_resume().await?;
         let (running, resumed) = self
@@ -19942,7 +19986,8 @@ impl<L: Tool + 'static> TracedTask<L> {
             task.write_value(at, &breakpoint_removed(current, insn))?;
             let task = self.disregard_stop_for_timer(task).await?;
             return self
-                .resume_stopped(task, None)?
+                .resume_compute_region(task)
+                .await?
                 .next_state_with_owner(&self.ptracer_waits)
                 .await;
         }
@@ -19954,7 +19999,8 @@ impl<L: Tool + 'static> TracedTask<L> {
             drop(step_over);
             let task = self.disregard_stop_for_timer(task).await?;
             return self
-                .resume_stopped(task, None)?
+                .resume_compute_region(task)
+                .await?
                 .next_state_with_owner(&self.ptracer_waits)
                 .await;
         };
@@ -20001,7 +20047,8 @@ impl<L: Tool + 'static> TracedTask<L> {
         match event {
             Event::Signal(Signal::SIGTRAP) if task.getsiginfo()?.si_code == libc::TRAP_TRACE => {
                 let task = self.disregard_stop_for_timer(task).await?;
-                self.resume_stopped(task, None)?
+                self.resume_compute_region(task)
+                    .await?
                     .next_state_with_owner(&self.ptracer_waits)
                     .await
             }
