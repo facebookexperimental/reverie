@@ -1549,6 +1549,29 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         Err(crate::FactError::NotProvided)
     }
 
+    /// Returns thread `tid`'s pid in each PID namespace it belongs to, as
+    /// Linux's `NSpid` line of its `/proc/<pid>/task/<tid>/status` lists them
+    /// (`task_pid_nr_ns` per level, fs/proc/array.c `task_state`): first its
+    /// pid in the outermost namespace the backend runs the guest in, the one
+    /// [`Guest::tid`] numbers it in, then one per nested namespace, its own
+    /// last. A thread in that outermost namespace has the one entry. `tid` is
+    /// a live guest thread of this tool instance, in any of its processes,
+    /// numbered as [`Guest::tid`] numbers this thread, and the answer does
+    /// not change for the thread's life (Linux fixes a task's pids at its
+    /// creation).
+    ///
+    /// `Err(FactError::Errno(ESRCH))` means that `tid` names no live thread
+    /// of this tool instance; `Err(FactError::NotProvided)` that the backend
+    /// does not report the fact.
+    ///
+    /// A backend whose guest threads are host tasks the tool may read reads
+    /// the kernel's `NSpid` of a thread it traces; a backend that runs the
+    /// guest's syscalls itself answers from the PID namespaces it keeps. Like
+    /// [`Guest::link_path`], the call is synchronous.
+    fn namespace_pids(&self, _tid: Pid) -> Result<Vec<i32>, crate::FactError> {
+        Err(crate::FactError::NotProvided)
+    }
+
     /// Returns the mappings of the address space of thread `tid`, a live
     /// guest thread of this tool instance in any of its processes, as its
     /// `/proc/<pid>/task/<tid>/maps` lists them to a reader Linux lets read
@@ -2088,6 +2111,10 @@ where
         self.inner.link_path(tid, link)
     }
 
+    fn namespace_pids(&self, tid: Pid) -> Result<Vec<i32>, crate::FactError> {
+        self.inner.namespace_pids(tid)
+    }
+
     fn memory_map(&self, tid: Pid) -> Result<crate::MemoryMap, crate::FactError> {
         self.inner.memory_map(tid)
     }
@@ -2610,6 +2637,10 @@ where
         link: crate::PathLink,
     ) -> Result<crate::LinkPath, crate::FactError> {
         self.inner.link_path(tid, link)
+    }
+
+    fn namespace_pids(&self, tid: Pid) -> Result<Vec<i32>, crate::FactError> {
+        self.inner.namespace_pids(tid)
     }
 
     fn memory_map(&self, tid: Pid) -> Result<crate::MemoryMap, crate::FactError> {
