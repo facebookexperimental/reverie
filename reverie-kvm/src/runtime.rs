@@ -751,6 +751,13 @@ trait GuestSyscallExecutor<T: Tool>:
         Err(reverie::FactError::NotProvided)
     }
 
+    /// The issuing task's `Guest::namespace_pids(tid)`. An adapter whose
+    /// provider keeps no PID namespaces, such as a caller-supplied executor,
+    /// does not provide it.
+    fn namespace_pids(&self, _tid: Pid) -> std::result::Result<Vec<i32>, reverie::FactError> {
+        Err(reverie::FactError::NotProvided)
+    }
+
     /// The issuing task's `Guest::memory_map(tid)`. An adapter whose provider
     /// keeps no record of the address space, such as a caller-supplied
     /// executor, does not provide it.
@@ -1799,6 +1806,10 @@ where
         link: reverie::PathLink,
     ) -> std::result::Result<reverie::LinkPath, reverie::FactError> {
         self.executor.link_path(tid.as_raw(), link)
+    }
+
+    fn namespace_pids(&self, tid: Pid) -> std::result::Result<Vec<i32>, reverie::FactError> {
+        self.executor.namespace_pids(tid.as_raw())
     }
 
     fn memory_map(&self, tid: Pid) -> std::result::Result<reverie::MemoryMap, reverie::FactError> {
@@ -3042,6 +3053,12 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
         // image and working directory handles, for the asking thread's
         // process; its limits are documented on the executor's facts module.
         self.executor.link_path(tid, link)
+    }
+
+    fn namespace_pids(&self, tid: Pid) -> std::result::Result<Vec<i32>, reverie::FactError> {
+        // The PID namespaces the executor keeps for the run (its `pid_ns`):
+        // no host task is in them.
+        self.executor.namespace_pids(tid)
     }
 
     fn memory_map(&self, tid: Pid) -> std::result::Result<reverie::MemoryMap, reverie::FactError> {
@@ -5931,8 +5948,8 @@ impl KvmBackend {
         // its backend abandoned.
         let admission = RunAdmission::begin(&self.abandoned_runs)?;
         let global_state = self.run_admitted_with_tool::<T, E>(config, executor).await;
-        self.finish_run(admission);
-        global_state
+        let returned = self.finish_run(admission);
+        global_state.and_then(|value| returned.map(|()| value))
     }
 
     async fn run_admitted_with_tool<T, E>(
@@ -6393,8 +6410,15 @@ impl KvmBackend {
         let completion = self
             .run_admitted_static_elf_with_tool::<T>(&admission, config, capture_output)
             .await;
-        self.finish_run(admission);
-        completion
+        let returned = self.finish_run(admission);
+        // The global state stays the owner's for its cleanup: a failed return
+        // is the run's result.
+        completion.map(|mut completion| {
+            if let (Ok(_), Err(error)) = (&completion.result, returned) {
+                completion.result = Err(error);
+            }
+            completion
+        })
     }
 
     async fn run_admitted_static_elf_with_tool<T>(

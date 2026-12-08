@@ -2521,6 +2521,11 @@ impl KvmBackend {
     /// Callers that initialize async runtimes before KVM should reserve stdin
     /// first so an originally closed descriptor cannot be reused internally.
     pub fn new_with_stdin(memory_size: usize, stdin: Option<File>) -> Result<Self> {
+        // The host facts this process caches from paths, read here, before
+        // any guest code runs: a guest's mount in a namespace the backend's
+        // threads share, or its `pivot_root`, could cover or move `/proc`
+        // and `/sys` later.
+        crate::clock::read_host_facts();
         let memory = GuestMemory::new(0, memory_size)?;
         Self::new_with_memory(memory, stdin)
     }
@@ -2903,9 +2908,22 @@ impl KvmBackend {
             .map_or(TOOL_STACK_TOP, thread_tool_stack_top)
     }
 
-    /// Ends a public run that returned; see `RunAdmission::finish`.
-    pub(crate) fn finish_run(&self, admission: RunAdmission) {
+    /// Ends a public run that returned; see `RunAdmission::finish`. Then the
+    /// thread that drove the run returns where it started, where the run's
+    /// first process moved it into namespaces of its own
+    /// ([`Self::set_private_mount_namespace`]): an error naming the step
+    /// where it cannot, which fails a run that otherwise succeeded.
+    pub(crate) fn finish_run(&self, admission: RunAdmission) -> Result<()> {
         admission.finish(&*self.thread_group);
+        crate::executor::return_driving_thread().map_err(|error| {
+            Error::HostIo(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "the thread that drove the run could not return to the namespaces it \
+                     started in: {error}"
+                ),
+            ))
+        })
     }
 
     /// Releases a guest thread's transport and Tool scratch-page slot.
@@ -3157,6 +3175,53 @@ impl KvmBackend {
             .as_mut()
             .ok_or(Error::StaticElfNotInstalled)?;
         loaded.host_metadata_timestamps = enabled;
+        Ok(())
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review the private run
+    // mount namespace declaration.
+    /// Declare that the mount namespace the calling thread is in, where the
+    /// run starts, was made for this run alone: no process outside the run
+    /// uses it, and it ends with the run, as a container's namespace made at
+    /// the container's clone, before any of the run's threads, ends with the
+    /// container. Call it on the thread that will drive the run.
+    ///
+    /// The guest's mounts and unmounts in that namespace are then the run's
+    /// alone, as a ptrace guest's are in the namespace it shares with its
+    /// tracer: the Linux provider lets a task mount and unmount there, and
+    /// lets the run's first process unshare its mount, IPC and cgroup
+    /// namespaces on the thread that drives the run. Without the
+    /// declaration both are refused by name, since the provider cannot know
+    /// what else uses the namespace. The supervisor's threads still share
+    /// the namespace, so the supervisor must reach nothing it relies on by a
+    /// path a guest mount could cover once the guest runs: the provider
+    /// reaches its own state through handles opened before (its `/proc`), as
+    /// a Tool must. `pivot_root` stays refused in the first namespace, and on
+    /// the thread that drives the run.
+    ///
+    /// Fails with [`Error::StaticElfNotInstalled`] without an installed
+    /// image, and with [`Error::HostIo`] where the namespace's identity
+    /// cannot be read from `/proc`.
+    pub fn set_private_mount_namespace(&mut self, private: bool) -> Result<()> {
+        AbandonedRuns::admit(&self.abandoned_runs)?;
+        let namespace = if private {
+            Some(
+                crate::executor::PrivateMountNamespace::of_calling_thread().ok_or_else(|| {
+                    Error::HostIo(std::io::Error::other(
+                        "the calling thread's mount namespace could not be identified through \
+                         /proc/thread-self/ns/mnt",
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
+        let loaded = self
+            .static_elf
+            .as_mut()
+            .ok_or(Error::StaticElfNotInstalled)?;
+        loaded.private_mount_namespace = namespace;
         Ok(())
     }
 
@@ -6826,8 +6891,8 @@ impl KvmBackend {
         // backend abandoned.
         let admission = RunAdmission::begin(&self.abandoned_runs)?;
         let status = self.run_admitted_static_elf();
-        self.finish_run(admission);
-        status
+        let returned = self.finish_run(admission);
+        status.and_then(|value| returned.map(|()| value))
     }
 
     fn run_admitted_static_elf(&mut self) -> Result<i32> {
@@ -6845,8 +6910,8 @@ impl KvmBackend {
     pub fn run_static_elf_captured(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>)> {
         let admission = RunAdmission::begin(&self.abandoned_runs)?;
         let captured = self.run_admitted_static_elf_captured();
-        self.finish_run(admission);
-        captured
+        let returned = self.finish_run(admission);
+        captured.and_then(|value| returned.map(|()| value))
     }
 
     fn run_admitted_static_elf_captured(&mut self) -> Result<(i32, Vec<u8>, Vec<u8>)> {
@@ -7717,8 +7782,8 @@ impl KvmBackend {
     {
         let admission = RunAdmission::begin(&self.abandoned_runs)?;
         let ran = self.run_admitted(handler);
-        self.finish_run(admission);
-        ran
+        let returned = self.finish_run(admission);
+        ran.and_then(|value| returned.map(|()| value))
     }
 
     fn run_admitted<F>(&mut self, mut handler: F) -> Result<()>
@@ -8301,6 +8366,16 @@ mod tests {
     fn sigsegv_wait_status() -> i32 {
         let core = reverie_linuxemu::core_dump::guest_writes_core(libc::SIGSEGV, true);
         libc::SIGSEGV | if core { 0x80 } else { 0 }
+    }
+
+    /// A backend reads the host facts its counters take from paths when it is
+    /// made, before any guest code runs (`clock::read_host_facts`): a guest
+    /// task's mount, in a namespace the backend's threads share, or its
+    /// `pivot_root` could cover or move `/proc` and `/sys` later.
+    #[test]
+    fn a_backend_reads_its_host_facts_before_any_guest_code() {
+        let _backend = KvmBackend::new(0x10000).expect("this test requires /dev/kvm");
+        assert!(crate::clock::host_facts_are_kept());
     }
 
     include!("cpuid_runtime_tests.rs");

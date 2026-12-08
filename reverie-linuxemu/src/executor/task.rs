@@ -747,6 +747,7 @@ impl ElfExecutor {
             transferred_processes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             namespace_orphanage: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             process_action: None,
+            pending_child_pids: Default::default(),
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
@@ -947,7 +948,39 @@ impl ElfExecutor {
         ))
     }
 
-    /// Reserve the next run-wide task ID without wrapping, spending the run's
+    /// The pids below the outermost PID namespace of the child with outermost
+    /// pid `child` that the staged fork or clone makes: those handed out when
+    /// it was staged, else `make`'s; recorded for `Guest::namespace_pids`
+    /// where the child is nested. A namespace whose range is spent is
+    /// EAGAIN's host error.
+    fn take_pending_child_pids(
+        &self,
+        child: i32,
+        make: impl FnOnce() -> Option<pid_ns::TaskPids>,
+    ) -> crate::Result<pid_ns::TaskPids> {
+        let pending = self
+            .pending_child_pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let pids = match pending {
+            Some((pending, pids)) if pending == child => Some(pids),
+            _ => make(),
+        }
+        .ok_or_else(|| {
+            crate::Error::UnexpectedVcpuExit("a PID namespace has no pid left".to_owned())
+        })?;
+        if pids.is_nested() {
+            self.state
+                .task_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_namespace_pids(child, pids.namespace_pids(child));
+        }
+        Ok(pids)
+    }
+
+    /// Reserve the next run-wide task ID without wrapping, spending the run's    /// Reserve the next run-wide task ID without wrapping, spending the run's
     /// IDs per task (`reverie::task_ids`). Once the space is exhausted every
     /// later clone fails with EAGAIN, as Linux does when no PID is free, and
     /// the counter no longer moves.
@@ -999,6 +1032,17 @@ impl ElfExecutor {
         let Some(child_tid) = self.allocate_task_id() else {
             return negative_errno(libc::EAGAIN);
         };
+        let Some(child_pids) = self.state.pid_namespaces.for_new_thread(child_tid) else {
+            return negative_errno(libc::EAGAIN);
+        };
+        let returned = self
+            .state
+            .pid_namespaces
+            .local_of_new(child_tid, &child_pids);
+        *self
+            .pending_child_pids
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((child_tid, child_pids));
         self.process_action = Some(ProcessAction::Thread {
             child_tid,
             child_stack,
@@ -1012,7 +1056,7 @@ impl ElfExecutor {
             tls,
             clone_flags: flags,
         });
-        i64::from(child_tid)
+        i64::from(returned)
     }
 
     /// Stages a process-creating clone. Whether the child resets its
@@ -1053,6 +1097,25 @@ impl ElfExecutor {
         let Some(child_pid) = self.allocate_task_id() else {
             return negative_errno(libc::EAGAIN);
         };
+        let new_pid_namespace = clone_flags & libc::CLONE_NEWPID as u64 != 0;
+        let Some(child_pids) = self
+            .state
+            .pid_namespaces
+            .for_new_process(child_pid, new_pid_namespace)
+        else {
+            return negative_errno(libc::EAGAIN);
+        };
+        // The child's pid in the creator's namespace, as copy_process returns
+        // it (`pid_vnr`): every namespace of the creator's is one of the
+        // child's (a new one only below them).
+        let returned = self
+            .state
+            .pid_namespaces
+            .local_of_new(child_pid, &child_pids);
+        *self
+            .pending_child_pids
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((child_pid, child_pids));
         self.process_action = Some(ProcessAction::Fork {
             child_pid,
             child_stack,
@@ -1064,7 +1127,7 @@ impl ElfExecutor {
             share_address_space: clone_flags & libc::CLONE_VM as u64 != 0,
             clone_flags,
         });
-        i64::from(child_pid)
+        i64::from(returned)
     }
 
     pub(super) fn prepare_exec(
@@ -1397,6 +1460,11 @@ impl ElfExecutor {
             crate::extension::ExtensionClone::for_process(clone_flags),
         )?;
         drop(shared_files);
+        state.pid_namespaces = self.take_pending_child_pids(child_pid, || {
+            self.state
+                .pid_namespaces
+                .for_new_process(child_pid, clone_flags & libc::CLONE_NEWPID as u64 != 0)
+        })?;
         _child_retirement = state.file_retirement.hold();
         if share_address_space {
             state.thp_disabled = self.state.thp_disabled.clone();
@@ -1509,6 +1577,7 @@ impl ElfExecutor {
             transferred_processes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             namespace_orphanage: self.namespace_orphanage.clone(),
             process_action: None,
+            pending_child_pids: Default::default(),
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
@@ -1597,6 +1666,9 @@ impl ElfExecutor {
             ForkDescriptors::of_state(&self.state)?,
             crate::extension::ExtensionClone::thread(clone_flags),
         )?;
+        state.pid_namespaces = self.take_pending_child_pids(child_tid, || {
+            self.state.pid_namespaces.for_new_thread(child_tid)
+        })?;
         _child_retirement = state.file_retirement.hold();
         state.pid = self.state.pid;
         state.ppid = self.state.ppid;
@@ -1686,6 +1758,7 @@ impl ElfExecutor {
             transferred_processes: self.transferred_processes.clone(),
             namespace_orphanage: self.namespace_orphanage.clone(),
             process_action: None,
+            pending_child_pids: Default::default(),
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
@@ -3079,6 +3152,16 @@ impl Drop for RunAdmission {
             // The reaper thread outlives this handle: it exits on its own
             // once it has retired whatever the backend's drop hands it.
             AbandonedRuns::lock(&self.runs).abandon(&reaper);
+            // An abandoned run (its future dropped, as at a deadline) returns
+            // the thread that drove it where it started, as a finished run's
+            // backend does; dropped on another thread, this finds nothing to
+            // return there.
+            if let Err(error) = crate::executor::return_driving_thread() {
+                tracing::error!(
+                    "the thread that drove an abandoned run could not return to the namespaces \
+                     it started in: {error}"
+                );
+            }
         }
     }
 }
@@ -3374,7 +3457,9 @@ pub(super) fn validate_process_clone_flags(flags: u64) -> Result<(), CloneFlagsR
         // commits (`ElfExecutor::open_child_pidfd`).
         | libc::CLONE_PIDFD as u64
         // The fork action clears caught handlers in the child snapshot.
-        | CLONE_CLEAR_SIGHAND;
+        | CLONE_CLEAR_SIGHAND
+        // The child is the init of a new PID namespace (`pid_ns`).
+        | libc::CLONE_NEWPID as u64;
     if flags & !allowed != 0 {
         return unsupported(libc::ENOTSUP);
     }

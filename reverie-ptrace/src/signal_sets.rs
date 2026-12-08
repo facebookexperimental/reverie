@@ -141,6 +141,53 @@ pub(crate) fn read<D: AsFd>(
     Err(NO_THREAD)
 }
 
+/// The kernel's `NSpid` of thread `tid`, read as [`read`] reads its signal
+/// sets: from the `status` of a `/proc/<tid>` directory the session retained
+/// for a task it traces, showing a tracer of this process and a task that has
+/// not exited (`Guest::namespace_pids`).
+pub(crate) fn read_namespace_pids<D: AsFd>(
+    tid: Pid,
+    directories: impl FnOnce(Pid) -> Vec<D>,
+) -> Result<Vec<i32>, FactError> {
+    if tid.as_raw() <= 0 {
+        return Err(NO_THREAD);
+    }
+    for directory in directories(tid) {
+        let text = {
+            let _open = crate::launch_window::TransientOpen::begin();
+            open_status(directory.as_fd()).and_then(|file| read_bounded(file, STATUS_LIMIT))
+        };
+        let text = match text {
+            Ok(Some(text)) => text,
+            Ok(None) => return Err(FactError::NotProvided),
+            Err(error) => match read_errno(&error) {
+                Errno::ESRCH => continue,
+                errno => return Err(FactError::Errno(errno)),
+            },
+        };
+        let status = parse(&text)?;
+        let tracer = Pid::from_raw(i32::try_from(status.tracer).unwrap_or(0));
+        if status.exited() || !crate::tracer::tracer_is_current(tracer) {
+            continue;
+        }
+        return parse_namespace_pids(&text).ok_or(FactError::Errno(Errno::EIO));
+    }
+    Err(NO_THREAD)
+}
+
+/// The pids of a `status` file's `NSpid:` line, outermost first.
+fn parse_namespace_pids(text: &[u8]) -> Option<Vec<i32>> {
+    let line = text
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"NSpid:"))?;
+    let pids = std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .map(|field| field.parse::<i32>().ok().filter(|pid| *pid > 0))
+        .collect::<Option<Vec<i32>>>()?;
+    (!pids.is_empty()).then_some(pids)
+}
+
 /// Opens `status` read-only in the task directory `directory`: the file of
 /// the task the directory was opened for, whatever task holds its number
 /// now. `ENOENT` once that task has been reaped.

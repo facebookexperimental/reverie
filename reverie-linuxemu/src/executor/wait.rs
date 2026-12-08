@@ -95,7 +95,15 @@ pub(super) fn wait4_result(
 ) -> crate::Result<i64> {
     // Linux pid_t is signed low32. Retain the existing raw backend's single
     // group selector approximation; this change does not add PGID support.
-    let requested = args[0] as i32;
+    // A child named by its pid in the caller's PID namespace (`pid_ns`): one
+    // no task there has is no child of the caller's (ECHILD).
+    let requested = match args[0] as i32 {
+        pid if pid > 0 => match state.pid_namespaces.outermost_of(pid) {
+            Some(outermost) => outermost,
+            None => return Ok(negative_errno(libc::ECHILD)),
+        },
+        other => other,
+    };
     if !wait4_options_supported(args[2]) {
         return Ok(negative_errno(libc::EINVAL));
     }
@@ -126,7 +134,8 @@ pub(super) fn wait4_result(
             ChildWaitSelection::Pending => return Ok(0),
             ChildWaitSelection::NoChild => return Ok(negative_errno(libc::ECHILD)),
         };
-    let child_pid = selected.child.tgid.as_raw();
+    // In the caller's PID namespace, where every child of it is visible.
+    let child_pid = state.pid_namespaces.local_of(selected.child.tgid.as_raw());
     let status = selected.status.into_raw();
     // Selection already consumed the exact family edge. Preserve that receipt
     // through either output fault: status is nonpartial and precedes bulk usage.
@@ -280,9 +289,12 @@ pub(super) fn waitid_result(
     }
     let mut pidfd_nonblocking = false;
     let requested = match args[0] as libc::idtype_t {
-        libc::P_PID => match i32::try_from(args[1]) {
-            Ok(pid) => Some(pid),
-            Err(_) => {
+        libc::P_PID => match i32::try_from(args[1])
+            .ok()
+            .and_then(|pid| state.pid_namespaces.outermost_of(pid))
+        {
+            Some(pid) => Some(pid),
+            None => {
                 return Ok(finish_waitid(
                     &ProviderMemory(memory),
                     args,
@@ -348,7 +360,8 @@ pub(super) fn waitid_result(
             ));
         }
     };
-    let child_pid = selected.child.tgid.as_raw();
+    // In the caller's PID namespace, where every child of it is visible.
+    let child_pid = state.pid_namespaces.local_of(selected.child.tgid.as_raw());
     let status = selected.status;
     state.consumed_child_wait = selected.receipt;
     let (si_code, si_status) = match status {

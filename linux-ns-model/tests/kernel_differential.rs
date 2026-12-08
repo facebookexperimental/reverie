@@ -355,6 +355,79 @@ fn script() -> Vec<Step> {
             },
             want: OpWant::Unsupported,
         },
+        // Tucking (`attach_recursive_mnt`): /t1 is shared and /t1/c a bind
+        // of itself, which joins /t1's peer group. A bind onto /t1/c lands
+        // on that bind's root and propagates to /t1, whose /t1/c the bind
+        // already covers: the copy goes beneath, and the bind moves onto
+        // the copy's root. The unmount of /t1/c then takes the copy too and
+        // slides the bind back down (`propagate_umount`, `reparent`); the
+        // next unmount takes the bind.
+        Step::Seed("setup-tuck"),
+        op_mount(
+            "bind-tucks-beneath",
+            "/tsrc",
+            "/t1/c",
+            MS_BIND,
+            OpWant::Admit,
+        ),
+        op_umount("umount-untucks", "/t1/c", 0, OpWant::Admit),
+        op_umount("umount-the-self-bind", "/t1/c", 0, OpWant::Admit),
+        // The same with a new filesystem's mount (the test presents
+        // mqueue's), undone under MNT_DETACH.
+        op_mount("self-bind-again", "/t1/c", "/t1/c", MS_BIND, OpWant::Admit),
+        op_new_fs("mqueue-tucks-beneath", "mqT", "/t1/c", "mqueue"),
+        op_umount("detach-untucks", "/t1/c", MNT_DETACH, OpWant::Admit),
+        op_umount("umount-the-second-self-bind", "/t1/c", 0, OpWant::Admit),
+        // Propagation through a chain of slaves (`propagate_mnt`): /sc1 is
+        // shared; /sc2, a bind of it, is its slave and shared; /sc3, a bind
+        // of /sc2, likewise; /sc4, a bind of /sc3, a slave only. A bind onto
+        // /sc1/x copies to each: the copy at /sc2 starts a new peer group, a
+        // slave of /sc1/x's; the copy at /sc3 starts another, a slave of
+        // that; the copy at /sc4 is a slave of the last. Its unmount takes
+        // every copy.
+        Step::Seed("setup-slave-chain"),
+        op_mount(
+            "bind-through-a-slave-chain",
+            "/tsrc",
+            "/sc1/x",
+            MS_BIND,
+            OpWant::Admit,
+        ),
+        op_umount("umount-through-a-slave-chain", "/sc1/x", 0, OpWant::Admit),
+        // A move under a shared destination (`attach_recursive_mnt` with a
+        // mount that has a parent): /ms1 is shared, /ms2 its peer, /ms3 its
+        // slave; /msrc is a private tmpfs with a private tmpfs on /msrc/sub.
+        // Moved to /ms1/d, every mount of the tree gets a new peer group
+        // (`invent_group_ids`), and copies of the tree propagate: peers at
+        // /ms2/d, slaves at /ms3/d. A lazy unmount of /ms1/d takes them all.
+        Step::Seed("setup-move-shared"),
+        op_mount(
+            "move-under-shared",
+            "/msrc",
+            "/ms1/d",
+            MS_MOVE,
+            OpWant::Admit,
+        ),
+        op_umount("detach-moved-shared", "/ms1/d", MNT_DETACH, OpWant::Admit),
+        // A move into a tree the moved mount is bound to: /mi1 is shared and
+        // /mi2 its peer. Moving /mi1 to /mi2/a propagates a copy to every
+        // peer of /mi2, /mi1 among them, which receives it at its own a: the
+        // copy is made from the tree before any copy (`propagate_mnt`), so
+        // /mi2/a/a appears once. A lazy unmount of /mi2/a takes both.
+        Step::Seed("setup-move-into-self"),
+        op_mount(
+            "move-into-its-own-propagation",
+            "/mi1",
+            "/mi2/a",
+            MS_MOVE,
+            OpWant::Admit,
+        ),
+        op_umount(
+            "detach-moved-into-self",
+            "/mi2/a",
+            MNT_DETACH,
+            OpWant::Admit,
+        ),
         // Keyed superblocks: mqueue has one per IPC namespace (made with
         // the namespace, `mq_init_ns`), cgroup2 one for the whole host
         // (`fc->global`). Every mount of either shares it, yet shows the
@@ -669,6 +742,57 @@ mod child {
                             for d in ["/q1", "/q2", "/c1", "/c2"] {
                                 std::fs::create_dir_all(p(d)).unwrap();
                             }
+                        }
+                        "setup-slave-chain" => {
+                            for d in ["/sc1", "/sc2", "/sc3", "/sc4"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/sc1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/sc1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/sc1/x")).unwrap();
+                            for (from, to, shared) in [
+                                ("/sc1", "/sc2", true),
+                                ("/sc2", "/sc3", true),
+                                ("/sc3", "/sc4", false),
+                            ] {
+                                mount(&p(from), &p(to), None, MS_BIND).unwrap();
+                                mount("", &p(to), None, MS_SLAVE).unwrap();
+                                if shared {
+                                    mount("", &p(to), None, MS_SHARED).unwrap();
+                                }
+                            }
+                        }
+                        "setup-move-shared" => {
+                            for d in ["/ms1", "/ms2", "/ms3", "/msrc"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/ms1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/ms1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/ms1/d")).unwrap();
+                            mount(&p("/ms1"), &p("/ms2"), None, MS_BIND).unwrap();
+                            mount(&p("/ms1"), &p("/ms3"), None, MS_BIND).unwrap();
+                            mount("", &p("/ms3"), None, MS_SLAVE).unwrap();
+                            mount("tmpfs", &p("/msrc"), Some("tmpfs"), 0).unwrap();
+                            std::fs::create_dir_all(p("/msrc/sub")).unwrap();
+                            mount("tmpfs", &p("/msrc/sub"), Some("tmpfs"), 0).unwrap();
+                        }
+                        "setup-move-into-self" => {
+                            for d in ["/mi1", "/mi2"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/mi1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/mi1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/mi1/a")).unwrap();
+                            mount(&p("/mi1"), &p("/mi2"), None, MS_BIND).unwrap();
+                        }
+                        "setup-tuck" => {
+                            for d in ["/t1", "/tsrc"] {
+                                std::fs::create_dir_all(p(d)).unwrap();
+                            }
+                            mount("tmpfs", &p("/t1"), Some("tmpfs"), 0).unwrap();
+                            mount("", &p("/t1"), None, MS_SHARED).unwrap();
+                            std::fs::create_dir_all(p("/t1/c")).unwrap();
+                            mount(&p("/t1/c"), &p("/t1/c"), None, MS_BIND).unwrap();
                         }
                         other => panic!("unknown seed {other}"),
                     }
@@ -1073,6 +1197,27 @@ fn identify(rows: &[KRow], path: &str, ty: FileType) -> IdentifiedPath {
     }
 }
 
+/// Each row's depth in the stack at its mount point: how many of its
+/// ancestors, followed through the table's own parent links, are mounted
+/// at the same place.
+fn stack_depths(rows: &[KRow]) -> BTreeMap<u64, usize> {
+    let by_id: BTreeMap<u64, &KRow> = rows.iter().map(|r| (r.id, r)).collect();
+    rows.iter()
+        .map(|r| {
+            let mut depth = 0;
+            let mut at = r;
+            while let Some(parent) = by_id.get(&at.parent).filter(|p| p.id != at.id) {
+                if parent.mnt != r.mnt {
+                    break;
+                }
+                depth += 1;
+                at = parent;
+            }
+            (r.id, depth)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Mappings {
     k2m_id: BTreeMap<u64, u64>,
@@ -1121,16 +1266,33 @@ impl Mappings {
             "{tag}: row counts differ\nmodel:\n{model_text}\nkernel rows: {}",
             kernel.len()
         );
-        // Stacked mounts share a mount point; this script avoids
-        // ambiguous stacks, so (mnt, root) pairs identify rows.
-        let by_key: BTreeMap<(String, String), &KRow> = model_rows
+        // Stacked mounts share a mount point: a row is identified by its
+        // mount point, its root, and its depth in the stack there (how
+        // many of its ancestors are mounted at the same place), each side
+        // counting through its own parent links. Two stacks pair up only
+        // when they are built alike (a tucked mount sits on the copy that
+        // went beneath it).
+        let model_depths = stack_depths(&model_rows);
+        let kernel_depths = stack_depths(kernel);
+        let by_key: BTreeMap<(String, String, usize), &KRow> = model_rows
             .iter()
-            .map(|r| ((r.mnt.clone(), r.root.clone()), r))
+            .map(|r| ((r.mnt.clone(), r.root.clone(), model_depths[&r.id]), r))
             .collect();
+        assert_eq!(
+            by_key.len(),
+            model_rows.len(),
+            "{tag}: model rows that no mount point, root and stack depth tell apart\nmodel:\n{model_text}"
+        );
         for k in kernel {
+            let depth = kernel_depths[&k.id];
             let m = by_key
-                .get(&(k.mnt.clone(), k.root.clone()))
-                .unwrap_or_else(|| panic!("{tag}: no model row for {} root {}", k.mnt, k.root));
+                .get(&(k.mnt.clone(), k.root.clone(), depth))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{tag}: no model row for {} root {} at stack depth {depth}\nmodel:\n{model_text}",
+                        k.mnt, k.root
+                    )
+                });
             assert_eq!(m.opts, k.opts, "{tag} {} opts", k.mnt);
             assert_eq!(m.fstype, k.fstype, "{tag} {} fstype", k.mnt);
             assert_eq!(m.source, k.source, "{tag} {} source", k.mnt);
@@ -1204,12 +1366,26 @@ fn compare_mounts(model_text: &str, kernel: &[MRow], tag: &str) {
         kernel.len(),
         "{tag}: mounts row counts differ\nmodel:\n{model_text}"
     );
-    let by_target: BTreeMap<&str, &MRow> =
-        model_rows.iter().map(|r| (r.target.as_str(), r)).collect();
+    // Rows of one target, in table order: `/proc/self/mounts` lists a
+    // namespace's mounts in the order they were made, which the model's
+    // rendering keeps, so the mounts stacked at one place pair up in turn.
+    let mut by_target: BTreeMap<&str, Vec<&MRow>> = BTreeMap::new();
+    for r in &model_rows {
+        by_target.entry(r.target.as_str()).or_default().push(r);
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for k in kernel {
+        let turn = seen.entry(k.target.as_str()).or_default();
         let m = by_target
             .get(k.target.as_str())
-            .unwrap_or_else(|| panic!("{tag}: no model mounts row for {}", k.target));
+            .and_then(|rows| rows.get(*turn))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{tag}: no model mounts row {turn} for {}\nmodel:\n{model_text}",
+                    k.target
+                )
+            });
+        *turn += 1;
         assert_eq!(m.source, k.source, "{tag} {} mounts source", k.target);
         assert_eq!(m.fstype, k.fstype, "{tag} {} mounts fstype", k.target);
         assert_eq!(m.opts, k.opts, "{tag} {} mounts options", k.target);

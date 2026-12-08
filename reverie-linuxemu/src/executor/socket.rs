@@ -407,6 +407,76 @@ pub(super) fn getsockopt(
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded host-backed AF_INET bind translation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX bind translation.
+/// A Unix socket address as the host kernel must see it for this task: a
+/// path through one of the caller's descriptor links (`/proc/self/fd/<n>/NAME`
+/// and its spellings, as conmon binds a socket whose full path is longer than
+/// `sun_path`), or a relative path, which Linux looks up from the task's
+/// descriptor or working directory, names that directory through the
+/// supervisor's descriptor of it, as other path calls here do; any other
+/// address is the guest's. A spelling naming a descriptor the caller does not
+/// have, or another task's, is ENOENT, and a synthetic `/proc` carrier
+/// ENOTDIR, as for any lookup below them; a translated path that does not fit
+/// `sun_path` is ENAMETOOLONG. The kernel records the translated path, so a
+/// later `getsockname` of the socket shows it.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm): Review Unix socket paths through descriptor links on KVM.
+fn host_unix_address(
+    state: &LoadedStaticElf,
+    address: Vec<u8>,
+    call: &'static str,
+) -> Result<Vec<u8>, i64> {
+    let family_size = std::mem::size_of::<libc::sa_family_t>();
+    if address.len() <= family_size
+        || libc::sa_family_t::from_ne_bytes(
+            address[..family_size]
+                .try_into()
+                .expect("family slice has exact size"),
+        ) as libc::c_int
+            != libc::AF_UNIX
+        || address[family_size] == 0
+    {
+        return Ok(address);
+    }
+    let path = &address[family_size..];
+    let path = path.split(|byte| *byte == 0).next().unwrap_or(path);
+    let below = |guest_fd: libc::c_int, rest: &[u8]| -> Result<CString, i64> {
+        if state.proc_files.contains_key(&guest_fd) || state.fdinfo_files.contains_key(&guest_fd) {
+            return Err(negative_errno(libc::ENOTDIR));
+        }
+        let host = host_fd(state, guest_fd).ok_or_else(|| negative_errno(libc::ENOENT))?;
+        let mut name = format!("self/fd/{host}").into_bytes();
+        if !rest.is_empty() {
+            name.push(b'/');
+            name.extend_from_slice(rest.strip_prefix(b"/").unwrap_or(rest));
+        }
+        crate::host_proc::path_only_bytes(&name, call)
+    };
+    let host_path = if path.starts_with(b"/") {
+        match crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid) {
+            Some(crate::proc_mechanics::FdLinkPath::Below { fd, rest }) => below(fd, rest)?,
+            Some(crate::proc_mechanics::FdLinkPath::Exact(fd)) => below(fd, b"")?,
+            Some(crate::proc_mechanics::FdLinkPath::OtherTask) => {
+                return Err(negative_errno(libc::ENOENT));
+            }
+            None => return Ok(address),
+        }
+    } else {
+        let host = state.fs_context.cwd_fd.as_raw_fd();
+        let mut name = format!("self/fd/{host}/").into_bytes();
+        name.extend_from_slice(path);
+        crate::host_proc::path_only_bytes(&name, call)?
+    };
+    let host_path = host_path.as_bytes();
+    let sun_path = std::mem::size_of::<libc::sockaddr_un>() - family_size;
+    if host_path.len() >= sun_path {
+        return Err(negative_errno(libc::ENAMETOOLONG));
+    }
+    let mut translated = address[..family_size].to_vec();
+    translated.extend_from_slice(host_path);
+    translated.push(0);
+    Ok(translated)
+}
+
 pub(super) fn bind(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
@@ -428,6 +498,11 @@ pub(super) fn bind(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6
     if let Some(refused) = refuse_unix_path_in_changed_root(state, &address) {
         return refused;
     }
+    let address = match host_unix_address(state, address, "bind") {
+        Ok(address) => address,
+        Err(error) => return error,
+    };
+    let length = address.len() as libc::socklen_t;
     let family = libc::sa_family_t::from_ne_bytes(
         address[..std::mem::size_of::<libc::sa_family_t>()]
             .try_into()
@@ -1029,6 +1104,11 @@ pub(super) fn connect(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
     // SAFETY: address is readable for length bytes and host_fd belongs to the
     // guest descriptor table. The host kernel validates the sockaddr for its
     // family.
+    let address = match host_unix_address(state, address, "connect") {
+        Ok(address) => address,
+        Err(error) => return error,
+    };
+    let length = address.len() as libc::socklen_t;
     zero_or_errno(unsafe {
         libc::connect(host_fd, address.as_ptr().cast::<libc::sockaddr>(), length)
     })

@@ -44,17 +44,32 @@
 //! single-threaded process can create or join one), costs a process and an
 //! exchange per call that a mount namespace does not need.
 //!
-//! The supervisor's own threads must stay in the run's first namespace, with
-//! its root, and that namespace must not change under them:
-//! - only a thread a backend marked as one task's own (`mark_task_thread`)
-//!   may unshare; the run's first process runs on the thread that drives
-//!   the run, which is not one;
-//! - `mount`, `umount2` and `pivot_root` are refused in the run's first
-//!   namespace, and run only in a task's own;
-//! - supervisor state reached by path goes through handles opened before any
-//!   task could move a root (`crate::host_proc`), and a call that takes only a
-//!   path through the supervisor's `/proc` is refused where the task's root
-//!   no longer reaches it.
+//! The supervisor's own threads stay in the run's first namespace, with its
+//! root. Whether that namespace may change under them depends on who else
+//! uses it:
+//! - By default the provider cannot know that nothing outside the run uses
+//!   the namespace the run started in (an embedder's own, or the host's), so
+//!   it keeps it unchanged: only a thread a backend marked as one task's own
+//!   (`mark_task_thread`) may unshare (the run's first process runs on the
+//!   thread that drives the run, which is not one), and `mount` and `umount2`
+//!   run only in a task's own namespace.
+//! - An embedder that made the namespace for the run alone, before any of the
+//!   run's threads, so that no process outside the run uses it and it ends
+//!   with the run, declares it ([`PrivateMountNamespace`], set on the loaded
+//!   image). Then the guest's mounts and unmounts there are the run's alone,
+//!   as a ptrace tracer's guest shares its tracer's namespace: a task may
+//!   mount and unmount in it, and the run's first process may unshare on
+//!   the thread that drives the run, which takes that thread (and every
+//!   thread it starts later) into the new namespaces.
+//! - `pivot_root` stays refused in the run's first namespace, whose root
+//!   every supervisor thread has (`chroot_fs_refs` would move them all), and
+//!   on the thread that drives the run, whose root the embedder's own code
+//!   uses after the run.
+//! - Supervisor state reached by path goes through handles opened before any
+//!   task could mount or move a root (`crate::host_proc`, which the first
+//!   `unshare` or `mount` opens before it changes anything), and a call that
+//!   takes only a path through the supervisor's `/proc` is refused where the
+//!   task's root no longer reaches it.
 //!
 //! `pivot_root` moves the root and working-directory handles of the
 //! namespace's other tasks that were the old root at each one's next call
@@ -114,6 +129,11 @@ pub(crate) const FIRST_NAMESPACE_MOUNT_REFUSAL: &str = "KVM: mount in the run's 
 pub(crate) const FIRST_NAMESPACE_UMOUNT_REFUSAL: &str = "KVM: umount2 in the run's first mount \
      namespace, which the supervisor uses, is refused; a task's own namespace \
      (unshare(CLONE_NEWNS)) can unmount";
+pub(crate) const DRIVING_THREAD_PIVOT_REFUSAL: &str = "KVM: pivot_root by the run's first \
+     process, which runs on the thread that drives the run, is refused: that thread's root is \
+     the supervisor's too; a process it starts can pivot";
+pub(crate) const NO_HOST_PROCFS_MOUNT_REFUSAL: &str =
+    "KVM: mount needs the supervisor's /proc, which could not be opened";
 
 /// The supervisor's `/proc` (`crate::host_proc`), which the first `unshare`
 /// opens before it unshares, so that it is open before any task can move a
@@ -157,9 +177,224 @@ fn is_task_thread() -> bool {
     TASK_THREAD.with(std::cell::Cell::get)
 }
 
+/// The mount namespace a run started in, declared by the embedder that made
+/// it for the run alone: no process outside the run uses it, and it ends with
+/// the run (as a container's namespace, made at the container's clone before
+/// any of the run's threads, ends with the container). The declaration is the
+/// embedder's; the provider keeps the namespace's identity, read on the
+/// thread that declares it, which must be in it.
+#[derive(Clone, Debug)]
+pub struct PrivateMountNamespace {
+    identity: (u64, u64),
+    /// The mount namespace the thread that drives the run moved to with the
+    /// run's first process's `unshare(CLONE_NEWNS)`, if it did: that thread
+    /// has its root, so a `pivot_root` there would move the root the
+    /// embedder's own code uses after the run (`chroot_fs_refs`). Shared by
+    /// every task of the run.
+    driving_thread_namespace: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Where the declaring thread, the one that drives the run, started.
+    origin: std::sync::Arc<DrivingThreadOrigin>,
+}
+
+impl PrivateMountNamespace {
+    /// The calling thread's mount namespace, declared the run's alone, with
+    /// handles on where the thread is now (`DrivingThreadOrigin`), which it
+    /// returns to after the run; `None` where its `/proc` or a handle cannot
+    /// be opened.
+    pub fn of_calling_thread() -> Option<Self> {
+        let identity = mount_namespace_of(c"thread-self")?;
+        let origin = DrivingThreadOrigin::of_calling_thread()?;
+        Some(Self {
+            identity,
+            driving_thread_namespace: Default::default(),
+            origin: std::sync::Arc::new(origin),
+        })
+    }
+
+    fn driving_thread_namespace(&self) -> Option<(u64, u64)> {
+        *self
+            .driving_thread_namespace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Where the thread that drives a run started: handles on its mount, IPC
+/// and cgroup namespaces, its root and its working directory, opened when the
+/// embedder declared the run's namespace (`PrivateMountNamespace`), before the
+/// guest runs. The run's first process may unshare on that thread
+/// (`unshare`); after the run the thread returns here
+/// ([`return_driving_thread`]), so the embedder's code after the run looks its
+/// paths up, and finds its IPC objects, where it did before the run.
+#[derive(Debug)]
+struct DrivingThreadOrigin {
+    mount: std::fs::File,
+    ipc: std::fs::File,
+    cgroup: std::fs::File,
+    root: std::fs::File,
+    cwd: std::fs::File,
+}
+
+impl DrivingThreadOrigin {
+    fn of_calling_thread() -> Option<Self> {
+        let namespace = |name: &str| {
+            crate::host_proc::open(&format!("thread-self/ns/{name}"), libc::O_RDONLY).ok()
+        };
+        let directory = |path: &std::ffi::CStr| {
+            // SAFETY: the path is NUL-terminated and the flags are a valid
+            // O_PATH set.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            // SAFETY: open returned a new owned descriptor.
+            (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+        Some(Self {
+            mount: namespace("mnt")?,
+            ipc: namespace("ipc")?,
+            cgroup: namespace("cgroup")?,
+            root: directory(c"/")?,
+            cwd: directory(c".")?,
+        })
+    }
+
+    /// Returns the calling thread here: see [`return_driving_thread`].
+    fn return_calling_thread(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let moved = |handle: &std::fs::File, name: &str| -> std::io::Result<bool> {
+            let origin = handle.metadata()?;
+            let now = crate::host_proc::stat(&format!("thread-self/ns/{name}"))?;
+            Ok((origin.dev(), origin.ino()) != (now.st_dev, now.st_ino))
+        };
+        let setns = |handle: &std::fs::File, kind: libc::c_int, step: &str| {
+            // SAFETY: setns takes a descriptor this struct owns.
+            if unsafe { libc::setns(handle.as_raw_fd(), kind) } == 0 {
+                Ok(())
+            } else {
+                let error = std::io::Error::last_os_error();
+                Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{step}: {error}"),
+                ))
+            }
+        };
+        let last = |result: libc::c_int, step: &str| {
+            if result == 0 {
+                Ok(())
+            } else {
+                let error = std::io::Error::last_os_error();
+                Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{step}: {error}"),
+                ))
+            }
+        };
+        if moved(&self.ipc, "ipc")? {
+            setns(&self.ipc, libc::CLONE_NEWIPC, "setns to the IPC namespace")?;
+        }
+        if moved(&self.mount, "mnt")? {
+            // setns(CLONE_NEWNS) needs a filesystem context (`fs_struct`) of
+            // the thread's own, which threads it started since its unshare
+            // share (`mntns_install`); and it moves the thread's root and
+            // working directory to the namespace's root, so the saved ones
+            // are restored after it.
+            // SAFETY: unshare(CLONE_FS) takes no pointers and changes only
+            // this thread.
+            last(
+                unsafe { libc::unshare(libc::CLONE_FS) },
+                "unshare(CLONE_FS)",
+            )?;
+            setns(
+                &self.mount,
+                libc::CLONE_NEWNS,
+                "setns to the mount namespace",
+            )?;
+            // SAFETY: fchdir and chroot take a descriptor this struct owns and
+            // a NUL-terminated path.
+            last(
+                unsafe { libc::fchdir(self.root.as_raw_fd()) },
+                "fchdir to the root",
+            )?;
+            last(unsafe { libc::chroot(c".".as_ptr()) }, "chroot to the root")?;
+            last(
+                unsafe { libc::fchdir(self.cwd.as_raw_fd()) },
+                "fchdir to the working directory",
+            )?;
+        }
+        if moved(&self.cgroup, "cgroup")? {
+            // SAFETY: setns takes a descriptor this struct owns.
+            if unsafe { libc::setns(self.cgroup.as_raw_fd(), libc::CLONE_NEWCGROUP) } != 0 {
+                let error = std::io::Error::last_os_error();
+                // EPERM: a cgroup namespace the thread's user namespace does
+                // not own (`cgroupns_install`), as the host's is not a
+                // container's; the thread keeps the new one.
+                if error.raw_os_error() != Some(libc::EPERM) {
+                    return Err(std::io::Error::new(
+                        error.kind(),
+                        format!("setns to the cgroup namespace: {error}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    /// Where this thread returns at the run's end ([`return_driving_thread`]):
+    /// set by the run's first process's unshare on the thread that drives the
+    /// run.
+    static RETURN_TO: std::cell::RefCell<Option<std::sync::Arc<DrivingThreadOrigin>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// At a run's end, returns the calling thread, where the run's first process
+/// moved it into namespaces of its own on it (`unshare` on the thread that
+/// drives the run, which a `PrivateMountNamespace` admits), to where it
+/// started (`DrivingThreadOrigin`, taken before the guest ran): its mount and
+/// IPC namespaces, root and working directory, or an error naming the step
+/// that failed; and its cgroup namespace where the thread may enter it again.
+/// A cgroup namespace changes no lookup of a path, only how the thread's
+/// cgroup membership reads (`/proc/<pid>/cgroup`, a cgroup mount's root), and
+/// one its user namespace does not own (the host's, from a container's user
+/// namespace) cannot be entered again (`EPERM`, `cgroupns_install`): there the
+/// thread keeps the new one. Nothing to do on a thread the run did not move.
+pub fn return_driving_thread() -> std::io::Result<()> {
+    match RETURN_TO.with(|origin| origin.borrow_mut().take()) {
+        Some(origin) => origin.return_calling_thread(),
+        None => Ok(()),
+    }
+}
+
+/// Whether this host thread is in the mount namespace the run started in:
+/// the one the embedder declared the run's own, or else the one the
+/// supervisor's first thread is in. True where an identity cannot be read,
+/// so that what is refused there stays refused.
+fn in_first_mount_namespace(state: &LoadedStaticElf) -> bool {
+    let first = match &state.private_mount_namespace {
+        Some(namespace) => Some(namespace.identity),
+        None => mount_namespace_of(c"self"),
+    };
+    match (mount_namespace_of(c"thread-self"), first) {
+        (Some(thread), Some(first)) => thread == first,
+        _ => true,
+    }
+}
+
+/// Whether a mount-family call may change this thread's mount namespace:
+/// one a task made (`unshare(CLONE_NEWNS)`), or the run's first one where
+/// the embedder declared it the run's alone.
+fn may_change_mounts(state: &LoadedStaticElf) -> bool {
+    state.private_mount_namespace.is_some() || !in_first_mount_namespace(state)
+}
+
 /// Whether this host thread, and so the task it carries, is in a mount
 /// namespace of its own (one a task created with `unshare(CLONE_NEWNS)`),
-/// not the one the run started in, which the supervisor itself uses.
+/// not the one the supervisor's first thread is in.
+#[cfg(test)]
 pub(super) fn in_task_mount_namespace() -> bool {
     match (
         mount_namespace_of(c"thread-self"),
@@ -191,8 +426,13 @@ const HOST_THREAD_NAMESPACES: libc::c_int =
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task namespaces on KVM.
 pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     let flags = args[0] as libc::c_int;
-    if flags & !(HOST_THREAD_NAMESPACES | libc::CLONE_FS) != 0 {
+    if flags & !(HOST_THREAD_NAMESPACES | libc::CLONE_FS | libc::CLONE_NEWPID) != 0 {
         return negative_errno(libc::ENOSYS);
+    }
+    // A PID namespace for the caller's next children, which this provider
+    // keeps itself (`pid_ns`); the caller stays in its own.
+    if flags & libc::CLONE_NEWPID != 0 {
+        state.pid_namespaces.unshare_for_children();
     }
     let namespaces = flags & HOST_THREAD_NAMESPACES;
     if namespaces == 0 {
@@ -202,9 +442,11 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // embedder's), which also runs the supervisor's own work: a namespace or
     // root that thread took would be the supervisor's too, through the rest
     // of the run and after it. Refused there and on every thread not marked
-    // as a task's own (`mark_task_thread`); a process the first one starts
+    // as a task's own (`mark_task_thread`), unless the embedder made the
+    // run's namespaces for the run alone (`PrivateMountNamespace`), where the
+    // new ones are copies the run alone uses; a process the first one starts
     // runs on a thread of its own.
-    if !is_task_thread() {
+    if !is_task_thread() && state.private_mount_namespace.is_none() {
         return refuse_mount_namespace(FIRST_PROCESS_UNSHARE_REFUSAL);
     }
     let new_mounts = namespaces & libc::CLONE_NEWNS != 0;
@@ -231,8 +473,26 @@ pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     if unsafe { libc::unshare(namespaces) } != 0 {
         return io_error(std::io::Error::last_os_error());
     }
+    // The thread that drives the run returns where it started at the run's
+    // end (`return_driving_thread`).
+    let driving = (!is_task_thread())
+        .then_some(state.private_mount_namespace.as_ref())
+        .flatten();
+    if let Some(private) = driving {
+        RETURN_TO.with(|origin| {
+            origin
+                .borrow_mut()
+                .get_or_insert_with(|| private.origin.clone());
+        });
+    }
     if !new_mounts {
         return 0;
+    }
+    if let Some(private) = driving {
+        *private
+            .driving_thread_namespace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = mount_namespace_of(c"thread-self");
     }
     let reopen = |path: &std::path::Path| -> Option<std::fs::File> {
         let path = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -275,6 +535,23 @@ impl MountPath {
     fn of(state: &LoadedStaticElf, path: &[u8], call: &'static str) -> Result<Self, i64> {
         if path.is_empty() {
             return Err(negative_errno(libc::ENOENT));
+        }
+        // The caller's own `exe` link names the program the task runs, as
+        // Linux follows `proc_exe_link`, not this host thread's (the
+        // supervisor's): the executor's handle of it (`executable_file`),
+        // through the supervisor's `/proc`.
+        if state.fs_context.root.is_none()
+            && crate::proc_mechanics::classify_exe_path(path, &|tid| {
+                live_thread_in_process(state, tid)
+            }) == Some(true)
+        {
+            let image = state
+                .executable_file
+                .as_ref()
+                .ok_or_else(|| negative_errno(libc::ENOENT))?;
+            let path =
+                crate::host_proc::path_only(&format!("self/fd/{}", image.as_raw_fd()), call)?;
+            return Ok(Self { _held: None, path });
         }
         if state.fs_context.root.is_some() {
             let (host_dirfd, below_root) = host_dirfd_and_path(state, libc::AT_FDCWD, path)?;
@@ -319,9 +596,15 @@ fn optional_string(memory: &GuestMemory, address: u64) -> Result<Option<Vec<u8>>
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task mount namespaces on KVM.
 pub(super) fn mount(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // In the namespace the supervisor's threads share, a mount would change
-    // the supervisor's view too.
-    if !in_task_mount_namespace() {
+    // the supervisor's view too, and, unless the embedder made it for the
+    // run alone, the view of whatever else uses it.
+    if !may_change_mounts(state) {
         return refuse_mount_namespace(FIRST_NAMESPACE_MOUNT_REFUSAL);
+    }
+    // The supervisor's `/proc` is opened before any mount, which could
+    // cover it.
+    if host_procfs().is_none() {
+        return refuse_mount_namespace(NO_HOST_PROCFS_MOUNT_REFUSAL);
     }
     let flags = args[3] as libc::c_ulong;
     let strings = (|| {
@@ -389,7 +672,7 @@ pub(super) fn mount(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task mount namespaces on KVM.
 pub(super) fn umount2(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
-    if !in_task_mount_namespace() {
+    if !may_change_mounts(state) {
         return refuse_mount_namespace(FIRST_NAMESPACE_UMOUNT_REFUSAL);
     }
     let target = match optional_string(memory, args[0]) {
@@ -627,9 +910,11 @@ fn follow_pivots_from(state: &mut LoadedStaticElf, count: usize) {
 ///
 /// Not carried, refused before anything changes (ENOSYS, which the caller
 /// names): a task with a changed root (`chroot`), whose root is this
-/// provider's handle rather than its host thread's; and a task still in the
+/// provider's handle rather than its host thread's; a task still in the
 /// mount namespace the run started in, which the supervisor itself uses
-/// (`unshare` keeps the supervisor's first thread there).
+/// (`unshare` keeps the supervisor's first thread there); and the run's
+/// first process on the thread that drives the run, even in a namespace of
+/// its own.
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review pivot_root on KVM.
 pub(super) fn pivot_root(
@@ -640,8 +925,24 @@ pub(super) fn pivot_root(
     if state.fs_context.root.is_some() {
         return refuse_mount_namespace(CHANGED_ROOT_PIVOT_REFUSAL);
     }
-    if !in_task_mount_namespace() {
+    // The first namespace's root is every supervisor thread's root, which
+    // the kernel would move with the guest's (`chroot_fs_refs`), whether or
+    // not the embedder made the namespace for the run alone.
+    if in_first_mount_namespace(state) {
         return refuse_mount_namespace(FIRST_NAMESPACE_PIVOT_REFUSAL);
+    }
+    // The run's first process can be in a namespace of its own on the thread
+    // that drives the run (an unshare in a `PrivateMountNamespace`), whose
+    // root the embedder's code uses during and after the run: refused on that
+    // thread, and in that namespace, where the kernel would move that
+    // thread's root with the caller's (`chroot_fs_refs`).
+    let in_driving_thread_namespace = state
+        .private_mount_namespace
+        .as_ref()
+        .and_then(PrivateMountNamespace::driving_thread_namespace)
+        .is_some_and(|driving| mount_namespace_of(c"thread-self") == Some(driving));
+    if !is_task_thread() || in_driving_thread_namespace {
+        return refuse_mount_namespace(DRIVING_THREAD_PIVOT_REFUSAL);
     }
     let paths = (|| {
         let new_root =

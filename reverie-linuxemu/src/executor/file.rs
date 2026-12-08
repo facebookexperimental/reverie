@@ -660,15 +660,17 @@ pub(super) fn open_host_fd_path(source_host_fd: RawFd, flags: u64) -> Result<std
 }
 
 /// An open of the caller's own `exe` link (`/proc/self/exe` and its other
-/// spellings, `crate::proc_mechanics::classify_exe_path`) for reading:
-/// Linux follows the magic link to the program the process runs and opens
-/// that file with a new open file description (fs/proc/base.c
-/// `proc_exe_link`). This executor keeps that file (`executable_file`), as
-/// the stat and exec of the same link use, and reopens it with the guest's
-/// flags. `None` leaves every other open as it was: another process's `exe`,
-/// O_NOFOLLOW or O_PATH, which answer for the link itself, O_CREAT, and any
-/// open for writing, which Linux refuses for a running program by kernel
-/// version (ETXTBSY where exec denies writes).
+/// spellings, `crate::proc_mechanics::classify_exe_path`) for reading, or
+/// with O_PATH: Linux follows the magic link to the program the process runs
+/// and opens that file with a new open file description (fs/proc/base.c
+/// `proc_exe_link`); O_PATH follows it too unless O_NOFOLLOW is given
+/// (open(2)), and keeps only O_PATH's own flags (`build_open_how`). This
+/// executor keeps that file (`executable_file`), as the stat and exec of the
+/// same link use, and reopens it with the guest's flags. `None` leaves every
+/// other open as it was: another process's `exe`, O_NOFOLLOW, which answers
+/// for the link itself, O_CREAT, and any open for writing, which Linux
+/// refuses for a running program by kernel version (ETXTBSY where exec
+/// denies writes).
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-kvm): Review opening the caller's own exe link on KVM.
 fn open_own_exe_link(
@@ -679,13 +681,18 @@ fn open_own_exe_link(
 ) -> Option<i64> {
     let own =
         crate::proc_mechanics::classify_exe_path(path, &|tid| live_thread_in_process(state, tid));
-    let refused = (libc::O_NOFOLLOW | libc::O_PATH | libc::O_CREAT | libc::O_TRUNC) as u64;
-    if own != Some(true)
-        || flags & refused != 0
-        || flags & libc::O_ACCMODE as u64 != libc::O_RDONLY as u64
-    {
+    if own != Some(true) || flags & libc::O_NOFOLLOW as u64 != 0 {
         return None;
     }
+    let flags = if flags & libc::O_PATH as u64 != 0 {
+        flags & LEGACY_O_PATH_FLAGS
+    } else {
+        let refused = (libc::O_CREAT | libc::O_TRUNC) as u64;
+        if flags & refused != 0 || flags & libc::O_ACCMODE as u64 != libc::O_RDONLY as u64 {
+            return None;
+        }
+        flags
+    };
     let Some(image) = state.executable_file.as_ref() else {
         return Some(negative_errno(libc::ENOENT));
     };
@@ -1646,7 +1653,13 @@ pub(super) fn mknod_at(
 ) -> i64 {
     let mode = raw_mode as libc::mode_t;
     let kind = mode & libc::S_IFMT;
-    if !matches!(kind, 0 | libc::S_IFREG | libc::S_IFIFO) || raw_device != 0 {
+    // An overlayfs whiteout, a character device numbered 0:0, which Linux
+    // lets any caller make (`vfs_mknod` exempts `WHITEOUT_DEV` from
+    // CAP_MKNOD, fs/namei.c, since Linux 5.8), as container runtimes do to
+    // test for native overlay support; the host kernel decides it. Any
+    // other device node stays refused.
+    let whiteout = kind == libc::S_IFCHR && raw_device == 0;
+    if !(matches!(kind, 0 | libc::S_IFREG | libc::S_IFIFO) && raw_device == 0 || whiteout) {
         return negative_errno(libc::EPERM);
     }
     let (host_dirfd, path) = match read_path_at(memory, state, guest_dirfd, path_address, false) {
@@ -1661,12 +1674,14 @@ pub(super) fn mknod_at(
     };
     let (host_dirfd, path) = (target.dirfd, target.name.clone());
     let mode = (mode & (libc::S_IFMT | 0o7777)) & !(state.fs_context.umask as libc::mode_t);
-    // SAFETY: path is NUL-terminated; device nodes are rejected above.
+    // SAFETY: path is NUL-terminated; device nodes but a whiteout are
+    // rejected above.
     if unsafe { libc::mknodat(host_dirfd, path.as_ptr(), mode, 0) } != 0 {
         return io_error(std::io::Error::last_os_error());
     }
     // Override the supervisor host umask with the deterministic guest umask.
-    // SAFETY: mknodat created a regular file or FIFO at this path above.
+    // SAFETY: mknodat created a regular file, FIFO or whiteout at this path
+    // above.
     zero_or_errno(unsafe { libc::fchmodat(host_dirfd, path.as_ptr(), mode & 0o7777, 0) })
 }
 
@@ -2674,7 +2689,10 @@ pub(super) fn readlinkat(
 // The guest's descriptor, image, working-directory and root links
 // (`/proc/self/fd/<n>` and its `/dev/fd/<n>`, `/proc/thread-self/fd/<n>` and
 // `/proc/<pid>/fd/<n>` spellings, `/proc/self/exe` and every other process's
-// `exe`, `/proc/self/cwd`, `/proc/self/root`) are a Tool's to answer: the backend reports what a Tool needs through the
+// `exe`, `/proc/self/cwd`, `/proc/self/root`) are a Tool's to answer, except
+// the caller's own descriptor link for a file named by a path, which this
+// executor answers as Linux does (`own_descriptor_link`) for the calls a Tool
+// makes itself through `Guest::inject`: the backend reports what a Tool needs through the
 // `reverie::Guest::link_path` fact, and a Tool that answers these links does
 // so before the call reaches this executor, for whichever spellings that Tool
 // recognises. Any call that still reaches the executor, whether no Tool
@@ -2695,6 +2713,54 @@ pub(super) fn readlinkat(
 // https://github.com/rrnewton/hermit/issues/4564). Following `/proc/self/exe`
 // (stat, and exec of the retained image, via
 // `crate::proc_mechanics::classify_exe_path`) is not a readlink and stays.
+/// `readlink` of the caller's own descriptor link (`/proc/self/fd/<n>` and
+/// its other spellings for the caller, `FdLinkPath::Exact`) by the path
+/// Linux names its file with (`proc_fd_link`, `d_path` from the reader's
+/// root): the supervisor's link for the descriptor's host file, read on this
+/// host thread, which carries the task's mount namespace and root, through
+/// the supervisor's `/proc` handle. A Tool answers the guest's own reads of
+/// these links before they reach this executor (see below); this answer
+/// serves the calls a Tool makes itself through `Guest::inject`, such as a
+/// mount model naming a bind's source.
+///
+/// Only a file named by a path is answered, as Linux names it, the deleted
+/// marker of a removed file and a memfd's name included; a pipe, a socket
+/// or an anonymous inode, whose names carry host inode numbers, keeps the
+/// answer it had (ENOENT), as do a synthetic `/proc` carrier, a descriptor
+/// the caller does not have, and a task whose root `chroot` changed, whose
+/// paths are not the host thread's. `None` for every other path.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm): Review the caller's own descriptor links on KVM.
+fn own_descriptor_link(
+    state: &LoadedStaticElf,
+    guest_dirfd: libc::c_int,
+    path: &[u8],
+) -> Option<Result<Vec<u8>, i64>> {
+    if state.fs_context.root.is_some() || (guest_dirfd != libc::AT_FDCWD && !path.starts_with(b"/"))
+    {
+        return None;
+    }
+    let Some(crate::proc_mechanics::FdLinkPath::Exact(guest_fd)) =
+        crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid)
+    else {
+        return None;
+    };
+    if state.proc_files.contains_key(&guest_fd) || state.fdinfo_files.contains_key(&guest_fd) {
+        return Some(Err(negative_errno(libc::ENOENT)));
+    }
+    let Some(host_fd) = host_fd(state, guest_fd) else {
+        return Some(Err(negative_errno(libc::ENOENT)));
+    };
+    let target = match crate::host_proc::read_link(&format!("self/fd/{host_fd}")) {
+        Ok(target) => target.into_os_string().into_vec(),
+        Err(error) => return Some(Err(io_error(error))),
+    };
+    if !target.starts_with(b"/") {
+        return Some(Err(negative_errno(libc::ENOENT)));
+    }
+    Some(Ok(target))
+}
+
 pub(super) fn readlink_at_impl(
     memory: &mut GuestMemory,
     state: &LoadedStaticElf,
@@ -2714,6 +2780,18 @@ pub(super) fn readlink_at_impl(
         return negative_errno(libc::EINVAL);
     }
     let capacity = requested_capacity.min(MAX_HOST_IO);
+
+    if let Some(answer) = own_descriptor_link(state, guest_dirfd, &path) {
+        let bytes = match answer {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let count = bytes.len().min(capacity);
+        return match memory.user().write(output_address, &bytes[..count]) {
+            Ok(()) => count as i64,
+            Err(_) => negative_errno(libc::EFAULT),
+        };
+    }
 
     // Any procfs link, `/proc/self` and the guest's own descriptor, image,
     // working-directory and root links included, is the supervisor's, not

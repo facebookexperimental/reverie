@@ -210,6 +210,7 @@ fn apply(
             crate::umount::apply_umount(model, p);
             Applied {
                 removed: p.victims.clone(),
+                changed: p.reparents.iter().map(|(over, _, _)| *over).collect(),
                 ..Applied::default()
             }
         }
@@ -224,10 +225,7 @@ fn apply(
             ..Applied::default()
         },
         TableOp::NewFs(p) => apply_new_fs(model, p, deferred, ids, clock),
-        TableOp::Move(p) => Applied {
-            changed: crate::move_mount::apply(model, p),
-            ..Applied::default()
-        },
+        TableOp::Move(p) => apply_move(model, p, ids, clock),
     };
     if applied.observed_ns.is_none() {
         applied.observed_ns = Some(plan.ns);
@@ -334,17 +332,32 @@ fn apply_new_fs(
     let group = plan.parent_shared.then(|| ids.next_id(IdKind::PeerGroup));
     let created_at = clock.now();
     let root = deferred.new_root.clone().unwrap_or_else(|| b"/".to_vec());
-    let mut sets: Vec<(MountId, Vec<u8>, Option<crate::model::ReceiverKind>)> =
+    let mut sets: Vec<(MountId, Vec<u8>, Option<usize>)> =
         alloc::vec![(plan.parent, plan.rel.clone(), None)];
-    for c in &plan.copies {
-        sets.push((c.parent, c.rel.clone(), Some(c.kind)));
+    for (k, c) in plan.copies.iter().enumerate() {
+        sets.push((c.parent, c.rel.clone(), Some(k)));
     }
+    let parent_group = model.mounts[&plan.parent].propagation.peer_group();
+    let mut copy_groups = BTreeMap::new();
     let mut created = Vec::new();
-    for (parent, at, kind) in sets {
+    let mut changed = Vec::new();
+    for (parent, at, copy) in sets {
+        let tucked = model.attached_at(parent, &at);
         let id = MountId(ids.next_id(IdKind::Mount));
-        let propagation = match (group, kind) {
+        let copy = copy.map(|k| &plan.copies[k]);
+        let propagation = match (group, copy) {
             (None, _) => Propagation::Private,
-            (Some(g), Some(crate::model::ReceiverKind::Slave)) => Propagation::Slave(Some(g)),
+            (Some(g), Some(c)) if c.kind == crate::model::ReceiverKind::Slave => {
+                crate::bind::slave_copy_propagation(
+                    model,
+                    &plan.copies,
+                    c,
+                    parent_group,
+                    g,
+                    &mut copy_groups,
+                    ids,
+                )
+            }
             (Some(g), _) => Propagation::Shared(g),
         };
         let seq = model.next_seq;
@@ -377,9 +390,14 @@ fn apply_new_fs(
             },
         );
         created.push(id);
+        if let Some(q) = tucked {
+            tuck(model, q, id, copy.is_none());
+            changed.push(q);
+        }
     }
     Applied {
         created,
+        changed,
         ..Applied::default()
     }
 }
@@ -492,6 +510,157 @@ fn push_subtree(model: &Model, id: MountId, parent: usize, at: Vec<u8>, out: &mu
     }
 }
 
+/// Linux's tuck (`attach_recursive_mnt`): a mount attached where `q` is
+/// already attached (a propagation copy reaching a receiver whose mount
+/// point a mount already covers) takes `q`'s place, and `q` moves onto the
+/// root of the topmost mount stacked on the new mount's root
+/// (`mnt_change_mountpoint(topmost_overmount(child), root, q)`), so that
+/// a lookup there still ends on what it ended on. A locked `q` hands its
+/// lock to the new mount, which then hides what `q` hid; `q` keeps it
+/// under a propagation copy, which goes when the original is unmounted,
+/// and loses it under the mount the caller placed.
+fn tuck(model: &mut Model, q: MountId, placed: MountId, primary: bool) {
+    let top = model.topmost_overmount(placed);
+    let locked = model.mounts[&q].locks.to_parent;
+    let moved = model.mounts.get_mut(&q).expect("the mount to tuck");
+    moved.parent = top;
+    moved.mountpoint_in_parent = Vec::new();
+    if locked {
+        if primary {
+            moved.locks.to_parent = false;
+        }
+        model
+            .mounts
+            .get_mut(&placed)
+            .expect("the placed mount")
+            .locks
+            .to_parent = true;
+    }
+}
+
+/// A tree of mounts a mount event creates once per place it reaches
+/// (the primary place and every propagation copy's): node 0 is the
+/// root, the others hang below it as in `tree`, each copying the mount
+/// `sources[i]`. Node 0 takes `root` and `kernel_root`; every other node
+/// keeps its source's.
+struct PropagatedTree {
+    tree: Vec<TreeNode>,
+    sources: Vec<Mount>,
+    root: Vec<u8>,
+    kernel_root: Vec<u8>,
+}
+
+impl PropagatedTree {
+    /// Create one set of the tree's mounts, node 0 at (`set_parent`,
+    /// `set_rel`), each node with `props[i]`, and tuck a mount already
+    /// attached at that place ([`tuck`]; `primary` when the set is the
+    /// one the caller placed). Appends the new mounts to `created` and a
+    /// tucked mount to `changed`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one set's place, propagation and outputs"
+    )]
+    fn insert_set(
+        &self,
+        model: &mut Model,
+        set_parent: MountId,
+        set_rel: &[u8],
+        props: &[Propagation],
+        primary: bool,
+        ids: &mut dyn IdSource,
+        created_at: Timespec,
+        out: (&mut Vec<MountId>, &mut Vec<MountId>),
+    ) {
+        let (created, changed) = out;
+        let tucked = model.attached_at(set_parent, set_rel);
+        let mut ids_of: Vec<MountId> = Vec::with_capacity(self.tree.len());
+        for (i, node) in self.tree.iter().enumerate() {
+            let s = &self.sources[i];
+            let id = MountId(ids.next_id(IdKind::Mount));
+            let (parent, at) = match node.parent {
+                None => (set_parent, set_rel.to_vec()),
+                Some(p) => (ids_of[p], node.at.clone()),
+            };
+            let (root, kernel_root) = if i == 0 {
+                (self.root.clone(), self.kernel_root.clone())
+            } else {
+                (s.root.clone(), s.kernel_root.clone())
+            };
+            let seq = model.next_seq;
+            model.next_seq += 1;
+            let ns = model.mounts[&parent].ns;
+            model.mounts.insert(
+                id,
+                Mount {
+                    id,
+                    kernel_id: None,
+                    ns,
+                    parent,
+                    mountpoint_in_parent: at,
+                    root,
+                    kernel_root,
+                    sb: s.sb,
+                    source: s.source.clone(),
+                    mount_options: s.mount_options.clone(),
+                    attrs: s.attrs,
+                    locks: MountLocks {
+                        to_parent: i != 0 && s.locks.to_parent,
+                        ..s.locks
+                    },
+                    propagation: props[i],
+                    state: MountState::Visible,
+                    created: created_at,
+                    seq,
+                },
+            );
+            ids_of.push(id);
+            created.push(id);
+        }
+        if let Some(q) = tucked {
+            tuck(model, q, ids_of[0], primary);
+            changed.push(q);
+        }
+    }
+
+    /// The propagation of each node's copy at a receiver: at a slave
+    /// receiver [`crate::bind::slave_copy_propagation`] from the node's
+    /// primary peer group, elsewhere the node's primary propagation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the receiver, the primary's groups and the id source"
+    )]
+    fn copy_props(
+        &self,
+        model: &Model,
+        copies: &[crate::bind::CopySpec],
+        copy: Option<&crate::bind::CopySpec>,
+        parent_group: Option<u64>,
+        primary: &[Propagation],
+        copy_groups: &mut [BTreeMap<u64, u64>],
+        ids: &mut dyn IdSource,
+    ) -> Vec<Propagation> {
+        let mut props = Vec::with_capacity(self.tree.len());
+        for (i, prop) in primary.iter().enumerate() {
+            props.push(match copy {
+                Some(c) if c.kind == crate::model::ReceiverKind::Slave => {
+                    crate::bind::slave_copy_propagation(
+                        model,
+                        copies,
+                        c,
+                        parent_group,
+                        prop.peer_group()
+                            .expect("a shared parent gives every mount of the tree a peer group"),
+                        &mut copy_groups[i],
+                        ids,
+                    )
+                }
+                _ => *prop,
+            });
+        }
+        props
+    }
+}
+
 /// Create a bind's mounts (the primary tree and its propagation
 /// copies) given the root the kernel resolved.
 fn apply_bind(
@@ -541,92 +710,168 @@ fn apply_bind(
         .iter()
         .map(|n| model.mounts[&n.source].clone())
         .collect();
-    let mut groups: Vec<Option<u64>> = Vec::with_capacity(tree.len());
+    let mut primary: Vec<Propagation> = Vec::with_capacity(tree.len());
     for s in &sources {
-        groups.push(if plan.parent_shared {
-            Some(
-                s.propagation
-                    .peer_group()
-                    .unwrap_or_else(|| ids.next_id(IdKind::PeerGroup)),
-            )
-        } else {
-            None
-        });
-    }
-    let primary_prop = |i: usize| -> Propagation {
-        match groups[i] {
-            Some(g) => match sources[i].propagation.master() {
+        primary.push(if plan.parent_shared {
+            let g = s
+                .propagation
+                .peer_group()
+                .unwrap_or_else(|| ids.next_id(IdKind::PeerGroup));
+            match s.propagation.master() {
                 Some(m) => Propagation::SharedSlave {
                     peer: g,
                     master: Some(m),
                 },
                 None => Propagation::Shared(g),
-            },
-            None => sources[i].propagation,
-        }
+            }
+        } else {
+            s.propagation
+        });
+    }
+    let propagated = PropagatedTree {
+        tree,
+        sources,
+        root: presented_root,
+        kernel_root: observed_root.to_vec(),
     };
     let created_at = clock.now();
-    let mut sets: Vec<(MountId, Vec<u8>, Option<crate::model::ReceiverKind>)> =
-        alloc::vec![(plan.parent, plan.rel.clone(), None)];
-    for c in &plan.copies {
-        sets.push((c.parent, c.rel.clone(), Some(c.kind)));
-    }
+    let parent_group = model.mounts[&plan.parent].propagation.peer_group();
+    let mut copy_groups: Vec<BTreeMap<u64, u64>> =
+        alloc::vec![BTreeMap::new(); propagated.tree.len()];
     let mut created: Vec<MountId> = Vec::new();
-    for (set_parent, set_rel, kind) in sets {
-        let mut ids_of: Vec<MountId> = Vec::with_capacity(tree.len());
-        for (i, node) in tree.iter().enumerate() {
-            let s = &sources[i];
-            let id = MountId(ids.next_id(IdKind::Mount));
-            let (parent, at) = match node.parent {
-                None => (set_parent, set_rel.clone()),
-                Some(p) => (ids_of[p], node.at.clone()),
-            };
-            let propagation = match kind {
-                Some(crate::model::ReceiverKind::Slave) => {
-                    Propagation::Slave(groups[i].or(s.propagation.peer_group()))
-                }
-                _ => primary_prop(i),
-            };
-            let (root, kernel_root) = if i == 0 {
-                (presented_root.clone(), observed_root.to_vec())
-            } else {
-                (s.root.clone(), s.kernel_root.clone())
-            };
-            let seq = model.next_seq;
-            model.next_seq += 1;
-            let ns = model.mounts[&parent].ns;
-            model.mounts.insert(
-                id,
-                Mount {
-                    id,
-                    kernel_id: None,
-                    ns,
-                    parent,
-                    mountpoint_in_parent: at,
-                    root,
-                    kernel_root,
-                    sb: s.sb,
-                    source: s.source.clone(),
-                    mount_options: s.mount_options.clone(),
-                    attrs: s.attrs,
-                    locks: MountLocks {
-                        to_parent: i != 0 && s.locks.to_parent,
-                        ..s.locks
-                    },
-                    propagation,
-                    state: MountState::Visible,
-                    created: created_at,
-                    seq,
-                },
-            );
-            ids_of.push(id);
-            created.push(id);
-        }
+    let mut changed: Vec<MountId> = Vec::new();
+    propagated.insert_set(
+        model,
+        plan.parent,
+        &plan.rel,
+        &primary,
+        true,
+        ids,
+        created_at,
+        (&mut created, &mut changed),
+    );
+    for c in &plan.copies {
+        let props = propagated.copy_props(
+            model,
+            &plan.copies,
+            Some(c),
+            parent_group,
+            &primary,
+            &mut copy_groups,
+            ids,
+        );
+        propagated.insert_set(
+            model,
+            c.parent,
+            &c.rel,
+            &props,
+            false,
+            ids,
+            created_at,
+            (&mut created, &mut changed),
+        );
     }
     Ok(Applied {
         created,
+        changed,
         ..Applied::default()
     })
+}
+
+/// A move (`attach_recursive_mnt` with a mount that has a parent). Under a
+/// non-shared destination the moved mount only changes place. Under a
+/// shared one, every mount of the moved tree without a peer group gets a
+/// new one (`invent_group_ids`; a slave becomes a shared slave) and the
+/// tree is shared; copies of it propagate to the destination's receivers
+/// as a recursive bind's would, tucking what covers their places.
+fn apply_move(
+    model: &mut Model,
+    plan: &crate::move_mount::MovePlan,
+    ids: &mut dyn IdSource,
+    clock: &mut dyn Clock,
+) -> Applied {
+    if !plan.dest_shared {
+        return Applied {
+            changed: crate::move_mount::apply(model, plan),
+            ..Applied::default()
+        };
+    }
+    let mut changed: Vec<MountId> = Vec::new();
+    for id in crate::propagation::subtree_preorder(model, plan.moved) {
+        let m = model
+            .mounts
+            .get_mut(&id)
+            .expect("a mount of the moved tree");
+        let shared = match m.propagation {
+            Propagation::Private => Some(Propagation::Shared(ids.next_id(IdKind::PeerGroup))),
+            Propagation::Slave(master) => Some(Propagation::SharedSlave {
+                peer: ids.next_id(IdKind::PeerGroup),
+                master,
+            }),
+            _ => None,
+        };
+        if let Some(p) = shared {
+            m.propagation = p;
+            changed.push(id);
+        }
+    }
+    let moved = model.mounts[&plan.moved].clone();
+    let mut tree: Vec<TreeNode> = alloc::vec![TreeNode {
+        source: moved.id,
+        parent: None,
+        at: plan.rel.clone(),
+    }];
+    for c in model.children(moved.id) {
+        let at = model.mounts[&c].mountpoint_in_parent.clone();
+        push_subtree(model, c, 0, at, &mut tree);
+    }
+    let sources: Vec<Mount> = tree
+        .iter()
+        .map(|n| model.mounts[&n.source].clone())
+        .collect();
+    let primary: Vec<Propagation> = sources.iter().map(|s| s.propagation).collect();
+    let propagated = PropagatedTree {
+        tree,
+        sources,
+        root: moved.root.clone(),
+        kernel_root: moved.kernel_root.clone(),
+    };
+    for id in crate::move_mount::apply(model, plan) {
+        if !changed.contains(&id) {
+            changed.push(id);
+        }
+    }
+    let created_at = clock.now();
+    let parent_group = model.mounts[&plan.dest].propagation.peer_group();
+    let mut copy_groups: Vec<BTreeMap<u64, u64>> =
+        alloc::vec![BTreeMap::new(); propagated.tree.len()];
+    let mut created: Vec<MountId> = Vec::new();
+    for c in &plan.copies {
+        let props = propagated.copy_props(
+            model,
+            &plan.copies,
+            Some(c),
+            parent_group,
+            &primary,
+            &mut copy_groups,
+            ids,
+        );
+        propagated.insert_set(
+            model,
+            c.parent,
+            &c.rel,
+            &props,
+            false,
+            ids,
+            created_at,
+            (&mut created, &mut changed),
+        );
+    }
+    Applied {
+        created,
+        changed,
+        ..Applied::default()
+    }
 }
 
 /// Resolve a fact to a model mount: unknown kernel IDs are

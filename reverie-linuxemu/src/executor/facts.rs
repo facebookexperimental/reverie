@@ -284,6 +284,21 @@ impl ElfExecutor {
     /// v6.12, line 104), so until that boundary it is pending here and not on
     /// Linux. A child's exit `SIGCHLD` under an explicit `SIG_IGN` is the
     /// exception: its publication suppresses it, as Linux does.
+    /// `Guest::namespace_pids(tid)`: the `NSpid` of live task `tid` of the
+    /// run, from its PID namespaces (`pid_ns`), its own pid alone where it is
+    /// in the outermost namespace.
+    pub fn namespace_pids(
+        &self,
+        tid: libc::pid_t,
+    ) -> std::result::Result<Vec<i32>, reverie::FactError> {
+        self.state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .namespace_pids(tid)
+            .ok_or(reverie::FactError::Errno(reverie::Errno::ESRCH))
+    }
+
     pub fn signal_sets(
         &self,
         tid: libc::pid_t,
