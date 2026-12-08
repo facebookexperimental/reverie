@@ -1504,6 +1504,24 @@ fn instruction_control_refused(output: &Output, label: &str) -> bool {
     true
 }
 
+/// Pins the cross-cache-line patch policy for a guest whose exact continuation
+/// count includes no in-arena instruction. The guest's own CPUID, RDTSC and
+/// RDTSCP helpers (the "patched path") sit wherever the linker puts them.
+/// With cross-line publication off, a site whose 8-byte patch word crosses a
+/// cache line is refused before any byte changes, so every execution of it
+/// takes the continuation (runtime.rs `patch_instruction_fault`,
+/// `SITE_UNPATCHABLE`) and adds to the count. That depends on the build: in
+/// one non-incremental build the guest's `__cpuid_count` CPUID sat at line
+/// offset 63 and added 5 continuations, one per leaf. With the suite's test
+/// value a site whose patch word crosses a line is patched as well, so the
+/// exact counts no longer depend on where the linker put these helpers.
+fn pin_cross_line_patching(command: &mut Command) {
+    command.env(
+        STRADDLER_STALENESS_TICKS_ENV,
+        TEST_STRADDLER_STALENESS_TICKS,
+    );
+}
+
 // CPUID/RDTSC/RDTSCP in an executable page mapped after the runtime started has
 // no arena. Each one must still reach the Tool on the owned continuation, with
 // the same result as the patched path, and resume after the instruction with
@@ -1511,7 +1529,12 @@ fn instruction_control_refused(output: &Output, label: &str) -> bool {
 #[test]
 fn late_code_instructions_reach_the_tool_through_the_continuation() {
     for on_alt_stack in [true, false] {
-        let output = late_code_guest("late-code-instruction", &[], on_alt_stack, |_| {});
+        let output = late_code_guest(
+            "late-code-instruction",
+            &[],
+            on_alt_stack,
+            pin_cross_line_patching,
+        );
         if instruction_control_refused(&output, "late-code-instruction") {
             return;
         }
@@ -2019,6 +2042,7 @@ fn dlopen_constructor_cpuid_reaches_the_tool_through_the_continuation() {
             on_alt_stack,
             |command| {
                 command.env(reverie_liteinst::IN_GUEST_STAGE_STREAM_ENV, "1");
+                pin_cross_line_patching(command);
             },
         );
         if instruction_control_refused(&output, "late-code-dlopen") {
