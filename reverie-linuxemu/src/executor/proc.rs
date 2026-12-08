@@ -166,13 +166,21 @@ pub(super) enum SeqProcSource {
 }
 
 /// The per-process `/proc/<pid>` files whose content Linux generates on read
-/// and that the executor still renders: `status`, and the user namespace's
-/// `uid_map`, `gid_map` and `setgroups`. `stat` followed Detcore (package K
-/// slice D4c-1), which renders every spelling of a process's own
-/// `/proc/<pid>/stat` from its own process table.
+/// and that the executor still renders: `status`, the user namespace's
+/// `uid_map`, `gid_map` and `setgroups`, and the task's own `cgroup`. `stat`
+/// followed Detcore (package K slice D4c-1), which renders every spelling of
+/// a process's own `/proc/<pid>/stat` from its own process table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProcessProcFile {
     Status,
+    /// `cgroup`, the task's own (`/proc/self/cgroup` and its own-pid
+    /// spelling): its cgroup named from its cgroup namespace's root, as
+    /// Linux renders it for a reader that is the task itself
+    /// (kernel/cgroup/cgroup.c `proc_cgroup_show`, `cgroup_path_ns` against
+    /// the reader's namespace). A task's cgroup namespace is its host
+    /// thread's (`mount_ns::HOST_THREAD_NAMESPACES`), so this is the host
+    /// thread's own file, read at the guest's read ([`task_cgroup_file`]).
+    Cgroup,
     /// `uid_map`, `gid_map` and `setgroups` describe the process's user
     /// namespace. This executor creates none (clone and unshare with
     /// CLONE_NEWUSER are refused), so every guest process is in the
@@ -188,6 +196,7 @@ impl ProcessProcFile {
     pub(super) fn from_normalized_path(path: &[u8]) -> Option<Self> {
         match path {
             b"/proc/self/status" => Some(Self::Status),
+            b"/proc/self/cgroup" => Some(Self::Cgroup),
             b"/proc/self/uid_map" => Some(Self::UidMap),
             b"/proc/self/gid_map" => Some(Self::GidMap),
             b"/proc/self/setgroups" => Some(Self::Setgroups),
@@ -208,6 +217,23 @@ impl ProcessProcFile {
 // TODO-HUMAN-REVIEW(nested-containers-kvm): Review the guest's user-namespace files on KVM.
 fn user_namespace_file(name: &str) -> Result<Vec<u8>, i64> {
     crate::host_proc::read(&format!("self/{name}")).map_err(io_error)
+}
+
+/// The calling task's `/proc/self/cgroup` ([`ProcessProcFile::Cgroup`]): its
+/// host thread's `/proc/thread-self/cgroup`, read through the supervisor's
+/// `/proc` handle on the thread that reads, which is the task's own. Every
+/// guest task's host thread is in the cgroup the supervisor runs in, as every
+/// guest process is in the container's under ptrace, so the cgroup is the
+/// opener's too when another task of the run reads a description it was
+/// given. An error is the kernel's answer to that read.
+///
+/// Slice A (procfs as a mountable object) may subsume this: it is the one
+/// procfs file served here so that a Tool's own read of the task's cgroup
+/// before a cgroup unshare (which roots the new namespace) answers as Linux.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-kvm-cgroup): Review the task's own /proc/self/cgroup on KVM.
+fn task_cgroup_file() -> Result<Vec<u8>, i64> {
+    crate::host_proc::read("thread-self/cgroup").map_err(io_error)
 }
 
 /// The process cells rendered into `/proc/<pid>/status`. The parent
@@ -262,6 +288,7 @@ impl ProcessProcView {
             ProcessProcFile::UidMap => user_namespace_file("uid_map"),
             ProcessProcFile::GidMap => user_namespace_file("gid_map"),
             ProcessProcFile::Setgroups => user_namespace_file("setgroups"),
+            ProcessProcFile::Cgroup => task_cgroup_file(),
         }
     }
 
