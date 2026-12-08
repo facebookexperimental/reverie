@@ -117,6 +117,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         task: Stopped,
     ) -> Result<Running, TraceError> {
         if self.compute_region_running {
+            self.timer
+                .check_synchronous_resume(&task)
+                .map_err(|error| self.synchronous_timer_failure(error))?;
             self.ordinary_trace_continuation()?;
             // A spurious notification may have requested the same event
             // again, including an artificial kick. Finalize that backend
@@ -132,6 +135,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         &mut self,
         task: Stopped,
     ) -> Result<Running, TraceError> {
+        self.timer
+            .check_synchronous_resume(&task)
+            .map_err(|error| self.synchronous_timer_failure(error))?;
         self.compute_region_ready().await?;
         let running = self.resume_stopped(task, None)?;
         self.compute_region_resumed();

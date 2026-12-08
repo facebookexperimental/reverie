@@ -1,0 +1,387 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Licensed under the BSD-style license in the root LICENSE file.
+ */
+
+//! Real-kernel controls for the selected sampling transport. No mock stop,
+//! assumed perf report, tolerance or fallback establishes success here.
+
+use std::sync::Arc;
+
+use nix::sys::ptrace::Options;
+use nix::unistd::ForkResult;
+
+use super::*;
+
+#[derive(Clone, Copy)]
+enum ChildProgram {
+    Spin,
+    BlockTrap,
+    ExecShell,
+}
+
+/// A pidfd keeps cleanup bound to this child even if an unexpected exit was
+/// already reaped by a failed assertion. The fixture never signals a reused
+/// numeric PID. TRACEEXIT is deliberately absent, so SIGKILL needs no resume.
+struct Child {
+    pid: i32,
+    pidfd: i32,
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // SAFETY: this owns the pidfd and only waits for its own child.
+        unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, self.pidfd, libc::SIGKILL, 0, 0);
+            let mut status = 0;
+            while libc::waitpid(self.pid, &mut status, libc::__WALL) < 0
+                && *libc::__errno_location() == libc::EINTR
+            {}
+            libc::close(self.pidfd);
+        }
+    }
+}
+
+fn spawn(program: ChildProgram) -> (Child, Stopped) {
+    // Pin only the child, to one CPU already allowed by the runner. This
+    // avoids testing RCB migration behavior instead of signal transport.
+    let mut allowed: libc::cpu_set_t = unsafe { core::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sched_getaffinity(0, core::mem::size_of_val(&allowed), &mut allowed) },
+        0
+    );
+    let cpu = (0..libc::CPU_SETSIZE as usize)
+        .find(|cpu| unsafe { libc::CPU_ISSET(*cpu, &allowed) })
+        .expect("the bounded runner must allow a CPU");
+    let mut pinned: libc::cpu_set_t = unsafe { core::mem::zeroed() };
+    unsafe { libc::CPU_SET(cpu, &mut pinned) };
+    let shell = c"/bin/sh";
+    let option = c"-c";
+    let command = c"kill -STOP $$; while :; do :; done";
+    let argv = [
+        shell.as_ptr(),
+        option.as_ptr(),
+        command.as_ptr(),
+        core::ptr::null(),
+    ];
+
+    // SAFETY: the child uses only plain libc syscalls and register arithmetic
+    // after fork; all argv storage exists before fork. It never returns into
+    // the multithreaded test harness. The runner supplies the outer wall and
+    // parent-CPU backstops; this child additionally has a 60 CPU-second cap.
+    let raw = match unsafe { nix::unistd::fork() }.expect("fork synchronous timer child") {
+        ForkResult::Child => unsafe {
+            let limit = libc::rlimit {
+                rlim_cur: 60,
+                rlim_max: 60,
+            };
+            let empty = 0u64;
+            if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0
+                || libc::sched_setaffinity(0, core::mem::size_of_val(&pinned), &pinned) != 0
+                || libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_SETMASK, &empty, 0, 8) != 0
+                || libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0
+                || libc::raise(libc::SIGSTOP) != 0
+            {
+                libc::_exit(110);
+            }
+            match program {
+                ChildProgram::Spin => {}
+                ChildProgram::BlockTrap => {
+                    let trap = 1u64 << (libc::SIGTRAP - 1);
+                    if libc::syscall(libc::SYS_rt_sigprocmask, libc::SIG_BLOCK, &trap, 0, 8) != 0
+                        || libc::raise(libc::SIGSTOP) != 0
+                    {
+                        libc::_exit(111);
+                    }
+                }
+                ChildProgram::ExecShell => {
+                    crate::perf::do_branches(1_000_000);
+                    libc::execv(shell.as_ptr(), argv.as_ptr());
+                    libc::_exit(112);
+                }
+            }
+            // Only register arithmetic and conditional branches. Overflow of
+            // the accumulator does not terminate this loop.
+            core::arch::asm!(
+                "xor rax, rax",
+                "2:",
+                "inc rax",
+                "test rax, rax",
+                "jnz 2b",
+                "jmp 2b",
+                options(noreturn, nostack),
+            );
+        },
+        ForkResult::Parent { child } => child.as_raw(),
+    };
+    // The child cannot exit normally: it is stopped or will spin. A failed
+    // pidfd_open is a real host capability failure, never a skipped control.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw, 0) } as i32;
+    if pidfd < 0 {
+        unsafe {
+            libc::kill(raw, libc::SIGKILL);
+            libc::waitpid(raw, core::ptr::null_mut(), libc::__WALL);
+        }
+        panic!("synchronous timer control requires pidfd_open");
+    }
+    let child = Child { pid: raw, pidfd };
+    let (task, event) = Running::new_on_ptracer_thread(Pid::from_raw(raw))
+        .expect("capture child")
+        .wait()
+        .expect("wait for child stop")
+        .assume_stopped();
+    assert_eq!(event, TraceEvent::Signal(Signal::SIGSTOP));
+    task.setoptions(
+        Options::PTRACE_O_TRACEEXEC | Options::PTRACE_O_TRACESYSGOOD | Options::PTRACE_O_EXITKILL,
+    )
+    .expect("trace real exec and syscall events");
+    (child, task)
+}
+
+/// Run the actual Timer request through its actual PMU notifications, staging
+/// and precision driver. Returns the number of real TRAP_PERF notifications.
+fn reach_target(timer: &mut Timer, mut task: Stopped, ticks: u64) -> (Stopped, usize) {
+    let before = timer
+        .try_read_clock_at(&task)
+        .expect("current counting clock");
+    let clock_id = timer.inner().clock.id().expect("counting event identity");
+    timer
+        .request_event(TimerEventRequest::Precise(ticks))
+        .expect("precise request");
+    let target = before.checked_add(ticks).unwrap();
+    let event = timer.inner().event;
+    let guard = timer.inner().retained_request_guard;
+    assert_eq!(
+        event,
+        ActiveEvent::Precise {
+            clock_target: target,
+            offset: 0
+        }
+    );
+    assert!(
+        guard.is_some(),
+        "selected transport retains its request guard"
+    );
+    let waits = Arc::new(PtracerWaitOwner::default());
+    let mut real_perf = 0;
+    for _notification in 0..64 {
+        assert_eq!(timer.inner().event, event, "transport changed exact target");
+        assert_eq!(
+            timer.inner().retained_request_guard,
+            guard,
+            "transport changed request guard"
+        );
+        timer
+            .check_synchronous_resume(&task)
+            .expect("SIGTRAP unblocked before compute");
+        timer.finalize_requests();
+        let (stopped, stop) = task
+            .resume(None)
+            .expect("resume computation")
+            .wait()
+            .expect("wait for actual timer notification")
+            .assume_stopped();
+        task = stopped;
+        assert!(
+            matches!(stop, TraceEvent::Signal(signal) if signal == Signal::SIGTRAP || signal == MARKER_SIGNAL),
+            "unexpected stop {stop:?}",
+        );
+        {
+            let info = task.getsiginfo().expect("real PTRACE_GETSIGINFO");
+            if info.si_signo == libc::SIGTRAP {
+                let identity = timer.inner().synchronous_perf.expect("selected counter");
+                assert_eq!(
+                    info.si_code, PERF_TRAP_CODE,
+                    "kernel must deliver TRAP_PERF"
+                );
+                assert_eq!(info.si_errno, 0);
+                assert_eq!(
+                    perf_signal_info(&info),
+                    PerfSignalInfo {
+                        data: identity.cookie,
+                        event_type: RAW_PERF_TYPE,
+                        flags: 0,
+                    },
+                    "real kernel identity/layout"
+                );
+                assert_eq!(timer.owns_synchronous_perf_siginfo(&info), Ok(true));
+                real_perf += 1;
+            }
+        }
+        timer
+            .observe_stop(&task, &stop)
+            .expect("classify actual timer stop");
+        let accepted = timer
+            .accept_signal(task)
+            .expect("actual owned notification accepted");
+        waits.bind_stopped(&accepted);
+        let mut step = |stopped: Stopped, request: StepRequest| -> Result<Running, TraceError> {
+            match request.unit {
+                StepUnit::Requeue(signal) => stopped.step(Some(signal)),
+                StepUnit::Syscall | StepUnit::SyscallExit => stopped.syscall(None),
+                StepUnit::Block => stopped.block_step(),
+                _ => stopped.step(None),
+            }
+        };
+        let mut observe = |_: &Wait, _: StepStop| Ok(StepObservation::Continue);
+        match futures::executor::block_on(timer.deliver_accepted(
+            accepted,
+            &mut step,
+            &mut observe,
+            &waits,
+        )) {
+            Ok(stopped) => {
+                assert_eq!(
+                    timer.try_read_clock_at(&stopped).unwrap(),
+                    target,
+                    "exact target, no overshoot tolerance"
+                );
+                assert_eq!(
+                    timer.inner().clock.id().unwrap(),
+                    clock_id,
+                    "counting event replaced"
+                );
+                assert_eq!(timer.inner().event, event, "delivery changed target/offset");
+                assert_eq!(
+                    timer.inner().retained_request_guard,
+                    guard,
+                    "delivery changed guard"
+                );
+                return (stopped, real_perf);
+            }
+            Err(HandleFailure::Cancelled(stopped)) => task = stopped,
+            Err(error) => panic!("actual Timer delivery failed: {error:?}"),
+        }
+    }
+    panic!("timer transport exceeded 64 notification events for one fixed request");
+}
+
+#[test]
+fn synchronous_perf_reaches_exact_targets_on_the_continuous_counter() {
+    let (_child, mut task) = spawn(ChildProgram::Spin);
+    let tid = Tid::from_raw(task.pid().as_raw());
+    let mut timer = Timer::new(task.pid(), tid);
+    timer
+        .use_synchronous_compute_transport(&task)
+        .expect("select real synchronous sampling event");
+    let clock_id = timer.inner().clock.id().unwrap();
+    for ticks in [2_000_000, 2_000_003] {
+        let (stopped, reports) = reach_target(&mut timer, task, ticks);
+        task = stopped;
+        assert!(
+            reports > 0,
+            "artificial kicks alone do not exercise TRAP_PERF"
+        );
+        let count = timer.try_read_clock_at(&task).unwrap();
+        timer
+            .use_synchronous_compute_transport(&task)
+            .expect("idempotent selection");
+        assert_eq!(
+            timer.try_read_clock_at(&task).unwrap(),
+            count,
+            "selection reset a nonzero clock"
+        );
+        assert_eq!(timer.inner().clock.id().unwrap(), clock_id);
+    }
+    // The short-target marker still drives the same exact clock after real
+    // perf deliveries; it is not reclassified as TRAP_PERF.
+    let (_stopped, _reports) = reach_target(&mut timer, task, 1);
+}
+
+#[test]
+fn a_real_guest_blocked_sigtrap_refuses_before_compute_resumption() {
+    let (_child, task) = spawn(ChildProgram::BlockTrap);
+    let tid = Tid::from_raw(task.pid().as_raw());
+    let mut timer = Timer::new(task.pid(), tid);
+    timer
+        .use_synchronous_compute_transport(&task)
+        .expect("select while SIGTRAP is unblocked");
+    let (task, event) = task
+        .resume(None)
+        .expect("run guest's rt_sigprocmask")
+        .wait()
+        .expect("wait for guest's following stop")
+        .assume_stopped();
+    assert_eq!(event, TraceEvent::Signal(Signal::SIGSTOP));
+    assert_ne!(task.getsigmask().unwrap() & signal_bit(Signal::SIGTRAP), 0);
+    assert_eq!(
+        timer.check_synchronous_resume(&task),
+        Err(SyncPerfTimerError::BlockedSigtrap)
+    );
+    assert_eq!(
+        SyncPerfTimerError::BlockedSigtrap.to_string(),
+        "sync-perf-timer-blocked-sigtrap"
+    );
+    // No resume follows the refused check; the pidfd guard owns cleanup.
+}
+
+#[test]
+fn real_leader_exec_replaces_only_the_synchronous_sampling_event() {
+    let (_child, task) = spawn(ChildProgram::ExecShell);
+    let pid = task.pid();
+    let tid = Tid::from_raw(pid.as_raw());
+    let mut timer = Timer::new(pid, tid);
+    timer
+        .use_synchronous_compute_transport(&task)
+        .expect("select before real exec");
+    let clock_id = timer.inner().clock.id().unwrap();
+    let sampling_id = timer.inner().timer.id().unwrap();
+    let cookie = timer.inner().synchronous_perf.unwrap().cookie;
+    let before = timer.try_read_clock_at(&task).unwrap();
+    let (task, event) = task
+        .resume(None)
+        .expect("run arithmetic then exec")
+        .wait()
+        .expect("wait for actual exec")
+        .assume_stopped();
+    assert!(
+        matches!(event, TraceEvent::Exec(_)),
+        "expected real exec, got {event:?}"
+    );
+    assert_eq!(task.pid(), pid, "leader identity changed");
+    let at_exec = timer.try_read_clock_at(&task).unwrap();
+    assert!(
+        at_exec >= before + 1_000_000,
+        "pre-exec arithmetic was lost"
+    );
+    assert_eq!(timer.inner().clock.id().unwrap(), clock_id);
+    timer
+        .observe_stop(&task, &event)
+        .expect("observe real exec");
+    timer
+        .replace_sampling_after_exec(&task, pid, tid)
+        .expect("replace removed sampling event");
+    assert_ne!(
+        timer.inner().timer.id().unwrap(),
+        sampling_id,
+        "sampling event survived remove_on_exec"
+    );
+    assert_ne!(timer.inner().synchronous_perf.unwrap().cookie, cookie);
+    assert_eq!(
+        timer.inner().clock.id().unwrap(),
+        clock_id,
+        "continuous counter was reopened"
+    );
+    assert_eq!(
+        timer.try_read_clock_at(&task).unwrap(),
+        at_exec,
+        "replacement reset or advanced clock at a held stop"
+    );
+    let (task, event) = task
+        .resume(None)
+        .expect("start real replacement image")
+        .wait()
+        .expect("wait for shell's stop before its loop")
+        .assume_stopped();
+    assert_eq!(event, TraceEvent::Signal(Signal::SIGSTOP));
+    assert!(
+        timer.try_read_clock_at(&task).unwrap() > at_exec,
+        "new image did not advance the surviving clock"
+    );
+    let (_task, reports) = reach_target(&mut timer, task, 2_000_000);
+    assert!(
+        reports > 0,
+        "replacement sampling event never delivered TRAP_PERF"
+    );
+    assert_eq!(timer.inner().clock.id().unwrap(), clock_id);
+}

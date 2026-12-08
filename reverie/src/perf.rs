@@ -138,6 +138,7 @@ pub struct Builder {
     fast_reads: bool,
     enable_on_exec: bool,
     sample_time: bool,
+    synchronous_sigtrap: Option<u64>,
 }
 
 impl Builder {
@@ -164,6 +165,7 @@ impl Builder {
             fast_reads: false,
             enable_on_exec: false,
             sample_time: false,
+            synchronous_sigtrap: None,
         }
     }
 
@@ -233,6 +235,21 @@ impl Builder {
         self
     }
 
+    /// Deliver this task-attached sampling event's overflow as Linux
+    /// `TRAP_PERF`, with `cookie` in `si_perf_data`. Linux removes the event
+    /// at the task's next exec; the owner must then replace this sampling
+    /// event, separately from any continuous counting event.
+    ///
+    /// This does not enable fd/fasync signal delivery. A blocked SIGTRAP can
+    /// make Linux defer the notification, so an owner requiring synchronous
+    /// delivery must independently enforce the task's unblocked signal mask.
+    /// The cookie correlates notifications; it does not authenticate them
+    /// against a guest that can forge siginfo.
+    pub fn synchronous_sigtrap(&mut self, cookie: u64) -> &mut Self {
+        self.synchronous_sigtrap = Some(cookie);
+        self
+    }
+
     /// Render the builder into a `PerfCounter`. Created counters begin in a
     /// disabled state. Additional initialization steps should be performed,
     /// followed by a call to [`PerfCounter::enable`].
@@ -272,6 +289,11 @@ impl Builder {
         &self,
         raw_syscall: Option<unsafe fn(i64, [u64; 6]) -> i64>,
     ) -> Result<PerfCounter, Errno> {
+        if self.synchronous_sigtrap.is_some()
+            && (self.pid < 0 || self.sample_period == 0 || self.enable_on_exec)
+        {
+            return Err(Errno::EINVAL);
+        }
         let mut attr = perf::perf_event_attr::default();
         attr.size = core::mem::size_of_val(&attr) as u32;
         attr.type_ = self.evt.attr_type();
@@ -279,6 +301,11 @@ impl Builder {
         attr.__bindgen_anon_1.sample_period = self.sample_period;
         attr.set_disabled(1); // manual enable, or the initial command exec transition
         attr.set_enable_on_exec(u64::from(self.enable_on_exec));
+        if let Some(cookie) = self.synchronous_sigtrap {
+            attr.set_sigtrap(1);
+            attr.set_remove_on_exec(1);
+            attr.sig_data = cookie;
+        }
         attr.set_exclude_kernel(1); // we only care about user code
         attr.set_exclude_guest(1);
         attr.set_exclude_hv(1); // unlikely this is supported, but it doesn't hurt
@@ -1463,6 +1490,66 @@ pub fn do_branches(mut count: u64) {
 #[cfg(test)]
 mod support_test {
     use super::*;
+
+    #[test]
+    fn synchronous_sampling_attrs_are_explicit_and_cannot_change_a_counting_clock() {
+        thread_local! {
+            static ATTRS: std::cell::RefCell<Vec<perf::perf_event_attr>> = const {
+                std::cell::RefCell::new(Vec::new())
+            };
+        }
+        // Inspect the attributes actually passed to the creation gate, then
+        // refuse without opening any descriptor. This tests construction;
+        // a separate native ptrace probe establishes kernel support.
+        unsafe fn inspect(number: i64, arguments: [u64; 6]) -> i64 {
+            assert_eq!(number, libc::SYS_perf_event_open);
+            // SAFETY: Builder holds this initialized attr for the call.
+            let attr = unsafe { (arguments[0] as *const perf::perf_event_attr).read() };
+            ATTRS.with(|attrs| attrs.borrow_mut().push(attr));
+            -i64::from(libc::EOPNOTSUPP)
+        }
+        let mut ordinary = Builder::new(0, -1);
+        ordinary.sample_period(PerfCounter::DISABLE_SAMPLE_PERIOD);
+        // SAFETY: inspect only reads this call's initialized attributes.
+        assert_eq!(
+            unsafe { ordinary.create_with_raw_syscall(inspect) }.unwrap_err(),
+            Errno::EOPNOTSUPP
+        );
+        let mut synchronous = ordinary.clone();
+        synchronous.synchronous_sigtrap(0x1122_3344_5566_7788);
+        // SAFETY: same inspection gate, with no external effects.
+        assert_eq!(
+            unsafe { synchronous.create_with_raw_syscall(inspect) }.unwrap_err(),
+            Errno::EOPNOTSUPP
+        );
+        ATTRS.with(|attrs| {
+            let attrs = attrs.borrow();
+            assert_eq!(attrs.len(), 2);
+            assert_eq!(attrs[0].sigtrap(), 0);
+            assert_eq!(attrs[0].remove_on_exec(), 0);
+            assert_eq!(attrs[0].sig_data, 0);
+            assert_eq!(attrs[1].sigtrap(), 1);
+            assert_eq!(attrs[1].remove_on_exec(), 1);
+            assert_eq!(attrs[1].sig_data, 0x1122_3344_5566_7788);
+            assert_eq!(attrs[1].enable_on_exec(), 0);
+        });
+        for mut invalid in [Builder::new(-1, 0), Builder::new(0, -1)] {
+            invalid.synchronous_sigtrap(1);
+            // SAFETY: rejected before the raw gate: not task-attached or not
+            // a sampling event, respectively.
+            assert_eq!(
+                unsafe { invalid.create_with_raw_syscall(inspect) }.unwrap_err(),
+                Errno::EINVAL
+            );
+        }
+        synchronous.enable_on_exec();
+        // SAFETY: incompatible exec attributes are rejected before the gate.
+        assert_eq!(
+            unsafe { synchronous.create_with_raw_syscall(inspect) }.unwrap_err(),
+            Errno::EINVAL
+        );
+        ATTRS.with(|attrs| assert_eq!(attrs.borrow().len(), 2));
+    }
 
     /// The closure predicate used by the nonleader-exec counter handoff test
     /// must key on the event, not on the descriptor number. `dup2` replaces a

@@ -7575,11 +7575,35 @@ impl<L: Tool + 'static> TracedTask<L> {
         Ok(regs)
     }
 
+    fn synchronous_timer_failure(&self, error: crate::timer::SyncPerfTimerError) -> TraceError {
+        self.publish_ordinary_failure("ptrace synchronous timer", anyhow::Error::new(error).into());
+        Errno::ECANCELED.into()
+    }
+
+    /// Classify only an actual SIGTRAP stop. Disabled mode makes no new query;
+    /// another source of SIGTRAP keeps its ordinary handling.
+    fn owns_synchronous_timer_stop(
+        &self,
+        task: &Stopped,
+        signal: AnySignal,
+    ) -> Result<bool, TraceError> {
+        if signal != Signal::SIGTRAP || !self.timer.signal_candidate(Signal::SIGTRAP) {
+            return Ok(false);
+        }
+        let info = task.getsiginfo()?;
+        self.timer
+            .owns_synchronous_perf_siginfo(&info)
+            .map_err(|error| self.synchronous_timer_failure(error))
+    }
+
     /// Whether a signal-delivery stop reports this thread's own unconsumed
     /// precise-timer overflow notification, which must never be delivered to
     /// the guest. A match is recorded as consumed.
     fn consume_own_timer_overflow(&mut self, task: &Stopped) -> Result<bool, TraceError> {
         let siginfo = task.getsiginfo()?;
+        self.timer
+            .owns_synchronous_perf_siginfo(&siginfo)
+            .map_err(|error| self.synchronous_timer_failure(error))?;
         self.timer
             .consume_overflow_signal(&siginfo)
             .map_err(TraceError::Errno)
@@ -7593,6 +7617,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         task: &Stopped,
     ) -> Result<Option<OwnNotification>, TraceError> {
         let siginfo = task.getsiginfo()?;
+        self.timer
+            .owns_synchronous_perf_siginfo(&siginfo)
+            .map_err(|error| self.synchronous_timer_failure(error))?;
         self.timer
             .take_overflow_signal(&siginfo)
             .map_err(TraceError::Errno)
@@ -7625,6 +7652,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                 }
                 Err(HandleFailure::Cancelled(task)) => {
                     return Ok(TimerDriveOutcome::Transport(task));
+                }
+                Err(HandleFailure::SyncPerfTimer(error)) => {
+                    return Err(self.synchronous_timer_failure(error));
                 }
                 Err(HandleFailure::TraceError(e)) => {
                     if let TraceError::Errno(errno) = &e {
@@ -8099,6 +8129,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                     self.requeue_stashed_sigtrap(task).await?,
                 ));
             }
+            Err(HandleFailure::SyncPerfTimer(error)) => {
+                return Err(self.synchronous_timer_failure(error));
+            }
             Err(HandleFailure::TraceError(e)) => {
                 #[cfg(test)]
                 crate::tracer::record_fatal_phase_for_test(|| {
@@ -8242,7 +8275,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         self.injection_proc_state = None;
 
         let unreported_stop_signal = self.unreported_stop_signal.take();
-        self.timer.observe_stop(&stopped, &event);
+        self.timer
+            .observe_stop(&stopped, &event)
+            .map_err(|error| self.synchronous_timer_failure(error))?;
         // The guest can remove a timer notification between two stops without
         // an injection seeing the queue. See `untraced_syscall`.
         self.timer.expire_overflow_records(&stopped);
@@ -9420,6 +9455,9 @@ impl<L: Tool + 'static> TracedTask<L> {
             if deferred.is_some() || step {
                 return Err(self.input_failure("compute-region-unsettled-native-or-step"));
             }
+            self.timer
+                .check_synchronous_resume(&task)
+                .map_err(|error| self.synchronous_timer_failure(error))?;
             self.compute_region_ready().await?;
         }
         let running = if step {
@@ -9678,11 +9716,14 @@ impl<L: Tool + 'static> TracedTask<L> {
                 return Err(Errno::ECANCELED.into());
             }
         }
+        let owned_perf = self.owns_synchronous_timer_stop(&task, sig)?;
         let result = match sig.as_nix() {
             Some(Signal::SIGSEGV) => self.handle_sigsegv(task).await?,
             Some(Signal::SIGSTOP) => self.handle_sigstop(task).await?,
-            Some(Signal::SIGTRAP) => self.handle_sigtrap(task).await?,
-            Some(timer) if timer == Timer::signal_type() => match self.handle_timer(task).await? {
+            Some(timer) if timer == Timer::signal_type() || owned_perf => match self
+                .handle_timer(task)
+                .await?
+            {
                 TimerDriveOutcome::Transport(task) => HandleSignalResult::SignalSuppressed(
                     self.resume_after_backend_transport(task)
                         .await?
@@ -9697,6 +9738,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 ),
                 TimerDriveOutcome::NotTimer(task) => HandleSignalResult::SignalToDeliver(task, sig),
             },
+            Some(Signal::SIGTRAP) => self.handle_sigtrap(task).await?,
             // A realtime signal (one nix cannot name) is always delivered
             // to the guest after the Tool's verdict, like any other signal.
             _ => HandleSignalResult::SignalToDeliver(task, sig),
@@ -9833,6 +9875,16 @@ impl<L: Tool + 'static> TracedTask<L> {
         let initial_command = self.command_bootstrap;
         if initial_command {
             self.timer.begin_initial_exec();
+        }
+        if self.observes_compute_regions() {
+            let pid = self.pid();
+            let tid = self.tid();
+            self.timer
+                .replace_sampling_after_exec(&task, pid, tid)
+                .map_err(|error| self.synchronous_timer_failure(error))?;
+            self.timer
+                .use_synchronous_compute_transport(&task)
+                .map_err(|error| self.synchronous_timer_failure(error))?;
         }
         self.command_bootstrap = false;
         // execve/execveat are tail injected, however, after exec, the new
@@ -12319,6 +12371,11 @@ impl<L: Tool + 'static> TracedTask<L> {
             }
         };
         self.apply_compute_affinity()?;
+        if self.observes_compute_regions() {
+            self.timer
+                .use_synchronous_compute_transport(&child)
+                .map_err(|error| anyhow::Error::new(self.synchronous_timer_failure(error)))?;
+        }
         self.run_loop(child).await
     }
 
@@ -14264,7 +14321,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         //     may be PREEMPT_RT, where a notification can follow its record,
         //     so records are not used.
         while let Wait::Stopped(stopped, Event::Signal(sig)) = &wait
-            && *sig == Timer::signal_type()
+            && self.timer.signal_candidate(*sig)
             && stopped.getregs()?.ip() as usize == cp::PRIVATE_PAGE_OFFSET
             && let Some(notification) = self.take_own_timer_notification(stopped)?
         {
@@ -18299,6 +18356,29 @@ impl<L: Tool + 'static> TracedTask<L> {
         let mut wait = wait;
         loop {
             match wait {
+                Wait::Stopped(stopped, Event::Signal(Signal::SIGTRAP))
+                    if before_instruction(&stopped)?
+                        && self
+                            .owns_synchronous_timer_stop(&stopped, Signal::SIGTRAP.into())? =>
+                {
+                    // A perf report is not the step trap that the following
+                    // legacy arm discards. Settle its owned overflow first.
+                    let settled = if plain_injection {
+                        self.take_own_timer_notification(&stopped)?.is_some()
+                    } else {
+                        self.consume_own_timer_overflow(&stopped)?
+                    };
+                    if !settled {
+                        return Err(
+                            self.input_failure("sync-perf-injection-unaccounted-notification")
+                        );
+                    }
+                    wait = self
+                        .syscall_stopped_any_input(stopped, None, input)?
+                        .next_state_with_owner(&self.ptracer_waits)
+                        .await?;
+                    self.arm_liteinst_wait(&wait);
+                }
                 Wait::Stopped(stopped, Event::Signal(Signal::SIGTRAP))
                     if plain_injection
                         && before_instruction(&stopped)?

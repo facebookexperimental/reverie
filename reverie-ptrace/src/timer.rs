@@ -54,8 +54,9 @@
 //! guest is short of it, and one conditional branch after the return if a
 //! late notification let the guest pass it.
 //!
-//! Proper use of timers requires that all delivered signals of type
-//! `Timer::signal_type()` be passed through `Timer::accept_signal` and
+//! Proper use of timers requires that the default marker signal and each
+//! opted-in per-timer candidate with owned perf siginfo be passed through
+//! `Timer::accept_signal` and
 //! `Timer::deliver_accepted`, and that `Timer::observe_stop()` be called
 //! whenever a Tool-observable reverie event occurs. A caller that observes a
 //! stop before it knows whether the Tool observes it must pass a stop that
@@ -631,6 +632,104 @@ pub struct Timer {
     inner: Option<TimerImpl>,
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+mod synchronous_tests;
+
+/// Failures of the explicitly selected synchronous sampling transport. The
+/// ptrace owner publishes these by name before releasing terminal custody.
+#[derive(Error, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SyncPerfTimerError {
+    #[error("sync-perf-timer-unavailable")]
+    Unavailable,
+    #[error("sync-perf-timer-selection-after-request")]
+    ActiveRequest,
+    #[error("sync-perf-timer-cookie-exhausted")]
+    CookieExhausted,
+    #[error("sync-perf-timer-wrong-task: expected {expected}, got {actual}")]
+    WrongTask { expected: i32, actual: i32 },
+    #[error("sync-perf-timer-blocked-sigtrap")]
+    BlockedSigtrap,
+    #[error("sync-perf-timer-asynchronous-or-unknown-flags: {0:#x}")]
+    SignalFlags(u32),
+    #[error("sync-perf-timer-retired-notification")]
+    RetiredNotification,
+    #[error("sync-perf-timer-overflow-records-unavailable")]
+    MissingRecords,
+    #[error("sync-perf-timer-unsupported-event-kind")]
+    UnsupportedEvent,
+    #[error("sync-perf-timer-perf: {0}")]
+    Perf(#[from] Errno),
+    #[error("sync-perf-timer-ptrace: {0}")]
+    Ptrace(#[from] TraceError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SyncPerfIdentity {
+    cookie: u64,
+}
+
+/// `rcb_event()` selects PERF_TYPE_RAW on every supported PMU. These are
+/// Linux UAPI values; this siginfo union is not the fd/fasync SIGPOLL union.
+const PERF_TRAP_CODE: i32 = 6;
+const RAW_PERF_TYPE: u32 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PerfSignalInfo {
+    data: u64,
+    event_type: u32,
+    flags: u32,
+}
+
+fn perf_signal_info(signal: &libc::siginfo_t) -> PerfSignalInfo {
+    // x86_64 and aarch64 Linux align the sigfault union at byte 16. Its
+    // address occupies 8 bytes, followed by perf data/type/flags at 24/32/36.
+    // libc does not expose these union accessors. No sample address is used:
+    // PERF_SAMPLE_TIME does not promise that address equals the stopped IP.
+    assert_eq!(core::mem::size_of::<libc::siginfo_t>(), 128);
+    assert_eq!(core::mem::size_of::<usize>(), 8);
+    let bytes = (signal as *const libc::siginfo_t).cast::<u8>();
+    // SAFETY: every field lies within the initialized 128-byte siginfo and
+    // read_unaligned avoids making stronger alignment claims than its ABI.
+    unsafe {
+        PerfSignalInfo {
+            data: bytes.add(24).cast::<u64>().read_unaligned(),
+            event_type: bytes.add(32).cast::<u32>().read_unaligned(),
+            flags: bytes.add(36).cast::<u32>().read_unaligned(),
+        }
+    }
+}
+
+impl SyncPerfIdentity {
+    fn allocate() -> Result<Self, SyncPerfTimerError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |value| value.checked_add(1),
+        )
+        .map(|cookie| Self { cookie })
+        .map_err(|_| SyncPerfTimerError::CookieExhausted)
+    }
+
+    fn matches(&self, signal: &libc::siginfo_t) -> Result<bool, SyncPerfTimerError> {
+        if signal.si_signo != libc::SIGTRAP
+            || signal.si_code != PERF_TRAP_CODE
+            || signal.si_errno != 0
+        {
+            return Ok(false);
+        }
+        let perf = perf_signal_info(signal);
+        if perf.data != self.cookie || perf.event_type != RAW_PERF_TYPE {
+            return Ok(false);
+        }
+        if perf.flags != 0 {
+            return Err(SyncPerfTimerError::SignalFlags(perf.flags));
+        }
+        Ok(true)
+    }
+}
+
 /// Data requires to request a timer event
 #[derive(Debug, Copy, Clone)]
 pub enum TimerEventRequest {
@@ -649,6 +748,9 @@ pub enum TimerEventRequest {
 pub enum HandleFailure {
     #[error(transparent)]
     TraceError(#[from] TraceError),
+
+    #[error(transparent)]
+    SyncPerfTimer(#[from] SyncPerfTimerError),
 
     /// Boxed: [`Wait`] is large (a new child's running state rides in its
     /// event), and this is the rare path, so the `Result`s of the stepping
@@ -711,6 +813,81 @@ impl Timer {
         if let Some(timer) = self.inner_mut_noinit() {
             timer.transport_policy = PreciseTransportPolicy::RetainedCompute;
         }
+    }
+
+    /// Select before the first Tool request, at this timer's actual stop.
+    /// Only the sampling event changes; the continuous clock is untouched.
+    pub(crate) fn use_synchronous_compute_transport(
+        &mut self,
+        task: &Stopped,
+    ) -> Result<(), SyncPerfTimerError> {
+        let timer = self
+            .inner_mut_noinit()
+            .ok_or(SyncPerfTimerError::Unavailable)?;
+        timer.check_synchronous_task(task)?;
+        if timer.synchronous_perf.is_some() {
+            return Ok(());
+        }
+        if timer.timer_status != EventStatus::Cancelled {
+            return Err(SyncPerfTimerError::ActiveRequest);
+        }
+        timer.replace_sampling(task, timer.guest_pid, timer.guest_tid, false)?;
+        timer.transport_policy = PreciseTransportPolicy::RetainedCompute;
+        Ok(())
+    }
+
+    /// Called once at every actual Exec stop, after nonleader state transfer
+    /// when needed. Linux removed only the sampling event at exec. Never
+    /// reopen or reset the surviving thread's continuous counting event.
+    pub(crate) fn replace_sampling_after_exec(
+        &mut self,
+        task: &Stopped,
+        pid: Pid,
+        tid: Tid,
+    ) -> Result<(), SyncPerfTimerError> {
+        if let Some(timer) = self.inner_mut_noinit()
+            && timer.synchronous_perf.is_some()
+        {
+            timer.replace_sampling(task, pid, tid, true)?;
+        }
+        Ok(())
+    }
+
+    /// Candidate only: SIGTRAP still requires owned siginfo classification.
+    /// Artificial short-target kicks retain the existing marker signal.
+    pub(crate) fn signal_candidate(&self, signal: Signal) -> bool {
+        signal == MARKER_SIGNAL
+            || (signal == Signal::SIGTRAP
+                && self
+                    .inner_noinit()
+                    .is_some_and(|timer| timer.synchronous_perf.is_some()))
+    }
+
+    /// Correlation, not protection against a hostile siginfo forger. Wrong
+    /// type/cookie is not ours. A known old generation or our non-synchronous
+    /// report refuses, never silently falls back to ordinary delivery.
+    pub(crate) fn owns_synchronous_perf_siginfo(
+        &self,
+        signal: &libc::siginfo_t,
+    ) -> Result<bool, SyncPerfTimerError> {
+        match self.inner_noinit() {
+            Some(timer) => timer.owns_synchronous_perf_siginfo(signal),
+            None => Ok(false),
+        }
+    }
+
+    /// A blocked SIGTRAP converts perf's task-work notification to the async
+    /// path. Check at the owned stop before any opted-in guest resumption.
+    pub(crate) fn check_synchronous_resume(
+        &self,
+        task: &Stopped,
+    ) -> Result<(), SyncPerfTimerError> {
+        if let Some(timer) = self.inner_noinit()
+            && timer.synchronous_perf.is_some()
+        {
+            timer.check_synchronous_task(task)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn for_initial_command(guest_pid: Pid, guest_tid: Tid) -> Self {
@@ -986,13 +1163,30 @@ impl Timer {
     /// wait for that. A request is made only where the page needs it, and
     /// only when the event reads the clock: while a precise event is
     /// scheduled.
-    pub fn observe_stop(&mut self, task: &Stopped, event: &TraceEvent) {
+    pub(crate) fn observe_stop(
+        &mut self,
+        task: &Stopped,
+        event: &TraceEvent,
+    ) -> Result<(), SyncPerfTimerError> {
         if let Some(t) = self.inner_mut_noinit() {
+            if t.synchronous_perf.is_some()
+                && matches!(event, TraceEvent::Signal(Signal::SIGTRAP))
+                && t.owns_synchronous_perf_siginfo(&task.getsiginfo()?)?
+            {
+                // An owned perf stop is the timer's notification, not a
+                // guest trap that cancels its request. Still tick exactly
+                // once so accept_signal sees the usual Armed status.
+                t.observe_event(&TraceEvent::Signal(MARKER_SIGNAL));
+                return Ok(());
+            }
+            // Off-mode is the original stop accounting, with no new ptrace
+            // request. Every non-owned SIGTRAP also follows this path.
             if t.reads_clock_at(event) {
                 t.switch_out(task);
             }
             t.observe_event(event);
         }
+        Ok(())
     }
 
     /// Undoes what the latest [`Timer::observe_stop`] did to the active
@@ -1212,6 +1406,13 @@ impl Timer {
         let Some(timer) = self.inner.as_mut() else {
             return Vec::new();
         };
+        if timer.synchronous_perf.is_some() {
+            // The common actual-exec hook replaces the removed sampling
+            // event after ownership transfer. No fasync owner exists here.
+            timer.guest_pid = pid;
+            timer.guest_tid = tid;
+            return Vec::new();
+        }
         let mut errors = Vec::new();
         // Disabling/retargeting cannot drain a previously queued perf signal.
         // Retire the old logical request as well. Existing signal handling
@@ -1448,6 +1649,11 @@ struct TimerImpl {
 
     /// A separate counter used to generate signals for timer events
     timer: PerfCounter,
+
+    /// Explicit selection only. The separate continuous clock never uses
+    /// remove_on_exec. Retired cookies catch late old-generation reports.
+    synchronous_perf: Option<SyncPerfIdentity>,
+    retired_perf_cookies: Vec<u64>,
 
     /// Information about the active timer event, including expected counter
     /// values.
@@ -1931,6 +2137,114 @@ fn pid_namespace_of(ns_dir: &std::path::Path) -> nix::Result<Option<nix::sys::st
 }
 
 impl TimerImpl {
+    fn check_synchronous_task(&self, task: &Stopped) -> Result<(), SyncPerfTimerError> {
+        Self::check_stopped_synchronous_task(task, self.guest_tid)
+    }
+
+    fn check_stopped_synchronous_task(task: &Stopped, tid: Tid) -> Result<(), SyncPerfTimerError> {
+        if task.pid().as_raw() != tid.as_raw() {
+            return Err(SyncPerfTimerError::WrongTask {
+                expected: tid.as_raw(),
+                actual: task.pid().as_raw(),
+            });
+        }
+        // GETSIGMASK can name a saved mask while pselect/ppoll/sigsuspend's
+        // temporary mask still governs delivery. Both must leave SIGTRAP
+        // unblocked before the selected synchronous transport can run.
+        let restored = task.getsigmask()?;
+        let effective = crate::task::blocked_signal_mask(task.pid())
+            .map_err(|error| crate::task::dead_or(task, error))?;
+        if (restored | effective) & signal_bit(Signal::SIGTRAP) != 0 {
+            return Err(SyncPerfTimerError::BlockedSigtrap);
+        }
+        Ok(())
+    }
+
+    fn owns_synchronous_perf_siginfo(
+        &self,
+        signal: &libc::siginfo_t,
+    ) -> Result<bool, SyncPerfTimerError> {
+        let Some(identity) = self.synchronous_perf else {
+            return Ok(false);
+        };
+        if signal.si_signo == libc::SIGTRAP
+            && signal.si_code == PERF_TRAP_CODE
+            && signal.si_errno == 0
+        {
+            let perf = perf_signal_info(signal);
+            if perf.event_type == RAW_PERF_TYPE && self.retired_perf_cookies.contains(&perf.data) {
+                return Err(SyncPerfTimerError::RetiredNotification);
+            }
+        }
+        identity.matches(signal)
+    }
+
+    fn replace_sampling(
+        &mut self,
+        task: &Stopped,
+        pid: Pid,
+        tid: Tid,
+        after_exec: bool,
+    ) -> Result<(), SyncPerfTimerError> {
+        Self::check_stopped_synchronous_task(task, tid)?;
+        if OVERFLOW_RECORDS_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(SyncPerfTimerError::MissingRecords);
+        }
+        let identity = SyncPerfIdentity::allocate()?;
+        // An actual exec already removed the old synchronous event. Do not
+        // issue an ioctl against that detached event. Initial selection still
+        // disables its old fasync sampling event before replacing it.
+        if !after_exec {
+            self.timer.disable()?;
+        }
+        self.schedule_cancellation();
+        self.send_artificial_signal = false;
+        self.held_initial_event = None;
+        let evt = try_get_pmu_config()
+            .ok_or(SyncPerfTimerError::Unavailable)?
+            .rcb_event();
+        if !matches!(evt, Event::Raw(_)) {
+            return Err(SyncPerfTimerError::UnsupportedEvent);
+        }
+        let mut builder = Builder::new(tid.as_raw(), -1);
+        builder
+            .sample_period(PerfCounter::DISABLE_SAMPLE_PERIOD)
+            .event(evt)
+            .sample_time(true)
+            .synchronous_sigtrap(identity.cookie);
+        if has_precise_ip() {
+            builder.precise_ip(1);
+        }
+        // Explicit selection has no attr, sample-time or ring fallback.
+        // A failed construction leaves the old request cancelled and the
+        // caller fails the run before any more guest execution.
+        let mut replacement = builder.create()?;
+        replacement.map_sample_records()?;
+        if !replacement.has_sample_records() {
+            return Err(SyncPerfTimerError::MissingRecords);
+        }
+        replacement.reset()?;
+        if let Some(old) = self.synchronous_perf {
+            self.retired_perf_cookies.push(old.cookie);
+        }
+        self.timer = replacement;
+        self.synchronous_perf = Some(identity);
+        self.guest_pid = pid;
+        self.guest_tid = tid;
+        self.overflow_period = None;
+        self.overflow_recorded = false;
+        self.programming_overflowed = false;
+        self.unnotified_overflows = 0;
+        self.overflow_point = None;
+        self.retained_request_guard = None;
+        self.first_stage = None;
+        self.halved = None;
+        self.armed_programming = None;
+        // self.clock and artificial_signal_sent deliberately survive. A
+        // counter replacement does not reset guest history or flush signals.
+        Ok(())
+    }
+
     pub fn new(guest_pid: Pid, guest_tid: Tid, initial_command: bool) -> Result<Self, Errno> {
         // A CPU with no profile has no event to count; refuse it as the
         // in-guest clock does, rather than panic in the tracer.
@@ -2030,6 +2344,8 @@ impl TimerImpl {
         Ok(Self {
             timer,
             clock,
+            synchronous_perf: None,
+            retired_perf_cookies: Vec::new(),
             event: ActiveEvent::Precise {
                 clock_target: 0,
                 offset: 0,
@@ -3372,6 +3688,10 @@ impl TimerImpl {
     }
 
     fn generated_signal(&self, signal: &libc::siginfo_t, controller: bool) -> bool {
+        if self.synchronous_perf.is_some() {
+            return self.initial_command == InitialCommand::Ordinary
+                && (controller || self.owns_overflow_signal(signal));
+        }
         self.initial_command == InitialCommand::Ordinary
             && signal.si_signo == MARKER_SIGNAL as i32
             && (controller
@@ -3385,6 +3705,13 @@ impl TimerImpl {
     }
 
     fn owns_overflow_signal(&self, signal: &libc::siginfo_t) -> bool {
+        if let Some(identity) = self.synchronous_perf {
+            // A pure identity predicate used while inspecting pending queues.
+            // Named bad-flags/stale-generation errors are raised at the owned
+            // stop, before routing, acceptance or a precision continuation.
+            return self.initial_command == InitialCommand::Ordinary
+                && identity.matches(signal).is_ok_and(|ours| ours);
+        }
         self.initial_command == InitialCommand::Ordinary
             && Self::is_timer_generated_signal(signal)
             // The guest can produce the same siginfo: an `F_SETSIG`
@@ -3452,6 +3779,7 @@ impl TimerImpl {
         // (`deliver_accepted`).
         let controller = {
             let signal = task.getsiginfo()?;
+            self.owns_synchronous_perf_siginfo(&signal)?;
             #[cfg(test)]
             EXEC_SIGNAL_OBSERVATIONS.with(|slot| {
                 if let Some(observed) = slot.borrow().as_ref() {
@@ -3847,7 +4175,16 @@ impl TimerImpl {
             #[cfg(not(target_arch = "x86_64"))]
             let other_report_code = None;
             let (mut requeued, mut returned) = (0u64, 0u64);
+            let mut own_perf_stop = false;
             while let Wait::Stopped(stopped, TraceEvent::Signal(sig)) = &wait
+                && {
+                    // A requeue below changes wait. Classify that new stop,
+                    // not just the signal with which this loop began.
+                    own_perf_stop = *sig == Signal::SIGTRAP
+                        && self.synchronous_perf.is_some()
+                        && self.owns_synchronous_perf_siginfo(&stopped.getsiginfo()?)?;
+                    !own_perf_stop
+                }
                 && dequeued_ahead_of_step_report(stopped, *sig, other_report_code, returned)?
             {
                 if sigtrap_queued {
@@ -3904,7 +4241,7 @@ impl TimerImpl {
             // notification after the stop had already decided the event,
             // which then fires nowhere.
             if let Wait::Stopped(stopped, TraceEvent::Signal(signal)) = &wait
-                && *signal == MARKER_SIGNAL
+                && (*signal == MARKER_SIGNAL || own_perf_stop)
                 && self.own_notification_during_steps(stopped)?
             {
                 let Wait::Stopped(stopped, _) = wait else {
@@ -3927,6 +4264,13 @@ impl TimerImpl {
                 let clock = self.read_clock();
                 current.catch_up(clock);
                 task = stopped;
+                if own_perf_stop {
+                    // The standard SIGTRAP slot held the perf notification,
+                    // not a step report. It has now been consumed, and no
+                    // instruction or offset was counted for it. Recheck any
+                    // genuinely pending guest trap before the next step.
+                    sigtrap_queued = sigtrap_in_own_queue(&task)?;
+                }
                 continue;
             }
             // A stop during a branch run that is not its breakpoint's ends
@@ -4301,8 +4645,9 @@ impl TimerImpl {
     /// ([`TimerImpl::controller_artificial_signal`]). The siginfo cannot tell
     /// a forged signal from a genuine notification while one is outstanding,
     /// and such a signal then uses that notification's count.
-    fn own_notification_during_steps(&mut self, task: &Stopped) -> Result<bool, TraceError> {
+    fn own_notification_during_steps(&mut self, task: &Stopped) -> Result<bool, HandleFailure> {
         let signal = task.getsiginfo()?;
+        self.owns_synchronous_perf_siginfo(&signal)?;
         let controller = self.controller_artificial_signal(&signal)?;
         if !self.generated_signal(&signal, controller) {
             return Ok(false);
@@ -5670,6 +6015,67 @@ mod tests {
     use super::uncounted_step_may_miscount;
     use crate::regs::RegAccess;
 
+    #[test]
+    fn perf_siginfo_identity_does_not_claim_other_traps_or_async_delivery() {
+        use super::SyncPerfIdentity;
+        use super::SyncPerfTimerError;
+
+        // This is an ABI/identity-parser control, not evidence that a real
+        // kernel produced TRAP_PERF. The separate ptrace probe supplies that.
+        fn info(cookie: u64, event_type: u32, flags: u32) -> libc::siginfo_t {
+            // SAFETY: all-zero is a valid byte representation of siginfo_t.
+            let mut result: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            result.si_signo = libc::SIGTRAP;
+            result.si_code = super::PERF_TRAP_CODE;
+            let bytes = (&raw mut result).cast::<u8>();
+            // SAFETY: the Linux perf members are inside this zeroed siginfo.
+            unsafe {
+                bytes.add(24).cast::<u64>().write_unaligned(cookie);
+                bytes.add(32).cast::<u32>().write_unaligned(event_type);
+                bytes.add(36).cast::<u32>().write_unaligned(flags);
+            }
+            result
+        }
+
+        let identity = SyncPerfIdentity {
+            cookie: 0x1234_5678_9abc_def0,
+        };
+        assert_eq!(
+            identity.matches(&info(identity.cookie, super::RAW_PERF_TYPE, 0)),
+            Ok(true)
+        );
+        assert_eq!(
+            identity.matches(&info(identity.cookie + 1, super::RAW_PERF_TYPE, 0)),
+            Ok(false)
+        );
+        assert_eq!(
+            identity.matches(&info(identity.cookie, super::RAW_PERF_TYPE + 1, 0)),
+            Ok(false)
+        );
+        for flags in [1, 2, u32::MAX] {
+            assert_eq!(
+                identity.matches(&info(identity.cookie, super::RAW_PERF_TYPE, flags)),
+                Err(SyncPerfTimerError::SignalFlags(flags))
+            );
+        }
+        for code in [
+            libc::TRAP_TRACE,
+            libc::TRAP_BRKPT,
+            libc::SI_TKILL,
+            libc::SI_USER,
+        ] {
+            let mut signal = info(identity.cookie, super::RAW_PERF_TYPE, 0);
+            signal.si_code = code;
+            assert_eq!(identity.matches(&signal), Ok(false));
+        }
+        let mut signal = info(identity.cookie, super::RAW_PERF_TYPE, 0);
+        signal.si_errno = 1;
+        assert_eq!(identity.matches(&signal), Ok(false));
+        signal.si_errno = 0;
+        signal.si_signo = libc::SIGUSR1;
+        assert_eq!(identity.matches(&signal), Ok(false));
+    }
+
     /// A load-exclusive unit whose two ends differ in count, as
     /// [`crate::branch_step::exclusive_sequence`] decodes a compare-and-swap:
     /// 2 branches to the address after its store-exclusive, 1 to its exit.
@@ -6862,6 +7268,8 @@ mod tests {
             inner: Some(TimerImpl {
                 clock,
                 timer: counter,
+                synchronous_perf: None,
+                retired_perf_cookies: Vec::new(),
                 event,
                 timer_status: EventStatus::Scheduled,
                 send_artificial_signal: true,

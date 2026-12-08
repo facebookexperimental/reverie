@@ -902,12 +902,21 @@ pub trait Tool: Send + Sync + Default {
     /// This is independent of the retained execution-boundary observer. It
     /// does not prove isolation, complete interception, or ownership of other
     /// tasks. The Tool must supply those policies before releasing a region.
-    /// Ptrace also selects an earlier precise-timer notification transport for
-    /// these tasks, retaining the requested branch target and instruction
-    /// offset. Its larger exact-alignment runway costs more stepping; a finite
-    /// runway cannot bound arbitrary host interrupt delay, and a notification
-    /// already at/past its target keeps the existing overshoot report/refusal.
-    /// Explicit skid-margin fault injection still controls notification placement.
+    /// Ptrace selects Linux's task-attached synchronous `TRAP_PERF` sampling
+    /// transport and an earlier notification point. The continuous counting
+    /// event, requested branch target and instruction offset are unchanged.
+    /// Only the sampling event is replaced after exec. The kernel must support
+    /// `sigtrap`/`remove_on_exec`; selection has no fasync fallback. SIGTRAP
+    /// must remain unblocked in both the effective and saved signal masks;
+    /// ptrace checks this before ordinary compute resumption and refuses a
+    /// blocked mask. Owned perf reports are consumed before guest SIGTRAP
+    /// handling. Their cookie correlates events but does not authenticate
+    /// siginfo against guest forgery.
+    ///
+    /// The larger exact-alignment runway costs more stepping; a finite runway
+    /// cannot bound arbitrary host interrupt delay. A notification already
+    /// at/past its target keeps the existing overshoot report/refusal. Explicit
+    /// skid-margin fault injection still controls notification placement.
     fn observes_compute_regions(_config: &<Self::GlobalState as GlobalTool>::Config) -> bool {
         false
     }
