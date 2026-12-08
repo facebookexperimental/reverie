@@ -92,6 +92,29 @@ pub fn bootstrap_stats_coordinator() -> Option<&'static std::path::Path> {
     BOOTSTRAP_STATS_COORDINATOR.get().map(PathBuf::as_path)
 }
 
+/// The coordinator and tool data of the bootstrap this process image took,
+/// which the bootstrap it hands to an image it executes repeats.
+static BOOTSTRAP_LAUNCH: OnceLock<(PathBuf, Vec<u8>)> = OnceLock::new();
+
+/// The successor record of the bootstrap this process image took, when the
+/// image was executed by a process of the run (version 4).
+static BOOTSTRAP_SUCCESSOR: OnceLock<SuccessorRecord> = OnceLock::new();
+
+/// The coordinator path and tool data of the bootstrap this process image
+/// took with [`take_preload_bootstrap`], if it took one.
+pub fn bootstrap_launch() -> Option<(&'static std::path::Path, &'static [u8])> {
+    BOOTSTRAP_LAUNCH
+        .get()
+        .map(|(coordinator, tool_data)| (coordinator.as_path(), tool_data.as_slice()))
+}
+
+/// What the process that executed this image handed to its runtime, if this
+/// image's bootstrap was a successor's (version 4): the image is then that
+/// process's continuation, not a new process.
+pub fn bootstrap_successor() -> Option<&'static SuccessorRecord> {
+    BOOTSTRAP_SUCCESSOR.get()
+}
+
 // TODO-HUMAN-REVIEW(PR-139): Review the public inherited preload bootstrap contract.
 /// Coordinator path and tool-specific bytes consumed by a preload constructor.
 pub struct PreloadBootstrap {
@@ -168,6 +191,11 @@ pub unsafe fn take_preload_bootstrap() -> io::Result<Option<PreloadBootstrap>> {
             }
             if let Some(site_patching) = bootstrap.site_patching {
                 let _ = BOOTSTRAP_SITE_PATCHING.set(site_patching);
+            }
+            let _ =
+                BOOTSTRAP_LAUNCH.set((bootstrap.coordinator.clone(), bootstrap.tool_data.clone()));
+            if let Some(successor) = &bootstrap.successor {
+                let _ = BOOTSTRAP_SUCCESSOR.set(successor.clone());
             }
             Ok(Some(bootstrap))
         }

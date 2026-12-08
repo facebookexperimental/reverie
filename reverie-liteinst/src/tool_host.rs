@@ -259,6 +259,51 @@ where
     }
 }
 
+/// Installs a concrete tool as [`install_tool`] does, with an ordinary root
+/// initializer that runs on the normally initialized root state before the
+/// host is published
+/// ([`reverie_inguest::guest::tool_install::install_tool_with_runtime_and_root_initializer`]).
+///
+/// An image a process of the run executed (attach-around-exec) uses it to
+/// restore its root from the Tool's handoff in the successor record
+/// ([`PreloadBootstrap::successor`](reverie_inguest::bootstrap::PreloadBootstrap));
+/// the initializer must authenticate that handoff itself.
+///
+/// # Safety
+///
+/// All [`install_tool`] preconditions apply.
+/// On `Err` the caller must not resume the guest: a failed coordinator
+/// connection can leave a descriptor open and unrecorded
+/// ([`reverie_inguest::guest::protect::place_runtime_fd_and`]).
+pub unsafe fn install_tool_with_root_initializer<T>(
+    coordinator: impl AsRef<Path>,
+    initialize: reverie_inguest::guest::tool_install::OrdinaryRootInitializer<T>,
+) -> io::Result<()>
+where
+    T: Tool + 'static,
+{
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (&coordinator, initialize);
+        Err(aarch64_unsupported("install_tool_with_root_initializer"))
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        reverie_inguest::guest::tool_install::install_tool_with_runtime_and_root_initializer::<
+            T,
+            _,
+            _,
+            _,
+        >(
+            coordinator.as_ref(),
+            true,
+            runtime::LiteinstPatchHost::new(runtime::PatchPublication::Concurrent),
+            core::convert::identity,
+            initialize,
+        )
+    }
+}
+
 /// Install an ordinary bootstrap Tool using a caller-owned concrete runtime.
 ///
 /// The projection receives this mechanism's real services, allocated inside

@@ -377,6 +377,34 @@ pub fn runtime_filter_installed() -> bool {
     RUNTIME_FILTER_INSTALLED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+static RUNTIME_FILTER_INHERITED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Record that this process image runs under the runtime filter its
+/// predecessor installed (attach-around-exec), so installation keeps that
+/// filter instead of stacking another (`lifecycle`). Only the successor
+/// installer (`trap::adopt_successor_gates`) records it.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn inherit_runtime_filter() {
+    RUNTIME_FILTER_INHERITED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`inherit_runtime_filter`] was recorded in this process image.
+pub(crate) fn runtime_filter_inherited() -> bool {
+    RUNTIME_FILTER_INHERITED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record the inherited runtime filter as installed: from here on every
+/// guest syscall is intercepted, as after [`SeccompFilter::install`].
+pub(crate) fn keep_inherited_runtime_filter() {
+    RUNTIME_FILTER_INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 const fn stmt(code: u16, value: u32) -> libc::sock_filter {
     libc::sock_filter {
         code,

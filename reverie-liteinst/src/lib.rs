@@ -61,6 +61,7 @@ pub use backend::InitialImageStatsServer;
 pub use backend::LiteinstBackend;
 pub use backend::PreConnectExit;
 pub use backend::PreloadBootstrap;
+pub use backend::RearmPlan;
 pub use backend::STATS_COORDINATOR_ENV;
 pub use backend::TOOL_PRELOAD_ENV;
 pub use backend::pre_connect_exit;
@@ -149,6 +150,7 @@ pub use tool_host::initialize_initial_image_lifecycle;
 pub use tool_host::install_tool;
 pub use tool_host::install_tool_from_bootstrap;
 pub use tool_host::install_tool_from_bootstrap_with_runtime;
+pub use tool_host::install_tool_with_root_initializer;
 
 /// Checks that this linked root's allocator uses the runtime's selected Tool
 /// backing. Call during installation, while a dispatch allocation scope is live,

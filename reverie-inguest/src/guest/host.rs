@@ -71,6 +71,9 @@ use crate::trap::raw_syscall6;
 #[path = "host_linux.rs"]
 mod host_linux;
 
+#[path = "exec_route.rs"]
+pub(crate) mod exec_route;
+
 #[path = "native_copied.rs"]
 mod native_copied;
 #[path = "native_entry.rs"]
@@ -1841,8 +1844,7 @@ where
         {
             tool_fatal(126, &Error::from(error));
         }
-        let mut lifecycle =
-            CallbackLifecycle::new(is_new, is_new && tid.as_raw() == self.root_pid.as_raw());
+        let mut lifecycle = first_event_lifecycle(is_new, tid.as_raw() == self.root_pid.as_raw());
         if let Err(failure) = enter_tool_callbacks(tool, &mut guest, &mut lifecycle) {
             match failure {
                 EntryFailure::Tool(error) => tool_fatal(124, &error),
@@ -2248,8 +2250,7 @@ where
         {
             tool_fatal(126, &Error::from(error));
         }
-        let mut lifecycle =
-            CallbackLifecycle::new(is_new, is_new && tid.as_raw() == self.root_pid.as_raw());
+        let mut lifecycle = first_event_lifecycle(is_new, tid.as_raw() == self.root_pid.as_raw());
         if let Err(failure) = enter_tool_callbacks(tool, &mut guest, &mut lifecycle) {
             match failure {
                 EntryFailure::Tool(error) => tool_fatal(124, &error),
@@ -3009,6 +3010,17 @@ impl CallbackLifecycle {
             post_exec_pending,
         }
     }
+}
+
+/// The lifecycle callbacks a thread's first event runs: a new thread's start,
+/// and the post-exec callback of an image's root. The root of an image that a
+/// process of the run executed (`bootstrap_successor`) is the thread that
+/// called exec, whose start the Tool already saw: only its post-exec
+/// callback runs.
+fn first_event_lifecycle(is_new: bool, root: bool) -> CallbackLifecycle {
+    let root = is_new && root;
+    let successor_root = root && crate::bootstrap::bootstrap_successor().is_some();
+    CallbackLifecycle::new(is_new && !successor_root, root)
 }
 
 enum EntryFailure {
@@ -4829,6 +4841,10 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         // counter (`clock::initialize_rcb_clock`), before its first return
         // to guest code.
         crate::trap::set_paused_clock_descriptor(-1);
+        if Some(number) == crate::arch::SYS_VFORK {
+            // Its parent waits for it to exit: no exec route here.
+            exec_route::mark_copying_vfork_child();
+        }
     }
     if Some(number) == crate::arch::SYS_VFORK && result > 0 {
         let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
@@ -5500,6 +5516,23 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         self.unsupported_refusal.take()
     }
 
+    /// Offered where the launcher armed the exec route for this process
+    /// (`exec_route`), on the ordinary route only (the native owner keeps
+    /// its own exec), and never in a copying vfork's child.
+    fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
+        if self.native.is_some() {
+            return None;
+        }
+        exec_route::handoff_site()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        if self.native.is_some() {
+            return Err(Errno::ENOSYS);
+        }
+        exec_route::set_handoff(bytes)
+    }
+
     fn injected_syscalls(&self) -> Option<u64> {
         Some(self.injected_syscalls)
     }
@@ -5679,6 +5712,37 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             if let Some(refusal) = self.exec_native_priority_refusal() {
                 self.unsupported_refusal = Some(refusal);
                 return Err(Errno::EOPNOTSUPP);
+            }
+            if !self.runtime.exec_watch_armed() && exec_route::open() {
+                // Attach-around-exec: the launcher holds this thread through
+                // the exec and prepares the new image (`exec_route`). A
+                // successful exec does not return; a failed one returns the
+                // genuine kernel errno, untagged.
+                let reserved = self.runtime.reserved_signal_mask();
+                let guest_mask = self.resume_signal_mask().unwrap_or_else(|| {
+                    // Without the delivery gate the handler runs under the
+                    // guest's own mask, with SIGSYS added by the kernel.
+                    let mut current = 0_u64;
+                    // SAFETY: a query of this thread's mask.
+                    let _ = unsafe {
+                        crate::signal::raw_sigprocmask(libc::SIG_BLOCK, None, Some(&mut current))
+                    };
+                    current
+                }) & !reserved
+                    & !(1_u64 << (libc::SIGSYS - 1));
+                // SAFETY: inside this thread's SIGSYS handler, after every
+                // admission check above.
+                return match unsafe { exec_route::forward(number, raw_args, guest_mask) } {
+                    exec_route::ExecRouteFailure::Kernel(errno) => Err(errno),
+                    exec_route::ExecRouteFailure::Refused(reason) => {
+                        self.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
+                            reverie::UnsupportedOperation::Exec,
+                            Errno::EOPNOTSUPP,
+                            reason,
+                        ));
+                        Err(Errno::EOPNOTSUPP)
+                    }
+                };
             }
             if !self.runtime.exec_watch_armed() {
                 // A typed refusal, so the Tool can tell this from an exec

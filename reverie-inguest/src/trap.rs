@@ -2256,6 +2256,35 @@ pub(crate) unsafe fn adopt_authenticated_initial_gate() -> io::Result<()> {
     unsafe { fixed_gates::adopt_authenticated_initial_page() }
 }
 
+/// Adopt the gate page a launcher mapped into this successor image
+/// (attach-around-exec) and the lineage filter the image inherited: verify
+/// and publish the page, then check that the image runs under the filters
+/// its predecessor recorded (`seccomp_filters`), and keep the runtime's
+/// filter instead of stacking another.
+///
+/// # Safety
+/// The installing thread, first in installation, while the exec window's
+/// handler is the `SIGSYS` action.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) unsafe fn adopt_successor_gates(seccomp_filters: u32) -> io::Result<()> {
+    unsafe { fixed_gates::adopt_successor_page()? };
+    // SAFETY: raw reads through the now published gate.
+    let count = unsafe { crate::guest::sigalrm::seccomp_filter_count() };
+    if count != Some(u64::from(seccomp_filters)) {
+        return Err(io::Error::other(format!(
+            "this successor image runs under {count:?} seccomp filters, not the {seccomp_filters} \
+             its predecessor recorded, so the runtime cannot tell its own filter from another"
+        )));
+    }
+    crate::seccomp::inherit_runtime_filter();
+    Ok(())
+}
+
 /// Adopt the same fixed gate before mapped ToolRegion publication.
 ///
 /// # Safety

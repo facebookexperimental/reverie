@@ -532,7 +532,11 @@ enum GateError {
     Entry,
     SyscallOffset,
     ReturnBytes,
-    #[cfg(feature = "exec-private-init")]
+    // Adoption of a mapped page: the InitialImage's, or a successor image's.
+    #[cfg(any(
+        feature = "exec-private-init",
+        all(feature = "coordinator-rpc", feature = "rcb-clock")
+    ))]
     MappedBytes,
 }
 impl GateError {
@@ -542,7 +546,10 @@ impl GateError {
             Self::Entry => "fixed gate entry lacks ENDBR64",
             Self::SyscallOffset => "fixed gate syscall has an invalid offset",
             Self::ReturnBytes => "fixed gate return/restorer has invalid bytes",
-            #[cfg(feature = "exec-private-init")]
+            #[cfg(any(
+                feature = "exec-private-init",
+                all(feature = "coordinator-rpc", feature = "rcb-clock")
+            ))]
             Self::MappedBytes => "adopted fixed gate bytes differ",
         }
     }
@@ -628,7 +635,10 @@ fn template() -> io::Result<&'static [u8]> {
 // SAFETY: caller retains readable immutable actual gate backing at the exact
 // compiled address for this whole comparison. Bytes alone do not prove RX,
 // ownership, filter authority or permission to publish a gate.
-#[cfg(feature = "exec-private-init")]
+#[cfg(any(
+    feature = "exec-private-init",
+    all(feature = "coordinator-rpc", feature = "rcb-clock")
+))]
 unsafe fn verify_initial_bytes_scalar(bytes: &[u8]) -> Result<(), GateError> {
     let mut offset = 0_usize;
     while offset < FIXED_GATE_BYTES as usize {
@@ -762,9 +772,33 @@ pub(super) unsafe fn adopt_authenticated_initial_page() -> io::Result<()> {
     Ok(())
 }
 
+/// A successor image (attach-around-exec): before the image's first
+/// instruction its launcher mapped, at the fixed address, the gate page of the
+/// process that executed it, and the lineage filter the image inherited admits
+/// only that page's gates. Verify the mapping (private RX, this runtime's own
+/// template byte for byte) and publish it. Until then this runtime's calls
+/// trap, and the exec window's handler on that page forwards them.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(super) unsafe fn adopt_successor_page() -> io::Result<()> {
+    if published()
+        || PREPARING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+    {
+        return Err(io::Error::other("fixed gate adoption is not a fresh image"));
+    }
+    let _preparing = Preparing;
+    unsafe { verify_initial_page()? };
+    reverie_inguest_fixed_gates_published.store(1, Ordering::Release);
+    Ok(())
+}
+
 // Physical mechanism only. The controlled bootstrap owns this mapping and
 // filter before admission; checking it does not publish either runtime owner.
-#[cfg(feature = "exec-private-init")]
+#[cfg(any(
+    feature = "exec-private-init",
+    all(feature = "coordinator-rpc", feature = "rcb-clock")
+))]
 pub(super) unsafe fn verify_initial_page() -> io::Result<()> {
     let rx = unsafe {
         crate::guest::support::scan_own_maps(|line| {
@@ -1171,7 +1205,7 @@ reverie_inguest_fixed_gate_core_alternate:
             }
             // A handler for SIGKILL is Linux's own refusal (EINVAL), forwarded.
             let handler = KernelSigaction {
-                handler: window_test_handler as usize as u64,
+                handler: window_test_handler as *const () as u64,
                 ..Default::default()
             };
             if libc::syscall(
@@ -1201,7 +1235,7 @@ reverie_inguest_fixed_gate_core_alternate:
 
     fn window_installs_a_handler() {
         let handler = KernelSigaction {
-            handler: window_test_handler as usize as u64,
+            handler: window_test_handler as *const () as u64,
             ..Default::default()
         };
         unsafe {

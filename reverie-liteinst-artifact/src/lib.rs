@@ -2031,8 +2031,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/tool_install.rs",
-        38323,
-        "4f7331c0c6615ebcc4ce0fe9b18442505b66106a27f69019322eab77bd9506ff",
+        39021,
+        "fb30bd7b1aeb1fc1afb3943b1d2e424860ed1947ecbdc3e3eca512d1d13792ec",
     ),
     (
         "reverie-inguest/src/signal.rs",
@@ -2172,7 +2172,7 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
         95051,
-        "2ca23c5c264e1c90be0026f9b219209d7304e13b4cf502bd8f058ba9176320e4",
+        "16beb12b5dd730c77e7689a0c68cb7b5903243f2dd3495afc6453567577336b9",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
@@ -2231,8 +2231,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst/src/lib.rs",
-        40911,
-        "e1c1997e7408bdf2cc29c9fe6a932f1ce6853a8a217a2b90fd8db480d17767ef",
+        40994,
+        "6c37de405b0e3458be200603ea7f0ea2243150c89c1534ef09bec44baaeacd6d",
     ),
     (
         "reverie-liteinst-preload/Cargo.toml",
@@ -2291,8 +2291,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/guest/host.rs",
-        455056,
-        "f27d12aad99dbd3aeb45e855bc547c33e85acc975cf686347664e1add3fa1e20",
+        458174,
+        "a926555df31ddc31ebc3cfe48611308d805f5a52f93abcb9a7f618d7153d78d7",
     ),
     (
         "reverie-inguest/src/guest/host_linux.rs",
@@ -2301,8 +2301,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst/src/tool_host.rs",
-        85994,
-        "673f7fd5e6b5ea0b879b6da144e75c02c568ee438fdf80ef6d1bf0619cc2a05a",
+        87638,
+        "f88929480671470141e2cd57043ec44d8eab951f6302faa173e66285b9f53329",
     ),
     (
         "reverie/Cargo.toml",
@@ -2356,8 +2356,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-inguest/src/lifecycle.rs",
-        10589,
-        "aca81cb3a1067d6f1ac4b4717f18c4637a8850470086c7e1c23b225959fc708b",
+        11006,
+        "a0c4ca28b9d2f2ba76cdbefecbc27c9fe6a034b268c307713db6fb692f07657c",
     ),
     (
         "reverie-inguest/src/guest/pidfd_self.rs",
@@ -2446,8 +2446,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
 // source premise. The ordinary Standalone cohort and Location roles stay frozen.
 const CONTENT_FIXED_GATE: (&str, u64, &str) = (
     "reverie-inguest/src/trap/fixed_gates.rs",
-    66289,
-    "8bee175252045565fceb7dc29f728eca5f0a9c176630c990b467241df71f6505",
+    67684,
+    "bee9e86b14c5e52d075d4a0c9e7a89fc496e2e7ba8bb452c98ea30dc93c09158",
 );
 fn content_catalog_matches(relative: &str, size: u64, digest: &str) -> Result<()> {
     require(
@@ -45213,6 +45213,36 @@ mod tests {
             164925,
             "6b58757b562934f730db7ceac1d69afd342227bb9449b0708015f52f7be4dc8d",
         ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            87638,
+            "f88929480671470141e2cd57043ec44d8eab951f6302faa173e66285b9f53329",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            458174,
+            "a926555df31ddc31ebc3cfe48611308d805f5a52f93abcb9a7f618d7153d78d7",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            39021,
+            "fb30bd7b1aeb1fc1afb3943b1d2e424860ed1947ecbdc3e3eca512d1d13792ec",
+        ),
+        (
+            "reverie-inguest/src/lifecycle.rs",
+            11006,
+            "a0c4ca28b9d2f2ba76cdbefecbc27c9fe6a034b268c307713db6fb692f07657c",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40994,
+            "6c37de405b0e3458be200603ea7f0ea2243150c89c1534ef09bec44baaeacd6d",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "16beb12b5dd730c77e7689a0c68cb7b5903243f2dd3495afc6453567577336b9",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45398,6 +45428,10 @@ mod tests {
         (
             192,
             "8990012d6c1b4803f63c3ddf006eda45c165c0830c6c36caeffd9cef94bc6632",
+        ),
+        (
+            198,
+            "c6bc75252739f0c8243e0bcd9266aa41628d5fb2b743d33e09d5677a35bdb47f",
         ),
     ];
 
@@ -47988,6 +48022,36 @@ mod tests {
                 "reverie-inguest/src/launcher/mod.rs",
                 162562,
                 "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                85994,
+                "673f7fd5e6b5ea0b879b6da144e75c02c568ee438fdf80ef6d1bf0619cc2a05a",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                455056,
+                "f27d12aad99dbd3aeb45e855bc547c33e85acc975cf686347664e1add3fa1e20",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                38323,
+                "4f7331c0c6615ebcc4ce0fe9b18442505b66106a27f69019322eab77bd9506ff",
+            ),
+            (
+                "reverie-inguest/src/lifecycle.rs",
+                10589,
+                "aca81cb3a1067d6f1ac4b4717f18c4637a8850470086c7e1c23b225959fc708b",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                40911,
+                "e1c1997e7408bdf2cc29c9fe6a932f1ce6853a8a217a2b90fd8db480d17767ef",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                95051,
+                "2ca23c5c264e1c90be0026f9b219209d7304e13b4cf502bd8f058ba9176320e4",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.

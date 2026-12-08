@@ -301,6 +301,15 @@ where
     // Everything installation allocates lives in the runtime's private Tool
     // heap, never in the guest's own malloc heap; see LiteInst's installer.
     let _private_allocations = crate::guest::alloc::enter_dispatch();
+    // A successor image (attach-around-exec) adopts, first, the gate page its
+    // launcher mapped and the filter it inherited: until then its own calls
+    // trap, and the exec window's handler forwards them.
+    #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+    if let Some(record) = crate::bootstrap::bootstrap_successor() {
+        // SAFETY: the installing thread, first in installation, under the
+        // exec window's handler.
+        unsafe { crate::trap::adopt_successor_gates(record.seccomp_filters)? };
+    }
     // Until the runtime's own SIGSYS handler comes with its filter, a seccomp
     // SIGSYS can come only from a filter the process inherited, trapping a
     // syscall this installation makes; the reporter names it and ends the
@@ -328,6 +337,9 @@ where
     // concrete Tool before selecting subscriptions, constructing it or
     // publishing its runtime; Config flags cannot substitute for its role.
     fixed_install.reported(T::facility_admission(rpc.config()).map_err(io::Error::other))?;
+    // The exec route, where the launcher armed it (or the successor record
+    // names it).
+    crate::guest::host::exec_route::arm(coordinator);
     fixed_install.reported(crate::guest::protect::reserve_coordinator_fd(rpc.raw_fd()))?;
     let stats = if let Some(stats_coordinator) = crate::bootstrap::bootstrap_stats_coordinator() {
         fixed_install.reported(crate::stats::initialize_guest_stats(stats_coordinator))?
