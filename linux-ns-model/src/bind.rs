@@ -65,9 +65,12 @@ use crate::types::IdKind;
 use crate::types::MountId;
 
 pub(crate) struct CopySpec {
-    parent: MountId,
-    visible: Vec<u8>,
-    kind: ReceiverKind,
+    pub(crate) parent: MountId,
+    pub(crate) visible: Vec<u8>,
+    pub(crate) kind: ReceiverKind,
+    /// The copy's mount point below the receiver's root (differs
+    /// from the primary's when the receiver's root differs).
+    pub(crate) rel: Vec<u8>,
 }
 
 /// Mountflag bits userspace may not pass: bit 31 (the
@@ -78,13 +81,57 @@ pub(crate) struct CopySpec {
 const MS_REJECTED_HIGH_BITS: u64 = !0x7FFF_FFFF;
 
 pub(crate) struct BindPlan {
-    parent: MountId,
-    rel: Vec<u8>,
-    target_visible: Vec<u8>,
-    source_mount: MountId,
-    copies: Vec<CopySpec>,
-    parent_shared: bool,
-    new_group_needed: bool,
+    pub(crate) parent: MountId,
+    pub(crate) rel: Vec<u8>,
+    pub(crate) target_visible: Vec<u8>,
+    pub(crate) source_mount: MountId,
+    pub(crate) copies: Vec<CopySpec>,
+    pub(crate) parent_shared: bool,
+    pub(crate) new_group_needed: bool,
+    pub(crate) recursive: bool,
+}
+
+/// The receivers of a mount event at (`parent`, `rel`), each with
+/// the copy's mount point below the receiver: a receiver gets a
+/// copy only when its root covers the mount point
+/// (`propagate_one`: "skip if mountpoint isn't covered by it").
+pub(crate) fn receivers_at(model: &Model, parent: MountId, rel: &[u8]) -> Vec<CopySpec> {
+    let pm = &model.mounts[&parent];
+    let point = join_path(&pm.kernel_root, rel);
+    model
+        .propagation_receivers(parent)
+        .into_iter()
+        .filter_map(|(recv, kind)| {
+            let rm = &model.mounts[&recv];
+            let rel_in = crate::model::relative_below(&rm.kernel_root, &point)?;
+            let visible = join_path(&model.visible_path(recv)?, &rel_in);
+            Some(CopySpec {
+                parent: recv,
+                visible,
+                kind,
+                rel: rel_in,
+            })
+        })
+        .collect()
+}
+
+/// Whether `mount` has a submount locked to it (`MNT_LOCKED`) at or
+/// below `below` (a path under its root): binding that location
+/// without its submounts would reveal what they cover
+/// (`has_locked_children`).
+pub(crate) fn has_locked_children(model: &Model, mount: MountId, below: &[u8]) -> bool {
+    model.children(mount).into_iter().any(|c| {
+        let cm = &model.mounts[&c];
+        cm.locks.to_parent && path_at_or_below(&cm.mountpoint_in_parent, below)
+    })
+}
+
+/// Whether relative path `p` is `base` or below it (`base` empty
+/// means the mount root, which contains everything).
+pub(crate) fn path_at_or_below(p: &[u8], base: &[u8]) -> bool {
+    base.is_empty()
+        || p == base
+        || (p.len() > base.len() && p.starts_with(base) && p[base.len()] == b'/')
 }
 
 fn refuse(errno: crate::Errno, reason: RefuseReason) -> Result<Plan, Refusal> {
@@ -114,20 +161,11 @@ pub(crate) fn plan_bind(
         return Ok(refuse(errno::EINVAL, RefuseReason::InvalidFlags));
     }
     if req.flags & MS_REMOUNT != 0 {
-        let same_object = facts[0].kernel_mount_id == facts[1].kernel_mount_id
-            && facts[0].below_mount_root == facts[1].below_mount_root;
-        return Ok(if same_object {
-            refuse(errno::EPERM, RefuseReason::Unsupported("remount-bind"))
-        } else {
-            refuse(errno::EINVAL, RefuseReason::InvalidFlags)
-        });
+        // Routed to the bind-remount rules before this point; a
+        // direct call is a model bug, not a guest outcome.
+        return Err(divergence("bind admission given a remount".into()));
     }
-    if req.flags & MS_REC != 0 {
-        return Ok(refuse(
-            errno::EPERM,
-            RefuseReason::Unsupported("recursive-bind"),
-        ));
-    }
+    let recursive = req.flags & MS_REC != 0;
     if !caller.cap_sys_admin_in_owner {
         return Ok(refuse(errno::EPERM, RefuseReason::NotCapable));
     }
@@ -152,6 +190,27 @@ pub(crate) fn plan_bind(
     if src_mount.propagation == Propagation::Unbindable {
         return Ok(refuse(errno::EINVAL, RefuseReason::UnbindableSource));
     }
+    if !recursive && has_locked_children(model, src_mount.id, &src_fact.below_mount_root) {
+        return Ok(refuse(errno::EINVAL, RefuseReason::LockedChildren));
+    }
+    if recursive {
+        // copy_tree: an unbindable submount is skipped, unless it is
+        // also locked to its parent (skipping it would reveal what
+        // it covers): EPERM.
+        let locked_unbindable = crate::propagation::subtree_preorder(model, src_mount.id)
+            .into_iter()
+            .skip(1)
+            .any(|id| {
+                let m = &model.mounts[&id];
+                m.propagation == Propagation::Unbindable
+                    && m.locks.to_parent
+                    && (m.parent != src_mount.id
+                        || path_at_or_below(&m.mountpoint_in_parent, &src_fact.below_mount_root))
+            });
+        if locked_unbindable {
+            return Ok(refuse(errno::EPERM, RefuseReason::LockedMount));
+        }
+    }
     if !src_fact.file_type.bind_compatible(tgt_fact.file_type) {
         return Ok(refuse(errno::ENOTDIR, RefuseReason::TypeMismatch));
     }
@@ -163,21 +222,7 @@ pub(crate) fn plan_bind(
             .ok_or_else(|| divergence("target mount has no visible path".into()))?,
         &rel,
     );
-    let copies: Vec<CopySpec> = model
-        .propagation_receivers(parent)
-        .into_iter()
-        .map(|(recv, kind)| {
-            let visible = join_path(
-                &model.visible_path(recv).expect("receivers are visible"),
-                &rel,
-            );
-            CopySpec {
-                parent: recv,
-                visible,
-                kind,
-            }
-        })
-        .collect();
+    let copies: Vec<CopySpec> = receivers_at(model, parent, &rel);
     let parent_shared = tgt_mount.propagation.peer_group().is_some();
     Ok(Ok(Plan::Bind(BindPlan {
         parent,
@@ -187,6 +232,7 @@ pub(crate) fn plan_bind(
         new_group_needed: parent_shared && src_mount.propagation.peer_group().is_none(),
         parent_shared,
         copies,
+        recursive,
     })))
 }
 
@@ -198,7 +244,7 @@ pub(crate) fn plan_bind(
 /// even when no copy is propagated) and keeps the source's
 /// master, while a copy under a slave receiver becomes a slave
 /// of that peer group.
-fn effective_propagation(
+pub(crate) fn effective_propagation(
     source: Propagation,
     parent_shared: bool,
     receiver: Option<ReceiverKind>,
@@ -230,8 +276,18 @@ pub(crate) fn commit_bind(
     ids: &mut dyn IdSource,
     clock: &mut dyn Clock,
 ) -> Result<Committed, Divergence> {
+    if plan.recursive {
+        return Err(divergence(
+            "a recursive bind is committed from a table observation (Observed::Table)".into(),
+        ));
+    }
     let created = match observed {
         Observed::Bind { created } => created,
+        Observed::Table { .. } => {
+            return Err(divergence(
+                "table observation routed to the legacy bind commit".into(),
+            ));
+        }
         Observed::Failed(e) => {
             return Err(divergence(format!(
                 "bind failed with {e} but admission predicted success"
@@ -249,6 +305,11 @@ pub(crate) fn commit_bind(
     expected.push((plan.target_visible.clone(), plan.parent, None));
     for copy in &plan.copies {
         expected.push((copy.visible.clone(), copy.parent, Some(copy.kind)));
+        if copy.rel != plan.rel {
+            return Err(divergence(
+                "a propagation copy under a receiver with a different root is committed from a table observation".into(),
+            ));
+        }
     }
     if created.len() != expected.len() {
         return Err(divergence(format!(
@@ -290,7 +351,7 @@ pub(crate) fn commit_bind(
         let Some(idx) = expected
             .iter()
             .position(|(v, parent, _)| {
-                v == visible && model.mounts[parent].kernel_id == obs.parent_kernel_mount_id
+                v == visible && model.mounts[parent].kernel_id == Some(obs.parent_kernel_mount_id)
             })
             .filter(|idx| matched.iter().all(|m| *m != Some(*idx)))
         else {
@@ -319,17 +380,25 @@ pub(crate) fn commit_bind(
         let id = MountId(ids.next_id(IdKind::Mount));
         let seq = model.next_seq;
         model.next_seq += 1;
+        let presented_root = crate::transition::rebase(&root, &src.kernel_root, &src.root)
+            .unwrap_or_else(|| root.clone());
         model.mounts.insert(
             id,
             Mount {
                 id,
-                kernel_id: obs.kernel_mount_id,
+                kernel_id: Some(obs.kernel_mount_id),
                 ns: model.mounts[parent].ns,
                 parent: *parent,
                 mountpoint_in_parent: plan.rel.clone(),
-                root: root.clone(),
+                root: presented_root,
+                kernel_root: root.clone(),
                 sb: src.sb,
                 mount_options: src.mount_options.clone(),
+                attrs: src.attrs,
+                locks: crate::mount::MountLocks {
+                    to_parent: false,
+                    ..src.locks
+                },
                 propagation: effective_propagation(
                     src.propagation,
                     plan.parent_shared,
@@ -344,9 +413,5 @@ pub(crate) fn commit_bind(
         model.by_kernel.insert(obs.kernel_mount_id, id);
         created_ids.push(id);
     }
-    Ok(Committed {
-        guest: Ok(()),
-        created: created_ids,
-        removed: Vec::new(),
-    })
+    Ok(Committed::simple(Ok(()), created_ids, Vec::new()))
 }

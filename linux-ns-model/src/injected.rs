@@ -108,6 +108,24 @@ pub trait Presentation {
     /// the injection contract so filesystem-creating mounts added
     /// later present through the same seam.
     fn memory_size(&self) -> u64;
+
+    /// The presented facts of a filesystem instance a guest mount
+    /// creates: `fs_type` and `source` as the guest passed them, and
+    /// the mount data the kernel receives (for tmpfs, the effective
+    /// options with machine-derived limits made explicit; for other
+    /// types, the guest's data). `None` refuses the mount by name
+    /// (the consumer does not present this filesystem type). The
+    /// default presents nothing, so every filesystem-creating mount
+    /// is refused until a consumer opts in.
+    fn new_filesystem_facts(
+        &self,
+        fs_type: &[u8],
+        source: &[u8],
+        data: Option<&[u8]>,
+    ) -> Option<FsFacts> {
+        let _ = (fs_type, source, data);
+        None
+    }
 }
 
 /// Whether operand identification follows a final-component

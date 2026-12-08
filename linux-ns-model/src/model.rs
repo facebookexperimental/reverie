@@ -16,11 +16,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::Errno;
 use crate::injected::FsFacts;
 use crate::injected::IdSource;
 use crate::injected::Presentation;
 use crate::injected::StatfsView;
 use crate::mount::Mount;
+use crate::mount::MountLocks;
 use crate::mount::MountState;
 use crate::mount::Propagation;
 use crate::mount::Superblock;
@@ -29,6 +31,7 @@ use crate::request::CallerContext;
 use crate::request::Decision;
 use crate::request::Divergence;
 use crate::request::IdentifiedPath;
+use crate::request::KernelMount;
 use crate::request::PathInNs;
 use crate::request::Pending;
 use crate::request::Request;
@@ -76,6 +79,15 @@ pub struct Namespace {
     pub owner_user_ns: Option<NsId>,
     /// For a mount namespace, its root mount once seeded.
     pub root_mount: Option<MountId>,
+    /// Whether the root mount is attached to a parent outside the
+    /// model's table (a container's root sits on the namespace's
+    /// hidden first mount); `pivot_root(2)` requires the caller's
+    /// root to be attached (`EINVAL` otherwise). Seeded from a
+    /// kernel table: true when the root row's parent is not in the
+    /// table.
+    pub root_attached: bool,
+    /// The kernel ID of that hidden parent, when known.
+    pub root_parent_kernel_id: Option<u64>,
 }
 
 /// One mount of a namespace being seeded. The consumer reads its
@@ -106,6 +118,34 @@ pub struct SeedMount {
     pub superblock: u64,
     /// Identity facts of the superblock.
     pub fs: FsFacts,
+    /// Creation time to record for the mount point.
+    pub created: Timespec,
+    /// Locks a more privileged namespace placed on the mount.
+    pub locks: MountLocks,
+    /// The user namespace owning the superblock (`None`: owned
+    /// outside the model's tree). Mounts sharing a superblock label
+    /// must agree.
+    pub sb_owner: Option<NsId>,
+}
+
+/// What the consumer supplies for one row of a kernel table being
+/// seeded ([`Model::seed_from_kernel`]): presentation and policy
+/// facts the kernel table does not carry.
+#[derive(Clone, Debug)]
+pub struct KernelSeed {
+    /// Presented identity facts of the row's superblock (rows with
+    /// the same `superblock` label must get equal facts).
+    pub fs: FsFacts,
+    /// The presented root (`mountinfo` field 4); `None` shows the
+    /// kernel's root. Bind mounts made later from this mount are
+    /// presented relative to it.
+    pub root: Option<Vec<u8>>,
+    /// Locks a more privileged namespace placed on the mount (the
+    /// kernel table does not report them).
+    pub locks: MountLocks,
+    /// The user namespace owning the superblock (`None`: owned
+    /// outside the model's tree).
+    pub sb_owner: Option<NsId>,
     /// Creation time to record for the mount point.
     pub created: Timespec,
 }
@@ -164,6 +204,28 @@ pub(crate) fn join_path(base: &[u8], below: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The path of `child` below `parent` (both absolute visible
+/// paths): `` when equal, the remainder without its leading slash
+/// when `child` is below `parent`, `None` otherwise.
+pub(crate) fn relative_below(parent: &[u8], child: &[u8]) -> Option<Vec<u8>> {
+    if parent == child {
+        return Some(Vec::new());
+    }
+    if parent == b"/" {
+        return child.strip_prefix(b"/").map(<[u8]>::to_vec);
+    }
+    let rest = child.strip_prefix(parent)?;
+    rest.strip_prefix(b"/").map(<[u8]>::to_vec)
+}
+
+/// Kernel-side facts kept alongside a seed row read from a kernel
+/// table.
+pub(crate) struct KernelExtra {
+    pub(crate) kernel_root: Vec<u8>,
+    pub(crate) kernel_fs_type: Vec<u8>,
+    pub(crate) attrs: u64,
+}
+
 impl Model {
     /// An empty model, with no namespaces.
     pub fn new() -> Self {
@@ -188,6 +250,8 @@ impl Model {
                 parent,
                 owner_user_ns,
                 root_mount: None,
+                root_attached: false,
+                root_parent_kernel_id: None,
             },
         );
         id
@@ -212,6 +276,20 @@ impl Model {
     /// model has seen it.
     pub fn mount_by_kernel(&self, kernel_mount_id: u64) -> Option<MountId> {
         self.by_kernel.get(&kernel_mount_id).copied()
+    }
+
+    /// The presented mount ID for an object the kernel reports on
+    /// the mount with this unique ID (`statx` `STATX_MNT_ID` /
+    /// `STATX_MNT_ID_UNIQUE` presentation): the model mount's ID.
+    /// `None` when the kernel ID is not (yet) bound; the consumer
+    /// then reads the namespace's table into [`Model::sync_table`].
+    pub fn mount_id_of(&self, kernel_mount_id: u64) -> Option<MountId> {
+        self.mount_by_kernel(kernel_mount_id)
+    }
+
+    /// The root mount of a mount namespace, once seeded.
+    pub fn namespace_root(&self, ns: NsId) -> Option<MountId> {
+        self.namespaces.get(&ns).and_then(|n| n.root_mount)
     }
 
     /// All mounts of a namespace (visible and detached), in
@@ -267,6 +345,96 @@ impl Model {
         &mut self,
         ns: NsId,
         seeds: &[SeedMount],
+        ids: &mut dyn IdSource,
+    ) -> Result<(), SeedError> {
+        self.seed_impl(ns, seeds, None, (false, None), ids)
+    }
+
+    /// Seed a mount namespace from one `listmount(2)`+`statmount(2)`
+    /// reading of the kernel ([`KernelMount`] rows); `seed_of`
+    /// supplies, per row, what the kernel does not report (presented
+    /// filesystem facts and root, locks, superblock owner, creation
+    /// time). The root is the one row whose parent is itself or not
+    /// in the table; mount points must nest (each row's mount point
+    /// at or below its parent's). Kernel peer-group numbers and
+    /// superblock labels become equality labels. Per-mount options
+    /// are rendered from `attributes` as the kernel renders them.
+    pub fn seed_from_kernel(
+        &mut self,
+        ns: NsId,
+        table: &[KernelMount],
+        seed_of: &mut dyn FnMut(&KernelMount) -> KernelSeed,
+        ids: &mut dyn IdSource,
+    ) -> Result<(), SeedError> {
+        let in_table = |id: u64| table.iter().any(|k| k.mount_id == id);
+        let roots: Vec<&KernelMount> = table
+            .iter()
+            .filter(|k| k.parent_id == k.mount_id || !in_table(k.parent_id))
+            .collect();
+        if roots.len() != 1 {
+            return Err(seed_err(format!(
+                "kernel table has {} root rows, expected exactly one",
+                roots.len()
+            )));
+        }
+        let root_row = roots[0];
+        let attached = root_row.parent_id != root_row.mount_id;
+        let mut seeds: Vec<SeedMount> = Vec::with_capacity(table.len());
+        let mut extra: Vec<KernelExtra> = Vec::with_capacity(table.len());
+        for row in table {
+            let info = seed_of(row);
+            let is_root = core::ptr::eq(row, root_row);
+            let (parent, at) = if is_root {
+                (None, Vec::new())
+            } else {
+                let prow = table
+                    .iter()
+                    .find(|k| k.mount_id == row.parent_id)
+                    .expect("non-root rows have an in-table parent");
+                let rel = relative_below(&prow.mount_point, &row.mount_point).ok_or_else(|| {
+                    seed_err(format!(
+                        "mount point {} is not below its parent's {}",
+                        String::from_utf8_lossy(&row.mount_point),
+                        String::from_utf8_lossy(&prow.mount_point)
+                    ))
+                })?;
+                (Some(row.parent_id), rel)
+            };
+            let propagation = crate::kernel::propagation_of(row);
+            seeds.push(SeedMount {
+                kernel_mount_id: row.mount_id,
+                parent_kernel_mount_id: parent,
+                mountpoint_in_parent: at,
+                root: info.root.clone().unwrap_or_else(|| row.root.clone()),
+                mount_options: crate::attrs::render_mount_options(row.attributes),
+                propagation,
+                superblock: row.superblock,
+                fs: info.fs,
+                created: info.created,
+                locks: info.locks,
+                sb_owner: info.sb_owner,
+            });
+            extra.push(KernelExtra {
+                kernel_root: row.root.clone(),
+                kernel_fs_type: row.fs_type.clone(),
+                attrs: row.attributes & crate::request::MOUNT_ATTR_MODELED,
+            });
+        }
+        self.seed_impl(
+            ns,
+            &seeds,
+            Some(&extra),
+            (attached, attached.then_some(root_row.parent_id)),
+            ids,
+        )
+    }
+
+    fn seed_impl(
+        &mut self,
+        ns: NsId,
+        seeds: &[SeedMount],
+        extra: Option<&[KernelExtra]>,
+        attached: (bool, Option<u64>),
         ids: &mut dyn IdSource,
     ) -> Result<(), SeedError> {
         let node = self
@@ -339,7 +507,7 @@ impl Model {
         let mut id_of: BTreeMap<u64, MountId> = BTreeMap::new();
         let mut sb_of: BTreeMap<u64, SbId> = BTreeMap::new();
         let mut group_of: BTreeMap<u64, u64> = BTreeMap::new();
-        for seed in seeds {
+        for (i, seed) in seeds.iter().enumerate() {
             id_of.insert(seed.kernel_mount_id, MountId(ids.next_id(IdKind::Mount)));
             if let alloc::collections::btree_map::Entry::Vacant(slot) = sb_of.entry(seed.superblock)
             {
@@ -356,6 +524,9 @@ impl Model {
                         dev_minor,
                         fsid,
                         facts: seed.fs.clone(),
+                        owner_user_ns: seed.sb_owner,
+                        kernel_fs_type: extra.map(|e| e[i].kernel_fs_type.clone()),
+                        created_with: None,
                     },
                 );
             }
@@ -382,7 +553,7 @@ impl Model {
             };
         // Second pass: link the table.
         let mut roots: Vec<MountId> = Vec::new();
-        for seed in seeds {
+        for (i, seed) in seeds.iter().enumerate() {
             let id = id_of[&seed.kernel_mount_id];
             let parent = match seed.parent_kernel_mount_id {
                 None => {
@@ -402,13 +573,20 @@ impl Model {
                 id,
                 Mount {
                     id,
-                    kernel_id: seed.kernel_mount_id,
+                    kernel_id: Some(seed.kernel_mount_id),
                     ns,
                     parent,
                     mountpoint_in_parent: seed.mountpoint_in_parent.clone(),
                     root: seed.root.clone(),
+                    kernel_root: extra
+                        .map(|e| e[i].kernel_root.clone())
+                        .unwrap_or_else(|| seed.root.clone()),
                     sb: sb_of[&seed.superblock],
                     mount_options: seed.mount_options.clone(),
+                    attrs: extra
+                        .map(|e| e[i].attrs)
+                        .unwrap_or_else(|| crate::attrs::parse_mount_options(&seed.mount_options)),
+                    locks: seed.locks,
                     propagation: remap(seed.propagation, &mut group_of, ids),
                     state: MountState::Visible,
                     created: seed.created,
@@ -423,7 +601,10 @@ impl Model {
                 roots.len()
             )));
         }
-        self.namespaces.get_mut(&ns).expect("checked").root_mount = Some(roots[0]);
+        let node = self.namespaces.get_mut(&ns).expect("checked");
+        node.root_mount = Some(roots[0]);
+        node.root_attached = attached.0;
+        node.root_parent_kernel_id = attached.1;
         Ok(())
     }
 
@@ -561,14 +742,82 @@ impl Model {
         request: &Request,
         facts: &[IdentifiedPath],
     ) -> Result<Decision<'_>, Divergence> {
-        let planned = match request {
-            Request::Bind(req) => crate::bind::plan_bind(self, caller, req, facts),
-            Request::Umount(req) => crate::umount::plan_umount(self, caller, req, facts),
-        }?;
+        let lookups: Vec<Result<IdentifiedPath, Errno>> = facts.iter().cloned().map(Ok).collect();
+        self.admit_lookups(caller, request, &lookups)
+    }
+
+    /// Decide a request whose operand lookups may have failed:
+    /// `lookups` has one entry per [`Request::operands`] entry, in
+    /// that order, holding the identified path or the lookup's
+    /// errno. The model returns a failed lookup's errno exactly
+    /// where Linux's order of checks reaches that lookup (for
+    /// example a bind with an invalid flag fails `EINVAL` before its
+    /// source is looked up, but after its target is), as a refusal
+    /// with [`crate::RefuseReason::PathLookup`].
+    pub fn admit_lookups(
+        &mut self,
+        caller: &CallerContext,
+        request: &Request,
+        lookups: &[Result<IdentifiedPath, Errno>],
+    ) -> Result<Decision<'_>, Divergence> {
+        let planned = crate::transition::plan(self, caller, request, lookups)?;
         Ok(match planned {
             Ok(plan) => Decision::Admit(Pending { model: self, plan }),
             Err(refusal) => Decision::Refuse(refusal),
         })
+    }
+
+    /// Check the model's table for `ns` against a fresh kernel
+    /// reading of it, outside any transition, and bind kernel IDs
+    /// to model mounts that have none yet (copies the model made in
+    /// a namespace whose table was not read back at the time). A
+    /// mismatch is a [`Divergence`] and changes nothing. Returns
+    /// the newly bound mounts. Consumers call it when a fact names
+    /// a kernel ID the model does not know, and test builds may
+    /// call it after every commit as an online check.
+    pub fn sync_table(
+        &mut self,
+        ns: NsId,
+        mounts: &[KernelMount],
+    ) -> Result<Vec<MountId>, Divergence> {
+        let bindings = crate::kernel::verify_table(self, ns, mounts)?;
+        let mut bound = Vec::new();
+        for (mid, kid) in bindings {
+            self.bind_kernel(mid, kid);
+            bound.push(mid);
+        }
+        crate::kernel::note_root_parent(self, ns, mounts);
+        Ok(bound)
+    }
+
+    /// Bind a kernel ID to a model mount that has none.
+    pub(crate) fn bind_kernel(&mut self, mount: MountId, kernel_id: u64) {
+        let m = self.mounts.get_mut(&mount).expect("bound mount exists");
+        debug_assert!(m.kernel_id.is_none());
+        m.kernel_id = Some(kernel_id);
+        self.by_kernel.insert(kernel_id, mount);
+    }
+
+    /// Release a mount namespace whose last task has gone (Linux
+    /// unmounts its whole table): every mount of `ns` is dropped
+    /// from propagation and removed, and the namespace node is
+    /// removed. Mounts elsewhere that were slaves of a peer group
+    /// whose last member was here follow Linux's rule (they become
+    /// slaves of that group's master, or private).
+    pub fn release_mount_ns(&mut self, ns: NsId) {
+        let ids: Vec<MountId> = self.mounts_in(ns).iter().map(|m| m.id).collect();
+        for id in &ids {
+            crate::propagation::make_private(self, *id);
+        }
+        for id in ids {
+            if let Some(m) = self.mounts.remove(&id)
+                && let Some(k) = m.kernel_id
+            {
+                self.by_kernel.remove(&k);
+            }
+        }
+        self.members.retain(|_, n| *n != ns);
+        self.namespaces.remove(&ns);
     }
 
     /// The presented `statfs` view of the filesystem `mount`

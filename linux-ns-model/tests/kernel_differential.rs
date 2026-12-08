@@ -722,6 +722,8 @@ fn seed_from(rows: &[KRow]) -> (Model, NsId, CounterIds) {
                 sec: 1_800_000_000,
                 nsec: 0,
             },
+            locks: MountLocks::default(),
+            sb_owner: None,
         });
     }
     model.seed_mounts(ns, &seeds, &mut ids).expect("seed");

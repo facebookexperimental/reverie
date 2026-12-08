@@ -57,10 +57,10 @@ use crate::request::UmountRequest;
 use crate::types::MountId;
 
 pub(crate) struct UmountPlan {
-    victims: Vec<MountId>,
-    removed: Vec<MountId>,
-    detach: bool,
-    success_possible: bool,
+    pub(crate) victims: Vec<MountId>,
+    pub(crate) removed: Vec<MountId>,
+    pub(crate) detach: bool,
+    pub(crate) success_possible: bool,
 }
 
 fn refuse(errno: crate::Errno, reason: RefuseReason) -> Result<Plan, Refusal> {
@@ -132,6 +132,9 @@ pub(crate) fn plan_umount(
     if victim.parent == victim.id {
         return Ok(refuse(errno::EINVAL, RefuseReason::NamespaceRoot));
     }
+    if victim.locks.to_parent {
+        return Ok(refuse(errno::EINVAL, RefuseReason::LockedMount));
+    }
     // Counterparts: the topmost mount at the same relative path
     // under each propagation receiver of the victim's parent,
     // when it is the same filesystem object (same superblock and
@@ -171,11 +174,7 @@ pub(crate) fn commit_umount(
     let removed_kernel_ids = match observed {
         Observed::Failed(e) => {
             return if e == errno::EBUSY {
-                Ok(Committed {
-                    guest: Err(errno::EBUSY),
-                    created: Vec::new(),
-                    removed: Vec::new(),
-                })
+                Ok(Committed::simple(Err(errno::EBUSY), Vec::new(), Vec::new()))
             } else {
                 Err(divergence(format!(
                     "unmount failed with {e} but admission predicted success or EBUSY"
@@ -188,6 +187,11 @@ pub(crate) fn commit_umount(
                 "unmount transition observed a bind outcome".into(),
             ));
         }
+        Observed::Table { .. } => {
+            return Err(divergence(
+                "table observation routed to the legacy unmount commit".into(),
+            ));
+        }
     };
     if !plan.success_possible {
         return Err(divergence(
@@ -197,7 +201,7 @@ pub(crate) fn commit_umount(
     let expected: BTreeSet<u64> = plan
         .removed
         .iter()
-        .map(|id| model.mounts[id].kernel_id)
+        .filter_map(|id| model.mounts[id].kernel_id)
         .collect();
     let observed_set: BTreeSet<u64> = removed_kernel_ids.iter().copied().collect();
     if observed_set.len() != removed_kernel_ids.len() || observed_set != expected {
@@ -206,6 +210,18 @@ pub(crate) fn commit_umount(
             expected.iter().collect::<Vec<_>>()
         )));
     }
+    apply_umount(model, &plan);
+    Ok(Committed::simple(Ok(()), Vec::new(), plan.victims))
+}
+
+/// Apply a planned unmount: every removed mount leaves propagation
+/// (Linux makes unmounted mounts private, handing the slaves of a
+/// group that loses its last member to that group's master), then
+/// is detached (record kept for descriptor lookups) or deleted.
+pub(crate) fn apply_umount(model: &mut Model, plan: &UmountPlan) {
+    for id in &plan.removed {
+        crate::propagation::make_private(model, *id);
+    }
     if plan.detach {
         for id in &plan.removed {
             model.mounts.get_mut(id).expect("planned").state = MountState::Detached;
@@ -213,12 +229,9 @@ pub(crate) fn commit_umount(
     } else {
         for id in &plan.removed {
             let mount = model.mounts.remove(id).expect("planned");
-            model.by_kernel.remove(&mount.kernel_id);
+            if let Some(k) = mount.kernel_id {
+                model.by_kernel.remove(&k);
+            }
         }
     }
-    Ok(Committed {
-        guest: Ok(()),
-        created: Vec::new(),
-        removed: plan.victims,
-    })
 }

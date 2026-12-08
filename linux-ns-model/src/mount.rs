@@ -66,8 +66,9 @@ impl Propagation {
     }
 }
 
-/// One filesystem instance. Created when a namespace is seeded;
-/// bind mounts reference the source mount's superblock.
+/// One filesystem instance. Created when a namespace is seeded or
+/// when the model admits a filesystem-creating mount; bind mounts
+/// reference the source mount's superblock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superblock {
     /// Model identity.
@@ -79,8 +80,55 @@ pub struct Superblock {
     /// Shown `statfs` `f_fsid`, drawn from
     /// [`crate::IdKind::FilesystemId`].
     pub fsid: u64,
-    /// The identity facts (type, source, super options, magic).
+    /// The identity facts (type, source, super options, magic), as
+    /// presented.
     pub facts: FsFacts,
+    /// The user namespace owning the superblock (`s_user_ns`), when
+    /// it is a model node; `None` for a superblock owned outside the
+    /// model's tree (more privileged than any modeled namespace).
+    /// Reconfiguring it (plain remount) needs `CAP_SYS_ADMIN` there.
+    pub owner_user_ns: Option<NsId>,
+    /// The filesystem type the kernel reports for it, when known
+    /// (seeded from a kernel table, or created by the model);
+    /// observed tables are compared against it, never against the
+    /// presented type.
+    pub kernel_fs_type: Option<Vec<u8>>,
+    /// For a filesystem the model created: the guest's requested
+    /// mount data and the effective data passed to the kernel.
+    pub created_with: Option<CreatedWith>,
+}
+
+/// The options a model-created filesystem was mounted with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedWith {
+    /// The guest's *data* argument.
+    pub requested: Option<Vec<u8>>,
+    /// The data passed to the kernel (the requested data with
+    /// machine-derived defaults made explicit), when it differs.
+    pub effective: Option<Vec<u8>>,
+}
+
+/// Locks a more privileged mount namespace placed on a mount
+/// (Linux's `MNT_LOCK_*` flags and `MNT_LOCKED`), set when mounts
+/// are copied into a namespace owned by a less privileged user
+/// namespace (`mount_namespaces(7)`, "Restrictions on mount
+/// namespaces").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountLocks {
+    /// `MNT_LOCK_READONLY`: a remount may not clear `ro`.
+    pub readonly: bool,
+    /// `MNT_LOCK_NODEV`.
+    pub nodev: bool,
+    /// `MNT_LOCK_NOSUID`.
+    pub nosuid: bool,
+    /// `MNT_LOCK_NOEXEC`.
+    pub noexec: bool,
+    /// `MNT_LOCK_ATIME`: a remount may not change the atime mode.
+    pub atime: bool,
+    /// `MNT_LOCKED`: the mount is locked to its parent; it cannot be
+    /// unmounted or moved on its own (`EINVAL`), only with its
+    /// parent.
+    pub to_parent: bool,
 }
 
 /// Whether a mount is attached in its namespace or lazily detached
@@ -102,8 +150,12 @@ pub struct Mount {
     pub id: MountId,
     /// The kernel's unique mount ID for this mount, as reported by
     /// the performer. Facts and observations correlate through it;
-    /// it is never shown to the guest.
-    pub kernel_id: u64,
+    /// it is never shown to the guest. `None` while the model has
+    /// created the mount without an observation that names it (a
+    /// copy made in a namespace whose table was not read back); the
+    /// next table of that namespace binds it
+    /// ([`crate::Model::sync_table`]).
+    pub kernel_id: Option<u64>,
     /// The mount namespace this mount belongs to.
     pub ns: NsId,
     /// Parent mount (shown in `mountinfo` field 2). The root mount
@@ -114,14 +166,23 @@ pub struct Mount {
     /// stacked on the parent's root (or is the namespace root).
     pub mountpoint_in_parent: Vec<u8>,
     /// Root of this mount within its filesystem (`mountinfo`
-    /// field 4), an absolute in-filesystem path.
+    /// field 4), an absolute in-filesystem path, as presented.
     pub root: Vec<u8>,
+    /// The same root as the kernel reports it (differs from `root`
+    /// where the consumer presents a filesystem's paths
+    /// differently, for example an image root shown as `/`).
+    pub kernel_root: Vec<u8>,
     /// The filesystem instance this mount belongs to.
     pub sb: SbId,
     /// Per-mount options, verbatim (`mountinfo` field 6). A bind
     /// inherits the source mount's string: the kernel ignores
-    /// option flags given when a bind is created.
+    /// option flags given when a bind is created. Rendered from
+    /// `attrs` whenever a transition changes them.
     pub mount_options: Vec<u8>,
+    /// Per-mount flags in `MOUNT_ATTR_*` encoding.
+    pub attrs: u64,
+    /// Locks from a more privileged namespace.
+    pub locks: MountLocks,
     /// Propagation of events under this mount.
     pub propagation: Propagation,
     /// Attached or detached.

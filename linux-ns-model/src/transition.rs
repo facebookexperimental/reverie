@@ -1,0 +1,680 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! Admission dispatch in Linux's order of checks, and the uniform
+//! commit of a transition from a kernel table
+//! ([`crate::Observed::Table`]).
+//!
+//! A table commit runs the planned effect twice: first on a scratch
+//! copy of the model with provisional identifiers, whose resulting
+//! table is compared with the kernel's (binding the kernel's IDs of
+//! new mounts structurally); then, only if that matches, on the
+//! model with the consumer's identifiers. So a divergence leaves the
+//! model unchanged and consumes no identifier and no clock reading.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::Errno;
+use crate::errno;
+use crate::injected::Clock;
+use crate::injected::IdSource;
+use crate::model::Model;
+use crate::model::join_path;
+use crate::model::relative_below;
+use crate::mount::Mount;
+use crate::mount::MountLocks;
+use crate::mount::MountState;
+use crate::mount::Propagation;
+use crate::request::BindRequest;
+use crate::request::CallerContext;
+use crate::request::Committed;
+use crate::request::Divergence;
+use crate::request::FsRetarget;
+use crate::request::IdentifiedPath;
+use crate::request::KernelMount;
+use crate::request::MountKind;
+use crate::request::MountRequest;
+use crate::request::Observed;
+use crate::request::Plan;
+use crate::request::Refusal;
+use crate::request::RefuseReason;
+use crate::request::Request;
+use crate::request::UMOUNT_KNOWN_MASK;
+use crate::types::IdKind;
+use crate::types::MountId;
+use crate::types::NsId;
+use crate::types::Timespec;
+
+fn divergence(detail: String) -> Divergence {
+    Divergence { detail }
+}
+
+fn refuse(errno: Errno, reason: RefuseReason) -> Result<Result<Plan, Refusal>, Divergence> {
+    Ok(Err(Refusal { errno, reason }))
+}
+
+/// Re-express `path` (under `from`) under `to`: `None` when `path`
+/// is not `from` or below it. All three are absolute in-filesystem
+/// paths.
+pub(crate) fn rebase(path: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
+    let rel = relative_below(from, path)?;
+    Some(join_path(to, &rel))
+}
+
+/// The planned effect of a table-committed transition.
+pub(crate) enum TableOp {
+    Bind(crate::bind::BindPlan),
+    Umount(crate::umount::UmountPlan),
+    Propagation(crate::propagation::PropagationPlan),
+    NewNs(crate::newns::NewNsPlan),
+    Pivot(crate::pivot::PivotPlan),
+    Remount(crate::remount::RemountPlan),
+}
+
+/// A transition committed through the table engine.
+pub(crate) struct TablePlan {
+    /// The caller's mount namespace (the observed one, except for a
+    /// namespace-creating request).
+    pub(crate) ns: NsId,
+    /// Whether `EBUSY` is a predicted-acceptable outcome (only the
+    /// kernel knows about open files).
+    pub(crate) busy_ok: bool,
+    /// Whether the kernel can succeed at all (an unmount the model
+    /// proves busy cannot).
+    pub(crate) success_possible: bool,
+    /// Whether any positive return value is the success value (a
+    /// `clone` returns the child's ID).
+    pub(crate) positive_ok: bool,
+    pub(crate) effective_data: Option<Vec<u8>>,
+    pub(crate) op: TableOp,
+}
+
+impl TablePlan {
+    fn new(ns: NsId, op: TableOp) -> Self {
+        TablePlan {
+            ns,
+            busy_ok: false,
+            success_possible: true,
+            positive_ok: false,
+            effective_data: None,
+            op,
+        }
+    }
+
+    pub(crate) fn from_bind(model: &Model, plan: crate::bind::BindPlan) -> Self {
+        let ns = model.mounts[&plan.parent].ns;
+        TablePlan::new(ns, TableOp::Bind(plan))
+    }
+
+    pub(crate) fn from_umount(plan: crate::umount::UmountPlan, ns: NsId) -> Self {
+        let success_possible = plan.success_possible;
+        let mut t = TablePlan::new(ns, TableOp::Umount(plan));
+        t.busy_ok = true;
+        t.success_possible = success_possible;
+        t
+    }
+
+    pub(crate) fn effective_data(&self) -> Option<&[u8]> {
+        self.effective_data.as_deref()
+    }
+}
+
+/// What applying a plan did.
+#[derive(Default)]
+pub(crate) struct Applied {
+    pub(crate) created: Vec<MountId>,
+    pub(crate) removed: Vec<MountId>,
+    pub(crate) changed: Vec<MountId>,
+    pub(crate) new_mount_ns: Option<NsId>,
+    pub(crate) new_user_ns: Option<NsId>,
+    pub(crate) retargets: Vec<FsRetarget>,
+    /// The namespace whose table the observation shows.
+    pub(crate) observed_ns: Option<NsId>,
+}
+
+/// Facts only the performed call resolves, read from the
+/// observation before the plan is applied.
+#[derive(Default)]
+pub(crate) struct Deferred {
+    /// A bind's root within its source filesystem, as the kernel
+    /// reports it.
+    pub(crate) bind_root: Option<Vec<u8>>,
+}
+
+/// Identifiers for the scratch run: drawn downward from the top of
+/// the range, skipping any value the model already uses.
+struct ProvisionalIds<'m> {
+    model: &'m Model,
+    next: u64,
+}
+
+impl crate::injected::IdSource for ProvisionalIds<'_> {
+    fn next_id(&mut self, kind: IdKind) -> u64 {
+        loop {
+            self.next -= 1;
+            let v = self.next;
+            let taken = match kind {
+                IdKind::Mount => self.model.mounts.contains_key(&MountId(v)),
+                IdKind::Namespace => self.model.namespaces.contains_key(&NsId(v)),
+                IdKind::PeerGroup => self.model.mounts.values().any(|m| {
+                    m.propagation.peer_group() == Some(v) || m.propagation.master() == Some(v)
+                }),
+                IdKind::DeviceMinor | IdKind::FilesystemId => false,
+            };
+            if !taken {
+                return v;
+            }
+        }
+    }
+}
+
+struct ZeroClock;
+impl Clock for ZeroClock {
+    fn now(&mut self) -> Timespec {
+        Timespec { sec: 0, nsec: 0 }
+    }
+}
+
+fn apply(
+    model: &mut Model,
+    plan: &TablePlan,
+    deferred: &Deferred,
+    ids: &mut dyn IdSource,
+    clock: &mut dyn Clock,
+) -> Result<Applied, Divergence> {
+    let mut applied = match &plan.op {
+        TableOp::Bind(p) => apply_bind(
+            model,
+            p,
+            deferred.bind_root.as_deref().unwrap_or_default(),
+            ids,
+            clock,
+        )?,
+        TableOp::Umount(p) => {
+            crate::umount::apply_umount(model, p);
+            Applied {
+                removed: p.victims.clone(),
+                ..Applied::default()
+            }
+        }
+        TableOp::Propagation(p) => Applied {
+            changed: crate::propagation::apply(model, p, ids),
+            ..Applied::default()
+        },
+        TableOp::NewNs(p) => crate::newns::apply(model, p, ids, clock),
+        TableOp::Pivot(p) => crate::pivot::apply(model, p),
+        TableOp::Remount(p) => Applied {
+            changed: crate::remount::apply(model, p),
+            ..Applied::default()
+        },
+    };
+    if applied.observed_ns.is_none() {
+        applied.observed_ns = Some(plan.ns);
+    }
+    Ok(applied)
+}
+
+/// Read the deferred facts of a plan from the observed table.
+fn deferred_facts(
+    model: &Model,
+    plan: &TablePlan,
+    rows: &[KernelMount],
+) -> Result<Deferred, Divergence> {
+    let mut d = Deferred::default();
+    if let TableOp::Bind(p) = &plan.op {
+        let parent_k = model.mounts[&p.parent].kernel_id.ok_or_else(|| {
+            divergence("bind target mount has no kernel ID; sync its namespace first".into())
+        })?;
+        let row = rows
+            .iter()
+            .filter(|r| {
+                r.parent_id == parent_k
+                    && r.mount_point == p.target_visible
+                    && !model.by_kernel.contains_key(&r.mount_id)
+            })
+            .min_by_key(|r| r.mount_id)
+            .ok_or_else(|| {
+                divergence(format!(
+                    "no new mount at the bind target {} in the kernel table",
+                    String::from_utf8_lossy(&p.target_visible)
+                ))
+            })?;
+        d.bind_root = Some(row.root.clone());
+    }
+    Ok(d)
+}
+
+/// Commit a table-planned transition (see the module comment).
+pub(crate) fn commit_table(
+    model: &mut Model,
+    plan: TablePlan,
+    observed: Observed,
+    ids: &mut dyn IdSource,
+    clock: &mut dyn Clock,
+) -> Result<Committed, Divergence> {
+    let (result, rows) = match observed {
+        Observed::Table { result, mounts } => (result, mounts),
+        Observed::Failed(e) => (Err(e), Vec::new()),
+        Observed::Bind { .. } | Observed::Umount { .. } => {
+            return Err(divergence(
+                "this transition is committed from a table observation (Observed::Table)".into(),
+            ));
+        }
+    };
+    match result {
+        Err(e) if e == errno::EBUSY && plan.busy_ok => {
+            if !rows.is_empty() {
+                let bindings = crate::kernel::verify_table(model, plan.ns, &rows)?;
+                for (mid, kid) in bindings {
+                    model.bind_kernel(mid, kid);
+                }
+            }
+            return Ok(Committed::simple(Err(errno::EBUSY), Vec::new(), Vec::new()));
+        }
+        Err(e) => {
+            return Err(divergence(format!(
+                "the call failed with {e} but the model predicted success"
+            )));
+        }
+        Ok(0) => {}
+        Ok(v) if v > 0 && plan.positive_ok => {}
+        Ok(v) => {
+            return Err(divergence(format!(
+                "the call returned {v}, the model predicted 0"
+            )));
+        }
+    }
+    if !plan.success_possible {
+        return Err(divergence(
+            "the call succeeded but the model proves it fails (a victim is busy with submounts)"
+                .into(),
+        ));
+    }
+    let deferred = deferred_facts(model, &plan, &rows)?;
+    // Scratch run with provisional identifiers.
+    let mut trial = model.clone();
+    let trial_applied = {
+        let mut pids = ProvisionalIds {
+            model,
+            next: u64::MAX,
+        };
+        apply(&mut trial, &plan, &deferred, &mut pids, &mut ZeroClock)?
+    };
+    let observed_ns = trial_applied.observed_ns.expect("set by apply");
+    let bindings = crate::kernel::verify_table(&trial, observed_ns, &rows)?;
+    // The real run, on a copy swapped in only when complete.
+    let mut real = model.clone();
+    let applied = apply(&mut real, &plan, &deferred, ids, clock)?;
+    let map: BTreeMap<MountId, MountId> = trial_applied
+        .created
+        .iter()
+        .copied()
+        .zip(applied.created.iter().copied())
+        .collect();
+    for (mid, kid) in bindings {
+        let real_mid = map.get(&mid).copied().unwrap_or(mid);
+        real.bind_kernel(real_mid, kid);
+    }
+    crate::kernel::note_root_parent(&mut real, applied.observed_ns.expect("set"), &rows);
+    *model = real;
+    Ok(Committed {
+        guest: Ok(()),
+        created: applied.created,
+        removed: applied.removed,
+        changed: applied.changed,
+        new_mount_ns: applied.new_mount_ns,
+        new_user_ns: applied.new_user_ns,
+        retargets: applied.retargets,
+    })
+}
+
+/// One node of a bind's source tree: the source mount, its parent
+/// node, and its mount point below that parent.
+struct TreeNode {
+    source: MountId,
+    parent: Option<usize>,
+    at: Vec<u8>,
+}
+
+fn push_subtree(model: &Model, id: MountId, parent: usize, at: Vec<u8>, out: &mut Vec<TreeNode>) {
+    let idx = out.len();
+    out.push(TreeNode {
+        source: id,
+        parent: Some(parent),
+        at,
+    });
+    for c in model.children(id) {
+        let cm = &model.mounts[&c];
+        if cm.propagation == Propagation::Unbindable {
+            continue;
+        }
+        push_subtree(model, c, idx, cm.mountpoint_in_parent.clone(), out);
+    }
+}
+
+/// Create a bind's mounts (the primary tree and its propagation
+/// copies) given the root the kernel resolved.
+fn apply_bind(
+    model: &mut Model,
+    plan: &crate::bind::BindPlan,
+    observed_root: &[u8],
+    ids: &mut dyn IdSource,
+    clock: &mut dyn Clock,
+) -> Result<Applied, Divergence> {
+    let src = model.mounts[&plan.source_mount].clone();
+    let below = relative_below(&src.kernel_root, observed_root).ok_or_else(|| {
+        divergence(format!(
+            "observed bind root {} is not under the source mount's root {}",
+            String::from_utf8_lossy(observed_root),
+            String::from_utf8_lossy(&src.kernel_root)
+        ))
+    })?;
+    let presented_root = join_path(&src.root, &below);
+    let mut tree: Vec<TreeNode> = alloc::vec![TreeNode {
+        source: src.id,
+        parent: None,
+        at: plan.rel.clone(),
+    }];
+    if plan.recursive {
+        for c in model.children(src.id) {
+            let cm = &model.mounts[&c];
+            if cm.propagation == Propagation::Unbindable
+                || !crate::bind::path_at_or_below(&cm.mountpoint_in_parent, &below)
+            {
+                continue;
+            }
+            let at = if below.is_empty() {
+                cm.mountpoint_in_parent.clone()
+            } else if cm.mountpoint_in_parent == below {
+                Vec::new()
+            } else {
+                cm.mountpoint_in_parent[below.len() + 1..].to_vec()
+            };
+            push_subtree(model, c, 0, at, &mut tree);
+        }
+    }
+    // Propagation of the primary tree: under a shared parent every
+    // node is shared (a node whose source is not gets a new group),
+    // keeping its source's master; otherwise each copy inherits its
+    // source's propagation exactly.
+    let sources: Vec<Mount> = tree
+        .iter()
+        .map(|n| model.mounts[&n.source].clone())
+        .collect();
+    let mut groups: Vec<Option<u64>> = Vec::with_capacity(tree.len());
+    for s in &sources {
+        groups.push(if plan.parent_shared {
+            Some(
+                s.propagation
+                    .peer_group()
+                    .unwrap_or_else(|| ids.next_id(IdKind::PeerGroup)),
+            )
+        } else {
+            None
+        });
+    }
+    let primary_prop = |i: usize| -> Propagation {
+        match groups[i] {
+            Some(g) => match sources[i].propagation.master() {
+                Some(m) => Propagation::SharedSlave {
+                    peer: g,
+                    master: Some(m),
+                },
+                None => Propagation::Shared(g),
+            },
+            None => sources[i].propagation,
+        }
+    };
+    let created_at = clock.now();
+    let mut sets: Vec<(MountId, Vec<u8>, Option<crate::model::ReceiverKind>)> =
+        alloc::vec![(plan.parent, plan.rel.clone(), None)];
+    for c in &plan.copies {
+        sets.push((c.parent, c.rel.clone(), Some(c.kind)));
+    }
+    let mut created: Vec<MountId> = Vec::new();
+    for (set_parent, set_rel, kind) in sets {
+        let mut ids_of: Vec<MountId> = Vec::with_capacity(tree.len());
+        for (i, node) in tree.iter().enumerate() {
+            let s = &sources[i];
+            let id = MountId(ids.next_id(IdKind::Mount));
+            let (parent, at) = match node.parent {
+                None => (set_parent, set_rel.clone()),
+                Some(p) => (ids_of[p], node.at.clone()),
+            };
+            let propagation = match kind {
+                Some(crate::model::ReceiverKind::Slave) => {
+                    Propagation::Slave(groups[i].or(s.propagation.peer_group()))
+                }
+                _ => primary_prop(i),
+            };
+            let (root, kernel_root) = if i == 0 {
+                (presented_root.clone(), observed_root.to_vec())
+            } else {
+                (s.root.clone(), s.kernel_root.clone())
+            };
+            let seq = model.next_seq;
+            model.next_seq += 1;
+            let ns = model.mounts[&parent].ns;
+            model.mounts.insert(
+                id,
+                Mount {
+                    id,
+                    kernel_id: None,
+                    ns,
+                    parent,
+                    mountpoint_in_parent: at,
+                    root,
+                    kernel_root,
+                    sb: s.sb,
+                    mount_options: s.mount_options.clone(),
+                    attrs: s.attrs,
+                    locks: MountLocks {
+                        to_parent: i != 0 && s.locks.to_parent,
+                        ..s.locks
+                    },
+                    propagation,
+                    state: MountState::Visible,
+                    created: created_at,
+                    seq,
+                },
+            );
+            ids_of.push(id);
+            created.push(id);
+        }
+    }
+    Ok(Applied {
+        created,
+        ..Applied::default()
+    })
+}
+
+/// Resolve a fact to a model mount: unknown kernel IDs are
+/// divergences; a known mount outside the caller's visible
+/// namespace is Linux's `EINVAL` (`check_mnt`).
+pub(crate) fn resolve_in_ns(
+    model: &Model,
+    caller: &CallerContext,
+    fact: &IdentifiedPath,
+    what: &str,
+) -> Result<Result<MountId, Refusal>, Divergence> {
+    let id = model.mount_by_kernel(fact.kernel_mount_id).ok_or_else(|| {
+        divergence(format!(
+            "{what} fact names unknown kernel mount id {}",
+            fact.kernel_mount_id
+        ))
+    })?;
+    let m = &model.mounts[&id];
+    if m.ns != caller.mount_ns || m.state != MountState::Visible {
+        return Ok(Err(Refusal {
+            errno: errno::EINVAL,
+            reason: RefuseReason::NotInNamespace,
+        }));
+    }
+    Ok(Ok(id))
+}
+
+fn lookup<'a>(
+    lookups: &'a [Result<IdentifiedPath, Errno>],
+    i: usize,
+) -> Result<&'a Result<IdentifiedPath, Errno>, Divergence> {
+    lookups.get(i).ok_or_else(|| {
+        divergence(format!(
+            "admission needs operand {i}, got {}",
+            lookups.len()
+        ))
+    })
+}
+
+/// Admission for every request, in Linux's order of checks.
+pub(crate) fn plan(
+    model: &Model,
+    caller: &CallerContext,
+    request: &Request,
+    lookups: &[Result<IdentifiedPath, Errno>],
+) -> Result<Result<Plan, Refusal>, Divergence> {
+    match request {
+        Request::Bind(req) => {
+            let m = MountRequest {
+                source: Some(req.source.clone()),
+                target: req.target.clone(),
+                fs_type: None,
+                flags: req.flags,
+                data: None,
+            };
+            if lookups.len() != 2 {
+                return Err(divergence(format!(
+                    "bind admission needs 2 identified operands, got {}",
+                    lookups.len()
+                )));
+            }
+            plan_mount(model, caller, &m, Some(&lookups[0]), &lookups[1])
+        }
+        Request::Mount(req) => match req.kind() {
+            MountKind::Bind { .. } | MountKind::Move => plan_mount(
+                model,
+                caller,
+                req,
+                Some(lookup(lookups, 0)?),
+                lookup(lookups, 1)?,
+            ),
+            _ => plan_mount(model, caller, req, None, lookup(lookups, 0)?),
+        },
+        Request::Umount(req) => {
+            // ksys_umount: flag validity first, then the lookup.
+            if req.flags & !UMOUNT_KNOWN_MASK != 0 {
+                return refuse(errno::EINVAL, RefuseReason::InvalidFlags);
+            }
+            let fact = match lookup(lookups, 0)? {
+                Ok(f) => f.clone(),
+                Err(e) => return refuse(*e, RefuseReason::PathLookup),
+            };
+            let planned = crate::umount::plan_umount(model, caller, req, &[fact])?;
+            Ok(planned)
+        }
+        Request::PivotRoot(req) => {
+            crate::pivot::plan(model, caller, req, lookup(lookups, 0)?, lookup(lookups, 1)?)
+        }
+        Request::NewNs(req) => crate::newns::plan(model, caller, req),
+    }
+}
+
+fn plan_mount(
+    model: &Model,
+    caller: &CallerContext,
+    req: &MountRequest,
+    source: Option<&Result<IdentifiedPath, Errno>>,
+    target: &Result<IdentifiedPath, Errno>,
+) -> Result<Result<Plan, Refusal>, Divergence> {
+    // do_mount: the target lookup comes first; then path_mount's
+    // MS_NOUSER check and may_mount.
+    let tgt = match target {
+        Ok(f) => f,
+        Err(e) => return refuse(*e, RefuseReason::PathLookup),
+    };
+    let kind = req.kind();
+    if kind == MountKind::InvalidFlags {
+        return refuse(errno::EINVAL, RefuseReason::InvalidFlags);
+    }
+    if !caller.cap_sys_admin_in_owner {
+        return refuse(errno::EPERM, RefuseReason::NotCapable);
+    }
+    let flags = req.effective_flags();
+    match kind {
+        MountKind::Bind { .. } => {
+            // do_loopback: an empty source is EINVAL, then its lookup.
+            if req.source.as_deref().is_none_or(<[u8]>::is_empty) {
+                return refuse(errno::EINVAL, RefuseReason::PathLookup);
+            }
+            let src = match source {
+                Some(Ok(f)) => f,
+                Some(Err(e)) => return refuse(*e, RefuseReason::PathLookup),
+                None => return Err(divergence("bind admission without a source operand".into())),
+            };
+            let bind = BindRequest {
+                source: req.source.clone().unwrap_or_default(),
+                target: req.target.clone(),
+                flags,
+            };
+            crate::bind::plan_bind(model, caller, &bind, &[src.clone(), tgt.clone()])
+        }
+        MountKind::Propagation => {
+            let target = match resolve_in_ns(model, caller, tgt, "target")? {
+                Ok(id) => id,
+                Err(r) => return Ok(Err(r)),
+            };
+            let is_root = tgt.is_mount_root && tgt.below_mount_root.is_empty();
+            match crate::propagation::plan(target, is_root, flags) {
+                Ok(p) => Ok(Ok(Plan::Table(TablePlan::new(
+                    caller.mount_ns,
+                    TableOp::Propagation(p),
+                )))),
+                Err(r) => Ok(Err(r)),
+            }
+        }
+        MountKind::BindRemount | MountKind::Remount => {
+            let target = match resolve_in_ns(model, caller, tgt, "target")? {
+                Ok(id) => id,
+                Err(r) => return Ok(Err(r)),
+            };
+            let is_root = tgt.is_mount_root && tgt.below_mount_root.is_empty();
+            match crate::remount::plan(
+                model,
+                caller.mount_ns,
+                target,
+                is_root,
+                flags,
+                kind == MountKind::BindRemount,
+                req.data.as_deref(),
+            ) {
+                Ok(p) => {
+                    let mut t = TablePlan::new(caller.mount_ns, TableOp::Remount(p));
+                    if let TableOp::Remount(p) = &t.op {
+                        t.busy_ok = crate::remount::may_be_busy(model, p);
+                    }
+                    Ok(Ok(Plan::Table(t)))
+                }
+                Err(r) => Ok(Err(r)),
+            }
+        }
+        MountKind::Move => refuse(errno::EPERM, RefuseReason::Unsupported("move-mount")),
+        MountKind::NewFilesystem => {
+            refuse(errno::EPERM, RefuseReason::Unsupported("new-filesystem"))
+        }
+        MountKind::InvalidFlags => unreachable!("handled above"),
+    }
+}
+
+/// Wrap a namespace-creating or pivot plan.
+pub(crate) fn table_plan(ns: NsId, op: TableOp, positive_ok: bool) -> Plan {
+    let mut t = TablePlan::new(ns, op);
+    t.positive_ok = positive_ok;
+    Plan::Table(t)
+}

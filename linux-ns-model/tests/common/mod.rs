@@ -119,6 +119,8 @@ fn seed(
             sec: 1_800_000_000,
             nsec: 0,
         },
+        locks: MountLocks::default(),
+        sb_owner: None,
     }
 }
 

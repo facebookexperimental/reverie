@@ -72,6 +72,55 @@ pub const MS_STRICTATIME: u64 = 16777216;
 /// `mount(2)` flag: lazy time updates. Ignored on bind.
 pub const MS_LAZYTIME: u64 = 33554432;
 
+/// The old `mount(2)` magic (`MS_MGC_VAL`): when bits 16 to 31 of
+/// *mountflags* equal it, the kernel discards it — and, because the
+/// mask is a 32-bit constant, every flag bit from 16 up with it
+/// (`fs/namespace.c` `path_mount`).
+pub const MS_MGC_VAL: u64 = 0xC0ED_0000;
+/// The mask the magic is compared under (`MS_MGC_MSK`).
+pub const MS_MGC_MSK: u64 = 0xFFFF_0000;
+
+/// Per-mount attribute bits, as `statmount(2)` reports them in
+/// `mnt_attr` and `mount_setattr(2)` takes them (`MOUNT_ATTR_*`,
+/// `include/uapi/linux/mount.h`). The model stores each mount's
+/// flags in this encoding and compares observed mounts in it.
+pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+/// `MOUNT_ATTR_NOSUID`.
+pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+/// `MOUNT_ATTR_NODEV`.
+pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+/// `MOUNT_ATTR_NOEXEC`.
+pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+/// `MOUNT_ATTR__ATIME`: the access-time field (one of the three
+/// values below).
+pub const MOUNT_ATTR__ATIME: u64 = 0x0000_0070;
+/// `MOUNT_ATTR_RELATIME` (the zero value of the atime field).
+pub const MOUNT_ATTR_RELATIME: u64 = 0x0000_0000;
+/// `MOUNT_ATTR_NOATIME`.
+pub const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
+/// `MOUNT_ATTR_STRICTATIME`.
+pub const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
+/// `MOUNT_ATTR_NODIRATIME`.
+pub const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
+/// `MOUNT_ATTR_IDMAP` (reported, never compared: the model does not
+/// create idmapped mounts).
+pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+/// `MOUNT_ATTR_NOSYMFOLLOW`.
+pub const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
+/// Every attribute bit the model tracks and compares.
+pub const MOUNT_ATTR_MODELED: u64 = MOUNT_ATTR_RDONLY
+    | MOUNT_ATTR_NOSUID
+    | MOUNT_ATTR_NODEV
+    | MOUNT_ATTR_NOEXEC
+    | MOUNT_ATTR__ATIME
+    | MOUNT_ATTR_NODIRATIME
+    | MOUNT_ATTR_NOSYMFOLLOW;
+
+/// `clone(2)`/`unshare(2)` flag: new mount namespace.
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+/// `clone(2)`/`unshare(2)` flag: new user namespace.
+pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+
 /// `umount2(2)` flag: force unmount (meaningful for NFS; accepted
 /// and without extra effect elsewhere, as on Linux).
 pub const MNT_FORCE: u64 = 1;
@@ -141,15 +190,214 @@ pub struct UmountRequest {
     pub flags: u64,
 }
 
+/// A `mount(2)` call with its five arguments as the guest passed
+/// them. The model classifies it the way the kernel's `path_mount`
+/// does (see [`MountRequest::kind`]): bind-remount, remount, bind
+/// (recursive with `MS_REC`), propagation change, move, or a new
+/// filesystem. `None` stands for a NULL pointer argument.
+#[derive(Clone, Debug)]
+pub struct MountRequest {
+    /// The *source* argument (a path for bind and move, a device or
+    /// label string for a new filesystem, ignored otherwise).
+    pub source: Option<Vec<u8>>,
+    /// The *target* argument.
+    pub target: Vec<u8>,
+    /// The *filesystemtype* argument (used only for a new
+    /// filesystem).
+    pub fs_type: Option<Vec<u8>>,
+    /// The full *mountflags* argument.
+    pub flags: u64,
+    /// The *data* argument, as bytes up to (not including) its NUL.
+    pub data: Option<Vec<u8>>,
+}
+
+/// What a `mount(2)` call is, decided from its flags in the
+/// kernel's order (`fs/namespace.c` `path_mount`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountKind {
+    /// Flag bits 31 and up (`MS_NOUSER`, sign-extended): `EINVAL`
+    /// after the target lookup.
+    InvalidFlags,
+    /// `MS_REMOUNT|MS_BIND`: change per-mount flags only.
+    BindRemount,
+    /// `MS_REMOUNT`: reconfigure the superblock and set per-mount
+    /// flags.
+    Remount,
+    /// `MS_BIND`, recursive with `MS_REC`.
+    Bind {
+        /// Whether `MS_REC` was given.
+        recursive: bool,
+    },
+    /// `MS_SHARED`, `MS_PRIVATE`, `MS_SLAVE` or `MS_UNBINDABLE`,
+    /// optionally with `MS_REC`.
+    Propagation,
+    /// `MS_MOVE`.
+    Move,
+    /// Anything else: create a filesystem instance and mount it.
+    NewFilesystem,
+}
+
+impl MountRequest {
+    /// The flags after the kernel discards the old magic
+    /// (`MS_MGC_VAL`): with the magic present every bit from 16 up
+    /// is cleared.
+    pub fn effective_flags(&self) -> u64 {
+        if self.flags & MS_MGC_MSK == MS_MGC_VAL {
+            self.flags & !MS_MGC_MSK & 0xFFFF
+        } else {
+            self.flags
+        }
+    }
+
+    /// Classify the call in `path_mount`'s order.
+    pub fn kind(&self) -> MountKind {
+        let flags = self.effective_flags();
+        if flags & !0x7FFF_FFFF != 0 {
+            MountKind::InvalidFlags
+        } else if flags & (MS_REMOUNT | MS_BIND) == (MS_REMOUNT | MS_BIND) {
+            MountKind::BindRemount
+        } else if flags & MS_REMOUNT != 0 {
+            MountKind::Remount
+        } else if flags & MS_BIND != 0 {
+            MountKind::Bind {
+                recursive: flags & MS_REC != 0,
+            }
+        } else if flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE) != 0 {
+            MountKind::Propagation
+        } else if flags & MS_MOVE != 0 {
+            MountKind::Move
+        } else {
+            MountKind::NewFilesystem
+        }
+    }
+}
+
+/// A `pivot_root(2)` call.
+#[derive(Clone, Debug)]
+pub struct PivotRootRequest {
+    /// The *new_root* argument.
+    pub new_root: Vec<u8>,
+    /// The *put_old* argument.
+    pub put_old: Vec<u8>,
+}
+
+/// How a new mount namespace is being created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NsVia {
+    /// `unshare(2)`: the caller moves into the new namespace (the
+    /// model records the move at commit).
+    Unshare,
+    /// `clone(2)`/`clone3(2)`: a child starts in the new namespace;
+    /// the consumer registers the child with
+    /// [`crate::Model::register_task`] once it knows its key.
+    Clone,
+}
+
+/// A namespace-creating call (`unshare(2)`, or `clone(2)`/
+/// `clone3(2)` with namespace flags). The model acts on
+/// `CLONE_NEWNS` (a copy of the caller's mount table) and records
+/// `CLONE_NEWUSER` as a new user-namespace node owning the new
+/// mount namespace; it ignores the other flag bits.
+#[derive(Clone, Debug)]
+pub struct NewNsRequest {
+    /// The call's `CLONE_*` flags.
+    pub flags: u64,
+    /// The caller's current user namespace (a model node). The new
+    /// mount namespace is owned by it, or by the new user
+    /// namespace when `CLONE_NEWUSER` is also given; when that
+    /// owner differs from the old mount namespace's owner, the
+    /// copies are made less privileged as Linux does (shared
+    /// mounts become slaves, flags and mounts are locked).
+    pub caller_user_ns: NsId,
+    /// Unshare or clone.
+    pub via: NsVia,
+}
+
 /// One guest call the model can admit. Operations added in later
 /// versions arrive as new variants; a consumer refuses any other
 /// mount-family call itself until then.
 #[derive(Clone, Debug)]
 pub enum Request {
-    /// A bind mount (`mount(2)` with `MS_BIND`).
+    /// A bind mount (`mount(2)` with `MS_BIND`). Equivalent to
+    /// [`Request::Mount`] with the same flags and arguments; kept
+    /// for consumers that classify binds themselves.
     Bind(BindRequest),
     /// An unmount (`umount2(2)`).
     Umount(UmountRequest),
+    /// Any `mount(2)` call; the model classifies it
+    /// ([`MountRequest::kind`]).
+    Mount(MountRequest),
+    /// A `pivot_root(2)` call.
+    PivotRoot(PivotRootRequest),
+    /// A namespace-creating call (`unshare(2)`, `clone(2)`).
+    NewNs(NewNsRequest),
+}
+
+/// The role of one path operand of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperandRole {
+    /// The source of a bind or move.
+    Source,
+    /// The target of a mount, remount, propagation change or
+    /// unmount.
+    Target,
+    /// `pivot_root`'s *new_root*.
+    NewRoot,
+    /// `pivot_root`'s *put_old*.
+    PutOld,
+}
+
+/// One path operand the consumer must identify before admission
+/// (with [`crate::Performer::identify`] and `follow`), in the
+/// order [`Request::operands`] lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Operand<'r> {
+    /// What the operand is.
+    pub role: OperandRole,
+    /// The path as the guest spelled it.
+    pub path: &'r [u8],
+    /// Whether identification follows a final symlink.
+    pub follow: crate::injected::Follow,
+}
+
+impl Request {
+    /// The path operands to identify, in the order
+    /// [`crate::Model::admit`] and [`crate::Model::admit_lookups`]
+    /// expect their facts. A consumer identifies every listed
+    /// operand (passing a failed lookup to `admit_lookups` as
+    /// `Err(errno)`); the model applies Linux's order among lookup
+    /// errors and its own checks.
+    pub fn operands(&self) -> Vec<Operand<'_>> {
+        fn op(role: OperandRole, path: &[u8]) -> Operand<'_> {
+            Operand {
+                role,
+                path,
+                follow: crate::injected::Follow::FollowFinal,
+            }
+        }
+        match self {
+            Request::Bind(req) => alloc::vec![
+                op(OperandRole::Source, &req.source),
+                op(OperandRole::Target, &req.target),
+            ],
+            Request::Umount(req) => alloc::vec![op(OperandRole::Target, &req.target)],
+            Request::Mount(req) => match req.kind() {
+                MountKind::Bind { .. } | MountKind::Move => alloc::vec![
+                    op(
+                        OperandRole::Source,
+                        req.source.as_deref().unwrap_or_default()
+                    ),
+                    op(OperandRole::Target, &req.target),
+                ],
+                _ => alloc::vec![op(OperandRole::Target, &req.target)],
+            },
+            Request::PivotRoot(req) => alloc::vec![
+                op(OperandRole::NewRoot, &req.new_root),
+                op(OperandRole::PutOld, &req.put_old),
+            ],
+            Request::NewNs(_) => Vec::new(),
+        }
+    }
 }
 
 /// What [`crate::Performer::identify`] reports about one operand:
@@ -200,6 +448,49 @@ pub struct ObservedMount {
     pub mount_point: Vec<u8>,
 }
 
+/// One mount as one `listmount(2)` + `statmount(2)` pass over a
+/// mount namespace reports it. Identifiers are the kernel's: unique
+/// mount IDs (never reused), and peer-group numbers (which the
+/// kernel does reuse, so the model correlates them only within one
+/// table). The model compares these rows with its own table through
+/// identifier mappings; superblock options and capacities are host
+/// facts and are never compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelMount {
+    /// Unique mount ID (`statmount` `mnt_id`).
+    pub mount_id: u64,
+    /// Unique ID of the parent mount (`mnt_parent_id`); equal to
+    /// `mount_id` for the absolute root of a namespace, and the ID
+    /// of a mount not in the table when the listing starts below
+    /// the namespace root.
+    pub parent_id: u64,
+    /// Mount point, absolute from the namespace root (or from the
+    /// fixed root the consumer lists from, consistently for seeding
+    /// and every observation).
+    pub mount_point: Vec<u8>,
+    /// Root of the mount within its filesystem (`mnt_root`).
+    pub root: Vec<u8>,
+    /// Filesystem type (`fs_type`).
+    pub fs_type: Vec<u8>,
+    /// Mount source (`sb_source`); a host fact, never compared.
+    pub source: Vec<u8>,
+    /// Superblock equality label (for example the packed
+    /// `sb_dev_major`/`sb_dev_minor`): mounts on one filesystem
+    /// instance carry the same label.
+    pub superblock: u64,
+    /// Per-mount attributes (`mnt_attr`, `MOUNT_ATTR_*` bits).
+    pub attributes: u64,
+    /// Peer group the mount belongs to (`mnt_peer_group`), 0 when
+    /// it is not shared.
+    pub peer_group: u64,
+    /// Peer group it receives propagation from (`mnt_master`), 0
+    /// when it is not a slave.
+    pub master: u64,
+    /// Whether it is unbindable (`MS_UNBINDABLE` in
+    /// `mnt_propagation`).
+    pub unbindable: bool,
+}
+
 /// What [`crate::Performer::perform`] reports: the kernel's return
 /// value and, on success, the affected mounts read back by unique
 /// ID. A failure carries no effect (a failed `mount(2)` or
@@ -221,6 +512,53 @@ pub enum Observed {
         /// propagation counterparts and, for a detach, subtrees.
         removed_kernel_ids: Vec<u64>,
     },
+    /// The uniform observation, valid for every request: the call's
+    /// return value and the whole mount table read back after it
+    /// (`listmount(2)` + `statmount(2)`). For a namespace-creating
+    /// request the table is the *new* namespace's (its mounts carry
+    /// the new kernel IDs the model binds to its copies); for every
+    /// other request it is the caller's namespace. A failed call may
+    /// pass an empty table (nothing to compare) or the unchanged one.
+    Table {
+        /// `Ok(return value)` or `Err(errno)`.
+        result: Result<i64, Errno>,
+        /// The mount table after the call.
+        mounts: Vec<KernelMount>,
+    },
+}
+
+/// Which tasks an [`FsRetarget`] applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetargetScope {
+    /// Only this task (the caller of `unshare(2)`), if its
+    /// reference equals `from`.
+    Task(TaskKey),
+    /// The child a `clone(2)` with `CLONE_NEWNS` creates (its key is
+    /// the consumer's), if its inherited reference equals `from`.
+    NewChild,
+    /// Every task whose reference equals `from` (`pivot_root(2)`
+    /// moves the root and working directory of every task that had
+    /// the old root there).
+    AllTasks,
+}
+
+/// A rewrite of task filesystem references (root directory and
+/// working directory) implied by a committed transition. The model
+/// does not track every task's root and working directory (the
+/// consumer does, as [`CallerContext`] values); it tells the
+/// consumer which references moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsRetarget {
+    /// Whose references move.
+    pub scope: RetargetScope,
+    /// The old location.
+    pub from: PathInNs,
+    /// The new location.
+    pub to: PathInNs,
+    /// Whether root directories equal to `from` move.
+    pub roots: bool,
+    /// Whether working directories equal to `from` move.
+    pub cwds: bool,
 }
 
 /// Why a request was refused. Linux-rule variants carry Linux's
@@ -228,7 +566,55 @@ pub enum Observed {
 /// refusal by name of a request Linux would accept, always with
 /// `EPERM`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefuseReason {
+    /// A path operand's lookup failed; the errno is the lookup's,
+    /// returned in Linux's order among the call's checks.
+    PathLookup,
+    /// The operand is on a mount outside the caller's mount
+    /// namespace (`EINVAL`).
+    NotInNamespace,
+    /// The mount is locked to its parent by a more privileged
+    /// namespace (`MNT_LOCKED`): it cannot be unmounted or moved on
+    /// its own (`EINVAL`).
+    LockedMount,
+    /// A remount would clear a per-mount flag a more privileged
+    /// namespace locked (`MNT_LOCK_*`, `EPERM`).
+    LockedFlags,
+    /// A non-recursive bind of a location with locked submounts
+    /// would reveal what they cover (`EINVAL`).
+    LockedChildren,
+    /// The caller lacks `CAP_SYS_ADMIN` over the superblock's user
+    /// namespace (`EPERM`; plain remount).
+    SuperblockNotCapable,
+    /// No filesystem type given for a new mount (`EINVAL`).
+    MissingFsType,
+    /// The filesystem type is not one Linux knows (`ENODEV`).
+    UnknownFsType,
+    /// Mount data the filesystem rejects (`EINVAL`).
+    BadMountData,
+    /// A new proc or sysfs instance would reveal more than the
+    /// caller's namespace already shows (`EPERM`).
+    TooRevealing,
+    /// An operand that must be a directory is not (`ENOTDIR`).
+    NotDirectory,
+    /// A shared mount where the operation forbids one (`EINVAL`:
+    /// moving from a shared parent; `pivot_root` with shared
+    /// propagation).
+    SharedPropagation,
+    /// Moving a tree with an unbindable mount under a shared
+    /// mount (`EINVAL`).
+    UnbindableInTree,
+    /// Moving a mount into its own subtree (`ELOOP`).
+    MountLoop,
+    /// `pivot_root` onto the current root (`EBUSY`).
+    PivotBusy,
+    /// `pivot_root` operands in the wrong relationship (`EINVAL`:
+    /// not a mount point, not attached, or *put_old* not under
+    /// *new_root*, or *new_root* not under the current root).
+    PivotInvalid,
+    /// `unshare(CLONE_NEWUSER)` by a chrooted caller (`EPERM`).
+    Chrooted,
     /// Unknown or contradictory flag bits (`EINVAL`).
     InvalidFlags,
     /// The caller lacks `CAP_SYS_ADMIN` in the owning user
@@ -271,6 +657,23 @@ impl RefuseReason {
             RefuseReason::NotMountPoint => "not-mount-point",
             RefuseReason::NoFollowFinalSymlink => "nofollow-final-symlink",
             RefuseReason::NamespaceRoot => "namespace-root",
+            RefuseReason::PathLookup => "path-lookup",
+            RefuseReason::NotInNamespace => "not-in-namespace",
+            RefuseReason::LockedMount => "locked-mount",
+            RefuseReason::LockedFlags => "locked-flags",
+            RefuseReason::LockedChildren => "locked-children",
+            RefuseReason::SuperblockNotCapable => "superblock-not-capable",
+            RefuseReason::MissingFsType => "missing-fs-type",
+            RefuseReason::UnknownFsType => "unknown-fs-type",
+            RefuseReason::BadMountData => "bad-mount-data",
+            RefuseReason::TooRevealing => "too-revealing",
+            RefuseReason::NotDirectory => "not-directory",
+            RefuseReason::SharedPropagation => "shared-propagation",
+            RefuseReason::UnbindableInTree => "unbindable-in-tree",
+            RefuseReason::MountLoop => "mount-loop",
+            RefuseReason::PivotBusy => "pivot-busy",
+            RefuseReason::PivotInvalid => "pivot-invalid",
+            RefuseReason::Chrooted => "chrooted",
             RefuseReason::Unsupported(what) => what,
         }
     }
@@ -315,6 +718,36 @@ pub struct Committed {
     /// Mounts removed from visibility (deleted, or detached under
     /// `MNT_DETACH`, whose records stay for descriptor lookups).
     pub removed: Vec<MountId>,
+    /// Existing mounts whose flags, propagation, parent or mount
+    /// point the transition changed.
+    pub changed: Vec<MountId>,
+    /// The mount namespace a namespace-creating request created.
+    pub new_mount_ns: Option<NsId>,
+    /// The user namespace node created for `CLONE_NEWUSER`.
+    pub new_user_ns: Option<NsId>,
+    /// Root and working-directory rewrites the consumer applies to
+    /// its tasks (`unshare(2)` moves the caller's to the copies;
+    /// `pivot_root(2)` moves every task's that were at the old
+    /// root).
+    pub retargets: Vec<FsRetarget>,
+}
+
+impl Committed {
+    pub(crate) fn simple(
+        guest: Result<(), Errno>,
+        created: Vec<MountId>,
+        removed: Vec<MountId>,
+    ) -> Self {
+        Committed {
+            guest,
+            created,
+            removed,
+            changed: Vec::new(),
+            new_mount_ns: None,
+            new_user_ns: None,
+            retargets: Vec::new(),
+        }
+    }
 }
 
 /// An admission decision.
@@ -331,6 +764,8 @@ pub enum Decision<'m> {
 pub(crate) enum Plan {
     Bind(crate::bind::BindPlan),
     Umount(crate::umount::UmountPlan),
+    /// A transition committed through the uniform table engine.
+    Table(crate::transition::TablePlan),
 }
 
 /// An admitted, uncommitted transition. It borrows the model
@@ -354,9 +789,37 @@ impl Pending<'_> {
         ids: &mut dyn IdSource,
         clock: &mut dyn Clock,
     ) -> Result<Committed, Divergence> {
-        match self.plan {
-            Plan::Bind(plan) => crate::bind::commit_bind(self.model, plan, observed, ids, clock),
-            Plan::Umount(plan) => crate::umount::commit_umount(self.model, plan, observed),
+        match (self.plan, observed) {
+            (Plan::Bind(plan), observed @ Observed::Table { .. }) => {
+                let plan = crate::transition::TablePlan::from_bind(self.model, plan);
+                crate::transition::commit_table(self.model, plan, observed, ids, clock)
+            }
+            (Plan::Umount(plan), observed @ Observed::Table { .. }) => {
+                let ns = self.model.mounts[&plan.victims[0]].ns;
+                let plan = crate::transition::TablePlan::from_umount(plan, ns);
+                crate::transition::commit_table(self.model, plan, observed, ids, clock)
+            }
+            (Plan::Bind(plan), observed) => {
+                crate::bind::commit_bind(self.model, plan, observed, ids, clock)
+            }
+            (Plan::Umount(plan), observed) => {
+                crate::umount::commit_umount(self.model, plan, observed)
+            }
+            (Plan::Table(plan), observed) => {
+                crate::transition::commit_table(self.model, plan, observed, ids, clock)
+            }
+        }
+    }
+
+    /// The mount data the performer passes instead of the guest's,
+    /// when the model creates a filesystem and computed an
+    /// effective option set (for example an omitted tmpfs `size=`
+    /// made explicit from [`crate::Presentation::memory_size`]).
+    /// `None`: perform the guest's call byte for byte.
+    pub fn effective_data(&self) -> Option<&[u8]> {
+        match &self.plan {
+            Plan::Table(plan) => plan.effective_data(),
+            _ => None,
         }
     }
 
