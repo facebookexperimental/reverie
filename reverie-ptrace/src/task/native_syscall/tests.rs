@@ -28,6 +28,32 @@ fn default_continuation_needs_no_native_owner_or_transport_lookup() {
         .unwrap();
 }
 
+#[test]
+fn required_tail_distinguishes_native_restart_from_synthetic_not_run() {
+    let restart = Err(Errno::ERESTARTSYS);
+    assert_eq!(
+        AttemptState::Settled(NativeSyscallEvent::NativeResult(restart)).check_tail_result(restart),
+        Ok(())
+    );
+    assert_eq!(
+        AttemptState::Settled(NativeSyscallEvent::ProvedNotRun).check_tail_result(restart),
+        Err("native-completion-tail-not-run-restart-unproven")
+    );
+    for state in [
+        AttemptState::Prepared,
+        AttemptState::TransitionStarted,
+        AttemptState::Issued,
+        AttemptState::Unobserved,
+        AttemptState::Settled(NativeSyscallEvent::EffectsComplete),
+        AttemptState::Settled(NativeSyscallEvent::NativeResult(Ok(1))),
+    ] {
+        assert_eq!(
+            state.check_tail_result(restart),
+            Err("native-completion-tail-result-unproven")
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 enum Mode {
     #[default]

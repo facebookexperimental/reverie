@@ -19196,10 +19196,13 @@ impl<L: Tool + 'static> TracedTask<L> {
                     let result = self
                         .run_pending_in_place(task, nr, args, false, Some(&native))
                         .await?;
+                    native
+                        .check_tail_result(result)
+                        .map_err(|reason| self.input_failure(reason))?;
                     // A returning Tool callback normally writes this result.
-                    // A tail cancels that callback instead. In particular, a
-                    // signal before native issue proves NotRun and synthesizes
-                    // ERESTARTSYS, which the kernel must see when resumed.
+                    // A tail cancels that callback instead. Only the exact
+                    // attempt's native result is eligible here: a synthetic
+                    // NotRun restart needs signal ownership we have not proved.
                     set_ret(
                         &self.assume_stopped(),
                         result.unwrap_or_else(|errno| -(errno.into_raw() as i64)) as u64,

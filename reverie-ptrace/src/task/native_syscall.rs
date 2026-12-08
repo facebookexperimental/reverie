@@ -94,6 +94,18 @@ impl NativeCallContext {
             None => task.read_value(Addr::<u64>::from_raw(address)?).ok(),
         }
     }
+
+    /// A required exact tail may publish only this attempt's native result.
+    /// Mechanical completion alone does not authenticate a synthesized return
+    /// value or the signal processing needed to restart an unissued syscall.
+    pub(super) fn check_tail_result(&self, result: Result<i64, Errno>) -> Result<(), &'static str> {
+        let attempt = self.attempt.lock().unwrap();
+        let attempt = attempt
+            .as_ref()
+            .ok_or("native-completion-tail-result-unproven")?;
+        let state = *attempt.state.lock().unwrap();
+        state.check_tail_result(result)
+    }
 }
 
 struct NativeCallActivity(NativeOperationAttempt);
@@ -121,7 +133,23 @@ enum AttemptState {
     TransitionStarted,
     Issued,
     Unobserved,
-    Settled,
+    Settled(NativeSyscallEvent),
+}
+
+impl AttemptState {
+    fn is_settled(self) -> bool {
+        matches!(self, Self::Settled(_))
+    }
+
+    fn check_tail_result(self, result: Result<i64, Errno>) -> Result<(), &'static str> {
+        match self {
+            Self::Settled(NativeSyscallEvent::NativeResult(actual)) if actual == result => Ok(()),
+            Self::Settled(NativeSyscallEvent::ProvedNotRun) => {
+                Err("native-completion-tail-not-run-restart-unproven")
+            }
+            _ => Err("native-completion-tail-result-unproven"),
+        }
+    }
 }
 
 /// Observer-free retention, installed before preparation can yield. It keeps
@@ -165,9 +193,9 @@ impl NativeAttempt {
                     *state = AttemptState::Unobserved;
                 }
                 (NativeSyscallEvent::ResultUnobserved, _) => return Ok(()),
-                (_, AttemptState::Settled) => return Ok(()),
+                (_, AttemptState::Settled(_)) => return Ok(()),
                 _ => {
-                    *state = AttemptState::Settled;
+                    *state = AttemptState::Settled(event);
                     if let Some(activity) = &self.activity {
                         activity.effects_ended();
                     }
@@ -262,7 +290,7 @@ impl FatalSession {
                 && !transport
                     .as_ref()
                     .is_some_and(|transport| Arc::ptr_eq(transport, attempt))
-                && *attempt.state.lock().unwrap() != AttemptState::Settled
+                && !attempt.state.lock().unwrap().is_settled()
         }) {
             Err("native-completion-required-before-continuation")
         } else {
@@ -332,7 +360,7 @@ impl FatalSession {
         let mut attempts = self.native_attempts.lock().unwrap();
         let mut removed_required = false;
         attempts.retain(|attempt| {
-            if *attempt.state.lock().unwrap() == AttemptState::Settled {
+            if attempt.state.lock().unwrap().is_settled() {
                 removed_required |= attempt.completion_requirement
                     == NativeCompletionRequirement::BeforeGuestResume;
                 false
