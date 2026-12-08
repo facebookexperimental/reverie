@@ -140,6 +140,7 @@ mod root;
 use root::*;
 mod file;
 mod mount_ns;
+pub(crate) mod pid_ns;
 use file::*;
 pub use mount_ns::PivotsFollowed;
 pub use mount_ns::PrivateMountNamespace;
@@ -445,6 +446,11 @@ pub struct ElfExecutor {
     // joins them. Keyed by PID, which is never reissued within a run.
     namespace_orphanage: Arc<Mutex<std::collections::BTreeMap<i32, PendingProcess>>>,
     process_action: Option<ProcessAction>,
+    /// The pids below the outermost PID namespace of the child the staged
+    /// fork or clone makes, with its outermost pid, handed out when it was
+    /// staged so that its creator's call returns the child's pid in the
+    /// creator's namespace (`pid_ns`).
+    pending_child_pids: std::sync::Mutex<Option<(i32, pid_ns::TaskPids)>>,
     pending_segment: Option<(SegmentBase, u64)>,
     current_user_stack_pointer: Option<u64>,
     exit_status: Option<ExitStatus>,
@@ -565,6 +571,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         host_metadata_timestamps: false,
         tool_directory: None,
         private_mount_namespace: None,
+        pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
         extension_table: Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",

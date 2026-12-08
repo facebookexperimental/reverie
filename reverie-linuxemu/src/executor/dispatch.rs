@@ -806,13 +806,21 @@ fn execute_basic_syscall_inner(
             // TODO-HUMAN-REVIEW(D134878982): Review legacy getdents (host linux_dirent records).
             getdents(&mut ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_getpid as u64 => i64::from(state.pid),
+        // In the task's own PID namespace (`pid_ns`).
+        _ if number == libc::SYS_getpid as u64 => {
+            i64::from(state.pid_namespaces.own_tgid(state.pid))
+        }
         _ if number == libc::SYS_gettid as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-132): Review distinct KVM thread IDs.
-            i64::from(state.tid)
+            i64::from(state.pid_namespaces.own_tid(state.tid))
         }
-        _ if number == libc::SYS_getppid as u64 => i64::from(state.guest_parent_pid()),
+        _ if number == libc::SYS_getppid as u64 => i64::from(
+            state
+                .pid_namespaces
+                .own_parent()
+                .unwrap_or_else(|| state.guest_parent_pid()),
+        ),
         _ if number == libc::SYS_wait4 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             return match wait4_result(memory, state, args) {
@@ -1077,7 +1085,25 @@ fn execute_basic_syscall_inner(
             || number == libc::SYS_tgkill as u64 =>
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return kill_signal(state, number, args);
+            // Pids the caller names are in its own PID namespace (`pid_ns`);
+            // one no task there has names none (ESRCH). A process group or
+            // every process (0, -1, -pgid) keeps the existing selection.
+            let mut args = *args;
+            let named = if number == libc::SYS_tgkill as u64 {
+                2
+            } else {
+                1
+            };
+            for slot in args.iter_mut().take(named) {
+                let pid = *slot as i32;
+                if pid > 0 {
+                    match state.pid_namespaces.outermost_of(pid) {
+                        Some(outermost) => *slot = outermost as u32 as u64,
+                        None => return continue_with(negative_errno(libc::ESRCH)),
+                    }
+                }
+            }
+            return kill_signal(state, number, &args);
         }
         _ if number == libc::SYS_rt_sigqueueinfo as u64
             || number == libc::SYS_rt_tgsigqueueinfo as u64 =>

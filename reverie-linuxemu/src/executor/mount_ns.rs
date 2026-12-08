@@ -426,8 +426,13 @@ const HOST_THREAD_NAMESPACES: libc::c_int =
 // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): Review per-task namespaces on KVM.
 pub(super) fn unshare(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     let flags = args[0] as libc::c_int;
-    if flags & !(HOST_THREAD_NAMESPACES | libc::CLONE_FS) != 0 {
+    if flags & !(HOST_THREAD_NAMESPACES | libc::CLONE_FS | libc::CLONE_NEWPID) != 0 {
         return negative_errno(libc::ENOSYS);
+    }
+    // A PID namespace for the caller's next children, which this provider
+    // keeps itself (`pid_ns`); the caller stays in its own.
+    if flags & libc::CLONE_NEWPID != 0 {
+        state.pid_namespaces.unshare_for_children();
     }
     let namespaces = flags & HOST_THREAD_NAMESPACES;
     if namespaces == 0 {
