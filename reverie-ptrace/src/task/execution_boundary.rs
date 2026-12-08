@@ -344,12 +344,13 @@ impl<L: Tool + 'static> TracedTask<L> {
             if kind != Kind::ArrivedAtSyscall {
                 check_no_queued_siginfo(task)?;
             }
-            // A missing or failed perf counter must refuse before the custody
-            // mutex or interlock is acquired. The ordinary infallible timer
-            // API can panic; using it here would poison terminal recovery.
+            // The clock's counter page may need a ptrace request to switch the
+            // stopped task out before reading it. Capture before the custody
+            // mutex/interlock: read errnos refuse, and any existing perf
+            // invariant panic must not poison terminal recovery.
             let clock = self
                 .timer
-                .try_read_clock()
+                .try_read_clock_at(task)
                 .map_err(|error| Refusal::StopUnproved(format!("clock read: {error}")))?;
             let mut state = custody.state.lock().unwrap();
             let allowed = match kind {

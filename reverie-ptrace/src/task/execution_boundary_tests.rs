@@ -45,6 +45,7 @@ enum Case {
     DeferredTail,
     SharedQueuedSigtrap,
     ThreadQueuedSigtrap,
+    ArrivedClock,
     Fork,
     Exec,
     Signal,
@@ -108,9 +109,42 @@ struct Seen {
     handled: usize,
 }
 
+#[derive(Debug)]
+struct ClockRead {
+    kind: ExecutionBoundaryKind,
+    forced: bool,
+    completed_switches: u64,
+    switches_at_read: Option<u64>,
+}
+
+struct ForceSwitchOut {
+    previous_forced: bool,
+    previous_switches: u64,
+    previous_read: Option<u64>,
+}
+
+impl ForceSwitchOut {
+    fn new() -> Self {
+        Self {
+            previous_forced: crate::timer::SWITCH_OUT_FORCED_FOR_TEST.replace(true),
+            previous_switches: crate::timer::SWITCH_OUTS_FOR_TEST.get(),
+            previous_read: crate::timer::CLOCK_READ_SWITCH_OUTS_FOR_TEST.replace(None),
+        }
+    }
+}
+
+impl Drop for ForceSwitchOut {
+    fn drop(&mut self) {
+        crate::timer::SWITCH_OUT_FORCED_FOR_TEST.set(self.previous_forced);
+        crate::timer::SWITCH_OUTS_FOR_TEST.set(self.previous_switches);
+        crate::timer::CLOCK_READ_SWITCH_OUTS_FOR_TEST.set(self.previous_read);
+    }
+}
+
 #[derive(Default)]
 struct Evidence {
     boundaries: Mutex<Vec<Seen>>,
+    clock_reads: Mutex<Vec<ClockRead>>,
     handlers: AtomicUsize,
     alias_refusals: AtomicUsize,
     observer_dropped: AtomicUsize,
@@ -169,6 +203,17 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
         state: &usize,
         boundary: &dyn ExecutionBoundary,
     ) -> Result<(), Error> {
+        if self.0.case == Case::ArrivedClock {
+            // Capture the reader's checkpoint before this test makes any
+            // ptrace request. Checking only the count at callback time would
+            // accept a clock read followed by a late switch-out request.
+            global.evidence.clock_reads.lock().unwrap().push(ClockRead {
+                kind: boundary.kind(),
+                forced: crate::timer::SWITCH_OUT_FORCED_FOR_TEST.get(),
+                completed_switches: crate::timer::SWITCH_OUTS_FOR_TEST.get(),
+                switches_at_read: crate::timer::CLOCK_READ_SWITCH_OUTS_FOR_TEST.get(),
+            });
+        }
         boundary.check_current().unwrap();
         let evidence = &global.evidence;
         assert_eq!(*state, evidence.handlers.load(Ordering::SeqCst));
@@ -230,6 +275,13 @@ impl ExecutionBoundaryObserver<Global, usize> for Observer {
         evidence.entered.notify_one();
         if self.0.case == Case::ObserverError {
             return Err(anyhow::anyhow!("execution observer test refused").into());
+        }
+        if self.0.case == Case::ArrivedClock
+            && boundary.kind() == ExecutionBoundaryKind::ArrivedAtSyscall
+        {
+            // Stop before dispatching the syscall. Assert the captured ordering
+            // after ordinary cleanup, including for a deliberately broken reader.
+            return Err(anyhow::anyhow!("arrival clock fixture complete").into());
         }
         if self.0.case == Case::Cancel {
             let _pending = PendingObserver(evidence.clone());
@@ -558,6 +610,49 @@ fn observer_error_never_becomes_application_permission() {
 }
 
 #[test]
+fn arrived_clock_reads_after_the_forced_switch_out() {
+    // run() keeps its callbacks on this libtest thread's LocalSet. Restore all
+    // three thread-local hooks on every return, including assertion failures.
+    let _forced = ForceSwitchOut::new();
+    let (marker, evidence, completed) = run(Case::ArrivedClock);
+    let error = completed.result.unwrap_err();
+    assert_eq!(
+        error.primary().to_string(),
+        "execution-boundary-observer-refused"
+    );
+    let diagnostic = format!("{error:#?}");
+    assert!(
+        diagnostic.contains("arrival clock fixture complete"),
+        "{diagnostic}"
+    );
+    assert_eq!(marker.read(), 1);
+    assert_eq!(evidence.handlers.load(Ordering::SeqCst), 0);
+    let rows = evidence.boundaries.lock().unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        [
+            ExecutionBoundaryKind::ReadyAfterStart,
+            ExecutionBoundaryKind::ArrivedAtSyscall,
+        ]
+    );
+    let reads = evidence.clock_reads.lock().unwrap();
+    assert_eq!(reads.len(), 2);
+    assert!(reads.iter().all(|read| read.forced), "{reads:?}");
+    assert_eq!(reads[0].kind, ExecutionBoundaryKind::ReadyAfterStart);
+    assert_eq!(reads[1].kind, ExecutionBoundaryKind::ArrivedAtSyscall);
+    let expected = reads[0].completed_switches.checked_add(1).unwrap();
+    assert_eq!(
+        reads[1].completed_switches, expected,
+        "Arrived must perform its own forced switch-out: {reads:?}"
+    );
+    assert_eq!(
+        reads[1].switches_at_read,
+        Some(expected),
+        "Arrived must complete that switch-out before reading the clock: {reads:?}"
+    );
+}
+
+#[test]
 fn killing_a_parked_callback_aborts_before_confirmed_terminal_cleanup() {
     let (marker, evidence, completed) = run(Case::Cancel);
     let error = completed.result.unwrap_err();
@@ -711,6 +806,8 @@ mod skip_signature {
         ReturnValue,
         OriginalSyscall,
         RetiredClock,
+        ExitedDuringSkip,
+        ExitStopDuringSkip,
     }
 
     struct Child(libc::pid_t);
@@ -791,15 +888,15 @@ mod skip_signature {
                 assert!(libc::WIFSTOPPED(status));
                 assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
                 assert_eq!(progress.read(), 0);
+                let options = libc::PTRACE_O_TRACESECCOMP
+                    | libc::PTRACE_O_EXITKILL
+                    | if matches!(check, Check::ExitStopDuringSkip) {
+                        libc::PTRACE_O_TRACEEXIT
+                    } else {
+                        0
+                    };
                 assert_eq!(
-                    unsafe {
-                        libc::ptrace(
-                            libc::PTRACE_SETOPTIONS,
-                            raw,
-                            0,
-                            libc::PTRACE_O_TRACESECCOMP | libc::PTRACE_O_EXITKILL,
-                        )
-                    },
+                    unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, raw, 0, options) },
                     0
                 );
                 let pid = Pid::from_raw(raw);
@@ -868,6 +965,92 @@ mod skip_signature {
                 assert_eq!(registers.orig_syscall() as i64, -1);
                 assert_eq!(stopped.getsiginfo().unwrap().si_code, libc::TRAP_BRKPT);
                 assert_eq!(progress.read(), 1);
+                if matches!(check, Check::ExitedDuringSkip | Check::ExitStopDuringSkip) {
+                    // The real step has issued, but its return has not yet been
+                    // authenticated by execution_skipped. Supersede that held
+                    // stop with SIGKILL and consume the same owner's actual
+                    // terminal observation, without racing the pre-step guard.
+                    assert_eq!(unsafe { libc::kill(raw, libc::SIGKILL) }, 0);
+                    let (stopped, _) = wait.assume_stopped();
+                    let terminal = if matches!(check, Check::ExitStopDuringSkip) {
+                        // The first PTRACE_EVENT_EXIT is published separately
+                        // from the ordinary FIFO. Obtain its actual marked
+                        // capability from this generation's retained exit owner.
+                        let exit_stop = traced.ptracer_waits.exit_stopped(&stopped).await.unwrap();
+                        let info = exit_stop.getsiginfo().unwrap();
+                        assert_eq!(info.si_signo, libc::SIGTRAP);
+                        assert_eq!(
+                            info.si_code,
+                            (libc::PTRACE_EVENT_EXIT << 8) | libc::SIGTRAP
+                        );
+                        assert_eq!(
+                            ExitStatus::from_raw(exit_stop.getevent().unwrap() as i32),
+                            ExitStatus::Signaled(Signal::SIGKILL, false)
+                        );
+                        Wait::Stopped(exit_stop, Event::Exit)
+                    } else {
+                        traced
+                            .ptracer_waits
+                            .wait_owned_stopped(stopped)
+                            .await
+                            .unwrap()
+                    };
+                    let expected = match (&terminal, check) {
+                        (
+                            Wait::Exited(tid, ExitStatus::Signaled(Signal::SIGKILL, false)),
+                            Check::ExitedDuringSkip,
+                        ) if *tid == pid => {
+                            child.0 = 0;
+                            "execution-boundary-identity-changed"
+                        }
+                        (Wait::Stopped(stopped, Event::Exit), Check::ExitStopDuringSkip) => {
+                            assert_eq!(stopped.generation(), generation);
+                            assert_eq!(
+                                ExitStatus::from_raw(stopped.getevent().unwrap() as i32),
+                                ExitStatus::Signaled(Signal::SIGKILL, false)
+                            );
+                            "execution-boundary-unclassified-continuation: interrupted syscall skip"
+                        }
+                        _ => panic!("{check:?}: unexpected terminal observation {terminal:?}"),
+                    };
+                    let refused = traced.execution_skipped(&terminal).is_err();
+                    let reason = traced
+                        .fatal_session()
+                        .failure_snapshot()
+                        .map(|failure| failure.primary().to_string());
+                    let custody = traced.ptracer_waits.execution.get().unwrap();
+                    custody.recover_for_terminal().unwrap();
+                    custody.recover_for_terminal().unwrap();
+                    let reaped = match terminal {
+                        Wait::Stopped(stopped, Event::Exit) => {
+                            // This is the existing terminal-only continuation,
+                            // with the retained wait owner and held root slot.
+                            TracedTask::<()>::wait_after_exit_event(
+                                stopped,
+                                &traced.ptracer_waits,
+                                Some(traced.ordinary_held_stop.clone()),
+                            )
+                            .await
+                            .unwrap()
+                        }
+                        exited => exited,
+                    };
+                    if matches!(&reaped, Wait::Exited(tid, _) if *tid == pid) {
+                        child.0 = 0;
+                    }
+                    assert!(matches!(
+                        reaped,
+                        Wait::Exited(tid, ExitStatus::Signaled(Signal::SIGKILL, false)) if tid == pid
+                    ));
+                    assert!(traced.timer.close_after_failure().is_empty());
+                    assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+                    assert_eq!(progress.read(), 1);
+                    // Check classification after reaping, so a planted missing
+                    // refusal cannot strand the child at its terminal stop.
+                    assert!(refused, "{check:?}: terminal skip observation was accepted");
+                    assert_eq!(reason.as_deref(), Some(expected));
+                    return;
+                }
                 match check {
                     Check::InstructionPointer => *registers.ip_mut() += 1,
                     Check::StackPointer => *registers.stack_ptr_mut() += 8,
@@ -876,6 +1059,9 @@ mod skip_signature {
                         *registers.orig_syscall_mut() = libc::SYS_getpid as u64;
                     }
                     Check::Unchanged | Check::RetiredClock => {}
+                    Check::ExitedDuringSkip | Check::ExitStopDuringSkip => {
+                        unreachable!("terminal observations return after acknowledged cleanup")
+                    }
                 }
                 stopped.setregs(&registers).unwrap();
                 let observed = stopped.getregs().unwrap();
@@ -994,5 +1180,15 @@ mod skip_signature {
     #[test]
     fn retired_clock_refuses_ready_without_poisoning_custody() {
         assert_case(Check::RetiredClock);
+    }
+
+    #[test]
+    fn exited_during_skip_refuses_changed_identity() {
+        assert_case(Check::ExitedDuringSkip);
+    }
+
+    #[test]
+    fn exit_stop_during_skip_refuses_interrupted_transport() {
+        assert_case(Check::ExitStopDuringSkip);
     }
 }

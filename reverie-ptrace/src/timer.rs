@@ -151,9 +151,12 @@ thread_local! {
     static HALVED_STAGES_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Makes [`TimerImpl::switch_out`] wait on this thread as where the
     /// counter's page needs it, whatever this host's page publishes.
-    static SWITCH_OUT_FORCED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SWITCH_OUT_FORCED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The waits [`TimerImpl::switch_out`] made on this thread.
-    static SWITCH_OUTS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static SWITCH_OUTS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Completed switch-out waits at the optional clock read itself, so a test
+    /// can distinguish waiting before the read from waiting after it.
+    pub(crate) static CLOCK_READ_SWITCH_OUTS_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a notification due `notification` RCBs ahead, `margin` short of
@@ -771,15 +774,21 @@ impl Timer {
         self.inner().read_clock()
     }
 
-    /// Observe the same thread-local clock without panicking when its counter
-    /// is unavailable or cannot be read. Optional execution custody must refuse
-    /// before retaining an interlock if it cannot capture this observation.
-    pub(crate) fn try_read_clock(&self) -> Result<u64, Errno> {
-        self.inner
-            .as_ref()
-            .ok_or(Errno::ENODEV)?
-            .clock
-            .ctr_value_fast()
+    /// Observe the stopped task's clock after the switch-out required by its
+    /// counter page. Counter absence and read errnos are returned; existing
+    /// perf descheduling and consistency-check panics are not caught. Callers
+    /// must capture this before locking custody or retaining an interlock.
+    pub(crate) fn try_read_clock_at(&self, task: &Stopped) -> Result<u64, Errno> {
+        self.inner.as_ref().ok_or(Errno::ENODEV)?.switch_out(task);
+        self.try_read_clock()
+    }
+
+    /// The caller has established the counter's switch-out requirement.
+    fn try_read_clock(&self) -> Result<u64, Errno> {
+        let timer = self.inner.as_ref().ok_or(Errno::ENODEV)?;
+        #[cfg(test)]
+        CLOCK_READ_SWITCH_OUTS_FOR_TEST.set(Some(SWITCH_OUTS_FOR_TEST.get()));
+        timer.clock.ctr_value_fast()
     }
 
     /// Observe the existing counting clock without changing a timer request.
@@ -2491,9 +2500,9 @@ impl TimerImpl {
         #[cfg(not(test))]
         let forced = false;
         if forced || self.clock.fast_read_needs_switch_out() {
+            let _ = task.getsiginfo();
             #[cfg(test)]
             SWITCH_OUTS_FOR_TEST.set(SWITCH_OUTS_FOR_TEST.get() + 1);
-            let _ = task.getsiginfo();
         }
     }
 
