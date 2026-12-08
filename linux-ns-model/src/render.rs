@@ -55,6 +55,14 @@ fn below_dir<'p>(dir: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
     rest.strip_prefix(b"/")
 }
 
+/// The comma-separated tokens of an options field.
+fn option_tokens(field: &[u8]) -> Vec<&[u8]> {
+    field
+        .split(|b| *b == b',')
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// One mount as a viewer sees it: the mount, its shown root field,
 /// and its shown mount point (relative to the viewer's root).
 struct ViewRow<'a> {
@@ -236,10 +244,15 @@ impl Model {
 
     /// Render `/proc/<pid>/mounts` for the same viewer, in
     /// `proc(5)` format (`source target fstype options 0 0`). The
-    /// options field merges per-mount and superblock tokens the
-    /// way the kernel's `show_vfsmnt` does: mount flags first,
-    /// then superblock tokens not already present.
+    /// options field is built as the kernel's `show_vfsmnt`
+    /// (fs/proc_namespace.c) builds it: `ro` when the mount or its
+    /// superblock is read-only (`__mnt_is_readonly`), else `rw`; the
+    /// superblock flags (`show_sb_opts`: sync, dirsync, mand,
+    /// lazytime); the per-mount flags (`show_vfsmnt_opts`); then the
+    /// filesystem's own options (`show_options`). Neither the mount's
+    /// nor the superblock's own `ro`/`rw` token appears again.
     pub fn render_mounts(&self, ns: NsId, viewer_root: &PathInNs) -> Vec<u8> {
+        const SB_FLAGS: [&[u8]; 4] = [b"sync", b"dirsync", b"mand", b"lazytime"];
         let mut out = Vec::new();
         for row in self.view_rows(ns, viewer_root) {
             let m = row.mount;
@@ -249,12 +262,20 @@ impl Model {
             escape(&mut out, &row.mount_point);
             out.push(b' ');
             escape(&mut out, &sb.facts.fs_type);
-            let mut opts: Vec<&[u8]> = m.mount_options.split(|b| *b == b',').collect();
-            for tok in sb.facts.super_options.split(|b| *b == b',') {
-                if !opts.contains(&tok) {
-                    opts.push(tok);
-                }
-            }
+            let mount_tokens = option_tokens(&m.mount_options);
+            let sb_tokens = option_tokens(&sb.facts.super_options);
+            let is_mode = |t: &&[u8]| matches!(*t, b"ro" | b"rw");
+            let readonly =
+                mount_tokens.first() == Some(&&b"ro"[..]) || sb_tokens.first() == Some(&&b"ro"[..]);
+            let mut opts: Vec<&[u8]> = alloc::vec![if readonly { b"ro" } else { b"rw" }];
+            opts.extend(sb_tokens.iter().filter(|t| SB_FLAGS.contains(t)));
+            opts.extend(mount_tokens.iter().filter(|t| !is_mode(t)));
+            opts.extend(
+                sb_tokens
+                    .iter()
+                    .skip(usize::from(sb_tokens.first().is_some_and(is_mode)))
+                    .filter(|t| !SB_FLAGS.contains(t)),
+            );
             out.push(b' ');
             for (i, tok) in opts.iter().enumerate() {
                 if i > 0 {
