@@ -140,6 +140,7 @@ mod root;
 use root::*;
 mod file;
 mod mount_ns;
+pub(crate) mod pid_ns;
 use file::*;
 pub use mount_ns::PivotsFollowed;
 pub use mount_ns::PrivateMountNamespace;
@@ -445,6 +446,11 @@ pub struct ElfExecutor {
     // joins them. Keyed by PID, which is never reissued within a run.
     namespace_orphanage: Arc<Mutex<std::collections::BTreeMap<i32, PendingProcess>>>,
     process_action: Option<ProcessAction>,
+    /// The pids below the outermost PID namespace of the child the staged
+    /// fork or clone makes, with its outermost pid, handed out when it was
+    /// staged so that its creator's call returns the child's pid in the
+    /// creator's namespace (`pid_ns`).
+    pending_child_pids: std::sync::Mutex<Option<(i32, pid_ns::TaskPids)>>,
     pending_segment: Option<(SegmentBase, u64)>,
     current_user_stack_pointer: Option<u64>,
     exit_status: Option<ExitStatus>,
@@ -565,6 +571,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         host_metadata_timestamps: false,
         tool_directory: None,
         private_mount_namespace: None,
+        pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
         extension_table: Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",
@@ -3963,6 +3970,53 @@ mod tests {
                 [missing, 0x800, length, 0, 0, 0]
             ),
             negative_errno(libc::ENOENT)
+        );
+    }
+
+    /// An overlayfs whiteout, a character device 0:0, is made by the host
+    /// kernel, which lets any caller make one (`vfs_mknod`), so the guest gets
+    /// the host's own answer for the same call; any other device node stays
+    /// EPERM.
+    #[test]
+    fn mknodat_makes_an_overlayfs_whiteout_as_the_host_does() {
+        let root = TestDir::new();
+        let native = root.0.join("native");
+        let native_path = CString::new(native.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        let expected =
+            if unsafe { libc::mknod(native_path.as_ptr(), libc::S_IFCHR | 0o600, 0) } == 0 {
+                0
+            } else {
+                negative_errno(std::io::Error::last_os_error().raw_os_error().unwrap())
+            };
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let mknodat =
+            |memory: &mut GuestMemory, state: &mut LoadedStaticElf, name: &str, device| {
+                write_c_string(memory, 0x100, name);
+                syscall_result(
+                    memory,
+                    state,
+                    libc::SYS_mknodat,
+                    [
+                        libc::AT_FDCWD as u64,
+                        0x100,
+                        (libc::S_IFCHR | 0o600) as u64,
+                        device,
+                        0,
+                        0,
+                    ],
+                )
+            };
+        assert_eq!(mknodat(&mut memory, &mut state, "whiteout", 0), expected);
+        if expected == 0 {
+            let metadata = std::fs::symlink_metadata(root.0.join("whiteout")).unwrap();
+            assert!(metadata.file_type().is_char_device());
+            assert_eq!(metadata.rdev(), 0);
+        }
+        assert_eq!(
+            mknodat(&mut memory, &mut state, "null", libc::makedev(1, 3)),
+            negative_errno(libc::EPERM)
         );
     }
 

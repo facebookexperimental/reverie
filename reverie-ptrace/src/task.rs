@@ -20999,6 +20999,15 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
         crate::link_path::read(tid, link, |tid| session.traced_directories(tid))
     }
 
+    /// The kernel's `NSpid` of thread `tid`, read by the tracer while this
+    /// thread is stopped, for a live thread this session traces, through the
+    /// `/proc/<tid>` directory the session retained for it
+    /// (`crate::signal_sets::read_namespace_pids`).
+    fn namespace_pids(&self, tid: Pid) -> Result<Vec<i32>, reverie::FactError> {
+        let session = &self.global_state.fatal_session;
+        crate::signal_sets::read_namespace_pids(tid, |tid| session.traced_directories(tid))
+    }
+
     /// The kernel's own `maps` of thread `tid`'s address space, read by the
     /// tracer while this thread is stopped, for a live thread this session
     /// traces, in any of its processes, through the `/proc/<tid>` directory

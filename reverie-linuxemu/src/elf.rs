@@ -408,6 +408,10 @@ pub struct TaskLifecycleTable {
         std::sync::Weak<std::sync::Mutex<crate::signal::ThreadSignalState>>,
     >,
     process_exits: std::collections::BTreeMap<(i32, u64), ProcessExitState>,
+    /// The `NSpid` of each live task below the outermost PID namespace
+    /// (`crate::executor::pid_ns`), by its outermost pid
+    /// (`Guest::namespace_pids`). A task not listed is in the outermost alone.
+    namespace_pids: std::collections::BTreeMap<i32, Vec<i32>>,
     pub(crate) parent_death: parent_death::ParentDeathState,
     /// Thread-group id of the root guest the table was created for.
     root_tgid: Option<i32>,
@@ -504,6 +508,24 @@ impl TaskLifecycleTable {
             .and_then(SharedThreadSignalState::upgrade)
     }
 
+    /// Records the `NSpid` of live task `tid`, created below the outermost
+    /// PID namespace.
+    pub(crate) fn set_namespace_pids(&mut self, tid: i32, pids: Vec<i32>) {
+        self.namespace_pids.insert(tid, pids);
+    }
+
+    /// The `NSpid` of live task `tid`: its outermost pid alone where it is in
+    /// the outermost namespace; `None` for no live task.
+    pub(crate) fn namespace_pids(&self, tid: i32) -> Option<Vec<i32>> {
+        self.tasks.get(&tid)?;
+        Some(
+            self.namespace_pids
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| vec![tid]),
+        )
+    }
+
     pub(crate) fn ensure_registered(
         &mut self,
         tid: i32,
@@ -525,6 +547,7 @@ impl TaskLifecycleTable {
         {
             self.tasks.remove(&tid);
             self.signal_targets.remove(&tid);
+            self.namespace_pids.remove(&tid);
         }
     }
 
@@ -1273,6 +1296,10 @@ pub struct LoadedStaticElf {
     /// `reverie_kvm::KvmBackend::set_private_mount_namespace`; fork, clone
     /// and exec carry it unchanged.
     pub private_mount_namespace: Option<crate::executor::PrivateMountNamespace>,
+    /// This task's pids below the outermost PID namespace
+    /// (`crate::executor::pid_ns`). A fork or clone sets the child's own;
+    /// exec keeps the task's.
+    pub(crate) pid_namespaces: crate::executor::pid_ns::TaskPids,
     /// The run's optional-extension composition ([`crate::extension`]),
     /// installed on the loaded state before a backend runs it. Empty
     /// by default, and always empty under Hermit, so the seams are
@@ -1618,6 +1645,8 @@ impl LoadedStaticElf {
             host_metadata_timestamps: self.host_metadata_timestamps,
             tool_directory: self.tool_directory.clone(),
             private_mount_namespace: self.private_mount_namespace.clone(),
+            // The caller sets the child's own (`pid_ns::TaskPids::for_new_*`).
+            pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
             extension_table: self.extension_table.clone(),
             extensions: self.clone_extension_slots(extension_clone),
             thread_name: self.thread_name,
@@ -1877,6 +1906,7 @@ impl LoadedStaticElf {
         self.host_metadata_timestamps = previous.host_metadata_timestamps;
         self.tool_directory = previous.tool_directory;
         self.private_mount_namespace = previous.private_mount_namespace;
+        self.pid_namespaces = previous.pid_namespaces;
         // The composition survives exec; its per-task slots do not.
         // The previous slots drop with `previous` at the end of this
         // commit, and the new image starts from the factories. A
@@ -2695,6 +2725,7 @@ fn load_executable(
         host_metadata_timestamps: false,
         tool_directory: None,
         private_mount_namespace: None,
+        pid_namespaces: crate::executor::pid_ns::TaskPids::default(),
         extension_table: std::sync::Arc::new(crate::extension::ExtensionTable::empty()),
         extensions: Box::default(),
         thread_name,
