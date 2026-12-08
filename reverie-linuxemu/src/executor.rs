@@ -3839,6 +3839,107 @@ mod tests {
         assert_eq!(unsafe { libc::umount2(target.as_ptr(), 0) }, 0);
     }
 
+    /// A Unix socket bound through one of the caller's descriptor links
+    /// (`/proc/self/fd/<n>/NAME`, as conmon binds a socket whose full path is
+    /// longer than `sun_path`) is made in the directory that descriptor names,
+    /// not where the supervisor's descriptor of the same number points; a
+    /// relative path is made in the task's working directory, not the
+    /// supervisor's; and a connect through the descriptor spelling reaches the
+    /// socket.
+    #[test]
+    fn unix_socket_paths_through_descriptor_links_name_the_callers_directories() {
+        let root = TestDir::new();
+        std::fs::create_dir(root.0.join("d")).unwrap();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let directory = open_with_flags(
+            &mut memory,
+            &mut state,
+            root.0.join("d").to_str().unwrap(),
+            libc::O_PATH | libc::O_DIRECTORY,
+        );
+        assert!(directory >= 0, "{directory}");
+        let unix_socket = |memory: &mut GuestMemory, state: &mut LoadedStaticElf| {
+            let fd = syscall_result(
+                memory,
+                state,
+                libc::SYS_socket,
+                [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
+            );
+            assert!(fd >= 0, "socket: {fd}");
+            fd as u64
+        };
+        let address_of = |memory: &mut GuestMemory, path: &str| -> u64 {
+            let mut bytes = (libc::AF_UNIX as libc::sa_family_t).to_ne_bytes().to_vec();
+            bytes.extend_from_slice(path.as_bytes());
+            bytes.push(0);
+            memory.write(0x800, &bytes).unwrap();
+            bytes.len() as u64
+        };
+        let is_socket = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        };
+
+        let server = unix_socket(&mut memory, &mut state);
+        let through = format!("/proc/self/fd/{directory}/sock");
+        let length = address_of(&mut memory, &through);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_bind,
+                [server, 0x800, length, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(is_socket(&root.0.join("d/sock")), "{through}");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_listen,
+                [server, 1, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let client = unix_socket(&mut memory, &mut state);
+        let length = address_of(&mut memory, &through);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_connect,
+                [client, 0x800, length, 0, 0, 0]
+            ),
+            0
+        );
+
+        let relative = unix_socket(&mut memory, &mut state);
+        let length = address_of(&mut memory, "rel");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_bind,
+                [relative, 0x800, length, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(is_socket(&root.0.join("rel")));
+        // A descriptor the caller does not have: ENOENT, as below any.
+        let missing = unix_socket(&mut memory, &mut state);
+        let length = address_of(&mut memory, "/proc/self/fd/900/sock");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_bind,
+                [missing, 0x800, length, 0, 0, 0]
+            ),
+            negative_errno(libc::ENOENT)
+        );
+    }
+
     #[test]
     fn user_namespace_files_are_the_executor_namespace_s() {
         let root = TestDir::new();
