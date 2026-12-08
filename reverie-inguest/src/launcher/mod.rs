@@ -15,6 +15,11 @@ pub mod native;
 #[cfg(all(feature = "exec-native-injection", target_arch = "x86_64"))]
 pub mod native_frontend;
 
+// The exec service drives x86-64 registers and the x86-64 fixed gate page;
+// on aarch64 the route is never armed and an exec stays refused.
+#[cfg(target_arch = "x86_64")]
+mod exec_attach;
+
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -182,6 +187,24 @@ tokio::task_local! {
     static CONNECTION_ADMISSION: Arc<dyn ConnectionAdmission>;
 }
 
+/// How the launcher prepares each new image that a guest process executes
+/// through the exec service (see [`PreloadBackend::with_exec_attach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RearmPlan {
+    /// Map the gate page from the executing process's successor bootstrap
+    /// at the fixed gate address, install the exec window's `SIGSYS` action,
+    /// and let the new image's loader load the runtime through `LD_PRELOAD`;
+    /// the new image's runtime adopts the page and closes the window.
+    Preload,
+}
+
+tokio::task_local! {
+    /// The rearm plan every run started inside
+    /// [`PreloadBackend::with_exec_attach`] serves its exec requests with.
+    static EXEC_ATTACH: RearmPlan;
+}
+
 #[cfg(feature = "rpc-io-fixture")]
 struct RpcLaunchIssueCaptureForTest {
     connections: ConnectionMonitor,
@@ -238,6 +261,17 @@ impl PreloadBackend {
         future: F,
     ) -> F::Output {
         CONNECTION_ADMISSION.scope(admission, future).await
+    }
+
+    /// Runs `future` so that every run it starts with bootstrap data arms the
+    /// exec route: the launcher binds an exec socket beside the coordinator
+    /// socket, and a guest runtime that asks there before executing a new
+    /// image is held while it executes, and the new image is prepared by
+    /// `plan` before its first instruction (attach-around-exec). Runs started
+    /// outside such a scope, and every run on aarch64, leave the route
+    /// unarmed, so the runtime refuses an exec as before.
+    pub async fn with_exec_attach<F: Future>(plan: RearmPlan, future: F) -> F::Output {
+        EXEC_ATTACH.scope(plan, future).await
     }
 
     /// Runs `future` with the static-executable refusal disabled.
@@ -1580,10 +1614,22 @@ where
         (None, None, None)
     };
 
+    #[cfg(target_arch = "x86_64")]
+    let runtime = preload.clone();
     configure_in_guest_command_preload(&mut command, preload);
 
     let wait = match tool_data {
         Some(tool_data) => {
+            // Armed before the guest starts, so the route exists for every
+            // process of the run.
+            #[cfg(target_arch = "x86_64")]
+            let exec_service = match EXEC_ATTACH.try_with(|plan| *plan) {
+                Ok(RearmPlan::Preload) => Some(exec_attach::ExecAttachService::bind(
+                    directory.path(),
+                    &runtime,
+                )?),
+                Err(_) => None,
+            };
             // The site-patching selection the caller set on the command goes
             // in the bootstrap: the runtime honors it, and the guest neither
             // sees it in its environment nor can change it there.
@@ -1613,6 +1659,11 @@ where
             let mut child = child_command.spawn()?;
             drop(bootstrap);
             let wait = tokio::task::spawn_blocking(move || {
+                // The exec service runs on this leader-wait thread.
+                #[cfg(target_arch = "x86_64")]
+                if let Some(service) = exec_service {
+                    return service.serve_until_exit(child, capture_output);
+                }
                 if capture_output {
                     child.wait_with_output().map(ChildWait::Output)
                 } else {

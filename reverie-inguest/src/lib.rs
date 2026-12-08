@@ -80,6 +80,7 @@ pub mod arch;
 pub mod bootstrap;
 pub mod bootstrap_recipe;
 pub mod dispatch;
+pub mod exec_attach_abi;
 pub mod fmt;
 pub mod fork;
 pub mod guest;
