@@ -54,6 +54,9 @@ pub(crate) enum UnsentSignal {
     /// The signal's action at the target is the default stop, which this
     /// backend cannot perform. Nothing changed.
     DefaultStop,
+    /// A `SIGKILL`, and the backend that runs the target registered nothing
+    /// that ends its thread group (`ThreadGroupExit`). Nothing changed.
+    NoGroupExit,
     /// A signalfd of the target has no keeper (nothing changed), or a
     /// readiness update failed after the signal was queued, as a send within
     /// a process reports it.
@@ -86,6 +89,14 @@ impl ProcessSignalRegistry {
         use UnsentSignal::TargetChanged;
         let process = destination.process();
         let binding = self.lookup(process).ok_or(TargetChanged)?;
+        // A SIGKILL ends the target's thread group at the send, as
+        // `complete_signal` starts the group exit and `zap_other_threads`
+        // kills every thread (kernel/signal.c): found before any effect.
+        let group_exit = if event.signal() == libc::SIGKILL {
+            Some(binding.group_exit().ok_or(UnsentSignal::NoGroupExit)?)
+        } else {
+            None
+        };
         let image = binding
             .image
             .lock()
@@ -196,6 +207,17 @@ impl ProcessSignalRegistry {
                 })
                 .collect::<Vec<_>>()
         };
+        // With the lifecycle and process signal locks released and the
+        // target's transaction held, so no exit or exec of the target
+        // overlaps it: every thread of the target dies with SIGKILL's status.
+        if let Some(group_exit) = group_exit {
+            group_exit
+                .end_group(reverie::ExitStatus::Signaled(
+                    reverie::Signal::SIGKILL,
+                    false,
+                ))
+                .map_err(|_| TargetChanged)?;
+        }
         // Bounded, nonblocking eventfd readiness I/O, with the lifecycle and
         // process signal locks released and the target's transaction held.
         for (carrier, ready) in keepers {

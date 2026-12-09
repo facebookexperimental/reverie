@@ -834,3 +834,72 @@ fn a_signal_through_another_processs_thread_id_waits_in_its_shared_queue() {
         Some((libc::SI_QUEUE, 0, 0))
     );
 }
+
+/// What a test's thread group records of its ends (`ThreadGroupExit`).
+#[derive(Default)]
+struct RecordedGroupExit(std::sync::Mutex<Vec<reverie::ExitStatus>>);
+
+impl crate::executor::ThreadGroupExit for RecordedGroupExit {
+    fn end_group(&self, status: reverie::ExitStatus) -> Result<(), reverie::Errno> {
+        self.0.lock().unwrap().push(status);
+        Ok(())
+    }
+}
+
+/// With the Tool's request for cross-process kills
+/// (`enable_cross_process_kills`), a SIGKILL to another process queues
+/// SIGKILL on its shared queue and ends its thread group with SIGKILL's
+/// status, through what its backend registered (`ThreadGroupExit`), as
+/// Linux's `complete_signal` and `zap_other_threads` end it at the send. A
+/// target with nothing registered is refused by name before any effect, as is
+/// every SIGKILL to another process without the request.
+#[test]
+fn a_sigkill_to_another_process_ends_its_thread_group_once_requested() {
+    let kill_status = reverie::ExitStatus::Signaled(reverie::Signal::SIGKILL, false);
+    // Requested: queued, and the group ended.
+    let root = TestDir::new();
+    let mut parent = ElfExecutor::new(test_state(&root.0), false);
+    let control = parent.backend_signal_control().process;
+    control.enable_cross_process_signals().unwrap();
+    control.enable_cross_process_kills().unwrap();
+    let global = Arc::new(());
+    let run = crate::failure::RunFailure::new(&global);
+    parent.install_signal_control(reverie::BackendSignalControlMode::ToolControlled, &run);
+    let child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let ended = Arc::new(RecordedGroupExit::default());
+    child.set_thread_group_exit(ended.clone());
+    assert_eq!(xsig_kill(&mut parent, child.state.pid, libc::SIGKILL), 0);
+    assert_eq!(xsig_queued(&child, libc::SIGKILL), (true, false));
+    assert_eq!(*ended.0.lock().unwrap(), vec![kill_status]);
+    // Requested, but the target's backend registered nothing: refused.
+    let unregistered = parent
+        .fork_child(parent.state.pid + 2, false, false)
+        .unwrap();
+    assert_eq!(
+        xsig_kill(&mut parent, unregistered.state.pid, libc::SIGKILL),
+        negative_errno(libc::ENOSYS)
+    );
+    assert_eq!(
+        parent.take_unsupported_refusal(),
+        xsig_refusal(SignalRefusal::SIGKILL_OTHER_PROCESS)
+    );
+    assert_eq!(xsig_queued(&unregistered, libc::SIGKILL), (false, false));
+    drop((parent, child, unregistered, run));
+
+    // Not requested: refused, whatever the target registered.
+    let root = TestDir::new();
+    let (mut parent, child, _run) = xsig_parent_and_child(&root, true);
+    let ended = Arc::new(RecordedGroupExit::default());
+    child.set_thread_group_exit(ended.clone());
+    assert_eq!(
+        xsig_kill(&mut parent, child.state.pid, libc::SIGKILL),
+        negative_errno(libc::ENOSYS)
+    );
+    assert_eq!(
+        parent.take_unsupported_refusal(),
+        xsig_refusal(SignalRefusal::SIGKILL_OTHER_PROCESS)
+    );
+    assert!(ended.0.lock().unwrap().is_empty());
+}

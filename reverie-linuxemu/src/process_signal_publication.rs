@@ -131,6 +131,23 @@ struct CurrentImage {
     signals: Weak<Mutex<ProcessSignalState>>,
 }
 
+// CORE REVERIE TYPE CHANGE: the thread group a backend runs, which another
+// process's SIGKILL ends (`ProcessSignalControl::enable_cross_process_kills`).
+/// The thread group of one process as its backend runs it: what ends the
+/// group when another guest process kills it with `SIGKILL`
+/// (`reverie::ProcessSignalControl::enable_cross_process_kills`). The backend
+/// that runs the process registers it (`ElfExecutor::set_thread_group_exit`).
+pub trait ThreadGroupExit: Send + Sync {
+    /// Ends the thread group with `status`, a fatal signal's exit status, as
+    /// Linux's `zap_other_threads` makes every thread of a group whose exit a
+    /// fatal signal started die (kernel/signal.c): each thread stops before
+    /// it runs another guest instruction and retires with `status`. Whether a
+    /// dying thread stores to its `clear_child_tid` word follows whether
+    /// another thread of the group is live now (Linux's `mm_release`, when
+    /// `mm_users > 1`). `Err(ESRCH)` when the group no longer runs.
+    fn end_group(&self, status: reverie::ExitStatus) -> Result<(), Errno>;
+}
+
 /// Executors own this binding; the run registry never owns a process or image.
 /// Threads share it, fork registers a fresh binding, and exec replaces `image`.
 pub(super) struct ProcessBinding {
@@ -143,6 +160,9 @@ pub(super) struct ProcessBinding {
     image: Mutex<CurrentImage>,
     // Shared with every thread and exec image of this exact generation.
     orphan_reaper_pid: Arc<AtomicI32>,
+    // What ends this process's thread group for another process's SIGKILL,
+    // registered by the backend that runs it (`ThreadGroupExit`).
+    group_exit: Mutex<Option<Arc<dyn ThreadGroupExit>>>,
 }
 
 impl ProcessBinding {
@@ -150,6 +170,19 @@ impl ProcessBinding {
     /// placement named.
     pub(super) fn parent(&self) -> Option<SignalProcessId> {
         *self.parent.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Registers what ends this process's thread group (`ThreadGroupExit`).
+    pub(super) fn set_group_exit(&self, target: Arc<dyn ThreadGroupExit>) {
+        *self.group_exit.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
+    }
+
+    /// What ends this process's thread group, if its backend registered it.
+    pub(super) fn group_exit(&self) -> Option<Arc<dyn ThreadGroupExit>> {
+        self.group_exit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn set_parent(&self, parent: Option<SignalProcessId>) {
@@ -455,6 +488,10 @@ pub struct ProcessSignalRegistry {
     // took effect, fixed at installation: only in `ToolControlled` mode.
     cross_process_signals_adopted: AtomicBool,
     cross_process_signals: AtomicBool,
+    // The same for a guest's SIGKILL to another process
+    // (`ProcessSignalControl::enable_cross_process_kills`).
+    cross_process_kills_adopted: AtomicBool,
+    cross_process_kills: AtomicBool,
     parent_death_installation_closed: AtomicBool,
     parent_death_results: Mutex<BTreeMap<u64, parent_death_publication::BatchResult>>,
     parent_death_error: Mutex<Option<Errno>>,
@@ -507,6 +544,7 @@ impl ProcessSignalRegistry {
                 signals: Arc::downgrade(&state.process_signals),
             }),
             orphan_reaper_pid: state.orphan_reaper_pid.clone(),
+            group_exit: Mutex::new(None),
         });
         if let Some(parent) = parent {
             let mut family = self.family.lock().unwrap_or_else(|p| p.into_inner());
@@ -1523,6 +1561,13 @@ impl ProcessSignalRegistry {
             self.controlled() && self.cross_process_signals_adopted.load(Ordering::Acquire),
             Ordering::Release,
         );
+        // And the deaths another process's SIGKILL causes, which need the
+        // cross-process sends too.
+        self.cross_process_kills.store(
+            self.cross_process_signals()
+                && self.cross_process_kills_adopted.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         let processes = self
             .processes
             .lock()
@@ -1561,6 +1606,26 @@ impl ProcessSignalRegistry {
     /// installation. The send paths queue those signals only then.
     pub(crate) fn cross_process_signals(&self) -> bool {
         self.cross_process_signals.load(Ordering::Acquire)
+    }
+
+    /// [`reverie::ProcessSignalControl::enable_cross_process_kills`].
+    fn enable_cross_process_kills(&self) -> Result<(), Errno> {
+        if self
+            .parent_death_installation_closed
+            .load(Ordering::Acquire)
+        {
+            return Err(Errno::EBUSY);
+        }
+        self.cross_process_kills_adopted
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether a Tool that orders the deaths asked for a guest's SIGKILL to
+    /// another process (`enable_cross_process_kills`), as fixed at
+    /// installation. The send path ends the target's thread group only then.
+    pub(crate) fn cross_process_kills(&self) -> bool {
+        self.cross_process_kills.load(Ordering::Acquire)
     }
 
     pub(super) fn permit(
@@ -1823,6 +1888,13 @@ impl reverie::ProcessSignalControl for ProcessSignalControl {
             .upgrade()
             .ok_or(Errno::ESRCH)?
             .enable_cross_process_signals()
+    }
+
+    fn enable_cross_process_kills(&self) -> Result<(), Errno> {
+        self.0
+            .upgrade()
+            .ok_or(Errno::ESRCH)?
+            .enable_cross_process_kills()
     }
 
     fn signal_recipients(

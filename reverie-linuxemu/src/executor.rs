@@ -85,6 +85,7 @@ pub use process_signal_publication::ChildWaitContext;
 pub use process_signal_publication::ChildWaitReceipt;
 use process_signal_publication::ChildWaitSelection;
 pub use process_signal_publication::ProcessFamilyExit;
+pub use process_signal_publication::ThreadGroupExit;
 
 #[path = "capture_identity.rs"]
 pub mod capture_identity;

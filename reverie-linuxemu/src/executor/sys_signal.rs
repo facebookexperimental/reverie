@@ -1735,6 +1735,15 @@ impl ElfExecutor {
     /// Retain this process generation through an asynchronous Tool
     /// acknowledgement. Lifecycle validation remains authoritative; this guard
     /// only prevents the weak run registry binding from disappearing early.
+    /// Registers what ends this process's thread group when another guest
+    /// process kills it (`ThreadGroupExit`,
+    /// `reverie::ProcessSignalControl::enable_cross_process_kills`): the
+    /// backend that runs the process calls this before its first task runs,
+    /// and again for each process it starts.
+    pub fn set_thread_group_exit(&self, target: Arc<dyn super::ThreadGroupExit>) {
+        self.signal_binding.set_group_exit(target);
+    }
+
     pub fn retain_signal_process_binding(&self) -> ProcessSignalBindingGuard {
         ProcessSignalBindingGuard {
             _binding: self.signal_binding.clone(),
@@ -3670,6 +3679,9 @@ fn finish_send(decided: DecidedSend, refusal: &mut Option<&'static str>) -> Sysc
                 refuse_signal(refusal, SignalRefusal::TARGET_CHANGED)
             }
             Err(UnsentSignal::DefaultStop) => refuse_signal(refusal, SignalRefusal::STOP),
+            Err(UnsentSignal::NoGroupExit) => {
+                refuse_signal(refusal, SignalRefusal::SIGKILL_OTHER_PROCESS)
+            }
             Err(UnsentSignal::Errno(errno)) => continue_with(negative_errno(errno.into_raw())),
         },
     }
@@ -3691,7 +3703,14 @@ fn decide_other_process_signal(
     if signal > 31 || signal == libc::SIGCHLD {
         return refuse_signal(refusal, SignalRefusal::REALTIME_OR_SIGCHLD).into();
     }
-    if signal == libc::SIGKILL {
+    // A SIGKILL ends the target's thread group at the send, which only a Tool
+    // that orders those deaths asked for (`cross_process_kills`).
+    if signal == libc::SIGKILL
+        && !state
+            .children
+            .registry()
+            .is_some_and(|registry| registry.cross_process_kills())
+    {
         return refuse_signal(refusal, SignalRefusal::SIGKILL_OTHER_PROCESS).into();
     }
     let (target, code) = match destination {

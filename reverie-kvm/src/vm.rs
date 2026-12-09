@@ -722,6 +722,40 @@ pub(crate) struct GuestThreadGroup {
     transport_slots: Mutex<Vec<bool>>,
 }
 
+// CORE REVERIE TYPE CHANGE: KVM's end of another process's SIGKILL
+// (`ProcessSignalControl::enable_cross_process_kills`).
+/// What ends a KVM process's thread group when another guest process kills it
+/// with `SIGKILL` (`reverie_linuxemu::executor::ThreadGroupExit`): its thread
+/// group, whose published exit every thread of it retires with, and its
+/// address space's entry gate, whose live members say whether another thread
+/// of the group is live at the send (Linux's `mm_users > 1`).
+pub(crate) struct KvmThreadGroupExit {
+    group: std::sync::Weak<GuestThreadGroup>,
+    gate: std::sync::Weak<crate::entry::EntryGate>,
+}
+
+impl KvmThreadGroupExit {
+    pub(crate) fn new(group: &Arc<GuestThreadGroup>, memory: &GuestMemory) -> Self {
+        Self {
+            group: Arc::downgrade(group),
+            gate: Arc::downgrade(&memory.entry_gate()),
+        }
+    }
+}
+
+impl reverie_linuxemu::executor::ThreadGroupExit for KvmThreadGroupExit {
+    fn end_group(&self, status: ExitStatus) -> std::result::Result<(), reverie::Errno> {
+        let group = self.group.upgrade().ok_or(reverie::Errno::ESRCH)?;
+        let gate = self.gate.upgrade().ok_or(reverie::Errno::ESRCH)?;
+        let live = gate.live_members().map_err(|_| reverie::Errno::ESRCH)?;
+        // Publishing interrupts the group's threads; one waiting in a Tool
+        // callback stays there until the Tool answers it, and then retires
+        // with this status (`retired_tool_thread_status`).
+        group.request_exit_group_from(status, Some(live > 1));
+        Ok(())
+    }
+}
+
 struct WorkerPanicRecord {
     error: Arc<Error>,
     _cleanup_panics: Vec<crate::failure::owned_future::PanicPayload>,
@@ -2470,6 +2504,12 @@ impl KvmBackend {
         } else {
             executor.execute_checked(request, memory)
         }
+    }
+
+    /// What ends this backend's process's thread group when another guest
+    /// process kills it (`KvmThreadGroupExit`).
+    pub(crate) fn thread_group_exit(&self) -> KvmThreadGroupExit {
+        KvmThreadGroupExit::new(&self.thread_group, &self.memory)
     }
 
     pub(crate) fn report_tool_failure(&self, phase: &'static str, error: Error) -> Error {

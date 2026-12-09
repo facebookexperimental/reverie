@@ -7466,6 +7466,10 @@ impl KvmBackend {
         if let Some(failure) = &self.tool_failure {
             self.set_tool_failure(Some(failure.for_thread(tid)));
         }
+        // What ends this process's thread group when another guest process
+        // kills it (`ProcessSignalControl::enable_cross_process_kills`),
+        // registered for each image the process runs.
+        executor.set_thread_group_exit(Arc::new(self.thread_group_exit()));
         executor.observe_ignored_signals_with_tool();
         // The configuration bound admits observation; the mode installed for
         // the run, shared by every process through its signal registry,
