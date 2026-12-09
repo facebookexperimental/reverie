@@ -2004,9 +2004,13 @@ where
                 guest.event.unsupported_refusal = Some(refusal);
                 guest.event.result = -i64::from(refusal.errno.into_raw());
                 return;
-            } else if let Some(error) =
-                injected_syscall_guard(&self.runtime, number, args, self.admit_threads)
-            {
+            } else if let Some(error) = injected_syscall_guard(
+                &self.runtime,
+                number,
+                args,
+                self.admit_threads,
+                ForwardRights::Guest(guest_pkru),
+            ) {
                 guest.event.result = -i64::from(error.into_raw());
                 return;
             } else if let Some(result) = super::restorer::mapping_change_result(number, args) {
@@ -3300,6 +3304,15 @@ impl<T: Tool, R: HostRuntime> InGuest<'_, T, R> {
             self.unsupported_refusal = Some(refusal);
             return Err(refusal.errno);
         }
+        // No filter-program screen (`forwarded_filter_program_refusal`) here:
+        // native injection runs in the native domain, whose own filter
+        // (`SeccompFilter::for_native_exec_domain`, which the native frontend
+        // installs before the image's first instruction) answers every
+        // seccomp call and every prctl(PR_SET_SECCOMP) with EPERM, at every
+        // address, its gates included. Nothing this forward makes can install
+        // a filter, so the screen's failure cannot arise. The native domain's
+        // own filter answers EPERM there; that is the runtime's own refusal
+        // in that domain, not a Linux answer.
         if let Some(result) =
             native
                 .rpc
@@ -3432,6 +3445,21 @@ static GUEST_FILTER_ADMITTED: core::sync::atomic::AtomicBool =
 /// Whether a guest seccomp filter may be installed ([`GUEST_FILTER_ADMITTED`]).
 fn guest_filter_admitted() -> bool {
     GUEST_FILTER_ADMITTED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// A successor image's adoption, when its predecessor's record says that one
+/// of the filters the image inherits is the guest's own
+/// (`bootstrap::SuccessorRecord::guest_filter`): [`GUEST_FILTER_ADMITTED`]
+/// holds here as it did in the predecessor, so the guest's signals to itself
+/// run as its own calls, under that filter, and the image's own execs record
+/// it again. One atomic store, during installation.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "rcb-clock"
+))]
+pub(crate) fn admit_inherited_guest_filter() {
+    GUEST_FILTER_ADMITTED.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Refuses, by syscall number alone, a process creation (fork, vfork, clone
@@ -4874,12 +4902,110 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
     result
 }
 
+/// The answer to a forwarded seccomp filter install whose program reads the
+/// instruction pointer ([`forwarded_filter_program_refusal`]). The runtime
+/// forwards every guest call from its gate's address, not from the call's own,
+/// so such a program would judge the gate instead of the call: a rule that
+/// keys on the address would decide every later forwarded call at the gate's
+/// address, and refuse or allow it wrongly. Plain EOPNOTSUPP, as
+/// [`guest_seccomp_filter_policy`] answers an install it refuses.
+const FILTER_READS_INSTRUCTION_POINTER: Errno = Errno::EOPNOTSUPP;
+
+/// The steady state's screen of a forwarded seccomp filter install
+/// (`seccomp(SECCOMP_SET_MODE_FILTER)` or `prctl(PR_SET_SECCOMP,
+/// SECCOMP_MODE_FILTER)`, at the kernel's widths): the program is read in
+/// place, with the forward's own protection-key `rights` (as the forwarded
+/// call itself reads it), in bounded chunks on the stack, and the install is
+/// refused with [`FILTER_READS_INSTRUCTION_POINTER`] when an instruction loads
+/// the instruction pointer (`seccomp::program_reads_instruction_pointer`).
+/// Every other install is forwarded unchanged, for Linux's answer. Its one
+/// caller is `injected_syscall_guard`, for the guest's own forwarded call and
+/// a Tool's ordinary injections; native injection does not call it, since the
+/// native domain's own filter answers every filter install with EPERM.
+///
+/// Forwarded unscanned, so Linux answers: a program length of 0 or above
+/// 4096, and any copy that fails, a bad pointer (Linux answers EFAULT itself)
+/// or a copy another filter refused (the screen fails open, a named gap: that
+/// filter judges the runtime's own calls). Linux's answer and this one differ
+/// for a program that reads the instruction pointer and that Linux would refuse
+/// anyway (bad flags, no `no_new_privs` and no `CAP_SYS_ADMIN`, another invalid
+/// instruction): it gets EOPNOTSUPP where Linux gives EINVAL or EACCES; and for
+/// a program whose load of the instruction pointer it can never reach, which
+/// gets EOPNOTSUPP where Linux would install it (the scan is syntactic). Raw
+/// gate calls and stack buffers only: it runs in the SIGSYS handler or a
+/// callback.
+fn forwarded_filter_program_refusal(
+    number: i64,
+    args: [u64; 6],
+    rights: ForwardRights,
+) -> Option<Errno> {
+    // Linux's largest classic program (BPF_MAXINSNS) and one instruction's
+    // bytes (`struct sock_filter`).
+    const MAX_INSTRUCTIONS: usize = 4096;
+    const INSTRUCTION_BYTES: usize = 8;
+    const CHUNK: usize = 32;
+    if !installs_seccomp_filter(number, args) {
+        return None;
+    }
+    let pkru = match rights {
+        ForwardRights::Guest(pkru) => pkru,
+        ForwardRights::Runtime => None,
+    };
+    // SAFETY: getpid takes no arguments.
+    let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
+    if pid <= 0 {
+        return None;
+    }
+    let pid = pid as u64;
+    // `struct sock_fprog`: the length (u16) at 0, the program's address at 8.
+    let mut fprog = [0_u8; 16];
+    super::protect::copy_from_guest(pid, args[2], &mut fprog, pkru).ok()?;
+    let length = usize::from(u16::from_ne_bytes([fprog[0], fprog[1]]));
+    let mut address = [0_u8; 8];
+    address.copy_from_slice(&fprog[8..16]);
+    let address = u64::from_ne_bytes(address);
+    if length == 0 || length > MAX_INSTRUCTIONS {
+        return None;
+    }
+    let mut bytes = [0_u8; CHUNK * INSTRUCTION_BYTES];
+    let mut program = [libc::sock_filter {
+        code: 0,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }; CHUNK];
+    let mut done = 0_usize;
+    while done < length {
+        let count = (length - done).min(CHUNK);
+        let at = address.wrapping_add((done * INSTRUCTION_BYTES) as u64);
+        let chunk = &mut bytes[..count * INSTRUCTION_BYTES];
+        super::protect::copy_from_guest(pid, at, chunk, pkru).ok()?;
+        for (instruction, raw) in program
+            .iter_mut()
+            .zip(chunk.chunks_exact(INSTRUCTION_BYTES))
+        {
+            *instruction = libc::sock_filter {
+                code: u16::from_ne_bytes([raw[0], raw[1]]),
+                jt: raw[2],
+                jf: raw[3],
+                k: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            };
+        }
+        if crate::seccomp::program_reads_instruction_pointer(&program[..count]) {
+            return Some(FILTER_READS_INSTRUCTION_POINTER);
+        }
+        done += count;
+    }
+    None
+}
+
 // TODO-HUMAN-REVIEW(PR-127): Review injected process/signal safety policy.
 fn injected_syscall_guard(
     runtime: &impl HostRuntime,
     number: i64,
     args: [u64; 6],
     admit_threads: bool,
+    rights: ForwardRights,
 ) -> Option<Errno> {
     // Every forwarded guest call passes here, so this is where a guest's own
     // seccomp filter is noticed or refused.
@@ -4888,6 +5014,11 @@ fn injected_syscall_guard(
     }
     if let Some(refusal) = guest_perf_events_prctl_refusal(number, args) {
         return Some(refusal.errno);
+    }
+    // Before the admission below: a refused install never admits a guest
+    // filter.
+    if let Some(error) = forwarded_filter_program_refusal(number, args, rights) {
+        return Some(error);
     }
     if installs_seccomp_filter(number, args) {
         // Admitted: from here the guest's own calls may be refused or faked
@@ -5111,7 +5242,9 @@ pub(super) fn guard_lifecycle_injection(
     if !mapping_allowed() {
         return GuardedLifecycleInjection::Refused(Err(Errno::EOPNOTSUPP));
     }
-    if let Some(error) = injected_syscall_guard(runtime, number, args, false) {
+    if let Some(error) =
+        injected_syscall_guard(runtime, number, args, false, ForwardRights::Runtime)
+    {
         return GuardedLifecycleInjection::Refused(Err(error));
     }
     if let Some(result) = super::restorer::mapping_change_result(number, args) {
@@ -5533,6 +5666,19 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         exec_route::set_handoff(bytes)
     }
 
+    /// Carried, like the handoff, into the next image the exec route starts,
+    /// on the ordinary route only (`exec_route`); the exec window answers
+    /// from it there until the runtime's own SIGSYS action.
+    fn set_exec_filter_install_answer(
+        &mut self,
+        answer: reverie::FilterInstallAnswer,
+    ) -> Result<(), Errno> {
+        if self.native.is_some() {
+            return Err(Errno::ENOSYS);
+        }
+        exec_route::set_filter_install_answer(answer)
+    }
+
     fn injected_syscalls(&self) -> Option<u64> {
         Some(self.injected_syscalls)
     }
@@ -5772,9 +5918,13 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             self.unsupported_refusal = Some(refusal);
             return Err(refusal.errno);
         }
-        if let Some(error) =
-            injected_syscall_guard(self.runtime, number, raw_args, self.admit_threads)
-        {
+        if let Some(error) = injected_syscall_guard(
+            self.runtime,
+            number,
+            raw_args,
+            self.admit_threads,
+            ForwardRights::Runtime,
+        ) {
             return Err(error);
         }
         if let Some(result) = super::restorer::mapping_change_result(number, raw_args) {
@@ -5897,6 +6047,9 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                 args.arg5 as u64,
             ];
             let number = number.id() as i64;
+            // No filter-program screen on this route either, as in
+            // inject_native: the native domain's own filter answers every
+            // filter install with EPERM.
             if let Some(refusal) = guest_perf_events_prctl_refusal(number, args) {
                 // Deferred native forwarding bypasses the ordinary tail
                 // screen, so the perf-events screen runs here too; the
@@ -6029,9 +6182,13 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             // Named refusal rides on the event, as for exec above.
             self.event.unsupported_refusal = Some(refusal);
             self.tail.set_result(-i64::from(refusal.errno.into_raw()));
-        } else if let Some(error) =
-            injected_syscall_guard(self.runtime, number, args, self.admit_threads)
-        {
+        } else if let Some(error) = injected_syscall_guard(
+            self.runtime,
+            number,
+            args,
+            self.admit_threads,
+            ForwardRights::Runtime,
+        ) {
             self.tail.set_result(-i64::from(error.into_raw()));
         } else if let Some(result) = super::restorer::mapping_change_result(number, args) {
             self.tail.set_result(result);
@@ -9802,7 +9959,8 @@ mod tests {
                         &TailStartRuntime,
                         libc::SYS_clone3,
                         args(&fields),
-                        admit
+                        admit,
+                        ForwardRights::Runtime
                     ),
                     Some(Errno::EOPNOTSUPP),
                     "plain-fork clone3 must never reach the generic forward (admit={admit})"
@@ -9817,7 +9975,8 @@ mod tests {
                         &TailStartRuntime,
                         libc::SYS_clone3,
                         args(&fields),
-                        admit
+                        admit,
+                        ForwardRights::Runtime
                     ),
                     Some(Errno::EOPNOTSUPP)
                 );
@@ -9828,7 +9987,8 @@ mod tests {
                         &TailStartRuntime,
                         libc::SYS_clone3,
                         args(&fields),
-                        admit
+                        admit,
+                        ForwardRights::Runtime
                     ),
                     Some(Errno::EOPNOTSUPP)
                 );
@@ -9840,7 +10000,8 @@ mod tests {
                         &TailStartRuntime,
                         libc::SYS_clone3,
                         args(&fields),
-                        admit
+                        admit,
+                        ForwardRights::Runtime
                     ),
                     Some(Errno::EOPNOTSUPP)
                 );
@@ -9862,7 +10023,8 @@ mod tests {
                         &TailStartRuntime,
                         libc::SYS_prctl,
                         [option, 0, 0, 0, 0, 0],
-                        false
+                        false,
+                        ForwardRights::Runtime
                     ),
                     Some(Errno::EOPNOTSUPP),
                     "prctl option {option} must be refused before forwarding"
@@ -9875,12 +10037,19 @@ mod tests {
                     &TailStartRuntime,
                     libc::SYS_prctl,
                     [libc::PR_SET_NAME as u64, 0, 0, 0, 0, 0],
-                    false
+                    false,
+                    ForwardRights::Runtime
                 ),
                 None
             );
             assert_eq!(
-                injected_syscall_guard(&TailStartRuntime, libc::SYS_getpid, [0; 6], false),
+                injected_syscall_guard(
+                    &TailStartRuntime,
+                    libc::SYS_getpid,
+                    [0; 6],
+                    false,
+                    ForwardRights::Runtime
+                ),
                 None
             );
         }
@@ -10068,22 +10237,46 @@ mod tests {
         fn exec_guard_refuses_unwatched_and_forwards_watched() {
             for number in [libc::SYS_execve, libc::SYS_execveat] {
                 assert_eq!(
-                    injected_syscall_guard(&TailStartRuntime, number, [0; 6], false),
+                    injected_syscall_guard(
+                        &TailStartRuntime,
+                        number,
+                        [0; 6],
+                        false,
+                        ForwardRights::Runtime
+                    ),
                     Some(Errno::EOPNOTSUPP)
                 );
                 assert_eq!(
-                    injected_syscall_guard(&WatchedRuntime, number, [0; 6], false),
+                    injected_syscall_guard(
+                        &WatchedRuntime,
+                        number,
+                        [0; 6],
+                        false,
+                        ForwardRights::Runtime
+                    ),
                     None
                 );
             }
             // The watch scopes to exec only: a thread-creating clone
             // (non-null child stack via clone3) stays refused.
             assert_eq!(
-                injected_syscall_guard(&WatchedRuntime, libc::SYS_clone3, [0; 6], false),
+                injected_syscall_guard(
+                    &WatchedRuntime,
+                    libc::SYS_clone3,
+                    [0; 6],
+                    false,
+                    ForwardRights::Runtime
+                ),
                 Some(Errno::EOPNOTSUPP)
             );
             assert_eq!(
-                injected_syscall_guard(&WatchedRuntime, libc::SYS_getpid, [0; 6], false),
+                injected_syscall_guard(
+                    &WatchedRuntime,
+                    libc::SYS_getpid,
+                    [0; 6],
+                    false,
+                    ForwardRights::Runtime
+                ),
                 None
             );
         }
@@ -10131,12 +10324,24 @@ mod tests {
             // a bypass of injected_syscall_guard. The scope-refusal child still
             // fails earlier at the actual outside-handler check.
             assert!(
-                injected_syscall_guard(&TailStartRuntime, libc::SYS_exit_group, [0; 6], false)
-                    .is_none()
+                injected_syscall_guard(
+                    &TailStartRuntime,
+                    libc::SYS_exit_group,
+                    [0; 6],
+                    false,
+                    ForwardRights::Runtime
+                )
+                .is_none()
             );
             assert!(
-                injected_syscall_guard(&TailStartRuntime, libc::SYS_getpid, [0; 6], false)
-                    .is_none()
+                injected_syscall_guard(
+                    &TailStartRuntime,
+                    libc::SYS_getpid,
+                    [0; 6],
+                    false,
+                    ForwardRights::Runtime
+                )
+                .is_none()
             );
             reverie::set_tail_start_forwarder(observe).unwrap();
             let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();

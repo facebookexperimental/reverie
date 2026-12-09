@@ -63,10 +63,16 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 /// that traps a call therefore shows its own data, whatever it keys on, the
 /// instruction pointer included.
 ///
-/// Limits. The data is 16 bits, so a filter that traps with this same value
+/// Limits. The data's equality says which filter's TRAP won, not that the
+/// other filters' decisions are kept: at a call the run's filter traps, its
+/// TRAP outranks every ERRNO, USER_NOTIF, TRACE and LOG of every other filter,
+/// newer or older, and an older filter loses every action at that call, not
+/// only TRAP. A call the runtime forwards meets those filters again at the
+/// gate, where a rule keyed on the instruction pointer sees the gate's
+/// address. The data is 16 bits, so a filter that traps with this same value
 /// cannot be told from the run's own. A filter older than the run's never
 /// shows its data on a call the run's filter also traps (the run's newer data
-/// wins the tie): an older filter whose TRAP rule is keyed on the instruction
+/// wins the tie): an older filter whose rule is keyed on the instruction
 /// pointer and allows the gate's address is escaped by the guest calls the
 /// runtime makes at its gate (a known gap, bead dh-8yb00t); a fresh launch's
 /// installation reporter sees such a filter only if it traps a call
@@ -80,6 +86,25 @@ const RUN_FILTER_TRAP: u32 = SECCOMP_RET_TRAP | RUN_TRAP_TAG;
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
+
+/// Whether a seccomp `program` may read the calling instruction pointer: an
+/// instruction that loads a 32-bit word of `struct seccomp_data` at its
+/// `instruction_pointer` offsets (`BPF_LD | BPF_W | BPF_ABS` with `k` 8 or
+/// 12). The test is syntactic, so it misses no program Linux accepts that
+/// reads the pointer: a seccomp program reads `seccomp_data` only by that load
+/// at an aligned offset below 64, and Linux refuses every other load from it
+/// (Linux 7.1.3 kernel/seccomp.c `seccomp_check_filter`). It is not exact the
+/// other way: such a load counts even where the program can never reach it,
+/// so a program that never reads the pointer can be counted. A program without
+/// such a load decides a call the same way at any address.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn program_reads_instruction_pointer(program: &[libc::sock_filter]) -> bool {
+    program.iter().any(|instruction| {
+        instruction.code == BPF_LD_W_ABS
+            && (instruction.k == SECCOMP_DATA_IP_LOW_OFFSET
+                || instruction.k == SECCOMP_DATA_IP_HIGH_OFFSET)
+    })
+}
 
 /// The address range of the trusted syscall gate.
 ///

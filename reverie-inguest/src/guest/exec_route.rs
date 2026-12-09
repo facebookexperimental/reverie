@@ -13,11 +13,12 @@
 //! executed, when its successor record names that socket). An exec the Tool
 //! injects then runs while the launcher's exec service holds the calling
 //! thread: the runtime hands the new image a version 4 bootstrap (the gate
-//! page, the launch's fields, the successor record and the Tool's handoff),
-//! makes sure the new image's loader loads the runtime (`LD_PRELOAD`), asks
-//! the service, and executes through its gate. The launcher maps the gate page
-//! and installs the exec window's `SIGSYS` action in the new image before its
-//! first instruction; the new image's runtime adopts the page.
+//! page, the exec window's answer page, the launch's fields, the successor
+//! record and the Tool's handoff), makes sure the new image's loader loads the
+//! runtime (`LD_PRELOAD`), asks the service, and executes through its gate.
+//! The launcher maps the gate page and the answer page and installs the exec
+//! window's `SIGSYS` action in the new image before its first instruction; the
+//! new image's runtime adopts both pages.
 //!
 //! Everything here runs inside the runtime's `SIGSYS` handler, where `SIGSYS`
 //! is blocked: a syscall that missed the gate would end the process. So every
@@ -32,6 +33,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use reverie::ExecHandoffSite;
+use reverie::FilterInstallAnswer;
 use reverie::Pid;
 use reverie::syscalls::Errno;
 
@@ -57,6 +59,11 @@ static COPYING_VFORK_CHILD: AtomicBool = AtomicBool::new(false);
 
 /// The Tool's handoff for the next exec of this process (`set_exec_handoff`).
 static HANDOFF: SpinMutex<Option<Vec<u8>>> = SpinMutex::new(None);
+
+/// The Tool's answer to a seccomp filter install in the exec window of the
+/// next exec of this process (`set_exec_filter_install_answer`); unset means
+/// undeclared.
+static FILTER_INSTALL_ANSWER: SpinMutex<Option<FilterInstallAnswer>> = SpinMutex::new(None);
 
 /// A bound on the guest's environment entries, as the kernel's byte limit
 /// bounds them in practice; past it the exec goes to the kernel as it is.
@@ -110,6 +117,49 @@ pub(crate) fn set_handoff(bytes: Vec<u8>) -> Result<(), Errno> {
     }
     *HANDOFF.lock() = Some(bytes);
     Ok(())
+}
+
+/// `Guest::set_exec_filter_install_answer`: keep `answer` for the next exec
+/// of this process, whose bootstrap carries it as its answer page.
+pub(crate) fn set_filter_install_answer(answer: FilterInstallAnswer) -> Result<(), Errno> {
+    if !open() {
+        return Err(Errno::ENOSYS);
+    }
+    *FILTER_INSTALL_ANSWER.lock() = Some(answer);
+    Ok(())
+}
+
+/// The answer page (page 1 of a version 4 bootstrap) for `answer`, in the
+/// format `bootstrap::answer_page_format_error` checks and the exec window
+/// reads: all zero for an undeclared answer; for a declared one, the mode
+/// byte, the admitted flags and the four errnos, each 1 to 4095 by
+/// `reverie::DeclaredFilterInstallAnswer`'s construction.
+fn answer_page(
+    answer: &FilterInstallAnswer,
+) -> Box<[u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES]> {
+    use crate::bootstrap::ANSWER_FLAGS_ADMITTED_OFFSET;
+    use crate::bootstrap::ANSWER_FLAGS_ERRNO_OFFSET;
+    use crate::bootstrap::ANSWER_MODE_DECLARED;
+    use crate::bootstrap::ANSWER_MODE_OFFSET;
+    use crate::bootstrap::ANSWER_NULL_ERRNO_OFFSET;
+    use crate::bootstrap::ANSWER_PRCTL_ERRNO_OFFSET;
+    use crate::bootstrap::ANSWER_SECCOMP_ERRNO_OFFSET;
+    let mut page = Box::new([0_u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES]);
+    if let FilterInstallAnswer::Declared(declared) = answer {
+        page[ANSWER_MODE_OFFSET] = ANSWER_MODE_DECLARED;
+        let flags = ANSWER_FLAGS_ADMITTED_OFFSET..ANSWER_FLAGS_ADMITTED_OFFSET + 4;
+        page[flags].copy_from_slice(&declared.flags_admitted().to_le_bytes());
+        for (offset, errno) in [
+            (ANSWER_FLAGS_ERRNO_OFFSET, declared.flags_errno()),
+            (ANSWER_NULL_ERRNO_OFFSET, declared.null_errno()),
+            (ANSWER_SECCOMP_ERRNO_OFFSET, declared.seccomp_errno()),
+            (ANSWER_PRCTL_ERRNO_OFFSET, declared.prctl_errno()),
+        ] {
+            let errno = (errno.into_raw() as u16).to_le_bytes();
+            page[offset..offset + 2].copy_from_slice(&errno);
+        }
+    }
+    page
 }
 
 /// Called in the child of a copying vfork.
@@ -180,6 +230,8 @@ pub(crate) unsafe fn forward(number: i64, args: [u64; 6], guest_mask: u64) -> Ex
         tool_output_fd: tool_output,
         selectors: Vec::new(),
         handoff: HANDOFF.lock().take().unwrap_or_default(),
+        // Taken per exec, as the handoff is: a failed exec drops it.
+        answer_page: answer_page(&FILTER_INSTALL_ANSWER.lock().take().unwrap_or_default()),
     };
     let bootstrap = match crate::bootstrap::create_successor_bootstrap(
         coordinator,
@@ -525,6 +577,37 @@ fn own_library_path() -> Option<PathBuf> {
         .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
+/// The version 4 bootstrap the successor fixture (`successor_install_tests`)
+/// hands its image, built as `forward` builds one: `gate_page` at offset 0,
+/// `answer_page` as page 1, and a record with `seccomp_filters` and
+/// `guest_filter`, whose exec socket and runtime paths name nothing.
+#[cfg(all(
+    test,
+    feature = "coordinator-rpc",
+    feature = "rcb-clock",
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64"
+))]
+fn test_successor_bootstrap(
+    coordinator: &Path,
+    seccomp_filters: u32,
+    guest_filter: bool,
+    gate_page: &[u8],
+    answer_page: &[u8; 4096],
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    let record = SuccessorRecord {
+        exec_socket: PathBuf::from("/nonexistent/exec.sock"),
+        runtime: PathBuf::from("/nonexistent/runtime.so"),
+        seccomp_filters,
+        guest_filter,
+        tool_output_fd: None,
+        selectors: Vec::new(),
+        handoff: Vec::new(),
+        answer_page: Box::new(*answer_page),
+    };
+    crate::bootstrap::create_successor_bootstrap(coordinator, None, None, &[], &record, gate_page)
+}
+
 /// A successor image's installation under the lineage filter it inherited
 /// (attach-around-exec). Each test re-executes this test binary as a child
 /// that holds what a launcher leaves in a new image: the gate page mapped at
@@ -532,13 +615,14 @@ fn own_library_path() -> Option<PathBuf> {
 /// the exec window's pass action for SIGSYS with SIGSYS unblocked, the
 /// production filter built for the fixed gates (installed as an inherited
 /// filter: the runtime's record of its own filter stays unset), and a
-/// version 4 bootstrap. The child then calls `install_tool_with`, whose
+/// version 4 bootstrap, whose page 1 (the window's answer page) is mapped
+/// right after the gate page. The child then calls `install_tool_with`, whose
 /// coordinator connection is libc's socket and connect, and whose probe Tool
 /// makes an inline raw pipe2 and a std read of /proc/self/maps during
 /// installation. The parent is the coordinator. Witness bytes on fd 0: S a
-/// filter the guest stacked is in force (the ipkeyed case), N the
-/// probe's checks passed, I installed, E an installation error (its text
-/// follows).
+/// filter the guest stacked is in force (the foreign and ipkeyed cases), N
+/// the probe's checks passed, I installed, E an installation error (its text
+/// follows); the child modules name their own.
 #[cfg(all(
     test,
     feature = "coordinator-rpc",
@@ -566,8 +650,6 @@ mod successor_install_tests {
     use reverie::Tool;
     use reverie_rpc_transport::codec::encode;
 
-    use crate::bootstrap::SuccessorRecord;
-    use crate::bootstrap::create_successor_bootstrap;
     use crate::bootstrap::take_preload_bootstrap;
     use crate::guest::sigalrm::seccomp_filter_count;
     use crate::guest::tool_install::TrapHost;
@@ -580,6 +662,9 @@ mod successor_install_tests {
     use crate::trap::FIXED_SIGNAL_RESTORER_RETURN_IP;
     use crate::trap::FIXED_WINDOW_PASS_ACTION;
     use crate::trap::raw_syscall6;
+
+    mod filter_answers;
+    mod steady_filters;
 
     const CHILD: &str = "REVERIE_SUCCESSOR_INSTALL_CHILD";
     const SOCKET: &str = "REVERIE_SUCCESSOR_INSTALL_SOCKET";
@@ -701,8 +786,9 @@ mod successor_install_tests {
     /// Stacks `program` on every thread, as a filter the guest stacked before
     /// its exec is inherited: newer than the run's filter. The call is made at
     /// the page's native gate, which the run's filter admits, so it is not a
-    /// call the exec window sees (the window ends a filter install on its
-    /// terminal path). Exits 97 if the filter is not installed.
+    /// call the exec window sees (the window forwards or answers a filter
+    /// install, from its answer page). Exits 97 if the filter is not
+    /// installed.
     fn stack_guest_filter(program: &mut [libc::sock_filter]) {
         let foreign = libc::sock_fprog {
             len: program.len() as u16,
@@ -773,8 +859,53 @@ mod successor_install_tests {
         fn init_thread_state(&self, _: Pid, _: Option<(Pid, &Self::ThreadState)>) {}
     }
 
-    /// The child: what a launcher leaves in a new image, then installation.
-    fn child(case: &str) -> ! {
+    /// This process's `Seccomp_filters` count, read without allocating: a
+    /// line scan of /proc/self/status with a digit parser on the stack.
+    fn filter_count() -> Option<u64> {
+        // SAFETY: raw reads of this process's status, through a gate or the
+        // window.
+        unsafe {
+            crate::guest::support::scan_proc_lines(c"/proc/self/status", |line| {
+                let digits = line.strip_prefix(b"Seccomp_filters:")?;
+                let mut count = None::<u64>;
+                for byte in digits.iter().copied() {
+                    match byte {
+                        b' ' | b'\t' if count.is_none() => {}
+                        b'0'..=b'9' => {
+                            let digit = u64::from(byte - b'0');
+                            count = Some(count.unwrap_or(0).checked_mul(10)?.checked_add(digit)?);
+                        }
+                        _ => break,
+                    }
+                }
+                count
+            })
+        }
+    }
+
+    /// Maps page 1 of the bootstrap memfd `fd` right after the gate page,
+    /// private and read-execute, as a launcher maps pages 0 and 1 before the
+    /// image's first instruction. Exits 97 if it is not mapped there.
+    fn map_answer_page(fd: i32) {
+        let address = (FIXED_GATE_BASE + FIXED_GATE_BYTES) as *mut libc::c_void;
+        let bytes = FIXED_GATE_BYTES as usize;
+        let rx = libc::PROT_READ | libc::PROT_EXEC;
+        let flags = libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE;
+        let offset = FIXED_GATE_BYTES as libc::off_t;
+        // SAFETY: a new private mapping at an address nothing else uses.
+        let mapped = unsafe { libc::mmap(address, bytes, rx, flags, fd, offset) };
+        if mapped != address {
+            exit(97);
+        }
+    }
+
+    /// What a launcher leaves in a new image before its first instruction,
+    /// in this child: the gate page at its fixed address, the exec window's
+    /// pass action for SIGSYS with SIGSYS unblocked, and the production
+    /// filter as an inherited filter. Returns the coordinator's socket path;
+    /// exits 97 if any step fails. The answer page and the bootstrap are each
+    /// case's own.
+    fn inherited_window_image() -> PathBuf {
         // The child may end by a signal. A core limit of 1 makes the kernel skip
         // the core dump, for a piped core_pattern too, so no core-dump helper
         // starts; and the child stays dumpable, so /proc/self/auxv stays readable
@@ -842,6 +973,12 @@ mod successor_install_tests {
         if unsafe { filter.install_as_inherited_for_test() }.is_err() {
             exit(97);
         }
+        path
+    }
+
+    /// The child: what a launcher leaves in a new image, then installation.
+    fn child(case: &str) -> ! {
+        let path = inherited_window_image();
         // From here every call outside the gate traps, and the window
         // forwards it.
         if case == "foreign" {
@@ -855,6 +992,7 @@ mod successor_install_tests {
                 sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
             ];
             stack_guest_filter(&mut program);
+            witness(b'S');
         }
         if case == "ipkeyed" {
             // The seat review's filter (REVIEW-B-R6, HIGH), as the guest
@@ -879,21 +1017,18 @@ mod successor_install_tests {
         }
         // The successor's bootstrap, as its predecessor hands it across the
         // exec, with the filter count now in force, read as adoption reads
-        // it.
+        // it, and an undeclared (all-zero) answer page, mapped as a launcher
+        // maps it.
         // SAFETY: raw reads of this process's status.
         let count = unsafe { seccomp_filter_count() };
         let filters = count.and_then(|count| u32::try_from(count).ok());
-        let record = SuccessorRecord {
-            exec_socket: PathBuf::from("/nonexistent/exec.sock"),
-            runtime: PathBuf::from("/nonexistent/runtime.so"),
-            seccomp_filters: filters.unwrap_or_else(|| exit(97)),
-            guest_filter: case == "foreign" || case == "ipkeyed",
-            tool_output_fd: None,
-            selectors: Vec::new(),
-            handoff: Vec::new(),
-        };
-        let created = create_successor_bootstrap(&path, None, None, &[], &record, template());
-        let _inherited = created.unwrap_or_else(|_| exit(97)).into_raw_fd();
+        let filters = filters.unwrap_or_else(|| exit(97));
+        let guest_filter = case == "foreign" || case == "ipkeyed";
+        let undeclared = [0_u8; 4096];
+        let created =
+            super::test_successor_bootstrap(&path, filters, guest_filter, template(), &undeclared);
+        let inherited = created.unwrap_or_else(|_| exit(97)).into_raw_fd();
+        map_answer_page(inherited);
         // SAFETY: as a preload constructor takes it, before installation.
         let taken = unsafe { take_preload_bootstrap() };
         if !matches!(&taken, Ok(Some(bootstrap)) if bootstrap.successor.is_some()) {
@@ -1043,6 +1178,8 @@ mod successor_install_tests {
         assert_ne!(outcome.status.code(), Some(0), "{report}");
         assert!(!outcome.status.success(), "{report}");
         assert_eq!(outcome.status.signal(), Some(libc::SIGSYS), "{report}");
+        assert!(!outcome.connected, "the coordinator accepted: {report}");
+        assert_eq!(outcome.witnessed, "S", "{report}");
     }
 
     /// The seat review's filter (REVIEW-B-R6, HIGH), stacked by the guest

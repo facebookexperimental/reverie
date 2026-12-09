@@ -140,6 +140,39 @@ pub unsafe trait TrapSeam: Send + Sync {
     fn record_refusal(&self, _number: i64) {}
 }
 
+/// Whether a trap taken now on this thread comes from a mapped Tool callback
+/// of the musl loader-private runtime, which the dispatcher forwards as that
+/// callback's own call (`exec_private::forward_mapped_callback`). The
+/// classification grants no permission.
+#[cfg(all(feature = "loader-private-runtime", target_env = "musl"))]
+fn mapped_tool_callback() -> bool {
+    super::exec_private::mapped_callback_candidate()
+        || (tool_callback_active() && super::exec_private::mapped_callback_origin())
+}
+
+/// Only the musl loader-private runtime maps Tool callbacks.
+#[cfg(not(all(feature = "loader-private-runtime", target_env = "musl")))]
+fn mapped_tool_callback() -> bool {
+    false
+}
+
+/// Whether a trap taken now on this thread is the Tool's own call, given
+/// whether it comes from a mapped Tool callback (`mapped_tool_callback`): a
+/// Tool callback is active, or a mapped one made the call. This is the one
+/// test by which the dispatcher forwards a call as the Tool's instead of
+/// dispatching it as a guest call.
+fn is_tool_call(mapped_callback: bool) -> bool {
+    tool_callback_active() || mapped_callback
+}
+
+/// `is_tool_call` for a trap taken now on this thread. The SIGSYS handler
+/// ends another filter's trap only of a guest call
+/// (`trap::inherited_filter::end_by_foreign_trap`), so it skips that end on
+/// this same test.
+pub(crate) fn trap_is_tool_call() -> bool {
+    is_tool_call(mapped_tool_callback())
+}
+
 /// The shared SIGSYS dispatcher, with the backend's [`TrapSeam`].
 pub struct InGuestDispatcher<S> {
     seam: S,
@@ -172,12 +205,8 @@ impl<S: TrapSeam> InGuestDispatcher<S> {
         let trapped = event.source() == SyscallEventSource::SignalTrap;
         let resume_address = event.instruction_pointer();
         let trapped_number = event.number();
-        #[cfg(all(feature = "loader-private-runtime", target_env = "musl"))]
-        let mapped_callback = super::exec_private::mapped_callback_candidate()
-            || (tool_callback_active() && super::exec_private::mapped_callback_origin());
-        #[cfg(not(all(feature = "loader-private-runtime", target_env = "musl")))]
-        let mapped_callback = false;
-        if tool_callback_active() || mapped_callback {
+        let mapped_callback = mapped_tool_callback();
+        if is_tool_call(mapped_callback) {
             continuation::enable_nested_runtime_access();
             self.seam.record_path(TrapPath::NestedSigsys);
             let mut nested = SyscallEvent {

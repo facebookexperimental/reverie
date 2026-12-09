@@ -31,18 +31,42 @@ const _: () = {
 static PREPARING: AtomicBool = AtomicBool::new(false);
 
 // The exec window: from a successful exec until the new image's runtime
-// installs, a launcher leaves the image with this page mapped, the lineage
-// filter inherited, and the window handler (`FIXED_WINDOW_HANDLER`) as its
-// SIGSYS action. The handler forwards every trapped call through the native
-// gate unchanged, except the calls below, which take the terminal path: SIGSYS
-// back to its default, then death by SIGSYS. A trap whose data is not the
-// run's own (`WINDOW_REASON_FOREIGN_TRAP`) takes it too, whatever the call:
-// only the run's own filter's traps are forwarded. The handler chooses no
-// guest-visible answer of its own; where the runtime or its embedder would
-// answer in steady state, that answer is not available before the runtime
-// installs, so the call ends the process instead. A death on the terminal
-// path is not attributed by reason in the process's output; this table is the
-// reason, in code, and its byte is what a later reporting path writes.
+// installs, a launcher leaves the image with this page mapped, the answer page
+// (page 1 of the image's bootstrap) mapped right after it, the lineage filter
+// inherited, and the window handler (`FIXED_WINDOW_HANDLER`) as its SIGSYS
+// action. The handler forwards every trapped call through the native gate
+// unchanged, except:
+// - a seccomp filter install (`WINDOW_REASON_FILTER_INSTALL`): forwarded, so
+//   Linux answers it, unless the answer page declares an answer (mode 1,
+//   `bootstrap::ANSWER_MODE_DECLARED`); then the handler first makes the
+//   call with its program pointer NULL, at the native gate, and answers with
+//   the declared errno only where Linux answered that EFAULT;
+// - the x32 forms of prctl and seccomp, answered with ENOSYS, the steady
+//   state's answer to every number without a name;
+// - the calls below, which take the terminal path: SIGSYS back to its
+//   default, then death by SIGSYS.
+// A trap whose data is not the run's own (`WINDOW_REASON_FOREIGN_TRAP`) takes
+// the terminal path too, whatever the call: only the run's own filter's traps
+// are forwarded. Where the runtime or its embedder would answer in steady
+// state, that answer is not available before the runtime installs, so the
+// call ends the process instead; the answer page is the one answer an
+// embedder states ahead of the exec (`Guest::set_exec_filter_install_answer`).
+// A death on the terminal path is not attributed by reason in the process's
+// output; this table is the reason, in code, and its byte is what a later
+// reporting path writes.
+//
+// Supported boundary for a filter other than the run's: for a guest call the
+// runtime forwards unchanged, a filter that does not read the instruction
+// pointer decides at the gate as at the call (KILL at the call, ERRNO
+// exactly, TRAP as death by SIGSYS; USER_NOTIF, TRACE and LOG see the gate's
+// address and the handler's context). Enforced: a forwarded install whose
+// program reads the instruction pointer is refused in steady state
+// (`guest::host`); a declared window answers instead of installing; an
+// undeclared window install made before adoption ends at adoption's filter
+// count check, and one made after it, until the runtime's own SIGSYS action,
+// is counted by nothing (a named gap); a newer filter's trap is never
+// forwarded here (`WINDOW_REASON_FOREIGN_TRAP`), nor dispatched in steady state
+// when it traps a guest call (`trap::inherited_filter`).
 
 /// `execve`, `execveat`: the runtime that carries an exec across is not
 /// installed yet, so the next image would start without one.
@@ -73,28 +97,81 @@ pub(crate) const WINDOW_REASON_ALTERNATE_STACK: u8 = 6;
 /// (which Linux refuses itself) are forwarded. An unreadable action pointer
 /// faults in the handler (a named gap: steady state answers EPERM).
 pub(crate) const WINDOW_REASON_SIGNAL_ACTION: u8 = 7;
-/// `seccomp` installing a filter or a mode (`SECCOMP_SET_MODE_STRICT`,
-/// `SECCOMP_SET_MODE_FILTER`), or `prctl(PR_SET_SECCOMP)` in any mode. Such a
-/// filter would be installed natively, before any Tool can answer the call,
-/// newer than the run's own: it would see every call the runtime later makes
-/// for the guest at its gate's address, so a TRAP rule keyed on the
-/// instruction pointer could let through the very calls it is meant to stop.
-/// A query (`seccomp` operations 2 and up) and any other `prctl` option are
-/// forwarded. Linux reads the operation and the option as 32-bit values, and
-/// so does the handler.
+/// `seccomp` and `prctl`: the filter-install class. Its byte never selects the
+/// terminal path: the handler forwards or answers the call. It ends the
+/// process in three ways: by the stop of
+/// `WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE`, which no ordinary run reaches;
+/// when a filter kills or traps a call it makes: the forward, as Linux would
+/// end the process (within the supported boundary above: a filter that does
+/// not read the instruction pointer, since the forward runs at the native
+/// gate's address), and the mode probe, which is the runtime's own call, and a
+/// decoy that only a rule keyed on the program pointer catches, where Linux
+/// would not end it (named gaps); and by a forced SIGSEGV when the handler's
+/// read of the answer page faults, which it makes while it blocks every signal
+/// (adoption refuses an unmapped page: `AnswerPageRefusal::NotMapped`). Linux
+/// reads the `seccomp` operation and the `prctl` option as 32-bit values, and
+/// so does the handler. Every operation
+/// other than `SECCOMP_SET_MODE_FILTER` (a query, or
+/// `SECCOMP_SET_MODE_STRICT`, which Linux refuses in the window's FILTER mode)
+/// and every option other than `PR_SET_SECCOMP` is the guest's own call,
+/// forwarded unchanged. So is a would-be install (`SECCOMP_SET_MODE_FILTER`,
+/// or `PR_SET_SECCOMP` in any mode) under an answer page the handler does not
+/// read as declared (its mode byte is not 1, or one of its four errnos is
+/// outside 1..=4095): Linux answers it; a filter it installs before adoption
+/// ends at adoption's filter count check, since the window keeps no copy of
+/// it, and one it installs after adoption is counted by nothing (a named
+/// gap). The handler decides declared-or-not on the mode byte and the four
+/// errnos, and under a declared page also reads the admitted flags
+/// (`flags_admitted`, bytes 68-71) to answer, so a page that has the decided
+/// bytes right and a stray byte elsewhere, which its predecessor's runtime
+/// never writes, is read as declared; adoption refuses such a page by its format
+/// (`bootstrap::answer_page_format_error`). Under a declared answer page the
+/// handler answers instead of installing: it first makes the call with its
+/// program pointer NULL at the native gate (the decoy, which every filter
+/// judges and which Linux answers EFAULT, installing nothing, only after it
+/// accepted the call's operation, flags or mode), stores any other result as
+/// the call's, and after EFAULT answers with the declared errno
+/// (`bootstrap::ANSWER_*_ERRNO_OFFSET`). Not kept, named gaps: a rule keyed on
+/// the program pointer (the decoy passes 0), a foreign ERRNO|EFAULT, and a
+/// supervisor's CONTINUE on the decoy.
 pub(crate) const WINDOW_REASON_FILTER_INSTALL: u8 = 8;
 /// A seccomp trap whose data (`si_errno`) is not the run's own
-/// (`seccomp::RUN_TRAP_TAG`), whatever the call: a filter newer than the
-/// run's trapped it, since Linux delivers the newest trapping filter's data
-/// (see `RUN_TRAP_TAG`). Forwarding it would run the call at the native gate,
-/// where a filter keyed on the instruction pointer can allow what it trapped
-/// at the call's own address. Not a table byte: the handler checks the data
-/// before it reads the table.
+/// (`seccomp::RUN_TRAP_TAG`), whatever the call: another filter trapped it.
+/// Off the gates, where the run's filter traps every call, that is a filter
+/// newer than the run's, since Linux delivers the newest trapping filter's
+/// data (see `RUN_TRAP_TAG`); at a gate or the restorer, which the run's
+/// filter admits, an older filter's data can arrive too. Forwarding it would
+/// run the call at the native gate, where a filter keyed on the instruction
+/// pointer can allow what it trapped at the call's own address. Not a table
+/// byte: the handler checks the data before it reads the table.
 pub(crate) const WINDOW_REASON_FOREIGN_TRAP: u8 = 9;
+/// Before the decoy of `prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)`, the
+/// task's seccomp mode reads 0 (`SECCOMP_MODE_DISABLED`). That call takes no
+/// program pointer, so its decoy is the real call, and from mode 0 it would
+/// really put the task in STRICT mode; from any other mode it changes no mode
+/// (kernel/seccomp.c `seccomp_may_assign_mode`, `seccomp_set_mode_strict`),
+/// and in FILTER mode Linux answers it EINVAL. A seccomp trap that carries the
+/// run's data implies FILTER mode, so no ordinary run reaches this stop. Only
+/// an answer of 0 takes it: Linux answers 2 in FILTER mode, and never 1 (in
+/// STRICT mode the probe itself is killed, kernel/seccomp.c
+/// `__secure_computing_strict`) or more than 2, so another non-negative
+/// answer is a supervisor's or a tracer's, which could as well answer 2; a
+/// refused probe (a negative answer) names no mode. A filter can make the
+/// probe return 0 in FILTER mode too (an ERRNO action with data 0): other
+/// filters judge the runtime's own probe (a named gap), and then that stop
+/// ends a process Linux would not end. Not a table byte: the handler reads the
+/// mode (`PR_GET_SECCOMP` at the native gate) only before that decoy. On the
+/// terminal path of a task in mode 0 nothing traps the call made outside the
+/// gates, so the final `ud2` ends the process, by a forced SIGILL.
+pub(crate) const WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE: u8 = 10;
 
 /// The window handler's table covers syscall numbers below this; a larger
-/// number is forwarded.
+/// number is forwarded, except the x32 forms of prctl and seccomp.
 pub(crate) const WINDOW_TABLE_ENTRIES: usize = 512;
+
+/// `__X32_SYSCALL_BIT` (arch/x86/include/uapi/asm/unistd.h): an x32 call's
+/// number carries it, and so does the trap's `si_syscall` (its `orig_ax`).
+const WINDOW_X32_SYSCALL_BIT: i64 = 0x4000_0000;
 
 /// Offsets the window handler reads in the kernel's `siginfo_t` for a seccomp
 /// SIGSYS (include/uapi/asm-generic/siginfo.h, `_sigsys`): `si_errno` (the
@@ -250,11 +327,19 @@ macro_rules! emit_fixed_gate_pages {
     mov r13, rdx
     cmp dword ptr [rsi + {si_code}], {sys_seccomp}
     jne .Lfixed_window_native_default\@
-    // A trap without the run's own data comes from a newer filter
-    // (WINDOW_REASON_FOREIGN_TRAP, {reason_foreign_trap}), whatever the call.
+    // A trap without the run's own data comes from another filter, off the
+    // gates a newer one (WINDOW_REASON_FOREIGN_TRAP, {reason_foreign_trap}),
+    // whatever the call.
     cmp dword ptr [rsi + {si_errno}], {run_trap_tag}
     jne .Lfixed_window_terminal\@
     mov r14d, dword ptr [rsi + {si_syscall}]
+    // The x32 forms of prctl and seccomp (the number with bit 30 set): ENOSYS,
+    // the steady state's answer to every number without a name. Every other
+    // x32 number is forwarded below (a named gap).
+    cmp r14d, {x32_prctl}
+    je .Lfixed_window_enosys\@
+    cmp r14d, {x32_seccomp}
+    je .Lfixed_window_enosys\@
     cmp r14d, {table_entries} - 1
     ja .Lfixed_window_forward\@
     lea rcx, [rip + .Lfixed_window_reasons\@]
@@ -269,20 +354,125 @@ macro_rules! emit_fixed_gate_pages {
     je .Lfixed_window_filter_install\@
     jmp .Lfixed_window_terminal\@
 .Lfixed_window_filter_install\@:
-    // seccomp(op, ...): SECCOMP_SET_MODE_STRICT (0) and
-    // SECCOMP_SET_MODE_FILTER (1) install, a query (2 and up) is forwarded.
-    // prctl(option, ...): PR_SET_SECCOMP installs, in any mode. Linux reads
-    // both first arguments as 32 bits.
+    // The filter-install class (WINDOW_REASON_FILTER_INSTALL), whose byte
+    // never selects the terminal path: only reason 10's stop below reaches
+    // it. A filter that kills or traps a call made here ends the process
+    // too: the forward as Linux would, within the supported boundary (a
+    // filter that does not read the instruction pointer; the forward runs at
+    // the native gate's address); the mode probe and a decoy that only a
+    // rule keyed on the program pointer catches where Linux would not (named
+    // gaps). seccomp(op, flags, program): only
+    // SECCOMP_SET_MODE_FILTER can install. prctl(option, mode, program): only
+    // PR_SET_SECCOMP can, in any mode. Linux reads both first arguments as 32
+    // bits, and so does the handler. Every other op or option, a query or
+    // seccomp's STRICT op included, is the guest's own call, forwarded.
     mov edx, dword ptr [r13 + {uc_rdi}]
     cmp r14d, {nr_prctl}
     je .Lfixed_window_prctl\@
     cmp edx, {seccomp_set_mode_filter}
-    jbe .Lfixed_window_terminal\@
-    jmp .Lfixed_window_forward\@
+    jne .Lfixed_window_forward\@
+    jmp .Lfixed_window_would_install\@
 .Lfixed_window_prctl\@:
     cmp edx, {pr_set_seccomp}
-    je .Lfixed_window_terminal\@
-    jmp .Lfixed_window_forward\@
+    jne .Lfixed_window_forward\@
+.Lfixed_window_would_install\@:
+    // A would-be install. The answer page (page 1 of the image's bootstrap,
+    // mapped right after this page) chooses: mode 1 (declared) with each of
+    // its four errnos in 1..=4095 answers below; mode 0 (undeclared), or any
+    // other mode byte or errno, forwards the call, so Linux answers it. Only
+    // this path reads the page. It decides declared-or-not on the mode byte
+    // and the four errnos, and under a declared page also reads the admitted
+    // flags to answer: adoption checks the rest of the page's format.
+    cmp byte ptr [rip + .Lfixed_answer_page\@ + {answer_mode}], {answer_declared}
+    jne .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_flags_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_null_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_seccomp_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_prctl_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    // prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT) takes no program pointer, so
+    // its decoy is the real call, which enters STRICT mode only from mode 0:
+    // the mode is read first, and an answer of 0 stops the image
+    // (WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE,
+    // {reason_decoy_outside_filter_mode}). From every other mode the decoy
+    // changes no mode; a refused probe (a negative answer) names no mode, and
+    // the trap's own data already shows FILTER mode.
+    cmp r14d, {nr_prctl}
+    jne .Lfixed_window_decoy\@
+    cmp qword ptr [r13 + {uc_rsi}], {seccomp_mode_strict}
+    jne .Lfixed_window_decoy\@
+    mov eax, {nr_prctl}
+    mov edi, {pr_get_seccomp}
+    xor esi, esi
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    lea r12, [rip + .Lfixed_window_mode_probed\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_mode_probed\@:
+    endbr64
+    test rax, rax
+    jz .Lfixed_window_terminal\@
+.Lfixed_window_decoy\@:
+    // The decoy: the same call with its program pointer (rdx) NULL, at the
+    // native gate, where every filter judges it. Linux answers it EFAULT,
+    // installing nothing, only once it accepted the call's op, flags or mode
+    // and reached the copy of the program: only -EFAULT goes on to the
+    // declared answer. Any other result is the call's result; a trap or kill
+    // ends the process, as Linux would within the supported boundary (a
+    // filter that does not read the instruction pointer; the decoy runs at the
+    // native gate's address), not where only a rule keyed on the program
+    // pointer catches the decoy (a named gap).
+    mov eax, r14d
+    mov rdi, qword ptr [r13 + {uc_rdi}]
+    mov rsi, qword ptr [r13 + {uc_rsi}]
+    xor edx, edx
+    mov r10, qword ptr [r13 + {uc_r10}]
+    mov r8, qword ptr [r13 + {uc_r8}]
+    mov r9, qword ptr [r13 + {uc_r9}]
+    lea r12, [rip + .Lfixed_window_decoyed\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_decoyed\@:
+    endbr64
+    cmp rax, -{efault}
+    jne .Lfixed_window_forwarded\@
+    // The declared answer: prctl gets prctl_errno; seccomp gets flags_errno
+    // for flags (32 bits) outside flags_admitted, else null_errno for a NULL
+    // program (64 bits), else seccomp_errno. movzx changes no flag, so each
+    // jump tests the compare or test before it.
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_prctl_errno}]
+    cmp r14d, {nr_prctl}
+    je .Lfixed_window_answer\@
+    mov ecx, dword ptr [rip + .Lfixed_answer_page\@ + {answer_flags_admitted}]
+    not ecx
+    test dword ptr [r13 + {uc_rsi}], ecx
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_flags_errno}]
+    jnz .Lfixed_window_answer\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_null_errno}]
+    cmp qword ptr [r13 + {uc_rdx}], 0
+    je .Lfixed_window_answer\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_seccomp_errno}]
+.Lfixed_window_answer\@:
+    // -errno as the call's 64-bit result: the zero-extended u16, negated in
+    // 64 bits.
+    neg rax
+    mov qword ptr [r13 + {uc_rax}], rax
+    ret
+.Lfixed_window_enosys\@:
+    mov qword ptr [r13 + {uc_rax}], -{enosys}
+    ret
 .Lfixed_window_alternate_stack\@:
     // sigaltstack(ss, old): a new stack takes the terminal path.
     cmp qword ptr [r13 + {uc_rdi}], 0
@@ -376,7 +566,10 @@ macro_rules! emit_fixed_gate_pages {
     syscall
     ud2
     // One byte per syscall number below table_entries: 0 forwards, else the
-    // WINDOW_REASON_* the call ends with. Numbers ascend.
+    // WINDOW_REASON_* that classifies the call. The filter-install class's
+    // byte (prctl and seccomp) never selects the terminal path, which that
+    // class reaches only by reason 10's stop; every other reason's call can
+    // end on the terminal path. Numbers ascend.
     .org \begin + 0x800, 0xcc
 .Lfixed_window_reasons\@:
     .org .Lfixed_window_reasons\@ + {nr_rt_sigaction}, 0
@@ -425,6 +618,10 @@ macro_rules! emit_fixed_gate_pages {
     .quad 0
     .quad 0
     .org \begin + 4096, 0xcc
+    // The answer page: the page after this one, page 1 of the image's
+    // bootstrap, which the window reads at fixed offsets
+    // (bootstrap::ANSWER_*_OFFSET) by a page-relative displacement.
+.Lfixed_answer_page\@:
     .global \end
     .hidden \end
 \end:
@@ -482,8 +679,23 @@ reverie_inguest_fixed_trusted_syscall:
             reason_signal_action = const WINDOW_REASON_SIGNAL_ACTION,
             reason_filter_install = const WINDOW_REASON_FILTER_INSTALL,
             reason_foreign_trap = const WINDOW_REASON_FOREIGN_TRAP,
+            reason_decoy_outside_filter_mode = const WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE,
             seccomp_set_mode_filter = const libc::SECCOMP_SET_MODE_FILTER,
             pr_set_seccomp = const libc::PR_SET_SECCOMP,
+            pr_get_seccomp = const libc::PR_GET_SECCOMP,
+            seccomp_mode_strict = const libc::SECCOMP_MODE_STRICT,
+            x32_prctl = const WINDOW_X32_SYSCALL_BIT | libc::SYS_prctl,
+            x32_seccomp = const WINDOW_X32_SYSCALL_BIT | libc::SYS_seccomp,
+            enosys = const libc::ENOSYS,
+            efault = const libc::EFAULT,
+            answer_mode = const crate::bootstrap::ANSWER_MODE_OFFSET,
+            answer_declared = const crate::bootstrap::ANSWER_MODE_DECLARED,
+            answer_flags_admitted = const crate::bootstrap::ANSWER_FLAGS_ADMITTED_OFFSET,
+            answer_flags_errno = const crate::bootstrap::ANSWER_FLAGS_ERRNO_OFFSET,
+            answer_null_errno = const crate::bootstrap::ANSWER_NULL_ERRNO_OFFSET,
+            answer_seccomp_errno = const crate::bootstrap::ANSWER_SECCOMP_ERRNO_OFFSET,
+            answer_prctl_errno = const crate::bootstrap::ANSWER_PRCTL_ERRNO_OFFSET,
+            answer_errno_max = const crate::bootstrap::ANSWER_ERRNO_MAX,
             uc_rdi = const ucontext_greg(libc::REG_RDI),
             uc_rsi = const ucontext_greg(libc::REG_RSI),
             uc_rdx = const ucontext_greg(libc::REG_RDX),
@@ -853,6 +1065,127 @@ pub(super) unsafe fn adopt_successor_page() -> io::Result<()> {
     Ok(())
 }
 
+/// Where a successor image's answer page lies: page 1 of its bootstrap, which
+/// its launcher maps right after the gate page, and which the exec window
+/// reads (`.Lfixed_answer_page`).
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+const ANSWER_PAGE_ADDRESS: u64 = FIXED_GATE_BASE + FIXED_GATE_BYTES;
+
+/// Why adoption refuses a successor image's answer page, each variant with
+/// the failure the page causes, stated by what the exec window does with it:
+/// the window reads the page for a seccomp filter install until the runtime's
+/// own SIGSYS action replaces it (it is rearmed after adoption).
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+#[derive(Clone, Copy, Debug)]
+enum AnswerPageRefusal {
+    /// Nothing readable is mapped at [`ANSWER_PAGE_ADDRESS`], so no page 1 of
+    /// this image's bootstrap is there: the window's read of the page would
+    /// fault while it blocks every signal, and Linux would end the process by
+    /// SIGSEGV.
+    NotMapped,
+    /// The page there is readable, but its bytes are not the ones the
+    /// predecessor wrote: the window answers or forwards an install by bytes
+    /// its predecessor did not write.
+    NotTheBootstrapPage,
+    /// Page 1 is not in its format (`bootstrap::answer_page_format_error`),
+    /// which its predecessor's runtime never writes: the window answers or
+    /// forwards an install by that page (it decides declared-or-not on the
+    /// mode byte and the four errnos, and under a declared page also reads the
+    /// admitted flags to answer), so the answer need not be the one its
+    /// predecessor declared.
+    NotInFormat(&'static str),
+}
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+impl AnswerPageRefusal {
+    fn into_error(self) -> io::Error {
+        io::Error::other(match self {
+            Self::NotMapped => format!(
+                "the page at {ANSWER_PAGE_ADDRESS:#x} is not page 1 of this image's bootstrap \
+                 (it is not mapped readable there): the exec window reads that page for a \
+                 seccomp filter install, so until the runtime's own SIGSYS action such an \
+                 install would fault there, and Linux would end the process by SIGSEGV"
+            ),
+            Self::NotTheBootstrapPage => format!(
+                "the page at {ANSWER_PAGE_ADDRESS:#x} is not page 1 of this image's bootstrap \
+                 (its bytes differ from the page its predecessor wrote): the exec window answers \
+                 or forwards a seccomp filter install by bytes its predecessor did not write, \
+                 until the runtime's own SIGSYS action"
+            ),
+            Self::NotInFormat(what) => format!(
+                "the exec window's answer page (page 1 of this image's bootstrap) is not in its \
+                 format ({what}), which its predecessor's runtime never writes: the window \
+                 answers or forwards a seccomp filter install by that page, so the answer need \
+                 not be the one its predecessor declared, until the runtime's own SIGSYS action"
+            ),
+        })
+    }
+}
+
+/// A successor image's answer page, after [`adopt_successor_page`]: mapped
+/// readable at [`ANSWER_PAGE_ADDRESS`] (read from `/proc/self/maps`, as
+/// [`verify_initial_page`] reads the gate page's mapping), byte for byte
+/// `expected` (the copy its record read from the bootstrap memfd), and in its
+/// format, else [`AnswerPageRefusal`]; then made read-only. The `mprotect`
+/// result is not a refusal: nothing writes the page, and its execute bit, which
+/// the launcher's one mapping gives pages 0 and 1, changes no answer.
+///
+/// # Safety
+/// The installing thread of a successor image, first in installation, with
+/// the gate page published.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(super) unsafe fn adopt_successor_answer_page(
+    expected: &[u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES],
+) -> io::Result<()> {
+    let readable = unsafe {
+        crate::guest::support::scan_own_maps(|line| {
+            let line = core::str::from_utf8(line).ok()?;
+            let mut fields = line.split_ascii_whitespace();
+            let (first, end) = fields.next()?.split_once('-')?;
+            let first = u64::from_str_radix(first, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            let permissions = fields.next()?;
+            (first <= ANSWER_PAGE_ADDRESS && ANSWER_PAGE_ADDRESS < end).then_some(
+                end >= ANSWER_PAGE_ADDRESS + FIXED_GATE_BYTES && permissions.starts_with('r'),
+            )
+        })
+    };
+    if readable != Some(true) {
+        return Err(AnswerPageRefusal::NotMapped.into_error());
+    }
+    let mut offset = 0_usize;
+    while offset < expected.len() {
+        // SAFETY: the readable mapping checked above covers the whole page.
+        let actual = unsafe {
+            (ANSWER_PAGE_ADDRESS as *const u8)
+                .add(offset)
+                .read_volatile()
+        };
+        if actual != expected[offset] {
+            return Err(AnswerPageRefusal::NotTheBootstrapPage.into_error());
+        }
+        offset = offset.wrapping_add(1);
+    }
+    if let Some(what) = crate::bootstrap::answer_page_format_error(expected) {
+        return Err(AnswerPageRefusal::NotInFormat(what).into_error());
+    }
+    // SAFETY: protection of the launcher's mapping of page 1 only.
+    let _ = unsafe {
+        super::raw_syscall6(
+            libc::SYS_mprotect,
+            [
+                ANSWER_PAGE_ADDRESS,
+                FIXED_GATE_BYTES,
+                libc::PROT_READ as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    Ok(())
+}
+
 // Physical mechanism only. The controlled bootstrap owns this mapping and
 // filter before admission; checking it does not publish either runtime owner.
 #[cfg(any(
@@ -964,6 +1297,8 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     use super::*;
+
+    mod filter_install;
 
     // Test-only bridge into a copy whose syscall has identical low32 bits but
     // a different upper32 word. Its native interval matches the real ABI.
@@ -1376,74 +1711,14 @@ reverie_inguest_fixed_gate_core_alternate:
         }
     }
 
-    /// An allow-everything program for the filter installs below.
+    /// An allow-everything program for the filter installs in the window
+    /// (`filter_install`).
     const ALLOW_EVERYTHING: libc::sock_filter = libc::sock_filter {
         code: 0x06,
         jt: 0,
         jf: 0,
         k: libc::SECCOMP_RET_ALLOW,
     };
-
-    /// seccomp(`op`, 0, an allow-everything program), with `op` passed whole.
-    fn window_seccomp(op: u64) {
-        let mut program = [ALLOW_EVERYTHING];
-        let fprog = libc::sock_fprog {
-            len: 1,
-            filter: program.as_mut_ptr(),
-        };
-        unsafe { libc::syscall(libc::SYS_seccomp, op, 0, (&raw const fprog)) };
-    }
-
-    fn window_installs_a_filter() {
-        window_seccomp(u64::from(libc::SECCOMP_SET_MODE_FILTER));
-        window_exit(26);
-    }
-
-    /// The same operation with a high word, which Linux does not read.
-    fn window_installs_a_filter_through_a_high_word() {
-        window_seccomp((1 << 32) | u64::from(libc::SECCOMP_SET_MODE_FILTER));
-        window_exit(27);
-    }
-
-    fn window_sets_strict_mode() {
-        window_seccomp(u64::from(libc::SECCOMP_SET_MODE_STRICT));
-        window_exit(28);
-    }
-
-    /// prctl(`option`, `mode`, an allow-everything program), with `option`
-    /// passed whole.
-    fn window_prctl(option: u64, mode: u64) {
-        let mut program = [ALLOW_EVERYTHING];
-        let fprog = libc::sock_fprog {
-            len: 1,
-            filter: program.as_mut_ptr(),
-        };
-        unsafe { libc::syscall(libc::SYS_prctl, option, mode, (&raw const fprog), 0, 0) };
-    }
-
-    fn window_prctl_installs_a_filter() {
-        let mode = u64::from(libc::SECCOMP_MODE_FILTER);
-        window_prctl(libc::PR_SET_SECCOMP as u64, mode);
-        window_exit(29);
-    }
-
-    fn window_prctl_sets_strict_mode() {
-        let mode = u64::from(libc::SECCOMP_MODE_STRICT);
-        window_prctl(libc::PR_SET_SECCOMP as u64, mode);
-        window_exit(30);
-    }
-
-    fn window_prctl_names_another_mode() {
-        window_prctl(libc::PR_SET_SECCOMP as u64, 7);
-        window_exit(31);
-    }
-
-    /// The same option with a high word, which Linux does not read.
-    fn window_prctl_installs_a_filter_through_a_high_word() {
-        let mode = u64::from(libc::SECCOMP_MODE_FILTER);
-        window_prctl((1 << 32) | libc::PR_SET_SECCOMP as u64, mode);
-        window_exit(32);
-    }
 
     /// Queries are forwarded with their answers: SECCOMP_GET_ACTION_AVAIL,
     /// SECCOMP_GET_NOTIF_SIZES, and an operation Linux does not know (EINVAL).
@@ -1473,75 +1748,6 @@ reverie_inguest_fixed_gate_core_alternate:
     fn window_forwards_another_prctl_option() {
         if unsafe { libc::syscall(libc::SYS_prctl, libc::PR_GET_SECCOMP, 0, 0, 0, 0) } != 2 {
             window_exit(36);
-        }
-    }
-
-    /// Each body's wait status in the exec window, all of them, for one
-    /// assertion message that shows every case.
-    fn window_outcomes(cases: &[(&'static str, fn())]) -> Vec<(&'static str, i32)> {
-        cases
-            .iter()
-            .map(|&(name, body)| (name, in_exec_window(body)))
-            .collect()
-    }
-
-    /// The exec window ends a seccomp filter or mode install on its terminal
-    /// path (WINDOW_REASON_FILTER_INSTALL): SECCOMP_SET_MODE_FILTER, the same
-    /// with a high word in the operation, and SECCOMP_SET_MODE_STRICT; queries
-    /// are still forwarded. A window that forwards the installs lets each
-    /// child exit with the code after its call.
-    #[test]
-    fn fixed_window_ends_a_seccomp_filter_install_on_the_terminal_path() {
-        let status = in_exec_window(window_forwards_seccomp_queries);
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "forwarding child: status {status:#x}"
-        );
-        let outcomes = window_outcomes(&[
-            ("SECCOMP_SET_MODE_FILTER", window_installs_a_filter as fn()),
-            (
-                "SECCOMP_SET_MODE_FILTER with a high word",
-                window_installs_a_filter_through_a_high_word,
-            ),
-            ("SECCOMP_SET_MODE_STRICT", window_sets_strict_mode),
-        ]);
-        for &(name, status) in &outcomes {
-            assert!(
-                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
-                "{name}: status {status:#x}; every case: {outcomes:x?}"
-            );
-        }
-    }
-
-    /// The exec window ends prctl(PR_SET_SECCOMP) on its terminal path
-    /// (WINDOW_REASON_FILTER_INSTALL), in any mode: SECCOMP_MODE_FILTER, the
-    /// same with a high word in the option, SECCOMP_MODE_STRICT, and a mode
-    /// Linux does not know; another prctl option is still forwarded. A window
-    /// that forwards the calls lets each child exit with the code after it.
-    #[test]
-    fn fixed_window_ends_prctl_set_seccomp_on_the_terminal_path() {
-        let status = in_exec_window(window_forwards_another_prctl_option);
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "forwarding child: status {status:#x}"
-        );
-        let outcomes = window_outcomes(&[
-            (
-                "SECCOMP_MODE_FILTER",
-                window_prctl_installs_a_filter as fn(),
-            ),
-            (
-                "SECCOMP_MODE_FILTER with a high word",
-                window_prctl_installs_a_filter_through_a_high_word,
-            ),
-            ("SECCOMP_MODE_STRICT", window_prctl_sets_strict_mode),
-            ("an unknown mode", window_prctl_names_another_mode),
-        ]);
-        for &(name, status) in &outcomes {
-            assert!(
-                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
-                "{name}: status {status:#x}; every case: {outcomes:x?}"
-            );
         }
     }
 

@@ -49,10 +49,13 @@ const PRELOAD_BOOTSTRAP_MAGIC_V3: &[u8; 16] = b"REVERIE-LI-V3\0\0\0";
 const PRELOAD_BOOTSTRAP_HEADER_BYTES_V3: usize = PRELOAD_BOOTSTRAP_MAGIC_V3.len() + 7;
 const PRELOAD_BOOTSTRAP_MAX_BYTES: usize = 4096;
 /// Version 4 is the bootstrap a process that executes a new image hands to
-/// that image's runtime ([`SuccessorRecord`]). Its memfd starts with one page,
-/// [`SUCCESSOR_GATE_PAGE_BYTES`] long, that holds the runtime's gate page, so
-/// a launcher can map that page into the new image from this descriptor; the
-/// record follows: the version 3 fields, then the successor's.
+/// that image's runtime ([`SuccessorRecord`]). Its memfd starts with two
+/// pages, so a launcher can map both into the new image from this descriptor
+/// in one mapping: page 0, [`SUCCESSOR_GATE_PAGE_BYTES`] long, holds the
+/// runtime's gate page; page 1, [`SUCCESSOR_ANSWER_PAGE_BYTES`] long, holds the
+/// exec window's answer page ([`SuccessorRecord::answer_page`]), which the
+/// window reads at the address after the gate page. The record follows at
+/// [`SUCCESSOR_RECORD_OFFSET`]: the version 3 fields, then the successor's.
 const PRELOAD_BOOTSTRAP_MAGIC_V4: &[u8; 16] = b"REVERIE-LI-V4\0\0\0";
 /// The magic; the coordinator, statistics and tool-data lengths (u16 each);
 /// the site-patching byte; the exec socket, runtime and selector lengths (u16
@@ -61,15 +64,46 @@ const PRELOAD_BOOTSTRAP_MAGIC_V4: &[u8; 16] = b"REVERIE-LI-V4\0\0\0";
 const PRELOAD_BOOTSTRAP_HEADER_BYTES_V4: usize = PRELOAD_BOOTSTRAP_MAGIC_V4.len() + 26;
 /// Page 0 of a version 4 memfd, which holds the gate page.
 pub const SUCCESSOR_GATE_PAGE_BYTES: usize = 4096;
+/// Page 1 of a version 4 memfd, which holds the exec window's answer page.
+pub const SUCCESSOR_ANSWER_PAGE_BYTES: usize = 4096;
+/// Where a version 4 record starts in its memfd: after pages 0 and 1.
+pub const SUCCESSOR_RECORD_OFFSET: usize = SUCCESSOR_GATE_PAGE_BYTES + SUCCESSOR_ANSWER_PAGE_BYTES;
 /// The largest opaque Tool handoff a version 4 record carries.
 pub const SUCCESSOR_HANDOFF_MAX_BYTES: usize = 2 * 1024 * 1024;
-const PRELOAD_BOOTSTRAP_V4_MAX_BYTES: usize = SUCCESSOR_GATE_PAGE_BYTES
+const PRELOAD_BOOTSTRAP_V4_MAX_BYTES: usize = SUCCESSOR_RECORD_OFFSET
     + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
     + 6 * u16::MAX as usize
     + SUCCESSOR_HANDOFF_MAX_BYTES;
 const _: () = assert!(
-    PRELOAD_BOOTSTRAP_MAX_BYTES < SUCCESSOR_GATE_PAGE_BYTES + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+    PRELOAD_BOOTSTRAP_MAX_BYTES < SUCCESSOR_RECORD_OFFSET + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
 );
+
+// The answer page's format (page 1 of a version 4 memfd). The exec window
+// reads it for a seccomp filter install (`trap/fixed_gates.rs`); adoption
+// refuses a page outside it ([`answer_page_format_error`]). Every byte not
+// named here is zero, bytes 0 to 63 included.
+
+/// The mode byte: [`ANSWER_MODE_UNDECLARED`] or [`ANSWER_MODE_DECLARED`].
+pub const ANSWER_MODE_OFFSET: usize = 64;
+/// Mode 0, `reverie::FilterInstallAnswer::Undeclared`: the window forwards a
+/// filter install, so Linux answers it. Every byte of the page is zero.
+pub const ANSWER_MODE_UNDECLARED: u8 = 0;
+/// Mode 1, `reverie::FilterInstallAnswer::Declared`: the window answers a
+/// filter install Linux would accept with the errnos below.
+pub const ANSWER_MODE_DECLARED: u8 = 1;
+/// The seccomp filter flags a declared answer admits (u32, little-endian).
+pub const ANSWER_FLAGS_ADMITTED_OFFSET: usize = 68;
+/// The declared errno for flags outside the admitted ones (u16, little-endian).
+pub const ANSWER_FLAGS_ERRNO_OFFSET: usize = 72;
+/// The declared errno for a NULL program pointer (u16, little-endian).
+pub const ANSWER_NULL_ERRNO_OFFSET: usize = 74;
+/// The declared errno for any other seccomp install (u16, little-endian).
+pub const ANSWER_SECCOMP_ERRNO_OFFSET: usize = 76;
+/// The declared errno for a prctl install (u16, little-endian).
+pub const ANSWER_PRCTL_ERRNO_OFFSET: usize = 78;
+/// The largest declared errno: Linux returns errnos 1 to 4095. A declared
+/// errno is never 0.
+pub const ANSWER_ERRNO_MAX: u16 = 4095;
 
 /// The statistics coordinator named by the bootstrap this process image took.
 static BOOTSTRAP_STATS_COORDINATOR: OnceLock<PathBuf> = OnceLock::new();
@@ -154,6 +188,54 @@ pub struct SuccessorRecord {
     /// The Tool's opaque handoff for the new image (`Guest::set_exec_handoff`),
     /// at most [`SUCCESSOR_HANDOFF_MAX_BYTES`]; empty when the Tool set none.
     pub handoff: Vec<u8>,
+    /// Page 1 of the memfd, the exec window's answer page for the new image
+    /// (`Guest::set_exec_filter_install_answer`): the bytes written, and the
+    /// bytes read back. Neither writing nor reading checks its format;
+    /// adoption does ([`answer_page_format_error`]).
+    pub answer_page: Box<[u8; SUCCESSOR_ANSWER_PAGE_BYTES]>,
+}
+
+/// Why `page`, an answer page (page 1 of a version 4 bootstrap), is not in
+/// its format, or `None` when it is: the mode byte is 0 and every byte is
+/// zero, or the mode byte is 1, each of the four errnos is 1 to
+/// [`ANSWER_ERRNO_MAX`], and every byte outside the mode byte, the admitted
+/// flags and the errnos is zero.
+pub fn answer_page_format_error(page: &[u8; SUCCESSOR_ANSWER_PAGE_BYTES]) -> Option<&'static str> {
+    let declared_field = |index: usize| {
+        index == ANSWER_MODE_OFFSET
+            || (ANSWER_FLAGS_ADMITTED_OFFSET..ANSWER_PRCTL_ERRNO_OFFSET + 2).contains(&index)
+    };
+    match page[ANSWER_MODE_OFFSET] {
+        ANSWER_MODE_UNDECLARED => page
+            .iter()
+            .any(|byte| *byte != 0)
+            .then_some("its mode is undeclared, but a byte is not zero"),
+        ANSWER_MODE_DECLARED => {
+            let errno_out_of_range = [
+                ANSWER_FLAGS_ERRNO_OFFSET,
+                ANSWER_NULL_ERRNO_OFFSET,
+                ANSWER_SECCOMP_ERRNO_OFFSET,
+                ANSWER_PRCTL_ERRNO_OFFSET,
+            ]
+            .iter()
+            .any(|&offset| {
+                let errno = u16::from_le_bytes([page[offset], page[offset + 1]]);
+                !(1..=ANSWER_ERRNO_MAX).contains(&errno)
+            });
+            if errno_out_of_range {
+                Some("its mode is declared, but an errno is outside 1 to 4095")
+            } else if page
+                .iter()
+                .enumerate()
+                .any(|(index, byte)| *byte != 0 && !declared_field(index))
+            {
+                Some("its mode is declared, but a byte outside the declared fields is not zero")
+            } else {
+                None
+            }
+        }
+        _ => Some("its mode byte is neither 0 (undeclared) nor 1 (declared)"),
+    }
 }
 
 // TODO-HUMAN-REVIEW(PR-139): Review the public inherited preload bootstrap consumer.
@@ -235,7 +317,7 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
     let size = match usize::try_from(unsafe { stat.assume_init() }.st_size) {
         Ok(size)
             if (PRELOAD_BOOTSTRAP_HEADER_BYTES..=PRELOAD_BOOTSTRAP_MAX_BYTES).contains(&size)
-                || (SUCCESSOR_GATE_PAGE_BYTES + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+                || (SUCCESSOR_RECORD_OFFSET + PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
                     ..=PRELOAD_BOOTSTRAP_V4_MAX_BYTES)
                     .contains(&size) =>
         {
@@ -319,11 +401,17 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
     }))
 }
 
-/// Decode a version 4 packet: the gate page, then the record. `Ok(None)` when
-/// the record does not carry the version 4 magic; `InvalidData` when it does
-/// but its fields are inconsistent.
+/// Decode a version 4 packet: the gate page, the answer page, then the record.
+/// `Ok(None)` when the record does not carry the version 4 magic;
+/// `InvalidData` when it does but its fields are inconsistent. The answer
+/// page is taken as it is; adoption checks it.
 fn parse_successor_packet(packet: &[u8]) -> io::Result<Option<PreloadBootstrap>> {
-    let Some(record) = packet.get(SUCCESSOR_GATE_PAGE_BYTES..) else {
+    let Some(record) = packet.get(SUCCESSOR_RECORD_OFFSET..) else {
+        return Ok(None);
+    };
+    let Ok(answer_page) = <[u8; SUCCESSOR_ANSWER_PAGE_BYTES]>::try_from(
+        &packet[SUCCESSOR_GATE_PAGE_BYTES..SUCCESSOR_RECORD_OFFSET],
+    ) else {
         return Ok(None);
     };
     if record.get(..PRELOAD_BOOTSTRAP_MAGIC_V4.len()) != Some(PRELOAD_BOOTSTRAP_MAGIC_V4)
@@ -409,19 +497,22 @@ fn parse_successor_packet(packet: &[u8]) -> io::Result<Option<PreloadBootstrap>>
             tool_output_fd,
             selectors: parts[5].to_vec(),
             handoff: parts[6].to_vec(),
+            answer_page: Box::new(answer_page),
         }),
     }))
 }
 
 /// Build the sealed version 4 bootstrap that a process executing a new image
 /// hands to that image's runtime: `gate_page` (exactly
-/// [`SUCCESSOR_GATE_PAGE_BYTES`], the runtime's gate page) at offset 0, then the
-/// launcher's fields this image took and `successor`.
+/// [`SUCCESSOR_GATE_PAGE_BYTES`], the runtime's gate page) at offset 0,
+/// `successor.answer_page` (page 1, written as it is) after it, then, at
+/// [`SUCCESSOR_RECORD_OFFSET`], the launcher's fields this image took and
+/// `successor`.
 ///
-/// The memfd is executable (`MFD_EXEC`), so a launcher can map its first page
-/// with `PROT_EXEC`, sealed against writes and resizing, and not close-on-exec,
-/// so the new image inherits it; the caller places the descriptor. Raw syscalls
-/// only: this runs inside the guest.
+/// The memfd is executable (`MFD_EXEC`), so a launcher can map its first two
+/// pages with `PROT_EXEC`, sealed against writes and resizing, and not
+/// close-on-exec, so the new image inherits it; the caller places the
+/// descriptor. Raw syscalls only: this runs inside the guest.
 pub fn create_successor_bootstrap(
     coordinator: &std::path::Path,
     stats: Option<&std::path::Path>,
@@ -521,7 +612,11 @@ pub fn create_successor_bootstrap(
     }
     // SAFETY: memfd_create returned this new descriptor, owned here only.
     let fd = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
-    for (offset, bytes) in [(0, gate_page), (SUCCESSOR_GATE_PAGE_BYTES, &record[..])] {
+    for (offset, bytes) in [
+        (0, gate_page),
+        (SUCCESSOR_GATE_PAGE_BYTES, &successor.answer_page[..]),
+        (SUCCESSOR_RECORD_OFFSET, &record[..]),
+    ] {
         let mut done = 0_usize;
         while done < bytes.len() {
             let wrote = unsafe {
@@ -681,6 +776,7 @@ mod tests {
             tool_output_fd: Some(1027),
             selectors: vec![1, 0, 1, 0, 1],
             handoff,
+            answer_page: Box::new(answer_page()),
         }
     }
 
@@ -688,6 +784,12 @@ mod tests {
         (0..SUCCESSOR_GATE_PAGE_BYTES)
             .map(|index| (index % 251) as u8)
             .collect()
+    }
+
+    /// Page 1's bytes, distinct from the gate page's. Neither writing nor
+    /// reading the bootstrap checks their format.
+    fn answer_page() -> [u8; SUCCESSOR_ANSWER_PAGE_BYTES] {
+        core::array::from_fn(|index| (index % 239) as u8)
     }
 
     fn contents(fd: &OwnedFd) -> Vec<u8> {
@@ -715,9 +817,10 @@ mod tests {
         fd
     }
 
-    /// Every field survives the round trip, page 0 holds the gate page byte
-    /// for byte, and the descriptor is sealed, inherited across exec and
-    /// mappable with PROT_EXEC, as a launcher maps the gate page from it.
+    /// Every field survives the round trip, page 0 holds the gate page and
+    /// page 1 the answer page byte for byte, and the descriptor is sealed,
+    /// inherited across exec and mappable with PROT_EXEC, as a launcher maps
+    /// pages 0 and 1 from it.
     #[test]
     fn successor_bootstrap_round_trips_and_keeps_the_gate_page() {
         let record = successor((0..100_000_u32).map(|index| index as u8).collect());
@@ -746,6 +849,10 @@ mod tests {
             &contents(&fd)[..SUCCESSOR_GATE_PAGE_BYTES],
             &gate_page()[..]
         );
+        assert_eq!(
+            &contents(&fd)[SUCCESSOR_GATE_PAGE_BYTES..SUCCESSOR_RECORD_OFFSET],
+            &answer_page()[..]
+        );
         let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
         assert_eq!(seals & SEALS, SEALS);
         assert_eq!(
@@ -755,7 +862,7 @@ mod tests {
         let mapped = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                SUCCESSOR_GATE_PAGE_BYTES,
+                SUCCESSOR_RECORD_OFFSET,
                 libc::PROT_READ | libc::PROT_EXEC,
                 libc::MAP_PRIVATE,
                 fd.as_raw_fd(),
@@ -763,10 +870,7 @@ mod tests {
             )
         };
         assert_ne!(mapped, libc::MAP_FAILED);
-        assert_eq!(
-            unsafe { libc::munmap(mapped, SUCCESSOR_GATE_PAGE_BYTES) },
-            0
-        );
+        assert_eq!(unsafe { libc::munmap(mapped, SUCCESSOR_RECORD_OFFSET) }, 0);
     }
 
     /// No statistics path, no site-patching selection, no tool data, no
@@ -833,7 +937,7 @@ mod tests {
         .unwrap();
         let mut bytes = contents(&fd);
         // The handoff length's low byte (record offset: magic + 13).
-        bytes[SUCCESSOR_GATE_PAGE_BYTES + PRELOAD_BOOTSTRAP_MAGIC_V4.len() + 13] = 5;
+        bytes[SUCCESSOR_RECORD_OFFSET + PRELOAD_BOOTSTRAP_MAGIC_V4.len() + 13] = 5;
         let bad = sealed_memfd(&bytes);
         let Err(error) = read_preload_bootstrap(bad.as_raw_fd()) else {
             panic!("an inconsistent version 4 record was accepted or ignored");

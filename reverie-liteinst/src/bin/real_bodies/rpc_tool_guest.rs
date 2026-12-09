@@ -3532,6 +3532,9 @@ pub fn main() {
         Some("fixed-gate-inherited-late-trap-filter") => {
             fixed_gates_guest::inherited_late_trap_filter(Path::new(&path))
         }
+        Some("fixed-gate-newer-guest-trap-filter") => {
+            fixed_gates_guest::newer_guest_trap_filter(Path::new(&path))
+        }
         Some("fixed-gate-inherited-rearm-trap-filter") => {
             fixed_gates_guest::inherited_rearm_trap_filter(Path::new(&path))
         }

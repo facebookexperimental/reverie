@@ -302,14 +302,15 @@ where
     // heap, never in the guest's own malloc heap; see LiteInst's installer.
     let _private_allocations = crate::guest::alloc::enter_dispatch();
     // A successor image (attach-around-exec) adopts, first, the gate page its
-    // launcher mapped and the filter it inherited: until then its own calls
-    // trap, and the exec window's handler forwards them.
+    // launcher mapped, the answer page after it, and the filter it inherited:
+    // until then its own calls trap, and the exec window's handler forwards
+    // them.
     #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
     let adopted_successor = match crate::bootstrap::bootstrap_successor() {
         Some(record) => {
             // SAFETY: the installing thread, first in installation, under the
             // exec window's handler.
-            unsafe { crate::trap::adopt_successor_gates(record.seccomp_filters)? };
+            unsafe { crate::trap::adopt_successor_gates(record)? };
             true
         }
         None => false,
@@ -433,13 +434,33 @@ where
     // carries the run's own data (`seccomp::RUN_TRAP_TAG`). Linux delivers the
     // data of the newest filter that traps a call, so a filter newer than the
     // run's shows its own data, and the window ends the image on its terminal
-    // path (`WINDOW_REASON_FOREIGN_TRAP` in `trap/fixed_gates.rs`); it ends a
-    // filter install made in the window too (`WINDOW_REASON_FILTER_INSTALL`),
-    // so no newer filter comes into being here. Where a fresh launch's
-    // reporter names the filter that traps, the window's terminal path is a
-    // death by SIGSYS that the image's output does not name (bead dh-p4lzt9).
-    // The limits of the data's test (a filter with the same 16-bit data, a
-    // filter older than the run's) are on `seccomp::RUN_TRAP_TAG`.
+    // path (`WINDOW_REASON_FOREIGN_TRAP` in `trap/fixed_gates.rs`). Where a
+    // fresh launch's reporter names the filter that traps, the window's
+    // terminal path is a death by SIGSYS that the image's output does not name
+    // (bead dh-p4lzt9). The limits of the data's test (a filter with the same
+    // 16-bit data, a filter older than the run's) are on
+    // `seccomp::RUN_TRAP_TAG`.
+    //
+    // Filters can still come into being here (`WINDOW_REASON_FILTER_INSTALL`).
+    // Under an undeclared answer page the window forwards a filter install:
+    // before adoption, one Linux installs ends at adoption's filter count
+    // check, by name; after it, nothing counts or flags one (a named gap).
+    // Under a declared answer page the window answers the install instead of
+    // making it. A filter installed by a call made at a gate's address is
+    // never seen (a named gap), and the x32 forms of prctl and seccomp answer
+    // ENOSYS.
+    //
+    // Supported boundary for a filter other than the run's: for a guest call
+    // the runtime forwards unchanged, a filter that does not read the
+    // instruction pointer decides at the gate as at the call (KILL at the
+    // call, ERRNO exactly, TRAP as death by SIGSYS; USER_NOTIF, TRACE and LOG
+    // see the gate's address and the handler's context). Enforced: a forwarded
+    // install whose program reads the instruction pointer is refused in steady
+    // state; a declared window answers instead of installing; an undeclared
+    // window install made before adoption ends at adoption (one made after it
+    // is counted by nothing, as above); a newer filter's trap of a guest call
+    // is never dispatched (`trap::inherited_filter`) nor forwarded by the
+    // window.
     #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
     if adopted_successor {
         // SAFETY: the installing thread, right after the guest signal state
@@ -515,6 +536,14 @@ where
         site_patching,
         &vdso_sites,
     );
+    // An adopted successor's answer page goes once the runtime's own SIGSYS
+    // action (`crate::install`, in activate_runtime) replaced the exec
+    // window's, which alone reads it.
+    #[cfg(all(feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+    if adopted_successor && result.is_ok() {
+        // SAFETY: the installing thread, after the runtime's SIGSYS action.
+        unsafe { crate::trap::release_successor_answer_page() };
+    }
     // A guard router reserves its signal from the guest, which the runtime
     // mask does not leave out, so the gate refuses it.
     let result = result.and_then(|()| {

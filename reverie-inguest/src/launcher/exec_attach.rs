@@ -520,9 +520,11 @@ impl Window {
         if word as u16 != 0x050f {
             return Err("the new image's vDSO differs from the launcher's".to_owned());
         }
-        // The vDSO's `syscall` runs the mapping with its entry IP set to the
-        // native gate's return address, which the inherited filter admits:
-        // seccomp reads the IP after the entry stop.
+        // One mapping of the bootstrap's pages 0 and 1: the gate page at the
+        // fixed address, and the exec window's answer page right after it,
+        // where the window reads it. The vDSO's `syscall` runs the mapping
+        // with its entry IP set to the native gate's return address, which the
+        // inherited filter admits: seccomp reads the IP after the entry stop.
         let mapped = self.inject(
             &saved,
             syscall_ip,
@@ -530,7 +532,7 @@ impl Window {
             libc::SYS_mmap,
             [
                 FIXED_GATE_BASE,
-                FIXED_GATE_BYTES,
+                2 * FIXED_GATE_BYTES,
                 (libc::PROT_READ | libc::PROT_EXEC) as u64,
                 (libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE) as u64,
                 request.bootstrap_fd as u64,
@@ -538,7 +540,10 @@ impl Window {
             ],
         )?;
         if mapped == -i64::from(libc::EEXIST) {
-            return Err("the new image already maps the fixed gate address".to_owned());
+            return Err(
+                "the new image already maps the fixed gate address or the answer page after it"
+                    .to_owned(),
+            );
         }
         if mapped != FIXED_GATE_BASE as i64 {
             return Err(format!(

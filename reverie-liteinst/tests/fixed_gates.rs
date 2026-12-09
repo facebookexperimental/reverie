@@ -334,6 +334,41 @@ fn an_inherited_filter_trapping_a_forwarded_call_is_named() {
     );
 }
 
+/// A filter the guest installs once the runtime runs, newer than the run's
+/// own, traps getppid with data 0x1234: the trap of the guest's getppid
+/// carries that data, at the guest's own call. The runtime ends the process
+/// by SIGSYS, as Linux would, never with status 127, after one line on
+/// standard error naming the call (number 110, data 4660), and the counting
+/// Tool never sees the call (no "getppid seen" on standard output).
+#[test]
+fn a_newer_guest_filter_trap_ends_by_sigsys_with_a_line() {
+    use std::os::unix::process::ExitStatusExt;
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("coordinator.sock");
+    let _coordinator = start_coordinator(binary, &socket);
+    let mut command = Command::new(binary);
+    command
+        .arg("fixed-gate-newer-guest-trap-filter")
+        .arg(&socket);
+    let output = bounded_output(command);
+    assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{output:?}");
+    assert_ne!(output.status.code(), Some(127), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("getppid seen"),
+        "{output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{output:?}");
+    assert!(lines[0].starts_with("reverie-inguest: "), "{output:?}");
+    assert!(
+        lines[0].contains("traps syscall 110 (filter data 4660)"),
+        "{output:?}"
+    );
+    assert!(lines[0].contains("a call the guest made"), "{output:?}");
+}
+
 #[test]
 fn failed_published_installation_exits_even_with_saturated_stderr() {
     use std::os::fd::FromRawFd;

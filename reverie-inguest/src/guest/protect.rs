@@ -1181,8 +1181,9 @@ fn header_bytes(
 /// runtime buffer is the remote side, pinned by GUP, which checks no key.
 /// Anything short of every byte fails: a negative result is returned as it is
 /// (a guest seccomp filter can choose it), and a short or zero count is
-/// EFAULT.
-fn copy_from_guest(
+/// EFAULT. The steady state's filter-program screen (`guest::host`) copies a
+/// forwarded install's program with it, under the forward's own rights.
+pub(crate) fn copy_from_guest(
     pid: u64,
     address: u64,
     buffer: &mut [u8],
