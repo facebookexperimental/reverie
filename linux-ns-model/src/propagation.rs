@@ -209,7 +209,7 @@ pub(crate) fn apply(
         for id in &scope {
             make_slave(model, *id);
             if plan.kind != MS_SLAVE {
-                let m = model.mounts.get_mut(id).expect("mount");
+                let mut m = model.mounts.get_mut(id).expect("mount");
                 m.propagation = if plan.kind == MS_UNBINDABLE {
                     Propagation::Unbindable
                 } else {

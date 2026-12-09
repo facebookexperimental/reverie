@@ -529,13 +529,15 @@ fn push_subtree(model: &Model, id: MountId, parent: usize, at: Vec<u8>, out: &mu
 fn tuck(model: &mut Model, q: MountId, placed: MountId, primary: bool) {
     let top = model.topmost_overmount(placed);
     let locked = model.mounts[&q].locks.to_parent;
-    let moved = model.mounts.get_mut(&q).expect("the mount to tuck");
-    moved.parent = top;
-    moved.mountpoint_in_parent = Vec::new();
-    if locked {
-        if primary {
+    {
+        let mut moved = model.mounts.get_mut(&q).expect("the mount to tuck");
+        moved.parent = top;
+        moved.mountpoint_in_parent = Vec::new();
+        if locked && primary {
             moved.locks.to_parent = false;
         }
+    }
+    if locked {
         model
             .mounts
             .get_mut(&placed)
@@ -805,7 +807,7 @@ fn apply_move(
     }
     let mut changed: Vec<MountId> = Vec::new();
     for id in crate::propagation::subtree_preorder(model, plan.moved) {
-        let m = model
+        let mut m = model
             .mounts
             .get_mut(&id)
             .expect("a mount of the moved tree");

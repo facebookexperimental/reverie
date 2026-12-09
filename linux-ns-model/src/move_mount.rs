@@ -116,7 +116,7 @@ pub(crate) fn plan(
 }
 
 pub(crate) fn apply(model: &mut Model, plan: &MovePlan) -> Vec<MountId> {
-    let m = model.mounts.get_mut(&plan.moved).expect("moved");
+    let mut m = model.mounts.get_mut(&plan.moved).expect("moved");
     m.parent = plan.dest;
     m.mountpoint_in_parent = plan.rel.clone();
     alloc::vec![plan.moved]

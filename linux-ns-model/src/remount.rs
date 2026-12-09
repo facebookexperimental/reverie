@@ -123,7 +123,7 @@ pub(crate) fn may_be_busy(model: &Model, plan: &RemountPlan) -> bool {
 
 /// Apply: per-mount flags, and the superblock's read-only state.
 pub(crate) fn apply(model: &mut Model, plan: &RemountPlan) -> Vec<MountId> {
-    let m = model.mounts.get_mut(&plan.target).expect("target");
+    let mut m = model.mounts.get_mut(&plan.target).expect("target");
     m.attrs = plan.attrs;
     m.mount_options = crate::attrs::render_mount_options(plan.attrs);
     if let Some(ro) = plan.sb_readonly {
