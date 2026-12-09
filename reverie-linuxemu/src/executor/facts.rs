@@ -383,12 +383,16 @@ impl ElfExecutor {
     /// - `cwd`: the supervisor's handle of the working directory
     ///   (`cwd_fd`), walked at the call, as `getcwd` walks it, so a removed
     ///   directory ends in ` (deleted)`, as Linux's `cwd` link does.
+    /// - `root`: the handle `chroot` gave the task (`fs_context.root`),
+    ///   walked the same way, or `/` where the task's root is still the
+    ///   executor's, which is the reader's own root (a `pivot_root` moves
+    ///   both). The asking thread alone, as for `cwd`.
     ///
     /// The executor keeps a process's descriptor table, its image and each
     /// thread's working directory in the executors of that process's own
     /// threads, so it answers for the asking thread's process: the
     /// descriptor table and the image for any live thread of it, and the
-    /// working directory for the asking thread alone. Of another process it
+    /// working directory and the root for the asking thread alone. Of another process it
     /// answers the descriptor table and the image, from the run's records of
     /// each process's (`ParentDeathState::file_tables` and `images`), which
     /// hold neither; another process's working directories are not
@@ -452,6 +456,18 @@ impl ElfExecutor {
             },
             reverie::PathLink::WorkingDirectory => match self.link_owner(tid)? {
                 LinkOwner::Caller => handle_link(self.state.fs_context.cwd_fd.as_raw_fd()),
+                LinkOwner::Sibling => Err(reverie::FactError::NotProvided),
+            },
+            // The task's root as this provider resolves its names: the handle
+            // `chroot` gave it (`crate::elf::GuestRoot`), named as the kernel
+            // names that directory for this reader; or, where the task never
+            // changed it, the executor's own root, which is this reader's root
+            // too (a `pivot_root` moves both).
+            reverie::PathLink::Root => match self.link_owner(tid)? {
+                LinkOwner::Caller => match self.state.fs_context.root.as_ref() {
+                    Some(root) => handle_link(root.dir.as_raw_fd()),
+                    None => reverie::LinkPath::from_readlink(b"/"),
+                },
                 LinkOwner::Sibling => Err(reverie::FactError::NotProvided),
             },
             _ => Err(reverie::FactError::NotProvided),
@@ -2092,6 +2108,20 @@ mod tests {
                 executor.link_path(tid, PathLink::WorkingDirectory),
                 path(&sub)
             );
+            // The root: the executor's own until the task changes it, then the
+            // directory `chroot` gave it, named as the reader names it.
+            assert_eq!(executor.link_path(tid, PathLink::Root), path(b"/"));
+            memory.write(PATH, b".\0").unwrap();
+            assert_eq!(
+                call(
+                    &mut executor,
+                    &memory,
+                    libc::SYS_chroot,
+                    [PATH, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(executor.link_path(tid, PathLink::Root), path(&sub));
             std::fs::remove_dir(directory.0.join("sub")).unwrap();
             assert_eq!(
                 executor.link_path(tid, PathLink::WorkingDirectory),

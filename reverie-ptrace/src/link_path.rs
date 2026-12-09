@@ -109,6 +109,7 @@ fn link_name(link: PathLink) -> Result<CString, FactError> {
         PathLink::Descriptor(fd) => format!("fd/{fd}"),
         PathLink::Executable => "exe".to_owned(),
         PathLink::WorkingDirectory => "cwd".to_owned(),
+        PathLink::Root => "root".to_owned(),
         _ => return Err(FactError::NotProvided),
     };
     Ok(CString::new(name).expect("a link name has no NUL byte"))
@@ -139,11 +140,11 @@ fn read_link_at(directory: BorrowedFd<'_>, name: &CStr) -> std::io::Result<Vec<u
 /// What a failed read of a live task's link means. Linux's lookup of
 /// `fd/<fd>` answers `ENOENT` for a descriptor the task's table does not hold,
 /// and for a name that is not a descriptor's number, such as a negative one
-/// (`proc_lookupfd_common` in `fs/proc/fd.c`): `EBADF` here. For `exe` and
-/// `cwd`, and any other error, the kernel's answer to the tracer's read is
-/// passed on: a task that has begun to exit and has no address space or
-/// working directory left gives `ENOENT`, and one whose links Linux does not
-/// let the tracer read gives `EACCES`.
+/// (`proc_lookupfd_common` in `fs/proc/fd.c`): `EBADF` here. For `exe`,
+/// `cwd` and `root`, and any other error, the kernel's answer to the tracer's
+/// read is passed on: a task that has begun to exit and has no address space
+/// or working directory left gives `ENOENT`, and one whose links Linux does
+/// not let the tracer read gives `EACCES`.
 fn link_errno(link: PathLink, error: &std::io::Error) -> Errno {
     match (link, error.raw_os_error()) {
         (PathLink::Descriptor(_), Some(libc::ENOENT)) => Errno::EBADF,
@@ -174,11 +175,12 @@ mod tests {
             .unwrap()
     }
 
-    const ALL: [PathLink; 4] = [
+    const ALL: [PathLink; 5] = [
         PathLink::Descriptor(0),
         PathLink::Descriptor(-1),
         PathLink::Executable,
         PathLink::WorkingDirectory,
+        PathLink::Root,
     ];
 
     /// The session decides first: a number it gives no directory for is
@@ -195,7 +197,7 @@ mod tests {
             assert_eq!(read(this_thread(), link, untraced), Err(NO_THREAD));
             assert_eq!(read(Pid::from_raw(1), link, untraced), Err(NO_THREAD));
         }
-        assert_eq!(asked.get(), 8);
+        assert_eq!(asked.get(), 10);
         for tid in [0, -1, i32::MIN] {
             for link in ALL {
                 assert_eq!(
@@ -205,7 +207,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(asked.get(), 8);
+        assert_eq!(asked.get(), 10);
     }
 
     /// Where the session gives a directory, the task's status read through
@@ -369,6 +371,12 @@ mod tests {
         assert_eq!(
             child.read(number, PathLink::WorkingDirectory),
             Ok(LinkPath::Path(cwd.as_os_str().as_bytes().to_vec()))
+        );
+        // Its root, which it never changed: this process's own.
+        let root = std::fs::read_link("/proc/self/root").unwrap();
+        assert_eq!(
+            child.read(number, PathLink::Root),
+            Ok(LinkPath::Path(root.as_os_str().as_bytes().to_vec()))
         );
         // A descriptor the child does not hold.
         for fd in [-1, i32::MIN, 1 << 20] {

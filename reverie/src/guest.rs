@@ -1501,9 +1501,10 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
     /// Returns what Linux's `readlink(2)` gives for the path link `link` of
     /// thread `tid`, a live guest thread of this tool instance in any of its
     /// processes: the name of the file one of its descriptors refers to, of
-    /// the file its process executes, or of its working directory, as its
-    /// `/proc/<pid>/task/<tid>/fd/<fd>`, `exe` and `cwd` show them to a reader
-    /// Linux lets read them; see [`crate::PathLink`] and [`crate::LinkPath`].
+    /// the file its process executes, of its working directory, or of its
+    /// root directory, as its `/proc/<pid>/task/<tid>/fd/<fd>`, `exe`, `cwd`
+    /// and `root` show them to a reader Linux lets read them; see
+    /// [`crate::PathLink`] and [`crate::LinkPath`].
     /// `tid` is numbered as [`Guest::tid`] numbers this thread.
     ///
     /// `Err(FactError::Errno(ESRCH))` means that `tid` names no live thread
