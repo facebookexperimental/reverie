@@ -173,7 +173,7 @@ fn seed_err(detail: String) -> SeedError {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     pub(crate) namespaces: BTreeMap<NsId, Namespace>,
-    pub(crate) mounts: BTreeMap<MountId, Mount>,
+    pub(crate) mounts: crate::mount_table::MountTable,
     pub(crate) superblocks: BTreeMap<SbId, Superblock>,
     pub(crate) by_kernel: BTreeMap<u64, MountId>,
     pub(crate) members: BTreeMap<TaskKey, NsId>,
@@ -293,23 +293,19 @@ impl Model {
     }
 
     /// All mounts of a namespace (visible and detached), in
-    /// creation order.
+    /// creation order: the namespace's index
+    /// ([`MountTable::in_ns`](crate::mount_table::MountTable::in_ns)).
     pub fn mounts_in(&self, ns: NsId) -> Vec<&Mount> {
-        let mut out: Vec<&Mount> = self.mounts.values().filter(|m| m.ns == ns).collect();
-        out.sort_by_key(|m| m.seq);
-        out
+        self.mounts.in_ns(ns).collect()
     }
 
-    /// Visible children of a mount, in creation order.
+    /// Visible children of a mount, in creation order: the parent's
+    /// index ([`MountTable::children_of`](crate::mount_table::MountTable::children_of)).
     pub fn children(&self, mount: MountId) -> Vec<MountId> {
-        let mut out: Vec<MountId> = self
-            .mounts
-            .values()
-            .filter(|m| m.parent == mount && m.id != mount && m.state == MountState::Visible)
-            .map(|m| m.id)
-            .collect();
-        out.sort_by_key(|id| self.mounts[id].seq);
-        out
+        self.mounts
+            .children_of(mount)
+            .filter(|id| *id != mount && self.mounts[id].state == MountState::Visible)
+            .collect()
     }
 
     /// Record which mount namespace a task belongs to.
@@ -1001,7 +997,7 @@ impl Model {
         kernel_root: Vec<u8>,
     ) -> Result<(), Divergence> {
         match self.mounts.get_mut(&mount) {
-            Some(m) if m.state == MountState::Visible => {
+            Some(mut m) if m.state == MountState::Visible => {
                 m.kernel_root = kernel_root;
                 Ok(())
             }
@@ -1013,7 +1009,7 @@ impl Model {
 
     /// Bind a kernel ID to a model mount that has none.
     pub(crate) fn bind_kernel(&mut self, mount: MountId, kernel_id: u64) {
-        let m = self.mounts.get_mut(&mount).expect("bound mount exists");
+        let mut m = self.mounts.get_mut(&mount).expect("bound mount exists");
         debug_assert!(m.kernel_id.is_none());
         m.kernel_id = Some(kernel_id);
         self.by_kernel.insert(kernel_id, mount);

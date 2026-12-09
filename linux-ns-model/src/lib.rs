@@ -72,6 +72,7 @@ mod bind;
 mod kernel;
 mod model;
 mod mount;
+mod mount_table;
 mod move_mount;
 mod newfs;
 mod newns;

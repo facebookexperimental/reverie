@@ -407,7 +407,7 @@ pub(crate) fn commit_umount(
 /// is detached (record kept for descriptor lookups) or deleted.
 pub(crate) fn apply_umount(model: &mut Model, plan: &UmountPlan) {
     for (over, parent, point) in &plan.reparents {
-        let m = model.mounts.get_mut(over).expect("planned overmount");
+        let mut m = model.mounts.get_mut(over).expect("planned overmount");
         m.parent = *parent;
         m.mountpoint_in_parent = point.clone();
     }

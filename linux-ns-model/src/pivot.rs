@@ -166,7 +166,7 @@ pub(crate) fn apply(model: &mut Model, plan: &PivotPlan) -> Applied {
     let r_is_ns_root = root_parent == r;
     // The old root goes under put_old.
     {
-        let rm = model.mounts.get_mut(&r).expect("root");
+        let mut rm = model.mounts.get_mut(&r).expect("root");
         rm.parent = o;
         rm.mountpoint_in_parent = plan.put_old_rel.clone();
     }
@@ -176,7 +176,7 @@ pub(crate) fn apply(model: &mut Model, plan: &PivotPlan) -> Applied {
     }
     // The new root takes the old root's place.
     {
-        let nm = model.mounts.get_mut(&n).expect("new root");
+        let mut nm = model.mounts.get_mut(&n).expect("new root");
         if r_is_ns_root {
             nm.parent = n;
             nm.mountpoint_in_parent = Vec::new();
