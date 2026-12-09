@@ -490,6 +490,8 @@ impl Container {
         let gid_map = &make_id_map(&self.gid_map);
         let nested_uid_map = &make_nested_id_map(&self.uid_map);
         let nested_gid_map = &make_nested_id_map(&self.gid_map);
+        let (nested, first_end) =
+            NestedProcesses::new(self.nests()).map_err(|error| before(error.into()))?;
         let context = ChildContext {
             stdin: None,
             stdout: None,
@@ -500,6 +502,7 @@ impl Container {
             nested_gid_map,
             seccomp_fd: None,
             parent: unsafe { libc::getpid() },
+            nested_processes: nested.child_context(first_end.as_ref()),
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
         let promote = |fd| {
@@ -534,7 +537,9 @@ impl Container {
         );
         #[cfg(feature = "nightly")]
         std::io::set_output_capture(output_capture);
-        let cleanup = OwnedContainerCleanup::new(result.map_err(|error| before(error.into()))?);
+        let cleanup =
+            OwnedContainerCleanup::new(result.map_err(|error| before(error.into()))?, nested);
+        drop(first_end);
         let mut owned = OwnedFinalization::new(cleanup, reader.take().unwrap());
         let mut secondary = Vec::new();
         let mut initial_error = None;
