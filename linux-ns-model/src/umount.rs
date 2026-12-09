@@ -80,7 +80,7 @@ fn refuse(errno: crate::Errno, reason: RefuseReason) -> Result<Plan, Refusal> {
 }
 
 fn divergence(detail: alloc::string::String) -> Divergence {
-    Divergence { detail }
+    Divergence::new(detail)
 }
 
 fn subtree(model: &Model, root: MountId, out: &mut Vec<MountId>) {

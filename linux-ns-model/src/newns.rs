@@ -111,17 +111,16 @@ pub(crate) fn plan(
         return refuse(errno::EPERM, RefuseReason::NotCapable);
     }
     if model.namespace_root(caller.mount_ns).is_none() {
-        return Err(Divergence {
-            detail: alloc::format!(
-                "caller's mount namespace {:?} is not seeded",
-                caller.mount_ns
-            ),
-        });
+        return Err(Divergence::new(alloc::format!(
+            "caller's mount namespace {:?} is not seeded",
+            caller.mount_ns
+        )));
     }
     if !model.namespaces.contains_key(&req.caller_user_ns) {
-        return Err(Divergence {
-            detail: alloc::format!("unknown caller user namespace {:?}", req.caller_user_ns),
-        });
+        return Err(Divergence::new(alloc::format!(
+            "unknown caller user namespace {:?}",
+            req.caller_user_ns
+        )));
     }
     Ok(Ok(crate::transition::table_plan(
         caller.mount_ns,
@@ -248,6 +247,7 @@ pub(crate) fn apply(
         new_user_ns,
         retargets,
         observed_ns: Some(new_ns),
+        copied_from: map.into_iter().map(|(src, copy)| (copy, src)).collect(),
         ..Applied::default()
     }
 }

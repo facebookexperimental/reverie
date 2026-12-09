@@ -916,6 +916,132 @@ fn a_mount_removed_during_a_call_detaches_its_subtree() {
     assert!(model.visible_path(user7).is_none());
 }
 
+/// A namespace copy whose reading back lacks the copies of a subtree (the
+/// host detached it between the reading before the call and the copy):
+/// the commit is a divergence that names, in the copied namespace, the
+/// mount whose copy tops the missing subtree (`Divergence::uncopied`), and
+/// changes nothing. A reading back that also holds a row the model cannot
+/// account for names nothing, nor does a mount call's own missing mount,
+/// which copies nothing. Once the consumer applies the detach to the
+/// copied namespace (`detach_vanished_during_call`), the same call commits,
+/// the copy without the subtree.
+#[test]
+fn a_namespace_copy_lacking_a_subtree_names_the_mount_it_copies() {
+    let mut model = Model::new();
+    let mut ids = CounterIds::default();
+    let user = model.add_namespace(NsKind::User, None, None, &mut ids);
+    let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
+    let table = vec![
+        row(1000, 999, "/", "/", 1),
+        row(1001, 1000, "/run", "/", 2),
+        row(1002, 1001, "/run/user/7", "/", 3),
+        row(1003, 1002, "/run/user/7/doc", "/", 4),
+    ];
+    model
+        .seed_from_kernel(
+            ns,
+            &table,
+            &mut |_row: &KernelMount| KernelSeed {
+                fs: tmpfs_facts(),
+                root: None,
+                locks: MountLocks::default(),
+                sb_owner: Some(user),
+                created: Timespec {
+                    sec: 1_800_000_000,
+                    nsec: 0,
+                },
+            },
+            &mut ids,
+        )
+        .expect("seed");
+    let user7 = model.mount_by_kernel(1002).unwrap();
+    let root = model.namespace_root(ns).unwrap();
+    model.register_task(TaskKey(7), ns);
+    let caller = ctx(&model, 7, ns, at(root, ""), at(root, ""));
+    let unchanged = format!("{model:?}");
+    // A bind whose new mount the reading back lacks: no copy is missing.
+    let bind = Request::Mount(MountRequest {
+        source: Some(b"/run".to_vec()),
+        target: b"/mnt".to_vec(),
+        fs_type: Some(b"bind".to_vec()),
+        flags: MS_BIND,
+        data: Some(Vec::new()),
+    });
+    let Decision::Admit(p) = model
+        .admit(&caller, &bind, &[dir(1001, ""), dir(1000, "mnt")])
+        .expect("no divergence")
+    else {
+        panic!("bind refused");
+    };
+    let divergence = p
+        .commit(
+            Observed::Table {
+                result: Ok(0),
+                mounts: table.clone(),
+            },
+            &mut ids,
+            &mut FixedClock,
+        )
+        .expect_err("the bind's mount is missing");
+    assert!(divergence.uncopied.is_empty(), "{divergence:?}");
+    let unshare = Request::NewNs(NewNsRequest {
+        flags: CLONE_NEWNS,
+        caller_user_ns: user,
+        via: NsVia::Unshare,
+    });
+    let commit = |model: &mut Model, ids: &mut CounterIds, mounts: Vec<KernelMount>| {
+        let Decision::Admit(p) = model.admit(&caller, &unshare, &[]).expect("no divergence") else {
+            panic!("unshare refused");
+        };
+        p.commit(
+            Observed::Table {
+                result: Ok(0),
+                mounts,
+            },
+            ids,
+            &mut FixedClock,
+        )
+    };
+    // The copy lacks /run/user/7 and its submount.
+    let copy = vec![
+        row(2000, 1999, "/", "/", 1),
+        row(2001, 2000, "/run", "/", 2),
+    ];
+    let divergence =
+        commit(&mut model, &mut ids, copy.clone()).expect_err("the copy lacks a subtree");
+    assert_eq!(
+        divergence.detail,
+        "model mount at /run/user/7 has no counterpart in the kernel table"
+    );
+    assert_eq!(divergence.uncopied, vec![user7]);
+    // A row the model cannot account for as well: nothing is named.
+    let mut unexplained = copy.clone();
+    unexplained.push(row(2005, 2000, "/mnt", "/", 5));
+    let divergence =
+        commit(&mut model, &mut ids, unexplained).expect_err("the copy has an unexplained row");
+    assert!(divergence.uncopied.is_empty(), "{divergence:?}");
+    assert_eq!(
+        format!("{model:?}"),
+        unchanged,
+        "no divergence changes the model"
+    );
+    // The detach applied to the copied namespace, the copy commits without it.
+    let detached = model
+        .detach_vanished_during_call(ns, &[user7], &copy)
+        .expect("fits");
+    assert_eq!(detached.len(), 2);
+    let done = commit(&mut model, &mut ids, copy).expect("the copy commits");
+    assert_eq!(done.created.len(), 2);
+    let copied = done.new_mount_ns.expect("a new namespace");
+    assert_eq!(model.mounts_in(copied).len(), 2);
+    assert_eq!(
+        model
+            .mount_by_kernel(2001)
+            .map(|m| model.mount(m).unwrap().ns),
+        Some(copied)
+    );
+}
+
 /// The host replaces the file a bind's root is: the kernel then names the
 /// root `<path>//deleted`. `follow_kernel_root` records the new name, after
 /// which a reading with it agrees with the model again; before it, the

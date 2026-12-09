@@ -55,7 +55,7 @@ use crate::types::NsId;
 use crate::types::Timespec;
 
 fn divergence(detail: String) -> Divergence {
-    Divergence { detail }
+    Divergence::new(detail)
 }
 
 fn refuse(errno: Errno, reason: RefuseReason) -> Result<Result<Plan, Refusal>, Divergence> {
@@ -144,6 +144,8 @@ pub(crate) struct Applied {
     /// The superblocks the transition created (`apply_new_fs`, where the
     /// kernel reused none).
     pub(crate) new_superblocks: Vec<crate::types::SbId>,
+    /// A new namespace's copies, each with the mount it copies (`newns`).
+    pub(crate) copied_from: BTreeMap<MountId, MountId>,
 }
 
 /// Facts only the performed call resolves, read from the
@@ -465,7 +467,20 @@ pub(crate) fn commit_table(
         apply(&mut trial, &plan, &deferred, &mut pids, &mut ZeroClock)?
     };
     let observed_ns = trial_applied.observed_ns.expect("set by apply");
-    let bindings = crate::kernel::verify_table(&trial, observed_ns, &rows)?;
+    let bindings = crate::kernel::verify_table_naming_missing(&trial, observed_ns, &rows).map_err(
+        |mut found| {
+            // Missing copies are named by what they copy, in the copied
+            // namespace, or not at all: a missing mount that copies nothing is
+            // no copy Linux skipped.
+            let sources: Option<Vec<MountId>> = found
+                .uncopied
+                .iter()
+                .map(|copy| trial_applied.copied_from.get(copy).copied())
+                .collect();
+            found.uncopied = sources.unwrap_or_default();
+            found
+        },
+    )?;
     // The real run, on a copy swapped in only when complete.
     let mut real = model.clone();
     let applied = apply(&mut real, &plan, &deferred, ids, clock)?;

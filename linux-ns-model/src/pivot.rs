@@ -114,9 +114,9 @@ pub(crate) fn plan(
     };
     let root_mnt = caller.root.mount;
     let Some(root_m) = model.mounts.get(&root_mnt) else {
-        return Err(Divergence {
-            detail: alloc::format!("caller root mount {root_mnt:?} is unknown"),
-        });
+        return Err(Divergence::new(alloc::format!(
+            "caller root mount {root_mnt:?} is unknown"
+        )));
     };
     if model.mounts[&old_mnt].propagation.peer_group().is_some()
         || parent_shared(model, new_mnt)

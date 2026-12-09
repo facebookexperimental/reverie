@@ -37,7 +37,7 @@ use crate::types::NsId;
 use crate::types::SbId;
 
 fn divergence(detail: String) -> Divergence {
-    Divergence { detail }
+    Divergence::new(detail)
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -119,6 +119,21 @@ fn same_shape(model: &Model, m: &Mount, path: &[u8], row: &KernelMount) -> bool 
 /// matched structurally to rows the model has not seen), or the
 /// first disagreement. The model is not changed.
 pub(crate) fn verify_table(
+    model: &Model,
+    ns: NsId,
+    observed: &[KernelMount],
+) -> Result<Vec<(MountId, u64)>, Divergence> {
+    verify_table_naming_missing(model, ns, observed).map_err(|mut found| {
+        found.uncopied.clear();
+        found
+    })
+}
+
+/// [`verify_table`], where a disagreement that is only missing subtrees
+/// of mounts without a kernel ID names their tops in
+/// [`Divergence::uncopied`], as the model's IDs in `model`: a new
+/// namespace's commit maps them to what they copy.
+pub(crate) fn verify_table_naming_missing(
     model: &Model,
     ns: NsId,
     observed: &[KernelMount],
@@ -219,10 +234,23 @@ pub(crate) fn verify_table(
         }
     }
     if let Some(m) = unbound.first() {
-        return Err(divergence(format!(
+        let mut found = divergence(format!(
             "model mount at {} has no counterpart in the kernel table",
             lossy(&path_of[&m.id])
-        )));
+        ));
+        // Missing subtrees and nothing else (every row bound to a model
+        // mount): their tops, the unbound mounts whose parents are bound,
+        // are reported. The commit maps them to what they copy
+        // ([`Divergence::uncopied`]).
+        if fresh.is_empty() {
+            let missing: BTreeSet<MountId> = unbound.iter().map(|m| m.id).collect();
+            found.uncopied = unbound
+                .iter()
+                .filter(|m| m.parent != m.id && !missing.contains(&m.parent))
+                .map(|m| m.id)
+                .collect();
+        }
+        return Err(found);
     }
     if let Some(k) = fresh.first() {
         let row = rows[k];
