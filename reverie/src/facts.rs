@@ -441,8 +441,7 @@ impl SignalSets {
 
 /// One of the links to a file that Linux shows in a thread's `/proc`
 /// directory, `/proc/<pid>/task/<tid>`, and whose `readlink(2)` names the
-/// file: see [`Guest::link_path`](crate::Guest::link_path). The thread's
-/// `root` link is not one of them.
+/// file: see [`Guest::link_path`](crate::Guest::link_path).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PathLink {
@@ -455,6 +454,12 @@ pub enum PathLink {
     /// `cwd`: the thread's working directory (`proc_cwd_link` in Linux's
     /// `fs/proc/base.c`).
     WorkingDirectory,
+    /// `root`: the thread's root directory, the one its absolute names and
+    /// its `..` at the root are looked up from, which `chroot(2)` and
+    /// `pivot_root(2)` change (`proc_root_link` in Linux's `fs/proc/base.c`).
+    /// A thread that never changed it has the root of the reader's own view
+    /// where the two are the same, `/`.
+    Root,
 }
 
 /// What Linux's `readlink(2)` gives for a [`PathLink`]: the name `d_path`

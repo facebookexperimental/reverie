@@ -832,10 +832,12 @@ pub(super) fn mount_namespace_refusal(result: i64) -> Option<reverie::Unsupporte
 }
 
 thread_local! {
-    /// The procfs object a lookup that this thread's call answered with
-    /// EACCES reached (`refuse_procfs_lookup`), until the call's end takes it
-    /// (`procfs_lookup_refusal`).
-    static PROCFS_LOOKUP_REFUSED: std::cell::Cell<Option<reverie::RefusedObject>> =
+    /// The procfs object a lookup that this thread's call refused reached,
+    /// with the errno it answered: EACCES for an object this provider does
+    /// not expose (`refuse_procfs_lookup`), ELOOP for a procfs link it does
+    /// not follow (`refuse_unfollowed_procfs_link`), until the call's end
+    /// takes it (`procfs_lookup_refusal`).
+    static PROCFS_LOOKUP_REFUSED: std::cell::Cell<Option<(reverie::RefusedObject, i32)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -851,22 +853,42 @@ pub(crate) const PROCFS_LOOKUP_REFUSAL: &str = "KVM: a lookup that reaches procf
 /// so that a tool can tell it from an EACCES Linux gives, and which object it
 /// was.
 pub(super) fn refuse_procfs_lookup(object: reverie::RefusedObject) -> i64 {
-    PROCFS_LOOKUP_REFUSED.with(|refused| refused.set(Some(object)));
+    PROCFS_LOOKUP_REFUSED.with(|refused| refused.set(Some((object, libc::EACCES))));
     negative_errno(libc::EACCES)
 }
 
-/// The typed refusal of a call whose lookup `refuse_procfs_lookup` refused,
-/// naming the object reached, which this takes: only for a call that ended
-/// with that EACCES.
+/// The answer to a path lookup that a procfs link, `link`, stopped: this
+/// provider does not follow procfs's magic links (`RESOLVE_NO_MAGICLINKS`),
+/// so the kernel's ELOOP stands, with the typed refusal the call's end
+/// records (`procfs_lookup_refusal`) at that errno, naming the link, so that
+/// a tool can tell it from a loop of symbolic links, Linux's ELOOP.
+pub(super) fn refuse_unfollowed_procfs_link(link: reverie::RefusedObject) -> i64 {
+    PROCFS_LOOKUP_REFUSED.with(|refused| refused.set(Some((link, libc::ELOOP))));
+    negative_errno(libc::ELOOP)
+}
+
+/// Diagnostic of this provider's refusal of a path lookup that goes on
+/// through a procfs link it does not follow (`refuse_unfollowed_procfs_link`).
+pub(crate) const PROCFS_LINK_REFUSAL: &str = "KVM: a lookup that goes on through a procfs \
+     link (a task's cwd, root, exe or descriptor link, or a namespace link) is refused with \
+     ELOOP: this provider does not follow procfs's magic links, which there name the \
+     supervisor's own objects, not the guest's";
+
+/// The typed refusal of a call whose lookup `refuse_procfs_lookup` or
+/// `refuse_unfollowed_procfs_link` refused, naming the object reached, which
+/// this takes: only for a call that ended with that errno, which the
+/// refusal carries, with its diagnostic ([`PROCFS_LOOKUP_REFUSAL`],
+/// [`PROCFS_LINK_REFUSAL`]).
 pub(super) fn procfs_lookup_refusal(result: i64) -> Option<reverie::UnsupportedRefusal> {
-    let object = PROCFS_LOOKUP_REFUSED.with(|refused| refused.take())?;
-    (result == negative_errno(libc::EACCES)).then(|| {
-        reverie::UnsupportedRefusal::new(
-            reverie::UnsupportedOperation::Procfs,
-            reverie::Errno::EACCES,
-            PROCFS_LOOKUP_REFUSAL,
-        )
-        .with_object(object)
+    let (object, errno) = PROCFS_LOOKUP_REFUSED.with(|refused| refused.take())?;
+    let (typed, diagnostic) = if errno == libc::ELOOP {
+        (reverie::Errno::ELOOP, PROCFS_LINK_REFUSAL)
+    } else {
+        (reverie::Errno::EACCES, PROCFS_LOOKUP_REFUSAL)
+    };
+    (result == negative_errno(errno)).then(|| {
+        reverie::UnsupportedRefusal::new(reverie::UnsupportedOperation::Procfs, typed, diagnostic)
+            .with_object(object)
     })
 }
 

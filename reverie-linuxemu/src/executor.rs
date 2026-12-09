@@ -143,6 +143,7 @@ use root::*;
 mod file;
 mod mount_ns;
 pub(crate) mod pid_ns;
+mod procfs_view;
 use file::*;
 pub use mount_ns::PivotsFollowed;
 pub use mount_ns::PrivateMountNamespace;
@@ -3358,6 +3359,59 @@ mod tests {
             assert_eq!(object.mount_id, procfs_mount_id);
         }
         assert_eq!(executor.execute(&statx(0x300), &memory), 0);
+        assert_eq!(executor.take_unsupported_refusal(), None);
+    }
+
+    /// An open that goes on through a procfs link this provider does not
+    /// follow (`/proc/self/cwd/...`, a magic link whose target there is the
+    /// supervisor's own working directory) answers ELOOP with the typed
+    /// procfs refusal at that errno naming the link, a symbolic link on
+    /// procfs, never a bare ELOOP; a final link the open itself does not
+    /// follow (`O_NOFOLLOW`) keeps Linux's ELOOP, with no refusal.
+    #[test]
+    fn a_lookup_through_an_unfollowed_procfs_link_is_a_typed_refusal() {
+        let procfs_device =
+            std::os::unix::fs::MetadataExt::dev(&std::fs::metadata("/proc").unwrap());
+        let root = TestDir::new();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "/proc/self/cwd/.");
+        write_c_string(&mut memory, 0x300, "/proc/self/cwd");
+        let open = |path: u64, flags: libc::c_int| {
+            SyscallRequest::new(
+                libc::SYS_openat as u64,
+                [
+                    libc::AT_FDCWD as u64,
+                    path,
+                    (flags | libc::O_CLOEXEC) as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        for request in [
+            open(0x200, libc::O_PATH),
+            open(0x200, libc::O_RDONLY | libc::O_DIRECTORY),
+        ] {
+            assert_eq!(
+                executor.execute(&request, &memory),
+                negative_errno(libc::ELOOP)
+            );
+            let refusal = executor
+                .take_unsupported_refusal()
+                .expect("a typed refusal");
+            assert_eq!(refusal.operation, reverie::UnsupportedOperation::Procfs);
+            assert_eq!(refusal.errno, reverie::Errno::ELOOP);
+            assert_eq!(refusal.diagnostic, PROCFS_LINK_REFUSAL);
+            let object = refusal.object.expect("the refusal names the link");
+            assert_eq!(object.device, procfs_device);
+            assert_eq!(object.mode & libc::S_IFMT, libc::S_IFLNK);
+        }
+        assert_eq!(
+            executor.execute(&open(0x300, libc::O_RDONLY | libc::O_NOFOLLOW), &memory),
+            negative_errno(libc::ELOOP)
+        );
         assert_eq!(executor.take_unsupported_refusal(), None);
     }
 
