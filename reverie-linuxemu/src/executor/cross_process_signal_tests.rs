@@ -903,3 +903,42 @@ fn a_sigkill_to_another_process_ends_its_thread_group_once_requested() {
     );
     assert!(ended.0.lock().unwrap().is_empty());
 }
+
+/// The kernel's own SIGKILL to a process (`ProcessSignalControl::kill_process`,
+/// as `zap_pid_ns_processes` sends it): with the Tool's request for
+/// cross-process kills it queues SIGKILL on the process's shared queue and
+/// ends its thread group; without the request it is ENOSYS, and for a process
+/// that is gone ESRCH.
+#[test]
+fn the_kernels_own_sigkill_ends_a_process_once_kills_are_requested() {
+    let kill_status = reverie::ExitStatus::Signaled(reverie::Signal::SIGKILL, false);
+    let root = TestDir::new();
+    let parent = ElfExecutor::new(test_state(&root.0), false);
+    let control = parent.backend_signal_control().process;
+    control.enable_cross_process_signals().unwrap();
+    control.enable_cross_process_kills().unwrap();
+    let global = Arc::new(());
+    let run = crate::failure::RunFailure::new(&global);
+    parent.install_signal_control(reverie::BackendSignalControlMode::ToolControlled, &run);
+    let child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let ended = Arc::new(RecordedGroupExit::default());
+    child.set_thread_group_exit(ended.clone());
+    let process = child.admitted_signal_identity().process;
+    assert_eq!(control.kill_process(process), Ok(()));
+    assert_eq!(*ended.0.lock().unwrap(), vec![kill_status]);
+    assert_eq!(xsig_queued(&child, libc::SIGKILL), (true, false));
+    let gone = reverie::SignalProcessId {
+        tgid: reverie::Pid::from_raw(parent.state.pid + 50),
+        generation: process.generation,
+    };
+    assert_eq!(control.kill_process(gone), Err(reverie::Errno::ESRCH));
+    drop((parent, child, run));
+
+    let root = TestDir::new();
+    let (parent, child, _run) = xsig_parent_and_child(&root, true);
+    let control = parent.backend_signal_control().process;
+    let process = child.admitted_signal_identity().process;
+    assert_eq!(control.kill_process(process), Err(reverie::Errno::ENOSYS));
+}

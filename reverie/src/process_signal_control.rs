@@ -557,6 +557,24 @@ pub trait ProcessSignalControl: Debug + Send + Sync {
         Err(Errno::ENOSYS)
     }
 
+    // CORE REVERIE TYPE CHANGE: ProcessSignalControl gains kill_process.
+    /// Sends `SIGKILL` to `process`, a live process of this run, as the kernel
+    /// sends it on its own when it ends a process: `zap_pid_ns_processes`
+    /// kills every process left in a PID namespace whose init exits
+    /// (kernel/pid_namespace.c, with `SEND_SIG_PRIV`). The backend queues it
+    /// and ends the process's thread group as it does for a guest's `SIGKILL`
+    /// to another process ([`Self::enable_cross_process_kills`], which this
+    /// needs). Which processes the Tool kills, and in which order, are the
+    /// Tool's.
+    ///
+    /// `Err(ESRCH)` when `process` has exited or run exec since the Tool
+    /// named it. Backends that keep no signal queues of their own, whose
+    /// kernel performs such a kill (ptrace), or whose Tool did not opt in,
+    /// answer `ENOSYS`.
+    fn kill_process(&self, _process: SignalProcessId) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
     /// Eligible live recipients for one pending signal, in ascending numeric
     /// TID order. The caller intersects these with its causally admitted task
     /// generations.

@@ -1897,6 +1897,31 @@ impl reverie::ProcessSignalControl for ProcessSignalControl {
             .enable_cross_process_kills()
     }
 
+    fn kill_process(&self, process: SignalProcessId) -> Result<(), Errno> {
+        let registry = self.0.upgrade().ok_or(Errno::ESRCH)?;
+        if !registry.cross_process_kills() {
+            return Err(Errno::ENOSYS);
+        }
+        // The kernel's own SIGKILL (`SEND_SIG_PRIV`): `SI_KERNEL`, no sender.
+        let info = crate::signal::signal_info_user(libc::SIGKILL, 0, 0, libc::SI_KERNEL);
+        let event = reverie::SignalEvent::new(
+            libc::SIGKILL,
+            info,
+            reverie::SignalTarget::Process { pid: process.tgid },
+        )?;
+        registry
+            .send_to_other_process(
+                cross_process_send::SignalDestination::Process(process),
+                event,
+            )
+            .map_err(|unsent| match unsent {
+                cross_process_send::UnsentSignal::TargetChanged => Errno::ESRCH,
+                cross_process_send::UnsentSignal::NoGroupExit
+                | cross_process_send::UnsentSignal::DefaultStop => Errno::ENOSYS,
+                cross_process_send::UnsentSignal::Errno(errno) => errno,
+            })
+    }
+
     fn signal_recipients(
         &self,
         process: SignalProcessId,
