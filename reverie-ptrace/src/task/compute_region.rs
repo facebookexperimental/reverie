@@ -6,10 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Optional boundaries around ordinary user execution. Timer transport and
-//! precision steps retain the enclosing region; native transport does not
-//! create one. This is not the retained execution observer's custody or
-//! snapshot protocol.
+//! Optional boundaries around ordinary user execution. Timer transport,
+//! proved signal transport, and precision steps retain the enclosing region;
+//! native transport does not create one. This is not the retained execution
+//! observer's custody or snapshot protocol.
 
 use super::*;
 
@@ -43,6 +43,52 @@ impl<L: Tool + 'static> TracedTask<L> {
             == reverie::ComputeRegionTimerPolicy::RetainedImprecisePolls
     }
 
+    /// Retained execution must keep its polling request across unobservable
+    /// stops. Check this policy prerequisite whether a signal arrives or not.
+    pub(super) fn require_retained_timer_records(&self) -> Result<(), TraceError> {
+        if self.retains_imprecise_compute_polls()
+            && !self.timer.keeps_events_across_disregarded_stops()
+        {
+            return Err(self.input_failure("compute-region-retained-timer-records-unavailable"));
+        }
+        Ok(())
+    }
+
+    /// Ask about a genuine signal-delivery stop before exposing an endpoint.
+    /// The caller still owns the stopped task and the same compute grant.
+    pub(super) async fn compute_region_signal(
+        &mut self,
+        taken: TakenSignal,
+    ) -> Result<reverie::ComputeRegionSignalAction, TraceError> {
+        if !self.compute_region_running
+            || !self.retains_imprecise_compute_polls()
+            || self.in_compute_region_callback
+        {
+            return Err(self.input_failure("compute-region-signal-out-of-phase"));
+        }
+        let signo = i32::from_ne_bytes(taken.bytes[0..4].try_into().unwrap());
+        if signo != taken.signal.raw() {
+            return Err(self.input_failure("compute-region-signal-info-mismatch"));
+        }
+        self.ordinary_trace_continuation()?;
+        self.in_compute_region_callback = true;
+        let result = self
+            .process_state
+            .clone()
+            .handle_compute_region_signal(
+                self,
+                reverie::ComputeRegionSignal::from_backend(taken.signal.raw(), taken.bytes),
+            )
+            .await;
+        self.in_compute_region_callback = false;
+        let action = result.map_err(|error| {
+            self.publish_ordinary_failure("ptrace compute region signal", error);
+            TraceError::Errno(Errno::ECANCELED)
+        })?;
+        self.ordinary_trace_continuation()?;
+        Ok(action)
+    }
+
     /// Observe progress without relinquishing the open region. The stopped
     /// task remains owned by the caller across the callback's await.
     pub(super) async fn compute_region_progress(
@@ -58,6 +104,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             self.publish_ordinary_failure("ptrace compute progress clock", error.into());
             TraceError::Errno(Errno::ECANCELED)
         })?;
+        self.require_retained_timer_records()?;
         if clock < minimum {
             return Err(self.input_failure("compute-region-progress-before-minimum"));
         }
@@ -89,6 +136,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 self.publish_ordinary_failure("ptrace compute progress rearm", error.into());
                 TraceError::Errno(Errno::ECANCELED)
             })?;
+        self.require_retained_timer_records()?;
         Ok(())
     }
 
@@ -116,6 +164,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
+        // Ready may have initialized the clock or requested the first timer.
+        // Checking only before that callback could see no timer yet.
+        self.require_retained_timer_records()?;
         Ok(())
     }
 
@@ -191,6 +242,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // again, including an artificial kick. Finalize that backend
             // request without asking the Tool for a fresh region.
             self.timer.finalize_requests();
+            self.require_retained_timer_records()?;
             self.resume_stopped(task, None)
         } else {
             self.resume_compute_region(task).await

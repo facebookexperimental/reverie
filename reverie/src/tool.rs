@@ -57,7 +57,8 @@ pub enum ComputeRegionTimerPolicy {
     #[default]
     OrdinaryCallbacks,
     /// Report stopped progress without closing the region. Precise timers
-    /// still close the region and invoke the ordinary timer callback.
+    /// still close the region and invoke the ordinary timer callback. Ptrace
+    /// requires overflow records so disregarded stops preserve timer requests.
     RetainedImprecisePolls,
 }
 
@@ -99,6 +100,46 @@ pub enum ComputeRegionResume {
     /// Request another imprecise notification after this positive number of
     /// counter ticks. This does not reset the continuous counter.
     AfterRcbs(std::num::NonZeroU64),
+}
+
+/// A genuine signal-delivery stop inside an open retained compute region.
+///
+/// These are the original kernel siginfo bytes, before an ordinary signal
+/// callback can replace them. Constructing a report does not itself establish
+/// stopped custody; the backend owns that custody across the callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeRegionSignal {
+    signal: i32,
+    info: [u8; crate::SIGNAL_INFO_SIZE],
+}
+
+impl ComputeRegionSignal {
+    /// Construct the report from a backend's actual signal-delivery stop.
+    pub fn from_backend(signal: i32, info: [u8; crate::SIGNAL_INFO_SIZE]) -> Self {
+        Self { signal, info }
+    }
+
+    /// The signal reported by this stop.
+    pub fn signal(&self) -> i32 {
+        self.signal
+    }
+
+    /// The unmodified kernel siginfo read at this stop.
+    pub fn info(&self) -> &[u8; crate::SIGNAL_INFO_SIZE] {
+        &self.info
+    }
+}
+
+/// Whether an actual signal stop is an observable compute-region endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ComputeRegionSignalAction {
+    /// Close the region, then report the ordinary signal callback as usual.
+    #[default]
+    Observable,
+    /// Suppress a notification the Tool has proved carries no guest effect.
+    /// Keep the same region and its continuous counter and timer request.
+    SuppressTransport,
 }
 
 /// Whether code running in the observed address space creates execution only
@@ -982,6 +1023,11 @@ pub trait Tool: Send + Sync + Default {
     /// `handle_compute_region_progress` instead of closing the region or
     /// invoking `handle_timer_event`. A precise timer keeps its existing
     /// delivery, alignment and failure behavior in either policy.
+    ///
+    /// Ptrace requires its initialized timer to retain overflow records in
+    /// this policy. It checks before compute continuations, even when no
+    /// ignored signal happens to arrive; unsupported retention is refused
+    /// before executing guest code, not decided by notification coalescing.
     fn compute_region_timer_policy(
         _config: &<Self::GlobalState as GlobalTool>::Config,
     ) -> ComputeRegionTimerPolicy {
@@ -993,8 +1039,9 @@ pub trait Tool: Send + Sync + Default {
     ///
     /// This callback may await permission while the backend keeps the task
     /// stopped. Return a positive distance to rearm before that same region
-    /// resumes. A syscall, guest signal, intercepted instruction or other
-    /// observable endpoint still closes the region through Arrived first.
+    /// resumes. A syscall, observable guest signal, intercepted instruction or
+    /// other endpoint still closes the region through Arrived first. A signal
+    /// proved to be transport by `handle_compute_region_signal` stays inside.
     ///
     /// The callback must not inject, execute guest instructions, or modify
     /// guest registers or memory. Ptrace rejects syscall injection; the full
@@ -1009,6 +1056,34 @@ pub trait Tool: Send + Sync + Default {
         _progress: ComputeRegionProgress,
     ) -> Result<ComputeRegionResume, Error> {
         Err(anyhow::anyhow!("compute-region-progress-handler-unimplemented").into())
+    }
+
+    /// Classify a real signal-delivery stop before it closes an open retained
+    /// compute region. Only ptrace's `RetainedImprecisePolls` policy invokes
+    /// this hook; ordinary mode, precise mode, backend-owned timer/trap
+    /// transport, and group stops retain their existing handling.
+    ///
+    /// The default is an observable endpoint: Arrived and the ordinary signal
+    /// callback follow. A Tool may suppress only a notification it independently
+    /// proves has no guest-visible effect. Suppression invokes neither Arrived,
+    /// Ready nor the ordinary signal callback, and preserves the same region,
+    /// all counted progress, and the timer request. It does not grant another
+    /// task permission to execute or confer exclusive custody.
+    ///
+    /// The backend holds the task stopped across this await. The callback must
+    /// not execute guest instructions, change guest registers or memory, or
+    /// change timer requests. Ptrace rejects syscall injection here; the other
+    /// restrictions are API obligations, not memory capabilities. An error
+    /// fails the run with the original cause before any continuation; it never
+    /// becomes a guest errno or falls through to an observable endpoint.
+    /// Ptrace refuses suppression if its timer cannot retain events across
+    /// disregarded stops, rather than risk cancelling the polling backstop.
+    async fn handle_compute_region_signal<T: Guest<Self>>(
+        &self,
+        _guest: &mut T,
+        _signal: ComputeRegionSignal,
+    ) -> Result<ComputeRegionSignalAction, Error> {
+        Ok(ComputeRegionSignalAction::Observable)
     }
 
     /// The task is stopped immediately before an ordinary, unbounded user
@@ -1035,7 +1110,8 @@ pub trait Tool: Send + Sync + Default {
     /// another observable stop that interrupts alignment, closes it. Retained
     /// imprecise progress callbacks also leave it open. A Tool watch hit
     /// during alignment stops the stepping and waits here before reporting
-    /// the hit. Internal traps and duplicate group stops do not close it.
+    /// the hit. Internal traps, duplicate group stops, and signal transport
+    /// proved by `handle_compute_region_signal` do not close it.
     /// Opted-in ptrace processes keep a fixed CPU placement for stable PMU
     /// counting; the placement identity is not a callback input or a logical
     /// ordering key.

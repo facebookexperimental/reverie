@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering;
 
 use reverie::ComputeRegionProgress;
 use reverie::ComputeRegionResume;
+use reverie::ComputeRegionSignal;
+use reverie::ComputeRegionSignalAction;
 use reverie::ComputeRegionTimerPolicy;
 use reverie::Error;
 use reverie::ExitStatus;
@@ -23,6 +25,7 @@ use reverie::GlobalRPC;
 use reverie::GlobalTool;
 use reverie::Guest;
 use reverie::Pid;
+use reverie::Signal;
 use reverie::Subscription;
 use reverie::TimerSchedule;
 use reverie::Tool;
@@ -48,6 +51,7 @@ struct State {
     endpoint_clock: Option<u64>,
     effects: usize,
     switches: u64,
+    suppressed_signals: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +69,7 @@ struct Evidence {
     finished: AtomicBool,
     entered: Notify,
     release: Notify,
+    send_transport_signal: bool,
 }
 
 thread_local! {
@@ -196,6 +201,71 @@ impl Tool for PollTool {
         ))
     }
 
+    async fn handle_compute_region_signal<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        signal: ComputeRegionSignal,
+    ) -> Result<ComputeRegionSignalAction, Error> {
+        if !self.evidence.send_transport_signal {
+            return Ok(ComputeRegionSignalAction::Observable);
+        }
+        // This Tool's control suppresses one actual, default-ignored signal
+        // sent by the test. It tests backend transport, not a consumer's
+        // child-exit attribution or admission policy.
+        assert_eq!(signal.signal(), libc::SIGCHLD);
+        let field = |at: usize| i32::from_ne_bytes(signal.info()[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            field(0),
+            libc::SIGCHLD,
+            "report lost original signal number"
+        );
+        assert_eq!(
+            field(8),
+            libc::SI_TKILL,
+            "report lost original delivery provenance"
+        );
+        assert_eq!(
+            field(16),
+            unsafe { libc::getpid() },
+            "report lost actual sender pid"
+        );
+        let clock = guest.read_clock()?;
+        let state = guest.thread_state_mut();
+        assert!(
+            state.open,
+            "signal closed the retained region before classification"
+        );
+        assert_eq!(state.ready, 1, "signal introduced another Ready");
+        assert_eq!(state.arrived, 0, "signal introduced Arrived");
+        assert_eq!(
+            state.polls.len(),
+            1,
+            "signal was not taken at the held poll's resume"
+        );
+        assert_eq!(
+            clock, state.polls[0],
+            "guest ran before the pending signal stop"
+        );
+        assert_eq!(
+            state.suppressed_signals, 0,
+            "signal transport was reported twice"
+        );
+        state.suppressed_signals += 1;
+        Ok(ComputeRegionSignalAction::SuppressTransport)
+    }
+
+    async fn handle_signal_event<G: Guest<Self>>(
+        &self,
+        _: &mut G,
+        signal: Signal,
+    ) -> Result<Option<Signal>, reverie::Errno> {
+        assert!(
+            !self.evidence.send_transport_signal,
+            "suppressed transport reached the ordinary signal callback"
+        );
+        Ok(Some(signal))
+    }
+
     async fn handle_compute_region_arrived<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -284,10 +354,12 @@ impl Drop for ForceSwitchOut {
     }
 }
 
-#[test]
-fn imprecise_polls_retain_region_counter_and_stopped_custody_until_effect() {
+fn progress_control(send_transport_signal: bool) {
     let _forced = ForceSwitchOut::new();
-    let evidence = Arc::new(Evidence::default());
+    let evidence = Arc::new(Evidence {
+        send_transport_signal,
+        ..Evidence::default()
+    });
     EVIDENCE.with(|slot| *slot.borrow_mut() = evidence.clone());
     crate::testing::run_tokio_test(async {
         let tracer = crate::spawn_fn_with_config::<PollTool, _>(
@@ -333,6 +405,23 @@ fn imprecise_polls_retain_region_counter_and_stopped_custody_until_effect() {
                 assert_eq!((before.rip, before.rcx), (poll.rip, poll.rcx));
                 assert_eq!((after.rip, after.rcx), (poll.rip, poll.rcx));
                 assert!(poll.clock >= POLL_TICKS);
+                if send_transport_signal && index == 0 {
+                    // Queue a real thread-private notification while the
+                    // callback still owns the task's physical stop. Its next
+                    // continuation must classify it without closing the region.
+                    assert_eq!(
+                        unsafe {
+                            libc::syscall(
+                                libc::SYS_tgkill,
+                                poll.tid.as_raw(),
+                                poll.tid.as_raw(),
+                                libc::SIGCHLD,
+                            )
+                        },
+                        0,
+                        "queue signal at actual retained poll stop"
+                    );
+                }
                 evidence.release.notify_one();
             }
         };
@@ -352,5 +441,16 @@ fn imprecise_polls_retain_region_counter_and_stopped_custody_until_effect() {
         .expect("missing exited state");
     assert_eq!(state.polls.len(), POLLS);
     assert_eq!(state.effects, 1);
+    assert_eq!(state.suppressed_signals, usize::from(send_transport_signal));
     assert!(!state.open);
+}
+
+#[test]
+fn imprecise_polls_retain_region_counter_and_stopped_custody_until_effect() {
+    progress_control(false);
+}
+
+#[test]
+fn suppressed_signal_keeps_retained_region_counter_and_poll_request() {
+    progress_control(true);
 }

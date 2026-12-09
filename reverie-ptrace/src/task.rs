@@ -9764,8 +9764,44 @@ impl<L: Tool + 'static> TracedTask<L> {
         match result {
             HandleSignalResult::SignalSuppressed(wait) => Ok(wait),
             HandleSignalResult::SignalToDeliver(task, sig) => {
+                // A Tool may prove that this real delivery is only transport.
+                // Classify it before Arrived exposes its physical stop as a
+                // region endpoint. Ordinary/precise mode performs no new
+                // siginfo request or callback here.
+                let retained_signal = if self.compute_region_running
+                    && self.retains_imprecise_compute_polls()
+                    && !group_stop
+                {
+                    let taken =
+                        TakenSignal::at_stop(&task, sig, self.thread_may_be_seccomp_filtered())
+                            .ok_or_else(|| {
+                                self.input_failure("compute-region-signal-info-unavailable")
+                            })?;
+                    match self.compute_region_signal(taken).await? {
+                        reverie::ComputeRegionSignalAction::Observable => {}
+                        reverie::ComputeRegionSignalAction::SuppressTransport => {
+                            self.require_retained_timer_records()?;
+                            let task = self.disregard_stop_for_timer(task).await?;
+                            return self
+                                .resume_after_backend_transport(task)
+                                .await?
+                                .next_state_with_owner(&self.ptracer_waits)
+                                .await;
+                        }
+                        _ => {
+                            return Err(
+                                self.input_failure("compute-region-signal-action-unsupported")
+                            );
+                        }
+                    }
+                    Some(taken)
+                } else {
+                    None
+                };
                 self.compute_region_effect(&task).await?;
-                let taken = TakenSignal::at_stop(&task, sig, self.thread_may_be_seccomp_filtered());
+                let taken = retained_signal.or_else(|| {
+                    TakenSignal::at_stop(&task, sig, self.thread_may_be_seccomp_filtered())
+                });
                 let verdict = self
                     .report_signal(sig, false, taken.map(|taken| taken.bytes))
                     .await?;
