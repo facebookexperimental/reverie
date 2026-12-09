@@ -178,6 +178,33 @@ where
     Errno::result(res).map(|child| Pid::from_raw(child as libc::pid_t))
 }
 
+/// `fork(2)` as a raw `clone` with only `SIGCHLD`: the child gets a copy of
+/// the caller's memory and goes on from here on its copy of the stack, and
+/// no `pthread_atfork` handler runs, so a caller that is a raw clone of a
+/// multithreaded process may fork without taking a lock another thread of
+/// that process held. Returns the child's PID in the caller and 0 in the
+/// child. Allocation-free and async-signal-safe.
+pub(super) fn raw_fork() -> Result<libc::pid_t, Errno> {
+    // clone(flags, newsp, parent_tid, child_tid, tls) on x86_64 and
+    // aarch64; a null stack keeps the caller's stack pointer.
+    let res = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            libc::SIGCHLD as libc::c_ulong,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
+    let pid = Errno::result(res)? as libc::pid_t;
+    if pid == 0 {
+        // No pthread_atfork handler runs in this child.
+        super::launch_window::reset_after_raw_clone();
+    }
+    Ok(pid)
+}
+
 pub fn clone<F>(cb: F, flags: libc::c_int) -> Result<Pid, Errno>
 where
     F: FnMut() -> i32,

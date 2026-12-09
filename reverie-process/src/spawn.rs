@@ -144,7 +144,7 @@ impl Command {
             nested_gid_map,
         } = prepared;
 
-        let clone_flags = self.container.namespace.bits() | libc::SIGCHLD;
+        let clone_flags = self.container.clone_namespaces().bits() | libc::SIGCHLD;
 
         // Under the lock: the child's descriptors, its shared page and the
         // clone, all system calls. On failure only descriptors and that page
@@ -173,6 +173,7 @@ impl Command {
                 nested_uid_map: &nested_uid_map,
                 nested_gid_map: &nested_gid_map,
                 seccomp_fd: seccomp_fd.as_ref().map(|x| x.as_ref()),
+                parent: unsafe { libc::getpid() },
             };
 
             let requested_pid = self.pid;
