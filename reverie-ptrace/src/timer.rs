@@ -739,6 +739,10 @@ pub enum TimerEventRequest {
     /// Event should fire after at least this many RCBs.
     Imprecise(u64),
 
+    /// A lower-bound poll inside a retained compute region. Its notification
+    /// must permit user execution even when the minimum is very close.
+    RetainedImprecise(u64),
+
     /// Event should fire after precisely this many RCBS and this many instructions
     PreciseInstruction(u64, u64),
 }
@@ -1144,6 +1148,11 @@ impl Timer {
             .request_event(evt)
     }
 
+    /// Request a physical lower-bound poll inside a retained compute region.
+    pub(crate) fn request_retained_imprecise_poll(&mut self, ticks: u64) -> Result<(), Errno> {
+        self.request_event(TimerEventRequest::RetainedImprecise(ticks))
+    }
+
     /// Must be called whenever a Tool-observable reverie event occurs, with the
     /// ptrace event of that stop. This ensures proper cancellation semantics
     /// are observed. See the internal `timer::EventStatus` type for details.
@@ -1466,7 +1475,9 @@ impl Timer {
     /// before its Tool callback can request a different event.
     pub(crate) fn imprecise_minimum(&self) -> Option<u64> {
         self.inner_noinit().and_then(|timer| match timer.event {
-            ActiveEvent::Imprecise { clock_min } => Some(clock_min),
+            ActiveEvent::Imprecise { clock_min } | ActiveEvent::RetainedImprecise { clock_min } => {
+                Some(clock_min)
+            }
             ActiveEvent::Precise { .. } => None,
         })
     }
@@ -2018,6 +2029,10 @@ enum ActiveEvent {
         /// Expected minimum clock value when event fires.
         clock_min: u64,
     },
+    RetainedImprecise {
+        /// Same lower-bound semantics, with a real-overflow polling backstop.
+        clock_min: u64,
+    },
 }
 
 impl ActiveEvent {
@@ -2054,6 +2069,8 @@ impl ActiveEvent {
                     None
                 }
             }
+            ActiveEvent::RetainedImprecise { clock_min } => (*clock_min > curr_clock)
+                .then(|| TimerEventRequest::RetainedImprecise(*clock_min - curr_clock)),
         }
     }
 }
@@ -2553,7 +2570,9 @@ impl TimerImpl {
                 clock_target,
                 offset,
             } => (clock_target, offset),
-            ActiveEvent::Imprecise { clock_min } => (clock_min, 0),
+            ActiveEvent::Imprecise { clock_min } | ActiveEvent::RetainedImprecise { clock_min } => {
+                (clock_min, 0)
+            }
         };
         debug!(
             guest_tid = self.guest_tid.as_raw(),
@@ -2578,7 +2597,7 @@ impl TimerImpl {
                     self.initial_command == InitialCommand::Ordinary,
                 )
             }
-            TimerEventRequest::Imprecise(_) => None,
+            TimerEventRequest::Imprecise(_) | TimerEventRequest::RetainedImprecise(_) => None,
         };
         self.request_event_with_guard(evt, guard)
     }
@@ -2621,7 +2640,9 @@ impl TimerImpl {
                     )
                 }
             }
-            TimerEventRequest::Imprecise(ticks) => (ticks, 0, false),
+            TimerEventRequest::Imprecise(ticks) | TimerEventRequest::RetainedImprecise(ticks) => {
+                (ticks, 0, false)
+            }
         };
         let notification = delivery.saturating_sub(margin);
         if delivery == 0 {
@@ -2636,7 +2657,9 @@ impl TimerImpl {
         self.first_stage = None;
         self.halved = None;
         let stage = match evt {
-            TimerEventRequest::Imprecise(_) => "imprecise",
+            TimerEventRequest::Imprecise(_) | TimerEventRequest::RetainedImprecise(_) => {
+                "imprecise"
+            }
             _ if staged => "first",
             _ => "whole",
         };
@@ -2651,10 +2674,17 @@ impl TimerImpl {
             self.debug_armed(stage, margin);
             return Ok(());
         }
-        if matches!(evt, TimerEventRequest::Imprecise(_)) {
-            self.prepare_notification(notification)?;
-        } else {
-            self.program_notification(notification, margin, staged)?;
+        match evt {
+            TimerEventRequest::RetainedImprecise(_) => {
+                // An artificial kick can arrive before any instruction runs
+                // and rearm itself forever: an imprecise poll has no precision
+                // stepper to make progress. Program a real overflow instead.
+                // Only its placement changes; delivery below still retains
+                // the exact requested minimum and the full continuous count.
+                self.prepare_notification(notification.max(SINGLESTEP_TIMEOUT_RCBS + 1))?;
+            }
+            TimerEventRequest::Imprecise(_) => self.prepare_notification(notification)?,
+            _ => self.program_notification(notification, margin, staged)?,
         }
         self.event_margin = margin;
         // The thread is stopped, so the clock is the programming's.
@@ -3257,6 +3287,9 @@ impl TimerImpl {
                 offset: instr_offset,
             },
             TimerEventRequest::Imprecise(_) => ActiveEvent::Imprecise { clock_min: clock },
+            TimerEventRequest::RetainedImprecise(_) => {
+                ActiveEvent::RetainedImprecise { clock_min: clock }
+            }
         }
     }
 
@@ -3784,7 +3817,9 @@ impl TimerImpl {
     ) -> KeptProgramming {
         let target = match self.event {
             ActiveEvent::Precise { clock_target, .. } => clock_target,
-            ActiveEvent::Imprecise { clock_min } => clock_min,
+            ActiveEvent::Imprecise { clock_min } | ActiveEvent::RetainedImprecise { clock_min } => {
+                clock_min
+            }
         };
         KeptProgramming {
             target,
@@ -4219,10 +4254,12 @@ impl TimerImpl {
                 "Timer notification tid={} ctr={} target={} offset={}",
                 self.guest_tid, ctr, clock_target, offset
             ),
-            ActiveEvent::Imprecise { clock_min } => debug!(
-                "Timer notification tid={} ctr={} min={}",
-                self.guest_tid, ctr, clock_min
-            ),
+            ActiveEvent::Imprecise { clock_min } | ActiveEvent::RetainedImprecise { clock_min } => {
+                debug!(
+                    "Timer notification tid={} ctr={} min={}",
+                    self.guest_tid, ctr, clock_min
+                )
+            }
         }
         let first_stage = self.first_stage.take();
         if self.rearm_short_of_target(ctr, first_stage) {
@@ -4252,7 +4289,7 @@ impl TimerImpl {
                 self.attempt_single_step(task, current, offset, step, observe, waits)
                     .await
             }
-            ActiveEvent::Imprecise { clock_min } => {
+            ActiveEvent::Imprecise { clock_min } | ActiveEvent::RetainedImprecise { clock_min } => {
                 debug!(
                     "Imprecise timer event delivered. Ctr val: {}, min val: {}",
                     ctr, clock_min

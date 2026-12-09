@@ -21296,8 +21296,12 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
             //if timer is imprecise there is no really a point in trying to single step any further than r
             TimerSchedule::RcbsAndInstructions(r, _) => r,
         };
-        self.timer
-            .request_event(TimerEventRequest::Imprecise(rcbs))?;
+        if self.retains_imprecise_compute_polls() {
+            self.timer.request_retained_imprecise_poll(rcbs)?;
+        } else {
+            self.timer
+                .request_event(TimerEventRequest::Imprecise(rcbs))?;
+        }
         Ok(())
     }
 

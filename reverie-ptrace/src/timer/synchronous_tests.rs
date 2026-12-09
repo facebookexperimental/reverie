@@ -288,6 +288,152 @@ fn synchronous_perf_reaches_exact_targets_on_the_continuous_counter() {
     let (_stopped, _reports) = reach_target(&mut timer, task, 1);
 }
 
+/// Short lower-bound requests need a real overflow, not an artificial kick
+/// that can arrive before any guest instruction and request itself again.
+fn short_imprecise_requests(synchronous: bool) {
+    let (_child, mut task) = spawn(ChildProgram::Spin);
+    let tid = Tid::from_raw(task.pid().as_raw());
+    let mut timer = Timer::new(task.pid(), tid);
+    let clock_id = timer.inner().clock.id().expect("continuous counting event");
+    if synchronous {
+        timer
+            .use_synchronous_compute_transport(&task)
+            .expect("select real synchronous sampling transport");
+    }
+    let waits = Arc::new(PtracerWaitOwner::default());
+    for ticks in 1..=SINGLESTEP_TIMEOUT_RCBS + 1 {
+        let before = timer.try_read_clock_at(&task).unwrap();
+        let minimum = before.checked_add(ticks).unwrap();
+        timer
+            .request_retained_imprecise_poll(ticks)
+            .expect("short imprecise request");
+        assert_eq!(
+            timer.inner().event,
+            ActiveEvent::RetainedImprecise { clock_min: minimum },
+            "physical notification must not raise the requested minimum"
+        );
+        assert!(
+            !timer.inner().send_artificial_signal,
+            "short imprecise request must arm real sampling, not an artificial kick: ticks={ticks}"
+        );
+        assert_eq!(
+            timer.inner().overflow_period,
+            Some(ticks.max(SINGLESTEP_TIMEOUT_RCBS + 1)),
+            "sampling period must permit real execution for a short lower bound"
+        );
+        let mut delivered = false;
+        for _notification in 0..64 {
+            timer.finalize_requests();
+            let (stopped, event) = task
+                .resume(None)
+                .expect("resume arithmetic child")
+                .wait()
+                .expect("wait for real sampling notification")
+                .assume_stopped();
+            task = stopped;
+            assert_eq!(
+                event,
+                TraceEvent::Signal(if synchronous {
+                    Signal::SIGTRAP
+                } else {
+                    MARKER_SIGNAL
+                }),
+                "actual sampling transport"
+            );
+            timer.observe_stop(&task, &event).unwrap();
+            let accepted = timer.accept_signal(task).expect("owned PMU notification");
+            waits.bind_stopped(&accepted);
+            let mut step = |_: Stopped, _: StepRequest| -> Result<Running, TraceError> {
+                panic!("an imprecise lower bound must not require precise stepping")
+            };
+            let mut observe = |_: &Wait, _: StepStop| Ok(StepObservation::Continue);
+            match futures::executor::block_on(timer.deliver_accepted(
+                accepted,
+                &mut step,
+                &mut observe,
+                &waits,
+            )) {
+                Ok(stopped) => {
+                    task = stopped;
+                    delivered = true;
+                    break;
+                }
+                Err(HandleFailure::Cancelled(stopped)) => task = stopped,
+                Err(error) => panic!("short imprecise delivery failed: {error:?}"),
+            }
+        }
+        assert!(
+            delivered,
+            "short imprecise request exceeded 64 notifications"
+        );
+        let after = timer.try_read_clock_at(&task).unwrap();
+        assert!(after >= minimum, "delivery missed its unchanged minimum");
+        assert!(after > before, "real computation must advance the clock");
+        assert_eq!(
+            timer.inner().clock.id().unwrap(),
+            clock_id,
+            "clock replaced"
+        );
+        assert_eq!(
+            timer.inner().event,
+            ActiveEvent::RetainedImprecise { clock_min: minimum },
+            "delivery changed the minimum"
+        );
+    }
+}
+
+#[test]
+fn short_imprecise_fasync_requests_make_real_progress() {
+    short_imprecise_requests(false);
+}
+
+#[test]
+fn short_imprecise_synchronous_requests_make_real_progress() {
+    short_imprecise_requests(true);
+}
+
+#[test]
+fn ordinary_short_imprecise_requests_keep_their_existing_transport() {
+    let (_child, task) = spawn(ChildProgram::Spin);
+    let mut timer = Timer::new(task.pid(), Tid::from_raw(task.pid().as_raw()));
+    let clock_id = timer.inner().clock.id().unwrap();
+    let before = timer.try_read_clock_at(&task).unwrap();
+    for ticks in 1..=SINGLESTEP_TIMEOUT_RCBS {
+        timer
+            .request_event(TimerEventRequest::Imprecise(ticks))
+            .unwrap();
+        assert_eq!(
+            timer.inner().event,
+            ActiveEvent::Imprecise {
+                clock_min: before + ticks
+            }
+        );
+        assert!(timer.inner().send_artificial_signal);
+        assert_eq!(timer.inner().overflow_period, None);
+        assert_eq!(timer.try_read_clock_at(&task).unwrap(), before);
+        assert_eq!(timer.inner().clock.id().unwrap(), clock_id);
+    }
+}
+
+#[test]
+fn short_precise_request_keeps_artificial_kick_and_exact_steps() {
+    let (_child, task) = spawn(ChildProgram::Spin);
+    let mut timer = Timer::new(task.pid(), Tid::from_raw(task.pid().as_raw()));
+    timer
+        .use_synchronous_compute_transport(&task)
+        .expect("select synchronous sampling transport");
+    let before = timer.try_read_clock_at(&task).unwrap();
+    timer.request_event(TimerEventRequest::Precise(1)).unwrap();
+    assert!(timer.inner().send_artificial_signal);
+    assert_eq!(timer.inner().overflow_period, None);
+    let (task, reports) = reach_target(&mut timer, task, 1);
+    assert_eq!(
+        reports, 0,
+        "short precise transport uses its artificial kick"
+    );
+    assert_eq!(timer.try_read_clock_at(&task).unwrap(), before + 1);
+}
+
 #[test]
 fn grouped_samples_read_the_original_clock_during_real_overflows() {
     check_sample_layout_overflows(CounterSampleLayout::Paired);

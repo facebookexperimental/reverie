@@ -131,7 +131,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             return Err(self.input_failure("compute-region-progress-rearm-overflow"));
         }
         self.timer
-            .request_event(crate::timer::TimerEventRequest::Imprecise(ticks))
+            .request_retained_imprecise_poll(ticks)
             .map_err(|error| {
                 self.publish_ordinary_failure("ptrace compute progress rearm", error.into());
                 TraceError::Errno(Errno::ECANCELED)
