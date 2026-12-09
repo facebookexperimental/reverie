@@ -3246,12 +3246,14 @@ impl KvmBackend {
     /// - **The exact path.** The executor reaches the directory for a guest
     ///   path call only where the call names exactly `path`, byte for byte,
     ///   as an `O_DIRECTORY` open that creates nothing or as `newfstatat`
-    ///   (also `stat` and `lstat`), and only while `path` still resolves to
-    ///   the directory recorded now: the same filesystem type, device and
-    ///   inode. Keep the path and the mounts under it stable for the run:
-    ///   once an ancestor is renamed or another mount covers the path, the
-    ///   exact path is refused too, and the recorded directory stays refused
-    ///   under any name.
+    ///   (also `stat` and `lstat`). Such a call reaches the directory
+    ///   recorded now, from a handle the executor takes now, whatever the
+    ///   guest's tree holds at `path` by then: an ancestor renamed, another
+    ///   mount over the path, a `chroot`, or a `pivot_root` into a root
+    ///   without the reservation's mount followed by a lazy unmount of the
+    ///   old root. The handle keeps the directory's mount alive while the
+    ///   reservation lasts. Under any other name the recorded directory
+    ///   stays refused.
     /// - **Every other route fails with `ENOENT`,** as a lookup of a name
     ///   that does not exist fails: the guest is to see no directory there.
     ///   That is every other path call that resolves to the directory
