@@ -3836,11 +3836,129 @@ fn report_pre_exec_capability_error(message: &'static [u8]) -> Errno {
     errno
 }
 
+/// Makes the launch child die with the thread that forked it, until the
+/// tracer resumes it from its launch stop ([`disarm_launch_parent_death`]).
+///
+/// The tracer sets `PTRACE_O_EXITKILL` only at that stop, so a tracer that
+/// exits before it does not take the child with it. Linux then detaches the
+/// child, which never reaches `execve`: its pending SIGSTOP takes effect and
+/// it stays in group-stop for good, holding every descriptor it inherited
+/// from 256 up (ptrace(2);
+/// <https://github.com/facebookexperimental/reverie/issues/200>).
+///
+/// Linux sends the signal when the parent *thread* exits, the one that
+/// forked, not when its process does. That thread is the tracer:
+/// `PTRACE_TRACEME` attaches the child to it, and the kernel takes ptrace
+/// requests only from the tracing thread. So the thread that resumes the
+/// child is the thread that forked it, which therefore lives until the
+/// resume whenever there is one; if it exits first, nothing can resume the
+/// child.
+///
+/// `tracer` is the tracer's process ID, read before the fork. The signal
+/// covers a tracer that exits from the `prctl` on; one that exited before
+/// shows as a changed parent, and the child then ends as the signal would
+/// have ended it. The parent's ID names its process, not its thread: a
+/// forking thread that exited alone hands the child to another thread of
+/// the same process, which the check accepts and which the signal, armed by
+/// then, follows instead. A command that creates its own PID namespace sees
+/// every parent outside it as 0 and cannot make the check; for it the signal
+/// alone applies.
+///
+/// Returns the signal the child had before, for the disarm to put back: a
+/// caller's own `pre_exec` callbacks run before Reverie's, and one of them
+/// may have set it.
+///
+/// Async-signal-safe: system calls only, no allocation and no locks.
+fn arm_launch_parent_death(tracer: libc::pid_t) -> Result<libc::c_int, Errno> {
+    let mut prior: libc::c_int = 0;
+    // SAFETY: prctl writes one int through the pointer it is given.
+    let read = unsafe {
+        libc::prctl(
+            libc::PR_GET_PDEATHSIG,
+            &mut prior as *mut libc::c_int,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if read != 0 {
+        return Err(report_pre_exec_capability_error(
+            b"ERROR: Reverie could not read the launch's parent-death signal with prctl(PR_GET_PDEATHSIG)\n",
+        ));
+    }
+    // SAFETY: prctl takes integer arguments only.
+    let armed = unsafe {
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if armed != 0 {
+        return Err(report_pre_exec_capability_error(
+            b"ERROR: Reverie could not set the launch's parent-death signal with prctl(PR_SET_PDEATHSIG)\n",
+        ));
+    }
+    // After the prctl, a parent that dies either shows here or sends the
+    // signal. 0 is a parent outside this child's PID namespace.
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    if parent != tracer && parent != 0 {
+        // The raw system calls avoid any process ID a C library caches.
+        // SAFETY: getpid and kill take integer arguments only, and _exit
+        // ends the child without running anything of the parent's.
+        unsafe {
+            libc::syscall(
+                libc::SYS_kill,
+                libc::syscall(libc::SYS_getpid),
+                libc::SIGKILL,
+            );
+            libc::_exit(1);
+        }
+    }
+    Ok(prior)
+}
+
+/// Puts back the parent-death signal [`arm_launch_parent_death`] found,
+/// `prior`, once the tracer has resumed the child from its launch stop: 0,
+/// unless the caller's own `pre_exec` set one. The program the child executes
+/// then runs with what it would have without Reverie, since Linux clears the
+/// setting at `execve` only for a program that gains privileges; the launch's
+/// SIGKILL would otherwise reach every guest. `PTRACE_O_EXITKILL`, which the
+/// tracer sets at the launch stop before it resumes the child from it, ends
+/// the child if the tracer exits after that.
+///
+/// Async-signal-safe: one system call.
+fn disarm_launch_parent_death(prior: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: prctl takes integer arguments only.
+    let restored = unsafe {
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            prior as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if restored != 0 {
+        return Err(report_pre_exec_capability_error(
+            b"ERROR: Reverie could not restore the launch's parent-death signal with prctl(PR_SET_PDEATHSIG)\n",
+        ));
+    }
+    Ok(())
+}
+
 /// Sets up the child process for ptracing right before execve is called.
-fn init_tracee(intercept_rdtsc: bool) -> Result<(), Errno> {
+/// `tracer` is the tracer's process ID, read before the fork
+/// ([`arm_launch_parent_death`]).
+fn init_tracee(intercept_rdtsc: bool, tracer: libc::pid_t) -> Result<(), Errno> {
     // NOTE: There should be *NO* allocations along the happy path here.
     // Allocating between a fork() and execve() can cause deadlocks in glibc
     // when using jemalloc.
+
+    let prior_death_signal = arm_launch_parent_death(tracer)?;
 
     // hardcoded because `libc` does not export this.
     const ADDR_NO_RANDOMIZE: u64 = 0x0004_0000;
@@ -3899,6 +4017,7 @@ fn init_tracee(intercept_rdtsc: bool) -> Result<(), Errno> {
     }
 
     safeptrace::traceme_and_stop()?;
+    disarm_launch_parent_death(prior_death_signal)?;
 
     unsafe {
         signal::sigaction(
@@ -4498,11 +4617,13 @@ impl<T: Tool + 'static> TracerBuilder<T> {
         command.turn_off_leak_check();
 
         let intercept_rdtsc = events.has_rdtsc();
+        // Read before the fork, for the child to compare with its parent.
+        let tracer = unistd::getpid().as_raw();
         #[cfg(all(test, target_arch = "x86_64"))]
         let clock_test_launcher_branches = self.clock_test_launcher_branches;
         unsafe {
             command.pre_exec(move || {
-                init_tracee(intercept_rdtsc)?;
+                init_tracee(intercept_rdtsc, tracer)?;
                 // A caller's earlier pre_exec callback runs before init_tracee
                 // stops. This private test seam instead runs after the parent
                 // has constructed the stopped child's clock and resumed it.
@@ -4679,6 +4800,7 @@ fn set_up_forked_guest(
     output: [OwnedFd; 4],
     capture_output: bool,
     intercept_rdtsc: bool,
+    tracer: libc::pid_t,
     seccomp_filter: &seccomp::Filter,
 ) -> Result<(), (&'static str, Errno)> {
     let io_errno = |error: std::io::Error| Errno::new(error.raw_os_error().unwrap_or(libc::EIO));
@@ -4702,7 +4824,7 @@ fn set_up_forked_guest(
         std::mem::forget(write1);
         std::mem::forget(write2);
     }
-    init_tracee(intercept_rdtsc).map_err(|errno| ("prepare itself for tracing", errno))?;
+    init_tracee(intercept_rdtsc, tracer).map_err(|errno| ("prepare itself for tracing", errno))?;
     seccomp_filter
         .load()
         .map_err(|errno| ("install its seccomp filter", errno))
@@ -4812,6 +4934,9 @@ where
         false,
     )?;
 
+    // Read before the fork, for the child to compare with its parent.
+    let tracer = unistd::getpid().as_raw();
+
     // Disable io redirection just before forking. We want the child process to
     // be able to call `println!()` and have that output go to stdout.
     //
@@ -4860,6 +4985,7 @@ where
                 [read1, read2, write1, write2],
                 capture_output,
                 events.has_rdtsc(),
+                tracer,
                 &seccomp_filter,
             ) {
                 end_failed_guest_setup(step, errno);
@@ -4978,6 +5104,10 @@ mod seccomp_filter_tests;
 #[cfg(all(test, target_arch = "x86_64"))]
 #[path = "plain_guest_regression_tests.rs"]
 mod plain_guest_regression_tests;
+
+#[cfg(test)]
+#[path = "tracer/launch_parent_death_tests.rs"]
+mod launch_parent_death_tests;
 
 #[cfg(test)]
 mod tests {
