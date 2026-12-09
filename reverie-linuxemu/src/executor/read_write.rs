@@ -2894,6 +2894,101 @@ fn validate_sendfile_rejected_input(
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-copy-file-range): copy_file_range
+// forwarded to the host kernel on the executor's host files, as Detcore hands
+// it to the kernel on ptrace; a procfs snapshot input answered as procfs.
+/// `copy_file_range(2)` (fs/read_write.c, `copy_file_range`). Linux looks
+/// both descriptors up first (`EBADF`) and copies each nonnull offset in
+/// (`EFAULT`); the host kernel then makes Linux's other checks, in Linux's
+/// order, on the executor's host files (the flags, both files' types and
+/// access modes, their superblocks, overlapping ranges of one file) and
+/// copies; each nonnull offset is written back advanced by the count
+/// (`EFAULT` if it cannot be), and a null one advances the host file's own
+/// position, as Linux does.
+///
+/// Two inputs are not the kernel's files. An open standard stream outside the
+/// guest file table is no regular file: `EINVAL`, as Linux answers for a pipe
+/// or a terminal. A procfs file served from a snapshot (`fdinfo_files`) is
+/// answered as Linux answers a copy from procfs to another filesystem:
+/// `EXDEV`, after the host kernel's checks of the two descriptors (a
+/// zero-length copy runs every check and copies nothing), since Linux 5.19
+/// (`generic_copy_file_checks`). Linux copies nothing within one procfs
+/// instance either (its files have size 0), which this answers `EXDEV` too.
+pub(super) fn copy_file_range(
+    memory: &mut GuestMemory,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
+    // Linux syscall `int` arguments consume only the low descriptor word.
+    let in_fd = args[0] as libc::c_int;
+    let out_fd = args[2] as libc::c_int;
+    let input = state.files.get(&in_fd);
+    let output = state.files.get(&out_fd);
+    if (input.is_none() && !is_open_standard(state, in_fd))
+        || (output.is_none() && !is_open_standard(state, out_fd))
+    {
+        return negative_errno(libc::EBADF);
+    }
+    let read_offset = |pointer: u64| {
+        if pointer == 0 {
+            Ok(None)
+        } else {
+            read_sendfile_offset(memory, pointer).map(Some)
+        }
+    };
+    let mut in_offset = match read_offset(args[1]) {
+        Ok(offset) => offset,
+        Err(error) => return error,
+    };
+    let mut out_offset = match read_offset(args[3]) {
+        Ok(offset) => offset,
+        Err(error) => return error,
+    };
+    // `flags` is an unsigned int: the high word never reaches the check.
+    let flags = args[5] as libc::c_uint;
+    if flags != 0 {
+        return negative_errno(libc::EINVAL);
+    }
+    let (Some(input), Some(output)) = (input, output) else {
+        return negative_errno(libc::EINVAL);
+    };
+    let snapshot = state.fdinfo_files.contains_key(&in_fd);
+    let len = if snapshot { 0 } else { args[4] as usize };
+    let pointer = |offset: &mut Option<libc::loff_t>| {
+        offset
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |offset| offset as *mut libc::loff_t)
+    };
+    // SAFETY: both descriptors are live host files the guest table owns, and
+    // each offset pointer is null or a valid local loff_t the kernel updates.
+    let copied = unsafe {
+        libc::syscall(
+            libc::SYS_copy_file_range,
+            input.as_raw_fd(),
+            pointer(&mut in_offset),
+            output.as_raw_fd(),
+            pointer(&mut out_offset),
+            len,
+            flags,
+        )
+    };
+    if copied < 0 {
+        return io_error(std::io::Error::last_os_error());
+    }
+    if snapshot {
+        return negative_errno(libc::EXDEV);
+    }
+    for (pointer, offset) in [(args[1], in_offset), (args[3], out_offset)] {
+        if let Some(offset) = offset
+            && memory.user().write(pointer, &offset.to_ne_bytes()).is_err()
+        {
+            return negative_errno(libc::EFAULT);
+        }
+    }
+    copied
+}
+
 // TODO-HUMAN-REVIEW(#322): Review sendfile forward-to-host semantics, the
 // procfs-input refusal, the regular/memfd endpoint gate, and the guest offset
 // read-back. After preceding pointer, access, offset and output errors, procfs

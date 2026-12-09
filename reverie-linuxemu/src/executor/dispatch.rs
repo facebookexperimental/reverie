@@ -501,6 +501,10 @@ fn execute_basic_syscall_inner(
             // AUTONOMOUS-BOT-IMPLEMENTED
             sendfile(memory, state, args, output)
         }
+        _ if number == libc::SYS_copy_file_range as u64 => {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            copy_file_range(memory, state, args)
+        }
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {

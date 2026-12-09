@@ -7078,6 +7078,131 @@ mod tests {
         assert_eq!(std::fs::read(&dst_pos_path).unwrap(), b"abcdefghij");
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-copy-file-range)
+    #[test]
+    fn copy_file_range_copies_as_the_host_kernel_does() {
+        let root = TestDir::new();
+        let src_path = root.0.join("src");
+        std::fs::write(&src_path, b"copy-file-range").unwrap();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let open = |path: &std::path::Path, write: bool| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(write)
+                .create(write)
+                .open(path)
+                .unwrap()
+        };
+        let dst_path = root.0.join("dst");
+        state.files.insert(3, open(&src_path, false));
+        state.files.insert(4, open(&dst_path, true));
+
+        // The descriptors' own positions: the whole file, both advanced.
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, 0, 4, 0, 4096, 0]
+            ),
+            15
+        );
+        assert_eq!(std::fs::read(&dst_path).unwrap(), b"copy-file-range");
+        // At the input's end: nothing more.
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, 0, 4, 0, 10, 0]
+            ),
+            0
+        );
+
+        // Explicit offsets, written back advanced by the count.
+        const IN_OFF: u64 = 0x100;
+        const OUT_OFF: u64 = 0x108;
+        write_struct(&mut ProviderMemory(&memory), IN_OFF, &4i64);
+        write_struct(&mut ProviderMemory(&memory), OUT_OFF, &0i64);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, IN_OFF, 4, OUT_OFF, 100, 0]
+            ),
+            11
+        );
+        assert_eq!(read_struct::<i64>(&memory, IN_OFF), 15);
+        assert_eq!(read_struct::<i64>(&memory, OUT_OFF), 11);
+        assert_eq!(std::fs::read(&dst_path).unwrap(), b"-file-rangeange");
+
+        // Linux's other answers: a flag, an unknown descriptor, an offset
+        // that cannot be read, overlapping ranges of one file, and a
+        // destination open read-only.
+        let flags_high_word_ignored = 1u64 << 32;
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, IN_OFF, 4, OUT_OFF, 1, 1]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, 0, 4, 0, 0, flags_high_word_ignored]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [99, 0, 4, 0, 1, 0]
+            ),
+            negative_errno(libc::EBADF)
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, PAGE_SIZE * 4, 4, 0, 1, 0]
+            ),
+            negative_errno(libc::EFAULT)
+        );
+        state.files.insert(5, open(&src_path, true));
+        write_struct(&mut ProviderMemory(&memory), IN_OFF, &0i64);
+        write_struct(&mut ProviderMemory(&memory), OUT_OFF, &2i64);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [5, IN_OFF, 5, OUT_OFF, 5, 0]
+            ),
+            negative_errno(libc::EINVAL)
+        );
+        state.files.insert(6, open(&dst_path, false));
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_copy_file_range,
+                [3, IN_OFF, 6, 0, 1, 0]
+            ),
+            negative_errno(libc::EBADF)
+        );
+    }
+
     #[test]
     fn sendfile_and_lseek_consume_low_descriptor_words() {
         const HIGH_WORD: u64 = 0x5a5a_5a5a_0000_0000;
