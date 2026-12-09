@@ -47205,22 +47205,29 @@ mod tests {
         assert_eq!(proc_comm(&state).len(), 15);
     }
 
-    /// The executor has no copy of the `/proc/self` link, nor of
-    /// `/proc/<pid>`, which Linux does not make a link at all. The host's are
-    /// the supervisor's, so a guest that runs without the Tool meets the
-    /// real-procfs refusal and its buffer is left alone. Detcore renders
-    /// `/proc/self` itself on every backend.
+    /// The executor has no copy of the `/proc/self` link. The host's is the
+    /// supervisor's, so a guest that runs without the Tool meets the
+    /// real-procfs refusal (EACCES) and its buffer is left alone. Detcore
+    /// renders `/proc/self` itself on every backend. `/proc/<pid>` is no link
+    /// at all: Linux's readlink answers EINVAL for it before reading anything
+    /// (`vfs_readlink`, fs/namei.c: a task directory has no `get_link`), as
+    /// for every procfs object that is no link
+    /// (`readlink_of_a_procfs_object_that_is_no_link_is_einval`), and its
+    /// buffer is left alone too.
     #[test]
     fn proc_self_link_is_refused_rather_than_read_from_the_supervisor() {
         let dir = TestDir::new();
         let state = test_state(&dir.0);
         let mut memory = GuestMemory::new(0, 8192).unwrap();
-        for path in ["/proc/self".to_owned(), format!("/proc/{}", state.pid)] {
+        for (path, errno) in [
+            ("/proc/self".to_owned(), libc::EACCES),
+            (format!("/proc/{}", state.pid), libc::EINVAL),
+        ] {
             write_c_string(&mut memory, 0x100, &path);
             memory.write(0x1000, &[0xa5; 64]).unwrap();
             assert_eq!(
                 readlink_at_impl(&mut memory, &state, libc::AT_FDCWD, 0x100, 0x1000, 64),
-                negative_errno(libc::EACCES),
+                negative_errno(errno),
                 "{path}"
             );
             let mut output = [0; 64];
