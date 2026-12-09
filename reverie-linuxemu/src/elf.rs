@@ -1039,17 +1039,37 @@ impl FdEntry {
 ///
 /// The executor hides it from the guest: every guest path call that reaches
 /// it fails with `ENOENT`, as for a name that does not exist, except for an
-/// `O_DIRECTORY` open or a `newfstatat` of exactly [`Self::path`] while that
-/// path still names this directory. The reservation's contract, including
-/// the routes it does not cover, is written once, in the documentation of
+/// `O_DIRECTORY` open or a `newfstatat` of exactly [`Self::path`], which
+/// reach this directory itself, from the handle taken when it was reserved
+/// ([`Self::reopen`]), whatever the guest's tree holds at that path by then.
+/// The reservation's contract, including the routes it does not cover, is
+/// written once, in the documentation of
 /// `reverie_kvm::KvmBackend::reserve_tool_directory`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ToolDirectory {
     path: PathBuf,
     device: libc::dev_t,
     inode: libc::ino_t,
     filesystem: libc::c_long,
+    /// An `O_PATH` descriptor of the directory, taken when it was reserved:
+    /// the exact path's admitted calls open the directory from it, and it
+    /// keeps the directory's mount alive for as long as the reservation
+    /// lasts, also once a guest's lazy unmount detached it.
+    handle: Arc<std::os::fd::OwnedFd>,
 }
+
+/// Two reservations are the same where they name the same directory by the
+/// same path; the handle is that directory's.
+impl PartialEq for ToolDirectory {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.device == other.device
+            && self.inode == other.inode
+            && self.filesystem == other.filesystem
+    }
+}
+
+impl Eq for ToolDirectory {}
 
 impl ToolDirectory {
     /// Record the directory at the absolute host path `path`. Fails with
@@ -1111,12 +1131,34 @@ impl ToolDirectory {
             device: stat.st_dev,
             inode: stat.st_ino,
             filesystem,
+            handle: Arc::new(std::os::fd::OwnedFd::from(file)),
         })
     }
 
     /// The absolute path the Tool's calls name it by.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-tool-directory): the exact path
+    // opens the reserved directory from its handle.
+    /// The directory opened anew from the handle taken when it was reserved,
+    /// with the open flags `flags` (an `O_DIRECTORY` open that creates
+    /// nothing: `O_RDONLY` or `O_PATH`, with its status flags), as the exact
+    /// path's admitted calls reach it: the object the reservation recorded,
+    /// whatever the guest's tree holds at that path now (a guest that
+    /// `chroot`ed, or `pivot_root`ed into a root without the reservation's
+    /// mount and unmounted the old one).
+    pub(crate) fn reopen(&self, flags: u64) -> std::io::Result<File> {
+        let flags = flags as libc::c_int | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: the handle is a live descriptor, and "." is NUL-terminated.
+        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), c".".as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor that nothing else owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     /// Whether a guest call naming `path` (as the guest spelled it) names

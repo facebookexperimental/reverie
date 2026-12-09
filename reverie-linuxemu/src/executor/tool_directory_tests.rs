@@ -8,8 +8,9 @@
 
 // The Tool's reserved directory (`LoadedStaticElf::tool_directory`), which
 // must be on a read-only file system. Only an `O_DIRECTORY` open and a
-// newfstatat of its exact path reach it, and only while that path still names
-// it; every other path route to it, an open the kernel refuses for a
+// newfstatat of its exact path reach it, from the handle the reservation
+// took, whatever the path names by then; every other path route to it, an
+// open the kernel refuses for a
 // directory, and every creation or removal of a name in it, fails with
 // `ENOENT`, as for a name that does not exist, while procfs keeps `EACCES`,
 // and the descriptors opened there work as any other. A final symbolic link
@@ -929,10 +930,16 @@ fn tool_directory_admits_only_its_exact_directory_open_and_stat() {
     f.assert_reserved_untouched();
 }
 
+/// Once the reserved directory's path is covered by another mount (as a
+/// guest's `pivot_root` into a root without the reservation's mount leaves
+/// it), the exact path still reaches the reserved directory itself, from the
+/// handle the reservation took: an `O_DIRECTORY` open and a `newfstatat` of
+/// it give the recorded directory's identity, never the covering mount's.
+/// The directory stays hidden at every other path.
 #[test]
-fn tool_directory_admissions_fail_closed_once_its_path_is_covered() {
+fn tool_directory_exact_path_reaches_it_once_its_path_is_covered() {
     let Some(root) =
-        in_read_only_reservation("tool_directory_admissions_fail_closed_once_its_path_is_covered")
+        in_read_only_reservation("tool_directory_exact_path_reaches_it_once_its_path_is_covered")
     else {
         return;
     };
@@ -970,17 +977,46 @@ fn tool_directory_admissions_fail_closed_once_its_path_is_covered() {
             std::io::Error::last_os_error()
         );
     }
+    let recorded = std::fs::metadata(f.root.join("moved")).unwrap();
+    let covering = std::fs::metadata(&f.reserved).unwrap();
+    assert_ne!(
+        (recorded.dev(), recorded.ino()),
+        (covering.dev(), covering.ino())
+    );
     let exact = f.exact();
     let path = f.path(TOOL_DIRECTORY_PATH, &exact);
     for flags in [
         libc::O_RDONLY | libc::O_DIRECTORY,
         libc::O_PATH | libc::O_DIRECTORY,
     ] {
-        assert_eq!(
-            f.call(libc::SYS_openat, [at_fdcwd, path, flags as u64, 0, 0, 0]),
-            enoent,
-            "exact open flags={flags:#x} of a covered path"
+        let opened = f.call(libc::SYS_openat, [at_fdcwd, path, flags as u64, 0, 0, 0]);
+        assert!(
+            opened >= 3,
+            "exact open flags={flags:#x} of a covered path: {opened}"
         );
+        let empty = f.path(TOOL_DIRECTORY_EMPTY, "");
+        assert_eq!(
+            f.call(
+                libc::SYS_newfstatat,
+                [
+                    opened as u64,
+                    empty,
+                    TOOL_DIRECTORY_OUTPUT,
+                    libc::AT_EMPTY_PATH as u64,
+                    0,
+                    0
+                ],
+            ),
+            0,
+            "fstat of the exact open flags={flags:#x}"
+        );
+        let stat: libc::stat = read_struct(&f.memory, TOOL_DIRECTORY_OUTPUT);
+        assert_eq!(
+            (stat.st_dev, stat.st_ino),
+            (recorded.dev(), recorded.ino()),
+            "exact open flags={flags:#x} reaches the recorded directory"
+        );
+        assert_eq!(f.call(libc::SYS_close, [opened as u64, 0, 0, 0, 0, 0]), 0);
     }
     for flags in [0, libc::AT_SYMLINK_NOFOLLOW] {
         assert_eq!(
@@ -988,8 +1024,14 @@ fn tool_directory_admissions_fail_closed_once_its_path_is_covered() {
                 libc::SYS_newfstatat,
                 [at_fdcwd, path, TOOL_DIRECTORY_OUTPUT, flags as u64, 0, 0],
             ),
-            enoent,
+            0,
             "exact newfstatat flags={flags:#x} of a covered path"
+        );
+        let stat: libc::stat = read_struct(&f.memory, TOOL_DIRECTORY_OUTPUT);
+        assert_eq!(
+            (stat.st_dev, stat.st_ino),
+            (recorded.dev(), recorded.ino()),
+            "exact newfstatat flags={flags:#x} reaches the recorded directory"
         );
     }
     // The reserved directory itself stays hidden at its other path.
@@ -1014,6 +1056,107 @@ fn tool_directory_admissions_fail_closed_once_its_path_is_covered() {
             [at_fdcwd, moved, TOOL_DIRECTORY_OUTPUT, 0, 0, 0],
         ),
         enoent
+    );
+}
+
+/// A guest that pivots into a root where the reserved directory's exact path
+/// names a directory of its own, and lazily unmounts the old root
+/// (`umount2(old, MNT_DETACH)`), as a container runtime's pivot does: an
+/// `O_DIRECTORY` open and a `newfstatat` of the exact path still reach the
+/// reserved directory itself, reopened from the reservation's handle, which
+/// also keeps the detached mount alive. The guest's own directory at that
+/// path is reached by any other spelling of it, as itself.
+#[test]
+fn tool_directory_exact_path_reaches_it_after_a_pivot_and_a_detach() {
+    let Some(root) =
+        in_read_only_reservation("tool_directory_exact_path_reaches_it_after_a_pivot_and_a_detach")
+    else {
+        return;
+    };
+    // The backend marks a task's own thread; this test's thread stands for
+    // one, as in the pivot tests.
+    super::mount_ns::mark_task_thread();
+    let mut f = ToolDirectoryFixture::new(root);
+    let recorded = std::fs::metadata(&f.reserved).unwrap();
+    let new = f.root.join("new");
+    let own = new.join(f.reserved.strip_prefix("/").unwrap());
+    std::fs::create_dir_all(new.join("old")).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    let unshare = [libc::CLONE_NEWNS as u64, 0, 0, 0, 0, 0];
+    assert_eq!(f.call(libc::SYS_unshare, unshare), 0);
+    pivot_into(&mut f.memory, &mut f.state, &new);
+    // SAFETY: the path is NUL-terminated.
+    assert_eq!(
+        unsafe { libc::umount2(c"/old".as_ptr(), libc::MNT_DETACH) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let guest_own = std::fs::metadata(&f.reserved).unwrap();
+    assert_ne!(
+        (guest_own.dev(), guest_own.ino()),
+        (recorded.dev(), recorded.ino())
+    );
+    let at_fdcwd = libc::AT_FDCWD as u64;
+    let exact = f.exact();
+    let path = f.path(TOOL_DIRECTORY_PATH, &exact);
+    for flags in [
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        libc::O_PATH | libc::O_DIRECTORY,
+    ] {
+        let opened = f.call(libc::SYS_openat, [at_fdcwd, path, flags as u64, 0, 0, 0]);
+        assert!(
+            opened >= 3,
+            "exact open flags={flags:#x} after the pivot: {opened}"
+        );
+        let empty = f.path(TOOL_DIRECTORY_EMPTY, "");
+        assert_eq!(
+            f.call(
+                libc::SYS_newfstatat,
+                [
+                    opened as u64,
+                    empty,
+                    TOOL_DIRECTORY_OUTPUT,
+                    libc::AT_EMPTY_PATH as u64,
+                    0,
+                    0
+                ],
+            ),
+            0
+        );
+        let stat: libc::stat = read_struct(&f.memory, TOOL_DIRECTORY_OUTPUT);
+        assert_eq!(
+            (stat.st_dev, stat.st_ino),
+            (recorded.dev(), recorded.ino()),
+            "exact open flags={flags:#x} after the pivot reaches the reserved directory"
+        );
+        assert_eq!(f.call(libc::SYS_close, [opened as u64, 0, 0, 0, 0, 0]), 0);
+    }
+    assert_eq!(
+        f.call(
+            libc::SYS_newfstatat,
+            [at_fdcwd, path, TOOL_DIRECTORY_OUTPUT, 0, 0, 0],
+        ),
+        0
+    );
+    let stat: libc::stat = read_struct(&f.memory, TOOL_DIRECTORY_OUTPUT);
+    assert_eq!(
+        (stat.st_dev, stat.st_ino),
+        (recorded.dev(), recorded.ino())
+    );
+    // Another spelling of the same path names the guest's own directory.
+    let other = f.path(TOOL_DIRECTORY_OTHER, &format!("{exact}/."));
+    assert_eq!(
+        f.call(
+            libc::SYS_newfstatat,
+            [at_fdcwd, other, TOOL_DIRECTORY_OUTPUT, 0, 0, 0],
+        ),
+        0
+    );
+    let stat: libc::stat = read_struct(&f.memory, TOOL_DIRECTORY_OUTPUT);
+    assert_eq!(
+        (stat.st_dev, stat.st_ino),
+        (guest_own.dev(), guest_own.ino())
     );
 }
 

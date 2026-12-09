@@ -483,6 +483,15 @@ fn open_file(
     {
         return error;
     }
+    // That open reaches the reserved directory itself, from the handle the
+    // reservation took, whatever the guest's root makes of the path now
+    // (`ToolDirectory::reopen`).
+    if admits_tool_directory && let Some(reserved) = state.tool_directory.clone() {
+        return match reserved.reopen(host_flags) {
+            Ok(file) => finish_open_file(state, file, false, 0, guest_cloexec, true),
+            Err(error) => io_error(error),
+        };
+    }
     // Hermit requires a stable external filesystem. This follow-target probe
     // distinguishes an existing target from a dangling symlink before the
     // atomic O_EXCL create attempt below. A creating open whose spelling
@@ -1001,9 +1010,9 @@ pub(super) fn ensure_path_object_allowed(
 }
 
 /// The check for an admitted open or stat of the Tool's reserved directory
-/// by its exact path: the object must be that very directory, so that a path
-/// remounted or replaced since the reservation fails closed (`ENOENT`, or
-/// `EACCES` for a procfs object).
+/// by its exact path, which reopens the directory from the reservation's
+/// handle (`ToolDirectory::reopen`): the object must be that very directory
+/// (`ENOENT` otherwise, or `EACCES` for a procfs object).
 pub(super) fn ensure_is_tool_directory(
     state: &LoadedStaticElf,
     file: &std::fs::File,
@@ -1092,24 +1101,25 @@ pub(super) fn open_metadata_path(
 
 /// [`open_metadata_path`] for the newfstatat family (newfstatat, and its
 /// legacy stat and lstat forms), which reaches the Tool's reserved directory
-/// where it names exactly its path and that path still reaches it
-/// (`LoadedStaticElf::tool_directory`).
+/// itself where it names exactly its path, from the handle the reservation
+/// took (`LoadedStaticElf::tool_directory`, `ToolDirectory::reopen`).
 pub(super) fn open_stat_path(
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path: &[u8],
     nofollow: bool,
 ) -> Result<std::fs::File, i64> {
-    let file = open_metadata_path_unchecked(state, guest_dirfd, path, nofollow)?;
-    if state
+    if let Some(reserved) = state
         .tool_directory
         .as_ref()
-        .is_some_and(|reserved| reserved.is_spelled(path))
+        .filter(|reserved| reserved.is_spelled(path))
     {
+        let file = reserved.reopen(libc::O_PATH as u64).map_err(io_error)?;
         ensure_is_tool_directory(state, &file)?;
-    } else {
-        ensure_path_object_allowed(state, &file)?;
+        return Ok(file);
     }
+    let file = open_metadata_path_unchecked(state, guest_dirfd, path, nofollow)?;
+    ensure_path_object_allowed(state, &file)?;
     Ok(file)
 }
 
@@ -2883,7 +2893,19 @@ pub(super) fn readlink_at_impl(
     match fd_mode(link_fd) {
         Ok(mode) if mode & libc::S_IFMT == libc::S_IFLNK => {}
         Ok(_) if path.is_empty() => return negative_errno(libc::ENOENT),
-        Ok(_) => return negative_errno(libc::EINVAL),
+        // The Tool's reserved directory stays absent to this route too
+        // (`ENOENT`, `PathObject::ToolDirectory`): a directory's EINVAL would
+        // tell the guest it exists.
+        Ok(_) => {
+            return match opened_file
+                .as_ref()
+                .map(|file| classify_path_object(state, file.as_raw_fd()))
+            {
+                Some(Ok(PathObject::ToolDirectory)) => PathObject::ToolDirectory.refusal(),
+                Some(Err(error)) => error,
+                _ => negative_errno(libc::EINVAL),
+            };
+        }
         Err(error) => return error,
     }
     if let Some(file) = opened_file.as_ref()
