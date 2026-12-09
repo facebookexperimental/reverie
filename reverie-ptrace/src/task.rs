@@ -187,6 +187,7 @@ fn observe_ready_thread_state<T: Tool>(
 
 mod compute_affinity;
 mod compute_region;
+pub(crate) use compute_region::ComputeSyscallCustody;
 use compute_region::TimerDriveOutcome;
 mod gdb_stop;
 mod host_linux;
@@ -10432,6 +10433,11 @@ impl<L: Tool + 'static> TracedTask<L> {
 
     async fn handle_seccomp(&mut self, mut task: Stopped) -> Result<Wait, Error> {
         let tid = self.tid();
+        // An opted-in Arrived callback ran while this same generation was
+        // inhibited. Validate the kernel entry and cached decoder before any
+        // continuation bookkeeping, repair, native request or Tool effect.
+        self.consume_compute_seccomp(&task)
+            .tracee_context(tid, "validate original compute syscall handoff")?;
         self.native_user_continuation(&task)
             .tracee_context(tid, "account previous native continuation")?;
         #[cfg(target_arch = "aarch64")]

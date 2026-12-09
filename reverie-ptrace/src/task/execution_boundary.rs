@@ -73,7 +73,7 @@ fn stop_error(error: impl std::fmt::Display) -> Refusal {
     Refusal::StopUnproved(error.to_string())
 }
 
-fn check_observation(observation: &StoppedObservation) -> Result<(), Refusal> {
+pub(super) fn check_observation(observation: &StoppedObservation) -> Result<(), Refusal> {
     let sample = observation.sample(true);
     if let Some(error) = sample.refusal() {
         return Err(stop_error(error));
@@ -353,6 +353,11 @@ impl<L: Tool + 'static> TracedTask<L> {
         if self.execution_observer.is_some() {
             return Err(Refusal::AlreadyInstalled.into());
         }
+        if self.retains_imprecise_compute_polls() {
+            return Err(
+                Refusal::UnclassifiedContinuation("retained compute syscall handoff").into(),
+            );
+        }
         if self.attached_by_gdb || self.gdbserver_start_tx.is_some() {
             return Err(Refusal::UnclassifiedContinuation("gdb").into());
         }
@@ -504,6 +509,13 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     pub(super) async fn execution_terminal(&self) {
+        if let Some(custody) = self.ptracer_waits.compute_syscall.get() {
+            while let Err(error) = custody.recover_for_terminal() {
+                self.fatal_session()
+                    .retry_after(anyhow::Error::new(error).into())
+                    .await;
+            }
+        }
         if let Some(custody) = self.ptracer_waits.execution.get() {
             while let Err(error) = custody.recover_for_terminal() {
                 self.fatal_session().retry_after(error.into()).await;

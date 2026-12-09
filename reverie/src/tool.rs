@@ -101,17 +101,90 @@ impl ComputeRegionProgress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputeRegionEndpoint {
     clock: u64,
+    seccomp: Option<ComputeRegionSyscall>,
+}
+
+/// Description of an original syscall-entry stop, not execution authority.
+///
+/// The backend retains its original stopped generation and checks the actual
+/// kernel entry again before dispatching the original syscall. Copying this
+/// value, or its local boundary ordinal, cannot preserve that custody. Pointer
+/// arguments describe addresses, not a snapshot or proof of immutable memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeRegionSyscall {
+    boundary: u64,
+    request: crate::native_syscall::NativeSyscallRequest,
+    instruction_pointer: u64,
+    stack_pointer: u64,
+}
+
+impl ComputeRegionSyscall {
+    /// Construct copied facts from a backend-owned, checked seccomp stop.
+    /// This does not itself establish custody or grant execution permission.
+    pub fn from_backend(
+        boundary: u64,
+        request: crate::native_syscall::NativeSyscallRequest,
+        instruction_pointer: u64,
+        stack_pointer: u64,
+    ) -> Self {
+        Self {
+            boundary,
+            request,
+            instruction_pointer,
+            stack_pointer,
+        }
+    }
+
+    /// Backend-local correlation ordinal, never scheduling priority or time.
+    pub fn boundary(self) -> u64 {
+        self.boundary
+    }
+
+    /// Actual audit ABI, untruncated number and six raw arguments.
+    pub fn request(self) -> crate::native_syscall::NativeSyscallRequest {
+        self.request
+    }
+
+    /// Kernel-reported instruction pointer at the original entry.
+    pub fn instruction_pointer(self) -> u64 {
+        self.instruction_pointer
+    }
+
+    /// Kernel-reported stack pointer at the original entry.
+    pub fn stack_pointer(self) -> u64 {
+        self.stack_pointer
+    }
 }
 
 impl ComputeRegionEndpoint {
     /// Construct a report from the backend's authentic stopped counter.
+    /// No original seccomp entry is asserted by this constructor.
     pub fn from_backend(clock: u64) -> Self {
-        Self { clock }
+        Self {
+            clock,
+            seccomp: None,
+        }
+    }
+
+    /// Attach an original seccomp entry whose custody the backend retains
+    /// across this callback and checks again before original syscall dispatch.
+    pub fn from_backend_seccomp(clock: u64, seccomp: ComputeRegionSyscall) -> Self {
+        Self {
+            clock,
+            seccomp: Some(seccomp),
+        }
     }
 
     /// Every counted branch at the endpoint, in `Guest::read_clock` units.
     pub fn clock(self) -> u64 {
         self.clock
+    }
+
+    /// Some only for an authenticated original seccomp entry. Other endpoint
+    /// causes, including signals, instruction traps and lifecycle stops, are
+    /// None and grant no original-syscall classification.
+    pub fn seccomp(self) -> Option<ComputeRegionSyscall> {
+        self.seccomp
     }
 }
 

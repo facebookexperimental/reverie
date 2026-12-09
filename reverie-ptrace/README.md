@@ -130,6 +130,23 @@ reset. `Arrived` receives `Some(ComputeRegionEndpoint)` with the existing
 forced-switch-out counter in retained policy, and `None` in ordinary policy.
 The seed changes neither precise timer alignment nor observable timer delivery.
 
+At an original seccomp stop the endpoint also carries `Some` from `seccomp()`:
+the kernel-reported ABI, raw syscall number, six operands, instruction and stack
+pointers, and a task-local boundary ordinal. Other endpoint causes carry no
+syscall identity. The ptrace backend inhibits execution across this callback,
+retains recovery in the terminal owner, and checks the same generation and a
+fresh `PTRACE_GET_SYSCALL_INFO` reply before original syscall dispatch. Changed
+entries fail with `compute-region-seccomp-entry-changed`; callback abandonment
+fails without permitting the syscall, and terminal cleanup releases custody.
+
+These copied fields grant no execution authority and do not freeze pointed-to
+memory. The interlock covers registered safeptrace execution requests, not raw
+ptrace or register/memory writes. A later rewritten injection needs its own
+request validation. Returning `Guest::inject` keeps its existing Linux behavior;
+this boundary adds no file policy or new syscall semantics. Retained compute and
+an installed execution-boundary observer cannot be combined. Ordinary execution
+adds no new ptrace or counter read; the empty handoff field/lookup is host work.
+
 ## Function guests in tests
 
 `TracerBuilder` launches ordinary subprocesses and works on stable Rust.

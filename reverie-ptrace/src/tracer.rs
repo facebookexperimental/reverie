@@ -527,6 +527,8 @@ pub(crate) static BOUNDED_STEP_WAITS_TIMED_OUT: std::sync::atomic::AtomicU64 =
 pub(crate) struct PtracerWaitOwner {
     pub(crate) execution:
         std::sync::OnceLock<Arc<crate::task::execution_boundary::ExecutionCustody>>,
+    // Terminal ownership retains recovery if an Arrived future is dropped.
+    pub(crate) compute_syscall: std::sync::OnceLock<Arc<crate::task::ComputeSyscallCustody>>,
     generation: StdMutex<Option<TraceeGeneration>>,
     controller: StdMutex<NativeController>,
     waits: StdMutex<Vec<Arc<StdMutex<Option<ManagedWaitDriver>>>>>,

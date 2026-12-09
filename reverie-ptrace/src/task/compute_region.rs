@@ -15,6 +15,8 @@ use super::*;
 
 mod poll_split;
 pub(super) use poll_split::PhysicalPollSplitter;
+mod syscall_boundary;
+pub(crate) use syscall_boundary::ComputeSyscallCustody;
 
 /// A timer signal is not itself an observable event. In particular a staged,
 /// halved or cancelled notification must not ask the Tool for another region.
@@ -184,6 +186,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         if self.compute_region_running || self.in_compute_region_callback {
             return Err(self.input_failure("compute-region-ready-out-of-phase"));
         }
+        if let Some(custody) = self.ptracer_waits.compute_syscall.get() {
+            custody.require_idle()?;
+        }
         if self.attached_by_gdb || self.gdbserver_start_tx.is_some() {
             return Err(self.input_failure("compute-region-debugger-unsupported"));
         }
@@ -222,6 +227,10 @@ impl<L: Tool + 'static> TracedTask<L> {
             // controller's own traps. Their handlers classify them before
             // closing a region at an actual callback or effect.
             Wait::Stopped(_, Event::Signal(_) | Event::RawSignal(_)) => Ok(()),
+            Wait::Stopped(task, Event::Seccomp) => self
+                .compute_region_effect_at(task, true)
+                .await
+                .map_err(Into::into),
             Wait::Stopped(task, _) => self.compute_region_effect(task).await.map_err(Into::into),
             Wait::Exited(..) => Err(self
                 .input_failure("compute-region-terminal-without-stop")
@@ -233,9 +242,18 @@ impl<L: Tool + 'static> TracedTask<L> {
     /// or real effect. `compute_region_running` denotes that logical region,
     /// including its stopped transport and precision-step continuations.
     pub(super) async fn compute_region_effect(&mut self, task: &Stopped) -> Result<(), TraceError> {
+        self.compute_region_effect_at(task, false).await
+    }
+
+    async fn compute_region_effect_at(
+        &mut self,
+        task: &Stopped,
+        seccomp: bool,
+    ) -> Result<(), TraceError> {
         if !self.compute_region_running {
             return Ok(());
         }
+        let mut handoff = None;
         let endpoint = if self.retains_imprecise_compute_polls() {
             // Arrived precedes ordinary stop handling, so a seccomp stop may
             // not have made any ptrace request yet. The fast counter page can
@@ -245,7 +263,17 @@ impl<L: Tool + 'static> TracedTask<L> {
                 self.publish_ordinary_failure("ptrace compute arrival clock", error.into());
                 TraceError::Errno(Errno::ECANCELED)
             })?;
-            Some(reverie::ComputeRegionEndpoint::from_backend(clock))
+            if seccomp {
+                let callback = self.capture_compute_seccomp(task)?;
+                let endpoint = reverie::ComputeRegionEndpoint::from_backend_seccomp(
+                    clock,
+                    callback.description(),
+                );
+                handoff = Some(callback);
+                Some(endpoint)
+            } else {
+                Some(reverie::ComputeRegionEndpoint::from_backend(clock))
+            }
         } else {
             None
         };
@@ -261,7 +289,11 @@ impl<L: Tool + 'static> TracedTask<L> {
             self.publish_ordinary_failure("ptrace compute region arrived", error);
             return Err(Errno::ECANCELED.into());
         }
-        self.ordinary_trace_continuation()
+        self.ordinary_trace_continuation()?;
+        if let Some(callback) = handoff.as_mut() {
+            callback.finish()?;
+        }
+        Ok(())
     }
 
     /// Resume an explicitly classified Tool-invisible stop. A nested timer
@@ -486,3 +518,6 @@ mod progress_tests;
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod partition_tests;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod syscall_boundary_tests;
