@@ -591,6 +591,20 @@ impl MountPath {
                 crate::host_proc::path_only(&format!("self/fd/{}", image.as_raw_fd()), call)?;
             return Ok(Self { _held: None, path });
         }
+        // The task's own descriptor link (`/proc/self/fd/N` and its other
+        // spellings), or a name below one, names the task's descriptor, as
+        // Linux follows the magic link (`proc_fd_link`), never this host
+        // thread's (the supervisor's) descriptor N, which the name spelled
+        // literally would reach: crun walks up from its rootfs with
+        // `mount(NULL, "/proc/self/fd/N", NULL, MS_PRIVATE)` until a mount
+        // point takes it. The object is held, as under a changed root.
+        if let Some(held) = own_descriptor_link_object(state, path)? {
+            let path = crate::host_proc::path_only(&format!("self/fd/{}", held.as_raw_fd()), call)?;
+            return Ok(Self {
+                _held: Some(held),
+                path,
+            });
+        }
         if state.fs_context.root.is_some() {
             let (host_dirfd, below_root) = host_dirfd_and_path(state, libc::AT_FDCWD, path)?;
             let held = open_host_metadata_path(state, host_dirfd, &below_root, false)?;
@@ -614,6 +628,46 @@ impl MountPath {
         };
         Ok(Self { _held: None, path })
     }
+}
+
+/// The object the absolute guest name `path` reaches where it is the task's
+/// own descriptor link or a name below one (`crate::proc_mechanics::parse_fd_link`
+/// of the name as the executor's root spells it,
+/// `procfs_view::executor_spelling`): an `O_PATH` handle on the descriptor's
+/// host file for the link itself, or on what the rest of the name reaches
+/// below it (`host_dirfd_and_path`), checked as any looked-up object is
+/// (`ensure_path_object_allowed`). ENOENT for another task's link, a
+/// descriptor the task does not hold, and a synthetic `/proc` or `fdinfo`
+/// carrier, as `host_dirfd_and_path` answers them. `Ok(None)` for any other
+/// name.
+fn own_descriptor_link_object(
+    state: &LoadedStaticElf,
+    path: &[u8],
+) -> Result<Option<std::fs::File>, i64> {
+    if !path.starts_with(b"/") {
+        return Ok(None);
+    }
+    let Some(spelling) = super::procfs_view::executor_spelling(state, path) else {
+        return Ok(None);
+    };
+    let held = match crate::proc_mechanics::parse_fd_link(&spelling, state.pid, state.tid) {
+        None => return Ok(None),
+        Some(crate::proc_mechanics::FdLinkPath::Exact(guest_fd)) => {
+            if state.proc_files.contains_key(&guest_fd)
+                || state.fdinfo_files.contains_key(&guest_fd)
+            {
+                return Err(negative_errno(libc::ENOENT));
+            }
+            let host = host_fd(state, guest_fd).ok_or_else(|| negative_errno(libc::ENOENT))?;
+            open_host_fd_path(host, libc::O_PATH as u64)?
+        }
+        Some(_) => {
+            let (host_dirfd, below) = host_dirfd_and_path(state, libc::AT_FDCWD, path)?;
+            return open_host_metadata_path(state, host_dirfd, &below, false).map(Some);
+        }
+    };
+    ensure_path_object_allowed(state, &held)?;
+    Ok(Some(held))
 }
 
 /// The NUL-terminated guest string at `address`, `None` for a null pointer.
