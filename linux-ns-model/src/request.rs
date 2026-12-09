@@ -21,6 +21,7 @@ use crate::model::Model;
 use crate::types::FileType;
 use crate::types::MountId;
 use crate::types::NsId;
+use crate::types::SbId;
 use crate::types::TaskKey;
 
 /// `mount(2)` flag: mount read-only. Ignored when a bind is created.
@@ -732,6 +733,12 @@ pub struct Committed {
     /// `pivot_root(2)` moves every task's that were at the old
     /// root).
     pub retargets: Vec<FsRetarget>,
+    /// The superblocks the transition created: a new filesystem's, where
+    /// the kernel reused no existing superblock (a keyed type's,
+    /// `get_tree_keyed`). A created mount whose superblock is not here
+    /// shows an existing one: a bind's or a copy's source, or the keyed
+    /// superblock the kernel reused.
+    pub new_superblocks: Vec<SbId>,
 }
 
 impl Committed {
@@ -748,6 +755,7 @@ impl Committed {
             new_mount_ns: None,
             new_user_ns: None,
             retargets: Vec::new(),
+            new_superblocks: Vec::new(),
         }
     }
 }

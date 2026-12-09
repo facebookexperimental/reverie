@@ -141,6 +141,9 @@ pub(crate) struct Applied {
     pub(crate) retargets: Vec<FsRetarget>,
     /// The namespace whose table the observation shows.
     pub(crate) observed_ns: Option<NsId>,
+    /// The superblocks the transition created (`apply_new_fs`, where the
+    /// kernel reused none).
+    pub(crate) new_superblocks: Vec<crate::types::SbId>,
 }
 
 /// Facts only the performed call resolves, read from the
@@ -299,11 +302,13 @@ fn apply_new_fs(
     ids: &mut dyn IdSource,
     clock: &mut dyn Clock,
 ) -> Applied {
+    let mut new_superblocks = Vec::new();
     let sb = match deferred.reused_sb {
         Some(sb) => sb,
         None => {
             let sb = crate::types::SbId(model.next_sb);
             model.next_sb += 1;
+            new_superblocks.push(sb);
             let dev_minor = ids.next_id(IdKind::DeviceMinor) as u32;
             let fsid = ids.next_id(IdKind::FilesystemId);
             model.superblocks.insert(
@@ -398,6 +403,7 @@ fn apply_new_fs(
     Applied {
         created,
         changed,
+        new_superblocks,
         ..Applied::default()
     }
 }
@@ -483,6 +489,7 @@ pub(crate) fn commit_table(
         new_mount_ns: applied.new_mount_ns,
         new_user_ns: applied.new_user_ns,
         retargets: applied.retargets,
+        new_superblocks: applied.new_superblocks,
     })
 }
 
