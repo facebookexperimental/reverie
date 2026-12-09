@@ -830,12 +830,15 @@ rust_unittest(
     name = "reverie-proc-grammar-corpus-test",
     srcs = ["reverie-proc-grammar/tests/corpus.rs"] + glob(["reverie-proc-grammar/tests/fixtures/**"]),
     autocargo = {"ignore_rule": True},
-    crate = "corpus",
-    crate_root = "reverie-proc-grammar/tests/corpus.rs",
-    env = {
+    compile_env = {
         "CARGO_MANIFEST_DIR": "$(location :proc-grammar-test-fixtures)",
     },
+    crate = "corpus",
+    crate_root = "reverie-proc-grammar/tests/corpus.rs",
     resources = [":proc-grammar-test-fixtures"],
+    run_env = {
+        "CARGO_MANIFEST_DIR": "$(location :proc-grammar-test-fixtures)",
+    },
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         ":reverie-proc-grammar",
@@ -893,12 +896,15 @@ rust_unittest(
     name = "reverie-proc-grammar-purity-test",
     srcs = ["reverie-proc-grammar/tests/purity.rs"],
     autocargo = {"ignore_rule": True},
-    crate = "purity",
-    crate_root = "reverie-proc-grammar/tests/purity.rs",
-    env = {
+    compile_env = {
         "CARGO_MANIFEST_DIR": "$(location :proc-grammar-sources)",
     },
+    crate = "purity",
+    crate_root = "reverie-proc-grammar/tests/purity.rs",
     resources = [":proc-grammar-sources"],
+    run_env = {
+        "CARGO_MANIFEST_DIR": "$(location :proc-grammar-sources)",
+    },
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = ["fbsource//third-party/rust:syn"],
 )
@@ -969,12 +975,15 @@ rust_unittest(
     name = "linux-ns-model-dependency-guard-test",
     srcs = ["linux-ns-model/tests/dependency_guard.rs"],
     autocargo = {"ignore_rule": True},
-    crate = "dependency_guard",
-    crate_root = "linux-ns-model/tests/dependency_guard.rs",
-    env = {
+    compile_env = {
         "CARGO_MANIFEST_DIR": "$(location :linux-ns-model-sources)",
     },
+    crate = "dependency_guard",
+    crate_root = "linux-ns-model/tests/dependency_guard.rs",
     resources = [":linux-ns-model-sources"],
+    run_env = {
+        "CARGO_MANIFEST_DIR": "$(location :linux-ns-model-sources)",
+    },
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [],
 )
@@ -1505,12 +1514,12 @@ rust_unittest(
         "reverie-linuxemu/tests/support/**/*.rs",
     ]),
     autocargo = {"ignore_rule": True},
-    crate = "static_elf",
-    crate_root = "reverie-kvm/tests/static_elf.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_reverie-kvm-broker-test-launcher": "$(location :reverie-kvm-broker-test-launcher)",
         "CARGO_MANIFEST_DIR": "$(location :kvm-signal-abi-fixtures)",
     },
+    crate = "static_elf",
+    crate_root = "reverie-kvm/tests/static_elf.rs",
     # Run by :reverie-kvm-static-elf-test-gated (fb-only/gated_tests).
     labels = run_gated_only(),
     named_deps = {"reverie": ":reverie"},
