@@ -411,6 +411,22 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         None
     }
 
+    /// Native lifecycle facts under this callback's stopped ownership.
+    /// Keep that ownership while binding the facts. The default has no evidence.
+    fn process_lifecycle_snapshot(
+        &self,
+    ) -> crate::ProcessLifecycleEvidence<crate::ProcessLifecycleSnapshot> {
+        crate::ProcessLifecycleEvidence::Unavailable("native-process-provider-unavailable".into())
+    }
+
+    /// Actual replacement-image facts, only at a post-exec callback before
+    /// image instructions. A path or initial stack address is not this proof.
+    fn post_exec_mapping_receipt(
+        &self,
+    ) -> crate::ProcessLifecycleEvidence<crate::PostExecMappingReceipt> {
+        crate::ProcessLifecycleEvidence::Unavailable("post-exec-provider-unavailable".into())
+    }
+
     /// Reads and returns the auxv table for this process.
     fn auxv(&self) -> Auxv {
         Auxv::new(self.pid()).expect("failed to read auxv table")
@@ -1751,6 +1767,18 @@ where
         self.inner.controller_capture_fact()
     }
 
+    fn process_lifecycle_snapshot(
+        &self,
+    ) -> crate::ProcessLifecycleEvidence<crate::ProcessLifecycleSnapshot> {
+        self.inner.process_lifecycle_snapshot()
+    }
+
+    fn post_exec_mapping_receipt(
+        &self,
+    ) -> crate::ProcessLifecycleEvidence<crate::PostExecMappingReceipt> {
+        self.inner.post_exec_mapping_receipt()
+    }
+
     fn ppid(&self) -> Option<Pid> {
         self.inner.ppid()
     }
@@ -2250,6 +2278,18 @@ where
 
     fn controller_capture_fact(&self) -> Option<ControllerCaptureFact> {
         self.inner.controller_capture_fact()
+    }
+
+    fn process_lifecycle_snapshot(
+        &self,
+    ) -> crate::ProcessLifecycleEvidence<crate::ProcessLifecycleSnapshot> {
+        self.inner.process_lifecycle_snapshot()
+    }
+
+    fn post_exec_mapping_receipt(
+        &self,
+    ) -> crate::ProcessLifecycleEvidence<crate::PostExecMappingReceipt> {
+        self.inner.post_exec_mapping_receipt()
     }
 
     fn ppid(&self) -> Option<Pid> {

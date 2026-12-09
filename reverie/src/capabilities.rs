@@ -127,6 +127,13 @@ use serde::Serialize;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BackendCapabilities {
+    /// Supplies opted-in native creation, parent-completion and post-exec
+    /// mapping observations at actual stopped boundaries. A caller still
+    /// needs the individual current, complete receipt. Mapping observations
+    /// do not prove interpreter object equality across filesystem subvolumes.
+    #[serde(default)]
+    pub provides_native_process_lifecycle: bool,
+
     /// The tool runs inside the guest process and shares its descriptor table,
     /// so it can describe a guest descriptor it has not seen opened (an
     /// inherited stdio descriptor, or one passed through a descriptor-passing
@@ -466,6 +473,7 @@ impl BackendCapabilities {
     /// `reverie-ptrace`: every guest thread is a host task stopped and resumed
     /// through ptrace, so the kernel does most of the work.
     pub const PTRACE: Self = Self {
+        provides_native_process_lifecycle: false,
         tool_shares_guest_descriptor_table: false,
         rediscovers_descriptors_after_exec: false,
         loopback_pollers_yield_to_peers: false,
@@ -508,6 +516,7 @@ impl BackendCapabilities {
     /// stop (an injected trap, or the ahead-of-time dispatcher's direct tail
     /// execution), so it does not report sigreturns.
     pub const E9PATCH: Self = Self {
+        provides_native_process_lifecycle: false,
         reports_sigreturns: false,
         // Not qualified for recorded RCB coordinates.
         rcb_clock_contract: None,
@@ -517,6 +526,7 @@ impl BackendCapabilities {
     /// `reverie-liteinst` with its in-guest runtime: the tool runs in the
     /// guest, with no ptrace exit-group teardown behind it.
     pub const LITEINST_IN_GUEST: Self = Self {
+        provides_native_process_lifecycle: false,
         needs_killed_thread_rpc_cancellation: true,
         process_exits_complete_asynchronously: true,
         runs_exit_robust_list: false,
@@ -544,6 +554,7 @@ impl BackendCapabilities {
     /// `reverie-sabre`: the tool runs inside the guest process as a SaBRe
     /// plugin, under a ptrace supervisor that reaps processes.
     pub const SABRE: Self = Self {
+        provides_native_process_lifecycle: false,
         tool_shares_guest_descriptor_table: true,
         rediscovers_descriptors_after_exec: true,
         loopback_pollers_yield_to_peers: true,
@@ -570,6 +581,7 @@ impl BackendCapabilities {
     /// `reverie-dbt`: the guest runs under dynamic binary translation with the
     /// tool in the guest process.
     pub const DBT: Self = Self {
+        provides_native_process_lifecycle: false,
         tool_shares_guest_descriptor_table: true,
         rediscovers_descriptors_after_exec: true,
         needs_killed_thread_rpc_cancellation: true,
@@ -598,6 +610,7 @@ impl BackendCapabilities {
     /// `reverie-kvm`: guest threads run in a virtual machine that the backend
     /// drives, and the backend implements many syscalls itself.
     pub const KVM: Self = Self {
+        provides_native_process_lifecycle: false,
         needs_killed_thread_rpc_cancellation: true,
         runs_exit_robust_list: false,
         // Guest threads run on the backend's vCPUs: no Linux task exits with

@@ -1419,6 +1419,15 @@ pub trait Tool: Send + Sync + Default {
         Ok(())
     }
 
+    /// Opt in to native process-lifecycle observations.
+    ///
+    /// The default allocates no lifecycle ledger and inspects no mappings.
+    /// Opting in requests a mechanism, never changes process semantics, and
+    /// never qualifies an otherwise unavailable provider. Check its evidence.
+    fn observes_process_lifecycle(_cfg: &<Self::GlobalState as GlobalTool>::Config) -> bool {
+        false
+    }
+
     /// Called upon a *successful* execve. In `handle_syscall_event`, after
     /// injecting `execve`, it is not possible to run code after a successful
     /// `execve` because it never returns.

@@ -199,6 +199,7 @@ mod execution_boundary_tests;
 #[cfg(test)]
 mod execution_snapshot_tests;
 mod native_syscall;
+mod process_lifecycle;
 use native_syscall::DeferredNativeCall;
 use native_syscall::NativeCallContext;
 
@@ -5349,6 +5350,9 @@ pub struct TracedTask<L: Tool> {
     /// from the image share it.
     initial_stack_pointer: Option<u64>,
 
+    /// Allocated only for a Tool that requests native lifecycle evidence.
+    process_lifecycle: Option<process_lifecycle::ProcessLifecycle>,
+
     /// Original call still owned by the current syscall callback. Only an
     /// ordinary, unconverted seccomp callback owns a kernel entry to skip;
     /// an injected frame and an already-skipped call are logical operations.
@@ -5761,6 +5765,8 @@ impl<L: Tool> TracedTask<L> {
         L::GlobalState: 'static,
     {
         let process_state = Arc::new(L::new(tid, &cfg));
+        let process_lifecycle = L::observes_process_lifecycle(&cfg)
+            .then(|| process_lifecycle::ProcessLifecycle::root(tid));
         let fatal_session = Arc::new(FatalSession::new(
             &gs_ref,
             tid,
@@ -5906,6 +5912,7 @@ impl<L: Tool> TracedTask<L> {
             #[cfg(target_arch = "aarch64")]
             deferred_restart: None,
             initial_stack_pointer: None,
+            process_lifecycle,
             pending_syscall: None,
             native_callback: None,
             native_entry_pending: None,
@@ -6051,6 +6058,10 @@ impl<L: Tool> TracedTask<L> {
             #[cfg(target_arch = "aarch64")]
             deferred_restart: None,
             initial_stack_pointer: self.initial_stack_pointer,
+            process_lifecycle: self
+                .process_lifecycle
+                .as_ref()
+                .map(|state| state.child(child)),
             pending_syscall: None,
             native_callback: None,
             native_entry_pending: None,
@@ -6222,6 +6233,10 @@ impl<L: Tool> TracedTask<L> {
             #[cfg(target_arch = "aarch64")]
             deferred_restart: None,
             initial_stack_pointer: self.initial_stack_pointer,
+            process_lifecycle: self
+                .process_lifecycle
+                .as_ref()
+                .map(|state| state.child(child)),
             pending_syscall: None,
             native_callback: None,
             native_entry_pending: None,
@@ -10160,7 +10175,13 @@ impl<L: Tool + 'static> TracedTask<L> {
         // gdb is shown the new image only once it is set up, below: the
         // thread does not stop for gdb's interrupt in this callback.
         let parked = self.publish_registers_for_gdb();
+        if let Some(state) = &mut self.process_lifecycle {
+            state.exec(self.tid);
+        }
         let result = self.process_state.clone().handle_post_exec(self).await;
+        if let Some(state) = &mut self.process_lifecycle {
+            state.in_post_exec = false;
+        }
         drop(parked);
         self.ordinary_callback_errno("ptrace post-exec callback", result)
             .await?;
@@ -11508,6 +11529,12 @@ impl<L: Tool + 'static> TracedTask<L> {
                 },
             )
         };
+        if let (Some(creator), Some(newborn)) = (
+            &mut self.process_lifecycle,
+            &mut child_task.process_lifecycle,
+        ) {
+            creator.creation(newborn, &parent);
+        }
         // A process a `clone3` made: its `clone_args` flags, read from guest
         // memory after the kernel read them (`shares_signal_actions`), could
         // have been rewritten by another thread's background call meanwhile.
@@ -11799,6 +11826,11 @@ impl<L: Tool + 'static> TracedTask<L> {
     /// callback (`apply_resume_from_gdb_stop`).
     async fn report_vfork_done_in_place(&mut self, wait: &Wait) -> Result<(), TraceError> {
         if let Wait::Stopped(parent, Event::VforkDone) = wait
+            && let Some(state) = &mut self.process_lifecycle
+        {
+            state.vfork_done(parent);
+        }
+        if let Wait::Stopped(parent, Event::VforkDone) = wait
             && self.gdb_vfork_reported
         {
             self.gdb_vfork_reported = false;
@@ -11829,6 +11861,9 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     async fn handle_vfork_done_event(&mut self, stopped: Stopped) -> Result<Wait, TraceError> {
+        if let Some(state) = &mut self.process_lifecycle {
+            state.vfork_done(&stopped);
+        }
         // Told of the vfork, gdb took its breakpoints out of the address space
         // the parent shared with the child, and puts them back only at this
         // stop, the parent's return from the vfork ("Stop Reply Packets",
@@ -20961,6 +20996,18 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
 
     fn initial_stack_pointer(&self) -> Option<u64> {
         self.initial_stack_pointer
+    }
+
+    fn process_lifecycle_snapshot(
+        &self,
+    ) -> reverie::ProcessLifecycleEvidence<reverie::ProcessLifecycleSnapshot> {
+        self.native_process_snapshot()
+    }
+
+    fn post_exec_mapping_receipt(
+        &self,
+    ) -> reverie::ProcessLifecycleEvidence<reverie::PostExecMappingReceipt> {
+        self.native_exec_mapping_receipt()
     }
 
     fn memory(&self) -> Self::Memory {

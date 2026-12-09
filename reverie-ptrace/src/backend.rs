@@ -49,12 +49,22 @@ use crate::TracerBuilder;
 /// ```
 pub struct PtraceBackend;
 
+impl PtraceBackend {
+    /// Native lifecycle evidence is supplied by this implementation, not by
+    /// inheriting a shared capability constant used by other providers.
+    pub const CAPABILITIES: BackendCapabilities = {
+        let mut capabilities = BackendCapabilities::PTRACE;
+        capabilities.provides_native_process_lifecycle = cfg!(target_arch = "x86_64");
+        capabilities
+    };
+}
+
 #[reverie::backend(?Send)]
 impl Backend for PtraceBackend {
     type Stats = PtraceBackendStatsSnapshot;
 
     fn capabilities() -> BackendCapabilities {
-        BackendCapabilities::PTRACE
+        Self::CAPABILITIES
     }
 
     async fn run<T>(
