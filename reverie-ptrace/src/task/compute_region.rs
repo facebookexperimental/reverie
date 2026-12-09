@@ -13,6 +13,9 @@
 
 use super::*;
 
+mod poll_split;
+pub(super) use poll_split::PhysicalPollSplitter;
+
 /// A timer signal is not itself an observable event. In particular a staged,
 /// halved or cancelled notification must not ask the Tool for another region.
 pub(super) enum TimerDriveOutcome {
@@ -34,6 +37,39 @@ impl TimerDriveOutcome {
 }
 
 impl<L: Tool + 'static> TracedTask<L> {
+    pub(super) fn initialize_physical_poll_splitter(&mut self) -> Result<(), TraceError> {
+        if self.retains_imprecise_compute_polls() && self.compute_poll_splitter.is_none() {
+            self.compute_poll_splitter = PhysicalPollSplitter::from_environment()
+                .map_err(|name| self.input_failure(name))?;
+        }
+        Ok(())
+    }
+
+    /// Select physical notification placement only. The Tool retains its own
+    /// requested horizon; neither that horizon nor the continuous clock is
+    /// stored in, advanced by, or reset by this diagnostic sequence.
+    pub(super) fn physical_poll_distance(
+        &mut self,
+        requested: u64,
+        origin: &'static str,
+    ) -> Result<u64, TraceError> {
+        let Some(splitter) = &mut self.compute_poll_splitter else {
+            return Ok(requested);
+        };
+        let (selected, draw) = splitter
+            .split(requested)
+            .map_err(|name| self.input_failure(name))?;
+        tracing::debug!(
+            guest_tid = self.tid().as_raw(),
+            requested,
+            selected,
+            draw,
+            origin,
+            "retained physical poll split"
+        );
+        Ok(selected)
+    }
+
     pub(super) fn observes_compute_regions(&self) -> bool {
         L::observes_compute_regions(&self.global_state.cfg)
     }
@@ -130,6 +166,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         if clock.checked_add(ticks).is_none() {
             return Err(self.input_failure("compute-region-progress-rearm-overflow"));
         }
+        let ticks = self.physical_poll_distance(ticks, "progress-rearm")?;
         self.timer
             .request_retained_imprecise_poll(ticks)
             .map_err(|error| {
@@ -199,23 +236,25 @@ impl<L: Tool + 'static> TracedTask<L> {
         if !self.compute_region_running {
             return Ok(());
         }
-        if self.retains_imprecise_compute_polls() {
+        let endpoint = if self.retains_imprecise_compute_polls() {
             // Arrived precedes ordinary stop handling, so a seccomp stop may
             // not have made any ptrace request yet. The fast counter page can
             // still lag until the tracee switches out. Establish that boundary
-            // before the Tool reads the full endpoint clock, just as Progress
-            // does; no guest instruction runs between these reads.
-            self.timer.try_read_clock_at(task).map_err(|error| {
+            // before capturing the full endpoint clock, just as Progress does.
+            let clock = self.timer.try_read_clock_at(task).map_err(|error| {
                 self.publish_ordinary_failure("ptrace compute arrival clock", error.into());
                 TraceError::Errno(Errno::ECANCELED)
             })?;
-        }
+            Some(reverie::ComputeRegionEndpoint::from_backend(clock))
+        } else {
+            None
+        };
         self.compute_region_running = false;
         self.in_compute_region_callback = true;
         let result = self
             .process_state
             .clone()
-            .handle_compute_region_arrived(self)
+            .handle_compute_region_arrived(self, endpoint)
             .await;
         self.in_compute_region_callback = false;
         if let Err(error) = result {
@@ -351,9 +390,15 @@ mod tests {
         async fn handle_compute_region_arrived<G: Guest<Self>>(
             &self,
             guest: &mut G,
+            endpoint: Option<reverie::ComputeRegionEndpoint>,
         ) -> Result<(), Error> {
             assert!(guest.thread_state().open, "Arrived without an open region");
             let clock = guest.read_clock()?;
+            if RETAIN_IMPRECISE {
+                assert_eq!(endpoint.expect("retained endpoint").clock(), clock);
+            } else {
+                assert_eq!(endpoint, None, "ordinary policy gained an endpoint read");
+            }
             let state = guest.thread_state_mut();
             state.open = false;
             state.arrived = Some(clock);
@@ -438,3 +483,6 @@ mod tests {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod progress_tests;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod partition_tests;

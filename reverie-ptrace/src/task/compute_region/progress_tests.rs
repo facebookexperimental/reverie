@@ -269,6 +269,7 @@ impl Tool for PollTool {
     async fn handle_compute_region_arrived<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        endpoint: Option<reverie::ComputeRegionEndpoint>,
     ) -> Result<(), Error> {
         // This authentic syscall stop enters Arrived before ordinary stop
         // handling. Check before another read or request can hide a missing
@@ -284,7 +285,14 @@ impl Tool for PollTool {
             Some(switches),
             "arrival counter was not captured after switch-out"
         );
-        let clock = guest.read_clock()?;
+        let clock = endpoint
+            .expect("retained Arrived must carry its endpoint")
+            .clock();
+        assert_eq!(
+            clock,
+            guest.read_clock()?,
+            "Arrived lost the full stopped counter"
+        );
         let state = guest.thread_state_mut();
         state.switches = switches;
         assert!(state.open, "Arrived without its open region");

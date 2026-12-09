@@ -5264,6 +5264,7 @@ pub struct TracedTask<L: Tool> {
     compute_cpu: Option<Result<usize, nix::errno::Errno>>,
     compute_region_running: bool,
     in_compute_region_callback: bool,
+    compute_poll_splitter: Option<compute_region::PhysicalPollSplitter>,
     ordinary_held_stop: Arc<StdMutex<Option<HeldRootStop>>>,
     // Session diagnostics are append-only until every task owner completes.
     // Therefore another task cannot invalidate this private entry index.
@@ -5888,6 +5889,7 @@ impl<L: Tool> TracedTask<L> {
             compute_cpu,
             compute_region_running: false,
             in_compute_region_callback: false,
+            compute_poll_splitter: None,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
@@ -6032,6 +6034,7 @@ impl<L: Tool> TracedTask<L> {
             compute_cpu: self.compute_cpu,
             compute_region_running: false,
             in_compute_region_callback: false,
+            compute_poll_splitter: None,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: self.ordinary_exec.clone(),
@@ -6196,6 +6199,7 @@ impl<L: Tool> TracedTask<L> {
                 .map(|pool| pool.allocate()),
             compute_region_running: false,
             in_compute_region_callback: false,
+            compute_poll_splitter: None,
             ordinary_held_stop: Arc::new(StdMutex::new(None)),
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
@@ -12366,6 +12370,8 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         if self.observes_compute_regions() {
             self.timer.use_retained_compute_transport();
+            self.initialize_physical_poll_splitter()
+                .map_err(anyhow::Error::new)?;
         }
         let child = match start {
             OrdinaryStart::Exec(child) => {
@@ -21297,7 +21303,10 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
             TimerSchedule::RcbsAndInstructions(r, _) => r,
         };
         if self.retains_imprecise_compute_polls() {
-            self.timer.request_retained_imprecise_poll(rcbs)?;
+            let physical = self
+                .physical_poll_distance(rcbs, "guest-set-timer")
+                .map_err(anyhow::Error::new)?;
+            self.timer.request_retained_imprecise_poll(physical)?;
         } else {
             self.timer
                 .request_event(TimerEventRequest::Imprecise(rcbs))?;

@@ -93,6 +93,28 @@ impl ComputeRegionProgress {
     }
 }
 
+/// The full continuous counter at an observable stopped endpoint.
+///
+/// The backend captures this after its counter switch-out requirement and
+/// before invoking Arrived. Constructing a report does not establish stopped
+/// custody; the backend retains that custody across the callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeRegionEndpoint {
+    clock: u64,
+}
+
+impl ComputeRegionEndpoint {
+    /// Construct a report from the backend's authentic stopped counter.
+    pub fn from_backend(clock: u64) -> Self {
+        Self { clock }
+    }
+
+    /// Every counted branch at the endpoint, in `Guest::read_clock` units.
+    pub fn clock(self) -> u64 {
+        self.clock
+    }
+}
+
 /// Resume the same compute region with another physical polling backstop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1050,6 +1072,10 @@ pub trait Tool: Send + Sync + Default {
     /// The backend does not round the count, invent an instruction location at
     /// the requested minimum, or establish isolation from another task.
     /// An error fails the run and does not become a guest syscall errno.
+    /// Ptrace's optional `REVERIE_RETAINED_POLL_SEED` diagnostic splits a new
+    /// retained poll into shorter physical requests. In that diagnostic,
+    /// `minimum()` names the selected physical lower bound; the Tool must
+    /// retain its own requested horizon independently of these reports.
     async fn handle_compute_region_progress<T: Guest<Self>>(
         &self,
         _guest: &mut T,
@@ -1126,9 +1152,16 @@ pub trait Tool: Send + Sync + Default {
     /// This callback must not inject syscalls or perform guest execution.
     /// It may wait while other released tasks reach their own stops. An error
     /// fails the run. A task that dies without a stop instead fails the run.
+    ///
+    /// Ptrace supplies `Some(endpoint)` in `RetainedImprecisePolls` policy,
+    /// carrying the full counter it already captured after forcing the task
+    /// off the CPU. Tools requiring that endpoint must consume this value,
+    /// rather than rely on another read's side effects. Ordinary/precise
+    /// policy supplies `None` and performs no extra counter read here.
     async fn handle_compute_region_arrived<T: Guest<Self>>(
         &self,
         _guest: &mut T,
+        _endpoint: Option<ComputeRegionEndpoint>,
     ) -> Result<(), Error> {
         Ok(())
     }

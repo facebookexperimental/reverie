@@ -104,6 +104,32 @@ emitted only when endpoint offsets, identities and periods are consistent.
 Endpoint agreement does not prove agreement at every intermediate instant.
 This layout still adds sample/read work, so it too is an instrumented diagnostic.
 
+## Retained compute diagnostics
+
+For a Tool using `ComputeRegionTimerPolicy::RetainedImprecisePolls`,
+`REVERIE_RETAINED_POLL_SEED=<decimal u64>` enables a diagnostic that splits
+new retained polling requests into shorter physical requests. An absent
+variable preserves request distances; zero is an enabled seed. Invalid values
+fail with `compute-region-retained-poll-seed-invalid` before compute starts.
+Ordinary and precise-policy execution do not read this variable.
+
+The sequence is private to each task, with no PID, wall time or global RNG
+input. New tasks start independent sequences; exec in the same task preserves
+its sequence and draw ordinal. One draw occurs per new retained request,
+including Progress rearm, never on the timer's internal spurious rearm. DEBUG
+rows named `retained physical poll split` record `guest_tid`, `requested`,
+`selected`, `draw` and `origin`; the host TID is diagnostic output only.
+The existing timer notification rows record the actual counter and physical
+minimum. A selected distance does not prove that a late PMU notification
+actually interrupted at a different point: controls must inspect real polls.
+
+The Tool must retain its requested horizon independently of physical reports.
+`ComputeRegionProgress::minimum()` names the selected physical minimum, and
+`clock()` always carries the full observed counter. No count is rounded or
+reset. `Arrived` receives `Some(ComputeRegionEndpoint)` with the existing
+forced-switch-out counter in retained policy, and `None` in ordinary policy.
+The seed changes neither precise timer alignment nor observable timer delivery.
+
 ## Function guests in tests
 
 `TracerBuilder` launches ordinary subprocesses and works on stable Rust.
