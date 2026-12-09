@@ -664,7 +664,12 @@ impl Container {
 
     pub(super) fn validate_pinned_clone(&self) -> Result<(), Errno> {
         let shared = libc::CLONE_VM | libc::CLONE_FILES | libc::CLONE_VFORK | libc::CLONE_THREAD;
-        if self.namespace.bits() & shared != 0 && self.mounts.iter().any(Mount::has_pinned_source) {
+        if self.namespace.bits() & shared != 0
+            && self
+                .mounts
+                .iter()
+                .any(|mount| mount.has_pinned_source() || mount.has_fresh_tmpfs_receipt())
+        {
             return Err(Errno::EINVAL);
         }
         Ok(())

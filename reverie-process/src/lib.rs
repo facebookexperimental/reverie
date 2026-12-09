@@ -22,6 +22,7 @@ mod env;
 mod error;
 mod exit_status;
 mod fd;
+mod fresh_tmpfs;
 mod id_map;
 #[doc(hidden)]
 pub mod launch_window;
@@ -71,6 +72,8 @@ pub use error::Context;
 pub use error::Error;
 pub use error::MountFailure;
 pub use exit_status::ExitStatus;
+pub use fresh_tmpfs::FreshTmpfsInstallation;
+pub use fresh_tmpfs::FreshTmpfsRoot;
 pub use mount::Bind;
 pub use mount::Mount;
 pub use mount::MountFlags;

@@ -28,6 +28,7 @@ use super::fd::Fd;
 use super::fd::FileType;
 use super::fd::create_dir_all;
 use super::fd::touch_path;
+use super::fresh_tmpfs::FreshTmpfsInstallation;
 use super::pinned_mount::PinnedMountSource;
 use super::pinned_mount::descriptor_path;
 
@@ -52,6 +53,7 @@ pub struct Mount {
     allow_readonly_fallback: bool,
     optional: bool,
     pinned_source: Option<PinnedMountSource>,
+    fresh_tmpfs: Option<FreshTmpfsInstallation>,
     /// A path, fstype or data string that could not be represented as a C
     /// string, recorded at BUILD time and reported at [`Mount::mount`] time.
     ///
@@ -106,6 +108,38 @@ fn checked_cstring<S: AsRef<OsStr>>(s: S) -> (CString, bool) {
 }
 
 impl Mount {
+    /// Whether this operation actually creates a fresh tmpfs, rather than a
+    /// bind, remount or propagation change. This is eligibility, not authority.
+    pub fn supports_fresh_tmpfs_receipt(&self) -> bool {
+        let forbidden = MountFlags::MS_BIND
+            | MountFlags::MS_REMOUNT
+            | MountFlags::MS_MOVE
+            | MountFlags::MS_SHARED
+            | MountFlags::MS_PRIVATE
+            | MountFlags::MS_SLAVE
+            | MountFlags::MS_UNBINDABLE
+            | MountFlags::MS_REC;
+        self.fstype.as_deref() == Some(c"tmpfs")
+            && !self.optional
+            && self.pinned_source.is_none()
+            && !self.flags.intersects(forbidden)
+    }
+
+    /// Arm one receipt before fork; actual authority is created only by the
+    /// successful mount syscall. A later incompatible builder change refuses.
+    pub fn retain_fresh_tmpfs(mut self) -> Result<(Self, FreshTmpfsInstallation), Errno> {
+        if self.fresh_tmpfs.is_some() || !self.supports_fresh_tmpfs_receipt() {
+            return Err(Errno::EINVAL);
+        }
+        let receipt = FreshTmpfsInstallation::new();
+        self.fresh_tmpfs = Some(receipt.clone());
+        Ok((self, receipt))
+    }
+
+    pub(super) fn has_fresh_tmpfs_receipt(&self) -> bool {
+        self.fresh_tmpfs.is_some()
+    }
+
     /// Creates a new mount at the path `target`.
     pub fn new<S: AsRef<OsStr>>(target: S) -> Self {
         let (t, ok) = checked_cstring(target);
@@ -120,6 +154,7 @@ impl Mount {
             allow_readonly_fallback: false,
             optional: false,
             pinned_source: None,
+            fresh_tmpfs: None,
             failure_name: None,
         }
         .refreshed_failure_name()
@@ -679,6 +714,9 @@ impl Mount {
         if self.unrepresentable {
             return Err(Errno::EINVAL);
         }
+        if self.fresh_tmpfs.is_some() && !self.supports_fresh_tmpfs_receipt() {
+            return Err(Errno::EINVAL);
+        }
         if let Some(source) = &self.pinned_source {
             return self.mount_pinned(source);
         }
@@ -733,7 +771,17 @@ impl Mount {
             }
         }
 
-        match self.mount_with_flags(self.flags) {
+        if let Some(receipt) = &self.fresh_tmpfs {
+            receipt.begin_install()?;
+        }
+        let mount_result = self.mount_with_flags(self.flags);
+        if let Some(receipt) = &self.fresh_tmpfs {
+            match &mount_result {
+                Ok(()) => receipt.capture(self.target.as_c_str())?,
+                Err(_) => receipt.mount_failed(),
+            }
+        }
+        match mount_result {
             Err(Errno::ENOENT) if self.optional && self.flags.contains(MountFlags::MS_BIND) => {
                 // Only a vanished source may skip: with the source still
                 // present, the ENOENT names something else (a missing
@@ -861,6 +909,7 @@ impl From<Bind> for Mount {
             allow_readonly_fallback: false,
             optional: false,
             pinned_source: None,
+            fresh_tmpfs: None,
             // A Bind built from a path that was not representable as a C string
             // holds an EMPTY CString (see `checked_cstring`). Empty source or
             // target is never a valid bind mount, so it carries the refusal
