@@ -2852,29 +2852,44 @@ pub(super) fn readlink_at_impl(
 
     // Any procfs link, `/proc/self` and the guest's own descriptor, image,
     // working-directory and root links included, is the supervisor's, not
-    // the guest's: open_metadata_path refuses it with EACCES. The Tool
-    // decides the guest's links (Detcore renders `/proc/self` itself).
-    let opened_file;
-    let link_fd = if path.is_empty() {
-        if guest_dirfd == libc::AT_FDCWD {
-            return negative_errno(libc::ENOENT);
-        }
-        let Some(host_fd) = host_fd(state, guest_dirfd) else {
-            return negative_errno(libc::EBADF);
-        };
-        host_fd
+    // the guest's: the procfs backstop refuses it with EACCES. The Tool
+    // decides the guest's links (Detcore renders `/proc/self` itself). An
+    // object that is no link is EINVAL whatever file system holds it, as
+    // Linux's readlink answers it before reading anything (`vfs_readlink`),
+    // so a procfs directory or file, the root of a procfs the guest mounted
+    // included (crun's check of its container's `proc` after mounting it),
+    // gets that EINVAL: the answer reveals the object's type and nothing of
+    // its content, and the lookup that found it already told that it exists.
+    let opened_file = if path.is_empty() {
+        None
     } else {
-        opened_file = match open_metadata_path(state, guest_dirfd, &path, true) {
-            Ok(file) => file,
+        match open_metadata_path_unchecked(state, guest_dirfd, &path, true) {
+            Ok(file) => Some(file),
             Err(error) => return error,
-        };
-        opened_file.as_raw_fd()
+        }
+    };
+    let link_fd = match opened_file.as_ref() {
+        Some(file) => file.as_raw_fd(),
+        None => {
+            if guest_dirfd == libc::AT_FDCWD {
+                return negative_errno(libc::ENOENT);
+            }
+            let Some(host_fd) = host_fd(state, guest_dirfd) else {
+                return negative_errno(libc::EBADF);
+            };
+            host_fd
+        }
     };
     match fd_mode(link_fd) {
         Ok(mode) if mode & libc::S_IFMT == libc::S_IFLNK => {}
         Ok(_) if path.is_empty() => return negative_errno(libc::ENOENT),
         Ok(_) => return negative_errno(libc::EINVAL),
         Err(error) => return error,
+    }
+    if let Some(file) = opened_file.as_ref()
+        && let Err(error) = ensure_path_object_allowed(state, file)
+    {
+        return error;
     }
     let empty_path = b"\0";
     let mut bytes = vec![0; capacity];

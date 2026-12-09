@@ -3362,6 +3362,44 @@ mod tests {
         assert_eq!(executor.take_unsupported_refusal(), None);
     }
 
+    /// readlink of a procfs object that is no link answers EINVAL, as Linux
+    /// answers any such object before reading anything (`vfs_readlink`): the
+    /// root of a procfs, as crun checks the `proc` of its container after
+    /// mounting a new instance there. A procfs link (`/proc/self`), which
+    /// would name the supervisor's own objects, keeps the typed procfs
+    /// refusal at EACCES.
+    #[test]
+    fn readlink_of_a_procfs_object_that_is_no_link_is_einval() {
+        let root = TestDir::new();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        write_c_string(&mut memory, 0x200, "/proc");
+        write_c_string(&mut memory, 0x300, "/proc/self");
+        let readlink = |path: u64| {
+            SyscallRequest::new(
+                libc::SYS_readlinkat as u64,
+                [libc::AT_FDCWD as u64, path, 0x1000, 256, 0, 0],
+            )
+        };
+        assert_eq!(
+            executor.execute(&readlink(0x200), &memory),
+            negative_errno(libc::EINVAL)
+        );
+        assert_eq!(executor.take_unsupported_refusal(), None);
+        assert_eq!(
+            executor.execute(&readlink(0x300), &memory),
+            negative_errno(libc::EACCES)
+        );
+        let refusal = executor
+            .take_unsupported_refusal()
+            .expect("a typed refusal");
+        assert_eq!(refusal.operation, reverie::UnsupportedOperation::Procfs);
+        assert_eq!(
+            refusal.object.expect("the link").mode & libc::S_IFMT,
+            libc::S_IFLNK
+        );
+    }
+
     /// An open that goes on through a procfs link this provider does not
     /// follow (`/proc/self/cwd/...`, a magic link whose target there is the
     /// supervisor's own working directory) answers ELOOP with the typed
