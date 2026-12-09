@@ -228,10 +228,10 @@ rust_unittest(
         "support/basics_rust_guest.rs",
         "tool_fixtures/basics.rs",
     ],
-    crate_root = "basics.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_basics_rust_command_guest": "$(location :basics-rust-command-guest)",
     },
+    crate_root = "basics.rs",
     features = ["nightly"],
     resources = [":basics-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
@@ -260,10 +260,10 @@ rust_unittest(
         "support/exit_rust_guest.rs",
         "tool_fixtures/exit.rs",
     ],
-    crate_root = "exit.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_exit_rust_command_guest": "$(location :exit-rust-command-guest)",
     },
+    crate_root = "exit.rs",
     resources = [":exit-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -292,10 +292,10 @@ rust_unittest(
         "support/stat_rust_guest.rs",
         "tool_fixtures/stat.rs",
     ],
-    crate_root = "stat.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_stat_rust_command_guest": "$(location :stat-rust-command-guest)",
     },
+    crate_root = "stat.rs",
     resources = [":stat-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -321,10 +321,10 @@ rust_unittest(
         "tool_fixtures/vdso.rs",
         "vdso.rs",
     ],
-    crate_root = "vdso.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_vdso_rust_command_guest": "$(location :vdso-rust-command-guest)",
     },
+    crate_root = "vdso.rs",
     resources = [":vdso-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -350,10 +350,10 @@ rust_unittest(
         "tool_fixtures/inject_then_tail.rs",
         "tool_fixtures/inject_then_tail_constants.rs",
     ],
-    crate_root = "inject_then_tail.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_inject_then_tail_rust_command_guest": "$(location :inject-then-tail-rust-command-guest)",
     },
+    crate_root = "inject_then_tail.rs",
     resources = [":inject-then-tail-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -378,10 +378,10 @@ rust_unittest(
         "tool_fixtures/thread_start_tail.rs",
         "tool_fixtures/thread_start_tail_witness.rs",
     ],
-    crate_root = "thread_start.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_thread_start_rust_command_guest": "$(location :thread-start-rust-command-guest)",
     },
+    crate_root = "thread_start.rs",
     resources = [":thread-start-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -422,10 +422,10 @@ rust_unittest(
         "tool_fixtures/at_random.rs",
         "tool_fixtures/at_random_constants.rs",
     ],
-    crate_root = "at_random.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_at_random_rust_command_guest": "$(location :at-random-rust-command-guest)",
     },
+    crate_root = "at_random.rs",
     resources = [":at-random-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -447,10 +447,10 @@ rust_unittest(
         "support/stack_rust_guest.rs",
         "tool_fixtures/stack.rs",
     ],
-    crate_root = "stack.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_stack_rust_command_guest": "$(location :stack-rust-command-guest)",
     },
+    crate_root = "stack.rs",
     resources = [":stack-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
@@ -474,10 +474,10 @@ rust_unittest(
         "suppression.rs",
         "tool_fixtures/suppression.rs",
     ],
-    crate_root = "suppression.rs",
-    env = {
+    compile_env = {
         "CARGO_BIN_EXE_suppression_rust_command_guest": "$(location :suppression-rust-command-guest)",
     },
+    crate_root = "suppression.rs",
     resources = [":suppression-rust-command-guest"],
     # The compile-time path above is where rustc ran (possibly a remote
     # worker); the test reads this one first (reverie-test-support guest_binary!).
