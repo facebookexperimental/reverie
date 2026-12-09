@@ -570,18 +570,17 @@ pub(super) fn synthetic_proc_content(state: &LoadedStaticElf, path: &[u8]) -> Op
 }
 
 /// `path` normalized as a synthetic `/proc` spelling of this task's own
-/// (`crate::proc_mechanics::normalize_self_path`), while the task's root is
-/// the executor's: under a root `chroot` changed, `/proc` is the new root's
-/// `/proc`, where this executor mounts no procfs, so it is looked up there
-/// as any name is (`path_in_root`).
+/// (`crate::proc_mechanics::normalize_self_path`), as the executor's root
+/// spells it: under a root `chroot` changed, the name's spelling through the
+/// mount of the run's procfs its lookup in that root enters
+/// (`procfs_view::executor_spelling`); a name that enters none is looked up
+/// in the root as any name is (`path_in_root`).
 pub(super) fn normalize_synthetic_proc_path(
     state: &LoadedStaticElf,
     path: &[u8],
 ) -> Option<Vec<u8>> {
-    if state.fs_context.root.is_some() {
-        return None;
-    }
-    crate::proc_mechanics::normalize_self_path(path, state.pid)
+    let spelling = super::procfs_view::executor_spelling(state, path)?;
+    crate::proc_mechanics::normalize_self_path(&spelling, state.pid)
 }
 
 /// Extension content for an already-normalized synthetic path.

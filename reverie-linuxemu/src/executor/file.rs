@@ -139,11 +139,8 @@ pub(super) fn truncate(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u6
         Err(error) => return read_c_string_errno(error),
     };
     let held_file;
-    let fd_path = if state.fs_context.root.is_none() {
-        crate::proc_mechanics::parse_fd_path(&path, state.pid)
-    } else {
-        None
-    };
+    let fd_path = super::procfs_view::executor_spelling(state, &path)
+        .and_then(|spelling| crate::proc_mechanics::parse_fd_path(&spelling, state.pid));
     let target_fd = if let Some(guest_fd) = fd_path {
         if state.proc_files.contains_key(&guest_fd) {
             return negative_errno(libc::EACCES);
@@ -425,16 +422,20 @@ fn open_file(
         );
     }
     let guest_cloexec = close_on_exec;
-    // Under a changed root `/proc` is the new root's, where this executor
-    // mounts no procfs (`normalize_synthetic_proc_path`).
-    let executor_root = state.fs_context.root.is_none();
-    if executor_root
+    // A task's own descriptor and executable links, by the executor root's
+    // spelling of the name: under a changed root, its spelling through the
+    // mount of the run's procfs it enters there, if it enters one
+    // (`procfs_view::executor_spelling`).
+    let executor_spelling = super::procfs_view::executor_spelling(state, path);
+    if let Some(spelling) = executor_spelling.as_deref()
         && let Some(crate::proc_mechanics::FdLinkPath::Exact(guest_fd)) =
-            crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid)
+            crate::proc_mechanics::parse_fd_link(spelling, state.pid, state.tid)
     {
         return open_guest_fd_path(state, guest_fd, flags, guest_cloexec);
     }
-    if executor_root && let Some(opened) = open_own_exe_link(state, path, flags, guest_cloexec) {
+    if let Some(spelling) = executor_spelling.as_deref()
+        && let Some(opened) = open_own_exe_link(state, spelling, flags, guest_cloexec)
+    {
         return opened;
     }
     let guest_path = path;
@@ -531,7 +532,9 @@ fn open_file(
             }
             let host_fd = open_with_flags(host_flags);
             if host_fd < 0 {
-                return io_error(std::io::Error::last_os_error());
+                let error = std::io::Error::last_os_error();
+                let nofollow = host_flags & libc::O_NOFOLLOW as u64 != 0;
+                return lookup_error(state, host_dirfd, &path, !nofollow, error);
             }
             (host_fd, !target_existed)
         }
@@ -539,20 +542,20 @@ fn open_file(
         let host_fd = open_with_flags(host_flags);
         if host_fd < 0 {
             let error = std::io::Error::last_os_error();
+            let nofollow = host_flags & libc::O_NOFOLLOW as u64 != 0;
             // The kernel refuses some opens for the directory it found (a
             // write mode or O_TRUNC: EISDIR; O_DIRECT: EINVAL) before the
             // object check below could. Where that directory is the reserved
             // one, the open fails as every other route to it does. One O_PATH
             // probe, on this failure path only, follows the final link
             // exactly as the open did.
-            let nofollow = host_flags & libc::O_NOFOLLOW as u64 != 0;
             if !path_only
                 && !admits_tool_directory
                 && reaches_tool_directory(state, host_dirfd, &path, nofollow)
             {
                 return PathObject::ToolDirectory.refusal();
             }
-            return io_error(error);
+            return lookup_error(state, host_dirfd, &path, !nofollow, error);
         }
         (
             host_fd,
@@ -869,6 +872,48 @@ fn fd_refused_object(fd: RawFd) -> Result<reverie::RefusedObject, i64> {
         status.stx_attributes_mask & mount_root_bit != 0
             && status.stx_attributes & mount_root_bit != 0,
     ))
+}
+
+/// The answer to a lookup of `path` from `host_dirfd` that failed with ELOOP
+/// where a procfs magic link stopped it, which this provider does not follow
+/// (`RESOLVE_NO_MAGICLINKS`; `procfs_view::unfollowed_procfs_link`): that
+/// ELOOP with the typed procfs refusal naming the link
+/// (`refuse_unfollowed_procfs_link`), so that a tool does not hand the guest
+/// a bare ELOOP where Linux follows the link. `None` where none stopped it,
+/// and the ELOOP is Linux's.
+fn procfs_link_refusal(
+    state: &LoadedStaticElf,
+    host_dirfd: RawFd,
+    path: &CStr,
+    follows_final: bool,
+) -> Option<i64> {
+    let resolve = RESOLVE_NO_MAGICLINKS | root_resolve(state, host_dirfd);
+    let link =
+        super::procfs_view::unfollowed_procfs_link(host_dirfd, path, resolve, follows_final)?;
+    Some(match fd_refused_object(link.as_raw_fd()) {
+        Ok(object) => refuse_unfollowed_procfs_link(object),
+        Err(error) => error,
+    })
+}
+
+/// The error of an open of `path` from `host_dirfd` that failed, as an
+/// executor answer: a procfs magic link's ELOOP as its typed refusal
+/// ([`procfs_link_refusal`]), any other as the host's errno. Only the open
+/// family answers so; the metadata lookups (`open_metadata_path`, which an
+/// exec's own lookups share) keep the host's ELOOP, a documented limit.
+fn lookup_error(
+    state: &LoadedStaticElf,
+    host_dirfd: RawFd,
+    path: &CStr,
+    follows_final: bool,
+    error: std::io::Error,
+) -> i64 {
+    if error.raw_os_error() == Some(libc::ELOOP)
+        && let Some(refused) = procfs_link_refusal(state, host_dirfd, path, follows_final)
+    {
+        return refused;
+    }
+    io_error(error)
 }
 
 /// Whether the object `fd` is open on, of file system type `filesystem`, is
@@ -2427,9 +2472,18 @@ pub(super) fn host_dirfd_and_path(
     guest_dirfd: libc::c_int,
     path: &[u8],
 ) -> Result<(RawFd, CString), i64> {
+    // A task's descriptor link, or a name below one, by the executor root's
+    // spelling of the name: under a changed root, its spelling through the
+    // mount of the run's procfs it enters there, if it enters one
+    // (`procfs_view::executor_spelling`).
+    if path.starts_with(b"/")
+        && let Some(spelling) = super::procfs_view::executor_spelling(state, path)
+        && let Some(below) = below_own_descriptor_link(state, &spelling)?
+    {
+        return Ok(below);
+    }
     // Under a changed root an absolute name, and a relative name whose base
-    // is the root or below it, is looked up from the root (`path_in_root`);
-    // `/proc` there is the new root's, so no spelling below it is special.
+    // is the root or below it, is looked up from the root (`path_in_root`).
     if state.fs_context.root.is_some() {
         let base = if path.starts_with(b"/") || guest_dirfd == libc::AT_FDCWD {
             state.fs_context.cwd_fd.as_raw_fd()
@@ -2440,40 +2494,6 @@ pub(super) fn host_dirfd_and_path(
             return Ok(resolved);
         }
     } else if path.starts_with(b"/") {
-        // A guest spelling below an fd link must never reach the host
-        // filesystem literally: there it would name the supervisor
-        // process's own descriptors. Resolve it below the guest
-        // descriptor's mapped host descriptor instead, exactly as the
-        // kernel resolves the magic link and continues below the file it
-        // names; another task's spelling, an unknown descriptor, and
-        // synthetic proc/fdinfo carriers fail closed with ENOENT.
-        match crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid) {
-            Some(crate::proc_mechanics::FdLinkPath::Below { fd, rest }) => {
-                if state.proc_files.contains_key(&fd) || state.fdinfo_files.contains_key(&fd) {
-                    // Synthetic carriers are regular-file descriptions:
-                    // below one is ENOTDIR, as below any regular file.
-                    return Err(negative_errno(libc::ENOTDIR));
-                }
-                let Some(host_fd) = host_fd(state, fd) else {
-                    return Err(negative_errno(libc::ENOENT));
-                };
-                let rest = if rest.is_empty() { &b"."[..] } else { rest };
-                return CString::new(rest)
-                    .map(|rest| (host_fd, rest))
-                    .map_err(|_| negative_errno(libc::EINVAL));
-            }
-            Some(crate::proc_mechanics::FdLinkPath::OtherTask) => {
-                return Err(negative_errno(libc::ENOENT));
-            }
-            Some(crate::proc_mechanics::FdLinkPath::Exact(_)) => {
-                // Exact links are reopened by the callers that handle
-                // them; reaching here means a path family without that
-                // handling. Fail closed rather than forward the literal
-                // spelling to the host.
-                return Err(negative_errno(libc::ENOENT));
-            }
-            None => {}
-        }
         return CString::new(path)
             .map(|path| (libc::AT_FDCWD, path))
             .map_err(|_| negative_errno(libc::EINVAL));
@@ -2489,6 +2509,43 @@ pub(super) fn host_dirfd_and_path(
     CString::new(path)
         .map(|path| (host_fd, path))
         .map_err(|_| negative_errno(libc::EINVAL))
+}
+
+/// Where the lookup of `spelling`, an absolute name as the executor's root
+/// spells it, starts when the name is below one of the task's descriptor
+/// links: a guest spelling below an fd link must never reach the host
+/// filesystem literally, where it would name the supervisor process's own
+/// descriptors. It is resolved below the guest descriptor's mapped host
+/// descriptor instead, exactly as the kernel resolves the magic link and
+/// continues below the file it names. Another task's spelling, an unknown
+/// descriptor, and synthetic proc/fdinfo carriers fail closed with ENOENT;
+/// an exact link, which the callers that handle it reopen, fails closed here
+/// rather than reach the host. `Ok(None)` for a name that is no such link.
+fn below_own_descriptor_link(
+    state: &LoadedStaticElf,
+    spelling: &[u8],
+) -> Result<Option<(RawFd, CString)>, i64> {
+    match crate::proc_mechanics::parse_fd_link(spelling, state.pid, state.tid) {
+        Some(crate::proc_mechanics::FdLinkPath::Below { fd, rest }) => {
+            if state.proc_files.contains_key(&fd) || state.fdinfo_files.contains_key(&fd) {
+                // Synthetic carriers are regular-file descriptions: below one
+                // is ENOTDIR, as below any regular file.
+                return Err(negative_errno(libc::ENOTDIR));
+            }
+            let Some(host_fd) = host_fd(state, fd) else {
+                return Err(negative_errno(libc::ENOENT));
+            };
+            let rest = if rest.is_empty() { &b"."[..] } else { rest };
+            CString::new(rest)
+                .map(|rest| Some((host_fd, rest)))
+                .map_err(|_| negative_errno(libc::EINVAL))
+        }
+        Some(
+            crate::proc_mechanics::FdLinkPath::OtherTask
+            | crate::proc_mechanics::FdLinkPath::Exact(_),
+        ) => Err(negative_errno(libc::ENOENT)),
+        None => Ok(None),
+    }
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review descriptor object-identity cleanup.
