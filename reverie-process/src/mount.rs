@@ -666,7 +666,19 @@ impl Mount {
     /// any failure. This is the one place mount errors get their
     /// name, so every container-setup mount refusal carries it.
     pub(super) fn mount(&mut self) -> Result<(), Error> {
-        self.mount_impl().map_err(|errno| match &self.failure_name {
+        self.mount_impl().map_err(|errno| self.failure(errno))
+    }
+
+    /// Performs the mount, as [`Mount::mount`] does, with the bare errno of
+    /// a failure: for a process that reports it to another, which names it
+    /// with [`Mount::failure`].
+    pub(super) fn mount_errno(&mut self) -> Result<(), Errno> {
+        self.mount_impl()
+    }
+
+    /// The error naming this mount's target and fstype, for `errno`.
+    pub(super) fn failure(&self, errno: Errno) -> Error {
+        match &self.failure_name {
             // The normal path: the builder built the name before the
             // clone, so reporting it here only clones the `Arc`.
             Some(name) => Error::mount_named(errno, Arc::clone(name)),
@@ -678,7 +690,24 @@ impl Mount {
                 self.target.as_bytes(),
                 self.fstype.as_ref().map(|fstype| fstype.as_bytes()),
             ),
-        })
+        }
+    }
+
+    /// Whether this mount makes a new `proc` instance, which shows the PID
+    /// namespace of the process that makes it: a mount of type `proc` that
+    /// is not a bind, move, remount or propagation change.
+    pub(super) fn makes_proc_instance(&self) -> bool {
+        let other_operations = MountFlags::MS_REMOUNT
+            | MountFlags::MS_BIND
+            | MountFlags::MS_MOVE
+            | MountFlags::MS_SHARED
+            | MountFlags::MS_PRIVATE
+            | MountFlags::MS_SLAVE
+            | MountFlags::MS_UNBINDABLE;
+        self.fstype
+            .as_ref()
+            .is_some_and(|fstype| fstype.as_bytes() == b"proc")
+            && !self.flags.intersects(other_operations)
     }
 
     fn mount_impl(&mut self) -> Result<(), Errno> {

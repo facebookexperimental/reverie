@@ -68,7 +68,6 @@ pub use container::StartupError;
 pub use container::StartupOwnedFailure;
 pub use container::StartupRunError;
 pub use container::lock_mounts_of_current_process;
-pub use container::own_network_namespace_anew;
 pub use error::Context;
 pub use error::Error;
 pub use error::MountFailure;
@@ -1124,12 +1123,18 @@ mod tests {
         );
     }
 
-    /// `lock_mounts` makes a network namespace the container made anew in the
-    /// nested user namespace, which then owns it, with its loopback up: a
-    /// `sysfs` of it may be mounted there, which Linux refuses (EPERM) in a
-    /// network namespace the nested user namespace does not own.
+    /// `lock_mounts` makes the container's PID, IPC, network and UTS
+    /// namespaces in the nested user namespace, which then owns them, and
+    /// runs the function as PID 1 of that PID namespace. The container's
+    /// `/proc`, made before the lock by a process in that namespace, shows
+    /// it and is locked (EINVAL), and so is its `/sys`, read-only for its
+    /// mount; the process may `setns` into its own namespaces, mount a new
+    /// `proc`, `mqueue` or writable `sysfs` of them (as crun does), which
+    /// Linux refuses (EPERM) in namespaces a user namespace above it owns;
+    /// its first child gets PID 2; its loopback is up, and `/sys` is a sysfs
+    /// of its network namespace.
     #[test]
-    fn lock_mounts_makes_the_network_namespace_anew() {
+    fn lock_mounts_gives_the_nested_user_namespace_its_namespaces() {
         if crate::test_runs_in_own_process() {
             return;
         }
@@ -1137,41 +1142,172 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let target = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        let errno_of = |result: libc::c_int| {
+            if result == 0 {
+                0
+            } else {
+                Errno::last().into_raw()
+            }
+        };
         let outcome = Container::new()
-            .unshare(Namespace::USER | Namespace::MOUNT | Namespace::UTS)
+            .unshare(
+                Namespace::USER
+                    | Namespace::MOUNT
+                    | Namespace::UTS
+                    | Namespace::PID
+                    | Namespace::IPC,
+            )
             .map_root()
+            .mount(Mount::proc())
             .local_networking_only()
             .lock_mounts()
             .run(|| {
-                // NS_GET_USERNS: the user namespace that owns the network
-                // namespace, which must be this process's own.
-                let net = fs::File::open("/proc/self/ns/net").unwrap();
-                let owner = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&net), 0xb701) };
-                let owner = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(owner) };
-                let owned = owner.metadata().unwrap().ino()
-                    == fs::metadata("/proc/self/ns/user").unwrap().ino();
-                // Writable, as crun mounts one before it makes it read-only.
-                let sysfs = unsafe {
-                    libc::mount(
-                        c"sysfs".as_ptr(),
-                        target.as_ptr(),
-                        c"sysfs".as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    )
+                // NS_GET_USERNS: the user namespace that owns each namespace,
+                // which must be this process's own.
+                let owned: Vec<bool> = ["pid", "ipc", "net", "uts"]
+                    .iter()
+                    .map(|kind| {
+                        let namespace = fs::File::open(format!("/proc/self/ns/{kind}")).unwrap();
+                        let owner = unsafe {
+                            libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&namespace), 0xb701)
+                        };
+                        owner >= 0 && {
+                            let owner =
+                                unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(owner) };
+                            owner.metadata().unwrap().ino()
+                                == fs::metadata("/proc/self/ns/user").unwrap().ino()
+                        }
+                    })
+                    .collect();
+                let pid = unsafe { libc::getpid() };
+                let proc_self = fs::read_link("/proc/self")
+                    .map(|link| link.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let umount_proc = errno_of(unsafe { libc::umount2(c"/proc".as_ptr(), 0) });
+                let umount_sys = errno_of(unsafe { libc::umount2(c"/sys".as_ptr(), 0) });
+                let sys_read_only = {
+                    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+                    let read = unsafe { libc::statvfs(c"/sys".as_ptr(), &mut stat) };
+                    read == 0 && stat.f_flag & libc::ST_RDONLY != 0
                 };
+                let pid_namespace = fs::File::open("/proc/self/ns/pid").unwrap();
+                let setns_pid = errno_of(unsafe {
+                    libc::setns(
+                        std::os::fd::AsRawFd::as_raw_fd(&pid_namespace),
+                        libc::CLONE_NEWPID,
+                    )
+                });
+                let mount_new = |fstype: &std::ffi::CStr| {
+                    let made = errno_of(unsafe {
+                        libc::mount(
+                            fstype.as_ptr(),
+                            target.as_ptr(),
+                            fstype.as_ptr(),
+                            0,
+                            std::ptr::null(),
+                        )
+                    });
+                    if made == 0 {
+                        unsafe { libc::umount2(target.as_ptr(), 0) };
+                    }
+                    made
+                };
+                let mounts = (
+                    mount_new(c"proc"),
+                    mount_new(c"mqueue"),
+                    mount_new(c"sysfs"),
+                );
+                let child = unsafe { libc::fork() };
+                if child == 0 {
+                    unsafe { libc::_exit(libc::getpid()) };
+                }
+                let mut status = 0;
+                unsafe { libc::waitpid(child, &mut status, 0) };
                 let lo_up = fs::read_to_string("/sys/class/net/lo/operstate")
                     .map(|state| state.trim().to_owned())
                     .unwrap_or_default();
-                (owned, sysfs, lo_up)
+                (
+                    owned,
+                    pid,
+                    proc_self,
+                    (umount_proc, umount_sys, sys_read_only),
+                    setns_pid,
+                    mounts,
+                    libc::WEXITSTATUS(status),
+                    lo_up,
+                )
             })
             .unwrap();
-        assert!(
+        assert_eq!(
             outcome.0,
-            "the nested user namespace owns the network namespace"
+            vec![true; 4],
+            "the nested user namespace owns the pid, ipc, net and uts namespaces"
         );
-        assert_eq!(outcome.1, 0, "a sysfs of an owned network namespace mounts");
-        assert_ne!(outcome.2, "", "the network namespace's sysfs is at /sys");
+        assert_eq!(outcome.1, 1, "the function runs as PID 1");
+        assert_eq!(outcome.2, "1", "/proc is a proc of its PID namespace");
+        assert_eq!(
+            outcome.3,
+            (libc::EINVAL, libc::EINVAL, true),
+            "the container's /proc and /sys are locked, /sys read-only for its mount"
+        );
+        assert_eq!(outcome.4, 0, "setns into its own PID namespace");
+        assert_eq!(outcome.5, (0, 0, 0), "new proc, mqueue and sysfs mount");
+        assert_eq!(outcome.6, 2, "its first child gets PID 2");
+        assert_ne!(outcome.7, "", "the network namespace's sysfs is at /sys");
+    }
+
+    /// `lock_mounts_later` nests the container as `lock_mounts` does but
+    /// leaves the mounts unlocked until `lock_mounts_of_current_process`
+    /// copies the mount namespace: the process, in the nested user namespace,
+    /// may not change the container's mount namespace before (EPERM: a user
+    /// namespace above it owns that namespace), and its mounts are locked
+    /// after (EINVAL). A process whose user namespace owns its mount
+    /// namespace is refused that lock (EINVAL), which would lock nothing.
+    #[test]
+    fn lock_mounts_later_locks_when_the_process_asks() {
+        if crate::test_runs_in_own_process() {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("covered");
+        fs::create_dir(&target).unwrap();
+        let path = CString::new(target.as_os_str().as_bytes()).unwrap();
+        let errno_of = |result: libc::c_int| {
+            if result == 0 {
+                0
+            } else {
+                Errno::last().into_raw()
+            }
+        };
+        let outcome = Container::new()
+            .unshare(Namespace::USER | Namespace::MOUNT | Namespace::PID)
+            .map_root()
+            .mount(Mount::tmpfs(&target))
+            .lock_mounts_later()
+            .run(|| {
+                let before = errno_of(unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        path.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    )
+                });
+                let lock =
+                    lock_mounts_of_current_process().map_err(|error| error.errno().into_raw());
+                let after = errno_of(unsafe { libc::umount2(path.as_ptr(), 0) });
+                (before, lock, after)
+            })
+            .unwrap();
+        assert_eq!(outcome, (libc::EPERM, Ok(()), libc::EINVAL));
+        let unnested = Container::new()
+            .unshare(Namespace::USER | Namespace::MOUNT)
+            .map_root()
+            .run(|| lock_mounts_of_current_process().map_err(|error| error.errno().into_raw()))
+            .unwrap();
+        assert_eq!(unnested, Err(libc::EINVAL));
     }
 
     #[tokio::test]

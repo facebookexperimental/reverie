@@ -499,6 +499,7 @@ impl Container {
             nested_uid_map,
             nested_gid_map,
             seccomp_fd: None,
+            parent: unsafe { libc::getpid() },
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
         let promote = |fd| {
@@ -511,7 +512,7 @@ impl Container {
         let mut stack = child_stack().map_err(|error| before(error.into()))?;
         #[cfg(feature = "nightly")]
         let output_capture = std::io::set_output_capture(None);
-        let namespace = self.namespace;
+        let namespace = self.clone_namespaces();
         let result = crate::clone::clone_with_stack_owned(
             || {
                 // These are the actual COW owner slots, not new wrappers over
