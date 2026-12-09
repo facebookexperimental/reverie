@@ -30,7 +30,7 @@ mod owned_deferred_tests {
             &mut stack,
         )
         .unwrap();
-        let mut child = OwnedContainerCleanup::new(child);
+        let mut child = OwnedContainerCleanup::new(child, NestedProcesses::default());
         let original = child.wait_until(deadline);
         eprintln!("owned-deferred isolated original={original:?}");
         if original != ChildCleanupObservation::Reaped(ExitStatus::Exited(0)) {

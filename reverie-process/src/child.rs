@@ -21,6 +21,7 @@ use syscalls::Errno;
 use super::Command;
 use super::ExitStatus;
 use super::Pid;
+use super::container::NestedProcesses;
 use super::seccomp::SeccompNotif;
 use super::stdio::ChildStderr;
 use super::stdio::ChildStdin;
@@ -41,6 +42,11 @@ pub struct Child {
     /// The child's exit status. `Some` if the child has exited already, `None`
     /// otherwise.
     pub(super) exit_status: Option<ExitStatus>,
+
+    /// Where the container's setup nests, its keeper and init, which every
+    /// wait for this child waits for as well, after this child
+    /// (`Container::lock_mounts`).
+    pub(super) nested: NestedProcesses,
 
     /// A handle to the seccomp notifier, if requested. This *must* be consumed
     /// or dropped for the child to be able to exit.
@@ -100,7 +106,18 @@ impl Child {
 
     /// Attempts to collect the exit status of the child if it has already
     /// exited.
+    /// This child's status once it, and the keeper and init of a nested setup,
+    /// have ended; `None` before.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let exit_status = match self.try_wait_first()? {
+            Some(exit_status) => exit_status,
+            None => return Ok(None),
+        };
+        Ok(self.nested.ended().then_some(exit_status))
+    }
+
+    /// This child's own status, without blocking.
+    fn try_wait_first(&mut self) -> io::Result<Option<ExitStatus>> {
         match self.exit_status {
             Some(exit_status) => Ok(Some(exit_status)),
             None => {
@@ -133,7 +150,9 @@ impl Child {
         // Ensure stdin is closed.
         drop(self.stdin.take());
 
-        WaitForChild::new(self)?.await
+        let exit_status = WaitForChild::new(self)?.await?;
+        self.nested.wait_async().await;
+        Ok(exit_status)
     }
 
     /// Blocks until the child process exits.
@@ -152,7 +171,10 @@ impl Child {
 
         debug_assert_ne!(ret, 0);
 
-        Ok(ExitStatus::from_raw(status))
+        let exit_status = ExitStatus::from_raw(status);
+        self.exit_status = Some(exit_status);
+        self.nested.wait_until(None);
+        Ok(exit_status)
     }
 
     /// Simultaneously waits for the child to exit and collect all remaining
@@ -258,7 +280,9 @@ impl<'a> Future for WaitForChild<'a> {
             // we're interested in signal events.
             let sig = self.signal.poll_recv(cx);
 
-            if let Some(status) = self.child.try_wait()? {
+            // This child alone: `Child::wait` then waits for the keeper and
+            // the init of a nested setup, whose ends raise no SIGCHLD here.
+            if let Some(status) = self.child.try_wait_first()? {
                 return Poll::Ready(Ok(status));
             }
 

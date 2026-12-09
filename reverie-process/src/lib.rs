@@ -1256,6 +1256,165 @@ mod tests {
         assert_ne!(outcome.7, "", "the network namespace's sysfs is at /sys");
     }
 
+    /// The PID levels `NSpid` lists in a `/proc/<pid>/status`: one per PID
+    /// namespace from the reading procfs's inward.
+    fn nspid_levels(status: &str) -> Option<usize> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .map(|pids| pids.split_whitespace().count())
+    }
+
+    /// The live children of `pid`, from `/proc`.
+    fn children_of(pid: libc::pid_t) -> Vec<libc::pid_t> {
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<libc::pid_t>().ok())
+            .filter(|child| {
+                fs::read_to_string(format!("/proc/{child}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(')')?
+                            .1
+                            .split_whitespace()
+                            .nth(1)?
+                            .parse::<libc::pid_t>()
+                            .ok()
+                    })
+                    == Some(pid)
+            })
+            .collect()
+    }
+
+    /// Whether `pid` runs: present in `/proc` and neither a zombie nor dead.
+    fn runs(pid: libc::pid_t) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().to_owned())
+            })
+            .is_some_and(|rest| !rest.starts_with('Z') && !rest.starts_with('X'))
+    }
+
+    /// `lock_mounts` makes the init's PID namespace the only one the container
+    /// makes, one level below the caller's, as a rootless runtime's is; the
+    /// container's first process and keeper stay in the caller's. The init
+    /// reads its own `NSpid` through a descriptor of the caller's `/proc`,
+    /// which lists its PID in every namespace from the caller's inward.
+    #[test]
+    fn lock_mounts_makes_one_pid_namespace_one_level_below_the_callers() {
+        if crate::test_runs_in_own_process() {
+            return;
+        }
+        let host_proc = fs::File::open("/proc").unwrap();
+        let host_proc_fd = std::os::fd::AsRawFd::as_raw_fd(&host_proc);
+        let own = nspid_levels(&fs::read_to_string("/proc/self/status").unwrap()).unwrap();
+        let init = Container::new()
+            .unshare(Namespace::USER | Namespace::MOUNT | Namespace::PID)
+            .map_root()
+            .lock_mounts()
+            .run(|| {
+                let fd = unsafe {
+                    libc::openat(
+                        host_proc_fd,
+                        c"self/status".as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return None;
+                }
+                let mut file = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+                let mut status = String::new();
+                std::io::Read::read_to_string(&mut file, &mut status).ok()?;
+                nspid_levels(&status)
+            })
+            .unwrap();
+        assert_eq!(
+            init,
+            Some(own + 1),
+            "the init's PID namespace is one level below the caller's"
+        );
+    }
+
+    /// A wait for a container whose setup nests returns only once its init,
+    /// and with it every process of the init's PID namespace, has ended, even
+    /// where the container's first process is killed: the kernel kills the
+    /// keeper and the init (`PR_SET_PDEATHSIG`) only after the first
+    /// process's death is reported, and the wait also waits for the pidfds of
+    /// both, which the first process sent (`NestedProcesses`). It also shows
+    /// that `spawn` returns once the init has run its program: the first
+    /// process and the keeper hold none of the descriptors it waits on.
+    #[test]
+    fn a_wait_for_a_locked_container_returns_only_after_its_init_has_ended() {
+        if crate::test_runs_in_own_process() {
+            return;
+        }
+        let mut child = Command::new("/bin/sleep")
+            .arg("600")
+            .unshare(Namespace::USER | Namespace::MOUNT | Namespace::PID)
+            .map_root()
+            .lock_mounts()
+            .spawn()
+            .unwrap();
+        let first = child.id().as_raw();
+        // The init is the keeper's child, running the program once its comm
+        // is the program's.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let init = loop {
+            let init = children_of(first)
+                .into_iter()
+                .flat_map(children_of)
+                .find(|pid| {
+                    fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|comm| comm.trim_end() == "sleep")
+                });
+            if let Some(init) = init {
+                break init;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the container's init never ran its program"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(unsafe { libc::kill(first, libc::SIGKILL) }, 0);
+        let status = child.wait_blocking().unwrap();
+        assert_eq!(status, ExitStatus::Signaled(Signal::SIGKILL, false));
+        assert!(
+            !runs(init),
+            "the init {init} still runs after the wait for the container returned"
+        );
+    }
+
+    /// The init of a nested setup ends before the container's function where
+    /// the keeper that forked it ended before the init armed its death signal,
+    /// which the kernel then never sends: its parent is outside its PID
+    /// namespace, where getppid answers 0, so it reads that end from a pidfd
+    /// of the keeper the keeper opened before forking it
+    /// (`keep_nested_namespaces`). Here the keeper exits right after the fork,
+    /// and the init waits for that before it arms (a test hook).
+    #[test]
+    fn a_nested_init_whose_keeper_ended_before_it_armed_does_not_run_the_function() {
+        if crate::test_runs_in_own_process() {
+            return;
+        }
+        container::KEEPER_EXITS_BEFORE_INIT_ARMS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ran = Container::new()
+            .unshare(Namespace::USER | Namespace::MOUNT | Namespace::PID)
+            .map_root()
+            .lock_mounts()
+            .run(|| true);
+        container::KEEPER_EXITS_BEFORE_INIT_ARMS.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            ran.is_err(),
+            "the function ran in an init whose keeper had already ended: {ran:?}"
+        );
+    }
+
     /// `lock_mounts_later` nests the container as `lock_mounts` does but
     /// leaves the mounts unlocked until `lock_mounts_of_current_process`
     /// copies the mount namespace: the process, in the nested user namespace,

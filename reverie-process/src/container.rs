@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Read;
 use std::io::Write;
-#[cfg(test)]
+use std::os::fd::FromRawFd;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
@@ -755,19 +755,20 @@ impl Container {
     /// runtime of an unprivileged container does, in namespaces that a user
     /// namespace nested in the container's own owns.
     ///
-    /// The container's clone makes its user and mount namespaces, and its PID
-    /// namespace where it asks for one, of which its first process is PID 1.
-    /// Its setup then forks a process that enters a user namespace nested in
-    /// the
-    /// container's, in which each ID the container's maps name keeps its
+    /// The container's clone makes its user and mount namespaces only. Its
+    /// setup then forks a process (the keeper) that enters a user namespace
+    /// nested in the container's, in which each ID the container's maps name
+    /// keeps its
     /// value (it is mapped to itself; a process may write only a one-line map
     /// for itself, so this requires maps that name one ID each, as
     /// [`Container::map_root`] makes). That process makes the PID, IPC, UTS,
     /// network and cgroup namespaces the container asked for, which the nested
     /// user namespace then owns, as a rootless runtime owns its container's,
-    /// and forks the container's init: PID 1 of that PID namespace, which
-    /// runs the rest of the setup and then the container's program or
-    /// function. The container's first process joins those network and IPC
+    /// and forks the container's init: PID 1 of that PID namespace, the only
+    /// one the container makes, so the init's PID namespaces nest one level
+    /// below the caller's, as a rootless runtime's do. The init runs the rest
+    /// of the setup and then the container's program or function. The
+    /// container's first process joins those network and IPC
     /// namespaces and makes every mount of the setup in its own mount
     /// namespace, a new
     /// `proc` instance through a process it makes in the init's PID namespace
@@ -796,15 +797,31 @@ impl Container {
     /// still mount a writable sysfs of its network namespace
     /// ([`NetworkSysfs`]).
     ///
-    /// The container's first process and the one that entered the nested
-    /// user namespace wait for the init and exit as it exits: with its code,
-    /// and, where the init was killed by a signal, the first process (PID 1
-    /// of the container's PID namespace, which Linux does not let end itself
-    /// by a signal) with 128 plus the signal's number. Each ends with its
-    /// parent (`PR_SET_PDEATHSIG`), the first process with the thread that
-    /// made the container, and the end of the first process ends every
-    /// process of the container. A container whose function or program needs
-    /// its process ID to be the container's first process's (a seccomp
+    /// The container's first process and the keeper wait for the init and
+    /// exit as it exits: with its code, or by the signal that killed it,
+    /// raised again (neither is a PID namespace's init, which could not end
+    /// itself by a signal). Once the first process lets the init go on, it
+    /// and the keeper hold no descriptor, so each descriptor's last holder is
+    /// the init, as where the first process is the init.
+    ///
+    /// The kernel sends each of the three SIGKILL when the thread that forked
+    /// it exits (`PR_SET_PDEATHSIG`): the init the keeper's, the keeper the
+    /// first process's, the first process the one that made the container.
+    /// Each checks, once it has armed that, that its parent has not already
+    /// ended (the first process and the keeper through `getppid`, the init,
+    /// whose parent is outside its PID namespace, through a pidfd of the
+    /// keeper the keeper opened before forking it), and exits if it has. The
+    /// kernel sends that signal while the parent exits, but the process it
+    /// kills may end only after the parent's exit has been reported, so
+    /// the first process sends its parent a pidfd of the keeper and of the
+    /// init once it has them, before the setup's mounts, and every wait for
+    /// the container's end waits for both as well ([`NestedProcesses`]): the
+    /// init ends only after every process of its PID namespace has
+    /// (`zap_pid_ns_processes`, kernel/pid_namespace.c), so the end the caller
+    /// observes is the end of every process of the container. A first process
+    /// that ends before it sends them leaves the keeper and the init to their
+    /// death signals alone. A container whose function or program needs its
+    /// process ID to be the container's first process's (a seccomp
     /// notification listener) cannot lock its mounts (EINVAL).
     pub fn lock_mounts(&mut self) -> &mut Self {
         self.lock_mounts = true;
@@ -848,20 +865,20 @@ impl Container {
     /// Whether the setup nests the container in a user namespace nested in
     /// its own, for a lock of its mounts now or later
     /// ([`Container::lock_mounts`], [`Container::lock_mounts_later`]).
-    fn nests(&self) -> bool {
+    pub(super) fn nests(&self) -> bool {
         (self.lock_mounts || self.lock_mounts_later)
             && self.namespace.contains(Namespace::USER | Namespace::MOUNT)
     }
 
     /// The namespaces the container's clone makes: where the setup nests
-    /// ([`Container::lock_mounts`]), its user and mount namespaces, and a PID
-    /// namespace, of which the container's first process is PID 1, so that
-    /// its end still ends every process of the container, the init's PID
-    /// namespace (nested in it) included; the setup makes the others in the
-    /// nested user namespace.
+    /// ([`Container::lock_mounts`]), its user and mount namespaces only; the
+    /// setup makes the others in the nested user namespace, the PID namespace
+    /// included, which is then the only one the container makes (the parent
+    /// waits for the keeper and the init besides the first process,
+    /// [`NestedProcesses`]).
     pub(super) fn clone_namespaces(&self) -> Namespace {
         if self.nests() {
-            Namespace::USER | Namespace::MOUNT | (self.namespace & Namespace::PID)
+            Namespace::USER | Namespace::MOUNT
         } else {
             self.namespace
         }
@@ -1172,6 +1189,7 @@ impl Container {
         let nested_uid_map = &make_nested_id_map(&self.uid_map);
         let nested_gid_map = &make_nested_id_map(&self.gid_map);
 
+        let (nested, first_end) = NestedProcesses::new(self.nests())?;
         let context = ChildContext {
             // TODO: Honor stdio options. For now, always inherit from the
             // parent process.
@@ -1184,6 +1202,7 @@ impl Container {
             nested_gid_map,
             seccomp_fd: None,
             parent: unsafe { libc::getpid() },
+            nested_processes: nested.child_context(first_end.as_ref()),
         };
 
         // Use a pipe for getting the result of the function out of the child
@@ -1235,7 +1254,8 @@ impl Container {
         #[cfg(feature = "nightly")]
         std::io::set_output_capture(output_capture);
 
-        let child = WaitGuard::new(result?);
+        let child = WaitGuard::new(result?, nested);
+        drop(first_end);
 
         // The writer end must be dropped first so that our reader doesn't block
         // forever.
@@ -1339,6 +1359,8 @@ impl Container {
         let gid_map = &make_id_map(&self.gid_map);
         let nested_uid_map = &make_nested_id_map(&self.uid_map);
         let nested_gid_map = &make_nested_id_map(&self.gid_map);
+        let (nested, first_end) = NestedProcesses::new(self.nests())
+            .map_err(|error| StartupRunError::BeforeClone(error.into()))?;
         let context = ChildContext {
             stdin: None,
             stdout: None,
@@ -1349,6 +1371,7 @@ impl Container {
             nested_gid_map,
             seccomp_fd: None,
             parent: unsafe { libc::getpid() },
+            nested_processes: nested.child_context(first_end.as_ref()),
         };
         let (mut reader, writer) =
             pipe().map_err(|error| StartupRunError::BeforeClone(error.into()))?;
@@ -1383,9 +1406,10 @@ impl Container {
         std::io::set_output_capture(output_capture);
         let pid = result.map_err(|error| StartupRunError::BeforeClone(error.into()))?;
         let mut child = StartupChild {
-            wait: Some(WaitGuard::new(pid)),
+            wait: Some(WaitGuard::new(pid, nested)),
             pidfd: None,
         };
+        drop(first_end);
         drop(child_socket);
         drop(writer);
         child.pidfd = match Fd::pidfd_open(pid.as_raw(), 0) {
@@ -1596,6 +1620,8 @@ impl Container {
         let gid_map = &make_id_map(&self.gid_map);
         let nested_uid_map = &make_nested_id_map(&self.uid_map);
         let nested_gid_map = &make_nested_id_map(&self.gid_map);
+        let (nested, first_end) =
+            NestedProcesses::new(self.nests()).map_err(|error| before(error.into()))?;
         let context = ChildContext {
             stdin: None,
             stdout: None,
@@ -1606,6 +1632,7 @@ impl Container {
             nested_gid_map,
             seccomp_fd: None,
             parent: unsafe { libc::getpid() },
+            nested_processes: nested.child_context(first_end.as_ref()),
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
         #[cfg(test)]
@@ -1632,7 +1659,9 @@ impl Container {
         );
         #[cfg(feature = "nightly")]
         std::io::set_output_capture(output_capture);
-        let child = OwnedContainerCleanup::new(result.map_err(|error| before(error.into()))?);
+        let child =
+            OwnedContainerCleanup::new(result.map_err(|error| before(error.into()))?, nested);
+        drop(first_end);
         // Install the guard before any fallible parent step or user callback.
         let mut owned = OwnedFinalization::new(child, reader);
         drop(child_socket);
@@ -1720,6 +1749,8 @@ impl Container {
         let gid_map = &make_id_map(&self.gid_map);
         let nested_uid_map = &make_nested_id_map(&self.uid_map);
         let nested_gid_map = &make_nested_id_map(&self.gid_map);
+        let (nested, first_end) =
+            NestedProcesses::new(self.nests()).map_err(|error| before(error.into()))?;
         let context = ChildContext {
             stdin: None,
             stdout: None,
@@ -1730,6 +1761,7 @@ impl Container {
             nested_gid_map,
             seccomp_fd: None,
             parent: unsafe { libc::getpid() },
+            nested_processes: nested.child_context(first_end.as_ref()),
         };
         let (reader, writer) = pipe().map_err(|error| before(error.into()))?;
         let reader_fd = reader.as_raw_fd();
@@ -1767,7 +1799,9 @@ impl Container {
         );
         #[cfg(feature = "nightly")]
         std::io::set_output_capture(output_capture);
-        let child = OwnedContainerCleanup::new(result.map_err(|error| before(error.into()))?);
+        let child =
+            OwnedContainerCleanup::new(result.map_err(|error| before(error.into()))?, nested);
+        drop(first_end);
         // Nothing fallible or user-controlled precedes installation of this
         // original wait owner after clone has succeeded.
         let mut owned = OwnedFinalization::new(child, reader);
@@ -1817,6 +1851,7 @@ impl Container {
         let gid_map = &make_id_map(&self.gid_map);
         let nested_uid_map = &make_nested_id_map(&self.uid_map);
         let nested_gid_map = &make_nested_id_map(&self.gid_map);
+        let (nested, first_end) = NestedProcesses::new(self.nests())?;
         let context = ChildContext {
             stdin: None,
             stdout: None,
@@ -1827,6 +1862,7 @@ impl Container {
             nested_gid_map,
             seccomp_fd: None,
             parent: unsafe { libc::getpid() },
+            nested_processes: nested.child_context(first_end.as_ref()),
         };
         let (mut reader, writer) = pipe()?;
         let writer_fd = writer.as_raw_fd();
@@ -1863,7 +1899,8 @@ impl Container {
         #[cfg(feature = "nightly")]
         std::io::set_output_capture(output_capture);
 
-        let child = WaitGuard::new(result?);
+        let child = WaitGuard::new(result?, nested);
+        drop(first_end);
         drop(writer);
 
         let mut buf = Vec::new();
@@ -2446,6 +2483,9 @@ pub struct OwnedContainerCleanup {
     pid: Pid,
     wait_owned: bool,
     pidfd: Option<std::os::fd::OwnedFd>,
+    /// Where the setup nests, the keeper and the init, which settle after the
+    /// first process ([`NestedProcesses`]).
+    nested: NestedProcesses,
     observation: ChildCleanupObservation,
     last_error: Option<Errno>,
     #[cfg(test)]
@@ -2457,11 +2497,12 @@ pub struct OwnedContainerCleanup {
 }
 
 impl OwnedContainerCleanup {
-    fn new(child: super::clone::OwnedClone) -> Self {
+    fn new(child: super::clone::OwnedClone, nested: NestedProcesses) -> Self {
         Self {
             pid: child.pid,
             wait_owned: true,
             pidfd: child.pidfd,
+            nested,
             observation: ChildCleanupObservation::Pending,
             last_error: None,
             #[cfg(test)]
@@ -2477,6 +2518,13 @@ impl OwnedContainerCleanup {
     pub fn child_pid(&self) -> Pid {
         self.pid
     }
+    /// The PID of the process that runs the container's program or function,
+    /// for diagnostics only (its CPU time and threads): where the setup nests,
+    /// the init, once the first process has sent it ([`NestedProcesses`]);
+    /// otherwise, and until then, [`Self::child_pid`]. Do not signal or reap it.
+    pub fn workload_pid(&mut self) -> Pid {
+        self.nested.init().unwrap_or(self.pid)
+    }
     /// The last actual observation; a timeout does not fabricate a wait status.
     pub fn observation(&self) -> ChildCleanupObservation {
         self.observation
@@ -2486,11 +2534,18 @@ impl OwnedContainerCleanup {
         self.last_error
     }
 
-    fn settled(&self) -> bool {
+    /// Whether the first process has settled.
+    fn child_settled(&self) -> bool {
         matches!(
             self.observation,
             ChildCleanupObservation::Reaped(_) | ChildCleanupObservation::ExitedWithoutWaitStatus
         )
+    }
+
+    /// Whether the first process, and the keeper and the init it sent, have
+    /// all settled.
+    fn settled(&mut self) -> bool {
+        self.child_settled() && self.nested.ended()
     }
 
     fn observe_wait(&mut self) -> Result<(), Errno> {
@@ -2521,10 +2576,21 @@ impl OwnedContainerCleanup {
         Ok(())
     }
 
-    /// Observes the actual child until the absolute deadline, retaining ownership.
+    /// Observes the actual child until the absolute deadline, retaining ownership,
+    /// and then, also until the deadline, the keeper and the init of a nested
+    /// setup; [`Drop`] waits for those without limit. Returns the first process's
+    /// observation.
     pub fn wait_until(&mut self, deadline: std::time::Instant) -> ChildCleanupObservation {
+        let observation = self.wait_child_until(deadline);
+        if self.child_settled() {
+            self.nested.wait_until(Some(deadline));
+        }
+        observation
+    }
+
+    fn wait_child_until(&mut self, deadline: std::time::Instant) -> ChildCleanupObservation {
         loop {
-            if self.settled() {
+            if self.child_settled() {
                 return self.observation;
             }
             match self.observe_wait() {
@@ -2541,7 +2607,7 @@ impl OwnedContainerCleanup {
                     return self.observation;
                 }
             }
-            if self.settled() {
+            if self.child_settled() {
                 return self.observation;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2616,13 +2682,19 @@ impl OwnedContainerCleanup {
         if self.settled() {
             return self.observation;
         }
-        match self.signal_cancel() {
-            Ok(()) => (),
-            Err(error) => {
-                self.last_error = Some(error);
-                // A refused signal does not prevent independent child exit.
-                // Always observe the original wait/pidfd, retaining the errno.
-                // Missing atomic output never permits numeric signalling.
+        // Where the setup nests, the init the first process sent runs the
+        // container's work: cancel it, and the keeper and the first process
+        // relay its end. Killing those instead would replace the init's status
+        // with a SIGKILL of theirs, even for an init already exiting.
+        if !self.nested.cancel_init() && !self.child_settled() {
+            match self.signal_cancel() {
+                Ok(()) => (),
+                Err(error) => {
+                    self.last_error = Some(error);
+                    // A refused signal does not prevent independent child exit.
+                    // Always observe the original wait/pidfd, retaining the errno.
+                    // Missing atomic output never permits numeric signalling.
+                }
             }
         }
         #[cfg(test)]
@@ -2901,6 +2973,10 @@ impl<T> OwnedDeferredContainerRun<T> {
     pub fn cleanup(&self) -> &OwnedContainerCleanup {
         self.inner.cleanup()
     }
+    /// [`OwnedContainerCleanup::workload_pid`] of the actual retained child.
+    pub fn workload_pid(&mut self) -> Pid {
+        self.inner.child.as_mut().unwrap().workload_pid()
+    }
     /// Observes the real child up to the deadline, retaining ownership on failure.
     pub fn finalize_until(self, deadline: std::time::Instant) -> OwnedFinalize<T> {
         self.inner.retry_until(deadline)
@@ -3074,6 +3150,10 @@ pub(super) struct ChildContext<'a> {
     /// container's first process of a nested setup ends with it
     /// ([`Container::lock_mounts`]).
     pub parent: libc::pid_t,
+    /// Where the setup nests: the first process's end of the socket on which
+    /// it sends its parent pidfds of the keeper and the init, and the
+    /// parent's end, which the first process closes ([`NestedProcesses`]).
+    pub nested_processes: Option<(RawFd, RawFd)>,
 }
 
 impl<'a> ChildContext<'a> {
@@ -3116,6 +3196,268 @@ impl<'a> ChildContext<'a> {
     }
 }
 
+/// The keeper and the init of a nested setup ([`Container::lock_mounts`]), as
+/// the process that made the container waits for them. The container's first
+/// process sends a pidfd of each, with their PIDs, over a socket pair this
+/// process made before the clone ([`ChildContext::nested_processes`]), once it
+/// has them. The kernel sends each SIGKILL while the thread that forked it
+/// exits (`PR_SET_PDEATHSIG`), but the process it kills may end only after
+/// that exit has been reported, so every wait for the first process waits for
+/// both as well: the
+/// init ends only after every process of its PID namespace has
+/// (`zap_pid_ns_processes`), so the end observed is the end of every process
+/// of the container. A first process that ends before it sends them leaves
+/// nothing to wait for here.
+#[derive(Debug, Default)]
+pub(super) struct NestedProcesses {
+    /// This process's end of the socket, until what the first process sent
+    /// and its end (EOF) have been read.
+    socket: Option<std::os::fd::OwnedFd>,
+    /// The keeper's and the init's PIDs, as the first process sent them.
+    pids: Option<(Pid, Pid)>,
+    /// Each pidfd received, with whether its process was seen ended.
+    pidfds: Vec<(std::os::fd::OwnedFd, bool)>,
+}
+
+impl NestedProcesses {
+    /// This process's half, and the first process's end of the socket, for a
+    /// container whose setup nests (`nests`); nothing to wait for otherwise.
+    pub(super) fn new(nests: bool) -> Result<(Self, Option<std::os::fd::OwnedFd>), Errno> {
+        if !nests {
+            return Ok((Self::default(), None));
+        }
+        let mut fds = [0; 2];
+        Errno::result(unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        })?;
+        // SAFETY: socketpair returned two new descriptors this function owns.
+        let (parent, child) = unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+            )
+        };
+        Ok((
+            Self {
+                socket: Some(parent),
+                pids: None,
+                pidfds: Vec::new(),
+            },
+            Some(child),
+        ))
+    }
+
+    /// The descriptors the child context carries
+    /// ([`ChildContext::nested_processes`]), given the first process's end.
+    pub(super) fn child_context(
+        &self,
+        first_end: Option<&std::os::fd::OwnedFd>,
+    ) -> Option<(RawFd, RawFd)> {
+        Some((first_end?.as_raw_fd(), self.socket.as_ref()?.as_raw_fd()))
+    }
+
+    /// Take what the first process has sent, without blocking.
+    fn receive(&mut self) {
+        while let Some(socket) = self.socket.as_ref().map(AsRawFd::as_raw_fd) {
+            let mut pids = [0u8; 8];
+            let mut iov = libc::iovec {
+                iov_base: pids.as_mut_ptr().cast(),
+                iov_len: pids.len(),
+            };
+            let mut ancillary = [0u64; 8];
+            let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+            message.msg_iov = &mut iov;
+            message.msg_iovlen = 1;
+            message.msg_control = ancillary.as_mut_ptr().cast();
+            message.msg_controllen = std::mem::size_of_val(&ancillary) as _;
+            match Errno::result(unsafe {
+                libc::recvmsg(
+                    socket,
+                    &mut message,
+                    libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
+                )
+            }) {
+                // The first process's end is closed: nothing more comes.
+                Ok(0) => self.socket = None,
+                Ok(size) => {
+                    // SAFETY: the kernel wrote `msg_controllen` bytes of
+                    // control messages into `ancillary`; each SCM_RIGHTS
+                    // descriptor is new to this process and owned here.
+                    unsafe {
+                        let mut header = libc::CMSG_FIRSTHDR(&message);
+                        while !header.is_null() {
+                            if (*header).cmsg_level == libc::SOL_SOCKET
+                                && (*header).cmsg_type == libc::SCM_RIGHTS
+                            {
+                                let bytes =
+                                    (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                                let data = libc::CMSG_DATA(header).cast::<libc::c_int>();
+                                for index in 0..bytes / std::mem::size_of::<libc::c_int>() {
+                                    self.pidfds.push((
+                                        std::os::fd::OwnedFd::from_raw_fd(data.add(index).read()),
+                                        false,
+                                    ));
+                                }
+                            }
+                            header = libc::CMSG_NXTHDR(&message, header);
+                        }
+                    }
+                    if size as usize == pids.len() {
+                        let pid = |bytes: &[u8]| {
+                            Pid::from_raw(libc::pid_t::from_ne_bytes(bytes.try_into().unwrap()))
+                        };
+                        self.pids = Some((pid(&pids[..4]), pid(&pids[4..])));
+                    }
+                }
+                Err(Errno::EINTR) => {}
+                // The first process has sent nothing yet.
+                Err(Errno::EAGAIN) => return,
+                // Nothing more can be read from a socket that fails.
+                Err(_) => self.socket = None,
+            }
+        }
+    }
+
+    /// The init's PID, in this process's PID namespace, once the first
+    /// process has sent it: the process that runs the container's program or
+    /// function.
+    pub(super) fn init(&mut self) -> Option<Pid> {
+        self.receive();
+        self.pids.map(|(_, init)| init)
+    }
+
+    /// Whether every process the first process sent has ended (its pidfd
+    /// reads as ended, POLLIN, once it has exited), and nothing more can
+    /// come: for use once the first process has ended.
+    pub(super) fn ended(&mut self) -> bool {
+        self.receive();
+        if self.socket.is_some() {
+            return false;
+        }
+        for (pidfd, ended) in &mut self.pidfds {
+            if !*ended {
+                let mut poll = libc::pollfd {
+                    fd: pidfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                *ended = matches!(
+                    Errno::result(unsafe { libc::poll(&mut poll, 1, 0) }),
+                    Ok(ready) if ready > 0
+                );
+            }
+        }
+        self.pidfds.iter().all(|(_, ended)| *ended)
+    }
+
+    /// Wait until [`Self::ended`], or until `deadline` (none: without
+    /// limit), for use once the first process has ended. Whether it has.
+    pub(super) fn wait_until(&mut self, deadline: Option<std::time::Instant>) -> bool {
+        loop {
+            if self.ended() {
+                return true;
+            }
+            let milliseconds = match deadline {
+                None => 100,
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    remaining.as_millis().clamp(1, 100) as libc::c_int
+                }
+            };
+            let mut polls: Vec<libc::pollfd> = self
+                .socket
+                .iter()
+                .map(AsRawFd::as_raw_fd)
+                .chain(
+                    self.pidfds
+                        .iter()
+                        .filter(|(_, ended)| !ended)
+                        .map(|(pidfd, _)| pidfd.as_raw_fd()),
+                )
+                .map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            unsafe {
+                libc::poll(
+                    polls.as_mut_ptr(),
+                    polls.len() as libc::nfds_t,
+                    milliseconds,
+                )
+            };
+        }
+    }
+
+    /// Cancel the init the first process sent, through its pidfd (SIGKILL),
+    /// unless it has already ended: the keeper and the first process then
+    /// relay its end as they relay any other, so the status observed is the
+    /// init's, as where the first process is the init (a process already
+    /// exiting keeps its status). `false` where the first process has sent
+    /// no init, which the caller then cancels itself. The first process sends
+    /// the keeper's pidfd first and the init's second.
+    pub(super) fn cancel_init(&mut self) -> bool {
+        self.receive();
+        let Some((pidfd, ended)) = self.pidfds.get(1) else {
+            return false;
+        };
+        if !*ended {
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+        }
+        true
+    }
+
+    /// [`Self::wait_until`] without limit, without blocking the thread: for an
+    /// asynchronous wait.
+    pub(super) async fn wait_async(&mut self) {
+        loop {
+            if self.ended() {
+                return;
+            }
+            let fd = self.socket.as_ref().map(AsRawFd::as_raw_fd).or_else(|| {
+                self.pidfds
+                    .iter()
+                    .find(|(_, ended)| !ended)
+                    .map(|(pidfd, _)| pidfd.as_raw_fd())
+            });
+            let Some(fd) = fd else {
+                return;
+            };
+            // tokio 1.53 deprecates `AsyncFd::with_interest` for lacking I/O
+            // safety (https://github.com/tokio-rs/tokio/pull/8587), as in
+            // `fd::AsyncFd::new`. `fd` belongs to this value's socket or a
+            // pidfd it holds, which outlives `watch`, dropped below, so the call
+            // is sound as used.
+            #[allow(deprecated)]
+            let watch = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE);
+            match watch {
+                Ok(watch) => drop(watch.readable().await),
+                Err(_) => {
+                    self.wait_until(None);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Bring up the loopback interface of the calling process's network
 /// namespace. Async-signal-safe: a socket and two ioctls.
 fn bring_loopback_up() -> Result<(), Error> {
@@ -3136,6 +3478,14 @@ const NESTED_NAMESPACES: Namespace = Namespace::PID
     .union(Namespace::UTS)
     .union(Namespace::NETWORK)
     .union(Namespace::CGROUP);
+
+/// Test hook: the keeper exits right after it forks the init and reports it,
+/// and the init waits for that exit before it arms its death signal, so that
+/// signal can never come (`lib.rs`,
+/// `a_nested_init_whose_keeper_ended_before_it_armed_does_not_run_the_function`).
+#[cfg(test)]
+pub(super) static KEEPER_EXITS_BEFORE_INIT_ARMS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// The PID that the process mounting a new `proc` instance of the init's PID
 /// namespace takes there ([`NestedSetup::mount_proc`]). `clone3`'s `set_tid`
@@ -3193,11 +3543,11 @@ fn wait_status(child: libc::pid_t) -> Result<libc::c_int, Errno> {
 }
 
 /// Wait for `child`, then exit as it exited: with its exit code, or by the
-/// signal that killed it, raised again without a core dump; a PID namespace's
-/// init, which Linux does not let end itself by a signal, exits 128 plus the
-/// signal's number instead. For the setup's processes that stand between the
-/// container's caller and its init, so that the caller sees the init's end.
-/// Allocation-free.
+/// signal that killed it, raised again without a core dump (a PID namespace's
+/// init, which Linux does not let end itself by a signal, would exit 128 plus
+/// the signal's number instead; neither the keeper nor the first process is
+/// one). For the setup's processes that stand between the container's caller
+/// and its init, so that the caller sees the init's end. Allocation-free.
 fn exit_as(child: libc::pid_t) -> ! {
     let status = match wait_status(child) {
         Ok(status) => status,
@@ -3282,12 +3632,24 @@ fn keep_nested_namespaces(
     if let Some(name) = domainname {
         Errno::result(unsafe { libc::setdomainname(name.as_bytes().as_ptr().cast(), name.len()) })?;
     }
+    // A pidfd of this process, which the init inherits: its parent is outside
+    // its PID namespace, where getppid answers 0 whether or not that parent
+    // lives.
+    let keeper = Fd::pidfd_open(unsafe { libc::getpid() }, 0)?;
     let init = super::clone::raw_fork()?;
     if init == 0 {
-        // The init ends with the process that waits for it. Its parent is
-        // outside its PID namespace (getppid is 0), so a parent already gone
-        // cannot be told from here; that one was killed with the container's
-        // first process, which waits for it.
+        #[cfg(test)]
+        if KEEPER_EXITS_BEFORE_INIT_ARMS.load(core::sync::atomic::Ordering::Relaxed) {
+            let mut poll = libc::pollfd {
+                fd: keeper.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            while unsafe { libc::poll(&mut poll, 1, -1) } < 1 {}
+        }
+        // The kernel sends the init SIGKILL when this process exits
+        // (`PR_SET_PDEATHSIG`), and not for an exit before the init armed
+        // that, which the keeper's pidfd then shows ended (readable).
         unsafe {
             libc::prctl(
                 libc::PR_SET_PDEATHSIG,
@@ -3297,8 +3659,67 @@ fn keep_nested_namespaces(
                 0,
             )
         };
+        let mut poll = libc::pollfd {
+            fd: keeper.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 0) } != 0 {
+            unsafe { libc::_exit(EXIT_SETUP_ABANDONED) };
+        }
     }
+    drop(keeper);
     Ok(init)
+}
+
+/// Close every descriptor of the calling process: for the setup's processes
+/// that only wait from here (the keeper once it has forked the init, the
+/// first process once it has let the init go on), so that the init, and its
+/// descendants, are the last holders of every descriptor the container
+/// shares with its caller, such as the pipe its function's result goes back
+/// on. Allocation-free.
+fn close_every_descriptor() {
+    unsafe { libc::syscall(libc::SYS_close_range, 0, libc::c_uint::MAX, 0) };
+}
+
+/// Send the parent, on `socket`, pidfds of the keeper and the init, and
+/// their PIDs as data, in one message ([`NestedProcesses`]). Allocation-free.
+fn send_nested_processes(
+    socket: RawFd,
+    keeper: (libc::pid_t, &Fd),
+    init: (libc::pid_t, &Fd),
+) -> Result<(), Errno> {
+    let mut pids = [0u8; 8];
+    pids[..4].copy_from_slice(&keeper.0.to_ne_bytes());
+    pids[4..].copy_from_slice(&init.0.to_ne_bytes());
+    let mut iov = libc::iovec {
+        iov_base: pids.as_mut_ptr().cast(),
+        iov_len: pids.len(),
+    };
+    // Room for one SCM_RIGHTS header with two descriptors (24 bytes).
+    let mut ancillary = [0u64; 4];
+    let rights = (2 * core::mem::size_of::<libc::c_int>()) as libc::c_uint;
+    let mut message: libc::msghdr = unsafe { core::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = ancillary.as_mut_ptr().cast();
+    message.msg_controllen = unsafe { libc::CMSG_SPACE(rights) } as _;
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(rights) as _;
+        let data = libc::CMSG_DATA(header).cast::<libc::c_int>();
+        data.write(keeper.1.as_raw_fd());
+        data.add(1).write(init.1.as_raw_fd());
+    }
+    loop {
+        match Errno::result(unsafe { libc::sendmsg(socket, &message, libc::MSG_NOSIGNAL) }) {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Fork the process that enters the user namespace nested in the
@@ -3316,11 +3737,14 @@ fn nest(
     domainname: Option<&OsStr>,
 ) -> Result<Nested, Error> {
     let lock = |errno: Errno| Error::new(errno, Context::LockMounts);
-    // This process only waits for the init from here, and ends with the
-    // thread that made the container, and the init with it. A parent that
-    // ended before this is seen here where the clone made no PID namespace
-    // (getppid then names the parent while it lives); as PID 1 of one, this
-    // process sees 0 for any parent outside it, alive or not.
+    // This process only sends on its own end of the socket.
+    if let Some((_, parent_end)) = context.nested_processes {
+        unsafe { libc::close(parent_end) };
+    }
+    // The kernel sends this process SIGKILL when the thread that made the
+    // container exits. The clone made no PID namespace, so getppid names
+    // that parent while it lives: one that ended before this armed the
+    // signal is seen here.
     unsafe {
         libc::prctl(
             libc::PR_SET_PDEATHSIG,
@@ -3330,8 +3754,7 @@ fn nest(
             0,
         )
     };
-    let parent = unsafe { libc::getppid() };
-    if parent != 0 && parent != context.parent {
+    if unsafe { libc::getppid() } != context.parent {
         unsafe { libc::_exit(128 + libc::SIGKILL) };
     }
     let (report, report_writer) = pipe().map_err(lock)?;
@@ -3339,6 +3762,10 @@ fn nest(
     let first = unsafe { libc::getpid() };
     let keeper = super::clone::raw_fork().map_err(lock)?;
     if keeper == 0 {
+        // The keeper sends nothing to the container's parent.
+        if let Some((first_end, _)) = context.nested_processes {
+            unsafe { libc::close(first_end) };
+        }
         drop(report);
         drop(go);
         unsafe {
@@ -3369,6 +3796,11 @@ fn nest(
                 drop(go_reader);
                 let _ = write_fully(&report_writer, &init.to_ne_bytes());
                 drop(report_writer);
+                close_every_descriptor();
+                #[cfg(test)]
+                if KEEPER_EXITS_BEFORE_INIT_ARMS.load(core::sync::atomic::Ordering::Relaxed) {
+                    unsafe { libc::_exit(0) };
+                }
                 exit_as(init)
             }
             Err(errno) => {
@@ -3394,7 +3826,16 @@ fn nest(
         return Err(failed(Errno::new(-init)));
     }
     drop(report);
+    let init_pid = init;
     let init = Fd::pidfd_open(init, 0).map_err(failed)?;
+    // The parent waits for the keeper and the init as well as for this
+    // process (`NestedProcesses`), before any mount.
+    if let Some((socket, _)) = context.nested_processes {
+        let keeper_pidfd = Fd::pidfd_open(keeper, 0).map_err(failed)?;
+        let sent = send_nested_processes(socket, (keeper, &keeper_pidfd), (init_pid, &init));
+        unsafe { libc::close(socket) };
+        sent.map_err(failed)?;
+    }
     let join = owned & (Namespace::NETWORK | Namespace::IPC);
     if !join.is_empty() {
         Errno::result(unsafe { libc::setns(init.as_raw_fd(), join.bits()) }).map_err(failed)?;
@@ -3441,13 +3882,15 @@ impl NestedSetup {
     }
 
     /// Let the init go on, telling it whether its lock is to make the
-    /// container's writable sysfs read-only, then exit as it exits.
+    /// container's writable sysfs read-only, then, holding no descriptor,
+    /// exit as it exits.
     fn release(self) -> ! {
         if write_fully(&self.go, &[b'g', u8::from(self.sysfs.is_some())]).is_err() {
             unsafe { libc::kill(self.keeper, libc::SIGKILL) };
         }
         drop(self.go);
         drop(self.init);
+        close_every_descriptor();
         exit_as(self.keeper)
     }
 
@@ -3528,12 +3971,13 @@ impl From<Errno> for RunError {
 }
 
 // Helper guard for making sure that the process gets waited on even if an error
-// is encountered.
-struct WaitGuard(Option<Pid>);
+// is encountered, and, where the setup nests, its keeper and init too
+// ([`NestedProcesses`]).
+struct WaitGuard(Option<Pid>, NestedProcesses);
 
 impl WaitGuard {
-    pub fn new(pid: Pid) -> Self {
-        Self(Some(pid))
+    pub fn new(pid: Pid, nested: NestedProcesses) -> Self {
+        Self(Some(pid), nested)
     }
 
     /// Eagerly waits for the pid. Otherwise, it'll get waited on upon drop.
@@ -3555,6 +3999,7 @@ impl WaitGuard {
                 Ok(ret) => {
                     assert_eq!(ret, pid.as_raw());
                     self.0 = None;
+                    self.1.wait_until(None);
                     return Ok(ExitStatus::from_raw(status));
                 }
                 Err(Errno::EINTR) => {
@@ -3567,6 +4012,7 @@ impl WaitGuard {
                 }
                 Err(Errno::ECHILD) => {
                     self.0 = None;
+                    self.1.wait_until(None);
                     return Err(Errno::ECHILD);
                 }
                 Err(error) => return Err(error),
@@ -4156,7 +4602,10 @@ mod tests {
         )
         .unwrap();
         drop(writer);
-        let mut owned = OwnedFinalization::<u32>::new(OwnedContainerCleanup::new(child), reader);
+        let mut owned = OwnedFinalization::<u32>::new(
+            OwnedContainerCleanup::new(child, NestedProcesses::default()),
+            reader,
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         while !unsafe { &*shared }.started.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::yield_now();
@@ -4376,7 +4825,7 @@ mod tests {
             &mut stack,
         )
         .unwrap();
-        let mut owner = OwnedContainerCleanup::new(child);
+        let mut owner = OwnedContainerCleanup::new(child, NestedProcesses::default());
         drop(reader);
         drop(writer);
         unsafe { &*shared }.release.store(true, Ordering::Release);
@@ -4459,7 +4908,7 @@ mod tests {
                 )
                 .unwrap();
                 let pid = child.pid;
-                let mut owner = OwnedContainerCleanup::new(child);
+                let mut owner = OwnedContainerCleanup::new(child, NestedProcesses::default());
                 let fd = owner.pidfd.as_ref().unwrap().as_raw_fd();
                 assert_ne!(
                     unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -4498,7 +4947,7 @@ mod tests {
             super::super::clone::clone_with_stack_owned(|| 17, Namespace::empty(), &mut stack)
                 .unwrap();
         let pid = child.pid;
-        let mut owner = OwnedContainerCleanup::new(child);
+        let mut owner = OwnedContainerCleanup::new(child, NestedProcesses::default());
         let fd = owner.pidfd.as_ref().unwrap().as_raw_fd();
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -5050,7 +5499,7 @@ mod tests {
             &mut stack,
         )
         .unwrap();
-        let mut outer = OwnedContainerCleanup::new(outer);
+        let mut outer = OwnedContainerCleanup::new(outer, NestedProcesses::default());
         let pid = outer.child_pid();
         let ready_deadline = Instant::now() + Duration::from_secs(2);
         while !unsafe { &*shared }.started.load(Ordering::Acquire)

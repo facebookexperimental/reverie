@@ -18,6 +18,7 @@ use super::Command;
 use super::clone::clone;
 use super::clone::clone_with_pid;
 use super::container::ChildContext;
+use super::container::NestedProcesses;
 use super::error::Context;
 use super::error::Error;
 use super::error::MAX_ERROR_WIRE_BYTES;
@@ -164,6 +165,10 @@ impl Command {
                 None
             };
 
+            let (nested, first_end) = launch.allocate(
+                || NestedProcesses::new(self.container.nests()),
+                Errno::into_raw,
+            )?;
             let context = ChildContext {
                 stdin: child_stdin.as_ref(),
                 stdout: child_stdout.as_ref(),
@@ -174,6 +179,7 @@ impl Command {
                 nested_gid_map: &nested_gid_map,
                 seccomp_fd: seccomp_fd.as_ref().map(|x| x.as_ref()),
                 parent: unsafe { libc::getpid() },
+                nested_processes: nested.child_context(first_end.as_ref()),
             };
 
             let requested_pid = self.pid;
@@ -191,6 +197,7 @@ impl Command {
                 [stdin, stdout, stderr],
                 [child_stdin, child_stdout, child_stderr],
                 seccomp_fd,
+                (nested, first_end),
             ))
         })();
         // The child exists, so it cannot inherit what the parent opens from
@@ -198,8 +205,14 @@ impl Command {
         // lock: the child's setup may wait on a thread that needs it.
         drop(close_after_clone);
         drop(launch);
-        let (pid, [stdin, stdout, stderr], [child_stdin, child_stdout, child_stderr], seccomp_fd) =
-            launched?;
+        let (
+            pid,
+            [stdin, stdout, stderr],
+            [child_stdin, child_stdout, child_stderr],
+            seccomp_fd,
+            (nested, first_end),
+        ) = launched?;
+        drop(first_end);
 
         drop(child_stdin);
         drop(child_stdout);
@@ -240,6 +253,7 @@ impl Command {
         Ok(Child {
             pid,
             exit_status: None,
+            nested,
             seccomp_notif,
             stdin,
             stdout,
