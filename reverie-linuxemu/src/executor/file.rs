@@ -2883,7 +2883,19 @@ pub(super) fn readlink_at_impl(
     match fd_mode(link_fd) {
         Ok(mode) if mode & libc::S_IFMT == libc::S_IFLNK => {}
         Ok(_) if path.is_empty() => return negative_errno(libc::ENOENT),
-        Ok(_) => return negative_errno(libc::EINVAL),
+        // The Tool's reserved directory stays absent to this route too
+        // (`ENOENT`, `PathObject::ToolDirectory`): a directory's EINVAL would
+        // tell the guest it exists.
+        Ok(_) => {
+            return match opened_file
+                .as_ref()
+                .map(|file| classify_path_object(state, file.as_raw_fd()))
+            {
+                Some(Ok(PathObject::ToolDirectory)) => PathObject::ToolDirectory.refusal(),
+                Some(Err(error)) => error,
+                _ => negative_errno(libc::EINVAL),
+            };
+        }
         Err(error) => return error,
     }
     if let Some(file) = opened_file.as_ref()
