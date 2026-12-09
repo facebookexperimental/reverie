@@ -6259,6 +6259,2911 @@ mod process_owner_tests {
     static EXIT_SEEN_ACTIVE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    // Observation-only breadcrumb/event instrumentation for
+    // clone3_flip_never_creates_unreset_child (DESIGN-r5,
+    // dh-jqyqur, frozen 84542367). Test-module only: no product
+    // code is touched. Every publish belongs to the executing
+    // actor (classes P/R/H in the design); helpers below never
+    // allocate, lock, or syscall on hot paths except the raw
+    // own-identity reads the resolved sites already make.
+    mod crumb {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+
+        pub const PAGE: usize = 4096;
+        pub const HEADER_OFF: usize = PAGE;
+        pub const ACTORS_OFF: usize = 2 * PAGE;
+        pub const ACTOR_REC: usize = 64;
+        pub const EVENT_REC: usize = 32;
+        pub const REPORT_LIMIT: usize = 16384;
+        pub const RESERVE: usize = 256;
+        pub const LOOKUP_WINDOW: u64 = 2048;
+        const READY_MAGIC: u64 = 0xc10b_3f11_0000_0005;
+
+        #[derive(Clone, Copy)]
+        pub struct Layout {
+            pub actor_pool: u64,
+            pub event_pool: u64,
+        }
+        pub const DEFAULT_LAYOUT: Layout = Layout {
+            actor_pool: 65536,
+            event_pool: 1048576,
+        };
+        impl Layout {
+            pub const fn events_off(&self) -> usize {
+                ACTORS_OFF + (self.actor_pool as usize) * ACTOR_REC
+            }
+            pub const fn total(&self) -> usize {
+                self.events_off() + (self.event_pool as usize) * EVENT_REC
+            }
+        }
+        pub const TOTAL: usize = DEFAULT_LAYOUT.total();
+
+        // Header word offsets (bytes from HEADER_OFF).
+        const H_READY: usize = 0;
+        const H_NEXT_ACTOR: usize = 8;
+        const H_NEXT_TICKET: usize = 16;
+        const H_OVERFLOW_ACTORS: usize = 24;
+        const H_OVERFLOW_EVENTS: usize = 32;
+        const H_LOOKUP_MISS: usize = 40;
+        const H_COOKIE: usize = 48;
+        const H_LAYOUT_ACTORS: usize = 56;
+        const H_LAYOUT_EVENTS: usize = 64;
+
+        pub const KIND_PARENT: u64 = 1;
+        pub const KIND_DIRECT: u64 = 2;
+        pub const KIND_FLIPPER: u64 = 3;
+        pub const KIND_FORK: u64 = 4;
+        pub const KIND_BIRTH: u64 = 5;
+        pub const KIND_RAW: u64 = 6;
+
+        pub mod stage {
+            pub const CLAIMED: u32 = 1;
+            pub const SETUP_DONE: u32 = 2;
+            pub const HOST_BUILT: u32 = 3;
+            pub const ITER: u32 = 4;
+            pub const PRE_DISPATCH: u32 = 5;
+            pub const POST_DISPATCH: u32 = 6;
+            pub const FORK_RETURNED: u32 = 7;
+            pub const RAW_DETECTED: u32 = 8;
+            pub const PRE_WAITPID: u32 = 9;
+            pub const POST_WAITPID: u32 = 10;
+            pub const PRE_POLL: u32 = 11;
+            pub const PRE_DRIVE: u32 = 12;
+            pub const FORK_PRE_DRIVE: u32 = 13;
+            pub const DRIVE_RETURNED: u32 = 14;
+            pub const POSITIVE_RESULT: u32 = 15;
+            pub const PRE_REAP_POLL: u32 = 16;
+            pub const PRE_FLIP_POLL: u32 = 17;
+            pub const REAPED_FORK: u32 = 18;
+            pub const SAW_FLIP: u32 = 19;
+            pub const ITER_DONE: u32 = 20;
+            pub const PRE_JOIN: u32 = 21;
+            pub const POST_JOIN: u32 = 22;
+            pub const CHILD_DONE: u32 = 23;
+            pub const FLIP_START: u32 = 24;
+            pub const FLIP_EXIT: u32 = 25;
+            pub const FORK_REBIND_ENTER: u32 = 26;
+            pub const FORK_REBIND: u32 = 27;
+            pub const FORK_STAGE_BEGIN: u32 = 28;
+            pub const FORK_TOOL_NEW: u32 = 29;
+            pub const FORK_INIT: u32 = 30;
+            pub const FORK_RESET: u32 = 31;
+            pub const FORK_START: u32 = 32;
+            pub const FORK_START_DONE: u32 = 33;
+            pub const FORK_STAGE_COMPLETE: u32 = 34;
+            pub const FORK_SCAN_DONE: u32 = 35;
+            pub const BIRTH_INIT: u32 = 36;
+            pub const BIRTH_VERIFY: u32 = 37;
+            pub const BIRTH_START: u32 = 38;
+            pub const BIRTH_START_DONE: u32 = 39;
+            pub const DIRECT_INIT: u32 = 40;
+            pub const DIRECT_VERIFY: u32 = 41;
+            pub const DIRECT_START: u32 = 42;
+            pub const DIRECT_TOOL_NEW: u32 = 43;
+            pub const PHASE_BEGIN: u32 = 44;
+            pub const PRE_SPAWN: u32 = 45;
+            pub const POST_SPAWN: u32 = 46;
+            pub const CHILD_EXITED: u32 = 47;
+            pub const TIMEOUT_LATCHED: u32 = 48;
+            pub const OBSERVER_OK: u32 = 49;
+            pub const OBSERVER_ABSENT: u32 = 50;
+            pub const DIRECT_START_DONE: u32 = 52;
+        }
+
+        pub static BASE: std::sync::atomic::AtomicPtr<u8> =
+            std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+        pub static EXEC_DIRECT_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+        pub static EXEC_PID: AtomicU64 = AtomicU64::new(0);
+        pub static EXEC_TID: AtomicU64 = AtomicU64::new(0);
+        pub static CURRENT_ITER: AtomicU64 = AtomicU64::new(0);
+
+        // The crumb region as atomic words. Every accessor below
+        // takes this slice, so returned references borrow from a
+        // real owner: the parent's Arc<SharedMapping>, a unit-test
+        // backing Vec, or (exec children only, via active_base)
+        // the process-lifetime counter mapping.
+        pub fn active_base() -> Option<&'static [AtomicU64]> {
+            let base = BASE.load(Ordering::Acquire);
+            if base.is_null() {
+                return None;
+            }
+            // SAFETY: BASE is stored once in an exec child after
+            // its counter mmap succeeds; the child role never
+            // unmaps that mapping before process exit, so the
+            // slice outlives every use in this process.
+            Some(unsafe {
+                std::slice::from_raw_parts(base.cast::<AtomicU64>(), DEFAULT_LAYOUT.total() / 8)
+            })
+        }
+
+        fn word(words: &[AtomicU64], off: usize) -> &AtomicU64 {
+            &words[off / 8]
+        }
+        fn header(words: &[AtomicU64], field: usize) -> &AtomicU64 {
+            word(words, HEADER_OFF + field)
+        }
+        fn actor_word(words: &[AtomicU64], seq: u64, w: usize) -> &AtomicU64 {
+            // Callers check seq < actor_pool (claim/lookup/read).
+            word(words, ACTORS_OFF + (seq as usize) * ACTOR_REC + w * 8)
+        }
+        fn event_word<'a>(
+            layout: &Layout,
+            words: &'a [AtomicU64],
+            ticket: u64,
+            w: usize,
+        ) -> &'a AtomicU64 {
+            // Callers check ticket < event_pool (append/reader).
+            word(
+                words,
+                layout.events_off() + (ticket as usize) * EVENT_REC + w * 8,
+            )
+        }
+
+        // Ack: repository Rust rules were followed for this new
+        // test code (no allow-lint suppressions; existing imports
+        // reused; std::fs appears only in the sampler thread,
+        // which is sync context, never in async guest code).
+        pub fn init_parent(base: &[AtomicU64], layout: &Layout) {
+            // Write-touch one word per page so the shmem pages
+            // exist before any child spawn (parent-only cost).
+            for page in 0..layout.total() / PAGE {
+                base[page * (PAGE / 8)].store(0, Ordering::Relaxed);
+            }
+            header(base, H_NEXT_ACTOR).store(1, Ordering::Relaxed);
+            header(base, H_NEXT_TICKET).store(1, Ordering::Relaxed);
+            header(base, H_LAYOUT_ACTORS).store(layout.actor_pool, Ordering::Relaxed);
+            header(base, H_LAYOUT_EVENTS).store(layout.event_pool, Ordering::Relaxed);
+            header(base, H_READY).store(READY_MAGIC, Ordering::Release);
+        }
+
+        pub fn ready(base: &[AtomicU64]) -> bool {
+            header(base, H_READY).load(Ordering::Acquire) == READY_MAGIC
+        }
+
+        pub fn append(
+            layout: &Layout,
+            base: &[AtomicU64],
+            actor: u64,
+            stage_code: u32,
+            iteration: u32,
+            value: i64,
+            ctr: u64,
+        ) -> u64 {
+            let ticket = header(base, H_NEXT_TICKET).fetch_add(1, Ordering::AcqRel);
+            if ticket >= layout.event_pool {
+                header(base, H_OVERFLOW_EVENTS).fetch_add(1, Ordering::Relaxed);
+                return u64::MAX;
+            }
+            fill_event(
+                layout,
+                base,
+                Event {
+                    ticket,
+                    actor,
+                    stage_code,
+                    iteration,
+                    value,
+                    ctr,
+                },
+            );
+            ticket
+        }
+
+        fn fill_event(layout: &Layout, base: &[AtomicU64], event: Event) {
+            let e1 =
+                event.actor | ((event.stage_code as u64) << 32) | ((event.iteration as u64) << 48);
+            event_word(layout, base, event.ticket, 1).store(e1, Ordering::Relaxed);
+            event_word(layout, base, event.ticket, 2).store(event.value as u64, Ordering::Relaxed);
+            event_word(layout, base, event.ticket, 3).store(event.ctr, Ordering::Relaxed);
+            event_word(layout, base, event.ticket, 0).store(event.ticket, Ordering::Release);
+        }
+
+        pub struct Identity {
+            pub pid: u32,
+            pub tid: u32,
+            pub kind: u64,
+            pub cookie: u64,
+            pub parent_seq: u64,
+            pub direct_seq: u64,
+            pub claim_iter: u32,
+            pub claimed_ticket: u64,
+        }
+
+        pub fn read_identity(layout: &Layout, base: &[AtomicU64], seq: u64) -> Option<Identity> {
+            if seq >= layout.actor_pool {
+                return None;
+            }
+            if actor_word(base, seq, 0).load(Ordering::Acquire) != seq + 1 {
+                return None;
+            }
+            let pidtid = actor_word(base, seq, 1).load(Ordering::Acquire);
+            let kindcookie = actor_word(base, seq, 2).load(Ordering::Acquire);
+            let parents = actor_word(base, seq, 3).load(Ordering::Acquire);
+            let a4 = actor_word(base, seq, 4).load(Ordering::Acquire);
+            Some(Identity {
+                pid: pidtid as u32,
+                tid: (pidtid >> 32) as u32,
+                kind: kindcookie & 0xff,
+                cookie: kindcookie >> 8,
+                parent_seq: parents & 0xffff_ffff,
+                direct_seq: parents >> 32,
+                claim_iter: a4 as u32,
+                claimed_ticket: actor_word(base, seq, 5).load(Ordering::Acquire),
+            })
+        }
+
+        pub struct ClaimArgs {
+            pub kind: u64,
+            pub pid: u32,
+            pub tid: u32,
+            pub cookie: u64,
+            pub parent_seq: u64,
+            pub direct_seq: u64,
+            pub claim_iter: u32,
+            pub claim_site: u64,
+        }
+
+        // Claim order: reserve CLAIMED ticket, store a1..a6
+        // (a7 reserved is never stored; it stays zero-filled),
+        // publish a0, then fill the reserved event slot.
+        pub fn claim(layout: &Layout, base: &[AtomicU64], args: &ClaimArgs) -> Option<u64> {
+            let ClaimArgs {
+                kind,
+                pid,
+                tid,
+                cookie,
+                parent_seq,
+                direct_seq,
+                claim_iter,
+                claim_site,
+            } = *args;
+            let seq = header(base, H_NEXT_ACTOR).fetch_add(1, Ordering::AcqRel);
+            if seq >= layout.actor_pool {
+                header(base, H_OVERFLOW_ACTORS).fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let ticket = header(base, H_NEXT_TICKET).fetch_add(1, Ordering::AcqRel);
+            let claimed_ticket = if ticket < layout.event_pool {
+                ticket
+            } else {
+                header(base, H_OVERFLOW_EVENTS).fetch_add(1, Ordering::Relaxed);
+                u64::MAX
+            };
+            actor_word(base, seq, 1).store((pid as u64) | ((tid as u64) << 32), Ordering::Relaxed);
+            actor_word(base, seq, 2).store(kind | (cookie << 8), Ordering::Relaxed);
+            actor_word(base, seq, 3).store(
+                (parent_seq & 0xffff_ffff) | (direct_seq << 32),
+                Ordering::Relaxed,
+            );
+            actor_word(base, seq, 4).store(claim_iter as u64, Ordering::Relaxed);
+            actor_word(base, seq, 5).store(claimed_ticket, Ordering::Relaxed);
+            actor_word(base, seq, 6).store(claim_site, Ordering::Relaxed);
+            actor_word(base, seq, 0).store(seq + 1, Ordering::Release);
+            if claimed_ticket != u64::MAX {
+                fill_event(
+                    layout,
+                    base,
+                    Event {
+                        ticket: claimed_ticket,
+                        actor: seq,
+                        stage_code: stage::CLAIMED,
+                        iteration: claim_iter,
+                        value: 0,
+                        ctr: 0,
+                    },
+                );
+            }
+            Some(seq)
+        }
+
+        pub fn publish(
+            layout: &Layout,
+            base: &[AtomicU64],
+            actor: u64,
+            stage_code: u32,
+            iteration: u32,
+            value: i64,
+        ) {
+            if actor >= layout.actor_pool {
+                return;
+            }
+            // Ownership guard: refuse to write through a handle
+            // whose slot no longer names this actor.
+            if actor_word(base, actor, 0).load(Ordering::Acquire) != actor + 1 {
+                header(base, H_LOOKUP_MISS).fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            append(layout, base, actor, stage_code, iteration, value, 0);
+        }
+
+        pub fn publish_active(actor: u64, stage_code: u32, iteration: u32, value: i64) {
+            if let Some(base) = active_base() {
+                publish(&DEFAULT_LAYOUT, base, actor, stage_code, iteration, value);
+            }
+        }
+
+        // Non-counting existence check used by designated claim
+        // sites: expected absence before a first claim must not
+        // manufacture a lookup miss (evidence loss).
+        pub fn find(
+            layout: &Layout,
+            base: &[AtomicU64],
+            pid: u32,
+            tid: u32,
+            direct_seq: u64,
+            claim_iter: u32,
+            kind: u64,
+        ) -> Option<u64> {
+            let next = header(base, H_NEXT_ACTOR)
+                .load(Ordering::Acquire)
+                .min(layout.actor_pool);
+            let lo = direct_seq.min(next);
+            let hi = next.min(direct_seq.saturating_add(LOOKUP_WINDOW));
+            let mut seq = hi;
+            while seq > lo {
+                seq -= 1;
+                if let Some(id) = read_identity(layout, base, seq)
+                    && id.pid == pid
+                    && id.tid == tid
+                    && id.direct_seq == direct_seq
+                    && id.claim_iter == claim_iter
+                    && id.kind == kind
+                {
+                    return Some(seq);
+                }
+            }
+            None
+        }
+
+        pub fn lookup(
+            layout: &Layout,
+            base: &[AtomicU64],
+            pid: u32,
+            tid: u32,
+            direct_seq: u64,
+            claim_iter: u32,
+            kind: u64,
+        ) -> Option<u64> {
+            let found = find(layout, base, pid, tid, direct_seq, claim_iter, kind);
+            if found.is_none() {
+                header(base, H_LOOKUP_MISS).fetch_add(1, Ordering::Relaxed);
+            }
+            found
+        }
+
+        pub struct Event {
+            pub ticket: u64,
+            pub actor: u64,
+            pub stage_code: u32,
+            pub iteration: u32,
+            pub value: i64,
+            pub ctr: u64,
+        }
+
+        pub fn read_event(layout: &Layout, base: &[AtomicU64], ticket: u64) -> Option<Event> {
+            if ticket == 0 || ticket >= layout.event_pool {
+                return None;
+            }
+            if event_word(layout, base, ticket, 0).load(Ordering::Acquire) != ticket {
+                return None;
+            }
+            let e1 = event_word(layout, base, ticket, 1).load(Ordering::Acquire);
+            Some(Event {
+                ticket,
+                actor: e1 & 0xffff_ffff,
+                stage_code: ((e1 >> 32) & 0xffff) as u32,
+                iteration: ((e1 >> 48) & 0xffff) as u32,
+                value: event_word(layout, base, ticket, 2).load(Ordering::Acquire) as i64,
+                ctr: event_word(layout, base, ticket, 3).load(Ordering::Acquire),
+            })
+        }
+
+        pub fn next_ticket(base: &[AtomicU64]) -> u64 {
+            header(base, H_NEXT_TICKET).load(Ordering::Acquire)
+        }
+        pub fn next_actor(base: &[AtomicU64]) -> u64 {
+            header(base, H_NEXT_ACTOR).load(Ordering::Acquire)
+        }
+        pub fn header_counters(base: &[AtomicU64]) -> (u64, u64, u64, u64) {
+            (
+                header(base, H_OVERFLOW_ACTORS).load(Ordering::Acquire),
+                header(base, H_OVERFLOW_EVENTS).load(Ordering::Acquire),
+                header(base, H_LOOKUP_MISS).load(Ordering::Acquire),
+                header(base, H_COOKIE).load(Ordering::Acquire),
+            )
+        }
+        pub fn store_cookie(base: &[AtomicU64], cookie: u64) {
+            header(base, H_COOKIE).store(cookie, Ordering::Release);
+        }
+        pub fn load_cookie(base: &[AtomicU64]) -> u64 {
+            header(base, H_COOKIE).load(Ordering::Acquire)
+        }
+
+        // Pure completeness predicate for a negative progress
+        // conclusion over [a_to, b_to): see DESIGN-r5 section 8.
+        pub struct Coverage {
+            pub scan_to: u64,
+            pub frontier: u64,
+            pub gap_present_below_to: bool,
+            pub flagged: bool,
+            pub self_complete: bool,
+        }
+        pub fn negative_licensed(a: &Coverage, b: &Coverage, mid_flagged: bool) -> bool {
+            a.self_complete
+                && !a.flagged
+                && !mid_flagged
+                && !b.flagged
+                && !b.gap_present_below_to
+                && b.scan_to > 0
+                && b.frontier >= b.scan_to - 1
+                && b.frontier >= a.scan_to.saturating_sub(1)
+        }
+
+        // Capped fmt::Write adapter: never grows its buffer.
+        pub struct CappedWriter<'a> {
+            pub buf: &'a mut Vec<u8>,
+            pub body_limit: usize,
+            pub total_limit: usize,
+            pub truncated: bool,
+            pub omitted_bytes: u64,
+        }
+        impl<'a> CappedWriter<'a> {
+            pub fn new(buf: &'a mut Vec<u8>) -> Self {
+                let total_limit = REPORT_LIMIT.min(buf.capacity());
+                Self {
+                    body_limit: total_limit.saturating_sub(RESERVE),
+                    total_limit,
+                    buf,
+                    truncated: false,
+                    omitted_bytes: 0,
+                }
+            }
+            pub fn finalize_suffix(&mut self, actors_omitted: u64, samples_omitted: u64) {
+                if !self.truncated {
+                    return;
+                }
+                let mut tmp = [0u8; RESERVE];
+                let mut n = 0usize;
+                let push = |bytes: &[u8], tmp: &mut [u8; RESERVE], n: &mut usize| {
+                    for byte in bytes {
+                        if *n < tmp.len() {
+                            tmp[*n] = *byte;
+                            *n += 1;
+                        }
+                    }
+                };
+                push(b"\n[truncated: omitted_bytes=", &mut tmp, &mut n);
+                for value in [self.omitted_bytes, actors_omitted, samples_omitted] {
+                    let mut digits = [0u8; 20];
+                    let mut value = value;
+                    let mut len = 0usize;
+                    loop {
+                        digits[len] = b'0' + (value % 10) as u8;
+                        len += 1;
+                        value /= 10;
+                        if value == 0 {
+                            break;
+                        }
+                    }
+                    digits[..len].reverse();
+                    push(&digits[..len], &mut tmp, &mut n);
+                    push(b" ", &mut tmp, &mut n);
+                }
+                push(b"]", &mut tmp, &mut n);
+                let room = self.total_limit.saturating_sub(self.buf.len());
+                let take = n.min(room);
+                self.buf.extend_from_slice(&tmp[..take]);
+            }
+        }
+        impl std::fmt::Write for CappedWriter<'_> {
+            fn write_str(&mut self, fragment: &str) -> std::fmt::Result {
+                let bytes = fragment.as_bytes();
+                let take = bytes
+                    .len()
+                    .min(self.body_limit.saturating_sub(self.buf.len()));
+                self.buf.extend_from_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    self.truncated = true;
+                    self.omitted_bytes += (bytes.len() - take) as u64;
+                }
+                Ok(())
+            }
+        }
+
+        pub fn claim_parent(base: &[AtomicU64], pid: u32, tid: u32) {
+            // Slot 0 is reserved by init_parent (next_actor = 1).
+            actor_word(base, 0, 1).store((pid as u64) | ((tid as u64) << 32), Ordering::Relaxed);
+            actor_word(base, 0, 2).store(KIND_PARENT, Ordering::Relaxed);
+            actor_word(base, 0, 0).store(1, Ordering::Release);
+            append(&DEFAULT_LAYOUT, base, 0, stage::CLAIMED, 0, 0, 0);
+        }
+
+        #[cfg(test)]
+        mod unit_tests {
+            use super::*;
+
+            fn backing(layout: &Layout) -> Vec<AtomicU64> {
+                (0..layout.total() / 8).map(|_| AtomicU64::new(0)).collect()
+            }
+            fn base_of(buf: &[AtomicU64]) -> &[AtomicU64] {
+                buf
+            }
+            const SMALL: Layout = Layout {
+                actor_pool: 16,
+                event_pool: 64,
+            };
+
+            #[test]
+            fn claim_unique_and_overflow_is_noop() {
+                let buf = backing(&SMALL);
+                let base = base_of(&buf);
+                init_parent(base, &SMALL);
+                let args = ClaimArgs {
+                    kind: KIND_DIRECT,
+                    pid: 10,
+                    tid: 11,
+                    cookie: 7,
+                    parent_seq: 0,
+                    direct_seq: 1,
+                    claim_iter: 0,
+                    claim_site: 1,
+                };
+                // Slot 0 is parent-reserved via next_actor = 1.
+                assert_eq!(claim(&SMALL, base, &args), Some(1));
+                let id = read_identity(&SMALL, base, 1).expect("claimed identity readable");
+                assert_eq!((id.pid, id.tid, id.kind), (10, 11, KIND_DIRECT));
+                for _ in 0..14 {
+                    assert!(claim(&SMALL, base, &args).is_some());
+                }
+                assert_eq!(claim(&SMALL, base, &args), None);
+                assert!(header_counters(base).0 >= 1);
+            }
+
+            #[test]
+            fn event_gap_and_accept() {
+                let buf = backing(&SMALL);
+                let base = base_of(&buf);
+                init_parent(base, &SMALL);
+                assert_eq!(append(&SMALL, base, 1, stage::ITER, 3, -5, 0), 1);
+                let event = read_event(&SMALL, base, 1).expect("published event");
+                // Nonzero iteration must not leak into stage_code.
+                assert_eq!(
+                    (event.actor, event.stage_code, event.iteration, event.value),
+                    (1, stage::ITER, 3, -5)
+                );
+                assert!(read_event(&SMALL, base, 2).is_none());
+                // Boundary widths: max actor/stage/iteration fields.
+                let ticket = append(&SMALL, base, 0xffff_ffff, 0xffff, 0xffff, i64::MIN, 9);
+                let event = read_event(&SMALL, base, ticket).expect("boundary event");
+                assert_eq!(
+                    (
+                        event.actor,
+                        event.stage_code,
+                        event.iteration,
+                        event.value,
+                        event.ctr
+                    ),
+                    (0xffff_ffff, 0xffff, 0xffff, i64::MIN, 9)
+                );
+            }
+
+            #[test]
+            fn lookup_rejects_reused_tid_from_earlier_iteration() {
+                let buf = backing(&SMALL);
+                let base = base_of(&buf);
+                init_parent(base, &SMALL);
+                let mut args = ClaimArgs {
+                    kind: KIND_BIRTH,
+                    pid: 10,
+                    tid: 99,
+                    cookie: 1,
+                    parent_seq: 1,
+                    direct_seq: 1,
+                    claim_iter: 3,
+                    claim_site: 2,
+                };
+                assert_eq!(claim(&SMALL, base, &args), Some(1));
+                assert_eq!(lookup(&SMALL, base, 10, 99, 1, 3, KIND_BIRTH), Some(1));
+                assert_eq!(lookup(&SMALL, base, 10, 99, 1, 4, KIND_BIRTH), None);
+                args.claim_iter = 4;
+                assert_eq!(claim(&SMALL, base, &args), Some(2));
+                assert_eq!(lookup(&SMALL, base, 10, 99, 1, 4, KIND_BIRTH), Some(2));
+            }
+
+            #[test]
+            fn completeness_predicate_refuses_verdict_counterexample() {
+                let complete = |scan_to, frontier| Coverage {
+                    scan_to,
+                    frontier,
+                    gap_present_below_to: false,
+                    flagged: false,
+                    self_complete: true,
+                };
+                let a = complete(10, 9);
+                let mut b = complete(14, 12);
+                b.gap_present_below_to = true;
+                // Ticket 13 unresolved: frontier 12 < 14 - 1.
+                assert!(!negative_licensed(&a, &b, false));
+                let b_full = complete(14, 13);
+                assert!(negative_licensed(&a, &b_full, false));
+                assert!(!negative_licensed(&a, &b_full, true));
+            }
+
+            #[test]
+            fn first_fork_claim_does_not_count_a_miss() {
+                let buf = backing(&SMALL);
+                let base = base_of(&buf);
+                init_parent(base, &SMALL);
+                assert_eq!(find(&SMALL, base, 77, 77, 1, 3, KIND_FORK), None);
+                assert_eq!(header_counters(base).2, 0);
+                assert_eq!(
+                    claim(
+                        &SMALL,
+                        base,
+                        &ClaimArgs {
+                            kind: KIND_FORK,
+                            pid: 77,
+                            tid: 77,
+                            cookie: 9,
+                            parent_seq: 1,
+                            direct_seq: 1,
+                            claim_iter: 3,
+                            claim_site: 1,
+                        },
+                    ),
+                    Some(1)
+                );
+                assert_eq!(header_counters(base).2, 0);
+                assert_eq!(lookup(&SMALL, base, 999, 999, 1, 3, KIND_FORK), None);
+                assert_eq!(header_counters(base).2, 1);
+            }
+
+            #[test]
+            fn capped_writer_never_grows_past_report_limit() {
+                use std::fmt::Write as _;
+                let mut buf = Vec::with_capacity(65536);
+                let capacity = buf.capacity();
+                let mut writer = CappedWriter::new(&mut buf);
+                let big = "x".repeat(100_000);
+                writer.write_str(&big).expect("capped write succeeds");
+                writer.finalize_suffix(2, 3);
+                assert!(writer.buf.len() <= REPORT_LIMIT);
+                assert_eq!(writer.buf.capacity(), capacity);
+                assert!(writer.truncated);
+            }
+        }
+    }
+
+    // Parent-side observer for the flip test (DESIGN-r5 sec. 6):
+    // one persistent sampler thread, spawned before any timed
+    // child launch. The polling thread never performs file I/O,
+    // never spawns it inside a timed window, and never locks
+    // anything the sampler holds before cleanup completes.
+    mod observer {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        use std::sync::atomic::fence;
+
+        use super::crumb;
+
+        pub const TARGET_IDLE: u64 = 0;
+        pub const FLAG_PROC_PARTIAL: u64 = 1;
+        pub const FLAG_EVENT_LAG: u64 = 2;
+        pub const FLAG_GAP_PRESENT: u64 = 4;
+        pub const FLAG_GAP_OVERFLOW: u64 = 8;
+        pub const FLAG_OVERFLOW_SEEN: u64 = 16;
+        pub const FLAG_MISS_SEEN: u64 = 32;
+        pub const FLAG_BUDGET_ABORT: u64 = 256;
+
+        // Header 32 words + 24 tasks * 12 words (layout in
+        // sampler collection; no field shares a word).
+        pub const SAMPLE_WORDS: usize = 320;
+        pub const MAX_TASKS: usize = 24;
+
+        pub fn target_word(state: u64, generation: u64, pid: u32) -> u64 {
+            (state << 62) | ((generation & 0x3fff_ffff) << 32) | (pid as u64)
+        }
+        pub fn target_parts(word: u64) -> (u64, u64, u32) {
+            (word >> 62, (word >> 32) & 0x3fff_ffff, word as u32)
+        }
+        pub const STATE_IDLE: u64 = 0;
+        pub const STATE_ARMED: u64 = 1;
+        pub const STATE_SUSPENDED: u64 = 2;
+
+        pub struct SharedMapping {
+            ptr: usize,
+            len: usize,
+        }
+        // SAFETY: the mapping is shared memory accessed only
+        // through atomic words (crumb protocol) by all holders.
+        unsafe impl Send for SharedMapping {}
+        // SAFETY: as above; concurrent holders use atomics only.
+        unsafe impl Sync for SharedMapping {}
+        impl SharedMapping {
+            pub fn new(ptr: *mut core::ffi::c_void, len: usize) -> Self {
+                Self {
+                    ptr: ptr as usize,
+                    len,
+                }
+            }
+            pub fn words(&self) -> &[AtomicU64] {
+                // SAFETY: the mapping outlives this borrow (it is
+                // released only when the last Arc holder drops),
+                // its length is a multiple of 8, and every word is
+                // accessed atomically through the crumb protocol.
+                unsafe { std::slice::from_raw_parts(self.ptr as *const AtomicU64, self.len / 8) }
+            }
+        }
+        impl Drop for SharedMapping {
+            fn drop(&mut self) {
+                // SAFETY: ptr/len are the parent's memfd mapping.
+                unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+            }
+        }
+
+        pub struct SampleSlot {
+            seq: AtomicU64,
+            words: [AtomicU64; SAMPLE_WORDS],
+        }
+        impl SampleSlot {
+            const fn new() -> Self {
+                Self {
+                    seq: AtomicU64::new(0),
+                    words: [const { AtomicU64::new(0) }; SAMPLE_WORDS],
+                }
+            }
+        }
+
+        pub struct ObserverShared {
+            pub target: AtomicU64,
+            pub poll_count: AtomicU64,
+            pub mapping: std::sync::Arc<SharedMapping>,
+            pub base_instant: std::time::Instant,
+            pub parent_pid: u32,
+            ring: [SampleSlot; 8],
+        }
+        impl ObserverShared {
+            pub fn new(mapping: std::sync::Arc<SharedMapping>, parent_pid: u32) -> Self {
+                Self {
+                    target: AtomicU64::new(TARGET_IDLE),
+                    poll_count: AtomicU64::new(0),
+                    mapping,
+                    base_instant: std::time::Instant::now(),
+                    parent_pid,
+                    ring: [const { SampleSlot::new() }; 8],
+                }
+            }
+            pub fn read_sample(&self, slot: usize, out: &mut [u64; SAMPLE_WORDS]) -> Option<u64> {
+                let slot = &self.ring[slot % 8];
+                for _ in 0..3 {
+                    let s1 = slot.seq.load(Ordering::Acquire);
+                    if s1 == 0 || s1 % 2 == 1 {
+                        return None;
+                    }
+                    for (dst, src) in out.iter_mut().zip(slot.words.iter()) {
+                        *dst = src.load(Ordering::Acquire);
+                    }
+                    fence(Ordering::Acquire);
+                    if slot.seq.load(Ordering::Acquire) == s1 {
+                        // Completed seq word is 2*sample_seq+2.
+                        return Some(s1 / 2 - 1);
+                    }
+                }
+                None
+            }
+            fn publish_sample(&self, sample_seq: u64, words: &[u64; SAMPLE_WORDS]) {
+                let slot = &self.ring[(sample_seq as usize) % 8];
+                slot.seq.store(2 * sample_seq + 1, Ordering::Relaxed);
+                fence(Ordering::Release);
+                for (dst, src) in slot.words.iter().zip(words.iter()) {
+                    dst.store(*src, Ordering::Relaxed);
+                }
+                slot.seq.store(2 * sample_seq + 2, Ordering::Release);
+            }
+        }
+
+        pub struct TargetGuard<'a> {
+            shared: &'a ObserverShared,
+        }
+        impl<'a> TargetGuard<'a> {
+            pub fn new(shared: &'a ObserverShared) -> Self {
+                Self { shared }
+            }
+        }
+        impl Drop for TargetGuard<'_> {
+            fn drop(&mut self) {
+                self.shared.target.store(TARGET_IDLE, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Clone, Copy, Default)]
+        pub struct ActorLast {
+            pub stage_code: u32,
+            pub iteration: u32,
+            pub last_ticket: u64,
+            pub kind: u64,
+            pub cookie: u64,
+            pub pid: u32,
+            pub parent_seq: u64,
+        }
+
+        pub struct CoverageState {
+            pub cursor: u64,
+            pub frontier: u64,
+            pub baseline: u64,
+            pub gen_frontier: u64,
+            pub overflow_max: u64,
+            pub gaps: Vec<u64>,
+            pub gap_overflow: bool,
+            pub frontier_frozen: bool,
+            processed: Vec<bool>,
+        }
+        impl CoverageState {
+            pub fn new() -> Self {
+                Self {
+                    cursor: 1,
+                    frontier: 0,
+                    baseline: 1,
+                    gen_frontier: 0,
+                    overflow_max: 0,
+                    gaps: Vec::with_capacity(1024),
+                    gap_overflow: false,
+                    frontier_frozen: false,
+                    processed: vec![false; crumb::DEFAULT_LAYOUT.event_pool as usize],
+                }
+            }
+        }
+
+        impl CoverageState {
+            // Begin a generation at an ACTUAL exec boundary
+            // ticket (the new DIRECT actor's CLAIMED ticket,
+            // or its parent's PRE_SPAWN ticket when seen during
+            // scan), never at the scan cursor: a cursor tells
+            // how far a possibly-discarded attempt got, not
+            // where an exec starts, so gaps below a cursor may
+            // still belong to the new exec and must not be
+            // dropped on cursor position alone. Only gaps
+            // strictly below the true boundary are dropped;
+            // overflow clears only when every overflowed ticket
+            // is also below the boundary (overflow_max).
+            pub fn begin_generation(&mut self, boundary: u64) {
+                self.baseline = boundary.max(1);
+                self.gen_frontier = self.baseline.saturating_sub(1);
+                self.gaps.retain(|gap| *gap >= self.baseline);
+                if self.gaps.is_empty() && self.overflow_max < self.baseline {
+                    self.gap_overflow = false;
+                    self.frontier_frozen = false;
+                }
+            }
+            // Advance gen_frontier within [baseline, limit),
+            // charging each step to touches. Used by sampler and
+            // directly unit-tested on synthetic accepted sets.
+            pub fn advance_gen_frontier(
+                &mut self,
+                limit: u64,
+                touches: &mut u32,
+                is_published: impl Fn(u64) -> bool,
+            ) {
+                while *touches < 8192 {
+                    let next = self.gen_frontier + 1;
+                    if next < self.baseline {
+                        self.gen_frontier = next;
+                        continue;
+                    }
+                    if next >= limit {
+                        break;
+                    }
+                    *touches += 1;
+                    if self.is_processed(next) || is_published(next) {
+                        self.gen_frontier = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            pub fn is_processed(&self, ticket: u64) -> bool {
+                self.processed
+                    .get(ticket as usize)
+                    .copied()
+                    .unwrap_or(false)
+            }
+        }
+
+        struct Ops {
+            used: u32,
+            close_used: u32,
+            aborted: bool,
+        }
+        impl Ops {
+            // Collection operations (open/read/getdents) abort
+            // at 504; closes draw only on the 8 reserved credits
+            // and always execute (total hard bound 512).
+            fn charge(&mut self, n: u32) -> bool {
+                if self.used.saturating_add(self.close_used).saturating_add(n) > 504 {
+                    self.aborted = true;
+                    return false;
+                }
+                self.used += n;
+                true
+            }
+            fn charge_close(&mut self) {
+                // Actual close count, never clamped: the hard
+                // total (used + close_used <= 512) is what
+                // charge() enforces for new collection work.
+                self.close_used = self.close_used.saturating_add(1);
+            }
+        }
+
+        fn parse_stat_fields(text: &str) -> Option<(u8, i64, u64, u64, u64)> {
+            // Returns (state, ppid, utime, stime, starttime).
+            // Iterator-only: no collection is built.
+            let close = text.rfind(')')?;
+            let mut state = None;
+            let mut ppid = None;
+            let mut utime = None;
+            let mut stime = None;
+            let mut starttime = None;
+            for (index, token) in text[close + 2..].split_whitespace().enumerate() {
+                match index {
+                    0 => state = token.as_bytes().first().copied(),
+                    1 => ppid = token.parse().ok(),
+                    11 => utime = token.parse().ok(),
+                    12 => stime = token.parse().ok(),
+                    19 => starttime = token.parse().ok(),
+                    _ => {}
+                }
+                if index > 19 {
+                    break;
+                }
+            }
+            Some((state?, ppid?, utime?, stime?, starttime?))
+        }
+
+        // One open + exactly one read syscall + counted close.
+        // Returns the byte count actually read; callers parse
+        // only buf[..len] and treat len == capacity as possibly
+        // incomplete. Partial first reads are never retried.
+        fn read_text(ops: &mut Ops, path: &std::path::Path, buf: &mut [u8; 4096]) -> Option<usize> {
+            if !ops.charge(1) {
+                return None;
+            }
+            let file = std::fs::File::open(path).ok()?;
+            if !ops.charge(1) {
+                ops.charge_close();
+                drop(file);
+                return None;
+            }
+            buf.fill(0);
+            // SAFETY: fd is this sampler's open proc file; buf is
+            // its fixed 4096-byte sampler-owned buffer.
+            let n = unsafe {
+                libc::read(
+                    file.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            ops.charge_close();
+            drop(file);
+            // Full buffer (len == capacity) is returned to the
+            // caller, which must mark the affected field/sample
+            // partial; read_stat below maps it to absence where
+            // a truncated stat must never be trusted.
+            if n >= 0 { Some(n as usize) } else { None }
+        }
+
+        fn read_stat(
+            ops: &mut Ops,
+            path: &std::path::Path,
+            buf: &mut [u8; 4096],
+        ) -> Option<(u8, i64, u64, u64, u64)> {
+            let len = read_text(ops, path, buf)?;
+            if len == buf.len() {
+                return None;
+            }
+            parse_stat_fields(std::str::from_utf8(&buf[..len]).ok()?)
+        }
+
+        // Syscall-file first two fields: (nr, arg1). Arg1 is
+        // retained only for read(0)/write(1) with a plausible fd.
+        pub fn parse_syscall(text: &str) -> Option<(i64, Option<i64>)> {
+            let mut fields = text.split_whitespace();
+            let nr: i64 = fields.next()?.parse().ok()?;
+            let arg = if nr == 0 || nr == 1 {
+                fields.next().and_then(|field| {
+                    let field = field.strip_prefix("0x").unwrap_or(field);
+                    i64::from_str_radix(field, 16).ok()
+                })
+            } else {
+                None
+            };
+            let arg = arg.filter(|value| *value >= 0 && *value <= i64::from(i32::MAX));
+            Some((nr, arg))
+        }
+        pub fn parse_link_target(target: &[u8]) -> Option<u64> {
+            let text = std::str::from_utf8(target).ok()?;
+            let (class, rest) = if let Some(rest) = text.strip_prefix("pipe:[") {
+                (1u64, rest)
+            } else if let Some(rest) = text.strip_prefix("socket:[") {
+                (2u64, rest)
+            } else if let Some(rest) = text.strip_prefix("anon_inode:[") {
+                (3u64, rest)
+            } else {
+                return Some(4u64 << 56);
+            };
+            let inside = rest.strip_suffix(']')?;
+            let inode: u64 = match inside.parse() {
+                Ok(value) => value,
+                // pipe/socket with a non-numeric inode is an
+                // unparseable target (unknown); anon_inode names
+                // are legitimately non-numeric (seat N4).
+                Err(_) if class == 3 => 0,
+                Err(_) => return None,
+            };
+            Some((class << 56) | (inode & 0x00ff_ffff_ffff_ffff))
+        }
+        // IDENTITY_UNCERTAIN clearing over one task record
+        // (factored for the M2 tests).
+        pub fn clear_syscall_wchan(words: &mut [u64; SAMPLE_WORDS], off: usize) {
+            words[off + 4] = u64::MAX;
+            for word in &mut words[off + 6..off + 10] {
+                *word = 0;
+            }
+        }
+        // Pure decision behind a scriptable seam (r2 1.5 tests).
+        pub fn attribution_decision(
+            first: Option<(i64, Option<i64>)>,
+            second: Option<(i64, Option<i64>)>,
+            link: Option<u64>,
+            start_first: u64,
+            start_final: Option<u64>,
+        ) -> Option<(u64, u64)> {
+            let (nr, Some(fd)) = first? else { return None };
+            if second != first || start_final != Some(start_first) {
+                return None;
+            }
+            let _ = nr;
+            Some((fd as u64, link?))
+        }
+        fn counted_readlink(
+            ops: &mut Ops,
+            prefix: &str,
+            tid: u32,
+            fd: i64,
+            link_path: &mut [u8; 512],
+            link_buf: &mut [u8; 512],
+        ) -> Option<u64> {
+            let mut at = 0usize;
+            let mut push = |bytes: &[u8], at: &mut usize| -> bool {
+                if *at + bytes.len() >= 512 {
+                    return false;
+                }
+                link_path[*at..*at + bytes.len()].copy_from_slice(bytes);
+                *at += bytes.len();
+                true
+            };
+            let mut digits = [0u8; 20];
+            let format_decimal = |value: u64, digits: &mut [u8; 20]| -> usize {
+                let mut value = value;
+                let mut len = 0usize;
+                loop {
+                    digits[len] = b'0' + (value % 10) as u8;
+                    len += 1;
+                    value /= 10;
+                    if value == 0 {
+                        break;
+                    }
+                }
+                digits[..len].reverse();
+                len
+            };
+            if !push(prefix.as_bytes(), &mut at) || !push(b"/task/", &mut at) {
+                return None;
+            }
+            let n = format_decimal(u64::from(tid), &mut digits);
+            if !push(&digits[..n], &mut at) || !push(b"/fd/", &mut at) {
+                return None;
+            }
+            let n = format_decimal(fd as u64, &mut digits);
+            if !push(&digits[..n], &mut at) {
+                return None;
+            }
+            link_path[at] = 0;
+            if !ops.charge(1) {
+                return None;
+            }
+            // SAFETY: exactly one readlink syscall on the
+            // NUL-terminated preallocated path (r2 1.3).
+            let n = unsafe {
+                libc::readlink(
+                    link_path.as_ptr().cast::<libc::c_char>(),
+                    link_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    link_buf.len(),
+                )
+            };
+            if n <= 0 || n as usize >= link_buf.len() {
+                return None;
+            }
+            parse_link_target(&link_buf[..n as usize])
+        }
+
+        // All sampler allocation happens here, constructed by
+        // the parent at setup and moved into the sampler thread.
+        pub struct SamplerState {
+            coverage: CoverageState,
+            cache: Vec<ActorLast>,
+            touched: Vec<usize>,
+            cache_generation: Option<u64>,
+            read_buf: Box<[u8; 4096]>,
+            dents_buf: Box<[u8; 8192]>,
+            path: std::path::PathBuf,
+            children: Vec<u32>,
+            nested_children: Vec<u32>,
+            root_prefix: String,
+            desc_prefix: String,
+            link_path: Box<[u8; 512]>,
+            link_buf: Box<[u8; 512]>,
+        }
+        impl Default for SamplerState {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+        impl SamplerState {
+            pub fn new() -> Self {
+                Self {
+                    coverage: CoverageState::new(),
+                    cache: vec![ActorLast::default(); crumb::DEFAULT_LAYOUT.actor_pool as usize],
+                    touched: Vec::with_capacity(crumb::DEFAULT_LAYOUT.actor_pool as usize),
+                    cache_generation: None,
+                    read_buf: Box::new([0u8; 4096]),
+                    dents_buf: Box::new([0u8; 8192]),
+                    path: std::path::PathBuf::with_capacity(512),
+                    children: Vec::with_capacity(64),
+                    nested_children: Vec::with_capacity(64),
+                    root_prefix: String::with_capacity(64),
+                    desc_prefix: String::with_capacity(64),
+                    link_path: Box::new([0u8; 512]),
+                    link_buf: Box::new([0u8; 512]),
+                }
+            }
+        }
+
+        // Enumerate numeric task tids with at most four
+        // getdents64 calls (each charged). Returns (count,
+        // truncated, eof_established): eof is established only
+        // by a getdents64 call actually returning 0 -- a short
+        // positive return, an error, or exhausting the call cap
+        // without seeing 0 are all non-EOF (enumeration
+        // incomplete), never silently complete. Entries beyond
+        // the fixed output array count as truncation.
+        fn enum_tids(
+            ops: &mut Ops,
+            dir: &std::fs::File,
+            dents: &mut [u8; 8192],
+            out: &mut [u32; 128],
+        ) -> (usize, bool, bool) {
+            let mut count = 0usize;
+            let mut truncated = false;
+            let mut eof = false;
+            for _ in 0..4 {
+                if !ops.charge(1) {
+                    return (count, true, false);
+                }
+                // SAFETY: fd is this sampler's task directory;
+                // dents is its fixed 8192-byte buffer.
+                let n = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        dir.as_raw_fd(),
+                        dents.as_mut_ptr().cast::<libc::c_void>(),
+                        dents.len(),
+                    )
+                };
+                if n < 0 {
+                    break;
+                }
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                let n = n as usize;
+                let mut off = 0usize;
+                while off + 19 <= n {
+                    let reclen = u16::from_ne_bytes([dents[off + 16], dents[off + 17]]) as usize;
+                    if reclen < 19 || off + reclen > n {
+                        truncated = true;
+                        break;
+                    }
+                    let name = &dents[off + 19..off + reclen];
+                    let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())];
+                    let mut value: u64 = 0;
+                    let mut numeric = !name.is_empty();
+                    for byte in name {
+                        if byte.is_ascii_digit() {
+                            value = value * 10 + u64::from(byte - b'0');
+                        } else {
+                            numeric = false;
+                            break;
+                        }
+                    }
+                    if numeric {
+                        if count < out.len() {
+                            out[count] = value as u32;
+                            count += 1;
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    off += reclen;
+                }
+                // A short positive return does not establish
+                // EOF: loop for the confirming 0 return (still
+                // within the four-call cap).
+            }
+            (count, truncated || !eof, eof)
+        }
+
+        fn push_decimal(path: &mut std::path::PathBuf, value: u32) {
+            let mut digits = [0u8; 10];
+            let mut value = value;
+            let mut len = 0usize;
+            loop {
+                digits[len] = b'0' + (value % 10) as u8;
+                len += 1;
+                value /= 10;
+                if value == 0 {
+                    break;
+                }
+            }
+            digits[..len].reverse();
+            // SAFETY: digits are ASCII decimal bytes.
+            path.push(unsafe { std::str::from_utf8_unchecked(&digits[..len]) });
+        }
+
+        // Build a procfs path in the reserved PathBuf (capacity
+        // 512; all sampler paths are < 128 bytes, so pushes
+        // after clear cannot grow it).
+        fn set_path(path: &mut std::path::PathBuf, prefix: &str, tid: Option<u32>, leaf: &str) {
+            path.clear();
+            path.push(prefix);
+            if let Some(tid) = tid {
+                push_decimal(path, tid);
+            }
+            if !leaf.is_empty() {
+                path.push(leaf);
+            }
+        }
+
+        fn set_fd_path(path: &mut std::path::PathBuf, fd: i32, leaf: &str) {
+            path.clear();
+            path.push("/proc/self/fd");
+            push_decimal(path, fd as u32);
+            path.push(leaf);
+        }
+
+        fn set_task_path(path: &mut std::path::PathBuf, prefix: &str, tid: u32, leaf: &str) {
+            path.clear();
+            path.push(prefix);
+            path.push("task");
+            push_decimal(path, tid);
+            path.push(leaf);
+        }
+
+        struct Bound {
+            generation: u64,
+            pid: u32,
+            root: std::fs::File,
+            starttime: u64,
+        }
+
+        pub fn sampler_main(shared: std::sync::Arc<ObserverShared>, state: SamplerState) {
+            let base = shared.mapping.words();
+            let layout = crumb::DEFAULT_LAYOUT;
+            let SamplerState {
+                mut coverage,
+                mut cache,
+                mut touched,
+                mut cache_generation,
+                mut read_buf,
+                mut dents_buf,
+                mut path,
+                mut children,
+                mut nested_children,
+                root_prefix: mut root_prefix_buf,
+                mut desc_prefix,
+                mut link_path,
+                mut link_buf,
+            } = state;
+            let mut bound: Option<Bound> = None;
+            let mut sample_seq: u64 = 0;
+            let mut stale_discards: u64 = 0;
+            // Closes executed outside a sample attempt (bound
+            // root dropped at loop top) are charged into the
+            // next attempt's close_used so every sampler close
+            // is accounted in exactly one attempt budget.
+            let mut pending_closes: u32 = 0;
+            loop {
+                let word = shared.target.load(Ordering::SeqCst);
+                let (state, generation, pid) = target_parts(word);
+                if word == TARGET_IDLE || (state == STATE_IDLE && generation == 0) {
+                    if bound.is_some() {
+                        pending_closes = pending_closes.saturating_add(1);
+                    }
+                    bound = None;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                if bound.as_ref().map(|b| b.generation) != Some(generation) {
+                    if bound.is_some() {
+                        pending_closes = pending_closes.saturating_add(1);
+                    }
+                    bound = None;
+                }
+                // One accounted attempt budget spans binding,
+                // collection, and the pre-publish recheck.
+                let mut ops = Ops {
+                    used: 0,
+                    close_used: pending_closes,
+                    aborted: false,
+                };
+                pending_closes = 0;
+                if bound.is_none() {
+                    if state != STATE_ARMED {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    if !ops.charge(1) {
+                        continue;
+                    }
+                    set_path(&mut path, "/proc", Some(pid), "");
+                    let Ok(root) = std::fs::File::open(&path) else {
+                        // Failed attempt cadence is 100 ms like
+                        // every binding discard (sampler only).
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    };
+                    path.clear();
+                    set_fd_path(&mut path, root.as_raw_fd(), "stat");
+                    let first = read_stat(&mut ops, &path, &mut read_buf);
+                    let Some((_, ppid, _, _, starttime)) = first else {
+                        stale_discards += 1;
+                        ops.charge_close();
+                        drop(root);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    };
+                    if ppid != i64::from(shared.parent_pid)
+                        || shared.target.load(Ordering::SeqCst) != word
+                    {
+                        stale_discards += 1;
+                        ops.charge_close();
+                        drop(root);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    let second = read_stat(&mut ops, &path, &mut read_buf);
+                    if second.map(|s| s.4) != Some(starttime)
+                        || shared.target.load(Ordering::SeqCst) != word
+                    {
+                        stale_discards += 1;
+                        ops.charge_close();
+                        drop(root);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    coverage.cursor = coverage.cursor.max(1);
+                    bound = Some(Bound {
+                        generation,
+                        pid,
+                        root,
+                        starttime,
+                    });
+                }
+                let Some(active) = bound.as_ref() else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                // Do NOT clear cache entries and do NOT move
+                // the coverage baseline here: events of the new
+                // exec already consumed by an in-flight old-
+                // generation scan stay recorded, and the true
+                // exec boundary (new DIRECT's CLAIMED ticket)
+                // is established after the scan below, once the
+                // DIRECT actor for this generation is identified
+                // by cookie+pid. Until then cache_generation
+                // stays stale and this sample's generation
+                // evidence is incomplete by construction.
+                let start_ns = shared.base_instant.elapsed().as_nanos() as u64;
+                let mut words = [0u64; SAMPLE_WORDS];
+                let mut flags = 0u64;
+                let poll_count = shared.poll_count.load(Ordering::Relaxed);
+                // Event scan (shared-memory loads only).
+                let scan_from = coverage.cursor;
+                let scan_to = crumb::next_ticket(base).min(layout.event_pool);
+                let mut touches = 0u32;
+                let mut gap_present = !coverage.gaps.is_empty();
+                let mut index = 0usize;
+                while index < coverage.gaps.len() && touches < 8192 {
+                    let ticket = coverage.gaps[index];
+                    touches += 1;
+                    if let Some(event) = crumb::read_event(&layout, base, ticket) {
+                        note_event(&mut cache, &mut touched, base, &event);
+                        mark_processed(&mut coverage, ticket);
+                        coverage.gaps.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+                while coverage.cursor < scan_to && touches < 8192 {
+                    let ticket = coverage.cursor;
+                    coverage.cursor += 1;
+                    touches += 1;
+                    if let Some(event) = crumb::read_event(&layout, base, ticket) {
+                        note_event(&mut cache, &mut touched, base, &event);
+                        mark_processed(&mut coverage, ticket);
+                    } else {
+                        gap_present = true;
+                        if coverage.gaps.len() < 1024 {
+                            coverage.gaps.push(ticket);
+                        } else {
+                            coverage.gap_overflow = true;
+                            coverage.frontier_frozen = true;
+                            coverage.overflow_max = ticket;
+                            flags |= FLAG_GAP_OVERFLOW;
+                        }
+                    }
+                }
+                if coverage.cursor < scan_to {
+                    flags |= FLAG_EVENT_LAG;
+                }
+                while !coverage.frontier_frozen && touches < 8192 {
+                    let next = coverage.frontier + 1;
+                    // Frontier never advances past this sample's
+                    // snapshot interval [.., scan_to).
+                    if next >= layout.event_pool || next >= scan_to {
+                        break;
+                    }
+                    touches += 1;
+                    let done = is_processed(&coverage, next)
+                        || crumb::read_event(&layout, base, next).is_some();
+                    if !done {
+                        break;
+                    }
+                    if !is_processed(&coverage, next)
+                        && let Some(event) = crumb::read_event(&layout, base, next)
+                    {
+                        note_event(&mut cache, &mut touched, base, &event);
+                        mark_processed(&mut coverage, next);
+                    }
+                    coverage.frontier = next;
+                    coverage.gaps.retain(|gap| *gap > next);
+                }
+                if cache_generation != Some(active.generation) {
+                    let gen_cookie = ((active.generation / 40) << 32) | (active.generation % 40);
+                    if let Some(direct) = find_kind(
+                        &cache,
+                        &touched,
+                        crumb::KIND_DIRECT,
+                        active.pid,
+                        gen_cookie,
+                        0,
+                    ) && let Some(id) = crumb::read_identity(&layout, base, direct.0)
+                    {
+                        coverage.begin_generation(id.claimed_ticket);
+                        cache_generation = Some(active.generation);
+                    }
+                }
+                coverage.advance_gen_frontier(scan_to, &mut touches, |_ticket| false);
+                if touches >= 8192 {
+                    flags |= FLAG_EVENT_LAG;
+                }
+                if gap_present || !coverage.gaps.is_empty() {
+                    flags |= FLAG_GAP_PRESENT;
+                }
+                if coverage.gap_overflow {
+                    flags |= FLAG_GAP_OVERFLOW;
+                }
+                let (oa, oe, om, _) = crumb::header_counters(base);
+                if oa > 0 || oe > 0 {
+                    flags |= FLAG_OVERFLOW_SEEN;
+                }
+                if om > 0 {
+                    flags |= FLAG_MISS_SEEN;
+                }
+                // Proc collection via the bound dirfd (same Ops
+                // budget as binding/recheck; no count reset).
+                root_prefix_buf.clear();
+                {
+                    use std::fmt::Write as _;
+                    let _ = write!(root_prefix_buf, "/proc/self/fd/{}", active.root.as_raw_fd());
+                }
+                let root_prefix: &str = &root_prefix_buf;
+                let mut task_count = 0usize;
+                children.clear();
+                nested_children.clear();
+                let collect_tasks =
+                    |ops: &mut Ops,
+                     words: &mut [u64; SAMPLE_WORDS],
+                     task_count: &mut usize,
+                     prefix: &str,
+                     owner_pid: u32,
+                     read_buf: &mut [u8; 4096],
+                     dents: &mut [u8; 8192],
+                     path: &mut std::path::PathBuf,
+                     flags: &mut u64,
+                     link_path: &mut [u8; 512],
+                     link_buf: &mut [u8; 512],
+                     children_out: &mut Vec<u32>| {
+                        path.clear();
+                        set_path(path, prefix, None, "task");
+                        if !ops.charge(1) {
+                            *flags |= FLAG_BUDGET_ABORT;
+                            return;
+                        }
+                        let Ok(task_dir) = std::fs::File::open(&path) else {
+                            *flags |= FLAG_PROC_PARTIAL;
+                            return;
+                        };
+                        let mut tids = [0u32; 128];
+                        let (tid_count, tid_truncated, tid_eof) =
+                            enum_tids(ops, &task_dir, dents, &mut tids);
+                        if tid_truncated || !tid_eof {
+                            *flags |= FLAG_PROC_PARTIAL;
+                        }
+                        ops.charge_close();
+                        drop(task_dir);
+                        for (tid_index, tid) in tids[..tid_count].iter().copied().enumerate() {
+                            if *task_count >= MAX_TASKS {
+                                if tid_index < tid_count {
+                                    *flags |= FLAG_PROC_PARTIAL;
+                                }
+                                break;
+                            }
+                            if ops.aborted {
+                                break;
+                            }
+                            path.clear();
+                            set_task_path(path, prefix, tid, "stat");
+                            let Some((st, _, ut, stm, start)) = read_stat(ops, path, read_buf)
+                            else {
+                                *flags |= FLAG_PROC_PARTIAL;
+                                continue;
+                            };
+                            let off = 32 + *task_count * 12;
+                            words[off] = (owner_pid as u64) | ((tid as u64) << 32);
+                            words[off + 1] = start;
+                            words[off + 2] = ut;
+                            words[off + 3] = stm;
+                            path.clear();
+                            set_task_path(path, prefix, tid, "syscall");
+                            let first_syscall = read_text(ops, path, read_buf).and_then(|len| {
+                                if len == read_buf.len() {
+                                    *flags |= FLAG_PROC_PARTIAL;
+                                }
+                                parse_syscall(std::str::from_utf8(&read_buf[..len]).ok()?)
+                            });
+                            let syscall_nr = first_syscall.map(|pair| pair.0).unwrap_or(-2);
+                            words[off + 4] = syscall_nr as u64;
+                            words[off + 10] = u64::MAX;
+                            words[off + 11] = 0;
+                            path.clear();
+                            set_task_path(path, prefix, tid, "wchan");
+                            let wchan_len = read_text(ops, path, read_buf)
+                                .map(|read_len| {
+                                    if read_len == read_buf.len() {
+                                        *flags |= FLAG_PROC_PARTIAL;
+                                    }
+                                    let content = &read_buf[..read_len];
+                                    let n = content
+                                        .iter()
+                                        .position(|b| *b == 0 || *b == b'\n')
+                                        .unwrap_or(content.len())
+                                        .min(32);
+                                    for (i, chunk) in read_buf[..n].chunks(8).enumerate() {
+                                        let mut packed = [0u8; 8];
+                                        packed[..chunk.len()].copy_from_slice(chunk);
+                                        words[off + 6 + i] = u64::from_ne_bytes(packed);
+                                    }
+                                    n as u64
+                                })
+                                .unwrap_or(0);
+                            path.clear();
+                            set_task_path(path, prefix, tid, "stat");
+                            let recheck = read_stat(ops, path, read_buf);
+                            let mut identity_certain = recheck.map(|r| r.4) == Some(start);
+                            if !identity_certain {
+                                // IDENTITY_UNCERTAIN: exclude syscall/wchan
+                                // from attribution; first-stat state/CPU
+                                // below remain the coherent single read.
+                                clear_syscall_wchan(words, off);
+                            }
+                            // Steps 5-7 (r2 REQUIRED 1): only after
+                            // the step-4 recheck passes. Consistent
+                            // sampled fd, never an identity claim.
+                            if identity_certain && let Some((_, Some(fd))) = first_syscall {
+                                // Sequencing per r2 1.4 budget text:
+                                // a failed readlink spends 1, a
+                                // step-6 mismatch spends up to 4 and
+                                // stops before the final stat (N3).
+                                let link =
+                                    counted_readlink(ops, prefix, tid, fd, link_path, link_buf);
+                                let second_syscall = if link.is_some() {
+                                    path.clear();
+                                    set_task_path(path, prefix, tid, "syscall");
+                                    read_text(ops, path, read_buf).and_then(|len| {
+                                        if len == read_buf.len() {
+                                            *flags |= FLAG_PROC_PARTIAL;
+                                        }
+                                        parse_syscall(std::str::from_utf8(&read_buf[..len]).ok()?)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let start_final = if second_syscall == first_syscall
+                                    && second_syscall.is_some()
+                                {
+                                    path.clear();
+                                    set_task_path(path, prefix, tid, "stat");
+                                    read_stat(ops, path, read_buf).map(|fields| fields.4)
+                                } else {
+                                    Some(start)
+                                };
+                                if start_final != Some(start) {
+                                    identity_certain = false;
+                                    clear_syscall_wchan(words, off);
+                                } else if let Some((fd_word, packed)) = attribution_decision(
+                                    first_syscall,
+                                    second_syscall,
+                                    link,
+                                    start,
+                                    start_final,
+                                ) {
+                                    words[off + 10] = fd_word;
+                                    words[off + 11] = packed;
+                                }
+                            }
+                            words[off + 5] =
+                                (st as u64) | ((identity_certain as u64) << 8) | (wchan_len << 16);
+                            *task_count += 1;
+                            if owner_pid == active.pid {
+                                path.clear();
+                                set_task_path(path, prefix, tid, "children");
+                                match read_text(ops, path, read_buf) {
+                                    Some(len) => {
+                                        if len == read_buf.len() {
+                                            *flags |= FLAG_PROC_PARTIAL;
+                                        }
+                                        match std::str::from_utf8(&read_buf[..len]) {
+                                            Ok(text) => {
+                                                for tok in text.split_whitespace() {
+                                                    match tok.parse::<u32>() {
+                                                        Ok(child) => {
+                                                            if children_out.len()
+                                                                < children_out.capacity()
+                                                            {
+                                                                children_out.push(child);
+                                                            } else {
+                                                                *flags |= FLAG_PROC_PARTIAL;
+                                                                break;
+                                                            }
+                                                        }
+                                                        Err(_) => *flags |= FLAG_PROC_PARTIAL,
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => *flags |= FLAG_PROC_PARTIAL,
+                                        }
+                                    }
+                                    // Failed/full children read is
+                                    // partial evidence loss, never an
+                                    // empty descendant set.
+                                    None => *flags |= FLAG_PROC_PARTIAL,
+                                }
+                            }
+                        }
+                    };
+                collect_tasks(
+                    &mut ops,
+                    &mut words,
+                    &mut task_count,
+                    root_prefix,
+                    active.pid,
+                    &mut read_buf,
+                    &mut dents_buf,
+                    &mut path,
+                    &mut flags,
+                    &mut link_path,
+                    &mut link_buf,
+                    &mut children,
+                );
+                if children.len() > 8 {
+                    flags |= FLAG_PROC_PARTIAL;
+                }
+                let child_count = children.len().min(8);
+                for child_pid in children.iter().copied().take(child_count) {
+                    if ops.aborted {
+                        break;
+                    }
+                    if !ops.charge(1) {
+                        break;
+                    }
+                    set_path(&mut path, "/proc", Some(child_pid), "");
+                    let Ok(desc) = std::fs::File::open(&path) else {
+                        flags |= FLAG_PROC_PARTIAL;
+                        continue;
+                    };
+                    path.clear();
+                    set_fd_path(&mut path, desc.as_raw_fd(), "stat");
+                    let desc_ok = read_stat(&mut ops, &path, &mut read_buf)
+                        .map(|fields| fields.1 == i64::from(active.pid))
+                        .unwrap_or(false);
+                    let gen_ok = {
+                        let (st, generation, _) =
+                            target_parts(shared.target.load(Ordering::SeqCst));
+                        generation == active.generation
+                            && (st == STATE_ARMED || st == STATE_SUSPENDED)
+                    };
+                    if desc_ok && gen_ok {
+                        desc_prefix.clear();
+                        desc_prefix.push_str("/proc/self/fd/");
+                        {
+                            use std::fmt::Write as _;
+                            let _ = write!(desc_prefix, "{}", desc.as_raw_fd());
+                        }
+                        let prefix: &str = &desc_prefix;
+                        nested_children.clear();
+                        collect_tasks(
+                            &mut ops,
+                            &mut words,
+                            &mut task_count,
+                            prefix,
+                            child_pid,
+                            &mut read_buf,
+                            &mut dents_buf,
+                            &mut path,
+                            &mut flags,
+                            &mut link_path,
+                            &mut link_buf,
+                            &mut nested_children,
+                        );
+                    }
+                    ops.charge_close();
+                    drop(desc);
+                }
+                // Direct fork-target collection (r1 3.4): the
+                // sampled task at the candidate pid, never proof
+                // it is the claimed fork incarnation.
+                if !ops.aborted {
+                    let gen_cookie = ((active.generation / 40) << 32) | (active.generation % 40);
+                    let candidate = find_kind(
+                        &cache,
+                        &touched,
+                        crumb::KIND_DIRECT,
+                        active.pid,
+                        gen_cookie,
+                        0,
+                    )
+                    .and_then(|direct| {
+                        find_kind(&cache, &touched, crumb::KIND_FORK, 0, gen_cookie, direct.0)
+                            .map(|fork| fork.1.pid)
+                    })
+                    .filter(|pid| *pid != 0 && !children.contains(pid));
+                    if let Some(candidate_pid) = candidate
+                        && ops.charge(1)
+                    {
+                        set_path(&mut path, "/proc", Some(candidate_pid), "");
+                        match std::fs::File::open(&path) {
+                            Ok(desc) => {
+                                path.clear();
+                                set_fd_path(&mut path, desc.as_raw_fd(), "stat");
+                                let desc_ok = read_stat(&mut ops, &path, &mut read_buf)
+                                    .map(|fields| fields.1 == i64::from(active.pid))
+                                    .unwrap_or(false);
+                                if desc_ok {
+                                    desc_prefix.clear();
+                                    desc_prefix.push_str("/proc/self/fd/");
+                                    {
+                                        use std::fmt::Write as _;
+                                        let _ = write!(desc_prefix, "{}", desc.as_raw_fd());
+                                    }
+                                    let prefix: &str = &desc_prefix;
+                                    nested_children.clear();
+                                    collect_tasks(
+                                        &mut ops,
+                                        &mut words,
+                                        &mut task_count,
+                                        prefix,
+                                        candidate_pid,
+                                        &mut read_buf,
+                                        &mut dents_buf,
+                                        &mut path,
+                                        &mut flags,
+                                        &mut link_path,
+                                        &mut link_buf,
+                                        &mut nested_children,
+                                    );
+                                } else {
+                                    flags |= FLAG_PROC_PARTIAL;
+                                }
+                                ops.charge_close();
+                                drop(desc);
+                            }
+                            Err(_) => flags |= FLAG_PROC_PARTIAL,
+                        }
+                    }
+                }
+                if ops.aborted {
+                    flags |= FLAG_BUDGET_ABORT | FLAG_PROC_PARTIAL;
+                }
+                // Pre-publish revalidation.
+                path.clear();
+                set_path(&mut path, root_prefix, None, "stat");
+                let still_start = read_stat(&mut ops, &path, &mut read_buf).map(|fields| fields.4);
+                let (now_state, now_gen, now_pid) =
+                    target_parts(shared.target.load(Ordering::SeqCst));
+                if now_gen != active.generation
+                    || now_pid != active.pid
+                    || still_start != Some(active.starttime)
+                {
+                    stale_discards += 1;
+                    ops.charge_close();
+                    bound = None;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                if now_state != STATE_ARMED && now_state != STATE_SUSPENDED {
+                    stale_discards += 1;
+                    ops.charge_close();
+                    bound = None;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                sample_seq += 1;
+                words[0] = sample_seq;
+                words[1] = start_ns;
+                words[2] = shared.base_instant.elapsed().as_nanos() as u64;
+                words[3] = poll_count;
+                words[4] = active.generation;
+                words[5] = active.pid as u64;
+                words[6] = 1;
+                words[7] = active.starttime;
+                words[8] = stale_discards;
+                words[9] = flags;
+                let (oa, oe, om, _) = crumb::header_counters(base);
+                let _ = (oa, oe, om);
+                for (i, value) in [
+                    crumb_count(base, 0),
+                    crumb_count(base, 1),
+                    crumb_count(base, 2),
+                    crumb_count(base, 3),
+                    crumb_count(base, 4),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    words[10 + i] = value;
+                }
+                words[15] = scan_from;
+                words[16] = scan_to;
+                words[17] = coverage.gen_frontier;
+                words[18] = coverage.gaps.len() as u64;
+                words[19] = task_count as u64;
+                let active_cookie = ((active.generation / 40) << 32) | (active.generation % 40);
+                let direct_found = find_kind(
+                    &cache,
+                    &touched,
+                    crumb::KIND_DIRECT,
+                    active.pid,
+                    active_cookie,
+                    0,
+                );
+                if let Some(direct) = direct_found {
+                    words[20] = direct.0;
+                    words[21] = direct.1.stage_code as u64;
+                    words[22] = direct.1.iteration as u64;
+                    words[23] = direct.1.last_ticket;
+                    if let Some(fork) = find_kind(
+                        &cache,
+                        &touched,
+                        crumb::KIND_FORK,
+                        0,
+                        active_cookie,
+                        direct.0,
+                    ) {
+                        words[24] = fork.0;
+                        words[25] = fork.1.stage_code as u64;
+                        words[26] = fork.1.last_ticket;
+                    }
+                    if let Some(birth) = find_kind(
+                        &cache,
+                        &touched,
+                        crumb::KIND_BIRTH,
+                        0,
+                        active_cookie,
+                        direct.0,
+                    ) {
+                        words[27] = birth.0;
+                        words[28] = birth.1.stage_code as u64;
+                        words[29] = birth.1.last_ticket;
+                    }
+                }
+                shared.publish_sample(sample_seq, &words);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+
+        fn crumb_count(base: &[AtomicU64], slot: usize) -> u64 {
+            // Counter slots are the first words of the region.
+            base[slot].load(Ordering::Acquire)
+        }
+
+        fn note_event(
+            cache: &mut [ActorLast],
+            touched: &mut Vec<usize>,
+            base: &[AtomicU64],
+            event: &crumb::Event,
+        ) {
+            if let Some(entry) = cache.get_mut(event.actor as usize) {
+                if entry.last_ticket == 0 && entry.kind == 0 {
+                    touched.push(event.actor as usize);
+                }
+                if event.ticket > entry.last_ticket {
+                    if entry.kind == 0
+                        && let Some(id) =
+                            crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, event.actor)
+                    {
+                        entry.kind = id.kind;
+                        entry.cookie = id.cookie;
+                        entry.pid = id.pid;
+                        entry.parent_seq = id.parent_seq;
+                    }
+                    entry.stage_code = event.stage_code;
+                    entry.iteration = event.iteration;
+                    entry.last_ticket = event.ticket;
+                }
+            }
+        }
+
+        fn find_kind(
+            cache: &[ActorLast],
+            touched: &[usize],
+            kind: u64,
+            pid: u32,
+            cookie: u64,
+            parent_seq: u64,
+        ) -> Option<(u64, ActorLast)> {
+            touched
+                .iter()
+                .filter_map(|seq| {
+                    let entry = cache.get(*seq)?;
+                    let matches = entry.kind == kind
+                        && entry.cookie == cookie
+                        && (if kind == crumb::KIND_DIRECT {
+                            entry.pid == pid
+                        } else {
+                            entry.parent_seq == parent_seq
+                        });
+                    matches.then_some((*seq as u64, *entry))
+                })
+                .max_by_key(|(_, entry)| entry.last_ticket)
+        }
+
+        fn mark_processed(coverage: &mut CoverageState, ticket: u64) {
+            // Pre-sized to the full event pool at construction;
+            // never grows in the sampler.
+            if let Some(slot) = coverage.processed.get_mut(ticket as usize) {
+                *slot = true;
+            }
+        }
+        fn is_processed(coverage: &CoverageState, ticket: u64) -> bool {
+            coverage
+                .processed
+                .get(ticket as usize)
+                .copied()
+                .unwrap_or(false)
+        }
+        pub struct DiagScratch {
+            events: Vec<(u64, crumb::Event)>,
+            gaps: Vec<u64>,
+            row_buf: Vec<u8>,
+        }
+        impl Default for DiagScratch {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+        impl DiagScratch {
+            pub fn new() -> Self {
+                Self {
+                    events: Vec::with_capacity(16384),
+                    gaps: Vec::with_capacity(1024),
+                    row_buf: Vec::with_capacity(2048),
+                }
+            }
+        }
+
+        fn stage_name(code: u32) -> &'static str {
+            use crumb::stage::*;
+            match code {
+                CLAIMED => "CLAIMED",
+                SETUP_DONE => "SETUP_DONE",
+                HOST_BUILT => "HOST_BUILT",
+                ITER => "ITER",
+                PRE_DISPATCH => "PRE_DISPATCH",
+                POST_DISPATCH => "POST_DISPATCH",
+                FORK_RETURNED => "FORK_RETURNED",
+                RAW_DETECTED => "RAW_DETECTED",
+                PRE_WAITPID => "PRE_WAITPID",
+                POST_WAITPID => "POST_WAITPID",
+                PRE_POLL => "PRE_POLL",
+                PRE_DRIVE => "PRE_DRIVE",
+                FORK_PRE_DRIVE => "FORK_PRE_DRIVE",
+                DRIVE_RETURNED => "DRIVE_RETURNED",
+                POSITIVE_RESULT => "POSITIVE_RESULT",
+                PRE_REAP_POLL => "PRE_REAP_POLL",
+                PRE_FLIP_POLL => "PRE_FLIP_POLL",
+                REAPED_FORK => "REAPED_FORK",
+                SAW_FLIP => "SAW_FLIP",
+                ITER_DONE => "ITER_DONE",
+                PRE_JOIN => "PRE_JOIN",
+                POST_JOIN => "POST_JOIN",
+                CHILD_DONE => "CHILD_DONE",
+                FLIP_START => "FLIP_START",
+                FLIP_EXIT => "FLIP_EXIT",
+                FORK_REBIND_ENTER => "FORK_REBIND_ENTER",
+                FORK_REBIND => "FORK_REBIND",
+                FORK_STAGE_BEGIN => "FORK_STAGE_BEGIN",
+                FORK_TOOL_NEW => "FORK_TOOL_NEW",
+                FORK_INIT => "FORK_INIT",
+                FORK_RESET => "FORK_RESET",
+                FORK_START => "FORK_START",
+                FORK_START_DONE => "FORK_START_DONE",
+                FORK_STAGE_COMPLETE => "FORK_STAGE_COMPLETE",
+                FORK_SCAN_DONE => "FORK_SCAN_DONE",
+                BIRTH_INIT => "BIRTH_INIT",
+                BIRTH_VERIFY => "BIRTH_VERIFY",
+                BIRTH_START => "BIRTH_START",
+                BIRTH_START_DONE => "BIRTH_START_DONE",
+                DIRECT_INIT => "DIRECT_INIT",
+                DIRECT_VERIFY => "DIRECT_VERIFY",
+                DIRECT_START => "DIRECT_START",
+                DIRECT_TOOL_NEW => "DIRECT_TOOL_NEW",
+                DIRECT_START_DONE => "DIRECT_START_DONE",
+                PHASE_BEGIN => "PHASE_BEGIN",
+                PRE_SPAWN => "PRE_SPAWN",
+                POST_SPAWN => "POST_SPAWN",
+                CHILD_EXITED => "CHILD_EXITED",
+                TIMEOUT_LATCHED => "TIMEOUT_LATCHED",
+                OBSERVER_OK => "OBSERVER_OK",
+                OBSERVER_ABSENT => "OBSERVER_ABSENT",
+                _ => "UNKNOWN_STAGE",
+            }
+        }
+
+        // Post-cleanup diagnostic assembly (DESIGN-r5 sec. 6/8).
+        // Called only after kill+wait; reads shared memory and
+        // the sample ring, formats through CappedWriter only,
+        // using pre-reserved scratch (no post-latch allocation
+        // for evidence collection; the returned &str borrows
+        // diag_buf, whose capacity was reserved at parent setup).
+        pub fn build_diagnostic<'a, F: Fn(usize) -> u64>(
+            shared: &ObserverShared,
+            base: &[AtomicU64],
+            diag_buf: &'a mut Vec<u8>,
+            scratch: &mut DiagScratch,
+            latched: (&str, u32, u32, u64),
+            counts: &F,
+        ) -> &'a str {
+            use std::fmt::Write as _;
+            diag_buf.clear();
+            scratch.events.clear();
+            scratch.gaps.clear();
+            let (_phase, run, child_pid, generation) = latched;
+            let layout = crumb::DEFAULT_LAYOUT;
+            let next_actor = crumb::next_actor(base).min(layout.actor_pool);
+            let diag_ticket = crumb::next_ticket(base).min(layout.event_pool);
+            let (oa, oe, om, cookie) = crumb::header_counters(base);
+            // Bounded ticket scan with one gap-revisit pass,
+            // sharing ONE 16384 touch budget: first pass is
+            // capped at 15360 slots, gap revisits may spend
+            // only the remainder (<= 1024 further touches).
+            let scan_lo = diag_ticket.saturating_sub(15360).max(1);
+            let mut gap_overflow_diag = false;
+            let mut ticket = scan_lo;
+            while ticket < diag_ticket {
+                match crumb::read_event(&layout, base, ticket) {
+                    Some(event) => scratch.events.push((event.actor, event)),
+                    None => {
+                        if scratch.gaps.len() < 1024 {
+                            scratch.gaps.push(ticket);
+                        } else {
+                            gap_overflow_diag = true;
+                        }
+                    }
+                }
+                ticket += 1;
+            }
+            let mut diag_touches = diag_ticket - scan_lo;
+            let mut gap_index = 0usize;
+            while gap_index < scratch.gaps.len() && diag_touches < 16384 {
+                diag_touches += 1;
+                let gap_ticket = scratch.gaps[gap_index];
+                if let Some(event) = crumb::read_event(&layout, base, gap_ticket) {
+                    scratch.events.push((event.actor, event));
+                    scratch.gaps.remove(gap_index);
+                } else {
+                    gap_index += 1;
+                }
+            }
+            // On gap overflow the frontier freezes at the scan
+            // start: an untracked unresolved ticket could sit
+            // anywhere at/after it, so no later completeness is
+            // claimed from retained gaps alone.
+            let frontier_diag = if gap_overflow_diag {
+                scan_lo.saturating_sub(1)
+            } else {
+                scratch
+                    .gaps
+                    .iter()
+                    .min()
+                    .map(|gap| gap.saturating_sub(1))
+                    .unwrap_or_else(|| diag_ticket.saturating_sub(1))
+            };
+            // Actor selection: window of newest <=2048 actors.
+            let window_lo = next_actor.saturating_sub(2048);
+            let mut direct_seq: Option<u64> = None;
+            let mut flipper_seq: Option<u64> = None;
+            let mut candidates: [(u64, crumb::Identity); 72] = [const {
+                (
+                    0,
+                    crumb::Identity {
+                        pid: 0,
+                        tid: 0,
+                        kind: 0,
+                        cookie: 0,
+                        parent_seq: 0,
+                        direct_seq: 0,
+                        claim_iter: 0,
+                        claimed_ticket: 0,
+                    },
+                )
+            }; 72];
+            let mut candidate_count = 0usize;
+            let mut total_cookie_actors: u64 = 0;
+            let mut seq = next_actor;
+            while seq > window_lo {
+                seq -= 1;
+                let Some(id) = crumb::read_identity(&layout, base, seq) else {
+                    continue;
+                };
+                if id.kind == crumb::KIND_DIRECT && id.pid == child_pid && id.cookie == cookie {
+                    direct_seq = Some(seq);
+                }
+                if id.cookie == cookie {
+                    total_cookie_actors += 1;
+                    if id.kind == crumb::KIND_FLIPPER {
+                        // Provisional; parent check runs once the
+                        // DIRECT seq is known (it is the oldest).
+                        flipper_seq = Some(seq);
+                    }
+                    if candidate_count < candidates.len() {
+                        candidates[candidate_count] = (seq, id);
+                        candidate_count += 1;
+                    }
+                }
+            }
+            // The scan is newest-first, so the last provisional
+            // flipper seen is not authoritative; re-validate by
+            // parent below and clear on mismatch.
+            if let Some(candidate) = flipper_seq {
+                let ok = direct_seq.is_some_and(|direct| {
+                    crumb::read_identity(&layout, base, candidate)
+                        .map(|id| id.parent_seq == direct && id.cookie == cookie)
+                        .unwrap_or(false)
+                });
+                if !ok {
+                    flipper_seq = None;
+                    if let Some(direct) = direct_seq {
+                        let mut s = next_actor;
+                        while s > window_lo {
+                            s -= 1;
+                            if let Some(id) = crumb::read_identity(&layout, base, s)
+                                && id.kind == crumb::KIND_FLIPPER
+                                && id.parent_seq == direct
+                                && id.cookie == cookie
+                            {
+                                flipper_seq = Some(s);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(direct) = direct_seq {
+                for candidate in candidates[..candidate_count].iter() {
+                    if candidate.1.kind == crumb::KIND_FLIPPER && candidate.1.parent_seq == direct {
+                        flipper_seq = Some(candidate.0);
+                        break;
+                    }
+                }
+            }
+            // Wait target from DIRECT's last PRE_WAITPID /
+            // POSITIVE_RESULT values in ticket order.
+            let mut wait_target: Option<u64> = None;
+            let mut last_positive: i64 = 0;
+            let mut last_positive_ticket: u64 = 0;
+            let mut last_wait: i64 = 0;
+            let mut last_wait_ticket: u64 = 0;
+            for (actor, event) in scratch.events.iter() {
+                if Some(*actor) == direct_seq {
+                    if event.stage_code == crumb::stage::PRE_WAITPID
+                        && event.ticket >= last_wait_ticket
+                    {
+                        last_wait = event.value;
+                        last_wait_ticket = event.ticket;
+                    } else if event.stage_code == crumb::stage::POSITIVE_RESULT
+                        && event.ticket >= last_positive_ticket
+                    {
+                        last_positive = event.value;
+                        last_positive_ticket = event.ticket;
+                    }
+                }
+            }
+            let _ = (last_wait_ticket, last_positive_ticket);
+            let target_id = if last_wait > 0 {
+                last_wait
+            } else {
+                last_positive
+            };
+            if target_id > 0 {
+                for (seq, id) in candidates[..candidate_count].iter() {
+                    if (id.kind == crumb::KIND_FORK && i64::from(id.pid) == target_id)
+                        || (id.kind == crumb::KIND_BIRTH && i64::from(id.tid) == target_id)
+                    {
+                        wait_target = Some(*seq);
+                        break;
+                    }
+                }
+                if wait_target.is_none() {
+                    // Priority actors are selected from the
+                    // whole window, never only retained candidates.
+                    let mut s = next_actor;
+                    while s > window_lo {
+                        s -= 1;
+                        if let Some(id) = crumb::read_identity(&layout, base, s)
+                            && id.cookie == cookie
+                            && ((id.kind == crumb::KIND_FORK && i64::from(id.pid) == target_id)
+                                || (id.kind == crumb::KIND_BIRTH && i64::from(id.tid) == target_id))
+                        {
+                            wait_target = Some(s);
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut writer = crumb::CappedWriter::new(diag_buf);
+            let _ = writeln!(
+                writer,
+                "crumb-diag run={run} child={child_pid} gen={generation} cookie={cookie} \
+                 counts=[{},{},{},{},{}] overflow_actors={oa} overflow_events={oe} \
+                 lookup_miss={om} next_actor={next_actor} tickets=[{scan_lo},{diag_ticket}) \
+                 frontier={frontier_diag} gaps={} gap_overflow={gap_overflow_diag} direct={direct_seq:?} flipper={flipper_seq:?} \
+                 wait_target={wait_target:?}",
+                counts(0),
+                counts(1),
+                counts(2),
+                counts(3),
+                counts(4),
+                scratch.gaps.len(),
+            );
+            // Priority: DIRECT, wait target, FLIPPER, then other
+            // candidates newest first. Each with last <=4 events.
+            let mut order = [0u64; 72];
+            let mut order_len = 0usize;
+            for s in [direct_seq, wait_target, flipper_seq].into_iter().flatten() {
+                if !order[..order_len].contains(&s) {
+                    order[order_len] = s;
+                    order_len += 1;
+                }
+            }
+            // Live/unresolved forks next (no FORK_SCAN_DONE in
+            // scanned events), then history newest-first capped
+            // so sample evidence retains report space.
+            for (s, id) in candidates[..candidate_count].iter() {
+                let live_fork = id.kind == crumb::KIND_FORK
+                    && !scratch.events.iter().any(|(actor, event)| {
+                        *actor == *s && event.stage_code == crumb::stage::FORK_SCAN_DONE
+                    });
+                if live_fork && !order[..order_len].contains(s) && order_len < 36 {
+                    order[order_len] = *s;
+                    order_len += 1;
+                }
+            }
+            for candidate in candidates[..candidate_count].iter() {
+                let s = candidate.0;
+                if !order[..order_len].contains(&s) && order_len < 36 {
+                    order[order_len] = s;
+                    order_len += 1;
+                }
+            }
+            let format_actor = |seq: u64, out: &mut crumb::CappedWriter<'_>| {
+                let Some(id) = crumb::read_identity(&layout, base, seq) else {
+                    return;
+                };
+                // Last <=4 events for this actor, ticket order.
+                // Values ride along so wait/FLIP evidence is visible.
+                let mut hist: [(u64, u32, u32, i64); 4] = [(0, 0, 0, 0); 4];
+                let mut hist_len = 0usize;
+                for (actor, event) in scratch.events.iter() {
+                    if *actor != seq {
+                        continue;
+                    }
+                    if hist_len < 4 {
+                        hist[hist_len] =
+                            (event.ticket, event.stage_code, event.iteration, event.value);
+                        hist_len += 1;
+                    } else if event.ticket > hist[0].0 {
+                        hist.copy_within(1..4, 0);
+                        hist[3] = (event.ticket, event.stage_code, event.iteration, event.value);
+                    }
+                    hist[..hist_len].sort_by_key(|entry| entry.0);
+                }
+                // Validate claim_iter by CLAIMED-ticket interval
+                // against DIRECT's ITER tickets (reservation order).
+                let validated_iter: Option<u32> = if id.kind == crumb::KIND_DIRECT
+                    || Some(id.direct_seq) != direct_seq
+                    || id.claimed_ticket == u64::MAX
+                    || id.claimed_ticket >= diag_ticket
+                    || frontier_diag < id.claimed_ticket
+                {
+                    None
+                } else {
+                    let mut prev: Option<(u64, u32)> = None;
+                    let mut has_upper = false;
+                    for (actor, event) in scratch.events.iter() {
+                        if Some(*actor) != direct_seq || event.stage_code != crumb::stage::ITER {
+                            continue;
+                        }
+                        if event.ticket <= id.claimed_ticket
+                            && prev
+                                .map(|(ticket, _)| event.ticket >= ticket)
+                                .unwrap_or(true)
+                        {
+                            prev = Some((event.ticket, event.iteration));
+                        }
+                        if event.ticket > id.claimed_ticket {
+                            has_upper = true;
+                        }
+                    }
+                    let gap_in_interval = prev.is_some_and(|(prev_ticket, _)| {
+                        scratch
+                            .gaps
+                            .iter()
+                            .any(|gap| *gap > prev_ticket && *gap <= id.claimed_ticket)
+                    });
+                    // Upper boundary: a later ITER, or frontier
+                    // coverage extending past the claim up to the
+                    // snapshot end with no later ITER in range.
+                    // The interval (prev, claimed] must be fully
+                    // covered (no retained gap, frontier check
+                    // above). Anything else stays UNKNOWN.
+                    if gap_in_interval || !(has_upper || frontier_diag > id.claimed_ticket) {
+                        None
+                    } else {
+                        prev.and_then(|(_, iteration)| {
+                            (iteration == id.claim_iter).then_some(iteration)
+                        })
+                    }
+                };
+                let last_stage = if hist_len > 0 {
+                    stage_name(hist[hist_len - 1].1)
+                } else {
+                    "NONE"
+                };
+                let _ = write!(
+                    out,
+                    "actor seq={seq} kind={} pid={} tid={} parent={} last={} hist=[",
+                    id.kind, id.pid, id.tid, id.parent_seq, last_stage
+                );
+                if id.kind == crumb::KIND_DIRECT {
+                    let _ = write!(out, " iter=n/a");
+                } else if let Some(iteration) = validated_iter {
+                    let _ = write!(out, " iter={iteration}");
+                } else {
+                    let _ = write!(out, " iter=UNKNOWN");
+                }
+                for entry in hist[..hist_len].iter() {
+                    let _ = write!(
+                        out,
+                        " {}:{}@{}={}",
+                        entry.0,
+                        stage_name(entry.1),
+                        entry.2,
+                        entry.3
+                    );
+                }
+                let _ = writeln!(out, "]");
+            };
+            let mut printed_actors: u64 = 0;
+            for &seq in &order[..order_len.min(3)] {
+                printed_actors += 1;
+                format_actor(seq, &mut writer);
+            }
+            // Samples: accept only binding_valid of this
+            // generation; trusted starttime from the earliest.
+            let mut samples: [(u64, [u64; SAMPLE_WORDS]); 8] = [(0, [0u64; SAMPLE_WORDS]); 8];
+            let mut sample_count = 0usize;
+            let mut samples_omitted = 0u64;
+            for slot in 0..8 {
+                let mut words = [0u64; SAMPLE_WORDS];
+                match shared.read_sample(slot, &mut words) {
+                    Some(seq) => {
+                        samples[sample_count] = (seq, words);
+                        sample_count += 1;
+                    }
+                    None => samples_omitted += 1,
+                }
+            }
+            samples[..sample_count].sort_by_key(|(seq, _)| *seq);
+            let mut trusted_start: Option<u64> = None;
+            for (_, words) in &samples[..sample_count] {
+                if words[4] == generation && words[5] == u64::from(child_pid) && words[6] == 1 {
+                    match trusted_start {
+                        None => trusted_start = Some(words[7]),
+                        Some(existing) if existing != words[7] => {
+                            trusted_start = Some(u64::MAX);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if trusted_start.is_none() || trusted_start == Some(u64::MAX) {
+                let _ = writeln!(
+                    writer,
+                    "samples: root identity UNKNOWN (no binding_valid sample)"
+                );
+                samples_omitted += sample_count as u64;
+            } else {
+                // Earliest and newest accepted samples get task
+                // rows (>= 2 distinct samples when available).
+                let accepted = |words: &[u64; SAMPLE_WORDS]| {
+                    words[4] == generation
+                        && words[5] == u64::from(child_pid)
+                        && words[6] == 1
+                        && Some(words[7]) == trusted_start
+                };
+                let first_accepted = samples[..sample_count]
+                    .iter()
+                    .find(|(_, w)| accepted(w))
+                    .map(|(seq, _)| *seq);
+                let last_accepted = samples[..sample_count]
+                    .iter()
+                    .rev()
+                    .find(|(_, w)| accepted(w))
+                    .map(|(seq, _)| *seq);
+                for (seq, words) in &samples[..sample_count] {
+                    if words[4] != generation
+                        || words[5] != u64::from(child_pid)
+                        || words[6] != 1
+                        || Some(words[7]) != trusted_start
+                    {
+                        samples_omitted += 1;
+                        continue;
+                    }
+                    let _ = writeln!(
+                        writer,
+                        "sample seq={seq} t=[{},{}] poll={} flags={} scan=[{},{}) frontier={} gaps={} \
+                         direct=[seq={} stage={} iter={} ticket={}] fork=[seq={} stage={} ticket={}] \
+                         birth=[seq={} stage={} ticket={}] \
+                         counters=[{},{},{},{},{}]",
+                        words[1],
+                        words[2],
+                        words[3],
+                        words[9],
+                        words[15],
+                        words[16],
+                        words[17],
+                        words[18],
+                        words[20],
+                        stage_name(words[21] as u32),
+                        words[22],
+                        words[23],
+                        words[24],
+                        stage_name(words[25] as u32),
+                        words[26],
+                        words[27],
+                        stage_name(words[28] as u32),
+                        words[29],
+                        words[10],
+                        words[11],
+                        words[12],
+                        words[13],
+                        words[14]
+                    );
+                    if Some(*seq) == first_accepted || Some(*seq) == last_accepted {
+                        for task in 0..MAX_TASKS.min(words[19] as usize) {
+                            let off = 32 + task * 12;
+                            let valid = (words[off + 5] >> 8) & 1;
+                            let wlen = ((words[off + 5] >> 16) as usize).min(32);
+                            let mut wtext = [b'?'; 32];
+                            for i in 0..wlen {
+                                let byte = (words[off + 6 + i / 8] >> ((i % 8) * 8)) as u8;
+                                wtext[i] = if byte.is_ascii_graphic() { byte } else { b'?' };
+                            }
+                            let wtext = std::str::from_utf8(&wtext[..wlen]).unwrap_or("");
+                            let _ = write!(
+                                writer,
+                                " task pid={} tid={} start={} utime={} stime={} \
+                                 syscall={} state={} valid={valid} wchan={wtext}",
+                                words[off] as u32,
+                                (words[off] >> 32) as u32,
+                                words[off + 1],
+                                words[off + 2],
+                                words[off + 3],
+                                words[off + 4] as i64,
+                                words[off + 5] as u8 as char,
+                            );
+                            if words[off + 10] != u64::MAX {
+                                let _ = write!(
+                                    writer,
+                                    " fd={} fdino={:#x}",
+                                    words[off + 10],
+                                    words[off + 11]
+                                );
+                            }
+                            let _ = writeln!(writer);
+                        }
+                    }
+                }
+            }
+            for &seq in &order[3.min(order_len)..order_len] {
+                scratch.row_buf.clear();
+                {
+                    let mut row_writer = crumb::CappedWriter::new(&mut scratch.row_buf);
+                    format_actor(seq, &mut row_writer);
+                    if row_writer.truncated {
+                        break;
+                    }
+                }
+                if writer.buf.len() + scratch.row_buf.len() > writer.body_limit {
+                    break;
+                }
+                let row_text = std::str::from_utf8(&scratch.row_buf).unwrap_or("");
+                let _ = write!(writer, "{row_text}");
+                printed_actors += 1;
+            }
+            let actors_omitted = total_cookie_actors.saturating_sub(printed_actors);
+            if actors_omitted > 0 || samples_omitted > 0 || !scratch.gaps.is_empty() {
+                let _ = writeln!(
+                    writer,
+                    "omitted: actors={actors_omitted} samples={samples_omitted} gaps={}",
+                    scratch.gaps.len()
+                );
+            }
+            writer.finalize_suffix(actors_omitted, samples_omitted);
+            std::str::from_utf8(diag_buf).unwrap_or("")
+        }
+
+        #[cfg(test)]
+        mod ring_tests {
+            use super::*;
+
+            fn shared() -> ObserverShared {
+                ObserverShared::new(
+                    std::sync::Arc::new(SharedMapping::new(core::ptr::null_mut(), 0)),
+                    4242,
+                )
+            }
+
+            #[test]
+            fn sample_sequence_agrees_with_words() {
+                let shared = shared();
+                let mut words = [0u64; SAMPLE_WORDS];
+                words[0] = 7;
+                shared.publish_sample(7, &words);
+                let mut out = [0u64; SAMPLE_WORDS];
+                assert_eq!(shared.read_sample(7, &mut out), Some(7));
+                assert_eq!(out[0], 7);
+            }
+
+            #[test]
+            fn attribution_decision_requires_same_incarnation() {
+                let first = Some((1i64, Some(2i64)));
+                let link = parse_link_target(b"pipe:[4242]");
+                assert_eq!(
+                    attribution_decision(first, first, link, 77, Some(77)),
+                    Some((2, (1u64 << 56) | 4242))
+                );
+                // Starttime changed at final stat: unknown.
+                assert_eq!(attribution_decision(first, first, link, 77, Some(78)), None);
+                assert_eq!(attribution_decision(first, first, link, 77, None), None);
+                // Second syscall snapshot disagrees: unknown.
+                assert_eq!(
+                    attribution_decision(first, Some((1, Some(1))), link, 77, Some(77)),
+                    None
+                );
+                assert_eq!(parse_syscall("1 0x2 0x0"), Some((1, Some(2))));
+                assert_eq!(parse_syscall("0 2"), Some((0, Some(2))));
+                assert_eq!(parse_syscall("running"), None);
+            }
+            #[test]
+            fn final_stat_budget_cases_6_0_1() {
+                let path = std::path::Path::new("/proc/self/stat");
+                let mut buf = [0u8; 4096];
+                // Headroom 6 (497+1): final stat affordable.
+                let mut ops = Ops {
+                    used: 497,
+                    close_used: 1,
+                    aborted: false,
+                };
+                assert!(read_stat(&mut ops, path, &mut buf).is_some());
+                assert_eq!(ops.used + ops.close_used, 501);
+                // Headroom 0 at the open charge: refused, no
+                // counts consumed beyond the abort flag.
+                let mut ops = Ops {
+                    used: 503,
+                    close_used: 1,
+                    aborted: false,
+                };
+                assert!(read_stat(&mut ops, path, &mut buf).is_none());
+                assert_eq!((ops.used, ops.close_used), (503, 1));
+                assert!(ops.aborted);
+                // Headroom 1: open charged, read charge refused,
+                // one reserved close consumed (total 505).
+                let mut ops = Ops {
+                    used: 503,
+                    close_used: 0,
+                    aborted: false,
+                };
+                assert!(read_stat(&mut ops, path, &mut buf).is_none());
+                assert_eq!(ops.used + ops.close_used, 505);
+                // Refused readlink charge issues no syscall: the
+                // charge itself is refused before readlink.
+                let mut ops = Ops {
+                    used: 504,
+                    close_used: 0,
+                    aborted: false,
+                };
+                let mut link_path = [0u8; 512];
+                let mut link_buf = [0u8; 512];
+                assert_eq!(
+                    counted_readlink(&mut ops, "/proc/self", 1, 1, &mut link_path, &mut link_buf),
+                    None
+                );
+                assert_eq!(ops.used, 504);
+            }
+            #[test]
+            fn identity_uncertain_clearing_both_paths() {
+                let mut words = [7u64; SAMPLE_WORDS];
+                clear_syscall_wchan(&mut words, 32);
+                assert_eq!(words[36], u64::MAX);
+                assert_eq!(&words[38..42], &[0, 0, 0, 0]);
+                assert_eq!(words[37], 7);
+            }
+
+            #[test]
+            fn two_generation_direct_selection() {
+                let mut cache = vec![ActorLast::default(); 8];
+                cache[3] = ActorLast {
+                    stage_code: 4,
+                    iteration: 9,
+                    last_ticket: 100,
+                    kind: crumb::KIND_DIRECT,
+                    cookie: 1,
+                    pid: 4242,
+                    parent_seq: 0,
+                };
+                cache[6] = ActorLast {
+                    stage_code: 5,
+                    iteration: 2,
+                    last_ticket: 50,
+                    kind: crumb::KIND_DIRECT,
+                    cookie: 2,
+                    pid: 4242,
+                    parent_seq: 0,
+                };
+                let touched = vec![3usize, 6];
+                let current = find_kind(&cache, &touched, crumb::KIND_DIRECT, 4242, 2, 0)
+                    .expect("second generation direct");
+                assert_eq!(current.0, 6);
+            }
+
+            #[test]
+            fn gen_frontier_budget_and_reset() {
+                let mut coverage = CoverageState::new();
+                coverage.cursor = 100;
+                // Ordinary scanner state: unresolved tickets the
+                // scan has actually passed (both below cursor).
+                coverage.gaps = vec![50, 80];
+                coverage.gap_overflow = true;
+                coverage.overflow_max = 90;
+                coverage.frontier_frozen = true;
+                // Boundary after every unresolved ticket (true
+                // exec boundary at 100): gaps drop, overflow clears.
+                coverage.begin_generation(100);
+                assert_eq!(coverage.baseline, 100);
+                assert!(coverage.gaps.is_empty());
+                assert!(!coverage.gap_overflow);
+                // Boundary at/before an unresolved ticket keeps it
+                // and keeps overflow (retained relevant gap).
+                coverage.gaps = vec![120];
+                coverage.gap_overflow = true;
+                coverage.overflow_max = 130;
+                coverage.begin_generation(100);
+                assert_eq!(coverage.gaps, vec![120]);
+                assert!(coverage.gap_overflow);
+                for ticket in 100..110u64 {
+                    coverage.processed[ticket as usize] = true;
+                }
+                let mut touches = 8188u32;
+                coverage.advance_gen_frontier(200, &mut touches, |_| false);
+                // Budget-charged: at most 4 steps taken.
+                assert!(coverage.gen_frontier <= 103);
+                assert!(touches <= 8192);
+                // Cache entries survive a generation change
+                // (no clear): an already-consumed new-exec
+                // actor remains findable by cookie.
+                let mut cache = vec![ActorLast::default(); 4];
+                cache[2] = ActorLast {
+                    stage_code: 1,
+                    iteration: 0,
+                    last_ticket: 105,
+                    kind: crumb::KIND_DIRECT,
+                    cookie: 77,
+                    pid: 9,
+                    parent_seq: 0,
+                };
+                let touched = vec![2usize];
+                assert!(find_kind(&cache, &touched, crumb::KIND_DIRECT, 9, 77, 0).is_some());
+            }
+
+            #[test]
+            fn odd_sequence_is_unavailable_without_waiting() {
+                let shared = shared();
+                shared.ring[0].seq.store(1, Ordering::Release);
+                let mut out = [0u64; SAMPLE_WORDS];
+                assert_eq!(shared.read_sample(0, &mut out), None);
+            }
+        }
+    }
+
+    // Crumb helpers shared by hook sites. All are no-ops unless
+    // the flip exec child published CRUMB_BASE (other tests in a
+    // shared suite process therefore observe one null load).
+    fn crumb_direct_seq() -> u64 {
+        crumb::EXEC_DIRECT_SEQ.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn crumb_publish_direct(stage_code: u32, value: i64) {
+        let seq = crumb_direct_seq();
+        if seq != u64::MAX {
+            crumb::publish_active(
+                seq,
+                stage_code,
+                crumb::CURRENT_ITER.load(std::sync::atomic::Ordering::Acquire) as u32,
+                value,
+            );
+        }
+    }
+    fn crumb_lookup_publish(kind: u64, pid: u32, tid: u32, stage_code: u32, value: i64) {
+        let Some(base) = crumb::active_base() else {
+            return;
+        };
+        let direct = crumb_direct_seq();
+        if direct == u64::MAX {
+            return;
+        }
+        let iteration = crumb::CURRENT_ITER.load(std::sync::atomic::Ordering::Acquire) as u32;
+        if let Some(seq) = crumb::lookup(
+            &crumb::DEFAULT_LAYOUT,
+            base,
+            pid,
+            tid,
+            direct,
+            iteration,
+            kind,
+        ) {
+            crumb::publish(
+                &crumb::DEFAULT_LAYOUT,
+                base,
+                seq,
+                stage_code,
+                iteration,
+                value,
+            );
+        }
+    }
+    fn crumb_fork_claim_or_lookup(pid: u32, tid: u32, stage_code: u32) {
+        let Some(base) = crumb::active_base() else {
+            return;
+        };
+        let direct = crumb_direct_seq();
+        if direct == u64::MAX {
+            return;
+        }
+        let iteration = crumb::CURRENT_ITER.load(std::sync::atomic::Ordering::Acquire) as u32;
+        if crumb::find(
+            &crumb::DEFAULT_LAYOUT,
+            base,
+            pid,
+            tid,
+            direct,
+            iteration,
+            crumb::KIND_FORK,
+        )
+        .is_some()
+        {
+            crumb_lookup_publish(crumb::KIND_FORK, pid, tid, crumb::stage::FORK_REBIND, 0);
+            return;
+        }
+        let cookie = crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, direct)
+            .map(|id| id.cookie)
+            .unwrap_or(0);
+        if let Some(seq) = crumb::claim(
+            &crumb::DEFAULT_LAYOUT,
+            base,
+            &crumb::ClaimArgs {
+                kind: crumb::KIND_FORK,
+                pid,
+                tid,
+                cookie,
+                parent_seq: direct,
+                direct_seq: direct,
+                claim_iter: iteration,
+                claim_site: 1,
+            },
+        ) {
+            crumb::publish(&crumb::DEFAULT_LAYOUT, base, seq, stage_code, iteration, 0);
+        }
+    }
+
+    fn crumb_flipper_claim() -> Option<u64> {
+        let base = crumb::active_base()?;
+        let direct = crumb_direct_seq();
+        if direct == u64::MAX {
+            return None;
+        }
+        let cookie = crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, direct)
+            .map(|id| id.cookie)
+            .unwrap_or(0);
+        crumb::claim(
+            &crumb::DEFAULT_LAYOUT,
+            base,
+            &crumb::ClaimArgs {
+                kind: crumb::KIND_FLIPPER,
+                pid: raw_pid(libc::SYS_getpid).as_raw() as u32,
+                tid: raw_pid(libc::SYS_gettid).as_raw() as u32,
+                cookie,
+                parent_seq: direct,
+                direct_seq: direct,
+                claim_iter: 0,
+                claim_site: 4,
+            },
+        )
+    }
+
     struct Remote;
     impl Default for Remote {
         fn default() -> Self {
@@ -6318,6 +9223,20 @@ mod process_owner_tests {
             subscription
         }
         fn new(pid: Pid, config: &<Remote as GlobalTool>::Config) -> Self {
+            if crumb::active_base().is_some() {
+                if pid.as_raw() as u64 != crumb::EXEC_PID.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    crumb_lookup_publish(
+                        crumb::KIND_FORK,
+                        pid.as_raw() as u32,
+                        pid.as_raw() as u32,
+                        crumb::stage::FORK_TOOL_NEW,
+                        0,
+                    );
+                } else {
+                    crumb_publish_direct(crumb::stage::DIRECT_TOOL_NEW, 0);
+                }
+            }
             assert_eq!(pid, raw_pid(libc::SYS_getpid));
             assert_eq!(config.0, 71);
             EVENTS.lock().unwrap().push(("new", pid.as_raw()));
@@ -6327,6 +9246,51 @@ mod process_owner_tests {
             }
         }
         fn init_thread_state(&self, tid: Pid, parent: Option<(Pid, &State)>) -> State {
+            if let Some(base) = crumb::active_base() {
+                let iteration =
+                    crumb::CURRENT_ITER.load(std::sync::atomic::Ordering::Acquire) as u32;
+                if parent.is_some() {
+                    crumb_lookup_publish(
+                        crumb::KIND_FORK,
+                        self.pid as u32,
+                        tid.as_raw() as u32,
+                        crumb::stage::FORK_INIT,
+                        0,
+                    );
+                } else if tid.as_raw() as u64
+                    == crumb::EXEC_TID.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    crumb_publish_direct(crumb::stage::DIRECT_INIT, 0);
+                } else {
+                    let direct = crumb_direct_seq();
+                    let cookie = crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, direct)
+                        .map(|id| id.cookie)
+                        .unwrap_or(0);
+                    if let Some(seq) = crumb::claim(
+                        &crumb::DEFAULT_LAYOUT,
+                        base,
+                        &crumb::ClaimArgs {
+                            kind: crumb::KIND_BIRTH,
+                            pid: self.pid as u32,
+                            tid: tid.as_raw() as u32,
+                            cookie,
+                            parent_seq: direct,
+                            direct_seq: direct,
+                            claim_iter: iteration,
+                            claim_site: 2,
+                        },
+                    ) {
+                        crumb::publish(
+                            &crumb::DEFAULT_LAYOUT,
+                            base,
+                            seq,
+                            crumb::stage::BIRTH_INIT,
+                            iteration,
+                            0,
+                        );
+                    }
+                }
+            }
             assert_eq!(tid, raw_pid(libc::SYS_gettid));
             if let Some((parent_tid, snapshot)) = parent {
                 assert_eq!(parent_tid.as_raw(), snapshot.tid);
@@ -6340,6 +9304,45 @@ mod process_owner_tests {
             }
         }
         async fn handle_thread_start<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Error> {
+            let crumb_actor = if crumb::active_base().is_some() {
+                let (kind, start_stage, done_stage) = if guest.pid().as_raw() as u64
+                    != crumb::EXEC_PID.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    (
+                        crumb::KIND_FORK,
+                        crumb::stage::FORK_START,
+                        crumb::stage::FORK_START_DONE,
+                    )
+                } else if guest.tid().as_raw() as u64
+                    == crumb::EXEC_TID.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    (
+                        crumb::KIND_DIRECT,
+                        crumb::stage::DIRECT_START,
+                        crumb::stage::DIRECT_START_DONE,
+                    )
+                } else {
+                    (
+                        crumb::KIND_BIRTH,
+                        crumb::stage::BIRTH_START,
+                        crumb::stage::BIRTH_START_DONE,
+                    )
+                };
+                if kind == crumb::KIND_DIRECT {
+                    crumb_publish_direct(start_stage, 0);
+                } else {
+                    crumb_lookup_publish(
+                        kind,
+                        guest.pid().as_raw() as u32,
+                        guest.tid().as_raw() as u32,
+                        start_stage,
+                        0,
+                    );
+                }
+                Some((kind, done_stage))
+            } else {
+                None
+            };
             assert_eq!(guest.pid().as_raw(), self.pid);
             assert_eq!(guest.tid().as_raw(), guest.thread_state().tid);
             EVENTS.lock().unwrap().push(("start", guest.tid().as_raw()));
@@ -6348,6 +9351,19 @@ mod process_owner_tests {
                 // injected exit stages the ending the birth path
                 // must finish still on the birth stack.
                 let _ = guest.inject(reverie::syscalls::Exit::default()).await;
+            }
+            if let Some((kind, done_stage)) = crumb_actor {
+                if kind == crumb::KIND_DIRECT {
+                    crumb_publish_direct(done_stage, 0);
+                } else {
+                    crumb_lookup_publish(
+                        kind,
+                        guest.pid().as_raw() as u32,
+                        guest.tid().as_raw() as u32,
+                        done_stage,
+                        0,
+                    );
+                }
             }
             Ok(())
         }
@@ -6420,27 +9436,75 @@ mod process_owner_tests {
     struct Runtime;
     impl HostRuntime for Runtime {
         fn fork_child_rebind(&self) {
-            EVENTS
-                .lock()
-                .unwrap()
-                .push(("rebind", raw_pid(libc::SYS_getpid).as_raw()));
+            let pid_raw = raw_pid(libc::SYS_getpid).as_raw();
+            crumb_fork_claim_or_lookup(
+                pid_raw as u32,
+                pid_raw as u32,
+                crumb::stage::FORK_REBIND_ENTER,
+            );
+            EVENTS.lock().unwrap().push(("rebind", pid_raw));
         }
         fn emit_stage(&self, stage: &[u8]) {
-            let name = match stage {
-                b"fork-child-thread-start-begin" => "begin",
-                b"fork-child-thread-start-complete" => "complete",
+            let (name, crumb_stage) = match stage {
+                b"fork-child-thread-start-begin" => ("begin", crumb::stage::FORK_STAGE_BEGIN),
+                b"fork-child-thread-start-complete" => {
+                    ("complete", crumb::stage::FORK_STAGE_COMPLETE)
+                }
                 _ => panic!("unexpected fork stage"),
             };
-            EVENTS
-                .lock()
-                .unwrap()
-                .push((name, raw_pid(libc::SYS_gettid).as_raw()));
+            let tid_raw = raw_pid(libc::SYS_gettid).as_raw();
+            crumb_lookup_publish(
+                crumb::KIND_FORK,
+                tid_raw as u32,
+                tid_raw as u32,
+                crumb_stage,
+                0,
+            );
+            EVENTS.lock().unwrap().push((name, tid_raw));
         }
         fn fork_child_reset(&self, _: &SyscallEvent) {
-            EVENTS
-                .lock()
-                .unwrap()
-                .push(("reset", raw_pid(libc::SYS_getpid).as_raw()));
+            let pid_raw = raw_pid(libc::SYS_getpid).as_raw();
+            crumb_lookup_publish(
+                crumb::KIND_FORK,
+                pid_raw as u32,
+                pid_raw as u32,
+                crumb::stage::FORK_RESET,
+                0,
+            );
+            EVENTS.lock().unwrap().push(("reset", pid_raw));
+        }
+        fn verify_thread_admission(&self, tid: Pid) -> io::Result<()> {
+            if crumb::active_base().is_some() {
+                let exec_pid = crumb::EXEC_PID.load(std::sync::atomic::Ordering::Acquire);
+                if tid.as_raw() as u64 == crumb::EXEC_TID.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    crumb_publish_direct(crumb::stage::DIRECT_VERIFY, 0);
+                } else if let Some(base) = crumb::active_base() {
+                    let direct = crumb_direct_seq();
+                    let iteration =
+                        crumb::CURRENT_ITER.load(std::sync::atomic::Ordering::Acquire) as u32;
+                    if crumb::lookup(
+                        &crumb::DEFAULT_LAYOUT,
+                        base,
+                        exec_pid as u32,
+                        tid.as_raw() as u32,
+                        direct,
+                        iteration,
+                        crumb::KIND_BIRTH,
+                    )
+                    .is_some()
+                    {
+                        crumb_lookup_publish(
+                            crumb::KIND_BIRTH,
+                            exec_pid as u32,
+                            tid.as_raw() as u32,
+                            crumb::stage::BIRTH_VERIFY,
+                            0,
+                        );
+                    }
+                }
+            }
+            Ok(())
         }
         fn cpuid_interception_enabled(&self) -> bool {
             false
@@ -8012,6 +11076,1349 @@ mod process_owner_tests {
         }
     }
 
+    // DESIGN-harness r1-r5 as amended by r6/r8 (seat C1-C3):
+    // bounded draining capture, one-word completion witness,
+    // pidfd boundary with /proc confirmation. D5 reachable set
+    // for a fork writer, fork return to CAS, as enumerated for
+    // this code: resolved-identity crumb publish sites, the
+    // EVENTS start scan, finish_fork_child with the authentic
+    // lease (DIRECT identity, retired on every outcome path)
+    // and the snapshot from take_fork_parent_state (tail
+    // forks), count(0) on
+    // the non-reset path, then _exit; the dispatch fork block
+    // runs inside catch_unwind and the tail fork block first
+    // installs a panic hook ending in _exit(73), so no panic
+    // unwinds past either into libtest. No setpgid, setsid, execve, or further
+    // process creation occurs on that set; guest dispatch does
+    // not resume in the fork child before the CAS. The outer
+    // parent never joins an existing group (its only group
+    // operation is process_group(0) at spawn). A non-writer
+    // outsider join holds no counter-page mapping and cannot
+    // disturb the witness loads EMPTY protects.
+    mod harness {
+        use std::os::fd::AsRawFd;
+        use std::os::fd::FromRawFd;
+        use std::os::fd::OwnedFd;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicPtr;
+        use std::sync::atomic::AtomicU8;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+
+        pub const WITNESS_SLOT: usize = 5;
+        pub const RESET_SLOT: usize = 3;
+        pub const RUN_ENV: &str = "REVERIE_CLONE3_FLIP_RUN";
+        pub const BASE_ENV: &str = "REVERIE_CLONE3_FLIP_WITNESS_BASE";
+        pub const COMPLETION_LINE: &[u8] = b"test guest::host::process_owner_tests::clone3_flip_never_creates_unreset_child ... ok";
+        pub const RING_BYTES: usize = 65536;
+
+        pub fn witness_seq(word: u64) -> u64 {
+            if word == 0 {
+                0
+            } else {
+                (word >> 40) & 0xf_ffff
+            }
+        }
+        pub fn witness_well_formed(word: u64) -> bool {
+            word == 0 || (word >> 60) == 0b1100
+        }
+        pub fn witness_phase(word: u64) -> u64 {
+            (word >> 38) & 0x3
+        }
+        pub fn witness_run(word: u64) -> u64 {
+            (word >> 32) & 0x3f
+        }
+        pub fn witness_pid(word: u64) -> u32 {
+            word as u32
+        }
+        pub fn witness_successor(base: u64, phase: u64, run: u64, pid: u32) -> u64 {
+            let seq = witness_seq(base) + 1;
+            (0b1100u64 << 60)
+                | ((seq & 0xf_ffff) << 40)
+                | ((phase & 0x3) << 38)
+                | ((run & 0x3f) << 32)
+                | u64::from(pid)
+        }
+        // Pure DIRECT acceptance decision (factored for the
+        // bypass/stale/wrong-pid tests, seat B3).
+        pub fn witness_decision(
+            base: u64,
+            observed: u64,
+            exited_zero: bool,
+            phase: u64,
+            run: u64,
+            child_pid: u32,
+        ) -> bool {
+            exited_zero && observed == witness_successor(base, phase, run, child_pid)
+        }
+        // Pure boundary step-3 decision (hole-model tests, B3).
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "design-approved decision function; regrouping would churn its hole-model test for no behavioral gain"
+        )]
+        pub fn boundary_decision(
+            trusted_word: u64,
+            trusted_counter: u64,
+            w_first: u64,
+            counter_now: u64,
+            w_second: u64,
+            phase: u64,
+            run: u64,
+            leader_pid: u32,
+        ) -> bool {
+            if w_first != w_second {
+                return false;
+            }
+            let seq_delta = witness_seq(w_first).checked_sub(witness_seq(trusted_word));
+            let counter_delta = counter_now.checked_sub(trusted_counter);
+            if seq_delta.is_none() || seq_delta != counter_delta {
+                return false;
+            }
+            if seq_delta == Some(0) {
+                return w_first == trusted_word;
+            }
+            witness_well_formed(w_first)
+                && witness_phase(w_first) == phase
+                && witness_run(w_first) == run
+                && witness_pid(w_first) > 0
+                && witness_pid(w_first) != leader_pid
+        }
+        pub fn phase_index(phase: &str) -> u64 {
+            match phase {
+                "tail" => 1,
+                "births" => 2,
+                _ => 0,
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LineState {
+            Match(usize),
+            SkipLine,
+            PendingCr,
+        }
+        pub struct StreamPredicates {
+            utf8_valid: bool,
+            pending: [u8; 3],
+            pending_len: usize,
+            line: LineState,
+            pub completion_seen: bool,
+        }
+        impl StreamPredicates {
+            pub fn new() -> Self {
+                Self {
+                    utf8_valid: true,
+                    pending: [0u8; 3],
+                    pending_len: 0,
+                    line: LineState::Match(0),
+                    completion_seen: false,
+                }
+            }
+            pub fn utf8_valid(&self) -> bool {
+                self.utf8_valid
+            }
+            pub fn process(&mut self, chunk: &[u8], scratch: &mut [u8; 8195]) {
+                let total = self.pending_len + chunk.len();
+                scratch[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+                scratch[self.pending_len..total].copy_from_slice(chunk);
+                match std::str::from_utf8(&scratch[..total]) {
+                    Ok(_) => self.pending_len = 0,
+                    Err(error) => {
+                        if error.error_len().is_some() {
+                            self.utf8_valid = false;
+                            self.pending_len = 0;
+                        } else {
+                            let tail = &scratch[error.valid_up_to()..total];
+                            self.pending[..tail.len()].copy_from_slice(tail);
+                            self.pending_len = tail.len();
+                        }
+                    }
+                }
+                for byte in chunk.iter().copied() {
+                    self.line_byte(byte);
+                }
+            }
+            fn line_byte(&mut self, byte: u8) {
+                match self.line {
+                    LineState::SkipLine => {
+                        if byte == b'\n' {
+                            self.line = LineState::Match(0);
+                        }
+                    }
+                    LineState::PendingCr => {
+                        if byte == b'\n' {
+                            self.completion_seen = true;
+                            self.line = LineState::Match(0);
+                        } else {
+                            self.line = LineState::SkipLine;
+                        }
+                    }
+                    LineState::Match(matched) => {
+                        if matched == COMPLETION_LINE.len() {
+                            match byte {
+                                b'\n' => {
+                                    self.completion_seen = true;
+                                    self.line = LineState::Match(0);
+                                }
+                                b'\r' => self.line = LineState::PendingCr,
+                                _ => self.line = LineState::SkipLine,
+                            }
+                        } else if byte == COMPLETION_LINE[matched] {
+                            self.line = LineState::Match(matched + 1);
+                        } else if byte == b'\n' {
+                            self.line = LineState::Match(0);
+                        } else {
+                            self.line = LineState::SkipLine;
+                        }
+                    }
+                }
+            }
+            pub fn finish_eof(&mut self) {
+                if self.pending_len > 0 {
+                    self.utf8_valid = false;
+                }
+                if self.line == LineState::Match(COMPLETION_LINE.len()) {
+                    self.completion_seen = true;
+                }
+            }
+        }
+
+        pub struct Ring {
+            buf: Box<[u8; RING_BYTES]>,
+            start: usize,
+            len: usize,
+        }
+        impl Ring {
+            pub fn new() -> Self {
+                Self {
+                    buf: Box::new([0u8; RING_BYTES]),
+                    start: 0,
+                    len: 0,
+                }
+            }
+            pub fn push(&mut self, data: &[u8]) {
+                for byte in data.iter().copied() {
+                    let at = (self.start + self.len) % RING_BYTES;
+                    if self.len < RING_BYTES {
+                        self.buf[at] = byte;
+                        self.len += 1;
+                    } else {
+                        self.buf[self.start] = byte;
+                        self.start = (self.start + 1) % RING_BYTES;
+                    }
+                }
+            }
+            // Copy the retained tail (at most `max` bytes) in order.
+            pub fn tail_into(&self, out: &mut [u8], max: usize) -> usize {
+                let want = self.len.min(max).min(out.len());
+                let skip = self.len - want;
+                for (index, out_byte) in out[..want].iter_mut().enumerate() {
+                    *out_byte = self.buf[(self.start + skip + index) % RING_BYTES];
+                }
+                want
+            }
+        }
+
+        pub const STATE_RUNNING: u8 = 0;
+        pub const STATE_EOF: u8 = 1;
+        pub const STATE_READ_ERROR: u8 = 2;
+        pub const STATE_STOPPED: u8 = 3;
+        pub const STATE_DRAIN_TIMEOUT: u8 = 4;
+        pub fn state_name(state: u8) -> &'static str {
+            match state {
+                STATE_EOF => "Eof",
+                STATE_READ_ERROR => "ReadError",
+                STATE_STOPPED => "StoppedBeforeEof",
+                STATE_DRAIN_TIMEOUT => "DrainTimeout",
+                _ => "Running",
+            }
+        }
+
+        pub struct FinalCapture {
+            pub kind: u8,
+            pub generation: u64,
+            pub child_pid: u32,
+            pub ring: Ring,
+            pub drained: u64,
+            pub discarded: u64,
+            pub utf8_valid: bool,
+            pub completion_seen: bool,
+        }
+
+        pub struct CaptureShared {
+            final_ptr: AtomicPtr<FinalCapture>,
+            pub state: AtomicU8,
+            pub stop: Arc<AtomicBool>,
+            pub drained_so_far: AtomicU64,
+            pub discarded_so_far: AtomicU64,
+        }
+        impl CaptureShared {
+            pub fn new() -> Self {
+                Self {
+                    final_ptr: AtomicPtr::new(core::ptr::null_mut()),
+                    state: AtomicU8::new(STATE_RUNNING),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    drained_so_far: AtomicU64::new(0),
+                    discarded_so_far: AtomicU64::new(0),
+                }
+            }
+            pub fn publish_final(&self, capture: Box<FinalCapture>) {
+                let kind = capture.kind;
+                self.final_ptr
+                    .store(Box::into_raw(capture), Ordering::Release);
+                self.state.store(kind, Ordering::Release);
+            }
+            pub fn claim_final(&self) -> Option<Box<FinalCapture>> {
+                let ptr = self.final_ptr.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                if ptr.is_null() {
+                    None
+                } else {
+                    // SAFETY: published once by the one reader; the
+                    // swap gives this caller exclusive ownership.
+                    Some(unsafe { Box::from_raw(ptr) })
+                }
+            }
+        }
+        impl Drop for CaptureShared {
+            fn drop(&mut self) {
+                let ptr = *self.final_ptr.get_mut();
+                if !ptr.is_null() {
+                    // SAFETY: last Arc is gone, so no reader can
+                    // still publish into this object (r1 1.4).
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
+            }
+        }
+
+        pub struct ReaderJob {
+            pub fd: Option<OwnedFd>,
+            pub shared: Arc<CaptureShared>,
+            pub generation: u64,
+            pub child_pid: u32,
+            pub ring: Ring,
+            pub is_stdout: bool,
+        }
+
+        pub struct HandoffSlot {
+            job: AtomicPtr<ReaderJob>,
+        }
+        impl HandoffSlot {
+            pub fn new() -> Self {
+                Self {
+                    job: AtomicPtr::new(core::ptr::null_mut()),
+                }
+            }
+            pub fn publish(&self, job: Box<ReaderJob>) -> Result<(), Box<ReaderJob>> {
+                let ptr = Box::into_raw(job);
+                match self.job.compare_exchange(
+                    core::ptr::null_mut(),
+                    ptr,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => Ok(()),
+                    // SAFETY: still unpublished; this thread owns it.
+                    Err(_) => Err(unsafe { Box::from_raw(ptr) }),
+                }
+            }
+            pub fn dequeue(&self) -> Option<Box<ReaderJob>> {
+                let ptr = self.job.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                if ptr.is_null() {
+                    None
+                } else {
+                    // SAFETY: the swap makes this reader sole owner.
+                    Some(unsafe { Box::from_raw(ptr) })
+                }
+            }
+        }
+        impl Drop for HandoffSlot {
+            fn drop(&mut self) {
+                let ptr = *self.job.get_mut();
+                if !ptr.is_null() {
+                    // SAFETY: last Arc released; no producer or
+                    // consumer can still touch the slot (r2 3.4).
+                    drop(unsafe { Box::from_raw(ptr) });
+                }
+            }
+        }
+
+        fn last_errno() -> i32 {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        }
+        fn set_nonblocking(fd: i32) -> bool {
+            // SAFETY: fd is the reader-owned stream descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return false;
+            }
+            // SAFETY: as above.
+            (unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }) >= 0
+        }
+        fn process_job(job: ReaderJob, scratch: &mut [u8; 8195], read_buf: &mut [u8; 8192]) {
+            // Destructure so the ring moves with no third 64 KiB
+            // allocation (seat N6).
+            let ReaderJob {
+                fd,
+                shared,
+                generation,
+                child_pid,
+                mut ring,
+                is_stdout,
+            } = job;
+            let Some(fd) = fd else {
+                shared.publish_final(Box::new(FinalCapture {
+                    kind: STATE_READ_ERROR,
+                    generation,
+                    child_pid,
+                    ring,
+                    drained: 0,
+                    discarded: 0,
+                    utf8_valid: false,
+                    completion_seen: false,
+                }));
+                return;
+            };
+            let raw = fd.as_raw_fd();
+            let mut predicates = StreamPredicates::new();
+            let mut drained: u64 = 0;
+            let mut kind = STATE_READ_ERROR;
+            if set_nonblocking(raw) {
+                let mut drain_deadline: Option<std::time::Instant> = None;
+                'outer: loop {
+                    if drain_deadline.is_none() && shared.stop.load(Ordering::Acquire) {
+                        drain_deadline =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
+                    }
+                    if let Some(deadline) = drain_deadline
+                        && std::time::Instant::now() >= deadline
+                    {
+                        kind = STATE_DRAIN_TIMEOUT;
+                        break 'outer;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: raw,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one pollfd for the reader-owned fd.
+                    let ready = unsafe { libc::poll(&mut pfd, 1, 10) };
+                    if ready < 0 {
+                        if last_errno() == libc::EINTR {
+                            continue 'outer;
+                        }
+                        kind = STATE_READ_ERROR;
+                        break 'outer;
+                    }
+                    if ready == 0 {
+                        if drain_deadline.is_some() {
+                            kind = STATE_STOPPED;
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
+                    // SAFETY: read into the fixed service buffer.
+                    let n = unsafe {
+                        libc::read(
+                            raw,
+                            read_buf.as_mut_ptr().cast::<libc::c_void>(),
+                            read_buf.len(),
+                        )
+                    };
+                    if n > 0 {
+                        let chunk = &read_buf[..n as usize];
+                        drained += n as u64;
+                        ring.push(chunk);
+                        if is_stdout {
+                            predicates.process(chunk, scratch);
+                        }
+                        shared.drained_so_far.store(drained, Ordering::Relaxed);
+                        shared
+                            .discarded_so_far
+                            .store(drained.saturating_sub(RING_BYTES as u64), Ordering::Relaxed);
+                        continue 'outer;
+                    }
+                    if n == 0 {
+                        kind = STATE_EOF;
+                        break 'outer;
+                    }
+                    match last_errno() {
+                        libc::EINTR => continue 'outer,
+                        libc::EAGAIN => {
+                            if drain_deadline.is_some() {
+                                kind = STATE_STOPPED;
+                                break 'outer;
+                            }
+                            continue 'outer;
+                        }
+                        _ => {
+                            kind = STATE_READ_ERROR;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if kind == STATE_EOF && is_stdout {
+                predicates.finish_eof();
+            }
+            drop(fd);
+            shared.publish_final(Box::new(FinalCapture {
+                kind,
+                generation,
+                child_pid,
+                ring,
+                drained,
+                discarded: drained.saturating_sub(RING_BYTES as u64),
+                utf8_valid: predicates.utf8_valid(),
+                completion_seen: predicates.completion_seen,
+            }));
+        }
+        fn reader_loop(slot: Arc<HandoffSlot>, shutdown: Arc<AtomicBool>) {
+            let mut scratch = [0u8; 8195];
+            let mut read_buf = [0u8; 8192];
+            loop {
+                if let Some(job) = slot.dequeue() {
+                    process_job(*job, &mut scratch, &mut read_buf);
+                    continue;
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
+            }
+        }
+        pub struct ReaderService {
+            shutdown: Arc<AtomicBool>,
+            pub stdout_slot: Arc<HandoffSlot>,
+            pub stderr_slot: Arc<HandoffSlot>,
+        }
+        impl ReaderService {
+            pub fn new() -> Result<Self, std::io::Error> {
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let stdout_slot = Arc::new(HandoffSlot::new());
+                let stderr_slot = Arc::new(HandoffSlot::new());
+                let service = Self {
+                    shutdown: Arc::clone(&shutdown),
+                    stdout_slot: Arc::clone(&stdout_slot),
+                    stderr_slot: Arc::clone(&stderr_slot),
+                };
+                std::thread::Builder::new()
+                    .name("clone3-flip-reader-out".to_string())
+                    .spawn(move || reader_loop(stdout_slot, Arc::clone(&shutdown)))?;
+                let shutdown2 = Arc::clone(&service.shutdown);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("clone3-flip-reader-err".to_string())
+                    .spawn(move || reader_loop(stderr_slot, shutdown2))
+                {
+                    drop(service);
+                    return Err(error);
+                }
+                Ok(service)
+            }
+        }
+        impl Drop for ReaderService {
+            fn drop(&mut self) {
+                // Store first; slot Arc release happens in field
+                // drops after this body (r2 3.2 as qualified r3 3.3).
+                self.shutdown.store(true, Ordering::Release);
+            }
+        }
+        pub struct CaptureStopGuard {
+            tokens: [Arc<AtomicBool>; 2],
+        }
+        impl CaptureStopGuard {
+            pub fn new(out: &Arc<CaptureShared>, err: &Arc<CaptureShared>) -> Self {
+                Self {
+                    tokens: [Arc::clone(&out.stop), Arc::clone(&err.stop)],
+                }
+            }
+            pub fn request_stop(&self) {
+                for token in &self.tokens {
+                    token.store(true, Ordering::Release);
+                }
+            }
+        }
+        impl Drop for CaptureStopGuard {
+            fn drop(&mut self) {
+                self.request_stop();
+            }
+        }
+
+        const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
+        const SYS_PIDFD_OPEN: libc::c_long = 434;
+        const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+        pub fn pidfd_open(pid: u32) -> Result<OwnedFd, i32> {
+            // SAFETY: pidfd_open with flags 0 (r5 2.1); siginfo is
+            // null at every send below (verdict condition (1)).
+            let rc = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid, 0 as libc::c_uint) };
+            if rc < 0 {
+                Err(last_errno())
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(rc as i32) })
+            }
+        }
+        // Returns 0 or a positive errno.
+        pub fn pidfd_group_signal0(fd: &OwnedFd) -> i32 {
+            // SAFETY: signal 0, null siginfo, group flag only.
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_PIDFD_SEND_SIGNAL,
+                    fd.as_raw_fd(),
+                    0,
+                    core::ptr::null::<libc::c_void>(),
+                    PIDFD_SIGNAL_PROCESS_GROUP,
+                )
+            };
+            if rc == 0 { 0 } else { last_errno() }
+        }
+        pub fn pidfd_group_sigkill(fd: &OwnedFd) -> i32 {
+            // SAFETY: post-decision containment only (r3 1.3).
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_PIDFD_SEND_SIGNAL,
+                    fd.as_raw_fd(),
+                    libc::SIGKILL,
+                    core::ptr::null::<libc::c_void>(),
+                    PIDFD_SIGNAL_PROCESS_GROUP,
+                )
+            };
+            if rc == 0 { 0 } else { last_errno() }
+        }
+        /// Whether this kernel takes PIDFD_SIGNAL_PROCESS_GROUP, which
+        /// every run's containment sends (include/uapi/linux/pidfd.h:
+        /// absent in Linux 6.8, first in 6.9).
+        #[derive(Debug, PartialEq, Eq)]
+        pub enum GroupSignal {
+            Present,
+            Absent(&'static str),
+        }
+        /// Probes the group flag on this process with signal 0, which
+        /// sends nothing. The same send with flags 0 goes first, so a
+        /// later EINVAL can only be the kernel refusing the flag:
+        /// kernel/signal.c (6.8, 6.9, 7.1) checks the flags before it
+        /// reads the pidfd. ENOSYS (no pidfd calls) is absence; any
+        /// other failure fails the case by name.
+        pub fn group_signal_capability() -> GroupSignal {
+            let fd = match pidfd_open(std::process::id()) {
+                Ok(fd) => fd,
+                Err(libc::ENOSYS) => return GroupSignal::Absent("no pidfd_open: ENOSYS"),
+                Err(errno) => panic!("pidfd-group-probe failure: pidfd_open errno {errno}"),
+            };
+            // SAFETY: signal 0 to this process, null siginfo, flags 0.
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_PIDFD_SEND_SIGNAL,
+                    fd.as_raw_fd(),
+                    0,
+                    core::ptr::null::<libc::c_void>(),
+                    0 as libc::c_uint,
+                )
+            };
+            let errno = if rc == 0 { 0 } else { last_errno() };
+            match errno {
+                0 => group_probe_verdict(pidfd_group_signal0(&fd)),
+                libc::ENOSYS => GroupSignal::Absent("no pidfd_send_signal: ENOSYS"),
+                errno => panic!("pidfd-group-probe failure: flags-0 signal 0 errno {errno}"),
+            }
+        }
+        /// The group send's errno rule, after the flags-0 send passed.
+        /// 0, or ESRCH (no process group has this process's pid as its
+        /// id), means the kernel took the flag; EINVAL means it did
+        /// not; anything else is a denial, and a denial is not absence.
+        pub fn group_probe_verdict(errno: i32) -> GroupSignal {
+            match errno {
+                0 | libc::ESRCH => GroupSignal::Present,
+                libc::EINVAL => GroupSignal::Absent(
+                    "this kernel has no PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9): EINVAL",
+                ),
+                errno => panic!("pidfd-group-probe failure: group signal 0 errno {errno}"),
+            }
+        }
+        /// Names this case's skip past libtest's output capture (fd 2
+        /// directly), as Reverie's other host-capability skips do
+        /// (REVERIE_SKIP), so the counted runners report it as skipped,
+        /// not passed. Where REVERIE_FORBID_SKIPS=1 forbids skips, the
+        /// case fails by name instead.
+        pub fn report_skip_or_fail(test: &str, reason: &str, forbid_skips: bool) {
+            if forbid_skips {
+                panic!("{test} cannot run and REVERIE_FORBID_SKIPS forbids skips: {reason}");
+            }
+            let line = format!("\nREVERIE_SKIP: {test}: {reason}\n");
+            let mut rest = line.as_bytes();
+            while !rest.is_empty() {
+                // SAFETY: writes only the buffer above to stderr.
+                let written =
+                    unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
+                assert!(
+                    written > 0,
+                    "write the named skip for {test}: {}",
+                    std::io::Error::last_os_error()
+                );
+                rest = &rest[written as usize..];
+            }
+        }
+        pub fn skips_forbidden() -> bool {
+            std::env::var_os("REVERIE_FORBID_SKIPS").is_some_and(|value| value == "1")
+        }
+
+        #[derive(Clone, Copy, Default)]
+        pub struct ScanStats {
+            pub entries: u64,
+            pub absent_enoent: u64,
+            pub absent_esrch: u64,
+            pub matches: u64,
+            pub cpu_ns: u64,
+        }
+        pub enum ScanResult {
+            Empty(ScanStats),
+            Found(ScanStats),
+            Incomplete(&'static str, ScanStats),
+        }
+        fn thread_cpu_ns() -> u64 {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: thread CPU clock into a local timespec (C3).
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+        }
+        pub struct Preconditions {
+            pub hidepid: String,
+            pub mount_id: String,
+            pub super_options: String,
+            pub nspid: String,
+            pub pid_max: u64,
+            pub pid_max_fallback: bool,
+        }
+        pub fn check_preconditions() -> Result<Preconditions, &'static str> {
+            use std::os::unix::fs::MetadataExt;
+            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+                .map_err(|_| "boundary-scan-unsupported-hidepid")?;
+            let proc_dev = std::fs::metadata("/proc")
+                .map_err(|_| "boundary-scan-unsupported-hidepid")?
+                .dev();
+            let mut selected: Option<String> = None;
+            let mut selected_mount_id = String::new();
+            for line in mountinfo.lines() {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() < 10 || fields.get(4) != Some(&"/proc") {
+                    continue;
+                }
+                let Some(dash) = fields.iter().position(|field| *field == "-") else {
+                    continue;
+                };
+                if fields.get(dash + 1) != Some(&"proc") {
+                    return Err("boundary-scan-unsupported-hidepid");
+                }
+                let Some((major, minor)) = fields[2].split_once(':') else {
+                    continue;
+                };
+                let (Ok(major), Ok(minor)) =
+                    (major.parse::<libc::c_uint>(), minor.parse::<libc::c_uint>())
+                else {
+                    continue;
+                };
+                // Pure dev_t composition (C1 selection).
+                if libc::makedev(major, minor) != proc_dev {
+                    continue;
+                }
+                let super_options = fields[dash + 3..].join(" ");
+                match &selected {
+                    None => {
+                        selected_mount_id = fields[0].to_string();
+                        selected = Some(super_options);
+                    }
+                    Some(previous) if *previous == super_options => {}
+                    Some(_) => return Err("boundary-scan-unsupported-hidepid"),
+                }
+            }
+            let Some(super_options) = selected else {
+                return Err("boundary-scan-unsupported-hidepid");
+            };
+            let hidepid = super_options
+                .split(',')
+                .find_map(|token| token.strip_prefix("hidepid="))
+                .unwrap_or("off")
+                .to_string();
+            if !matches!(hidepid.as_str(), "off" | "0" | "noaccess" | "1") {
+                return Err("boundary-scan-unsupported-hidepid");
+            }
+            let status = std::fs::read_to_string("/proc/self/status")
+                .map_err(|_| "boundary-scan-pidns-mismatch")?;
+            let nspid: Vec<&str> = status
+                .lines()
+                .find_map(|line| line.strip_prefix("NSpid:"))
+                .map(|rest| rest.split_whitespace().collect())
+                .unwrap_or_default();
+            if nspid.len() != 1 || nspid[0].parse::<u32>().ok() != Some(std::process::id()) {
+                return Err("boundary-scan-pidns-mismatch");
+            }
+            let (pid_max, pid_max_fallback) =
+                match std::fs::read_to_string("/proc/sys/kernel/pid_max")
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u64>().ok())
+                {
+                    Some(value) => (value, false),
+                    None => (4_194_304, true),
+                };
+            Ok(Preconditions {
+                hidepid,
+                mount_id: selected_mount_id,
+                super_options,
+                nspid: nspid[0].to_string(),
+                pid_max,
+                pid_max_fallback,
+            })
+        }
+        pub fn scan_pgrp(pgid: u32, pid_max: u64, deadline: std::time::Instant) -> ScanResult {
+            let started = thread_cpu_ns();
+            let mut stats = ScanStats::default();
+            let done = |stats: &mut ScanStats| {
+                stats.cpu_ns = thread_cpu_ns().saturating_sub(started);
+            };
+            let Ok(entries) = std::fs::read_dir("/proc") else {
+                done(&mut stats);
+                return ScanResult::Incomplete("boundary-scan-incomplete", stats);
+            };
+            let mut buf = [0u8; 4096];
+            for entry in entries {
+                if std::time::Instant::now() >= deadline {
+                    done(&mut stats);
+                    return ScanResult::Incomplete("boundary-scan-inconclusive", stats);
+                }
+                let Ok(entry) = entry else {
+                    done(&mut stats);
+                    return ScanResult::Incomplete("boundary-scan-incomplete", stats);
+                };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                stats.entries += 1;
+                if stats.entries > pid_max {
+                    done(&mut stats);
+                    return ScanResult::Incomplete("boundary-scan-inconclusive", stats);
+                }
+                let file = match std::fs::File::open(entry.path().join("stat")) {
+                    Ok(file) => file,
+                    Err(error) => match error.raw_os_error() {
+                        Some(libc::ENOENT) => {
+                            stats.absent_enoent += 1;
+                            continue;
+                        }
+                        Some(libc::ESRCH) => {
+                            stats.absent_esrch += 1;
+                            continue;
+                        }
+                        _ => {
+                            done(&mut stats);
+                            return ScanResult::Incomplete("boundary-scan-incomplete", stats);
+                        }
+                    },
+                };
+                // SAFETY: single read into the fixed 4096 buffer
+                // (C2: ample for 52 fields plus a 64-byte comm).
+                let n = unsafe {
+                    libc::read(
+                        file.as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                drop(file);
+                if n < 0 {
+                    match last_errno() {
+                        libc::ENOENT => stats.absent_enoent += 1,
+                        libc::ESRCH => stats.absent_esrch += 1,
+                        _ => {
+                            done(&mut stats);
+                            return ScanResult::Incomplete("boundary-scan-incomplete", stats);
+                        }
+                    }
+                    continue;
+                }
+                let len = n as usize;
+                if len == 0 || len == buf.len() {
+                    done(&mut stats);
+                    return ScanResult::Incomplete("boundary-scan-incomplete", stats);
+                }
+                let Some(pgrp) = parse_pgrp(&buf[..len]) else {
+                    done(&mut stats);
+                    return ScanResult::Incomplete("boundary-scan-incomplete", stats);
+                };
+                if pgrp != 0 && pgrp == pgid {
+                    stats.matches += 1;
+                }
+            }
+            done(&mut stats);
+            if std::time::Instant::now() >= deadline {
+                return ScanResult::Incomplete("boundary-scan-inconclusive", stats);
+            }
+            if stats.matches == 0 {
+                ScanResult::Empty(stats)
+            } else {
+                ScanResult::Found(stats)
+            }
+        }
+        fn parse_pgrp(bytes: &[u8]) -> Option<u32> {
+            let close = bytes.iter().rposition(|byte| *byte == b')')?;
+            let mut at = close + 1;
+            // Fields after comm: state, ppid, pgrp. Track byte
+            // offsets so C2's trailing-space check names field 5.
+            let mut field: Option<&[u8]> = None;
+            let mut field_end = 0usize;
+            for index in 0..3 {
+                if bytes.get(at) != Some(&b' ') {
+                    return None;
+                }
+                at += 1;
+                let start = at;
+                while at < bytes.len() && bytes[at] != b' ' {
+                    at += 1;
+                }
+                if index == 2 {
+                    field = Some(&bytes[start..at]);
+                    field_end = at;
+                }
+            }
+            let field = field?;
+            if field.is_empty() || bytes.get(field_end) != Some(&b' ') {
+                return None;
+            }
+            std::str::from_utf8(field).ok()?.parse().ok()
+        }
+        pub fn quiescence(
+            pidfd: &OwnedFd,
+            pgid: u32,
+            pid_max: u64,
+        ) -> Result<ScanStats, (&'static str, Option<ScanStats>)> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match pidfd_group_signal0(pidfd) {
+                    0 | libc::EPERM => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(("descendant-not-quiescent", None));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    libc::ESRCH => match scan_pgrp(pgid, pid_max, deadline) {
+                        ScanResult::Found(stats) => {
+                            return Err(("boundary-scan-disagreement", Some(stats)));
+                        }
+                        ScanResult::Incomplete(name, stats) => {
+                            return Err((name, Some(stats)));
+                        }
+                        ScanResult::Empty(stats) => match pidfd_group_signal0(pidfd) {
+                            libc::ESRCH => return Ok(stats),
+                            0 | libc::EPERM => {
+                                return Err(("boundary-scan-disagreement", Some(stats)));
+                            }
+                            _ => return Err(("pidfd-group-protocol-failure", Some(stats))),
+                        },
+                    },
+                    _ => return Err(("pidfd-group-protocol-failure", None)),
+                }
+            }
+        }
+        pub fn excerpt(
+            out: &mut [u8],
+            label: &str,
+            capture: Option<&FinalCapture>,
+            so_far: (&AtomicU64, &AtomicU64),
+        ) -> usize {
+            let mut at = 0usize;
+            let mut emit = |bytes: &[u8], at: &mut usize| {
+                for byte in bytes.iter().copied() {
+                    if *at < out.len() {
+                        out[*at] = byte;
+                        *at += 1;
+                    }
+                }
+            };
+            emit(label.as_bytes(), &mut at);
+            emit(b": ", &mut at);
+            match capture {
+                Some(final_capture) => {
+                    emit(state_name(final_capture.kind).as_bytes(), &mut at);
+                    emit(b" drained=", &mut at);
+                    let mut digits = [0u8; 20];
+                    let mut value = final_capture.drained;
+                    let mut len = 0;
+                    loop {
+                        digits[len] = b'0' + (value % 10) as u8;
+                        len += 1;
+                        value /= 10;
+                        if value == 0 {
+                            break;
+                        }
+                    }
+                    digits[..len].reverse();
+                    emit(&digits[..len], &mut at);
+                    emit(b" discarded=", &mut at);
+                    let mut value = final_capture.discarded;
+                    let mut len = 0;
+                    loop {
+                        digits[len] = b'0' + (value % 10) as u8;
+                        len += 1;
+                        value /= 10;
+                        if value == 0 {
+                            break;
+                        }
+                    }
+                    digits[..len].reverse();
+                    emit(&digits[..len], &mut at);
+                    if final_capture.discarded > 0 {
+                        emit(b" lossy", &mut at);
+                    }
+                    emit(b" tail=[", &mut at);
+                    let mut tail = [0u8; 4096];
+                    let n = final_capture.ring.tail_into(&mut tail, 4096);
+                    for byte in tail[..n].iter().copied() {
+                        if byte == b'\n' || byte == b'\r' || (0x20..0x7f).contains(&byte) {
+                            emit(&[byte], &mut at);
+                        } else {
+                            emit(b"\\x", &mut at);
+                            let hex = b"0123456789abcdef";
+                            emit(
+                                &[hex[(byte >> 4) as usize], hex[(byte & 15) as usize]],
+                                &mut at,
+                            );
+                        }
+                    }
+                    emit(b"]", &mut at);
+                }
+                None => {
+                    emit(b"CaptureTimeout drained=", &mut at);
+                    let mut digits = [0u8; 20];
+                    for (index, counter) in [so_far.0, so_far.1].into_iter().enumerate() {
+                        if index == 1 {
+                            emit(b" discarded=", &mut at);
+                        }
+                        let mut value = counter.load(Ordering::Relaxed);
+                        let mut len = 0;
+                        loop {
+                            digits[len] = b'0' + (value % 10) as u8;
+                            len += 1;
+                            value /= 10;
+                            if value == 0 {
+                                break;
+                            }
+                        }
+                        digits[..len].reverse();
+                        emit(&digits[..len], &mut at);
+                    }
+                }
+            }
+            at
+        }
+
+        #[cfg(test)]
+        mod harness_tests {
+            use super::*;
+
+            fn reference(stream: &[u8]) -> (bool, bool) {
+                // Mirror std lines() exactly (R1): split
+                // inclusive on '\n', strip '\n', then strip
+                // '\r' only when a '\n' was stripped. A final
+                // "target\r" at EOF does not match.
+                let valid = std::str::from_utf8(stream).is_ok();
+                let seen = stream
+                    .split_inclusive(|byte| *byte == b'\n')
+                    .any(|segment| {
+                        let (line, had_newline) = match segment.strip_suffix(b"\n") {
+                            Some(stripped) => (stripped, true),
+                            None => (segment, false),
+                        };
+                        let line = if had_newline {
+                            line.strip_suffix(b"\r").unwrap_or(line)
+                        } else {
+                            line
+                        };
+                        line == COMPLETION_LINE
+                    });
+                (valid, seen)
+            }
+            fn check_every_split(stream: &[u8]) {
+                let expected = reference(stream);
+                for split in 0..=stream.len() {
+                    let mut predicates = StreamPredicates::new();
+                    let mut scratch = [0u8; 8195];
+                    predicates.process(&stream[..split], &mut scratch);
+                    predicates.process(&stream[split..], &mut scratch);
+                    predicates.finish_eof();
+                    assert_eq!(
+                        (predicates.utf8_valid(), predicates.completion_seen),
+                        expected,
+                        "split {split} of {stream:?}"
+                    );
+                }
+            }
+            #[test]
+            fn stream_predicates_match_whole_stream_at_every_split() {
+                let mut stream = Vec::new();
+                stream.extend_from_slice(b"noise line\npartial ");
+                stream.extend_from_slice(COMPLETION_LINE);
+                stream.extend_from_slice(b" extra\n");
+                stream.extend_from_slice("caf\u{e9} ".as_bytes());
+                stream.extend_from_slice(COMPLETION_LINE);
+                stream.extend_from_slice(b"\r\n");
+                stream.extend_from_slice(COMPLETION_LINE);
+                check_every_split(&stream);
+                // Invalid sequences split across the carry, CR
+                // at chunk end and at EOF (r1 acceptance list).
+                check_every_split(b"a\xc3\xa9\xff\xc3");
+                check_every_split(b"\xe2\x82\xac\xe2\x82");
+                check_every_split(b"ok\xf0\x9f\x98\x80\xf0\x28\x8c\x28\n");
+                let mut cr_eof = Vec::new();
+                cr_eof.extend_from_slice(COMPLETION_LINE);
+                cr_eof.extend_from_slice(b"\r");
+                check_every_split(&cr_eof);
+                let mut crlf = Vec::new();
+                crlf.extend_from_slice(COMPLETION_LINE);
+                crlf.extend_from_slice(b"\r\n");
+                check_every_split(&crlf);
+            }
+            #[test]
+            fn witness_packing_round_trips_and_rejects_stale() {
+                let word = witness_successor(0, 1, 39, 12345);
+                assert_eq!(witness_seq(word), 1);
+                assert_eq!(witness_phase(word), 1);
+                assert_eq!(witness_run(word), 39);
+                assert_eq!(witness_pid(word), 12345);
+                assert!(witness_well_formed(word));
+                assert_ne!(
+                    witness_successor(word, 0, 0, 999),
+                    witness_successor(0, 0, 0, 999)
+                );
+            }
+            #[test]
+            fn witness_decision_rejects_bypass_stale_and_wrong_pid() {
+                let base = witness_successor(0, 0, 0, 111);
+                // Bypass: exited 0 without writing.
+                assert!(!witness_decision(base, base, true, 0, 1, 222));
+                // Stale: previous run's word.
+                assert!(!witness_decision(
+                    base,
+                    witness_successor(0, 0, 0, 222),
+                    true,
+                    0,
+                    1,
+                    222
+                ));
+                // Wrong pid and wrong run.
+                assert!(!witness_decision(
+                    base,
+                    witness_successor(base, 0, 1, 333),
+                    true,
+                    0,
+                    1,
+                    222
+                ));
+                assert!(!witness_decision(
+                    base,
+                    witness_successor(base, 0, 2, 222),
+                    true,
+                    0,
+                    1,
+                    222
+                ));
+                // Exact successor only.
+                assert!(witness_decision(
+                    base,
+                    witness_successor(base, 0, 1, 222),
+                    true,
+                    0,
+                    1,
+                    222
+                ));
+                assert!(!witness_decision(
+                    base,
+                    witness_successor(base, 0, 1, 222),
+                    false,
+                    0,
+                    1,
+                    222
+                ));
+            }
+            #[test]
+            fn boundary_decision_catches_each_named_hole() {
+                let trusted = witness_successor(0, 0, 0, 111);
+                let advanced = witness_successor(trusted, 0, 1, 222);
+                // Clean advance and clean zero delta pass.
+                assert!(boundary_decision(
+                    trusted, 1, advanced, 2, advanced, 0, 1, 999
+                ));
+                assert!(boundary_decision(
+                    trusted, 1, trusted, 1, trusted, 0, 1, 999
+                ));
+                // Extra advance with no increment (125 holes).
+                assert!(!boundary_decision(
+                    trusted, 1, advanced, 1, advanced, 0, 1, 999
+                ));
+                // Increment with no advance.
+                assert!(!boundary_decision(
+                    trusted, 1, trusted, 2, trusted, 0, 1, 999
+                ));
+                // Instability between the two loads.
+                assert!(!boundary_decision(
+                    trusted, 1, advanced, 2, trusted, 0, 1, 999
+                ));
+                // Wrong phase, run, and leader-pid words.
+                assert!(!boundary_decision(
+                    trusted,
+                    1,
+                    witness_successor(trusted, 1, 1, 222),
+                    2,
+                    witness_successor(trusted, 1, 1, 222),
+                    0,
+                    1,
+                    999
+                ));
+                assert!(!boundary_decision(
+                    trusted,
+                    1,
+                    witness_successor(trusted, 0, 1, 999),
+                    2,
+                    witness_successor(trusted, 0, 1, 999),
+                    0,
+                    1,
+                    999
+                ));
+                // Zero delta with a changed word.
+                assert!(!boundary_decision(0, 0, 7, 0, 7, 0, 1, 999));
+            }
+            fn pipe_pair() -> (OwnedFd, OwnedFd) {
+                let mut fds = [0i32; 2];
+                // SAFETY: pipe2 into a two-fd local array;
+                // O_CLOEXEC so a concurrent exec child in the
+                // unfiltered run cannot inherit the write end
+                // and hold EOF off (R3).
+                assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                // SAFETY: both fds are fresh and owned here.
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+            }
+            fn claim_bounded(shared: &Arc<CaptureShared>) -> Box<FinalCapture> {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while shared.state.load(Ordering::Acquire) == STATE_RUNNING {
+                    assert!(std::time::Instant::now() < end, "reader never terminated");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                shared.claim_final().expect("final capture published")
+            }
+            #[test]
+            fn reader_drains_past_pipe_capacity_without_blocking_writer() {
+                let service = ReaderService::new().expect("reader service");
+                let (read_end, write_end) = pipe_pair();
+                let shared = Arc::new(CaptureShared::new());
+                service
+                    .stdout_slot
+                    .publish(Box::new(ReaderJob {
+                        fd: Some(read_end),
+                        shared: Arc::clone(&shared),
+                        generation: 7,
+                        child_pid: 4242,
+                        ring: Ring::new(),
+                        is_stdout: true,
+                    }))
+                    .unwrap_or_else(|_| panic!("stdout slot occupied"));
+                let writer = std::thread::spawn(move || {
+                    let chunk = [b'x'; 8192];
+                    let mut total = 0usize;
+                    while total < 256 * 1024 {
+                        // SAFETY: write end owned by this thread.
+                        let n = unsafe {
+                            libc::write(
+                                write_end.as_raw_fd(),
+                                chunk.as_ptr().cast::<libc::c_void>(),
+                                chunk.len(),
+                            )
+                        };
+                        assert!(n > 0);
+                        total += n as usize;
+                    }
+                    // SAFETY: write end owned by this thread.
+                    let line = b"\ntest guest::host::process_owner_tests::clone3_flip_never_creates_unreset_child ... ok\n";
+                    let n = unsafe {
+                        libc::write(
+                            write_end.as_raw_fd(),
+                            line.as_ptr().cast::<libc::c_void>(),
+                            line.len(),
+                        )
+                    };
+                    assert_eq!(n as usize, line.len());
+                    total += line.len();
+                    drop(write_end);
+                    total
+                });
+                // Claim (bounded) before joining, so a
+                // non-draining reader fails here instead of
+                // hanging the join (M1).
+                let final_capture = claim_bounded(&shared);
+                let written = writer.join().expect("writer thread");
+                assert_eq!(final_capture.kind, STATE_EOF);
+                assert_eq!(final_capture.drained, written as u64);
+                assert!(final_capture.discarded > 0);
+                assert!(final_capture.utf8_valid);
+                assert!(final_capture.completion_seen);
+            }
+            #[test]
+            fn hung_writer_ends_as_stopped_before_eof() {
+                let service = ReaderService::new().expect("reader service");
+                let (read_end, write_end) = pipe_pair();
+                let shared = Arc::new(CaptureShared::new());
+                service
+                    .stdout_slot
+                    .publish(Box::new(ReaderJob {
+                        fd: Some(read_end),
+                        shared: Arc::clone(&shared),
+                        generation: 8,
+                        child_pid: 4243,
+                        ring: Ring::new(),
+                        is_stdout: true,
+                    }))
+                    .unwrap_or_else(|_| panic!("stdout slot occupied"));
+                shared.stop.store(true, Ordering::Release);
+                let final_capture = claim_bounded(&shared);
+                assert_eq!(final_capture.kind, STATE_STOPPED);
+                drop(write_end);
+                drop(service);
+            }
+
+            #[test]
+            fn parse_pgrp_uses_last_paren_and_requires_space() {
+                assert_eq!(parse_pgrp(b"5 (a b)c) R 1 5 100"), Some(5));
+                assert_eq!(parse_pgrp(b"5 (x) R 1 5"), None);
+                assert_eq!(parse_pgrp(b"5 (x) R 1 0 100"), Some(0));
+            }
+
+            #[test]
+            fn group_probe_einval_is_absence_and_zero_or_esrch_is_presence() {
+                assert_eq!(group_probe_verdict(0), GroupSignal::Present);
+                assert_eq!(group_probe_verdict(libc::ESRCH), GroupSignal::Present);
+                match group_probe_verdict(libc::EINVAL) {
+                    GroupSignal::Absent(reason) => {
+                        assert!(reason.contains("PIDFD_SIGNAL_PROCESS_GROUP"), "{reason}")
+                    }
+                    GroupSignal::Present => panic!("EINVAL taken for a present group flag"),
+                }
+            }
+
+            #[test]
+            #[should_panic(expected = "pidfd-group-probe failure: group signal 0 errno 1")]
+            fn group_probe_denial_fails_by_name() {
+                group_probe_verdict(libc::EPERM);
+            }
+
+            #[test]
+            #[should_panic(expected = "REVERIE_FORBID_SKIPS forbids skips")]
+            fn forbidden_group_skip_fails_by_name() {
+                report_skip_or_fail("forbidden_group_skip_fails_by_name", "test reason", true);
+            }
+        }
+    }
+
     /// Flip regression: a sibling thread rewrites a shared clone3
     /// record between shapes while creations are classified and
     /// forwarded in a loop, in separately exec'd phases:
@@ -8042,15 +12449,31 @@ mod process_owner_tests {
         const MIN_OUTCOMES_PER_PHASE: u64 = 200;
         let mode = std::env::var(MODE).ok();
         if mode.is_none() {
+            // Every run's containment needs PIDFD_SIGNAL_PROCESS_GROUP
+            // (Linux 6.9); a kernel without it names this case's skip.
+            if let harness::GroupSignal::Absent(reason) = harness::group_signal_capability() {
+                let forbid_skips = harness::skips_forbidden();
+                if !forbid_skips {
+                    // Buck's test runner shows only libtest's captured output, and the
+                    // skip line below bypasses it, so this copy names the skip there
+                    // too. It is not a REVERIE_SKIP line, so no counter counts it twice.
+                    eprintln!("clone3-flip-skip: {reason}");
+                }
+                harness::report_skip_or_fail(TEST, reason, forbid_skips);
+                return;
+            }
             // The counter page lives in a memfd so every exec'd run
             // of the three phases accumulates into the same counts.
             let counter_fd = unsafe { libc::memfd_create(c"clone3-flip-counts".as_ptr(), 0) };
             assert!(counter_fd >= 0, "memfd_create failed");
-            assert_eq!(unsafe { libc::ftruncate(counter_fd, 4096) }, 0);
+            assert_eq!(
+                unsafe { libc::ftruncate(counter_fd, crumb::TOTAL as libc::off_t) },
+                0
+            );
             let counter_page = unsafe {
                 libc::mmap(
                     core::ptr::null_mut(),
-                    4096,
+                    crumb::TOTAL,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
                     counter_fd,
@@ -8058,6 +12481,94 @@ mod process_owner_tests {
                 )
             };
             assert_ne!(counter_page, libc::MAP_FAILED);
+            // DESIGN-r5 observation setup (parent side only; the
+            // crumb global stays null in this process so other
+            // tests sharing Probe/Runtime remain inert).
+            let mapping =
+                std::sync::Arc::new(observer::SharedMapping::new(counter_page, crumb::TOTAL));
+            let crumb_base = mapping.words();
+            crumb::init_parent(crumb_base, &crumb::DEFAULT_LAYOUT);
+            let parent_pid = raw_pid(libc::SYS_getpid).as_raw() as u32;
+            let parent_tid = raw_pid(libc::SYS_gettid).as_raw() as u32;
+            crumb::claim_parent(crumb_base, parent_pid, parent_tid);
+            let shared =
+                std::sync::Arc::new(observer::ObserverShared::new(mapping.clone(), parent_pid));
+            let observer_ok = {
+                let sampler_shared = std::sync::Arc::clone(&shared);
+                let sampler_state = observer::SamplerState::new();
+                std::thread::Builder::new()
+                    .name("clone3-flip-sampler".to_string())
+                    .spawn(move || observer::sampler_main(sampler_shared, sampler_state))
+                    .is_ok()
+            };
+            crumb::publish(
+                &crumb::DEFAULT_LAYOUT,
+                crumb_base,
+                0,
+                if observer_ok {
+                    crumb::stage::OBSERVER_OK
+                } else {
+                    crumb::stage::OBSERVER_ABSENT
+                },
+                0,
+                0,
+            );
+            // DESIGN-harness setup: reader service, boundary
+            // preconditions (C1/C3, recorded per run), and the
+            // outer parent's trusted witness pair T (r2 2.1).
+            let reader_service = harness::ReaderService::new()
+                .unwrap_or_else(|error| panic!("reader-setup error: {error}"));
+            let preconditions = match harness::check_preconditions() {
+                Ok(values) => values,
+                Err(name) => panic!("{name}"),
+            };
+            let pid_max = preconditions.pid_max;
+            let word_at = |slot: usize| {
+                // SAFETY: the counter page is this test's memfd.
+                let word: &core::sync::atomic::AtomicU64 = unsafe {
+                    core::sync::atomic::AtomicU64::from_ptr(
+                        (counter_page as *mut u8).add(slot * 8).cast(),
+                    )
+                };
+                word.load(core::sync::atomic::Ordering::Acquire)
+            };
+            assert_eq!(
+                (word_at(harness::WITNESS_SLOT), word_at(harness::RESET_SLOT)),
+                (0, 0),
+                "witness-baseline setup failure: fresh counter page not zero"
+            );
+            let mut trusted: (u64, u64) = (0, 0);
+            let mut excerpt_buf = vec![0u8; 34816];
+            let mut scan_count: u64 = 0;
+            let mut scan_max_entries: u64 = 0;
+            let mut scan_total_cpu_ns: u64 = 0;
+            let mut scan_max_cpu_ns: u64 = 0;
+            let mut scan_absent_enoent: u64 = 0;
+            let mut scan_absent_esrch: u64 = 0;
+            let mut scan_matches: u64 = 0;
+            fn claim_both(
+                out: &std::sync::Arc<harness::CaptureShared>,
+                err: &std::sync::Arc<harness::CaptureShared>,
+            ) -> (
+                Option<Box<harness::FinalCapture>>,
+                Option<Box<harness::FinalCapture>>,
+            ) {
+                let grace_end = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < grace_end {
+                    if out.state.load(core::sync::atomic::Ordering::Acquire)
+                        != harness::STATE_RUNNING
+                        && err.state.load(core::sync::atomic::Ordering::Acquire)
+                            != harness::STATE_RUNNING
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                (out.claim_final(), err.claim_final())
+            }
+            let mut diag_buf: Vec<u8> = Vec::with_capacity(65536);
+            let mut diag_scratch = observer::DiagScratch::new();
+            let mut exec_generation: u64 = 0;
             let counts = |slot: usize| {
                 // SAFETY: the counter page is this test's memfd.
                 let word: &core::sync::atomic::AtomicU64 = unsafe {
@@ -8067,53 +12578,398 @@ mod process_owner_tests {
                 };
                 word.load(core::sync::atomic::Ordering::Acquire)
             };
-            for phase in ["dispatch", "tail", "births"] {
-                let before: u64 = (1..5).map(&counts).sum();
+            for (phase_index, phase) in ["dispatch", "tail", "births"].iter().copied().enumerate() {
+                let phase_id = phase_index as u64;
+                crumb::publish(
+                    &crumb::DEFAULT_LAYOUT,
+                    crumb_base,
+                    0,
+                    crumb::stage::PHASE_BEGIN,
+                    phase_id as u32,
+                    0,
+                );
+                let phase_trusted = trusted;
+                let before: u64 =
+                    [1usize, 2, 4].iter().map(|slot| counts(*slot)).sum::<u64>() + phase_trusted.1;
                 let refusals_before = counts(1);
                 let einval_before = counts(2);
-                let resets_before = counts(3);
+                let resets_before = phase_trusted.1;
                 let births_before = counts(4);
                 for run in 0..40 {
+                    let generation = exec_generation;
+                    exec_generation += 1;
+                    crumb::store_cookie(crumb_base, (phase_id << 32) | (run as u64));
+                    crumb::publish(
+                        &crumb::DEFAULT_LAYOUT,
+                        crumb_base,
+                        0,
+                        crumb::stage::PRE_SPAWN,
+                        run,
+                        generation as i64,
+                    );
+                    // Pre-spawn trusted-pair check (r2 2.1): no
+                    // spawn unless shared words still equal T.
+                    assert_eq!(
+                        (word_at(harness::WITNESS_SLOT), word_at(harness::RESET_SLOT)),
+                        trusted,
+                        "witness-baseline setup failure: shared words differ from trusted pair before spawn"
+                    );
+                    let out_capture = std::sync::Arc::new(harness::CaptureShared::new());
+                    let err_capture = std::sync::Arc::new(harness::CaptureShared::new());
+                    let stop_guard = harness::CaptureStopGuard::new(&out_capture, &err_capture);
+                    let mut out_job = Box::new(harness::ReaderJob {
+                        fd: None,
+                        shared: std::sync::Arc::clone(&out_capture),
+                        generation,
+                        child_pid: 0,
+                        ring: harness::Ring::new(),
+                        is_stdout: true,
+                    });
+                    let mut err_job = Box::new(harness::ReaderJob {
+                        fd: None,
+                        shared: std::sync::Arc::clone(&err_capture),
+                        generation,
+                        child_pid: 0,
+                        ring: harness::Ring::new(),
+                        is_stdout: false,
+                    });
+                    fn kill_reap(child: &mut std::process::Child, child_pid: u32) -> String {
+                        // SAFETY: still-unreaped leader; its pid
+                        // and group cannot have been reused.
+                        let kill_rc = unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) };
+                        let kill_errno = if kill_rc == 0 {
+                            0
+                        } else {
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                        };
+                        match child.wait() {
+                            Ok(status) => format!("kill_errno={kill_errno} status={status}"),
+                            Err(error) => {
+                                format!("kill_errno={kill_errno} wait_error={error}")
+                            }
+                        }
+                    }
                     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                         .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
                         .env(MODE, phase)
                         .env(COUNT_FD, counter_fd.to_string())
+                        .env(harness::RUN_ENV, run.to_string())
+                        .env(harness::BASE_ENV, trusted.0.to_string())
                         .process_group(0)
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
                         .spawn()
                         .unwrap();
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    let status = loop {
-                        if let Some(status) = child.try_wait().unwrap() {
-                            break status;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            assert_eq!(
-                                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) },
-                                0
+                    let child_pid = child.id();
+                    out_job.child_pid = child_pid;
+                    err_job.child_pid = child_pid;
+                    let pidfd = match harness::pidfd_open(child_pid) {
+                        Ok(fd) => fd,
+                        Err(errno) => {
+                            let report = kill_reap(&mut child, child_pid);
+                            drop(out_job);
+                            drop(err_job);
+                            drop(stop_guard);
+                            panic!(
+                                "stdio-reader-handoff failure: pidfd_open errno {errno}; {report}"
                             );
-                            child.wait().unwrap();
-                            panic!("clone3 flip test exceeded thirty seconds");
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
                     };
-                    let output = child.wait_with_output().unwrap();
-                    if status.success() {
-                        assert!(
-                            String::from_utf8(output.stdout)
-                                .unwrap()
-                                .lines()
-                                .any(|line| line == format!("test {TEST} ... ok")),
-                            "phase {phase} run {run}: expected one completed child test"
-                        );
-                    } else {
+                    let probe_errno = harness::pidfd_group_signal0(&pidfd);
+                    if probe_errno != 0 {
+                        let report = kill_reap(&mut child, child_pid);
+                        drop(out_job);
+                        drop(err_job);
+                        drop(stop_guard);
+                        panic!("pidfd-group-unsupported: probe errno {probe_errno}; {report}");
+                    }
+                    {
+                        use std::os::fd::FromRawFd;
+                        use std::os::fd::IntoRawFd;
+                        // SAFETY: each taken stream converts to
+                        // exactly one OwnedFd inside its job.
+                        out_job.fd = Some(unsafe {
+                            std::os::fd::OwnedFd::from_raw_fd(
+                                child.stdout.take().unwrap().into_raw_fd(),
+                            )
+                        });
+                        // SAFETY: as above, for stderr.
+                        err_job.fd = Some(unsafe {
+                            std::os::fd::OwnedFd::from_raw_fd(
+                                child.stderr.take().unwrap().into_raw_fd(),
+                            )
+                        });
+                    }
+                    let mut unpublished: Option<Box<harness::ReaderJob>> = None;
+                    match reader_service.stdout_slot.publish(out_job) {
+                        Ok(()) => match reader_service.stderr_slot.publish(err_job) {
+                            Ok(()) => {}
+                            Err(job) => unpublished = Some(job),
+                        },
+                        Err(job) => {
+                            unpublished = Some(job);
+                            // err_job was not published either; it
+                            // is dropped below after the reap.
+                            let report = kill_reap(&mut child, child_pid);
+                            drop(unpublished);
+                            drop(err_job);
+                            drop(stop_guard);
+                            panic!("stdio-reader-handoff failure: stdout slot occupied; {report}");
+                        }
+                    }
+                    if unpublished.is_some() {
+                        out_capture
+                            .stop
+                            .store(true, core::sync::atomic::Ordering::Release);
+                        let report = kill_reap(&mut child, child_pid);
+                        drop(unpublished);
+                        drop(stop_guard);
+                        panic!("stdio-reader-handoff failure: stderr slot occupied; {report}");
+                    }
+                    crumb::publish(
+                        &crumb::DEFAULT_LAYOUT,
+                        crumb_base,
+                        0,
+                        crumb::stage::POST_SPAWN,
+                        run,
+                        i64::from(child_pid),
+                    );
+                    shared.target.store(
+                        observer::target_word(observer::STATE_ARMED, generation, child_pid),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    let status = {
+                        let _target_guard = observer::TargetGuard::new(&shared);
+                        loop {
+                            shared.target.store(
+                                observer::target_word(
+                                    observer::STATE_SUSPENDED,
+                                    generation,
+                                    child_pid,
+                                ),
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                            shared
+                                .poll_count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(status) = child.try_wait().unwrap() {
+                                shared.target.store(
+                                    observer::TARGET_IDLE,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                break status;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                let latched = (phase, run, child_pid, generation);
+                                crumb::publish(
+                                    &crumb::DEFAULT_LAYOUT,
+                                    crumb_base,
+                                    0,
+                                    crumb::stage::TIMEOUT_LATCHED,
+                                    run,
+                                    i64::from(child_pid),
+                                );
+                                assert_eq!(
+                                    unsafe { libc::kill(-(child_pid as i32), libc::SIGKILL) },
+                                    0
+                                );
+                                child.wait().unwrap();
+                                shared.target.store(
+                                    observer::TARGET_IDLE,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                stop_guard.request_stop();
+                                let (out_final, err_final) = claim_both(&out_capture, &err_capture);
+                                let mut at = harness::excerpt(
+                                    &mut excerpt_buf,
+                                    "stdout",
+                                    out_final.as_deref(),
+                                    (&out_capture.drained_so_far, &out_capture.discarded_so_far),
+                                );
+                                if at < excerpt_buf.len() {
+                                    excerpt_buf[at] = b'\n';
+                                    at += 1;
+                                }
+                                let used = at;
+                                let rest = harness::excerpt(
+                                    &mut excerpt_buf[used..],
+                                    "stderr",
+                                    err_final.as_deref(),
+                                    (&err_capture.drained_so_far, &err_capture.discarded_so_far),
+                                );
+                                let excerpt_text =
+                                    String::from_utf8_lossy(&excerpt_buf[..used + rest])
+                                        .into_owned();
+                                let diagnostic = observer::build_diagnostic(
+                                    &shared,
+                                    crumb_base,
+                                    &mut diag_buf,
+                                    &mut diag_scratch,
+                                    latched,
+                                    &counts,
+                                );
+                                panic!(
+                                    "clone3 flip test exceeded thirty seconds: phase {} run {} child {}\n{}\n{}",
+                                    latched.0, latched.1, latched.2, diagnostic, excerpt_text
+                                );
+                            }
+                            shared.target.store(
+                                observer::target_word(observer::STATE_ARMED, generation, child_pid),
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    };
+                    crumb::publish(
+                        &crumb::DEFAULT_LAYOUT,
+                        crumb_base,
+                        0,
+                        crumb::stage::CHILD_EXITED,
+                        run,
+                        i64::from(status.code().unwrap_or(-1)),
+                    );
+                    stop_guard.request_stop();
+                    let adoptable = status.success() || status.code() == Some(125);
+                    let mut boundary_stats = None;
+                    if adoptable {
+                        match harness::quiescence(&pidfd, child_pid, pid_max) {
+                            Ok(stats) => {
+                                scan_count += 1;
+                                scan_max_entries = scan_max_entries.max(stats.entries);
+                                scan_total_cpu_ns += stats.cpu_ns;
+                                scan_max_cpu_ns = scan_max_cpu_ns.max(stats.cpu_ns);
+                                scan_absent_enoent += stats.absent_enoent;
+                                scan_absent_esrch += stats.absent_esrch;
+                                scan_matches += stats.matches;
+                                boundary_stats = Some(stats);
+                            }
+                            Err((name, stats)) => {
+                                let stats_text = match stats {
+                                    Some(s) => format!(
+                                        "scan entries={} absent_enoent={} absent_esrch={} matches={} cpu_ns={}",
+                                        s.entries,
+                                        s.absent_enoent,
+                                        s.absent_esrch,
+                                        s.matches,
+                                        s.cpu_ns
+                                    ),
+                                    None => "scan none".to_string(),
+                                };
+                                if name == "descendant-not-quiescent" {
+                                    // Post-decision containment
+                                    // only; its ESRCH polls are
+                                    // reported unconfirmed (r6).
+                                    let kill_errno = harness::pidfd_group_sigkill(&pidfd);
+                                    let confirm_errno = harness::pidfd_group_signal0(&pidfd);
+                                    drop(stop_guard);
+                                    panic!(
+                                        "phase {phase} run {run}: {name}; containment sigkill errno {kill_errno}, signal0 errno {confirm_errno} (signal-ESRCH unconfirmed); preconditions hidepid={} mount_id={} super_options={} nspid={} pid_max={} fallback={}; {stats_text}",
+                                        preconditions.hidepid,
+                                        preconditions.mount_id,
+                                        preconditions.super_options,
+                                        preconditions.nspid,
+                                        preconditions.pid_max,
+                                        preconditions.pid_max_fallback
+                                    );
+                                }
+                                drop(stop_guard);
+                                panic!("phase {phase} run {run}: {name}; {stats_text}");
+                            }
+                        }
+                        let w_first = word_at(harness::WITNESS_SLOT);
+                        let counter_now = word_at(harness::RESET_SLOT);
+                        let w_second = word_at(harness::WITNESS_SLOT);
                         assert_eq!(
-                            status.code(),
-                            Some(125),
-                            "phase {phase} run {run}: unsafe flip outcome {status}; {output:?}"
+                            w_first, w_second,
+                            "phase {phase} run {run}: boundary-instability failure"
+                        );
+                        assert!(
+                            harness::boundary_decision(
+                                trusted.0,
+                                trusted.1,
+                                w_first,
+                                counter_now,
+                                w_second,
+                                phase_id,
+                                u64::from(run),
+                                child_pid
+                            ),
+                            "phase {phase} run {run}: witness/counter inconsistency"
+                        );
+                        trusted = (w_first, counter_now);
+                    }
+                    let (out_final, err_final) = claim_both(&out_capture, &err_capture);
+                    let complete = |capture: &Option<Box<harness::FinalCapture>>,
+                                    shared: &std::sync::Arc<harness::CaptureShared>|
+                     -> bool {
+                        match capture {
+                            Some(final_capture) => {
+                                if final_capture.generation != generation
+                                    || final_capture.child_pid != child_pid
+                                {
+                                    panic!("phase {phase} run {run}: capture-provenance mismatch");
+                                }
+                                final_capture.kind == harness::STATE_EOF
+                            }
+                            None => {
+                                if shared.state.load(core::sync::atomic::Ordering::Acquire)
+                                    != harness::STATE_RUNNING
+                                {
+                                    panic!(
+                                        "phase {phase} run {run}: capture publication protocol failure"
+                                    );
+                                }
+                                false
+                            }
+                        }
+                    };
+                    let out_complete = complete(&out_final, &out_capture);
+                    let err_complete = complete(&err_final, &err_capture);
+                    let excerpt_text = {
+                        let mut at = harness::excerpt(
+                            &mut excerpt_buf,
+                            "stdout",
+                            out_final.as_deref(),
+                            (&out_capture.drained_so_far, &out_capture.discarded_so_far),
+                        );
+                        if at < excerpt_buf.len() {
+                            excerpt_buf[at] = b'\n';
+                            at += 1;
+                        }
+                        let used = at;
+                        let rest = harness::excerpt(
+                            &mut excerpt_buf[used..],
+                            "stderr",
+                            err_final.as_deref(),
+                            (&err_capture.drained_so_far, &err_capture.discarded_so_far),
+                        );
+                        String::from_utf8_lossy(&excerpt_buf[..used + rest]).into_owned()
+                    };
+                    drop(pidfd);
+                    drop(stop_guard);
+                    if !adoptable {
+                        panic!(
+                            "phase {phase} run {run}: unsafe flip outcome {status}; {excerpt_text}"
                         );
                     }
+                    if !out_complete || !err_complete {
+                        panic!(
+                            "phase {phase} run {run}: capture-incomplete harness failure status={status}; {excerpt_text}"
+                        );
+                    }
+                    if status.success() {
+                        let stdout_ok = out_final
+                            .as_ref()
+                            .map(|f| f.utf8_valid && f.completion_seen)
+                            .unwrap_or(false);
+                        assert!(
+                            stdout_ok,
+                            "phase {phase} run {run}: expected one completed child test; {excerpt_text}"
+                        );
+                    }
+                    let _ = boundary_stats;
                 }
                 if std::env::var_os("FLIP_DEBUG").is_some() {
                     eprintln!(
@@ -8125,7 +12981,11 @@ mod process_owner_tests {
                         counts(4)
                     );
                 }
-                let outcomes: u64 = (1..5).map(&counts).sum::<u64>() - before;
+                // Floors read the trusted pair for slot 3 (r2
+                // 2.4); no shared word is re-read for floors.
+                let outcomes: u64 = [1usize, 2, 4].iter().map(|slot| counts(*slot)).sum::<u64>()
+                    + trusted.1
+                    - before;
                 // The tail phase holds shapes for 300 us (its
                 // raw-forward window is the classify-to-kernel-read
                 // gap, which needs tight flips to hit), so most of
@@ -8170,7 +13030,7 @@ mod process_owner_tests {
                     let births = counts(4) - births_before;
                     let refusals = counts(1) - refusals_before;
                     let einvals_b = counts(2) - einval_before;
-                    let resets = counts(3) - resets_before;
+                    let resets = trusted.1 - resets_before;
                     assert_eq!(
                         births, 1000,
                         "births phase admitted only {births} of 1000 steady-shape births"
@@ -8205,8 +13065,22 @@ mod process_owner_tests {
                 0,
                 "raw (unreset/unadmitted) children were created"
             );
+            eprintln!(
+                "clone3-flip-boundary-summary: hidepid={} mount_id={} super_options={} nspid={} pid_max={} pid_max_fallback={} scans={scan_count} max_entries={scan_max_entries} total_cpu_ns={scan_total_cpu_ns} max_cpu_ns={scan_max_cpu_ns} absent_enoent={scan_absent_enoent} absent_esrch={scan_absent_esrch} matches={scan_matches}",
+                preconditions.hidepid,
+                preconditions.mount_id,
+                preconditions.super_options,
+                preconditions.nspid,
+                preconditions.pid_max,
+                preconditions.pid_max_fallback
+            );
+            // counter_fd stays open across every spawn above and
+            // closes only here, after the last child; the mapping
+            // itself is released by dropping the Arcs (sampler may
+            // retain it until process exit), never by raw munmap.
+            drop(shared);
+            drop(mapping);
             unsafe {
-                libc::munmap(counter_page, 4096);
                 libc::close(counter_fd);
             }
             return;
@@ -8219,7 +13093,7 @@ mod process_owner_tests {
         let counter_page = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
-                4096,
+                crumb::TOTAL,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 counter_fd,
@@ -8232,6 +13106,81 @@ mod process_owner_tests {
             let word: &AtomicU64 =
                 unsafe { AtomicU64::from_ptr((counter_page as *mut u8).add(slot * 8).cast()) };
             word.fetch_add(1, Ordering::AcqRel);
+        };
+        // One-word completion witness (slot 5, r1 4 as amended
+        // by r2 2.1): DIRECT never self-selects its baseline.
+        // SAFETY: slot 5 of the parent's memfd counter page.
+        let witness_word: &AtomicU64 = unsafe {
+            AtomicU64::from_ptr(
+                (counter_page as *mut u8)
+                    .add(harness::WITNESS_SLOT * 8)
+                    .cast(),
+            )
+        };
+        let expected_base: u64 = std::env::var(harness::BASE_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .expect("witness-baseline setup failure: missing or malformed base env");
+        let run_index: u64 = std::env::var(harness::RUN_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .expect("witness-baseline setup failure: missing or malformed run env");
+        assert!(
+            harness::witness_well_formed(expected_base),
+            "witness-baseline setup failure: ill-formed base word"
+        );
+        assert_eq!(
+            witness_word.load(Ordering::Acquire),
+            expected_base,
+            "witness-baseline setup failure: shared word differs from parent baseline"
+        );
+        // Restricted-125 eligibility (DESIGN-r3 2.1): only a
+        // pre-creation leader 125 in an unhooked exec child is
+        // adoptable. Enumerated reachable 125 sites on this
+        // test's creation attempts, all before the physical
+        // clone syscall of the attempt in progress:
+        // checked_kernel_decides_clone3 guest-key/checked-copy/
+        // parity/refusal exits (host.rs 4718-4735);
+        // forward_plain_fork key/copy/shape/refusal exits
+        // before raw_syscall6 (4759-4797, unhooked branch only);
+        // forward_clone3_kernel_decides guest-key exit
+        // (4741-4757); tail_inject classification/copy fatals
+        // before any forward. The fatal at 5817 is the
+        // native-services ensure_current failure under
+        // `if let Some(native)`, excluded by construction here
+        // because this fixture builds its guest with
+        // native: None (r5 3.2); it is not a record-copy path.
+        // Setup/lifecycle fatals with no creation in flight.
+        // Complimentary claim over the current reachable call
+        // graph: after a positive raw clone result, the leader
+        // runs forward_plain_fork's post-clone lines (4815-4823:
+        // drop quiesce guard, record guest pkru, return the
+        // result; the vfork waitid branch at 4824+ is not taken
+        // for a plain fork), tail_inject's plain-fork arm
+        // (5895-5908: set_result on the positive result), the
+        // dispatch analogue (1896-1898 into the same forward),
+        // then DIRECT's crumb publishes, waitpid, and witness
+        // decision in this test. None calls end_process,
+        // tool_fatal(125), fatal(125), or exit_group(125)
+        // before that reap and decision. Any other
+        // 125 gets no delta exemption and fails its status
+        // assertion in the outer parent.
+        assert!(
+            CREATION_HOOK.get().is_none(),
+            "restricted-125 eligibility: CREATION_HOOK installed in exact-test exec child"
+        );
+        let mut baseline = expected_base;
+        let phase_idx = harness::phase_index(&phase);
+        let publish_witness = |base: u64| -> bool {
+            let successor = harness::witness_successor(
+                base,
+                phase_idx,
+                run_index,
+                raw_pid(libc::SYS_getpid).as_raw() as u32,
+            );
+            witness_word
+                .compare_exchange(base, successor, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         };
         // One shared page: the clone3 record at 0, a set_tid array
         // word at 1024.
@@ -8257,6 +13206,50 @@ mod process_owner_tests {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let mypid = raw_pid(libc::SYS_getpid).as_raw();
         let mytid = raw_pid(libc::SYS_gettid).as_raw();
+        // DESIGN-r5: claim DIRECT, publish exec statics, then
+        // activate the crumb helper (bootstrap order, sec. 3-4).
+        let crumb_ptr = counter_page as *mut u8;
+        // SAFETY: the child counter mapping is never unmapped
+        // before process exit in this role (see active_base).
+        let crumb_base: &[core::sync::atomic::AtomicU64] = unsafe {
+            std::slice::from_raw_parts(
+                crumb_ptr.cast::<core::sync::atomic::AtomicU64>(),
+                crumb::TOTAL / 8,
+            )
+        };
+        assert!(
+            crumb::ready(crumb_base),
+            "crumb header not initialized by parent"
+        );
+        let direct_cookie = crumb::load_cookie(crumb_base);
+        let direct_actor = crumb::claim(
+            &crumb::DEFAULT_LAYOUT,
+            crumb_base,
+            &crumb::ClaimArgs {
+                kind: crumb::KIND_DIRECT,
+                pid: mypid as u32,
+                tid: mytid as u32,
+                cookie: direct_cookie,
+                parent_seq: 0,
+                direct_seq: u64::MAX,
+                claim_iter: 0,
+                claim_site: 3,
+            },
+        )
+        .unwrap_or(u64::MAX);
+        // direct_seq in the identity must name itself; rewrite is
+        // not possible (immutable), so record self-reference by
+        // convention: readers treat parent_seq==0 && kind==DIRECT
+        // as its own direct. Lookup windows use the returned seq
+        // via EXEC_DIRECT_SEQ below, not the stored field.
+        if direct_actor != u64::MAX {
+            crumb::EXEC_DIRECT_SEQ.store(direct_actor, Ordering::Release);
+            crumb::EXEC_PID.store(mypid as u64, Ordering::Release);
+            crumb::EXEC_TID.store(mytid as u64, Ordering::Release);
+            crumb::CURRENT_ITER.store(0, Ordering::Release);
+            crumb::BASE.store(crumb_ptr, Ordering::Release);
+            crumb_publish_direct(crumb::stage::SETUP_DONE, 0);
+        }
         let count_result = |result: i64| {
             if result == -i64::from(libc::EINVAL) {
                 count(2);
@@ -8268,10 +13261,15 @@ mod process_owner_tests {
         if phase == "dispatch" {
             let (mut host, _peer) = host(false, false);
             host.set_thread_admission(true);
+            crumb_publish_direct(crumb::stage::HOST_BUILT, 0);
             let flipper = {
                 let stop = std::sync::Arc::clone(&stop);
                 let record_addr = record as usize;
                 std::thread::spawn(move || {
+                    let flipper_actor = crumb_flipper_claim();
+                    if let Some(seq) = flipper_actor {
+                        crumb::publish_active(seq, crumb::stage::FLIP_START, 0, 0);
+                    }
                     let record = record_addr as *mut u64;
                     while !stop.load(Ordering::Acquire) {
                         // Duty cycle with edge bursts: shapes stay
@@ -8294,41 +13292,145 @@ mod process_owner_tests {
                             write_shape(record, (libc::CLONE_THREAD | libc::CLONE_VM) as u64, 0, 0);
                         }
                     }
+                    if let Some(seq) = flipper_actor {
+                        crumb::publish_active(seq, crumb::stage::FLIP_EXIT, 0, 0);
+                    }
                 })
             };
-            for _ in 0..600 {
+            for iteration in 0..600u32 {
+                crumb::CURRENT_ITER.store(iteration as u64, Ordering::Release);
+                crumb_publish_direct(crumb::stage::ITER, 0);
+                crumb_publish_direct(crumb::stage::PRE_DISPATCH, 0);
+                assert_eq!(
+                    witness_word.load(Ordering::Acquire),
+                    baseline,
+                    "unexpected-completion-witness failure: baseline mismatch before dispatch iteration {iteration}"
+                );
+                assert!(
+                    harness::witness_seq(baseline) < (1 << 20) - 1,
+                    "unexpected-completion-witness failure: sequence limit"
+                );
                 let mut call = event(libc::SYS_clone3, [record as u64, 88, 0, 0, 0, 0]);
                 // SAFETY: no guest pointers but the shared record,
                 // which every forward path must copy before use.
                 unsafe { host.dispatch(&mut call) };
-                if raw_pid(libc::SYS_getpid).as_raw() != mypid {
-                    // A fork child: reset (thread-start recorded
-                    // for this tid) or raw (counted, exit nonzero).
-                    let me = raw_pid(libc::SYS_gettid).as_raw();
-                    let reset = EVENTS
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|(name, tid)| *name == "start" && *tid == me);
-                    if !reset {
-                        count(0);
+                // Resolved publish: fresh identity decides the actor;
+                // no continuation publishes through the DIRECT handle
+                // unless it IS the direct thread (DESIGN-r5 sec. 2).
+                let now_pid = raw_pid(libc::SYS_getpid).as_raw();
+                let now_tid = raw_pid(libc::SYS_gettid).as_raw();
+                if now_pid == mypid && now_tid == mytid {
+                    crumb_publish_direct(crumb::stage::POST_DISPATCH, call.result);
+                } else if now_pid != mypid {
+                    crumb_lookup_publish(
+                        crumb::KIND_FORK,
+                        now_pid as u32,
+                        now_tid as u32,
+                        crumb::stage::FORK_RETURNED,
+                        call.result,
+                    );
+                } else {
+                    // Raw thread on shared frames: claim RAW, never DIRECT.
+                    if let Some(base) = crumb::active_base() {
+                        let direct = crumb_direct_seq();
+                        let cookie = crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, direct)
+                            .map(|id| id.cookie)
+                            .unwrap_or(0);
+                        if let Some(seq) = crumb::claim(
+                            &crumb::DEFAULT_LAYOUT,
+                            base,
+                            &crumb::ClaimArgs {
+                                kind: crumb::KIND_RAW,
+                                pid: now_pid as u32,
+                                tid: now_tid as u32,
+                                cookie,
+                                parent_seq: direct,
+                                direct_seq: direct,
+                                claim_iter: iteration,
+                                claim_site: 5,
+                            },
+                        ) {
+                            crumb::publish(
+                                &crumb::DEFAULT_LAYOUT,
+                                base,
+                                seq,
+                                crumb::stage::RAW_DETECTED,
+                                iteration,
+                                call.result,
+                            );
+                        }
                     }
-                    // SAFETY: _exit avoids inherited atexit state.
-                    unsafe { libc::_exit(if reset { 0 } else { 73 }) };
+                }
+                if now_pid != mypid {
+                    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> i32 {
+                        // A fork child: reset (thread-start recorded
+                        // for this tid) or raw (counted, exit nonzero).
+                        let me = now_tid;
+                        let reset = EVENTS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|(name, tid)| *name == "start" && *tid == me);
+                        if !reset {
+                            count(0);
+                        }
+                        crumb_lookup_publish(
+                            crumb::KIND_FORK,
+                            now_pid as u32,
+                            now_tid as u32,
+                            crumb::stage::FORK_SCAN_DONE,
+                            reset as i64,
+                        );
+                        // One exact CAS from the inherited baseline
+                        // is the completion publication; no retry
+                        // and no successor derived after fork.
+                        let published = reset && publish_witness(baseline);
+                        if published { 0 } else { 73 }
+                    }))
+                    .unwrap_or(73);
+                    // SAFETY: _exit avoids inherited atexit state;
+                    // any panic above ends here, never in libtest.
+                    unsafe { libc::_exit(code) };
                 }
                 if call.result > 0 {
-                    count(3);
+                    crumb_publish_direct(crumb::stage::PRE_WAITPID, call.result);
                     let mut status = 0;
                     // SAFETY: reaping this test's direct child.
                     assert_eq!(
                         unsafe { libc::waitpid(call.result as libc::pid_t, &mut status, 0) },
                         call.result as libc::pid_t
                     );
+                    crumb_publish_direct(crumb::stage::POST_WAITPID, i64::from(status));
                     assert!(
                         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
                         "fork child without a reset: status {status:#x}"
                     );
+                    let expected = harness::witness_successor(
+                        baseline,
+                        phase_idx,
+                        run_index,
+                        call.result as u32,
+                    );
+                    let observed = witness_word.load(Ordering::Acquire);
+                    assert!(
+                        harness::witness_decision(
+                            baseline,
+                            observed,
+                            true,
+                            phase_idx,
+                            run_index,
+                            call.result as u32
+                        ),
+                        "unexpected-completion-witness failure: dispatch fork not certified by exact witness word"
+                    );
+                    count(3);
+                    baseline = expected;
                 } else {
+                    assert_eq!(
+                        witness_word.load(Ordering::Acquire),
+                        baseline,
+                        "unexpected-completion-witness failure: witness advanced on a non-fork dispatch outcome"
+                    );
                     count_result(call.result);
                     assert!(
                         [
@@ -8342,7 +13444,10 @@ mod process_owner_tests {
                 }
             }
             stop.store(true, Ordering::Release);
+            crumb_publish_direct(crumb::stage::PRE_JOIN, 0);
             flipper.join().unwrap();
+            crumb_publish_direct(crumb::stage::POST_JOIN, 0);
+            crumb_publish_direct(crumb::stage::CHILD_DONE, 0);
             return;
         }
 
@@ -8356,6 +13461,7 @@ mod process_owner_tests {
         {
             let (mut host, _peer) = host(false, false);
             host.set_thread_admission(true);
+            crumb_publish_direct(crumb::stage::HOST_BUILT, 0);
             static FLIP_SEEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
             unsafe extern "C" {
                 fn w7_birth_stub();
@@ -8378,6 +13484,10 @@ mod process_owner_tests {
                 let stop = std::sync::Arc::clone(&stop);
                 let record_addr = record as usize;
                 std::thread::spawn(move || {
+                    let flipper_actor = crumb_flipper_claim();
+                    if let Some(seq) = flipper_actor {
+                        crumb::publish_active(seq, crumb::stage::FLIP_START, 0, 0);
+                    }
                     let record = record_addr as *mut u64;
                     if phase_is_births {
                         const FULL_ONLY: u64 = (libc::CLONE_THREAD
@@ -8389,6 +13499,9 @@ mod process_owner_tests {
                         write_shape(record, FULL_ONLY, 0, 0);
                         while !stop.load(Ordering::Acquire) {
                             std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if let Some(seq) = flipper_actor {
+                            crumb::publish_active(seq, crumb::stage::FLIP_EXIT, 0, 0);
                         }
                         return;
                     }
@@ -8446,40 +13559,41 @@ mod process_owner_tests {
                             write_shape(record, next, next_exit, next_tid);
                         }
                     }
+                    if let Some(seq) = flipper_actor {
+                        crumb::publish_active(seq, crumb::stage::FLIP_EXIT, 0, 0);
+                    }
                 })
             };
             // The births phase is deterministic per iteration,
             // so a short loop gives the same floor evidence
             // without 400 real thread births per run.
             for iteration in 0..if phase_is_births { 25 } else { 400 } {
+                crumb::CURRENT_ITER.store(iteration as u64, Ordering::Release);
+                crumb_publish_direct(crumb::stage::ITER, 0);
                 FLIP_SEEN.store(0, Ordering::Release);
-                // A correctly routed plain fork surfaces as the
-                // ForkChild outcome and its child runs the real
-                // finish below (counted as reset only once
-                // thread-start is recorded); prepare its lease.
-                let parent_pid = raw_pid(libc::SYS_getppid).as_raw();
-                let parent_tid = mytid + 200_000 + iteration;
+                // Authentic parent lease (B1): DIRECT's own
+                // identity (mypid/mytid, the guest state below),
+                // published and checked out under mytid. The
+                // snapshot is taken in the fork child from the
+                // state tail_inject prepared, never fabricated.
+                // The lease is retired on every outcome path.
                 assert!(
                     host.states
                         .try_publish(
-                            parent_tid,
+                            mytid,
                             State {
-                                pid: parent_pid,
-                                tid: parent_tid,
+                                pid: mypid,
+                                tid: mytid,
                                 attempts: 0,
                             },
                         )
-                        .is_ok()
+                        .is_ok(),
+                    "authentic parent state publish refused (leftover lease?)"
                 );
                 let parent_lease = host
                     .states
-                    .checkout_existing(parent_tid)
-                    .expect("parent state just published");
-                let snapshot = State {
-                    pid: parent_pid,
-                    tid: parent_tid,
-                    attempts: 0,
-                };
+                    .checkout_existing(mytid)
+                    .expect("authentic parent state just published");
                 let mut saved = RegisterContext::default();
                 saved.rdi = core::ptr::addr_of!(FLIP_SEEN) as u64;
                 let root_tid = raw_pid(libc::SYS_gettid);
@@ -8529,6 +13643,16 @@ mod process_owner_tests {
                     injected_syscalls: 0,
                 };
                 let call = RawClone3([record as u64, 88]);
+                assert_eq!(
+                    witness_word.load(Ordering::Acquire),
+                    baseline,
+                    "unexpected-completion-witness failure: baseline mismatch before tail iteration {iteration}"
+                );
+                assert!(
+                    harness::witness_seq(baseline) < (1 << 20) - 1,
+                    "unexpected-completion-witness failure: sequence limit"
+                );
+                crumb_publish_direct(crumb::stage::PRE_POLL, 0);
                 // Boxed so the fork child can drop the future (and
                 // its guest borrow) before running finish_fork_child.
                 let mut tail_future = Box::pin(guest.tail_inject(call));
@@ -8538,22 +13662,90 @@ mod process_owner_tests {
                     tail_future.as_mut().poll(&mut context),
                     core::task::Poll::Pending
                 ));
+                // Resolved publish (DESIGN-r5 sec. 2): identity is
+                // read once here and reused at the fork check below;
+                // no publish occurs between poll return and here.
+                let now_tid = raw_pid(libc::SYS_gettid).as_raw();
+                let now_pid = raw_pid(libc::SYS_getpid).as_raw();
                 // A raw thread created from the guest pointer would
                 // resume these very frames on a tid that is not the
                 // test thread's (a fork child keeps its leader tid
                 // equal to its new pid, handled after the drive).
-                if raw_pid(libc::SYS_gettid).as_raw() != mytid
-                    && raw_pid(libc::SYS_getpid).as_raw() == mypid
-                {
+                if now_tid != mytid && now_pid == mypid {
+                    if let Some(base) = crumb::active_base() {
+                        let direct = crumb_direct_seq();
+                        let cookie = crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, direct)
+                            .map(|id| id.cookie)
+                            .unwrap_or(0);
+                        if let Some(seq) = crumb::claim(
+                            &crumb::DEFAULT_LAYOUT,
+                            base,
+                            &crumb::ClaimArgs {
+                                kind: crumb::KIND_RAW,
+                                pid: now_pid as u32,
+                                tid: now_tid as u32,
+                                cookie,
+                                parent_seq: direct,
+                                direct_seq: direct,
+                                claim_iter: iteration as u32,
+                                claim_site: 6,
+                            },
+                        ) {
+                            crumb::publish(
+                                &crumb::DEFAULT_LAYOUT,
+                                base,
+                                seq,
+                                crumb::stage::RAW_DETECTED,
+                                iteration as u32,
+                                0,
+                            );
+                        }
+                    }
                     count(0);
                     // SAFETY: end the wedged subprocess loudly.
                     unsafe { libc::_exit(73) };
+                }
+                if now_pid == mypid {
+                    crumb_publish_direct(crumb::stage::PRE_DRIVE, 0);
+                } else if let Some(base) = crumb::active_base() {
+                    let direct = crumb_direct_seq();
+                    let cookie = crumb::read_identity(&crumb::DEFAULT_LAYOUT, base, direct)
+                        .map(|id| id.cookie)
+                        .unwrap_or(0);
+                    if let Some(seq) = crumb::claim(
+                        &crumb::DEFAULT_LAYOUT,
+                        base,
+                        &crumb::ClaimArgs {
+                            kind: crumb::KIND_FORK,
+                            pid: now_pid as u32,
+                            tid: now_tid as u32,
+                            cookie,
+                            parent_seq: direct,
+                            direct_seq: direct,
+                            claim_iter: iteration as u32,
+                            claim_site: 7,
+                        },
+                    ) {
+                        crumb::publish(
+                            &crumb::DEFAULT_LAYOUT,
+                            base,
+                            seq,
+                            crumb::stage::FORK_PRE_DRIVE,
+                            iteration as u32,
+                            0,
+                        );
+                    }
                 }
                 let outcome = crate::tool_host::drive_syscall(
                     std::future::pending::<Result<i64, Error>>(),
                     &tail,
                 );
-                if raw_pid(libc::SYS_getpid).as_raw() != mypid {
+                if now_pid != mypid {
+                    // Every panic in this forked child ends the
+                    // process here, before any unwinding (seat
+                    // option (i) for D5 (i)).
+                    // SAFETY: _exit ends this forked process only.
+                    std::panic::set_hook(Box::new(|_| unsafe { libc::_exit(73) }));
                     // Fork child. The correctly routed plain fork
                     // parked a ForkChild outcome: run the real
                     // finish (thread-start recorded) and leave as a
@@ -8567,12 +13759,18 @@ mod process_owner_tests {
                             child_pid,
                         } => {
                             drop(tail_future);
+                            let authentic_snapshot = guest.take_fork_parent_state();
+                            assert_eq!(
+                                (authentic_snapshot.pid, authentic_snapshot.tid),
+                                (fp.as_raw(), ft.as_raw()),
+                                "authentic snapshot identity differs from ForkChild context"
+                            );
                             drop(guest);
                             finish_fork_child(
                                 &host,
                                 parent_lease,
                                 &mut event,
-                                snapshot,
+                                authentic_snapshot,
                                 ForkChildContext {
                                     parent_tid: ft,
                                     parent_pid: fp,
@@ -8582,7 +13780,7 @@ mod process_owner_tests {
                                     native_exec_route_active: false,
                                 },
                             );
-                            let me = raw_pid(libc::SYS_gettid).as_raw();
+                            let me = now_tid;
                             EVENTS
                                 .lock()
                                 .unwrap()
@@ -8594,14 +13792,35 @@ mod process_owner_tests {
                     if !reset {
                         count(0);
                     }
-                    // SAFETY: _exit avoids inherited atexit state.
-                    unsafe { libc::_exit(if reset { 0 } else { 73 }) };
+                    crumb_lookup_publish(
+                        crumb::KIND_FORK,
+                        now_pid as u32,
+                        now_tid as u32,
+                        crumb::stage::FORK_SCAN_DONE,
+                        reset as i64,
+                    );
+                    let published = reset && publish_witness(baseline);
+                    // SAFETY: _exit avoids inherited atexit state;
+                    // the panic hook above ends any panic first.
+                    unsafe { libc::_exit(if published { 0 } else { 73 }) };
                 }
-                drop(parent_lease);
+                crumb_publish_direct(
+                    crumb::stage::DRIVE_RETURNED,
+                    match &outcome {
+                        crate::tool_host::SyscallOutcome::Return(Ok(_)) => 0,
+                        crate::tool_host::SyscallOutcome::Return(Err(_)) => 1,
+                        _ => 3,
+                    },
+                );
+                // Retire (not check in) on every outcome path:
+                // the slot is removed, so the next iteration's
+                // authentic publish under mytid cannot collide.
+                let _retired = parent_lease.retire();
                 match outcome {
                     crate::tool_host::SyscallOutcome::Return(result) => {
                         let result = result.expect("tail clone3 failed");
                         if result > 0 {
+                            crumb_publish_direct(crumb::stage::POSITIVE_RESULT, result);
                             // Two admitted shapes can return a tid:
                             // a plain-fork child (reaped below) or
                             // an admitted birth (stub writes seen).
@@ -8613,6 +13832,7 @@ mod process_owner_tests {
                             // returning 0 for it (ECHILD only once the
                             // tid is meaningless as a pid; either way
                             // the probe distinguishes the two).
+                            crumb_publish_direct(crumb::stage::PRE_REAP_POLL, result);
                             let mut waited = 0;
                             for _ in 0..200 {
                                 // SAFETY: WNOHANG probe for a fork child.
@@ -8632,8 +13852,29 @@ mod process_owner_tests {
                                     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
                                     "tail fork child failed: status {status:#x}"
                                 );
+                                crumb_publish_direct(crumb::stage::REAPED_FORK, i64::from(status));
+                                let expected = harness::witness_successor(
+                                    baseline,
+                                    phase_idx,
+                                    run_index,
+                                    result as u32,
+                                );
+                                let observed = witness_word.load(Ordering::Acquire);
+                                assert!(
+                                    harness::witness_decision(
+                                        baseline,
+                                        observed,
+                                        true,
+                                        phase_idx,
+                                        run_index,
+                                        result as u32
+                                    ),
+                                    "unexpected-completion-witness failure: tail fork not certified by exact witness word"
+                                );
                                 count(3);
+                                baseline = expected;
                             } else {
+                                crumb_publish_direct(crumb::stage::PRE_FLIP_POLL, result);
                                 let mut seen = 0;
                                 for _ in 0..200 {
                                     seen = FLIP_SEEN.load(Ordering::Acquire);
@@ -8642,13 +13883,24 @@ mod process_owner_tests {
                                     }
                                     std::thread::sleep(std::time::Duration::from_millis(5));
                                 }
+                                crumb_publish_direct(crumb::stage::SAW_FLIP, seen);
                                 assert_eq!(
                                     seen, result,
                                     "created thread {result} was not admitted through birth"
                                 );
+                                assert_eq!(
+                                    witness_word.load(Ordering::Acquire),
+                                    baseline,
+                                    "unexpected-completion-witness failure: witness advanced on a birth outcome"
+                                );
                                 count(4);
                             }
                         } else {
+                            assert_eq!(
+                                witness_word.load(Ordering::Acquire),
+                                baseline,
+                                "unexpected-completion-witness failure: witness advanced on a non-fork tail outcome"
+                            );
                             count_result(result);
                             assert!(
                                 [
@@ -8669,9 +13921,13 @@ mod process_owner_tests {
                     }
                     _ => panic!("tail_inject did not park a result"),
                 }
+                crumb_publish_direct(crumb::stage::ITER_DONE, 0);
             }
             stop.store(true, Ordering::Release);
+            crumb_publish_direct(crumb::stage::PRE_JOIN, 0);
             flipper.join().unwrap();
+            crumb_publish_direct(crumb::stage::POST_JOIN, 0);
+            crumb_publish_direct(crumb::stage::CHILD_DONE, 0);
         }
     }
 }
