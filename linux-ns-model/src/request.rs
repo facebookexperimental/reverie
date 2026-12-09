@@ -700,6 +700,29 @@ pub struct Refusal {
 pub struct Divergence {
     /// Human-readable detail naming the disagreement.
     pub detail: String,
+    /// For a new mount namespace's table (`unshare(2)`, `clone(2)` with
+    /// `CLONE_NEWNS`) that lacks copies the model predicted, and has no
+    /// other disagreement with it: the mounts of the copied namespace
+    /// whose copies are missing, each the top of a subtree none of whose
+    /// copies is listed, while every listed row binds to a predicted
+    /// copy. Linux copies the whole table (`copy_mnt_ns`), so such a
+    /// mount was detached before the copy, or its copy right after it
+    /// (a removed mount point detaches its mounts in every namespace,
+    /// `__detach_mounts`), by no call of the consumer's guests. Whether
+    /// to apply that detach to the copied namespace
+    /// ([`Model::detach_vanished_during_call`]) and commit again is the
+    /// consumer's decision. Empty for every other divergence.
+    pub uncopied: Vec<MountId>,
+}
+
+impl Divergence {
+    /// A divergence named by `detail` alone.
+    pub fn new(detail: String) -> Self {
+        Divergence {
+            detail,
+            uncopied: Vec::new(),
+        }
+    }
 }
 
 impl core::fmt::Display for Divergence {

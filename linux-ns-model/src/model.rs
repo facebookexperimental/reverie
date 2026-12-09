@@ -878,12 +878,10 @@ impl Model {
         for id in &vanished {
             let parent = self.mounts[id].parent;
             if parent == *id {
-                return Err(Divergence {
-                    detail: format!(
-                        "the namespace root (kernel {:?}) vanished outside a transition",
-                        self.mounts[id].kernel_id
-                    ),
-                });
+                return Err(Divergence::new(format!(
+                    "the namespace root (kernel {:?}) vanished outside a transition",
+                    self.mounts[id].kernel_id
+                )));
             }
             if !gone.contains_key(&parent) {
                 roots.push(*id);
@@ -893,13 +891,11 @@ impl Model {
         for root in &roots {
             for id in crate::propagation::subtree_preorder(self, *root) {
                 if !gone.contains_key(&id) {
-                    return Err(Divergence {
-                        detail: format!(
-                            "a mount below one that vanished outside a transition is still listed \
+                    return Err(Divergence::new(format!(
+                        "a mount below one that vanished outside a transition is still listed \
                              (kernel {:?})",
-                            self.mounts[&id].kernel_id
-                        ),
-                    });
+                        self.mounts[&id].kernel_id
+                    )));
                 }
                 detached.push(id);
             }
@@ -937,24 +933,20 @@ impl Model {
             for id in crate::propagation::subtree_preorder(self, *root) {
                 let m = &self.mounts[&id];
                 if m.ns != ns || m.state != MountState::Visible {
-                    return Err(Divergence {
-                        detail: format!(
-                            "a mount detached during the call is not a visible mount of the \
+                    return Err(Divergence::new(format!(
+                        "a mount detached during the call is not a visible mount of the \
                              namespace (kernel {:?})",
-                            m.kernel_id
-                        ),
-                    });
+                        m.kernel_id
+                    )));
                 }
                 match m.kernel_id {
                     Some(k) if !listed.contains_key(&k) => {}
                     _ => {
-                        return Err(Divergence {
-                            detail: format!(
-                                "a mount below one detached during the call is still listed or \
+                        return Err(Divergence::new(format!(
+                            "a mount below one detached during the call is still listed or \
                                  was never read (kernel {:?})",
-                                m.kernel_id
-                            ),
-                        });
+                            m.kernel_id
+                        )));
                     }
                 }
                 if !detached.contains(&id) {
@@ -1005,9 +997,9 @@ impl Model {
                 m.kernel_root = kernel_root;
                 Ok(())
             }
-            _ => Err(Divergence {
-                detail: format!("a root change names mount {mount:?}, which is not visible"),
-            }),
+            _ => Err(Divergence::new(format!(
+                "a root change names mount {mount:?}, which is not visible"
+            ))),
         }
     }
 
