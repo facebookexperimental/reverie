@@ -73,6 +73,11 @@ pub(super) fn socket_away_from_the_gates() -> [libc::sock_filter; 9] {
 /// seccomp(SECCOMP_SET_MODE_FILTER, 0, `program`) through libc, as the image's
 /// own call outside the gates: its libc result, and errno right after it.
 pub(super) fn install_filter(program: &mut [libc::sock_filter]) -> (libc::c_long, i32) {
+    install_filter_with(program, 0)
+}
+
+/// [`install_filter`] with seccomp's `flags` argument in place of 0.
+fn install_filter_with(program: &mut [libc::sock_filter], flags: u64) -> (libc::c_long, i32) {
     let fprog = libc::sock_fprog {
         len: program.len() as u16,
         filter: program.as_mut_ptr(),
@@ -81,7 +86,7 @@ pub(super) fn install_filter(program: &mut [libc::sock_filter]) -> (libc::c_long
     let mode = u64::from(libc::SECCOMP_SET_MODE_FILTER);
     // SAFETY: a live program; unused arguments are zero.
     let result =
-        unsafe { libc::syscall(libc::SYS_seccomp, mode, 0_u64, fprog, 0_u64, 0_u64, 0_u64) };
+        unsafe { libc::syscall(libc::SYS_seccomp, mode, flags, fprog, 0_u64, 0_u64, 0_u64) };
     // SAFETY: this thread's errno.
     (result, unsafe { *libc::__errno_location() })
 }
@@ -184,7 +189,12 @@ fn answer_child(case: &str) -> ! {
         witness(b'P');
     }
     if case == "undeclared" {
-        let (result, _) = install_filter(&mut socket_away_from_the_gates());
+        // With TSYNC, so the filter is on every thread of this child: a new
+        // image makes this install on its only thread, the thread group leader
+        // whose filter count adoption reads (/proc/self/status), but libtest
+        // runs this child's test on another thread.
+        let tsync = libc::SECCOMP_FILTER_FLAG_TSYNC;
+        let (result, _) = install_filter_with(&mut socket_away_from_the_gates(), tsync);
         if result != 0 {
             exit(62);
         }
@@ -236,10 +246,10 @@ fn successor_filter_declared_install_before_adoption_is_answered() {
     assert!(outcome.connected, "no coordinator connection: {report}");
 }
 
-/// Under an undeclared answer page, the same install is Linux's: it installs
-/// the filter, and adoption's filter count check ends the installation by
-/// name (the window keeps no copy of the filter, which reads the instruction
-/// pointer), before the coordinator connection.
+/// Under an undeclared answer page, the same install with TSYNC is Linux's:
+/// it installs the filter, and adoption's filter count check ends the
+/// installation by name (the window keeps no copy of the filter, which reads
+/// the instruction pointer), before the coordinator connection.
 #[test]
 fn successor_filter_undeclared_install_ends_at_adoption_by_name() {
     if let Some(case) = std::env::var_os(CHILD) {

@@ -90,8 +90,8 @@ fn socket_refused_with(expected: i32) -> bool {
 /// load is at index 35 gets EOPNOTSUPP; Z a program of length 0 gets Linux's
 /// EINVAL; U a `struct sock_fprog` in an unreadable page gets Linux's EFAULT.
 fn scan_checks() -> ! {
-    let base = filter_count().unwrap_or_else(|| exit(76));
-    let counted = |added: u64| filter_count() == Some(base + added);
+    let base = thread_filter_count().unwrap_or_else(|| exit(76));
+    let counted = |added: u64| thread_filter_count() == Some(base + added);
     let (result, errno) = install_filter(&mut socket_away_from_the_gates());
     if result != -1 || errno != libc::EOPNOTSUPP || !counted(0) {
         exit(64);
@@ -219,7 +219,7 @@ fn emulated_checks() -> ! {
 /// returns 0, T if the count grew by one (the filter is in force); then the
 /// child exits through the gate, which the filter allows.
 fn completion_checks() -> ! {
-    let base = filter_count().unwrap_or_else(|| exit(76));
+    let base = thread_filter_count().unwrap_or_else(|| exit(76));
     let getpid = libc::SYS_getpid as u32;
     let mut program = [
         sock_filter(BPF_LD_W_ABS, 0, 0, 0),
@@ -232,7 +232,7 @@ fn completion_checks() -> ! {
         exit(77);
     }
     witness(b'C');
-    if filter_count() != Some(base + 1) {
+    if thread_filter_count() != Some(base + 1) {
         exit(78);
     }
     witness(b'T');

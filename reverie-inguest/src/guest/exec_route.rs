@@ -859,13 +859,27 @@ mod successor_install_tests {
         fn init_thread_state(&self, _: Pid, _: Option<(Pid, &Self::ThreadState)>) {}
     }
 
-    /// This process's `Seccomp_filters` count, read without allocating: a
-    /// line scan of /proc/self/status with a digit parser on the stack.
+    /// This process's `Seccomp_filters` count, as adoption reads it: that of
+    /// /proc/self/status, the thread group leader's.
     fn filter_count() -> Option<u64> {
-        // SAFETY: raw reads of this process's status, through a gate or the
-        // window.
+        status_filter_count(c"/proc/self/status")
+    }
+
+    /// This thread's `Seccomp_filters` count, from /proc/thread-self/status.
+    /// A filter installed without TSYNC is the installing thread's alone, and
+    /// libtest runs each test on a thread it spawns, not on the thread group
+    /// leader that /proc/self/status describes.
+    fn thread_filter_count() -> Option<u64> {
+        status_filter_count(c"/proc/thread-self/status")
+    }
+
+    /// The `Seccomp_filters` count in the status file `status`, read without
+    /// allocating: a line scan with a digit parser on the stack.
+    fn status_filter_count(status: &core::ffi::CStr) -> Option<u64> {
+        // SAFETY: raw reads of a status file of this process, through a gate
+        // or the window.
         unsafe {
-            crate::guest::support::scan_proc_lines(c"/proc/self/status", |line| {
+            crate::guest::support::scan_proc_lines(status, |line| {
                 let digits = line.strip_prefix(b"Seccomp_filters:")?;
                 let mut count = None::<u64>;
                 for byte in digits.iter().copied() {
