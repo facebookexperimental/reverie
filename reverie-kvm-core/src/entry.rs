@@ -1029,7 +1029,7 @@ impl EntryGate {
 
     /// How many members' guest threads have not retired: the threads that
     /// use the address space, in the guest's order.
-    pub(crate) fn live_members(&self) -> GateResult<usize> {
+    pub fn live_members(&self) -> GateResult<usize> {
         let state = self.state.lock().unwrap();
         state.check()?;
         Ok(state.live_members())

@@ -524,6 +524,57 @@ pub trait ProcessSignalControl: Debug + Send + Sync {
         Err(Errno::ENOSYS)
     }
 
+    // CORE REVERIE TYPE CHANGE: ProcessSignalControl gains
+    // enable_cross_process_kills.
+    /// Opt into a guest's `SIGKILL` to another process before starting any
+    /// guest task, after [`Self::enable_cross_process_signals`].
+    ///
+    /// A backend that keeps its own signal queues refuses, by default, a
+    /// forwarded `SIGKILL` that names another process (or one of its threads):
+    /// Linux ends the target's whole thread group at the send
+    /// (`complete_signal` starts the group exit for a fatal signal and
+    /// `zap_other_threads` sends `SIGKILL` to every thread, kernel/signal.c),
+    /// with no thread having to reach a delivery boundary, and only a Tool
+    /// that orders those deaths can keep its own record of the target right.
+    ///
+    /// After this call, in [`BackendSignalControlMode::ToolControlled`]
+    /// mode, the backend performs such a send as Linux does: it queues
+    /// `SIGKILL` for the target, ends the target's thread group with
+    /// `SIGKILL`'s exit status (no core dump), and makes each of its threads
+    /// stop before it runs another guest instruction and retire with that
+    /// status, a thread that waits in a Tool callback once the Tool's
+    /// answer lets it. Each dying thread's exit stores to its
+    /// `clear_child_tid` word only if another thread of the group was live at
+    /// the send (Linux's `mm_release` stores when `mm_users > 1`). Which sends
+    /// to forward, the order of the deaths in the Tool's record, and when the
+    /// sender's call returns are the Tool's.
+    ///
+    /// `EBUSY` once installation has closed. In
+    /// [`BackendSignalControlMode::Unchanged`] mode the call has no effect.
+    /// Backends that keep no signal queues of their own, or whose kernel
+    /// performs the kill (ptrace), keep the default `ENOSYS`.
+    fn enable_cross_process_kills(&self) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    // CORE REVERIE TYPE CHANGE: ProcessSignalControl gains kill_process.
+    /// Sends `SIGKILL` to `process`, a live process of this run, as the kernel
+    /// sends it on its own when it ends a process: `zap_pid_ns_processes`
+    /// kills every process left in a PID namespace whose init exits
+    /// (kernel/pid_namespace.c, with `SEND_SIG_PRIV`). The backend queues it
+    /// and ends the process's thread group as it does for a guest's `SIGKILL`
+    /// to another process ([`Self::enable_cross_process_kills`], which this
+    /// needs). Which processes the Tool kills, and in which order, are the
+    /// Tool's.
+    ///
+    /// `Err(ESRCH)` when `process` has exited or run exec since the Tool
+    /// named it. Backends that keep no signal queues of their own, whose
+    /// kernel performs such a kill (ptrace), or whose Tool did not opt in,
+    /// answer `ENOSYS`.
+    fn kill_process(&self, _process: SignalProcessId) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
     /// Eligible live recipients for one pending signal, in ascending numeric
     /// TID order. The caller intersects these with its causally admitted task
     /// generations.
