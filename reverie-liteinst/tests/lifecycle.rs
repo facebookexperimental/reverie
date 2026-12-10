@@ -2243,6 +2243,13 @@ fn line_fields(
 /// 5,000,000 branches with no syscall: the Tool's timer callback runs once,
 /// at a clock at or past the target. The same spin with no timer armed fires
 /// nothing, and `set_timer_precise` still refuses with ENOSYS.
+///
+/// Compiled only where the paused clock's timer is delivered, without
+/// fixed-syscall-gates. With fixed gates the runtime refuses `set_timer`
+/// with ENOSYS by design (reverie-inguest `trap::paused_timer`), and
+/// `a_fixed_gate_paused_clock_refuses_its_timer_with_enosys` asserts that
+/// refusal for the same `timer-kick` guest.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn paused_clock_timer_fires_inside_a_spin_without_syscalls() {
     let (output, _) = run_clock_mode("timer-kick", false).await;
