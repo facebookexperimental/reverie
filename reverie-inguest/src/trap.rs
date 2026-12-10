@@ -1999,6 +1999,22 @@ pub(crate) fn clear_paused_clock_lost() {
 /// performance counters through the trusted gate, with no conditional branch
 /// between the syscall and the return.
 ///
+/// It resumes the clock and then the timer kick, through the kick's word
+/// ([`PAUSED_KICK_FD`]), and returns into Rust code: the rest of
+/// installation, which the clock counts as the guest's
+/// (`guest::tool_install`). The kick's resume does nothing today: the word
+/// is -1 here, so that ioctl fails with EBADF and the kick stays disabled.
+/// Installation set the word to -1 when it paused the clock
+/// (`guest::clock::pause_rcb_clock_for_installation`), and no Tool callback
+/// runs between that and this start, so no timer can be armed: the first
+/// callback with a `Guest`, `handle_thread_start`, runs at the root's first
+/// dispatched event, after this start (`guest::host` `enter_tool_callbacks`),
+/// and the ordinary root's preparation before the pause runs only
+/// `init_thread_state` and the state initializer. Were a timer armed here,
+/// the kick would resume right after the clock, with only unconditional
+/// instructions between the two ioctls, so it would count exactly what the
+/// clock counts from here.
+///
 /// # Safety
 /// Only on the installing thread, as installation's last act, with the
 /// paused clock selected.
@@ -2125,6 +2141,8 @@ paused_clock_entry!(
     crate::guest::instruction::instruction_sigsegv_handler
 );
 
+// The paused clock's start, which resumes the timer kick too;
+// `start_paused_clock` says why that resume does nothing today.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
