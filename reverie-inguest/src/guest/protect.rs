@@ -4476,6 +4476,86 @@ pub(crate) mod tests {
         }
     }
 
+    /// The signal Linux sends `fd`'s owner for its events (`F_GETSIG`): the
+    /// timer kick's signal for the paused clock's kick, 0 for a descriptor
+    /// that sends none, such as the clock.
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        not(feature = "fixed-syscall-gates")
+    ))]
+    fn owner_signal(fd: libc::c_int) -> i64 {
+        const F_GETSIG: u64 = 11;
+        unsafe { raw_syscall6(libc::SYS_fcntl, [fd as u64, F_GETSIG, 0, 0, 0, 0]) }
+    }
+
+    /// A guest `dup2` or `dup3` onto the paused clock's timer kick while a
+    /// timer is armed, with no stop in between, moves the kick and its
+    /// boundary word with it (`clock::relocate_rcb_counter`): from then on
+    /// the restorer resumes the kick at its new number, never the guest's
+    /// descriptor at the old one. After a stop has cancelled the timer the
+    /// word is -1, and a move leaves it -1, so the boundaries still control
+    /// no kick. In the runtime every guest syscall is itself a stop, which
+    /// cancels the timer before the protections run, so this drives the
+    /// protections directly after a real arm (`clock::arm_timer`). In a
+    /// forked child with the paused clock selected, since that choice is
+    /// process-wide. Needs a usable branch counter: on a host without one
+    /// there is no kick to move, and the test says so.
+    #[test]
+    #[cfg(all(
+        target_arch = "x86_64",
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        not(feature = "fixed-syscall-gates")
+    ))]
+    fn a_dup_onto_the_kick_while_a_timer_is_armed_moves_the_kicks_word_with_it() {
+        for dup_number in dup_numbers() {
+            in_child_with_soft_nofile(2048, move || {
+                // SAFETY: a fresh forked child, before any runtime signal
+                // action or syscall filter exists.
+                unsafe { crate::trap::select_paused_clock() };
+                crate::guest::clock::initialize_rcb_clock().unwrap();
+                let clock = crate::trap::paused_clock_descriptor();
+                if clock < 0 {
+                    eprintln!("no usable branch counter on this host; no kick to move");
+                    return;
+                }
+                crate::guest::clock::arm_timer(1 << 40).unwrap();
+                let kick = crate::trap::paused_kick_descriptor();
+                assert!(kick >= 0 && kick != clock, "kick {kick}, clock {clock}");
+                let kick_signal = i64::from(crate::trap::TIMER_KICK_SIGNAL);
+                assert_eq!(owner_signal(kick), kick_signal, "the armed word names the kick");
+                assert_eq!(owner_signal(clock), 0);
+                let guest = open_eventfd();
+                let dup = event(dup_number, [guest as u64, kick as u64, 0, 0, 0, 0]);
+                assert_eq!(run_guest_dup(dup), i64::from(kick), "the guest gets its number");
+                let moved = crate::trap::paused_kick_descriptor();
+                assert!(
+                    moved >= 0 && moved != kick,
+                    "the armed kick's word follows the kick off {kick}: it is {moved}"
+                );
+                assert_eq!(owner_signal(moved), kick_signal, "the word names the kick");
+                assert!(is_runtime_owned_fd(moved));
+                assert!(!is_runtime_owned_fd(kick), "{kick} is the guest's now");
+                assert_eq!(identity_of(kick), identity_of(guest));
+                assert_eq!(crate::trap::paused_clock_descriptor(), clock, "the clock stays");
+                // A stop cancels the timer and clears the word.
+                crate::guest::clock::enter_rcb_handler().unwrap();
+                crate::guest::clock::leave_rcb_handler().unwrap();
+                assert_eq!(crate::trap::paused_kick_descriptor(), -1);
+                let dup = event(dup_number, [guest as u64, moved as u64, 0, 0, 0, 0]);
+                assert_eq!(run_guest_dup(dup), i64::from(moved));
+                assert!(!is_runtime_owned_fd(moved), "the unarmed kick moved too");
+                assert_eq!(
+                    crate::trap::paused_kick_descriptor(),
+                    -1,
+                    "an unarmed kick's move leaves its word -1"
+                );
+            });
+        }
+    }
+
     /// Whether a process other than this one finds `fd`'s whole file
     /// write-locked (POSIX record locks never conflict with their owner's).
     fn locked_for_another_process(fd: libc::c_int) -> bool {

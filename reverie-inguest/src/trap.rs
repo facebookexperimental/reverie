@@ -2657,6 +2657,88 @@ mod tests {
         });
     }
 
+    /// The exec discard at its call site: under the paused clock, an
+    /// `execve` or `execveat` forwarded through `raw_syscall6_with_result`
+    /// (which every forward of a guest syscall reaches, through
+    /// `physical_guest_syscall6` or `SyscallEvent::forward`) first takes a
+    /// kick held pending, which Linux would keep pending into the new image,
+    /// and leaves another pending signal alone; a forward that is not an exec
+    /// leaves the kick pending. Both execs name no file (a null path), so
+    /// Linux refuses them with EFAULT and this process runs on. In a forked
+    /// child, since the choice of clock is process-wide and these pending
+    /// signals are the thread's own.
+    #[test]
+    #[cfg(all(
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        not(feature = "fixed-syscall-gates")
+    ))]
+    fn a_forwarded_exec_takes_a_pending_kick_first() {
+        crate::guest::protect::tests::in_child(|| {
+            // SAFETY: a fresh forked child, before any runtime signal action
+            // or syscall filter exists.
+            unsafe { select_paused_clock() };
+            let kick = timer_kick_mask();
+            assert_eq!(kick, 1_u64 << (libc::SIGSTKFLT - 1));
+            let other = 1_u64 << (libc::SIGUSR2 - 1);
+            let held = kick | other;
+            let set_size = core::mem::size_of::<u64>() as u64;
+            let blocked = unsafe {
+                raw_syscall6(
+                    libc::SYS_rt_sigprocmask,
+                    [
+                        libc::SIG_BLOCK as u64,
+                        (&raw const held) as u64,
+                        0,
+                        set_size,
+                        0,
+                        0,
+                    ],
+                )
+            };
+            assert_eq!(blocked, 0);
+            let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as u64;
+            let tid = unsafe { raw_syscall6(libc::SYS_gettid, [0; 6]) } as u64;
+            let raise = |signal: libc::c_int| {
+                let sent =
+                    unsafe { raw_syscall6(libc::SYS_tgkill, [pid, tid, signal as u64, 0, 0, 0]) };
+                assert_eq!(sent, 0);
+            };
+            let pending = || {
+                let mut pending = 0_u64;
+                let queried = unsafe {
+                    raw_syscall6(
+                        libc::SYS_rt_sigpending,
+                        [(&raw mut pending) as u64, set_size, 0, 0, 0, 0],
+                    )
+                };
+                assert_eq!(queried, 0);
+                pending & held
+            };
+            raise(libc::SIGSTKFLT);
+            let forwarded = unsafe { raw_syscall6_with_result(libc::SYS_getpid, [0; 6], None) };
+            assert_eq!(forwarded.result, pid as i64);
+            assert_eq!(pending(), kick, "a forward that is not an exec keeps the kick");
+            // execveat's directory -1 is no descriptor; the null path fails first.
+            for (number, args) in [
+                (libc::SYS_execve, [0; 6]),
+                (libc::SYS_execveat, [u64::MAX, 0, 0, 0, 0, 0]),
+            ] {
+                raise(libc::SIGSTKFLT);
+                raise(libc::SIGUSR2);
+                let refused = unsafe { raw_syscall6_with_result(number, args, None) };
+                assert_eq!(refused.result, -i64::from(libc::EFAULT), "syscall {number}");
+                assert_eq!(
+                    pending(),
+                    other,
+                    "syscall {number}: the forward took the kick first and left SIGUSR2"
+                );
+                discard_pending_signals(other);
+                assert_eq!(pending(), 0);
+            }
+        });
+    }
+
     /// The paused clock's resume word, checked on a real kernel frame: the
     /// siginfo follows the 304-byte ucontext, so the restorer, entered with
     /// RSP at the ucontext, reads the word at `SIGFRAME_UCONTEXT_BYTES +

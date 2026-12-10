@@ -2370,7 +2370,12 @@ async fn timer_kicks_at_a_trapped_syscall_are_judged_once_each() {
 /// clock is a separate counting event, so every clock delta stays exact: the
 /// handler's branches, the loop's, then 1. (When one sampling event served as
 /// both, the throttle stopped the clock too, and the handler's deltas fell
-/// short.)
+/// short.) And the kick did run inside the handler: the bridge resumed it
+/// there, so each of the 20 timers overflowed once the handler had retired 2
+/// branches, its kick stayed held until the trampoline returned, and the
+/// handler's own getpid had cancelled the timer by then, so every kick is
+/// judged stale, exactly one per timer (stale 20, due 0). A bridge that left
+/// the kick paused would keep the clock trivially exact and judge no kick.
 #[tokio::test(flavor = "current_thread")]
 async fn paused_clock_stays_exact_across_a_long_handler_with_a_short_timer_armed() {
     let (output, batches) = run_clock_mode_with(
@@ -2402,6 +2407,12 @@ async fn paused_clock_stays_exact_across_a_long_handler_with_a_short_timer_armed
         "every delta must be the handler's 4000000, the loop's 1000 or 1: {}",
         batch.line
     );
+    assert_eq!(
+        fields["stale"], "20",
+        "every timer's kick, raised inside the handler, is judged once, after the handler's \
+         getpid cancelled the timer: {fields:?}"
+    );
+    assert_eq!(fields["due"], "0", "{fields:?}");
     println!("{}", batch.line);
 }
 
