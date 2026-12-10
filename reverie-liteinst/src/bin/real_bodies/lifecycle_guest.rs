@@ -2620,8 +2620,9 @@ fn tally_kick_window(deltas: Option<(u64, u64)>, bridged: bool) {
 /// index:kick-delta/clock-delta>`.
 fn kick_window_fields() -> String {
     let first = if KICK_WINDOW_MISMATCHED.load(Ordering::Relaxed) {
-        let [index, kick, clock] =
-            KICK_WINDOW_FIRST_MISMATCH.each_ref().map(|slot| slot.load(Ordering::Relaxed));
+        let [index, kick, clock] = KICK_WINDOW_FIRST_MISMATCH
+            .each_ref()
+            .map(|slot| slot.load(Ordering::Relaxed));
         format!("{index}:{kick}/{clock}")
     } else {
         "none".to_owned()

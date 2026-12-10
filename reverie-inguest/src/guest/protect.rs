@@ -4533,11 +4533,19 @@ pub(crate) mod tests {
                 let kick = crate::trap::paused_kick_descriptor();
                 assert!(kick >= 0 && kick != clock, "kick {kick}, clock {clock}");
                 let kick_signal = i64::from(crate::trap::TIMER_KICK_SIGNAL);
-                assert_eq!(owner_signal(kick), kick_signal, "the armed word names the kick");
+                assert_eq!(
+                    owner_signal(kick),
+                    kick_signal,
+                    "the armed word names the kick"
+                );
                 assert_eq!(owner_signal(clock), 0);
                 let guest = open_eventfd();
                 let dup = event(dup_number, [guest as u64, kick as u64, 0, 0, 0, 0]);
-                assert_eq!(run_guest_dup(dup), i64::from(kick), "the guest gets its number");
+                assert_eq!(
+                    run_guest_dup(dup),
+                    i64::from(kick),
+                    "the guest gets its number"
+                );
                 let moved = crate::trap::paused_kick_descriptor();
                 assert!(
                     moved >= 0 && moved != kick,
@@ -4547,7 +4555,11 @@ pub(crate) mod tests {
                 assert!(is_runtime_owned_fd(moved));
                 assert!(!is_runtime_owned_fd(kick), "{kick} is the guest's now");
                 assert_eq!(identity_of(kick), identity_of(guest));
-                assert_eq!(crate::trap::paused_clock_descriptor(), clock, "the clock stays");
+                assert_eq!(
+                    crate::trap::paused_clock_descriptor(),
+                    clock,
+                    "the clock stays"
+                );
                 // A stop cancels the timer and clears the word.
                 crate::guest::clock::enter_rcb_handler().unwrap();
                 crate::guest::clock::leave_rcb_handler().unwrap();

@@ -2768,7 +2768,11 @@ mod tests {
             raise(libc::SIGSTKFLT);
             let forwarded = unsafe { raw_syscall6_with_result(libc::SYS_getpid, [0; 6], None) };
             assert_eq!(forwarded.result, pid as i64);
-            assert_eq!(pending(), kick, "a forward that is not an exec keeps the kick");
+            assert_eq!(
+                pending(),
+                kick,
+                "a forward that is not an exec keeps the kick"
+            );
             // execveat's directory -1 is no descriptor; the null path fails first.
             for (number, args) in [
                 (libc::SYS_execve, [0; 6]),
