@@ -405,18 +405,49 @@ fn set_overflow_period(fd: libc::c_int, period: u64) -> io::Result<()> {
     }
 }
 
+/// The overflow period the kick gets instead of a shorter one that Linux
+/// refuses. Linux refuses (`EINVAL`) a sampling period that the CPU model's
+/// own minimum would raise (arch/x86/events/core.c `x86_pmu_check_period`,
+/// through the model's `limit_period`), and some Intel models raise every
+/// period below 32 (arch/x86/events/intel/core.c `nhm_limit_period`).
+const KICK_PERIOD_FLOOR: u64 = 32;
+
+/// Gives the paused kick the overflow period `rcbs` through `program`
+/// ([`set_overflow_period`] on its descriptor), and returns the period it
+/// got: `rcbs`, or [`KICK_PERIOD_FLOOR`] when Linux refuses `rcbs` as shorter
+/// than the CPU model allows. That refusal is `EINVAL` for a period below the
+/// floor, which for a nonzero period of a fixed-period sampling event such as
+/// the kick only the model's check returns (kernel/events/core.c
+/// `perf_event_period`). Any other refusal is returned, and so is a refusal
+/// of the floor itself.
+fn program_kick_period(
+    rcbs: u64,
+    mut program: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<u64> {
+    match program(rcbs) {
+        Err(error) if rcbs < KICK_PERIOD_FLOOR && error.raw_os_error() == Some(libc::EINVAL) => {
+            program(KICK_PERIOD_FLOOR).map(|()| KICK_PERIOD_FLOOR)
+        }
+        programmed => programmed.map(|()| rcbs),
+    }
+}
+
 /// Arms this thread's single imprecise timer (`Guest::set_timer`): the kick
 /// arrives once the guest has retired at least `rcbs` more conditional
 /// branches, at the guest instruction it interrupts, and the runtime then runs
 /// `Tool::handle_timer_event` there. The kick gets the period `rcbs` while it
 /// is paused, and its descriptor becomes the boundaries' kick word, so it
 /// counts from the next return to guest code exactly the branches the clock
-/// counts. Arming again replaces the timer, and the next Tool callback of any
-/// kind cancels it. `EINVAL` for 0; `ENOSYS` without the paused clock; an
-/// `Unsupported` error naming the step that failed, and its error, when this
-/// thread has no kick ([`missing_kick`]); the lost kick's error
-/// ([`lost_kick`]) once Linux could not schedule it; the clock's own error
-/// when it is unavailable or lost.
+/// counts. Where Linux refuses a period that short, the kick gets
+/// [`KICK_PERIOD_FLOOR`] instead ([`program_kick_period`]) and the target
+/// stays `rcbs` branches on: the kick then comes later than the target and
+/// finds the clock past it, which "at least" allows. Arming again replaces
+/// the timer, and the next Tool callback of any kind cancels it. `EINVAL`
+/// for 0; `ENOSYS` without the paused clock; an `Unsupported` error naming
+/// the step that failed, and its error, when this thread has no kick
+/// ([`missing_kick`]); the lost kick's error ([`lost_kick`]) once Linux could
+/// not schedule it; the clock's own error when it is unavailable or lost;
+/// and the errno of a period change Linux refuses, the floor's included.
 pub fn arm_timer(rcbs: u64) -> io::Result<()> {
     if !paused() {
         return Err(io::Error::from_raw_os_error(libc::ENOSYS));
@@ -446,7 +477,7 @@ pub fn arm_timer(rcbs: u64) -> io::Result<()> {
     let target = now
         .checked_add(rcbs)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    set_overflow_period(kick, rcbs)?;
+    program_kick_period(rcbs, |period| set_overflow_period(kick, period))?;
     TIMER_TARGET.set(target);
     crate::trap::set_paused_kick_descriptor(kick);
     Ok(())
@@ -1104,6 +1135,60 @@ mod tests {
                 io::ErrorKind::Unsupported
             );
         }
+    }
+
+    /// A kick period Linux refuses as shorter than the CPU model allows is
+    /// programmed at the floor instead, and nothing else changes: a period
+    /// Linux accepts is programmed as asked, once; any other refusal, and an
+    /// `EINVAL` at or above the floor, is returned as it came; and when Linux
+    /// refuses the floor too, that refusal is returned.
+    #[test]
+    fn a_kick_period_refused_as_too_short_is_programmed_at_the_floor() {
+        let einval = || io::Error::from_raw_os_error(libc::EINVAL);
+
+        let mut asked = Vec::new();
+        let programmed = program_kick_period(2, |period| {
+            asked.push(period);
+            Ok(())
+        });
+        assert_eq!(programmed.unwrap(), 2);
+        assert_eq!(asked, [2]);
+
+        let mut asked = Vec::new();
+        let programmed = program_kick_period(2, |period| {
+            asked.push(period);
+            if period < KICK_PERIOD_FLOOR {
+                Err(einval())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(programmed.unwrap(), KICK_PERIOD_FLOOR);
+        assert_eq!(asked, [2, KICK_PERIOD_FLOOR]);
+
+        let mut asked = Vec::new();
+        let refused = program_kick_period(2, |period| {
+            asked.push(period);
+            Err(io::Error::from_raw_os_error(libc::EBADF))
+        });
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EBADF));
+        assert_eq!(asked, [2]);
+
+        let mut asked = Vec::new();
+        let refused = program_kick_period(KICK_PERIOD_FLOOR, |period| {
+            asked.push(period);
+            Err(einval())
+        });
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(asked, [KICK_PERIOD_FLOOR]);
+
+        let mut asked = Vec::new();
+        let refused = program_kick_period(2, |period| {
+            asked.push(period);
+            Err(einval())
+        });
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(asked, [2, KICK_PERIOD_FLOOR]);
     }
 
     #[test]
