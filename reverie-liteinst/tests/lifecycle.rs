@@ -2559,10 +2559,24 @@ async fn a_kick_the_pmu_cannot_schedule_is_lost_by_name() {
     println!("{fields:?}");
 }
 
+/// The CPU time, in seconds, a clock-mode guest may use before Linux kills
+/// it: the bound the guest sets on itself, from [`GUEST_CPU_SECONDS_ENV`]
+/// (the guest's `bound_own_cpu_time`). Far more than the clock modes need
+/// (in the F1 round the whole lifecycle suite, 67 tests, finished in 2.62 s
+/// of wall time), so it ends only a run that cannot finish.
+const GUEST_CPU_SECONDS: u64 = 20;
+/// The guest's variable for [`GUEST_CPU_SECONDS`].
+const GUEST_CPU_SECONDS_ENV: &str = "REVERIE_LITEINST_LIFECYCLE_GUEST_CPU_SECONDS";
+
 /// Runs the lifecycle guest in one of its clock modes with LiteInst site
 /// patching off (the paused guest clock) or on (the sampled clock), while two
 /// threads keep this host's CPUs busy, and returns the run and its `clock`
-/// lines (see the guest's `clock_batch`).
+/// lines (see the guest's `clock_batch`). The guest bounds its own CPU time
+/// ([`GUEST_CPU_SECONDS`]) before installation, so a run that cannot finish
+/// (a livelock in the runtime with no guest progress, which no guest code
+/// can see) is killed inside the guest, and this fails by name. The wall
+/// bound below does not cover that case: a livelocked run was seen still
+/// running past it.
 async fn run_clock_mode(mode: &str, patching: bool) -> (std::process::Output, Vec<ClockBatch>) {
     run_clock_mode_with(mode, patching, &[]).await
 }
@@ -2573,9 +2587,11 @@ async fn run_clock_mode_with(
     patching: bool,
     environment: &[(&str, &str)],
 ) -> (std::process::Output, Vec<ClockBatch>) {
+    use std::os::unix::process::ExitStatusExt;
     let (_preload_directory, preload) = compile_noop_preload();
     let mut command = guest_command(mode);
     command.env(SITE_PATCHING_ENV, if patching { "1" } else { "0" });
+    command.env(GUEST_CPU_SECONDS_ENV, GUEST_CPU_SECONDS.to_string());
     for (name, value) in environment {
         command.env(name, value);
     }
@@ -2601,6 +2617,14 @@ async fn run_clock_mode_with(
         thread.join().unwrap();
     }
     let (output, _global) = run.expect("clock mode run hung").unwrap();
+    assert_ne!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{mode}: the guest was killed by SIGKILL, which its own CPU bound sends at \
+         {GUEST_CPU_SECONDS} s of CPU time (RLIMIT_CPU, soft limit = hard limit, set by the \
+         guest before installation): a run that could not finish, such as a timer kick that \
+         never lets the guest progress, not a pass: {output:?}"
+    );
     let batches = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(ClockBatch::parse)

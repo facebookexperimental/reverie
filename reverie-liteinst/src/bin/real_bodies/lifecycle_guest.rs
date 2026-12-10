@@ -4195,7 +4195,52 @@ fn pkey_alloc_composition() {
     );
 }
 
+/// The variable through which a test has this guest bound its own CPU time,
+/// in whole seconds ([`bound_own_cpu_time`]).
+const GUEST_CPU_SECONDS_ENV: &str = "REVERIE_LITEINST_LIFECYCLE_GUEST_CPU_SECONDS";
+
+/// Bounds this process's CPU time by the seconds in
+/// [`GUEST_CPU_SECONDS_ENV`], when that is set: `RLIMIT_CPU` with the soft
+/// limit equal to the hard one, so Linux sends SIGKILL there
+/// (kernel/time/posix-cpu-timers.c `check_process_timers` tests the hard
+/// limit first). A run that cannot finish, such as a timer kick that expires
+/// in runtime code at every return or a kick in Linux's error state judged
+/// stale at every return, runs no guest code that could notice; this kernel
+/// bound ends it inside the guest, and the test fails by name instead of
+/// hanging. Neither limit is raised above what the process already has. Set
+/// first, before installation, with plain libc calls.
+fn bound_own_cpu_time() {
+    let Some(seconds) = std::env::var_os(GUEST_CPU_SECONDS_ENV) else {
+        return;
+    };
+    let seconds: libc::rlim_t = seconds
+        .to_str()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or_else(|| panic!("{GUEST_CPU_SECONDS_ENV} is not whole seconds: {seconds:?}"));
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_CPU, &mut limit) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let bounded = libc::rlimit {
+        rlim_cur: seconds.min(limit.rlim_cur),
+        rlim_max: seconds.min(limit.rlim_max),
+    };
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_CPU, &bounded) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+}
+
 pub fn main() {
+    bound_own_cpu_time();
     let mut arguments = std::env::args_os();
     let _program = arguments.next();
     let mode = arguments.next().expect("missing lifecycle fixture mode");
