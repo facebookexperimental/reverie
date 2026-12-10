@@ -872,23 +872,29 @@ impl Tool for LifecycleTool {
         })
     }
 
-    /// Counts the timer events and records the clock at the latest. In
-    /// `timer-rearm` it also records the guest's progress since the last
-    /// event and arms the timer again.
+    /// Counts the timer events and records the clock at the latest. It
+    /// closes an open kick window ([`KICK_WINDOWS_ON`]). In `timer-rearm` it
+    /// also records the guest's progress since the last event and arms the
+    /// timer again, which opens the next window.
     async fn handle_timer_event<G: Guest<Self>>(&self, guest: &mut G) {
         TIMER_EVENTS.fetch_add(1, Ordering::Relaxed);
         let clock = guest.read_clock();
         if let Ok(clock) = clock {
             TIMER_EVENT_CLOCK.store(clock, Ordering::Relaxed);
         }
+        close_kick_window(clock.as_ref().ok().copied());
         if TIMER_REARM_LEFT.load(Ordering::Relaxed) > 0 {
-            let now = clock.unwrap_or(0);
+            let now = clock.as_ref().copied().unwrap_or(0);
             let step = now.wrapping_sub(TIMER_REARM_LAST.swap(now, Ordering::Relaxed));
             TIMER_REARM_MIN_STEP.fetch_min(step, Ordering::Relaxed);
             if guest
                 .set_timer(TimerSchedule::Rcbs(TIMER_REARM_RCBS))
                 .is_ok()
             {
+                if KICK_WINDOWS_ON.load(Ordering::Relaxed) {
+                    // The clock stays paused for the whole callback.
+                    open_kick_window(clock.as_ref().ok().copied());
+                }
                 TIMER_REARMS.fetch_add(1, Ordering::Relaxed);
                 TIMER_REARM_LEFT.fetch_sub(1, Ordering::Relaxed);
             }
@@ -901,6 +907,9 @@ impl Tool for LifecycleTool {
         syscall: Syscall,
     ) -> Result<i64, Error> {
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if KICK_WINDOW_OPEN.load(Ordering::Relaxed) {
+            close_kick_window(guest.read_clock().ok());
+        }
         if syscall.number() == Sysno::getpid && TIMER_AT_SYSCALL.load(Ordering::Relaxed) {
             if guest.set_timer(TimerSchedule::Rcbs(2)).is_ok() {
                 TIMER_AT_SYSCALL_ARMED.fetch_add(1, Ordering::Relaxed);
@@ -918,6 +927,9 @@ impl Tool for LifecycleTool {
                 );
                 let now = guest.read_clock().unwrap_or(0);
                 let armed = guest.set_timer(TimerSchedule::Rcbs(rcbs));
+                if armed.is_ok() && KICK_WINDOWS_ON.load(Ordering::Relaxed) {
+                    open_kick_window(guest.read_clock().ok());
+                }
                 if let Err(error) = &armed
                     && error.to_string().contains("kick counter could not count")
                 {
@@ -2412,11 +2424,15 @@ static TIMER_REARM_MIN_STEP: AtomicU64 = AtomicU64::new(u64::MAX);
 /// `timer-rearm`: a getpid arms a timer for 6 branches, and each timer
 /// callback arms it again for 6, 10,000 times in all, while the guest spins
 /// with no syscall. Each callback must find the guest progressed by at least
-/// the period since the last: a kick that counted runtime branches would
-/// expire before the guest ran at all. Prints `timer-rearm armed=<n>
-/// events=<n> min-step=<n> due=<n> stale=<n>`.
+/// the period since the last (a kick that counted 6 or more runtime branches
+/// at every return would expire before the guest ran at all), and every arm
+/// opens a kick window ([`KICK_WINDOWS_ON`]) that the next callback closes, so
+/// the kick's count is compared with the clock's across each of the 10,000.
+/// Prints `timer-rearm armed=<n> events=<n> min-step=<n> due=<n> stale=<n>`
+/// and the windows' `kick-*` fields ([`kick_window_fields`]).
 fn timer_rearm() {
     const TIMERS: u64 = 10_000;
+    KICK_WINDOWS_ON.store(true, Ordering::Relaxed);
     TIMER_REARM_LEFT.store(TIMERS - 1, Ordering::Relaxed);
     TIMER_ARM_RCBS.store(TIMER_REARM_RCBS, Ordering::Relaxed);
     unsafe { reverie_liteinst_lifecycle_getpid() };
@@ -2429,10 +2445,236 @@ fn timer_rearm() {
     unsafe { reverie_liteinst_lifecycle_getpid() };
     let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
     println!(
-        "timer-rearm armed={} events={} min-step={} due={due} stale={stale}",
+        "timer-rearm armed={} events={} min-step={} due={due} stale={stale} {}",
         TIMER_REARMS.load(Ordering::Relaxed) + 1,
         TIMER_EVENTS.load(Ordering::Relaxed),
         TIMER_REARM_MIN_STEP.load(Ordering::Relaxed),
+        kick_window_fields(),
+    );
+}
+
+/// The kick windows of `timer-rearm` and `timer-bridge`, while
+/// `KICK_WINDOWS_ON`. A window opens where a Tool callback has just armed the
+/// timer: it records the kick's number (the boundaries' kick word, which the
+/// arm set), the kick's count and the clock, both paused. It closes at the
+/// next Tool callback of any kind, which reads the kick's count again, at the
+/// number recorded (that callback has already cancelled the timer, so the
+/// word is -1 there), and the clock. The clock and the kick count the same
+/// event, and every runtime boundary pauses and resumes the two next to each
+/// other, with only unconditional instructions between their ioctls, so
+/// across a window the kick's delta equals the clock's exactly, whatever the
+/// interrupt's skid: both count the guest's branches up to the same pause. A
+/// conditional branch of the runtime's inside the kick's pause and resume
+/// shows as a kick delta above the clock's (long); a kick that stopped
+/// counting while the clock ran, as one below it (short).
+static KICK_WINDOWS_ON: AtomicBool = AtomicBool::new(false);
+static KICK_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+static KICK_WINDOW_FD: AtomicI32 = AtomicI32::new(-1);
+static KICK_WINDOW_COUNT: AtomicU64 = AtomicU64::new(0);
+static KICK_WINDOW_CLOCK: AtomicU64 = AtomicU64::new(0);
+/// `timer-bridge`'s handler runs when the open window opened.
+static KICK_WINDOW_RUNS: AtomicU64 = AtomicU64::new(0);
+/// The windows closed, and how each compared: exact, short or long (see
+/// [`KICK_WINDOWS_ON`]), or unread when the kick or the clock could not be
+/// read; and the windows that held exactly one run of `timer-bridge`'s
+/// SIGALRM handler (bridged).
+static KICK_WINDOWS: AtomicU64 = AtomicU64::new(0);
+static KICK_WINDOWS_EXACT: AtomicU64 = AtomicU64::new(0);
+static KICK_WINDOWS_SHORT: AtomicU64 = AtomicU64::new(0);
+static KICK_WINDOWS_LONG: AtomicU64 = AtomicU64::new(0);
+static KICK_WINDOWS_UNREAD: AtomicU64 = AtomicU64::new(0);
+static KICK_WINDOWS_BRIDGED: AtomicU64 = AtomicU64::new(0);
+/// The first window that was not exact: its index, kick delta and clock
+/// delta (`u64::MAX` for a delta not read).
+static KICK_WINDOW_MISMATCHED: AtomicBool = AtomicBool::new(false);
+static KICK_WINDOW_FIRST_MISMATCH: [AtomicU64; 3] = [const { AtomicU64::new(u64::MAX) }; 3];
+
+/// The timer kick's cumulative count, read once from its descriptor `fd`
+/// through the runtime's trusted gate, from a Tool callback, where the kick
+/// is paused; `None` when the read does not return the count (a pinned event
+/// in Linux's error state reads as end of file).
+fn paused_kick_count(fd: i32) -> Option<u64> {
+    if fd < 0 {
+        return None;
+    }
+    let mut count = 0_u64;
+    let read = unsafe {
+        reverie_inguest::trap::raw_syscall6(
+            libc::SYS_read,
+            [fd as u64, (&raw mut count) as u64, 8, 0, 0, 0],
+        )
+    };
+    (read == 8).then_some(count)
+}
+
+/// Opens a kick window ([`KICK_WINDOWS_ON`]) for the timer the calling Tool
+/// callback has just armed, at the paused clock `clock`. A window that cannot
+/// be opened is tallied at once, as unread.
+fn open_kick_window(clock: Option<u64>) {
+    let fd = reverie_inguest::trap::paused_kick_descriptor();
+    match (paused_kick_count(fd), clock) {
+        (Some(count), Some(clock)) => {
+            KICK_WINDOW_FD.store(fd, Ordering::Relaxed);
+            KICK_WINDOW_COUNT.store(count, Ordering::Relaxed);
+            KICK_WINDOW_CLOCK.store(clock, Ordering::Relaxed);
+            KICK_WINDOW_RUNS.store(
+                TIMER_BRIDGE_HANDLER_RUNS.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            KICK_WINDOW_OPEN.store(true, Ordering::Relaxed);
+        }
+        _ => tally_kick_window(None, false),
+    }
+}
+
+/// Closes the open kick window, if any, at a Tool callback that finds the
+/// paused clock at `clock`.
+fn close_kick_window(clock: Option<u64>) {
+    if !KICK_WINDOW_OPEN.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let deltas = paused_kick_count(KICK_WINDOW_FD.load(Ordering::Relaxed))
+        .zip(clock)
+        .map(|(count, clock)| {
+            (
+                count.wrapping_sub(KICK_WINDOW_COUNT.load(Ordering::Relaxed)),
+                clock.wrapping_sub(KICK_WINDOW_CLOCK.load(Ordering::Relaxed)),
+            )
+        });
+    let runs = TIMER_BRIDGE_HANDLER_RUNS
+        .load(Ordering::Relaxed)
+        .wrapping_sub(KICK_WINDOW_RUNS.load(Ordering::Relaxed));
+    tally_kick_window(deltas, runs == 1);
+}
+
+/// Tallies one window: `deltas` is its (kick delta, clock delta), or `None`
+/// when either could not be read; `bridged` when it held exactly one run of
+/// `timer-bridge`'s handler.
+fn tally_kick_window(deltas: Option<(u64, u64)>, bridged: bool) {
+    let index = KICK_WINDOWS.fetch_add(1, Ordering::Relaxed);
+    if bridged {
+        KICK_WINDOWS_BRIDGED.fetch_add(1, Ordering::Relaxed);
+    }
+    let tally = match deltas {
+        Some((kick, clock)) if kick == clock => {
+            KICK_WINDOWS_EXACT.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Some((kick, clock)) if kick < clock => &KICK_WINDOWS_SHORT,
+        Some(_) => &KICK_WINDOWS_LONG,
+        None => &KICK_WINDOWS_UNREAD,
+    };
+    tally.fetch_add(1, Ordering::Relaxed);
+    if !KICK_WINDOW_MISMATCHED.swap(true, Ordering::Relaxed) {
+        let (kick, clock) = deltas.unwrap_or((u64::MAX, u64::MAX));
+        for (slot, value) in KICK_WINDOW_FIRST_MISMATCH.iter().zip([index, kick, clock]) {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The kick windows' tally as the `kick-*` fields of a mode's line:
+/// `kick-windows=<n> kick-exact=<n> kick-short=<n> kick-long=<n>
+/// kick-unread=<n> kick-bridged=<n> kick-first-mismatch=<none or
+/// index:kick-delta/clock-delta>`.
+fn kick_window_fields() -> String {
+    let first = if KICK_WINDOW_MISMATCHED.load(Ordering::Relaxed) {
+        let [index, kick, clock] =
+            KICK_WINDOW_FIRST_MISMATCH.each_ref().map(|slot| slot.load(Ordering::Relaxed));
+        format!("{index}:{kick}/{clock}")
+    } else {
+        "none".to_owned()
+    };
+    format!(
+        "kick-windows={} kick-exact={} kick-short={} kick-long={} kick-unread={} kick-bridged={} \
+         kick-first-mismatch={first}",
+        KICK_WINDOWS.load(Ordering::Relaxed),
+        KICK_WINDOWS_EXACT.load(Ordering::Relaxed),
+        KICK_WINDOWS_SHORT.load(Ordering::Relaxed),
+        KICK_WINDOWS_LONG.load(Ordering::Relaxed),
+        KICK_WINDOWS_UNREAD.load(Ordering::Relaxed),
+        KICK_WINDOWS_BRIDGED.load(Ordering::Relaxed),
+    )
+}
+
+// `timer-bridge`'s guest SIGALRM handler: counts its run (a locked add, no
+// branch), then retires exactly {short} conditional branches and returns,
+// with no syscall. Caller-saved registers only, as a C handler.
+global_asm!(
+    r#"
+    .text
+    .p2align 4
+    .type reverie_liteinst_lifecycle_timer_bridge_handler,@function
+    .hidden reverie_liteinst_lifecycle_timer_bridge_handler
+reverie_liteinst_lifecycle_timer_bridge_handler:
+    lock inc qword ptr [rip + {runs}]
+    mov r8, {short}
+2:
+    dec r8
+    jnz 2b
+    ret
+    .size reverie_liteinst_lifecycle_timer_bridge_handler, .-reverie_liteinst_lifecycle_timer_bridge_handler
+"#,
+    runs = sym TIMER_BRIDGE_HANDLER_RUNS,
+    short = const TIMER_BRIDGE_HANDLER_BRANCHES,
+);
+
+unsafe extern "C" {
+    fn reverie_liteinst_lifecycle_timer_bridge_handler(signal: libc::c_int);
+}
+
+/// The runs of `timer-bridge`'s SIGALRM handler.
+static TIMER_BRIDGE_HANDLER_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// The conditional branches `timer-bridge`'s handler retires: fewer than the
+/// timer's period, so the kick, which the trampoline holds while the handler
+/// runs, cannot overflow there. (A held kick that overflows goes on
+/// overflowing, once a period, and Linux throttles a sampling event that
+/// overflows too often in one tick: the kick would then stop counting while
+/// the clock runs on. That is the case the long-handler test covers for the
+/// clock, and no window here is meant to contain it.)
+const TIMER_BRIDGE_HANDLER_BRANCHES: u64 = 3;
+const _: () = assert!(TIMER_BRIDGE_HANDLER_BRANCHES < TIMER_REARM_RCBS);
+
+/// The kick windows `timer-bridge` opens, one per SIGALRM.
+const TIMER_BRIDGE_WINDOWS: u64 = 100;
+
+/// `timer-bridge`: the kick windows ([`KICK_WINDOWS_ON`]) across the SIGALRM
+/// bridge, [`TIMER_BRIDGE_WINDOWS`] times. A getpid's callback arms a timer
+/// for 6 branches, which opens a window, and commits a SIGALRM, delivered as
+/// the getpid completes: the handler retires 3 branches with the kick
+/// resumed and held, and once the trampoline has returned the kick overflows
+/// 3 guest branches later, inside a spin with no syscall; its timer callback
+/// closes the window. So each window spans the getpid's resume, the
+/// trampoline's entry, the bridge's resume and pause around the guest's
+/// handler, and the trampoline's return, and in each the kick must count
+/// exactly what the clock counts. Prints `timer-bridge windows=<n> runs=<n>
+/// events=<n> due=<n> stale=<n>` and the windows' `kick-*` fields
+/// ([`kick_window_fields`]).
+fn timer_bridge() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = reverie_liteinst_lifecycle_timer_bridge_handler as *const () as usize;
+    // glibc's sigaction adds SA_RESTORER with its own `__restore_rt`.
+    assert_eq!(
+        unsafe { libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    KICK_WINDOWS_ON.store(true, Ordering::Relaxed);
+    for _ in 0..TIMER_BRIDGE_WINDOWS {
+        TIMER_DELIVER_SIGALRM.store(true, Ordering::Relaxed);
+        TIMER_ARM_RCBS.store(TIMER_REARM_RCBS, Ordering::Relaxed);
+        unsafe { reverie_liteinst_lifecycle_getpid() };
+        unsafe { reverie_liteinst_lifecycle_timer_spin(1_000) };
+    }
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    println!(
+        "timer-bridge windows={TIMER_BRIDGE_WINDOWS} runs={} events={} due={due} stale={stale} {}",
+        TIMER_BRIDGE_HANDLER_RUNS.load(Ordering::Relaxed),
+        TIMER_EVENTS.load(Ordering::Relaxed),
+        kick_window_fields(),
     );
 }
 
@@ -4180,6 +4422,7 @@ pub fn main() {
         Some("timer-kick-sigalrm") => timer_kick_sigalrm(),
         Some("timer-at-syscall") => timer_at_syscall(),
         Some("timer-rearm") => timer_rearm(),
+        Some("timer-bridge") => timer_bridge(),
         Some("timer-dup") => timer_dup(),
         Some("clock-sigalrm-timer") => clock_sigalrm_timer(),
         Some("clock-exact") => clock_exact(),

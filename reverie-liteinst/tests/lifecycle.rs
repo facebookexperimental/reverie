@@ -2407,14 +2407,16 @@ async fn paused_clock_stays_exact_across_a_long_handler_with_a_short_timer_armed
 
 /// A getpid arms a timer for 6 branches, and each timer callback arms it again
 /// for 6, 10,000 times, while the guest spins with no syscall. The kick
-/// counts no branch of the runtime's (its pause and resume sit next to the
-/// clock's, outside every conditional branch of the boundaries), so it
-/// overflows only after the guest has retired the 6 branches: every kick is
+/// counts no branch of the runtime's: its pause and resume sit next to the
+/// clock's, outside every conditional branch of the boundaries. So in each of
+/// the 10,000 windows, from an arm to the next callback, the kick's count
+/// rises by exactly what the clock's does (the guest's `kick-*` windows).
+/// That comparison needs no allowance for the interrupt's skid: both counters
+/// count the same branches up to the same pause, so a residue of even one
+/// runtime branch inside the kick's pause and resume shows in every window,
+/// whether or not it is large enough to make a kick early. Every kick is also
 /// due, none stale, and each callback finds the guest at least 6 branches
-/// further than the last. A kick that counted the runtime's branches would
-/// overflow early, before the guest reached the target (a stale kick), and
-/// with a residue of 6 or more in runtime code at every return, before any
-/// guest instruction, never let the guest on.
+/// further than the last.
 #[tokio::test(flavor = "current_thread")]
 async fn a_timer_armed_again_at_every_callback_sees_guest_progress_each_time() {
     let (output, _) = run_clock_mode("timer-rearm", false).await;
@@ -2423,6 +2425,18 @@ async fn a_timer_armed_again_at_every_callback_sees_guest_progress_each_time() {
     let fields = line_fields(&output, "timer-rearm ");
     let number = |name: &str| fields[name].parse::<u64>().unwrap();
     assert_eq!(number("armed"), 10_000, "{fields:?}");
+    assert_eq!(
+        number("kick-windows"),
+        10_000,
+        "every arm's window is closed by the next callback: {fields:?}"
+    );
+    assert_eq!(number("kick-unread"), 0, "{fields:?}");
+    assert_eq!(
+        number("kick-exact"),
+        10_000,
+        "in every window the kick counts exactly the clock's branches (kick-long: more, the \
+         runtime's; kick-short: fewer): {fields:?}"
+    );
     assert_eq!(number("events"), 10_000, "every timer fires: {fields:?}");
     assert_eq!(number("due"), 10_000, "{fields:?}");
     assert_eq!(
@@ -2434,6 +2448,57 @@ async fn a_timer_armed_again_at_every_callback_sees_guest_progress_each_time() {
         number("min-step") >= 6,
         "each callback finds the guest a full period on: {fields:?}"
     );
+    println!("{fields:?}");
+}
+
+/// The same exact comparison across the SIGALRM bridge, 100 times: a getpid
+/// arms a timer for 6 branches and commits a SIGALRM, whose guest handler
+/// retires 3 branches (fewer than the period, so the kick, held there, cannot
+/// overflow while held); the kick then overflows 3 guest branches after the
+/// trampoline has returned, and its callback closes the window. Each window
+/// holds the getpid's resume, the trampoline's entry, the bridge's resume and
+/// pause around the guest's handler, and the trampoline's return, and in
+/// every one the kick counts exactly the clock's branches: none of the
+/// trampoline's or the bridge's.
+#[tokio::test(flavor = "current_thread")]
+async fn the_kick_counts_what_the_clock_counts_across_a_sigalrm_handler() {
+    let (output, _) = run_clock_mode_with(
+        "timer-bridge",
+        false,
+        &[(reverie_liteinst::SIGALRM_HANDLERS_ENV, "1")],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "timer-bridge ");
+    let number = |name: &str| fields[name].parse::<u64>().unwrap();
+    let windows = number("windows");
+    assert_eq!(windows, 100, "{fields:?}");
+    assert_eq!(
+        number("runs"),
+        windows,
+        "the guest's handler runs once per SIGALRM: {fields:?}"
+    );
+    assert_eq!(
+        number("kick-windows"),
+        windows,
+        "every arm's window is closed by the next callback: {fields:?}"
+    );
+    assert_eq!(
+        number("kick-bridged"),
+        windows,
+        "every window holds exactly one run of the guest's handler: {fields:?}"
+    );
+    assert_eq!(number("kick-unread"), 0, "{fields:?}");
+    assert_eq!(
+        number("kick-exact"),
+        windows,
+        "in every window across the bridge the kick counts exactly the clock's branches \
+         (kick-long: more, the runtime's; kick-short: fewer): {fields:?}"
+    );
+    assert_eq!(number("events"), windows, "every timer fires: {fields:?}");
+    assert_eq!(number("due"), windows, "{fields:?}");
+    assert_eq!(number("stale"), 0, "{fields:?}");
     println!("{fields:?}");
 }
 
