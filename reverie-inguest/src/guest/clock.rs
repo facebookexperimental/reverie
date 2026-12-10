@@ -438,9 +438,15 @@ the kick's own frame; the process ends\n";
 /// resumes the guest where it was. Any other kick is stale (the timer was
 /// cancelled, or armed again after the overflow), and the guest resumes at
 /// once. A kick Linux could not schedule sends this signal with `POLL_ERR`
-/// at each enable, without counting: the kick is then lost by name
-/// (`crate::trap::paused_kick_lost`), and a timer armed now is due, rather
-/// than waiting for a kick that cannot come.
+/// at each enable, without counting, and stays in Linux's error state
+/// ([`kick_in_error_state`]): the kick is then lost by name
+/// (`crate::trap::paused_kick_lost`), and a timer armed now is due at once,
+/// even before its target, rather than waiting for a kick that cannot come
+/// (the in-guest `Guest::set_timer` states that early delivery). Only that
+/// state makes a `POLL_ERR` signal the kick's: any other SIGSTKFLT with that
+/// `si_code` (from a guest's `F_SETSIG` on a descriptor of its own, or its
+/// `rt_sigqueueinfo` to itself, which Linux allows for an `si_code` of 0 or
+/// more) is judged as an ordinary kick.
 ///
 /// # Safety
 /// Only the kernel calls this, on the kick it delivers to this thread.
@@ -457,7 +463,7 @@ pub(crate) unsafe extern "C" fn timer_kick_handler(
         timer_kick_in_runtime(message);
     }
     // SAFETY: this invocation's own kernel siginfo.
-    let errored = unsafe { (*info).si_code } == POLL_ERR;
+    let errored = unsafe { (*info).si_code } == POLL_ERR && kick_in_error_state();
     if errored {
         crate::trap::mark_paused_kick_lost();
     }
@@ -484,6 +490,16 @@ pub(crate) unsafe extern "C" fn timer_kick_handler(
         Ok(Some(entry)) => crate::guest::isa::NativeIsa::set_frame_resume(&mut frame, entry),
         _ => unsafe { crate::guest::support::exit_now(126) },
     }
+}
+
+/// Whether this thread's timer kick is in Linux's error state: a pinned
+/// event the PMU could not schedule, whose read returns end of file rather
+/// than its count (`crate::trap::paused_counter_reads`). The kick is paused
+/// here, as in every runtime context. False when this thread has no kick.
+fn kick_in_error_state() -> bool {
+    let kick = TIMER_KICK.get();
+    // SAFETY: this thread's own bound kick, borrowed only here.
+    !kick.is_null() && !crate::trap::paused_counter_reads(unsafe { &*kick }.descriptor())
 }
 
 /// Where the kick whose kernel frame is `context` interrupted runtime code

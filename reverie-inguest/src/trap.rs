@@ -1913,11 +1913,11 @@ pub(crate) fn paused_counter_reads(fd: libc::c_int) -> bool {
 static PAUSED_KICK_LOST: AtomicBool = AtomicBool::new(false);
 
 /// Whether the paused clock's timer kick was found in Linux's error state (a
-/// pinned event the PMU could not schedule: its read before a resume returned
-/// end of file, or its signal carried `POLL_ERR`). Its every enable would put
-/// it in that state again, with no guest progress, so from then on the
-/// boundaries leave it alone and no timer can be armed
-/// (`guest::clock::arm_timer` says why). Process-wide, like
+/// pinned event the PMU could not schedule: its read before a resume or at an
+/// arm returned end of file, or its signal carried `POLL_ERR` and its read
+/// then did too). Its every enable would put it in that state again, with no
+/// guest progress, so from then on the boundaries leave it alone and no timer
+/// can be armed (`guest::clock::arm_timer` says why). Process-wide, like
 /// [`paused_clock_lost`]; a fork child starts its own kick and clears it.
 pub fn paused_kick_lost() -> bool {
     PAUSED_KICK_LOST.load(Ordering::Acquire)

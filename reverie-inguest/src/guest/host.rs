@@ -6158,6 +6158,16 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         // reverie-dbt does, so a Tool that needs preemption fails closed
         // rather than believe a CPU-bound thread is bounded. A native image's
         // services deliver no timer either.
+        //
+        // One delivery can come early, against "at least `sched`": when Linux
+        // cannot schedule the kick counter (a pinned perf event for which the
+        // PMU has no room), the kick signals `POLL_ERR` instead of counting,
+        // and the runtime then runs `Tool::handle_timer_event` for the armed
+        // timer at once, even before `sched` has elapsed, rather than never.
+        // That callback cannot tell: its `read_clock` succeeds. The kick is
+        // then lost: no later `set_timer` in this process arms a timer, and
+        // one that would otherwise arm fails with the lost kick's error
+        // (`clock::timer_kick_handler`, `clock::arm_timer`).
         if self.native.is_some() {
             return Err(Errno::ENOSYS.into());
         }
