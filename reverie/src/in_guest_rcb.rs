@@ -45,12 +45,20 @@ impl InGuestRcbCounter {
 
     /// The disabled clock of [`Self::current_thread_disabled_with_syscall_gate`]
     /// created as a sampling event with an effectively infinite period
-    /// ([`PerfCounter::DISABLE_SAMPLE_PERIOD`]): it counts and reads exactly
-    /// as that clock does, and, unlike a period-0 counting event, it can
-    /// later be given a finite overflow period (`PERF_EVENT_IOC_PERIOD`) on
-    /// its descriptor, so one counter serves as both the clock and an
-    /// overflow timer. Overflow delivery is the caller's to configure on the
-    /// descriptor; none is set here.
+    /// ([`PerfCounter::DISABLE_SAMPLE_PERIOD`]): it counts and reads as that
+    /// clock does while it runs, and, unlike a period-0 counting event, it
+    /// can later be given a finite overflow period (`PERF_EVENT_IOC_PERIOD`)
+    /// on its descriptor, to serve as an overflow timer.
+    ///
+    /// Do not make it the clock as well. Linux throttles a sampling event
+    /// that overflows too often within one tick, stopping it (and, on recent
+    /// kernels, its whole group) until the next tick or its next schedule-in
+    /// (kernel/events/core.c `__perf_event_overflow`), so its count silently
+    /// misses what runs meanwhile. Keep the clock a counting event
+    /// ([`Self::current_thread_disabled_with_syscall_gate`]), which never
+    /// reaches that throttle, and use this one, outside the clock's group,
+    /// only as the timer. Overflow delivery is the caller's to configure on
+    /// the descriptor; none is set here.
     ///
     /// # Safety
     ///
