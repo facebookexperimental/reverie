@@ -647,29 +647,34 @@ fn kick_in_error_state() -> bool {
 
 /// Where the kick whose kernel frame is `context` interrupted runtime code
 /// rather than guest code, as the message that ends the process; `None` for
-/// guest code. Runtime code is the first instruction of a runtime signal
-/// entry, where the kernel puts a kick it delivers on top of a runtime signal
-/// whose action does not hold it (`crate::trap::is_paused_runtime_entry`);
-/// any instruction of the runtime's assembly around guest code, which runs
-/// with none of the flags below set: the call around a guest SIGALRM handler,
-/// the restorer, and the gate through which they pause and resume the
-/// counters (`crate::trap::is_paused_runtime_asm`); and anything while this
-/// thread is inside the SIGSYS handler, a Tool callback or a captured call's
-/// continuation. The runtime may be linked into the guest's own image, so a
-/// range of its whole image cannot tell the two apart; only those named
-/// assembly symbols can be told apart by address. The SIGALRM trampoline's
-/// Rust body runs with no flag set and is not recognized by either test:
-/// there only the trampoline's action holds the kick. A nested SIGALRM
-/// handler's return gives the guest its mask without the kick, so inside an
-/// outer activation the kick is no longer held after it; a kick that then
-/// lands in the outer call's assembly or the gate ends the process here, by
-/// name, rather than being judged as guest code.
+/// guest code. Runtime code is, in the order checked: the first instruction
+/// of a runtime signal entry, where the kernel puts a kick it delivers on top
+/// of a runtime signal whose action does not hold it
+/// (`crate::trap::is_paused_runtime_entry`); anything while this thread is
+/// inside the SIGSYS handler, a Tool callback or a captured call's
+/// continuation; and any instruction of the runtime's assembly around guest
+/// code, which runs with none of those flags set: the call around a guest
+/// SIGALRM handler, the restorer, and the gate through which they pause and
+/// resume the counters (`crate::trap::is_paused_runtime_asm`). The flags come
+/// before the assembly because the gate's `syscall` and the jump after it are
+/// the trusted gate's, which every runtime syscall runs, a flagged context's
+/// too (a Tool callback's blocking wait, for one): a kick there under a flag
+/// is a kick in the runtime's own code. The runtime may be linked into the
+/// guest's own image, so a range of its whole image cannot tell the two
+/// apart; only those named assembly symbols can be told apart by address.
+/// The SIGALRM trampoline's Rust body runs with no flag set and at no named
+/// address, so none of the three checks recognizes it: there only the
+/// trampoline's action holds the kick. A nested SIGALRM handler's return
+/// gives the guest its mask without the kick, so inside an outer activation
+/// the kick is no longer held after it; a kick that then lands in the outer
+/// call's assembly or the gate ends the process here, by name, rather than
+/// being judged as guest code.
 ///
 /// # Safety
 /// `context` must be this invocation's kernel `ucontext_t`.
 unsafe fn interrupted_runtime(context: *mut libc::c_void) -> Option<&'static [u8]> {
     #[cfg(target_arch = "x86_64")]
-    {
+    let ip = {
         // `uc_mcontext.gregs[REG_RIP]`, after `uc_flags`, `uc_link` and
         // `uc_stack` (Linux's x86-64 `ucontext_t`).
         const UC_RIP_OFFSET: usize = 40 + 8 * libc::REG_RIP as usize;
@@ -683,16 +688,23 @@ unsafe fn interrupted_runtime(context: *mut libc::c_void) -> Option<&'static [u8
         if crate::trap::is_paused_runtime_entry(ip) {
             return Some(KICK_AT_RUNTIME_ENTRY);
         }
-        if crate::trap::is_paused_runtime_asm(ip) {
-            return Some(KICK_IN_RUNTIME_ASM);
-        }
-    }
+        ip
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let _ = context;
-    (crate::trap::in_sigsys_handler()
+    if crate::trap::in_sigsys_handler()
         || crate::guest::support::tool_callback_active()
-        || crate::guest::continuation::call_in_progress())
-    .then_some(KICK_IN_RUNTIME)
+        || crate::guest::continuation::call_in_progress()
+    {
+        return Some(KICK_IN_RUNTIME);
+    }
+    // Only after the flags: the trusted gate's two instructions here are
+    // every runtime syscall's, a flagged context's included.
+    #[cfg(target_arch = "x86_64")]
+    if crate::trap::is_paused_runtime_asm(ip) {
+        return Some(KICK_IN_RUNTIME_ASM);
+    }
+    None
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1206,6 +1218,35 @@ mod tests {
         });
         assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(asked, [2, KICK_PERIOD_FLOOR]);
+    }
+
+    /// A kick at the trusted gate's `syscall`, or at the address after it, is
+    /// a kick in the runtime's own code while a flag says this thread runs
+    /// that code (a Tool callback here), since every runtime syscall goes
+    /// through that gate; only with no flag set is it one in the runtime's
+    /// assembly around guest code. `interrupted_runtime` reads the flags
+    /// first; were the address read first, the flagged case would be named a
+    /// kick in that assembly. Without fixed gates, so that no publication of
+    /// theirs can move the gate while the test runs.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(feature = "fixed-syscall-gates")))]
+    fn a_kick_at_the_trusted_gate_under_a_flag_is_in_the_runtimes_own_code() {
+        const UC_RIP_OFFSET: usize = 40 + 8 * libc::REG_RIP as usize;
+        let gate = crate::trap::trusted_gate();
+        for ip in [gate.syscall_ip, gate.return_ip] {
+            let mut frame = [0_u8; 256];
+            frame[UC_RIP_OFFSET..UC_RIP_OFFSET + 8].copy_from_slice(&ip.to_ne_bytes());
+            let context = frame.as_mut_ptr().cast::<libc::c_void>();
+            // SAFETY: laid out as Linux's x86-64 `ucontext_t` as far as RIP,
+            // the only field read.
+            let unflagged = unsafe { interrupted_runtime(context) };
+            assert_eq!(unflagged, Some(KICK_IN_RUNTIME_ASM), "{ip:#x}");
+            let callback = crate::guest::support::ToolCallbackGuard::enter();
+            // SAFETY: as above.
+            let flagged = unsafe { interrupted_runtime(context) };
+            drop(callback);
+            assert_eq!(flagged, Some(KICK_IN_RUNTIME), "{ip:#x}");
+        }
     }
 
     #[test]
