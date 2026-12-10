@@ -2224,6 +2224,11 @@ async fn in_guest_timer_requests_fail_closed_with_enosys() {
 
 /// The `key=value` fields of the guest's stdout line that starts with
 /// `prefix`.
+///
+/// Its callers are the timer-delivery tests, which compile only without
+/// fixed-syscall-gates, so it does too: in a fixed-gate build it would be
+/// dead code, which `-D warnings` refuses.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 fn line_fields(
     output: &std::process::Output,
     prefix: &str,
