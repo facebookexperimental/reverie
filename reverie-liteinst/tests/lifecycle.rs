@@ -2250,10 +2250,10 @@ fn line_fields(
 /// nothing, and `set_timer_precise` still refuses with ENOSYS.
 ///
 /// Compiled only where the paused clock's timer is delivered, without
-/// fixed-syscall-gates. With fixed gates the runtime refuses `set_timer`
-/// with ENOSYS by design (reverie-inguest `trap::paused_timer`), and
-/// `a_fixed_gate_paused_clock_refuses_its_timer_with_enosys` asserts that
-/// refusal for the same `timer-kick` guest.
+/// fixed-syscall-gates. A build with fixed gates has no paused clock by
+/// design: reverie-inguest's `guest::tool_install::PAUSED_CLOCK_COMPILED` is
+/// false there, and its `trap.rs` asserts that at compile time. So
+/// `guest::clock::arm_timer` refuses `set_timer` with ENOSYS.
 #[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn paused_clock_timer_fires_inside_a_spin_without_syscalls() {
