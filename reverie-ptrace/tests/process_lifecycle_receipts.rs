@@ -634,3 +634,27 @@ fn unstaged_clone3_does_not_claim_an_immutable_birth() {
         "unstaged clone3 must refuse an unproved post-kernel argument receipt: {events:?}"
     );
 }
+
+#[test]
+fn shared_writer_cannot_supply_the_clone3_birth_flags() {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    EVENTS.lock().unwrap().clear();
+    let fixture = std::env::var("REVERIE_PROCESS_LIFECYCLE_SHARED_WRITER")
+        .expect("sealed native-validated shared-writer fixture path");
+    let _result = reverie_ptrace::testing::test_cmd::<Observer>(&fixture, &["run"]);
+    let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Start(snapshot)
+        if snapshot.birth.as_ref().is_some_and(|birth| birth.syscall == libc::SYS_fork))),
+        "the real shared-memory writer must be born before clone3"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Unavailable(why)
+        if why == "native-process-clone3-immutable-input-unavailable")),
+        "a shared writer must not supply the post-kernel clone3 receipt: {events:?}"
+    );
+}
