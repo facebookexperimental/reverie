@@ -411,9 +411,20 @@ impl SeccompFilter {
     /// [`Self::install`], but without the record of the runtime's own
     /// filter, which a successor image's runtime starts without.
     ///
+    /// Compiled only where its callers are, the successor-install and
+    /// failed-exec tests in `guest::exec_route`, so a test build without
+    /// them (for example with `exec-native-injection` alone) has no dead
+    /// code.
+    ///
     /// # Safety
     /// As [`Self::install`].
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        feature = "fixed-syscall-gates",
+        target_arch = "x86_64"
+    ))]
     pub(crate) unsafe fn install_as_inherited_for_test(&mut self) -> io::Result<()> {
         let recorded = runtime_filter_installed();
         // SAFETY: the caller's.
