@@ -127,6 +127,54 @@
     },
     {
       "group": "check",
+      "job": "lifecycle_default_lane",
+      "desc": "Default-feature lifecycle lane wiring",
+      "description": "Runs scripts/lifecycle-default-lane.rs check, building nothing: test.liteinst_lifecycle_default exists once in this DAG with the pinned command and the full label, and no env value naming fixed-syscall-gates; validate.sh's serial path runs the lane; the lane's cargo command selects no feature; cargo's own resolver for exactly the lane's package (cargo tree --locked -p reverie-liteinst -e normal,build,dev) enables fixed-syscall-gates on neither reverie-liteinst nor reverie-inguest; and reverie-liteinst/tests/lifecycle.rs has at least one default-only test, every test gate on the feature in one of the two forms the lane reads, and no default-only test in a lifecycle submodule file. Each problem is refused by name; an input that cannot be established fails closed (exit 2). Measured 2026-12-10: 0.2 CPU-s with the script already built; five runs from fresh paths, each building the script, took 16 CPU-s together with their source exports. cpu_timeout as the other check nodes.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/lifecycle-default-lane.rs check",
+      "deps": [],
+      "env": {},
+      "timeout": 600,
+      "cpu_timeout": 120,
+      "priority": 60,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 20,
+        "rss_baseline_bytes": 1000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 1
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "check",
+      "job": "lifecycle_default_lane_self_test",
+      "desc": "Default-feature lifecycle lane self-test",
+      "description": "Runs scripts/lifecycle-default-lane.rs --self-test: the lane's checks accept synthetic good inputs (a lifecycle source, a submodule file, a DAG node, validate.sh's serial call, cargo tree output, the lane's cargo command and a finished run) and refuse every mutant in its table by name (a missing, repeated or changed DAG node, a missing or commented-out serial call, no default-only test, an unrecognised or repeated feature gate, a gated module, an attribute sharing its line with code, a default-only test in a submodule, the feature enabled or a package missing in the resolve, a feature option in the command, and a finished run in which a named test did not run or failed); the case count is pinned. Measured 2026-12-10: under 0.1 CPU-s with the script already built, 2 CPU-s building it. cpu_timeout as the other check nodes.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/lifecycle-default-lane.rs --self-test",
+      "deps": [],
+      "env": {},
+      "timeout": 600,
+      "cpu_timeout": 120,
+      "priority": 60,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 15,
+        "rss_baseline_bytes": 1000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 1
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "check",
       "job": "detcore_alloc_recipe_self_test",
       "desc": "Detcore TLS-cell recipe generator round trip",
       "description": "Runs scripts/detcore-alloc-recipe.py --self-test on reverie-liteinst-artifact/src/lib.rs, no ELF and no build, for both roles that read the INSTALLATION_DEPTH cell as a literal: the 241-byte fixed_patch_alloc rows and the 22-byte fixed_tls_fn_once rows. Every such row must be in the generator's canonical form. A row without the generated-row marker must be one of the role's pinned legacy rows (body and structure digest), each present once. Every row generated from a real ELF must agree with its own provenance comment: the recorded body SHA256, the recorded INSTALLATION_DEPTH cell against the encoded TLS read, and the operands and transfers of the cited masked-equal row, with the selecting GOT callee recorded whenever that digest has several structures. Controls that must be refused: hand edits of the encoded cell, an operand displacement, the recorded digest or the selecting callee; a stripped marker; a new unmarked row; a dropped legacy row of each role; and, on a synthetic ELF built from each generated row, the row derived again and, for rows with GOT operands, any GOT operand bound to another callee, including when it is the only masked-equal structure. Data and PLT operands are left to full qualification, and the node does not re-derive a row from its original image; that comparison is the review's.",
@@ -373,6 +421,33 @@
         "preferred_inner_jobs": 32
       },
       "jobs_flag": ""
+    },
+    {
+      "group": "test",
+      "job": "liteinst_lifecycle_default",
+      "desc": "Tests: LiteInst lifecycle, default features",
+      "description": "Runs scripts/lifecycle-default-lane.rs run: the reverie-liteinst lifecycle tests marked #[cfg(not(feature = \"fixed-syscall-gates\"))], read from reverie-liteinst/tests/lifecycle.rs, selected by name with --exact and counted by scripts/libtest-counts.rs run into target/validate/counts-lifecycle-default.json, in a build with reverie-liteinst's default features. Every other lifecycle build (build.test_binaries' stable feature set, the GitHub stable-feature jobs, Buck's lifecycle target) enables fixed-syscall-gates and compiles these tests out, so this is the one lane that runs them. The node fails unless every named test runs and passes, so a run in which none runs fails. It builds in its own target directory, lifecycle-default under the Cargo target directory: the lifecycle guest binaries are uplifted Cargo outputs without a hash in their names, and a default-feature build in the shared target directory would replace the stable build's guests while liteinst_b runs them. Its counts are not part of the nextest partition (dag-gates.rs maps it like test.doc). Budget, measured 2026-12-10 at reverie b11f60c5 with the lane's target directory and the scripts' rust-script cache both fresh: 169 CPU-s, 38 s wall at CARGO_BUILD_JOBS=8, box memory peak 3.9 GB (page cache included); 164 CPU-s with the script cache warm. cpu_timeout is about 3.5x that for a loaded host: CPU-s grow under contention, and each clock test's two busy threads spin for as long as the test runs.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/lifecycle-default-lane.rs run target/validate/counts-lifecycle-default.json",
+      "deps": [],
+      "env": {},
+      "timeout": 1800,
+      "cpu_timeout": 600,
+      "priority": 40,
+      "hint": {
+        "resources": {
+          "cargo-build": 1
+        },
+        "est_duration_s": 40,
+        "rss_baseline_bytes": 4000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 8
+      },
+      "jobs_flag": "",
+      "jobs_env": "CARGO_BUILD_JOBS"
     },
     {
       "group": "test",

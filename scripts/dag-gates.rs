@@ -14,8 +14,10 @@
 //! serial counted checks (a passing node with missing or inconsistent
 //! counts evidence is refused). The counts-file convention is shared
 //! with the DAG's node commands: test.<job> nodes write
-//! target/validate/counts-test-<job>.json, and test.doc writes
-//! target/validate/counts-doc.json.
+//! target/validate/counts-test-<job>.json, test.doc writes
+//! target/validate/counts-doc.json, and test.liteinst_lifecycle_default
+//! (a separate default-feature build, so outside the nextest partition)
+//! writes target/validate/counts-lifecycle-default.json.
 //!
 //! ```cargo
 //! [dependencies]
@@ -187,6 +189,8 @@ fn run(dag_path: &Path, perf_dir: &Path, since: Option<&str>) -> Result<(), Stri
         let key = format!("{group}.{job}");
         let counts = if group == "test" && job == "doc" {
             "target/validate/counts-doc.json".to_string()
+        } else if group == "test" && job == "liteinst_lifecycle_default" {
+            "target/validate/counts-lifecycle-default.json".to_string()
         } else if group == "test" {
             format!("target/validate/counts-test-{job}.json")
         } else {

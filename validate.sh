@@ -1059,6 +1059,8 @@ run_check "E2E compare workflow pin" "$ROOT_DIR/scripts/check-e2e-compare.rs" "$
 run_check "E2E compare workflow pin self-test" "$ROOT_DIR/scripts/check-e2e-compare.rs" --self-test
 run_check "Catalogue history append-only" "$ROOT_DIR/scripts/check-catalog-bindings-append-only.rs"
 run_check "Stable-list exceptions" python3 -I -B "$ROOT_DIR/scripts/check-stable-exceptions.py"
+run_check "Default-feature lifecycle lane wiring" "$ROOT_DIR/scripts/lifecycle-default-lane.rs" check
+run_check "Default-feature lifecycle lane self-test" "$ROOT_DIR/scripts/lifecycle-default-lane.rs" --self-test
 run_check "Build workspace" cargo build --workspace --features "$STABLE_FEATURES"
 run_check "LiteInst allocator fixtures" build_liteinst_allocator_fixtures
 setup_validation_tmpdir || return 1
@@ -1072,6 +1074,15 @@ run_test_check "Test regular workspace cases" cargo test --workspace --features 
 export -n REVERIE_LITEINST_PRELOAD REVERIE_LITEINST_TEST_RUNTIME_MANIFEST \
     REVERIE_LITEINST_ALLOCATOR_GUEST REVERIE_LITEINST_ALLOCATOR_GUEST_MANIFEST
 run_test_check "Documentation tests" cargo test --workspace --doc --features "$STABLE_FEATURES"
+# Every build above enables fixed-syscall-gates, which compiles out the
+# reverie-liteinst lifecycle tests marked not(feature = "fixed-syscall-gates").
+# The default-feature lane runs them, counted, in its own target directory
+# (scripts/lifecycle-default-lane.rs; the DAG node
+# test.liteinst_lifecycle_default runs the same lane). The lane wraps the
+# counted runner itself, so it takes the counts path.
+local lifecycle_default_counts="$VALIDATION_TEST_COUNTS_DIR/${#ledger_gate_names[@]}.json"
+run_check_impl "Tests: LiteInst lifecycle, default features" "$lifecycle_default_counts" \
+    "$ROOT_DIR/scripts/lifecycle-default-lane.rs" run "$lifecycle_default_counts"
 # Every backend this host has, against the ledger for its environment; a
 # backend whose inputs are missing is refused by name, and a host with no
 # ledger fails by name (NO LEDGER) before the build
