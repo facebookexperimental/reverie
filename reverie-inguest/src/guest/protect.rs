@@ -4521,7 +4521,15 @@ pub(crate) mod tests {
                     eprintln!("no usable branch counter on this host; no kick to move");
                     return;
                 }
-                crate::guest::clock::arm_timer(1 << 40).unwrap();
+                // A clock bound without a kick (on a host that can count
+                // but not sample, for one) leaves nothing to move: that is
+                // a failure, and it says so.
+                crate::guest::clock::arm_timer(1 << 40).unwrap_or_else(|error| {
+                    panic!(
+                        "the clock bound (descriptor {clock}), but no timer could be armed on \
+                         it, so there is no kick to move: {error}"
+                    )
+                });
                 let kick = crate::trap::paused_kick_descriptor();
                 assert!(kick >= 0 && kick != clock, "kick {kick}, clock {clock}");
                 let kick_signal = i64::from(crate::trap::TIMER_KICK_SIGNAL);
