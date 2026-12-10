@@ -1012,8 +1012,10 @@ impl Tool for LifecycleTool {
                     TIMER_QUEUE_RESULT.store(queued, Ordering::Relaxed);
                 }
                 if TIMER_DELIVER_SIGALRM.swap(false, Ordering::Relaxed) {
-                    // Delivered as this getpid completes, with the kick
-                    // raised above still pending (the SIGALRM form).
+                    // Delivered as this getpid completes (the SIGALRM form):
+                    // in `timer-kick-sigalrm` with the kick raised above
+                    // still pending; in `timer-bridge`, which raises no
+                    // kick, with only the timer armed above.
                     let mut info = [0_u8; 128];
                     info[0..4].copy_from_slice(&libc::SIGALRM.to_ne_bytes());
                     info[8..12].copy_from_slice(&0x80_i32.to_ne_bytes());
@@ -2266,8 +2268,11 @@ static TIMER_EVENTS: AtomicU64 = AtomicU64::new(0);
 static TIMER_EVENT_CLOCK: AtomicU64 = AtomicU64::new(0);
 static TIMER_MASK_RESULT: AtomicI64 = AtomicI64::new(i64::MIN);
 static TIMER_EMPTY_SET: u64 = 0;
-/// With `TIMER_PENDING_KICK`, the same getpid callback also defers a SIGALRM
-/// to the guest's handler (`timer-kick-sigalrm`).
+/// The same getpid callback, after its `set_timer` call, also defers a
+/// SIGALRM to the guest's handler, delivered as the getpid completes:
+/// `timer-kick-sigalrm` sets this with `TIMER_PENDING_KICK`, so the kick that
+/// callback raised is still pending then, and `timer-bridge` sets it alone,
+/// with no kick raised.
 static TIMER_DELIVER_SIGALRM: AtomicBool = AtomicBool::new(false);
 /// The `timer-kick-sigalrm` handler's runs, and the stale kicks it saw.
 static KICK_SIGALRM_RUNS: AtomicU64 = AtomicU64::new(0);

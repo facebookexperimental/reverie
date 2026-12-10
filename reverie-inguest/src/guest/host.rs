@@ -6180,7 +6180,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                 .saturating_mul(600_000_000)
                 .saturating_add(u64::from(duration.subsec_nanos()) * 6 / 10),
         };
-        // An errno stays an errno for the Tool, as the refusal always was.
+        // An error that carries an errno (ENOSYS, EINVAL, a refused period
+        // change's errno) reaches the Tool as that errno; one that carries
+        // none reaches it with its message: the missing kick's refusal, which
+        // names the step that failed and its error, and the lost kick's, the
+        // lost clock's and the unavailable clock's errors (`clock::arm_timer`).
         self.runtime
             .arm_timer(rcbs)
             .map_err(|error| match error.raw_os_error() {
