@@ -404,6 +404,13 @@ pub const TIMER_KICK_IN_RUNTIME_STATUS: i32 = 114;
 /// Ends the process with [`TIMER_KICK_IN_RUNTIME_STATUS`] after writing
 /// `message`, which says where the kick landed.
 fn timer_kick_in_runtime(message: &[u8]) -> ! {
+    end_process(TIMER_KICK_IN_RUNTIME_STATUS, message)
+}
+
+/// Ends the process with `status` after writing `message`, which names why,
+/// to standard error through the trusted gate: safe in the kick's signal
+/// context.
+fn end_process(status: i32, message: &[u8]) -> ! {
     unsafe {
         raw_syscall6(
             libc::SYS_write,
@@ -416,7 +423,7 @@ fn timer_kick_in_runtime(message: &[u8]) -> ! {
                 0,
             ],
         );
-        crate::guest::support::exit_now(TIMER_KICK_IN_RUNTIME_STATUS)
+        crate::guest::support::exit_now(status)
     }
 }
 
@@ -427,6 +434,15 @@ const KICK_IN_RUNTIME: &[u8] =
 which holds it in every context; the process ends\n";
 const KICK_MALFORMED: &[u8] = b"reverie-inguest: the timer kick's handler was entered without \
 the kick's own frame; the process ends\n";
+// A due kick that cannot reach the timer callback ends the process with
+// status 126, as the runtime's other unusable signal frames do.
+const KICK_FRAME_INVALID: &[u8] = b"reverie-inguest: a due timer kick's signal frame did not \
+validate, so the timer callback cannot run; the process ends\n";
+const KICK_CONTINUATION_BUSY: &[u8] = b"reverie-inguest: a due timer kick found the \
+continuation not ready, or holding another pending event, so the timer callback cannot run; \
+the process ends\n";
+const KICK_FRAME_UNCAPTURED: &[u8] = b"reverie-inguest: a due timer kick's frame could not be \
+captured for the timer callback, and may be partly changed; the process ends\n";
 
 /// The handler of the paused clock's timer kick, entered through the
 /// paused-clock prefix (`reverie_inguest_paused_timer_kick`), so the clock
@@ -483,12 +499,13 @@ pub(crate) unsafe extern "C" fn timer_kick_handler(
     let Ok(mut frame) =
         (unsafe { crate::trap::frame::SignalFrame::from_timer_kick(context, info) })
     else {
-        unsafe { crate::guest::support::exit_now(126) }
+        end_process(126, KICK_FRAME_INVALID)
     };
     // SAFETY: the kick's own frame, which interrupted guest code.
     match unsafe { crate::guest::continuation::prepare_timer_signal(&mut frame) } {
         Ok(Some(entry)) => crate::guest::isa::NativeIsa::set_frame_resume(&mut frame, entry),
-        _ => unsafe { crate::guest::support::exit_now(126) },
+        Ok(None) => end_process(126, KICK_CONTINUATION_BUSY),
+        Err(_) => end_process(126, KICK_FRAME_UNCAPTURED),
     }
 }
 
