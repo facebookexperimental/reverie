@@ -59,6 +59,10 @@ thread_local! {
     /// thread has none whose overflow arrives as the kick.
     static TIMER_KICK: Cell<*mut reverie::InGuestRcbCounter> =
         const { Cell::new(ptr::null_mut()) };
+    /// Why the last [`bind_kick`] on this thread left it with no kick: the
+    /// step that failed and its error ([`KickFailure`]); `None` once a kick
+    /// is bound.
+    static TIMER_KICK_FAILURE: Cell<Option<KickFailure>> = const { Cell::new(None) };
 }
 
 /// The guest counter value at a saved accounting boundary.
@@ -195,24 +199,99 @@ pub(crate) unsafe fn pause_rcb_clock_for_installation() {
 /// the runtime's range and is recorded as the runtime's, as the clock is. It
 /// stays disabled until a timer is armed, when its descriptor becomes the
 /// boundaries' kick word (`crate::trap::PAUSED_KICK_FD`). Without it no timer
-/// can be armed (`EOPNOTSUPP`); a kick created but unable to deliver its
-/// overflow stays recorded and unbound, as an unusable clock does.
+/// can be armed: the step that failed is kept by name, with its error
+/// ([`TIMER_KICK_FAILURE`]), and [`arm_timer`]'s refusal reports both. A
+/// kick created but unable to deliver its overflow stays recorded and
+/// unbound, as an unusable clock does.
 fn bind_kick() {
     TIMER_KICK.set(ptr::null_mut());
+    match create_kick() {
+        Ok(kick) => {
+            TIMER_KICK_FAILURE.set(None);
+            TIMER_KICK.set(Box::into_raw(Box::new(kick)));
+        }
+        Err(failure) => TIMER_KICK_FAILURE.set(Some(failure)),
+    }
+}
+
+/// [`bind_kick`]'s steps, in order: create the kick, place its descriptor
+/// ([`place_runtime_counter`]), and make its overflow the timer kick
+/// ([`deliver_overflows_as_kick`]). The first that fails is returned by name.
+fn create_kick() -> Result<reverie::InGuestRcbCounter, KickFailure> {
     // SAFETY: created on this thread for this thread, with the runtime's gate.
-    let Ok(mut kick) = (unsafe {
+    let created = unsafe {
         reverie::InGuestRcbCounter::current_thread_disabled_sampling_with_syscall_gate(raw_syscall6)
-    }) else {
-        return;
     };
-    if place_runtime_counter(&mut kick).is_err() {
-        return;
+    let mut kick = match created {
+        Ok(kick) => kick,
+        Err(error) => return Err(KickFailure::errno("creating it", error.into_raw())),
+    };
+    if let Err(error) = place_runtime_counter(&mut kick) {
+        return Err(KickFailure::of("placing its descriptor", &error));
     }
-    if !deliver_overflows_as_kick(kick.descriptor()) {
+    if let Err(failure) = deliver_overflows_as_kick(kick.descriptor()) {
         std::mem::forget(kick);
-        return;
+        return Err(failure);
     }
-    TIMER_KICK.set(Box::into_raw(Box::new(kick)));
+    Ok(kick)
+}
+
+/// A step of [`bind_kick`] that failed: what it was, and its error, kept as
+/// its errno, or as its kind when it carries none (a placement that finds
+/// the record of runtime descriptors full, for example). Plain values only,
+/// so the thread-local that holds it needs no destructor.
+#[derive(Clone, Copy, Debug)]
+struct KickFailure {
+    step: &'static str,
+    errno: Option<i32>,
+    kind: io::ErrorKind,
+}
+
+impl KickFailure {
+    /// `step` failed with `error`.
+    fn of(step: &'static str, error: &io::Error) -> Self {
+        Self {
+            step,
+            errno: error.raw_os_error(),
+            kind: error.kind(),
+        }
+    }
+
+    /// `step` failed with the errno `errno`.
+    fn errno(step: &'static str, errno: i32) -> Self {
+        Self::of(step, &io::Error::from_raw_os_error(errno))
+    }
+
+    /// `step`, a raw syscall, returned `result`, a failure: Linux's
+    /// `-errno`, or any other value, which carries no errno.
+    fn raw(step: &'static str, result: i64) -> Self {
+        if result < 0 {
+            Self::errno(step, -result as i32)
+        } else {
+            Self::of(step, &io::Error::from(io::ErrorKind::Other))
+        }
+    }
+
+    /// The step's error, rebuilt from what was kept.
+    fn error(self) -> io::Error {
+        match self.errno {
+            Some(errno) => io::Error::from_raw_os_error(errno),
+            None => io::Error::from(self.kind),
+        }
+    }
+}
+
+/// [`arm_timer`]'s refusal when this thread has no timer kick: it names the
+/// step of [`bind_kick`] that failed, and that step's error.
+fn missing_kick() -> io::Error {
+    let cause = match TIMER_KICK_FAILURE.get() {
+        Some(failure) => format!("{} failed: {}", failure.step, failure.error()),
+        None => "none was created".to_owned(),
+    };
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("this thread has no RCB timer kick ({cause}), so no timer can be armed"),
+    )
 }
 
 /// Moves `counter`'s descriptor to the runtime's range where a number there
@@ -263,29 +342,41 @@ const POLL_ERR: libc::c_int = 4;
 
 /// Makes the counter on `fd` send its overflow to the calling thread as the
 /// timer kick (`crate::trap::TIMER_KICK_SIGNAL`), through the trusted gate:
-/// `F_SETOWN_EX` to this thread, `O_ASYNC`, `F_SETSIG`. Whether all three
-/// took effect; without them the clock still counts but no timer can be armed.
-fn deliver_overflows_as_kick(fd: libc::c_int) -> bool {
+/// `F_SETOWN_EX` to this thread, `O_ASYNC`, `F_SETSIG`, in that order. The
+/// first that fails (or the thread id's read, before them) is returned by
+/// name with its errno, and none after it runs; without all three the clock
+/// still counts but no timer can be armed.
+fn deliver_overflows_as_kick(fd: libc::c_int) -> Result<(), KickFailure> {
     #[repr(C)]
     struct FOwnerEx {
         kind: libc::c_int,
         pid: libc::pid_t,
     }
     let tid = unsafe { raw_syscall6(libc::SYS_gettid, [0; 6]) };
+    if tid <= 0 {
+        return Err(KickFailure::raw("gettid", tid));
+    }
     let owner = FOwnerEx {
         kind: F_OWNER_TID,
         pid: tid as libc::pid_t,
     };
-    let fcntl = |command: libc::c_int, argument: u64| unsafe {
-        raw_syscall6(
-            libc::SYS_fcntl,
-            [fd as u64, command as u64, argument, 0, 0, 0],
-        )
+    let fcntl = |step: &'static str, command: libc::c_int, argument: u64| {
+        let result = unsafe {
+            raw_syscall6(
+                libc::SYS_fcntl,
+                [fd as u64, command as u64, argument, 0, 0, 0],
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(KickFailure::raw(step, result))
+        }
     };
-    tid > 0
-        && fcntl(F_SETOWN_EX, (&raw const owner) as u64) == 0
-        && fcntl(libc::F_SETFL, libc::O_ASYNC as u64) == 0
-        && fcntl(F_SETSIG, crate::trap::TIMER_KICK_SIGNAL as u64) == 0
+    let signal = crate::trap::TIMER_KICK_SIGNAL as u64;
+    fcntl("F_SETOWN_EX", F_SETOWN_EX, (&raw const owner) as u64)?;
+    fcntl("F_SETFL O_ASYNC", libc::F_SETFL, libc::O_ASYNC as u64)?;
+    fcntl("F_SETSIG", F_SETSIG, signal)
 }
 
 /// Gives the paused kick on `fd` the overflow period `period`
@@ -321,8 +412,9 @@ fn set_overflow_period(fd: libc::c_int, period: u64) -> io::Result<()> {
 /// is paused, and its descriptor becomes the boundaries' kick word, so it
 /// counts from the next return to guest code exactly the branches the clock
 /// counts. Arming again replaces the timer, and the next Tool callback of any
-/// kind cancels it. `EINVAL` for 0; `ENOSYS` without the paused clock;
-/// `EOPNOTSUPP` when no kick can deliver its overflow; the lost kick's error
+/// kind cancels it. `EINVAL` for 0; `ENOSYS` without the paused clock; an
+/// `Unsupported` error naming the step that failed, and its error, when this
+/// thread has no kick ([`missing_kick`]); the lost kick's error
 /// ([`lost_kick`]) once Linux could not schedule it; the clock's own error
 /// when it is unavailable or lost.
 pub fn arm_timer(rcbs: u64) -> io::Result<()> {
@@ -340,7 +432,7 @@ pub fn arm_timer(rcbs: u64) -> io::Result<()> {
     }
     let kick = TIMER_KICK.get();
     if kick.is_null() {
-        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        return Err(missing_kick());
     }
     // SAFETY: this thread's own bound kick, borrowed only here.
     let kick = unsafe { &*kick }.descriptor();
