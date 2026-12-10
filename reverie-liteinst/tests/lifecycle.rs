@@ -2283,6 +2283,11 @@ async fn paused_clock_timer_fires_inside_a_spin_without_syscalls() {
 /// resumes, is judged stale (the timer is armed far ahead). A kick that
 /// reached runtime code would end the process
 /// (`TIMER_KICK_IN_RUNTIME_STATUS`).
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_kick_raised_in_a_callback_is_judged_stale_after_it() {
     let (output, _) = run_clock_mode("timer-pending-kick", false).await;
@@ -2312,6 +2317,11 @@ async fn a_kick_raised_in_a_callback_is_judged_stale_after_it() {
 /// sees no kick judged yet) and is then judged stale. Without that hold the
 /// kernel delivers the kick on top of the trampoline's entry, and the kick
 /// handler ends the process (`TIMER_KICK_IN_RUNTIME_STATUS`).
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_sigalrm_trampoline_holds_a_pending_kick_until_the_handler_returns() {
     let (output, _) = run_clock_mode_with(
@@ -2349,6 +2359,11 @@ async fn a_sigalrm_trampoline_holds_a_pending_kick_until_the_handler_returns() {
 /// trapped; the runtime's actions held it while the call was handled, and the
 /// callback had cancelled the timer). A kick delivered on top of the runtime's
 /// entry would end the process (`TIMER_KICK_IN_RUNTIME_STATUS`).
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn timer_kicks_at_a_trapped_syscall_are_judged_once_each() {
     let (output, _) = run_clock_mode("timer-at-syscall", false).await;
@@ -2383,6 +2398,11 @@ async fn timer_kicks_at_a_trapped_syscall_are_judged_once_each() {
 /// handler's own getpid had cancelled the timer by then, so every kick is
 /// judged stale, exactly one per timer (stale 20, due 0). A bridge that left
 /// the kick paused would keep the clock trivially exact and judge no kick.
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn paused_clock_stays_exact_across_a_long_handler_with_a_short_timer_armed() {
     let (output, batches) = run_clock_mode_with(
@@ -2435,6 +2455,11 @@ async fn paused_clock_stays_exact_across_a_long_handler_with_a_short_timer_armed
 /// whether or not it is large enough to make a kick early. Every kick is also
 /// due, none stale, and each callback finds the guest at least 6 branches
 /// further than the last.
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_timer_armed_again_at_every_callback_sees_guest_progress_each_time() {
     let (output, _) = run_clock_mode("timer-rearm", false).await;
@@ -2478,6 +2503,11 @@ async fn a_timer_armed_again_at_every_callback_sees_guest_progress_each_time() {
 /// pause around the guest's handler, and the trampoline's return, and in
 /// every one the kick counts exactly the clock's branches: none of the
 /// trampoline's or the bridge's.
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn the_kick_counts_what_the_clock_counts_across_a_sigalrm_handler() {
     let (output, _) = run_clock_mode_with(
@@ -2524,6 +2554,11 @@ async fn the_kick_counts_what_the_clock_counts_across_a_sigalrm_handler() {
 /// guest gets its number and the next timer, armed on the kick at its new
 /// number, still fires. (A kick closed and forgotten there would leave the
 /// next arm on the guest's descriptor.)
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_guest_dup2_onto_the_kick_moves_it_and_the_next_timer_fires() {
     let (output, _) = run_clock_mode("timer-dup", false).await;
@@ -2552,6 +2587,11 @@ async fn a_guest_dup2_onto_the_kick_moves_it_and_the_next_timer_fires() {
 /// signals `POLL_ERR`. The runtime names the loss, delivers the armed timer
 /// once, and refuses the next arm by name, instead of judging the kick stale
 /// at every return with no guest progress. The clock itself still counts.
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_kick_the_pmu_cannot_schedule_is_lost_by_name() {
     let (output, _) = run_clock_mode("timer-pmu-occupied", false).await;
@@ -2587,6 +2627,11 @@ async fn a_kick_the_pmu_cannot_schedule_is_lost_by_name() {
 /// is accepted and its timer fires. A handler that took every `POLL_ERR`
 /// signal for the kick's error would mark the kick lost, run the timer
 /// callback at once (due), and refuse every later arm.
+///
+/// Compiled only without fixed-syscall-gates, as
+/// `paused_clock_timer_fires_inside_a_spin_without_syscalls` is: a
+/// fixed-gate runtime delivers no timer and creates no kick.
+#[cfg(not(feature = "fixed-syscall-gates"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_queued_poll_err_sigstkflt_is_judged_stale_and_the_kick_is_not_lost() {
     let (output, _) = run_clock_mode("timer-queued-poll-err", false).await;
