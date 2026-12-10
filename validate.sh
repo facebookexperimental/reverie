@@ -1074,15 +1074,14 @@ run_test_check "Test regular workspace cases" cargo test --workspace --features 
 export -n REVERIE_LITEINST_PRELOAD REVERIE_LITEINST_TEST_RUNTIME_MANIFEST \
     REVERIE_LITEINST_ALLOCATOR_GUEST REVERIE_LITEINST_ALLOCATOR_GUEST_MANIFEST
 run_test_check "Documentation tests" cargo test --workspace --doc --features "$STABLE_FEATURES"
-# Every build above enables fixed-syscall-gates, which compiles out the
-# reverie-liteinst lifecycle tests marked not(feature = "fixed-syscall-gates").
-# The default-feature lane runs them, counted, in its own target directory
-# (scripts/lifecycle-default-lane.rs; the DAG node
-# test.liteinst_lifecycle_default runs the same lane). The lane wraps the
-# counted runner itself, so it takes the counts path.
-local lifecycle_default_counts="$VALIDATION_TEST_COUNTS_DIR/${#ledger_gate_names[@]}.json"
-run_check_impl "Tests: LiteInst lifecycle, default features" "$lifecycle_default_counts" \
-    "$ROOT_DIR/scripts/lifecycle-default-lane.rs" run "$lifecycle_default_counts"
+# Every build above enables fixed-syscall-gates, which compiles out
+# reverie-liteinst's paused guest clock. This gate tests the default build: the
+# whole lifecycle test binary with reverie-liteinst's default features, in its
+# own target directory, with the fixture paths no longer exported
+# (scripts/lifecycle-default-lane.rs says why; its check pins this line). The
+# DAG node test.liteinst_lifecycle_default runs the same command and also
+# refuses an ignored test, which the counts here do not record.
+run_test_check "Tests: LiteInst lifecycle, default features" cargo test --locked -p reverie-liteinst --test lifecycle --target-dir "${CARGO_TARGET_DIR:-target}/lifecycle-default"
 # Every backend this host has, against the ledger for its environment; a
 # backend whose inputs are missing is refused by name, and a host with no
 # ledger fails by name (NO LEDGER) before the build
