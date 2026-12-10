@@ -66,8 +66,10 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 /// Limits. The data's equality says which filter's TRAP won, not that the
 /// other filters' decisions are kept: at a call the run's filter traps, its
 /// TRAP outranks every ERRNO, USER_NOTIF, TRACE and LOG of every other filter,
-/// newer or older, and an older filter loses every action at that call, not
-/// only TRAP. A call the runtime forwards meets those filters again at the
+/// newer or older, and an older filter's TRAP loses the tie to it. Only
+/// KILL_THREAD and KILL_PROCESS rank above TRAP: either, from any filter,
+/// newer or older, still wins at that call and ends the thread or the process
+/// there. A call the runtime forwards meets the other filters again at the
 /// gate, where a rule keyed on the instruction pointer sees the gate's
 /// address. The data is 16 bits, so a filter that traps with this same value
 /// cannot be told from the run's own. A filter older than the run's never

@@ -129,6 +129,22 @@ pub(crate) fn set_filter_install_answer(answer: FilterInstallAnswer) -> Result<(
     Ok(())
 }
 
+/// Takes what the Tool set for the next exec of this process (`set_handoff`,
+/// `set_filter_install_answer`): the handoff, empty when none is set, and the
+/// answer, `FilterInstallAnswer::Undeclared` when none is set. Every exec
+/// attempt takes them once, so they are that attempt's alone: `forward` takes
+/// them before anything that can fail and carries them into the new image,
+/// and an exec that does not enter the route takes them where it fails or
+/// where another route takes it (host.rs). A failed exec thus drops them,
+/// and a later exec carries no handoff and an undeclared answer unless the
+/// Tool sets them again. A take, never a store: what another thread sets
+/// after the take stays for the next exec.
+pub(crate) fn take_exec_state() -> (Vec<u8>, FilterInstallAnswer) {
+    let handoff = HANDOFF.lock().take().unwrap_or_default();
+    let answer = FILTER_INSTALL_ANSWER.lock().take().unwrap_or_default();
+    (handoff, answer)
+}
+
 /// The answer page (page 1 of a version 4 bootstrap) for `answer`, in the
 /// format `bootstrap::answer_page_format_error` checks and the exec window
 /// reads: all zero for an undeclared answer; for a declared one, the mode
@@ -167,6 +183,33 @@ pub(crate) fn mark_copying_vfork_child() {
     COPYING_VFORK_CHILD.store(true, Ordering::Release);
 }
 
+/// In a fork child, forgets what the Tool set for the next exec of its parent
+/// (`set_handoff`, `set_filter_install_answer`). That exec is the parent's,
+/// which keeps them; the child's own next exec carries no handoff and an
+/// undeclared answer unless the Tool sets them again there. Called in every
+/// fork child the Tool host finishes, a copying vfork's included
+/// (`ToolHost::reinit_after_fork`).
+///
+/// # Safety
+///
+/// `SpinMutex::force_unlock`'s contract: a fork child, before it creates any
+/// thread, on the forking thread, which holds neither lock.
+pub(crate) unsafe fn forget_exec_state_in_fork_child() {
+    // SAFETY: the caller's contract.
+    unsafe {
+        HANDOFF.force_unlock();
+        FILTER_INSTALL_ANSWER.force_unlock();
+    }
+    // A thread that does not exist here may have held either lock mid-store
+    // at the fork instant. `set_handoff`'s store drops the old bytes under the
+    // lock, so the copied handoff may be torn or already freed: it is moved
+    // out and forgotten, never dropped, as the Tool host forgets its copied
+    // birth-stack map. The answer is plain data without a destructor, so a
+    // store over whatever was copied is sound.
+    core::mem::forget(HANDOFF.lock().take());
+    *FILTER_INSTALL_ANSWER.lock() = None;
+}
+
 /// Why an exec through the route did not run.
 pub(crate) enum ExecRouteFailure {
     /// Linux failed the exec (or a call before it) with this errno, which the
@@ -183,6 +226,9 @@ pub(crate) enum ExecRouteFailure {
 /// Inside the runtime's `SIGSYS` handler, on the calling guest thread, after
 /// every admission check of the exec; `args` are the guest's own.
 pub(crate) unsafe fn forward(number: i64, args: [u64; 6], guest_mask: u64) -> ExecRouteFailure {
+    // This attempt's handoff and answer, taken before anything below can
+    // fail: every return drops them (`take_exec_state`).
+    let (handoff, answer) = take_exec_state();
     let Some((exec_socket, runtime)) = ROUTE.get() else {
         return ExecRouteFailure::Refused("the exec route is not armed in this process");
     };
@@ -229,9 +275,8 @@ pub(crate) unsafe fn forward(number: i64, args: [u64; 6], guest_mask: u64) -> Ex
         guest_filter: super::guest_filter_admitted(),
         tool_output_fd: tool_output,
         selectors: Vec::new(),
-        handoff: HANDOFF.lock().take().unwrap_or_default(),
-        // Taken per exec, as the handoff is: a failed exec drops it.
-        answer_page: answer_page(&FILTER_INSTALL_ANSWER.lock().take().unwrap_or_default()),
+        handoff,
+        answer_page: answer_page(&answer),
     };
     let bootstrap = match crate::bootstrap::create_successor_bootstrap(
         coordinator,
@@ -607,6 +652,20 @@ fn test_successor_bootstrap(
     };
     crate::bootstrap::create_successor_bootstrap(coordinator, None, None, &[], &record, gate_page)
 }
+
+// Tests of what the Tool sets for the next exec (`set_handoff`,
+// `set_filter_install_answer`) across an exec that fails and across a fork.
+// They carry their own copy of the successor fixture below, whose helpers are
+// private to `successor_install_tests`.
+#[cfg(all(
+    test,
+    feature = "coordinator-rpc",
+    feature = "rcb-clock",
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64"
+))]
+#[path = "failed_exec_tests.rs"]
+mod failed_exec_tests;
 
 /// A successor image's installation under the lineage filter it inherited
 /// (attach-around-exec). Each test re-executes this test binary as a child

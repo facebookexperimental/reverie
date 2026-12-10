@@ -718,6 +718,12 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
     ///   are force-released only so the maps can be *leak-replaced*
     ///   (`ThreadStates::reset_to`, the RPC fork reset, and below)
     ///   without ever traversing or dropping the copied contents.
+    /// - The exec route's pending handoff and filter-install answer
+    ///   are the Tool's for the parent's next exec, not this child's:
+    ///   `exec_route::forget_exec_state_in_fork_child` force-releases
+    ///   their locks, forgets the copied handoff as `birth_stacks` is
+    ///   forgotten (a copy made mid-store may be torn or freed), and
+    ///   stores over the answer, plain data without a destructor.
     /// - The Tool-heap locks are not here at all: the forwarding path
     ///   holds them across the physical fork
     ///   (`alloc::quiesce_for_fork`), so the child inherits a
@@ -737,6 +743,7 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
             self.prepared_exec.force_unlock();
             self.states.force_unlock_slots();
             self.rpc.reinit_after_fork();
+            exec_route::forget_exec_state_in_fork_child();
         }
         // Leak-replace the birth-stack registry: the copied map is
         // forgotten without traversal (a sibling's admission insert
@@ -2011,6 +2018,11 @@ where
                 self.admit_threads,
                 ForwardRights::Guest(guest_pkru),
             ) {
+                if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+                    // A refused exec is a failed exec: it drops what the Tool
+                    // set for the next exec (`exec_route::take_exec_state`).
+                    drop(exec_route::take_exec_state());
+                }
                 guest.event.result = -i64::from(error.into_raw());
                 return;
             } else if let Some(result) = super::restorer::mapping_change_result(number, args) {
@@ -5829,6 +5841,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         if super::native_exec::is_exec(number) {
             let site = self.native_exec_site();
             if let Some(exec) = self.exec.as_mut() {
+                // This exec is the next one, and this route carries neither
+                // the handoff nor the answer the Tool set for it: dropped
+                // here, so that a failure leaves neither to a later exec
+                // (`exec_route::take_exec_state`).
+                drop(exec_route::take_exec_state());
                 let result = exec.inject(
                     (number, raw_args),
                     self.event,
@@ -6189,6 +6206,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             self.admit_threads,
             ForwardRights::Runtime,
         ) {
+            if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+                // As at the unsubscribed guard: a refused exec drops what the
+                // Tool set for the next exec (`exec_route::take_exec_state`).
+                drop(exec_route::take_exec_state());
+            }
             self.tail.set_result(-i64::from(error.into_raw()));
         } else if let Some(result) = super::restorer::mapping_change_result(number, args) {
             self.tail.set_result(result);
