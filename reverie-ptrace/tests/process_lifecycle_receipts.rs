@@ -9,8 +9,10 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
@@ -18,12 +20,20 @@ use reverie::Backend;
 use reverie::BackendCapabilities;
 use reverie::Errno;
 use reverie::Error;
+use reverie::GlobalTool;
 use reverie::Guest;
 use reverie::PostExecMappingReceipt;
 use reverie::ProcessLifecycleEvidence;
 use reverie::ProcessLifecycleSnapshot;
 use reverie::Tool;
+use reverie::reserved_input::*;
+use reverie::syscalls::Addr;
+use reverie::syscalls::AddrMut;
+use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Syscall;
+use reverie::syscalls::SyscallArgs;
+use reverie::syscalls::SyscallInfo;
+use reverie::syscalls::Sysno;
 use reverie_ptrace::PtraceBackend;
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -32,6 +42,8 @@ static REFUSE_CHILD_IMAGE: AtomicBool = AtomicBool::new(false);
 // 1 cancels before native creation; 2 kills the newborn; 3 kills its
 // vfork-suspended parent. Every kill targets an owned task from a real receipt.
 static CANCEL_AT: AtomicU8 = AtomicU8::new(0);
+static STAGE_CLONE3: AtomicBool = AtomicBool::new(false);
+static STAGED_ROOT: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Clone, Debug)]
 enum Event {
@@ -55,21 +67,92 @@ fn observe<T>(evidence: ProcessLifecycleEvidence<T>) -> Result<T, Errno> {
     }
 }
 
+#[derive(Debug, Default)]
+struct LifecycleInputs {
+    child_may_run: tokio::sync::Notify,
+    child_finished: tokio::sync::Notify,
+}
+
+#[reverie::global_tool]
+impl GlobalTool for LifecycleInputs {
+    type Config = ();
+    type Request = u8;
+    type Response = ();
+
+    async fn receive_rpc(&self, _: reverie::Pid, event: u8) {
+        match event {
+            1 => self.child_may_run.notified().await,
+            2 => {
+                self.child_may_run.notify_one();
+                self.child_finished.notified().await;
+            }
+            3 => self.child_finished.notify_one(),
+            _ => panic!("unknown standalone serialization event"),
+        }
+    }
+
+    fn admit_reserved_input_initial_state(
+        &self,
+        _: &InputNativeFacts,
+    ) -> Result<InputAdmission, Error> {
+        // This standalone fixture has one staged issuer, before its sole fork,
+        // no shared mappings and no external writer. This is test admission,
+        // not the production Tool's environment qualification.
+        Ok(InputAdmission::Qualified)
+    }
+
+    fn on_reserved_input_setup(&self, receipt: InputSetupReceipt) -> Result<(), Error> {
+        assert!(
+            matches!(receipt.outcome, InputSetupOutcome::Qualified(_)),
+            "{receipt:?}"
+        );
+        Ok(())
+    }
+}
+
+struct StagedClone3;
+impl Drop for StagedClone3 {
+    fn drop(&mut self) {
+        STAGE_CLONE3.store(false, Ordering::Relaxed);
+        STAGED_ROOT.store(0, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Observer;
 
 #[reverie::tool]
 impl Tool for Observer {
-    type GlobalState = ();
-    type ThreadState = ();
+    type GlobalState = LifecycleInputs;
+    type ThreadState = bool;
+
+    fn enforces_serialized_execution(_: &()) -> bool {
+        // In this mode the child parks before any receipt read. The parent
+        // parks at wait4 before releasing it, and resumes only after child exit.
+        STAGE_CLONE3.load(Ordering::Relaxed)
+    }
+
+    fn reserved_input_requirement(_: &()) -> Option<ReservedInputRequirement> {
+        STAGE_CLONE3
+            .load(Ordering::Relaxed)
+            .then(ReservedInputRequirement::sealed_page)
+    }
 
     fn observes_process_lifecycle(_: &()) -> bool {
         true
     }
 
     async fn handle_thread_start<T: Guest<Self>>(&self, guest: &mut T) -> Result<(), Error> {
+        if STAGE_CLONE3.load(Ordering::Relaxed) {
+            let tid = guest.tid().as_raw();
+            let root = STAGED_ROOT.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
+            if root.is_err_and(|root| root != tid) {
+                guest.send_rpc(1).await;
+            }
+        }
         let value = observe(guest.process_lifecycle_snapshot())?;
         let birth = value.birth.clone();
+        *guest.thread_state_mut() = birth.is_some();
         EVENTS.lock().unwrap().push(Event::Start(value));
         if let Some(birth) = birth {
             let target = match CANCEL_AT.load(Ordering::Relaxed) {
@@ -89,6 +172,19 @@ impl Tool for Observer {
                     anyhow::anyhow!("provider-control-owned-lifecycle-cancelled:{mode}").into(),
                 );
             }
+        }
+        Ok(())
+    }
+
+    async fn on_exit_thread<G: reverie::GlobalRPC<Self::GlobalState>>(
+        &self,
+        _: reverie::Tid,
+        global: &G,
+        child: bool,
+        _: reverie::ExitStatus,
+    ) -> Result<(), Error> {
+        if child && STAGE_CLONE3.load(Ordering::Relaxed) {
+            global.send_rpc(3).await;
         }
         Ok(())
     }
@@ -141,7 +237,73 @@ impl Tool for Observer {
                 anyhow::anyhow!("provider-control-cancelled-before-native-creation").into(),
             );
         }
-        let result = guest.inject(call).await?;
+        if STAGE_CLONE3.load(Ordering::Relaxed) {
+            if matches!(call, Syscall::Seccomp(_)) || matches!(call, Syscall::Prctl(_)) {
+                return Err(Errno::EPERM.into());
+            }
+            if matches!(call, Syscall::Wait4(_)) && !*guest.thread_state() {
+                guest.send_rpc(2).await;
+            }
+        }
+        let result = if matches!(call, Syscall::Clone3(_)) && STAGE_CLONE3.load(Ordering::Relaxed) {
+            let (_, args) = call.into_parts();
+            assert_eq!(args.arg1, 88, "the real fixture supplies clone_args v2");
+            let address = Addr::<u8>::from_raw(args.arg0).unwrap();
+            let mut bytes = vec![0; args.arg1];
+            guest.memory().read_exact(address, &mut bytes)?;
+            assert_eq!(
+                u64::from_ne_bytes(bytes[32..40].try_into().unwrap()),
+                libc::SIGCHLD as u64
+            );
+            let control = guest.reserved_input_control().unwrap();
+            let owner = guest.reserved_input_task().unwrap();
+            let layout = control.layout(owner).unwrap();
+            control.grant(owner, InputGrantKind::Ordinary).unwrap();
+            let scope = control.begin_operation(owner, 1).unwrap();
+            let image = ReservedInputImage::new(
+                layout,
+                &[InputWrite {
+                    offset: 0,
+                    bytes: &bytes,
+                }],
+            )
+            .unwrap();
+            let submitted = Syscall::from_raw(
+                Sysno::clone3,
+                SyscallArgs::new(layout.base as usize, args.arg1, 0, 0, 0, 0),
+            );
+            let description = PhysicalInjectionDescription {
+                number: Sysno::clone3 as u64,
+                args: [layout.base, args.arg1 as u64, 0, 0, 0, 0],
+                input: InputCallInput::Immutable {
+                    address: layout.base,
+                    bytes: Arc::from(bytes),
+                },
+                expected_sharing: InputExpectedSharing {
+                    memory: Some(false),
+                    files: Some(false),
+                    may_create: true,
+                    thread_group: Some(false),
+                },
+                transient: vec![],
+                prospective: vec![],
+                unknown_lifecycle: None,
+            };
+            let receipt = control.prepare_injection(&scope, description).unwrap();
+            // Change the original guest buffer after capturing the exact image.
+            // The kernel and receipt must both use the sealed SIGCHLD copy.
+            guest.memory().write_exact(
+                AddrMut::<u8>::from_raw(args.arg0 + 32).unwrap(),
+                &(libc::SIGUSR1 as u64).to_ne_bytes(),
+            )?;
+            let result = guest
+                .inject_staged_input(submitted, &scope, image, receipt)
+                .await;
+            control.finish_operation(scope).unwrap();
+            result.map_err(anyhow::Error::new)??
+        } else {
+            guest.inject(call).await?
+        };
         if creation {
             let completion = observe(guest.process_lifecycle_snapshot())?;
             EVENTS
@@ -185,8 +347,7 @@ fn run(mode: &str, dynamic: bool) -> Vec<Event> {
     EVENTS.lock().unwrap().clear();
     let result = reverie_ptrace::testing::test_cmd::<Observer>(&fixture(dynamic), &[mode]);
     let events = std::mem::take(&mut *EVENTS.lock().unwrap());
-    let (output, ()) =
-        result.unwrap_or_else(|error| panic!("provider failed: {error}; {events:?}"));
+    let (output, _) = result.unwrap_or_else(|error| panic!("provider failed: {error}; {events:?}"));
     assert!(output.status.success(), "{output:?}; {events:?}");
     assert_eq!(output.stdout, b"process creation ok\n");
     let unavailable: Vec<_> = events
@@ -436,6 +597,8 @@ fn killed_suspended_parent_does_not_authorize_the_newborn_to_run() {
 #[test]
 fn native_clone3_receipt_reads_the_actual_kernel_argument_structure() {
     let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    STAGE_CLONE3.store(true, Ordering::Relaxed);
+    let _staged = StagedClone3;
     let events = run("3", false);
     check_creation(&events, false, true);
     let birth = events
@@ -454,5 +617,20 @@ fn native_clone3_receipt_reads_the_actual_kernel_argument_structure() {
         birth.flags,
         libc::SIGCHLD as u64,
         "flags and exit_signal must come from native clone_args"
+    );
+}
+
+#[test]
+fn unstaged_clone3_does_not_claim_an_immutable_birth() {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    EVENTS.lock().unwrap().clear();
+    let _result = reverie_ptrace::testing::test_cmd::<Observer>(&fixture(false), &["3"]);
+    let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Unavailable(why)
+            if why == "native-process-clone3-immutable-input-unavailable")),
+        "unstaged clone3 must refuse an unproved post-kernel argument receipt: {events:?}"
     );
 }

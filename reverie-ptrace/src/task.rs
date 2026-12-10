@@ -11533,7 +11533,11 @@ impl<L: Tool + 'static> TracedTask<L> {
             &mut self.process_lifecycle,
             &mut child_task.process_lifecycle,
         ) {
-            creator.creation(newborn, &parent);
+            creator.creation(
+                newborn,
+                &parent,
+                input.and_then(|context| context.input.as_ref()),
+            );
         }
         // A process a `clone3` made: its `clone_args` flags, read from guest
         // memory after the kernel read them (`shares_signal_actions`), could

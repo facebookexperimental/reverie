@@ -81,7 +81,12 @@ impl ProcessLifecycle {
         }
     }
 
-    pub(super) fn creation(&mut self, child: &mut Self, parent: &Stopped) {
+    pub(super) fn creation(
+        &mut self,
+        child: &mut Self,
+        parent: &Stopped,
+        input: Option<&NativeInputCall>,
+    ) {
         let captured = (|| -> Result<NativeProcessCreation, String> {
             let regs = parent
                 .getregs()
@@ -90,19 +95,34 @@ impl ProcessLifecycle {
             let flags = match Sysno::new(syscall as usize) {
                 Some(Sysno::clone) => regs.args().0,
                 Some(Sysno::clone3) => {
-                    // Actual clone_args at the creation event. This also
-                    // covers a Tool's chosen-ID rewrite, without trusting a
-                    // caller's description of its original syscall.
-                    let (address, size, _, _, _, _) = regs.args();
+                    // A post-kernel guest-memory read is not the kernel's
+                    // argument copy. Only this exact native attempt's verified
+                    // private input image can supply a creation receipt. Raw
+                    // clone3 is still executed normally, but has no such receipt.
+                    let actual = regs.args();
+                    let (address, size, _, _, _, _) = actual;
                     if size < 64 {
                         return Err("native-process-clone3-size".into());
                     }
-                    let memory = File::open(format!("/proc/{}/mem", parent.pid()))
-                        .map_err(|e| format!("native-process-clone3-memory: {e}"))?;
+                    let input = input.ok_or("native-process-clone3-immutable-input-unavailable")?;
+                    let control = input.control();
+                    let description = control
+                        .backend_description(input.id())
+                        .ok_or("native-process-clone3-immutable-input-unavailable")?;
+                    if description.number != syscall as u64
+                        || description.args
+                            != [actual.0, actual.1, actual.2, actual.3, actual.4, actual.5]
+                    {
+                        return Err("native-process-clone3-input-mismatch".into());
+                    }
+                    let image = control
+                        .injection_observation(input.id())
+                        .and_then(|observation| observation.verified_image)
+                        .ok_or("native-process-clone3-immutable-input-unavailable")?;
                     let mut args = [0u8; 40];
-                    memory
-                        .read_exact_at(&mut args, address)
-                        .map_err(|e| format!("native-process-clone3-arguments: {e}"))?;
+                    if !image.read(address, &mut args) {
+                        return Err("native-process-clone3-input-outside-image".into());
+                    }
                     let flags = u64::from_ne_bytes(args[0..8].try_into().unwrap());
                     let signal = u64::from_ne_bytes(args[32..40].try_into().unwrap());
                     if flags & 0xff != 0 || signal > 0xff {
