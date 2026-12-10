@@ -36,6 +36,7 @@ pub mod error;
 pub mod error_ext;
 pub mod failure;
 pub mod host_limits;
+pub mod host_signal;
 pub mod layout;
 pub mod memory;
 pub mod provider_memory;

@@ -632,8 +632,11 @@ fn query_kick_disposition() -> std::result::Result<usize, i32> {
 /// documentation).
 ///
 /// The first call in a process installs a handler that does nothing, with
-/// `SA_RESTART`, and refuses with `EBUSY` if the signal already has a handler
-/// or is ignored: it has another owner. The handler is never restored. Every
+/// `SA_RESTART`. It takes the signal over from the default action or from an
+/// ignore, which an exec carries across without an owner (with one audit
+/// line), and refuses with `EBUSY` if the signal already has a handler: that
+/// has another owner (`reverie_kvm_core::host_signal`). The handler is never
+/// restored. Every
 /// call checks that the installed handler is still in place, so a replacement
 /// is refused at the next timer this process opens. The vCPU thread blocks
 /// the signal, so a kick that arrives while it runs host code stays pending
@@ -643,9 +646,10 @@ fn query_kick_disposition() -> std::result::Result<usize, i32> {
 pub(crate) fn reserve_kick_signal() -> Result<KernelSigset> {
     static INSTALL: OnceLock<std::result::Result<usize, i32>> = OnceLock::new();
     let installed = *INSTALL.get_or_init(|| {
-        if query_kick_disposition()? != libc::SIG_DFL {
-            return Err(libc::EBUSY);
-        }
+        reverie_kvm_core::host_signal::host_signal_reservable(
+            "SIGSTKFLT",
+            query_kick_disposition()?,
+        )?;
         count_syscall();
         // SAFETY: the action storage is initialized and outlives the call;
         // the handler performs no allocation or locking.
@@ -1997,12 +2001,20 @@ mod tests {
                     KICKS_TAKEN.with(|kicks| kicks.load(std::sync::atomic::Ordering::Relaxed));
                 assert_eq!(after, before + 1);
             }
-            "foreign" | "ignored" => {
-                let handler = if case == "ignored" {
-                    libc::SIG_IGN
-                } else {
-                    foreign_handler as *const () as usize
-                };
+            "ignored" => {
+                // An ignore names no owner (`reverie_kvm_core::host_signal`):
+                // the reservation takes the signal over, writes the audit line
+                // once and installs its own handler.
+                set_disposition(libc::SIG_IGN);
+                let before = reverie_kvm_core::host_signal::takeovers();
+                reserve_kick_signal().unwrap();
+                assert_eq!(reverie_kvm_core::host_signal::takeovers(), before + 1);
+                let installed = query_kick_disposition().unwrap();
+                assert_ne!(installed, libc::SIG_IGN);
+                assert_ne!(installed, libc::SIG_DFL);
+            }
+            "foreign" => {
+                let handler = foreign_handler as *const () as usize;
                 set_disposition(handler);
                 let error = reserve_kick_signal().unwrap_err();
                 assert!(

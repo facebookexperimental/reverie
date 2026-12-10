@@ -1276,6 +1276,7 @@ rust_library(
         "fbsource//third-party/rust:kvm-ioctls",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:thiserror",
+        "fbsource//third-party/rust:tracing",
     ],
 )
 
@@ -1468,6 +1469,7 @@ rust_library(
         "fbsource//third-party/rust:kvm-ioctls",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:thiserror",
+        "fbsource//third-party/rust:tracing",
     ],
 )
 
@@ -1638,6 +1640,7 @@ rust_library(
         "fbsource//third-party/rust:kvm-ioctls",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:thiserror",
+        "fbsource//third-party/rust:tracing",
     ],
 )
 

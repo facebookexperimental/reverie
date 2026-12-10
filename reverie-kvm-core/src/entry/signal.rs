@@ -129,9 +129,9 @@ fn install_handler() -> Result<()> {
                     .raw_os_error()
                     .unwrap_or(libc::EIO));
             }
-            if old.sa_sigaction != libc::SIG_DFL {
-                return Err(libc::EBUSY);
-            }
+            // Free or ignored is taken, a handler is refused: the one rule
+            // for a host signal the backend reserves (`crate::host_signal`).
+            crate::host_signal::host_signal_reservable("64", old.sa_sigaction)?;
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = interrupt as *const () as usize;
             // A kick that lands outside KVM_RUN must not fail an unrelated
@@ -540,12 +540,32 @@ mod tests {
             }
             return;
         };
-        if matches!(case.as_str(), "ignored" | "foreign") {
-            let handler = if case == "ignored" {
-                libc::SIG_IGN
-            } else {
-                foreign_handler as *const () as usize
-            };
+        if case == "ignored" {
+            // An ignore names no owner (`crate::host_signal`): the first entry
+            // takes the signal over, writes the audit line once and installs
+            // the backend's handler.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_IGN;
+                libc::sigemptyset(&mut action.sa_mask);
+                assert_eq!(libc::sigaction(SIGNAL, &action, std::ptr::null_mut()), 0);
+            }
+            let before = crate::host_signal::takeovers();
+            Control::arm(participant_key(), None)
+                .unwrap()
+                .finish(0)
+                .unwrap();
+            assert_eq!(crate::host_signal::takeovers(), before + 1);
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(SIGNAL, std::ptr::null(), &mut action), 0);
+                assert_ne!(action.sa_sigaction, libc::SIG_IGN);
+                assert_ne!(action.sa_sigaction, libc::SIG_DFL);
+            }
+            return;
+        }
+        if case == "foreign" {
+            let handler = foreign_handler as *const () as usize;
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = handler;
