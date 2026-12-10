@@ -975,6 +975,42 @@ impl Tool for LifecycleTool {
                         Ordering::Relaxed,
                     );
                 }
+                if TIMER_QUEUE_POLL_ERR.swap(false, Ordering::Relaxed)
+                    && TIMER_ARM_OUTCOME.load(Ordering::Relaxed) == TIMER_ACCEPTED
+                {
+                    // A SIGSTKFLT queued on this thread from Tool code while
+                    // the timer is armed, with the fields perf's own signal
+                    // carries for a kick it put in its error state: `si_code`
+                    // POLL_ERR, `si_band` POLLERR, `si_fd` the kick's number.
+                    // Linux lets a thread queue any `si_code` to itself
+                    // (kernel/signal.c `do_rt_tgsigqueueinfo` refuses one of 0
+                    // or more only for another thread). Held while the
+                    // callback runs, as the kick above is.
+                    let signal = reverie_inguest::trap::TIMER_KICK_SIGNAL;
+                    let band = i64::from(libc::POLLERR);
+                    let kick = reverie_inguest::trap::paused_kick_descriptor();
+                    let mut info = [0_u8; 128];
+                    info[0..4].copy_from_slice(&signal.to_ne_bytes());
+                    info[8..12].copy_from_slice(&TIMER_POLL_ERR.to_ne_bytes());
+                    info[16..24].copy_from_slice(&band.to_ne_bytes());
+                    info[24..28].copy_from_slice(&kick.to_ne_bytes());
+                    let pid = guest.pid().as_raw();
+                    let tid = guest.tid().as_raw();
+                    let queued = unsafe {
+                        reverie_inguest::trap::raw_syscall6(
+                            libc::SYS_rt_tgsigqueueinfo,
+                            [
+                                pid as u64,
+                                tid as u64,
+                                signal as u64,
+                                info.as_ptr() as u64,
+                                0,
+                                0,
+                            ],
+                        )
+                    };
+                    TIMER_QUEUE_RESULT.store(queued, Ordering::Relaxed);
+                }
                 if TIMER_DELIVER_SIGALRM.swap(false, Ordering::Relaxed) {
                     // Delivered as this getpid completes, with the kick
                     // raised above still pending (the SIGALRM form).
@@ -2801,6 +2837,53 @@ fn timer_pmu_occupied(filled: Option<usize>) {
 /// Whether a getpid's timer arm failed with the lost kick's own error.
 static TIMER_ARM_LOST_KICK: AtomicBool = AtomicBool::new(false);
 
+/// `timer-queued-poll-err`: the next getpid callback that arms a timer, once
+/// the arm is accepted, also queues a SIGSTKFLT on its own thread with
+/// `si_code` [`TIMER_POLL_ERR`], and records `rt_tgsigqueueinfo`'s result
+/// (`i64::MIN`: not queued).
+static TIMER_QUEUE_POLL_ERR: AtomicBool = AtomicBool::new(false);
+static TIMER_QUEUE_RESULT: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// `POLL_ERR`, the `si_code` of perf's signal for a pinned event it put in
+/// its error state (include/uapi/asm-generic/siginfo.h).
+const TIMER_POLL_ERR: libc::c_int = 4;
+
+/// `timer-queued-poll-err`: a getpid callback arms a timer far ahead and
+/// queues a SIGSTKFLT on this thread itself, from Tool code, with the fields
+/// perf's own signal carries for a kick in Linux's error state (held: the
+/// callback is runtime code); the getpid is answered first, and the signal,
+/// delivered as the guest resumes, must be judged as an ordinary kick, stale:
+/// the kick still counts, and only a kick in that error state makes a
+/// `POLL_ERR` signal its loss. A second getpid then arms a timer for
+/// 1,000,000 branches, which must fire in the 5,000,000 branches that follow.
+/// Prints `queued-poll-err armed=<label> queued=<result> answered=<result>
+/// events=<n> due=<n> stale=<n> kick-lost=<0|1> rearm=<label>
+/// rearm-events=<n> at=<clock> target=<t>`.
+fn timer_queued_poll_err() {
+    TIMER_QUEUE_POLL_ERR.store(true, Ordering::Relaxed);
+    TIMER_ARM_RCBS.store(1 << 40, Ordering::Relaxed);
+    let answered = unsafe { reverie_liteinst_lifecycle_getpid() };
+    let armed = TIMER_ARM_OUTCOME.load(Ordering::Relaxed);
+    let events = TIMER_EVENTS.load(Ordering::Relaxed);
+    let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
+    let kick_lost = reverie_inguest::trap::paused_kick_lost();
+    TIMER_ARM_RCBS.store(1_000_000, Ordering::Relaxed);
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    unsafe { reverie_liteinst_lifecycle_timer_spin(5_000_000) };
+    unsafe { reverie_liteinst_lifecycle_getpid() };
+    println!(
+        "queued-poll-err armed={} queued={} answered={answered} events={events} due={due} \
+         stale={stale} kick-lost={} rearm={} rearm-events={} at={} target={}",
+        timer_label(armed),
+        TIMER_QUEUE_RESULT.load(Ordering::Relaxed),
+        u8::from(kick_lost),
+        timer_label(TIMER_ARM_OUTCOME.load(Ordering::Relaxed)),
+        TIMER_EVENTS.load(Ordering::Relaxed) - events,
+        TIMER_EVENT_CLOCK.load(Ordering::Relaxed),
+        TIMER_TARGET_SEEN.load(Ordering::Relaxed),
+    );
+}
+
 fn restart_wait4() {
     let waited = unsafe { libc::waitpid(-1, core::ptr::null_mut(), libc::WNOHANG) };
     assert_eq!(waited, 4242, "wait4 callback was not restarted");
@@ -4469,6 +4552,7 @@ pub fn main() {
         Some("timer-rearm") => timer_rearm(),
         Some("timer-bridge") => timer_bridge(),
         Some("timer-dup") => timer_dup(),
+        Some("timer-queued-poll-err") => timer_queued_poll_err(),
         Some("clock-sigalrm-timer") => clock_sigalrm_timer(),
         Some("clock-exact") => clock_exact(),
         Some("clock-exact-fork") => clock_exact_fork(),

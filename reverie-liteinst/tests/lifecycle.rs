@@ -2570,6 +2570,58 @@ async fn a_kick_the_pmu_cannot_schedule_is_lost_by_name() {
     println!("{fields:?}");
 }
 
+/// A SIGSTKFLT the Tool queues on its own thread (`rt_tgsigqueueinfo`, which
+/// Linux allows to oneself for an `si_code` of 0 or more) while a timer is
+/// armed far ahead, with the fields perf's own signal carries for a kick in
+/// Linux's error state: `si_code` 4 (`POLL_ERR`), `si_band` POLLERR, `si_fd`
+/// the kick's number. The kick itself still counts (its read returns its
+/// count, not the error state's end of file), so the handler judges the
+/// signal as an ordinary kick, stale; the kick is not lost, and the next arm
+/// is accepted and its timer fires. A handler that took every `POLL_ERR`
+/// signal for the kick's error would mark the kick lost, run the timer
+/// callback at once (due), and refuse every later arm.
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_poll_err_sigstkflt_is_judged_stale_and_the_kick_is_not_lost() {
+    let (output, _) = run_clock_mode("timer-queued-poll-err", false).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let fields = line_fields(&output, "queued-poll-err ");
+    let number = |name: &str| fields[name].parse::<u64>().unwrap();
+    assert_eq!(fields["armed"], "accepted", "{fields:?}");
+    assert_eq!(
+        fields["queued"], "0",
+        "the Tool's rt_tgsigqueueinfo queues the signal: {fields:?}"
+    );
+    assert_eq!(
+        fields["answered"], "4321",
+        "the getpid is answered: {fields:?}"
+    );
+    assert_eq!(
+        fields["stale"], "1",
+        "the queued signal is judged as an ordinary kick, stale: {fields:?}"
+    );
+    assert_eq!(fields["due"], "0", "{fields:?}");
+    assert_eq!(fields["events"], "0", "{fields:?}");
+    assert_eq!(
+        fields["kick-lost"], "0",
+        "a POLL_ERR signal does not lose a kick that still counts: {fields:?}"
+    );
+    assert_eq!(
+        fields["rearm"], "accepted",
+        "the next arm is accepted: {fields:?}"
+    );
+    assert_eq!(
+        number("rearm-events"),
+        1,
+        "the next arm's timer fires once: {fields:?}"
+    );
+    assert!(
+        number("at") >= number("target"),
+        "the next timer's callback runs at or past its target: {fields:?}"
+    );
+    println!("{fields:?}");
+}
+
 /// The CPU time, in seconds, a clock-mode guest may use before Linux kills
 /// it: the bound the guest sets on itself, from [`GUEST_CPU_SECONDS_ENV`]
 /// (the guest's `bound_own_cpu_time`). Far more than the clock modes need
