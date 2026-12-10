@@ -1001,12 +1001,15 @@ fn delivery_lost(message: &[u8]) -> ! {
 // r9 is nonzero (OSPKE). A handler may deny writes to key 0, this very stack
 // included, with WRPKRU and return: Linux's restorer writes no memory before
 // rt_sigreturn restores the frame's PKRU, so the runtime must not either.
-// The pops only read.
+// The pops only read. Its symbol is global, though hidden, like every
+// assembly symbol that Rust names: the Rust that names it may be compiled
+// into another codegen unit, which cannot reach a local symbol of this one.
 core::arch::global_asm!(
     r#"
     .text
     .p2align 4
     .type reverie_inguest_sigalrm_call_handler, @function
+    .global reverie_inguest_sigalrm_call_handler
     .hidden reverie_inguest_sigalrm_call_handler
 reverie_inguest_sigalrm_call_handler:
     push rbx
@@ -1051,12 +1054,15 @@ reverie_inguest_sigalrm_call_handler:
 // it (`clock::relocate_rcb_counter`), and the old number is then the guest's.
 // The label after its last instruction marks its end, so the timer kick's
 // handler can tell an instruction of this call from the guest's
-// (`paused_sigalrm_call`).
+// (`paused_sigalrm_call`). Both symbols are global, though hidden, for the
+// reason above: an optimized build may compile `paused_sigalrm_call` into
+// the codegen unit of its caller in trap.rs.
 core::arch::global_asm!(
     r#"
     .text
     .p2align 4
     .type reverie_inguest_sigalrm_call_handler_paused, @function
+    .global reverie_inguest_sigalrm_call_handler_paused
     .hidden reverie_inguest_sigalrm_call_handler_paused
 reverie_inguest_sigalrm_call_handler_paused:
     push rbx
