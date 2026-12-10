@@ -1049,6 +1049,9 @@ reverie_inguest_sigalrm_call_handler:
 // runtime data like those: a `dup2`, `dup3` or `F_DUPFD` the handler makes
 // onto the counter's or the kick's number moves that event and its word with
 // it (`clock::relocate_rcb_counter`), and the old number is then the guest's.
+// The label after its last instruction marks its end, so the timer kick's
+// handler can tell an instruction of this call from the guest's
+// (`paused_sigalrm_call`).
 core::arch::global_asm!(
     r#"
     .text
@@ -1120,6 +1123,9 @@ reverie_inguest_sigalrm_call_handler_paused:
     pop r12
     pop rbx
     ret
+    .global reverie_inguest_sigalrm_call_handler_paused_end
+    .hidden reverie_inguest_sigalrm_call_handler_paused_end
+reverie_inguest_sigalrm_call_handler_paused_end:
     .size reverie_inguest_sigalrm_call_handler_paused, .-reverie_inguest_sigalrm_call_handler_paused
 "#,
     fd = sym crate::trap::PAUSED_CLOCK_FD,
@@ -1167,6 +1173,25 @@ unsafe extern "C" {
 #[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
 pub(crate) fn is_paused_trampoline_entry(ip: u64) -> bool {
     ip == reverie_inguest_paused_sigalrm_trampoline as *const () as u64
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
+unsafe extern "C" {
+    /// The address after the last instruction of
+    /// `reverie_inguest_sigalrm_call_handler_paused`: a label, never called.
+    fn reverie_inguest_sigalrm_call_handler_paused_end();
+}
+
+/// The instructions of the paused clock's call around the guest's SIGALRM
+/// handler (`reverie_inguest_sigalrm_call_handler_paused`), from its first
+/// to the address after its last: runtime code inside the trampoline's
+/// activation, before and after the guest's handler, which runs elsewhere
+/// (`crate::trap::is_paused_runtime_asm`).
+#[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
+pub(crate) fn paused_sigalrm_call() -> core::ops::Range<u64> {
+    let start = reverie_inguest_sigalrm_call_handler_paused as *const () as u64;
+    let end = reverie_inguest_sigalrm_call_handler_paused_end as *const () as u64;
+    start..end
 }
 
 /// The current PKRU; only with OSPKE.

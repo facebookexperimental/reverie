@@ -555,6 +555,9 @@ entry, whose action did not hold it; the process ends\n";
 const KICK_IN_RUNTIME: &[u8] =
     b"reverie-inguest: a timer kick interrupted the runtime's own code, \
 which holds it in every context; the process ends\n";
+const KICK_IN_RUNTIME_ASM: &[u8] = b"reverie-inguest: a timer kick interrupted the runtime's \
+assembly around guest code (the call around a guest SIGALRM handler, the restorer, or their \
+syscall gate), where the runtime holds it; the process ends\n";
 const KICK_MALFORMED: &[u8] = b"reverie-inguest: the timer kick's handler was entered without \
 the kick's own frame; the process ends\n";
 // A due kick that cannot reach the timer callback ends the process with
@@ -646,10 +649,21 @@ fn kick_in_error_state() -> bool {
 /// rather than guest code, as the message that ends the process; `None` for
 /// guest code. Runtime code is the first instruction of a runtime signal
 /// entry, where the kernel puts a kick it delivers on top of a runtime signal
-/// whose action does not hold it (`crate::trap::is_paused_runtime_entry`),
-/// and anything while this thread is inside the SIGSYS handler, a Tool
-/// callback or a captured call's continuation. The runtime may be linked into
-/// the guest's own image, so an address range cannot tell the two apart.
+/// whose action does not hold it (`crate::trap::is_paused_runtime_entry`);
+/// any instruction of the runtime's assembly around guest code, which runs
+/// with none of the flags below set: the call around a guest SIGALRM handler,
+/// the restorer, and the gate through which they pause and resume the
+/// counters (`crate::trap::is_paused_runtime_asm`); and anything while this
+/// thread is inside the SIGSYS handler, a Tool callback or a captured call's
+/// continuation. The runtime may be linked into the guest's own image, so a
+/// range of its whole image cannot tell the two apart; only those named
+/// assembly symbols can be told apart by address. The SIGALRM trampoline's
+/// Rust body runs with no flag set and is not recognized by either test:
+/// there only the trampoline's action holds the kick. A nested SIGALRM
+/// handler's return gives the guest its mask without the kick, so inside an
+/// outer activation the kick is no longer held after it; a kick that then
+/// lands in the outer call's assembly or the gate ends the process here, by
+/// name, rather than being judged as guest code.
 ///
 /// # Safety
 /// `context` must be this invocation's kernel `ucontext_t`.
@@ -668,6 +682,9 @@ unsafe fn interrupted_runtime(context: *mut libc::c_void) -> Option<&'static [u8
         };
         if crate::trap::is_paused_runtime_entry(ip) {
             return Some(KICK_AT_RUNTIME_ENTRY);
+        }
+        if crate::trap::is_paused_runtime_asm(ip) {
+            return Some(KICK_IN_RUNTIME_ASM);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]

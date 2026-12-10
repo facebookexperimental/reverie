@@ -2224,6 +2224,38 @@ pub(crate) fn is_paused_runtime_entry(ip: u64) -> bool {
         || crate::guest::sigalrm::is_paused_trampoline_entry(ip)
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
+unsafe extern "C" {
+    fn reverie_inguest_paused_gate();
+}
+
+/// Whether `ip` is an instruction of the runtime's assembly that can run
+/// around guest code while none of the flags the timer kick's handler reads
+/// is set (the SIGSYS handler's, a Tool callback's, a captured call's
+/// continuation's): the paused clock's call around a guest SIGALRM handler
+/// (`guest::sigalrm::paused_sigalrm_call`), the restorer, from its first
+/// instruction to the address after its `rt_sigreturn`
+/// ([`signal::signal_restorer`], [`signal::signal_restorer_return_ip`]), and
+/// the gate through which both pause and resume the counters
+/// (`reverie_inguest_paused_gate`, then the trusted gate's `syscall` and the
+/// jump after it, [`trusted_gate`]). Guest code never runs these
+/// instructions, so this tells them apart exactly, even where the runtime is
+/// linked into the guest's own image. A kick lands here only when a hold
+/// broke: the call runs inside the SIGALRM trampoline's action, the restorer
+/// inside its handler's, and the gate runs only the runtime's own syscalls,
+/// from contexts that hold the kick. For the timer kick's handler
+/// (`guest::clock`).
+#[cfg(all(target_arch = "x86_64", feature = "rcb-clock"))]
+pub(crate) fn is_paused_runtime_asm(ip: u64) -> bool {
+    let gate = trusted_gate();
+    let restorer = signal::signal_restorer()..=signal::signal_restorer_return_ip();
+    ip == reverie_inguest_paused_gate as *const () as u64
+        || ip == gate.syscall_ip
+        || ip == gate.return_ip
+        || restorer.contains(&ip)
+        || crate::guest::sigalrm::paused_sigalrm_call().contains(&ip)
+}
+
 /// The `SIGSEGV` entry for instruction faults: the paused-clock prefix
 /// before `default` while the paused clock is selected, else `default`
 /// (always [`crate::guest::instruction::instruction_sigsegv_handler`]).
@@ -2754,6 +2786,45 @@ mod tests {
                 discard_pending_signals(other);
                 assert_eq!(pending(), 0);
             }
+        });
+    }
+
+    /// The runtime's assembly around guest code, which the timer kick's
+    /// handler must take for runtime code although no flag marks it
+    /// (`is_paused_runtime_asm`), checked by address under the paused clock:
+    /// the gate's three instructions, the restorer's first instruction and
+    /// its `rt_sigreturn`'s return address, and the first and last
+    /// instructions of the call around a guest SIGALRM handler (its last is
+    /// the one-byte `ret` before its end label); but not a function of this
+    /// test's own, which stands for guest code. In a forked child, since the
+    /// choice of clock, and with it of restorer, is process-wide.
+    #[test]
+    #[cfg(all(
+        feature = "coordinator-rpc",
+        feature = "rcb-clock",
+        not(feature = "fixed-syscall-gates")
+    ))]
+    fn the_runtime_asm_around_guest_code_is_known_by_address() {
+        crate::guest::protect::tests::in_child(|| {
+            // SAFETY: a fresh forked child, before any runtime signal action
+            // or syscall filter exists.
+            unsafe { select_paused_clock() };
+            let gate = trusted_gate();
+            let call = crate::guest::sigalrm::paused_sigalrm_call();
+            assert!(call.start < call.end, "{call:x?}");
+            for ip in [
+                reverie_inguest_paused_gate as *const () as u64,
+                gate.syscall_ip,
+                gate.return_ip,
+                signal::signal_restorer(),
+                signal::signal_restorer_return_ip(),
+                call.start,
+                call.end - 1,
+            ] {
+                assert!(is_paused_runtime_asm(ip), "{ip:#x}");
+            }
+            let guest = the_runtime_asm_around_guest_code_is_known_by_address as *const () as u64;
+            assert!(!is_paused_runtime_asm(guest), "{guest:#x}");
         });
     }
 
