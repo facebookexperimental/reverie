@@ -36019,6 +36019,94 @@ const FIXED_NAKED_STABLE_ORDINARY_INCOMING: &[FixedScalarHelperIncoming] = &[
         &[("fixed_native_owner_gettid", 12, false)],
     ),
 ];
+// The stable ordinary composition after the native_owner_gettid codegen
+// change: identical roles and premises to FIXED_NAKED_STABLE_ORDINARY_COHORT,
+// with the tail-jump gettid body (template 108) in place of the 25-byte call
+// form (template 79), and the scalar-syscall incoming edge at that jump's
+// offset (11) instead of the call's (12), as in the pinned gettid-tail twins.
+// The call-form composition stays for the builds that still produce that
+// body; the witness index keeps the two disjoint, so each image matches
+// exactly one composition.
+const FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_COHORT: &[(&str, usize)] = &[
+    ("fixed_region_publication_get_opaque", 102),
+    ("fixed_region_publication_set_opaque", 103),
+    ("fixed_tool_heap_metadata", 95),
+    ("fixed_arena_backing", 94),
+    ("fixed_tool_require_owned", 59),
+    ("fixed_tool_alloc", 60),
+    ("fixed_tool_dealloc", 61),
+    ("fixed_tool_realloc", 62),
+    ("fixed_native_from_native", 78),
+    ("fixed_constructor_prepare", 96),
+    ("fixed_generic_prepare", 97),
+    ("fixed_arena_setup", 82),
+    ("fixed_native_owner_gettid", 108),
+];
+const FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_INCOMING: &[FixedScalarHelperIncoming] = &[
+    (
+        "fixed_region_publication_get_opaque",
+        &[
+            ("fixed_tool_heap_metadata", 34, false),
+            ("fixed_arena_backing", 34, false),
+            ("fixed_native_from_native", 176, false),
+            ("fixed_constructor_prepare", 244, false),
+            ("fixed_generic_prepare", 244, false),
+        ],
+    ),
+    (
+        "fixed_region_publication_set_opaque",
+        &[
+            ("fixed_constructor_prepare", 194, false),
+            ("fixed_generic_prepare", 194, false),
+        ],
+    ),
+    (
+        "fixed_tool_heap_metadata",
+        &[
+            ("fixed_tool_require_owned", 4, false),
+            ("fixed_tool_alloc", 13, false),
+            ("fixed_tool_dealloc", 4, false),
+            ("fixed_tool_realloc", 26, false),
+        ],
+    ),
+    (
+        "fixed_native_from_native",
+        &[
+            ("fixed_constructor_prepare", 71, false),
+            ("fixed_generic_prepare", 71, false),
+        ],
+    ),
+    (
+        "fixed_arena_setup",
+        &[("fixed_native_from_native", 257, false)],
+    ),
+    (
+        "fixed_native_owner_gettid",
+        &[("fixed_native_from_native", 116, false)],
+    ),
+    (
+        "fixed_arena_mprotect",
+        &[
+            ("fixed_arena_setup", 95, false),
+            ("fixed_arena_setup", 119, false),
+        ],
+    ),
+    (
+        "fixed_setup_bitmap_range",
+        &[
+            ("fixed_arena_setup", 16, false),
+            ("fixed_arena_setup", 44, false),
+            ("fixed_arena_setup", 72, false),
+            ("fixed_arena_setup", 184, false),
+            ("fixed_arena_setup", 207, false),
+            ("fixed_arena_setup", 230, false),
+        ],
+    ),
+    (
+        "fixed_scalar_syscall",
+        &[("fixed_native_owner_gettid", 11, false)],
+    ),
+];
 // The stable standalone composition reuses main's backing/metadata
 // templates (94/95, shared with the stable ordinary cohort) and the
 // pinned standalone tuple for every other role except the two 252-byte
@@ -36314,6 +36402,17 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
         cohort: FIXED_NAKED_BUCK_ORDINARY_COHORT,
         incoming: FIXED_NAKED_BUCK_ORDINARY_INCOMING,
         setup_bitmap_template: Some(144),
+    },
+    // The stable ordinary gettid-tail twin: the ordinary-transport Detcore
+    // image with the tail-jump gettid body, bitmap 105. Appended so that no
+    // existing entry is renumbered. Its native-syscall form has not been
+    // observed, so it has no row.
+    FixedNakedComposition {
+        image_kind: FixedImageKind::Detcore,
+        native_syscalls: false,
+        cohort: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_COHORT,
+        incoming: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_INCOMING,
+        setup_bitmap_template: Some(105),
     },
 ];
 // Exclusive end of the source-owned appended template identities
@@ -78102,6 +78201,108 @@ mod tests {
             sha256(FIXED_ARENA_BYTES_13),
             "29a3f26bd4ebab85dc09740018e391f2514e7b5b75bc8cbd46fac6764d3a4666"
         );
+    }
+
+    // An ordinary Detcore image whose native_owner_gettid is emitted as a
+    // tail jump (template 108, 16 bytes) where the stable ordinary cohort
+    // records the call-and-return body (template 79, 25 bytes): every other
+    // role, the ordinary transport (26), the mprotect bridge (83) and the
+    // setup bitmap (105) are the stable ordinary cohort's. This is the
+    // complete witness map measured from such an image. Exactly one row,
+    // the stable ordinary gettid-tail twin, must select it, with and without
+    // an image-kind filter; its scalar-syscall incoming edge is the tail
+    // jump at offset 11 rather than the call at offset 12.
+    #[test]
+    fn naked_composition_selects_the_measured_stable_ordinary_gettid_tail() {
+        let measured: &[(&str, usize)] = &[
+            ("_RNvNtCs_15reverie_inguest4trap12raw_syscall6", 13),
+            ("__rust_alloc", 19),
+            ("__rust_alloc_zeroed", 0),
+            ("__rust_dealloc", 16),
+            ("__rust_realloc", 8),
+            ("fixed_arena_backing", 94),
+            ("fixed_arena_mprotect", 83),
+            ("fixed_arena_setup", 82),
+            ("fixed_constructor_prepare", 96),
+            ("fixed_copy_bytes", 10),
+            ("fixed_generic_prepare", 97),
+            ("fixed_heap_allocate", 98),
+            ("fixed_heap_deallocate", 14),
+            ("fixed_native_from_native", 78),
+            ("fixed_native_owner_gettid", 108),
+            ("fixed_patch_alloc", 116),
+            ("fixed_patch_alloc_zeroed", 1),
+            ("fixed_patch_dealloc", 101),
+            ("fixed_patch_realloc", 100),
+            ("fixed_refuse_foreign", 12),
+            ("fixed_region_publication_get_opaque", 102),
+            ("fixed_region_publication_set_opaque", 103),
+            ("fixed_scalar_syscall", 26),
+            ("fixed_setup_bitmap_range", 105),
+            ("fixed_tool_alloc", 60),
+            ("fixed_tool_dealloc", 61),
+            ("fixed_tool_heap_metadata", 95),
+            ("fixed_tool_realloc", 62),
+            ("fixed_tool_require_owned", 59),
+            ("fixed_zero_bytes", 2),
+        ];
+        let witnesses: BTreeMap<String, AuthenticatedDetcoreOperation> = measured
+            .iter()
+            .map(|&(role, index)| {
+                (
+                    role.to_owned(),
+                    AuthenticatedDetcoreOperation {
+                        role: role.to_owned(),
+                        address: 0x1000,
+                        kind: AuthenticatedDetcoreOperationKind::ValidateTemplate(index),
+                        edges: Vec::new(),
+                        scalar_storage: None,
+                    },
+                )
+            })
+            .collect();
+        for filter in [Some(FixedImageKind::Detcore), None] {
+            let selected = fixed_naked_composition(&witnesses, filter)
+                .unwrap_or_else(|e| panic!("measured gettid-tail map ({filter:?}): {e}"));
+            assert!(
+                selected.image_kind == FixedImageKind::Detcore
+                    && !selected.native_syscalls
+                    && selected.setup_bitmap_template == Some(105),
+                "the measured map must select the ordinary Detcore row with bitmap 105"
+            );
+            assert!(
+                selected
+                    .cohort
+                    .contains(&("fixed_native_owner_gettid", 108))
+            );
+            assert!(
+                selected
+                    .incoming
+                    .iter()
+                    .any(|&(role, calls)| role == "fixed_scalar_syscall"
+                        && calls == [("fixed_native_owner_gettid", 11, false)])
+            );
+            let mut cohort_roles: Vec<&str> =
+                selected.cohort.iter().map(|&(role, _)| role).collect();
+            let mut stable_roles: Vec<&str> = FIXED_NAKED_STABLE_ORDINARY_COHORT
+                .iter()
+                .map(|&(role, _)| role)
+                .collect();
+            cohort_roles.sort_unstable();
+            stable_roles.sort_unstable();
+            assert_eq!(cohort_roles, stable_roles);
+            for &(role, index) in FIXED_NAKED_STABLE_ORDINARY_COHORT {
+                let want = if role == "fixed_native_owner_gettid" {
+                    108
+                } else {
+                    index
+                };
+                assert!(
+                    selected.cohort.contains(&(role, want)),
+                    "{role} must stay {want}"
+                );
+            }
+        }
     }
 
     // Every composition row's own witness set selects exactly that row.
