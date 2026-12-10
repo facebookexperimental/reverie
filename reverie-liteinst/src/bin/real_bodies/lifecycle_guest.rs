@@ -2704,11 +2704,19 @@ fn timer_bridge() {
         std::io::Error::last_os_error()
     );
     KICK_WINDOWS_ON.store(true, Ordering::Relaxed);
-    for _ in 0..TIMER_BRIDGE_WINDOWS {
+    for window in 0..TIMER_BRIDGE_WINDOWS {
         TIMER_DELIVER_SIGALRM.store(true, Ordering::Relaxed);
         TIMER_ARM_RCBS.store(TIMER_REARM_RCBS, Ordering::Relaxed);
         unsafe { reverie_liteinst_lifecycle_getpid() };
-        unsafe { reverie_liteinst_lifecycle_timer_spin(1_000) };
+        // Spin until this window's own timer event arrives: the kick's signal
+        // is asynchronous, so it can come after the next getpid has begun, and
+        // that stop cancels the timer. Bounded, so a kick that never comes
+        // fails the test by name, at its events assertion.
+        let mut steps = 0_u32;
+        while TIMER_EVENTS.load(Ordering::Relaxed) <= window && steps < 100_000 {
+            unsafe { reverie_liteinst_lifecycle_timer_spin(1_000) };
+            steps += 1;
+        }
     }
     unsafe { reverie_liteinst_lifecycle_getpid() };
     let (due, stale) = reverie_inguest::guest::clock::timer_kick_counts();
