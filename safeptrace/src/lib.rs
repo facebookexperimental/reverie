@@ -27,6 +27,8 @@
 //! remains available; exact thread SIGSTOP requires a native thread pidfd.
 #[cfg(feature = "memory")]
 mod memory;
+#[cfg(all(target_arch = "x86_64", feature = "memory"))]
+mod native_user_read;
 #[cfg(feature = "notifier")]
 mod notifier;
 mod regs;

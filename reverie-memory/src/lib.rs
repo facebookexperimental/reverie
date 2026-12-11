@@ -51,8 +51,45 @@ impl RemoteIoVec {
     }
 }
 
+/// A native user-data read is either a proved access fault or unproved.
+/// Observer errors must never be presented to the guest as native faults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum NativeUserReadError {
+    Fault,
+    Unproven(&'static str),
+}
+
+impl std::fmt::Display for NativeUserReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fault => f.write_str("native-user-read-fault"),
+            Self::Unproven(reason) => write!(f, "native-user-read-unproven: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for NativeUserReadError {}
+
 /// Trait for accessing potentially remote memory.
 pub trait MemoryAccess {
+    /// Copy one page-contained range under the stopped target's native data-read
+    /// permissions, including protection keys. The caller keeps the target and
+    /// its address space stable throughout this synchronous call. A provider
+    /// must distinguish a proved native fault from an observer failure; the
+    /// latter is Unproven even if an observation syscall returned EFAULT.
+    ///
+    /// This is a raw memory facility, not a pathname or syscall policy. It does
+    /// not resume the target or mutate its memory or registers. Providers that
+    /// cannot establish access refuse, including the default implementation.
+    fn read_native_user_page(
+        &self,
+        _address: usize,
+        _output: &mut [u8],
+    ) -> Result<(), NativeUserReadError> {
+        Err(NativeUserReadError::Unproven("provider-unsupported"))
+    }
+
     /// Reads bytes from the address space. Returns the number of bytes read.
     ///
     /// Note that there is no guarantee that all of the requested buffers will be

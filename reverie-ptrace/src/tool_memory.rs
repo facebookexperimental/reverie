@@ -115,6 +115,14 @@ fn refuse_private_page_write(address: usize, length: usize) -> Result<(), Errno>
 }
 
 impl MemoryAccess for ToolMemory {
+    fn read_native_user_page(
+        &self,
+        address: usize,
+        output: &mut [u8],
+    ) -> Result<(), reverie::syscalls::NativeUserReadError> {
+        self.0.read_native_user_page(address, output)
+    }
+
     fn read_vectored(
         &self,
         read_from: &[io::IoSlice],

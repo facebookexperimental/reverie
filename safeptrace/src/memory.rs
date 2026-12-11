@@ -64,6 +64,15 @@ impl Stopped {
 }
 
 impl MemoryAccess for Stopped {
+    #[cfg(target_arch = "x86_64")]
+    fn read_native_user_page(
+        &self,
+        address: usize,
+        output: &mut [u8],
+    ) -> Result<(), reverie_memory::NativeUserReadError> {
+        self.native_user_read(address, output)
+    }
+
     fn write_native_user_vectored(
         &mut self,
         expected_tid: i32,
@@ -612,6 +621,78 @@ mod test {
             memory.write_with_user_access(AddrMut::from_raw(usize::MAX).unwrap(), &[]),
             Ok(0)
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn native_user_read_matches_real_copy_for_write_none_exec_and_protection_keys() {
+        // These are actual stopped children, with Linux access() as the oracle.
+        // The pkey cases call the kernel directly, never consult guest CPUID.
+        for mode in 0..5 {
+            let (mapping, total) = map_pages(2);
+            unsafe { std::ptr::copy_nonoverlapping(b"/proc\0".as_ptr(), mapping, 6) };
+            let passed = fork_helper(
+                mapping as usize,
+                move |child, address| {
+                    let memory = Stopped::new_unchecked(child);
+                    let mut native = [0u8; 8];
+                    let oracle_read =
+                        memory.read_exact(Addr::from_raw(address + 4096).unwrap(), &mut native);
+                    let mut legacy = [0; 6];
+                    let legacy_result = memory
+                        .read_exact_with_user_access(Addr::from_raw(address).unwrap(), &mut legacy);
+                    let mut observed = [0; 6];
+                    let result = memory.read_native_user_page(address, &mut observed);
+                    let expected_fault = matches!(mode, 1 | 2 | 3);
+                    let oracle_ok = oracle_read.is_ok()
+                        && i64::from_ne_bytes(native) == if expected_fault { -14 } else { 0 };
+                    let native_ok = if expected_fault {
+                        result == Err(reverie_memory::NativeUserReadError::Fault)
+                    } else {
+                        result.is_ok() && observed == *b"/proc\0"
+                    };
+                    // The inverse bug: foreign GUP succeeds on a VM_READ page
+                    // even though the child's allocated key denies access.
+                    let inverse = mode != 3 || (legacy_result.is_ok() && legacy == *b"/proc\0");
+                    oracle_ok && native_ok && inverse
+                },
+                move |address| unsafe {
+                    let pointer = *address as *mut libc::c_void;
+                    let protection = match mode {
+                        0 => libc::PROT_WRITE,
+                        1 => libc::PROT_NONE,
+                        2 => libc::PROT_EXEC,
+                        _ => libc::PROT_READ | libc::PROT_WRITE,
+                    };
+                    if mode >= 3 {
+                        let key =
+                            libc::syscall(libc::SYS_pkey_alloc, 0, if mode == 3 { 1 } else { 0 });
+                        assert!(
+                            key > 0,
+                            "native pkey allocation must succeed on this qualification host"
+                        );
+                        assert_eq!(
+                            libc::syscall(libc::SYS_pkey_mprotect, pointer, 4096, protection, key),
+                            0
+                        );
+                    } else {
+                        assert_eq!(libc::mprotect(pointer, 4096, protection), 0);
+                    }
+                    let answer = libc::syscall(libc::SYS_access, pointer, libc::F_OK);
+                    let answer = if answer == -1 {
+                        -i64::from(*libc::__errno_location())
+                    } else {
+                        answer as i64
+                    };
+                    std::ptr::write((*address + 4096) as *mut i64, answer);
+                },
+            );
+            unmap_pages(mapping, total);
+            assert!(
+                passed,
+                "native-user-read must match actual access permissions: mode={mode}"
+            );
+        }
     }
 
     #[test]

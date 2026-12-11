@@ -100,6 +100,29 @@ impl Layout {
 }
 
 impl XState {
+    /// Decode a complete NT_X86_XSTATE just read from this Linux kernel.
+    ///
+    /// Linux has one boot-time xstate_offsets[] (__ro_after_init), sets the
+    /// same fpu_user_cfg.max_features XCR0 on each CPU, and emits this regset
+    /// in standard UABI format. See Linux v7.1 xstate.c:91,205-227,262-293,
+    /// 1140,1198-1202,1268-1273 and regset.c:130-139. Thus the ABI layout is
+    /// cached once; neither tracer affinity nor the target's PKRU is cached.
+    /// This private entry is only for getxstate's complete native capture,
+    /// never a serialized, fabricated, remote-host or compacted image.
+    #[cfg(feature = "memory")]
+    pub(crate) fn native_linux_pkru(&self) -> Result<u32, XStatePkruError> {
+        static LAYOUT: std::sync::OnceLock<Result<Layout, XStatePkruError>> =
+            std::sync::OnceLock::new();
+        let layout = LAYOUT
+            .get_or_init(Layout::detect)
+            .as_ref()
+            .map_err(|error| *error)?;
+        if self.0.len() < EXTENDED || word(&self.0, HEADER + 8) != 0 {
+            return Err(XStatePkruError::Invalid);
+        }
+        decode(&self.0, layout)
+    }
+
     /// Read the stopped task's captured PKRU, retaining all opaque state intact.
     ///
     /// Supports standard and user-component compacted XSAVE. An absent PKRU
