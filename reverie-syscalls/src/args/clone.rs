@@ -15,56 +15,67 @@ use crate::Displayable;
 use crate::FromToRaw;
 use crate::MemoryAccess;
 
+/// Widens a `c_int` clone flag value to the `u64` of `CloneFlags` through `u32`. A
+/// value with bit 31 set (libc's and nix's `CLONE_IO`, `0x80000000`) is negative as
+/// a `c_int`, and a plain `as u64` would sign-extend it over bits 31-63. Every libc
+/// constant below and the conversion from nix's flags go through it, so no flag can
+/// be sign-extended; zero extension matches the kernel's `lower_32_bits` of a
+/// legacy `clone` flags word.
+const fn clone_bits(bits: libc::c_int) -> u64 {
+    bits as u32 as u64
+}
+
 bitflags::bitflags! {
     /// Flags used with the `clone`, `clone3`, or `unshare` syscalls.
     #[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy)]
     pub struct CloneFlags: u64 {
         /// set if VM shared between processes
-        const CLONE_VM = libc::CLONE_VM as u64;
+        const CLONE_VM = clone_bits(libc::CLONE_VM);
         /// set if fs info shared between processes
-        const CLONE_FS = libc::CLONE_FS as u64;
+        const CLONE_FS = clone_bits(libc::CLONE_FS);
         /// set if open files shared between processes
-        const CLONE_FILES = libc::CLONE_FILES as u64;
+        const CLONE_FILES = clone_bits(libc::CLONE_FILES);
         /// set if signal handlers and blocked signals shared
-        const CLONE_SIGHAND = libc::CLONE_SIGHAND as u64;
+        const CLONE_SIGHAND = clone_bits(libc::CLONE_SIGHAND);
         /// set if we want to let tracing continue on the child too
-        const CLONE_PTRACE = libc::CLONE_PTRACE as u64;
+        const CLONE_PTRACE = clone_bits(libc::CLONE_PTRACE);
         /// set if the parent wants the child to wake it up on mm_release
-        const CLONE_VFORK = libc::CLONE_VFORK as u64;
+        const CLONE_VFORK = clone_bits(libc::CLONE_VFORK);
         /// set if we want to have the same parent as the cloner
-        const CLONE_PARENT = libc::CLONE_PARENT as u64;
+        const CLONE_PARENT = clone_bits(libc::CLONE_PARENT);
         /// Same thread group?
-        const CLONE_THREAD = libc::CLONE_THREAD as u64;
+        const CLONE_THREAD = clone_bits(libc::CLONE_THREAD);
         /// New mount namespace group
-        const CLONE_NEWNS = libc::CLONE_NEWNS as u64;
+        const CLONE_NEWNS = clone_bits(libc::CLONE_NEWNS);
         /// share system V SEM_UNDO semantics
-        const CLONE_SYSVSEM = libc::CLONE_SYSVSEM as u64;
+        const CLONE_SYSVSEM = clone_bits(libc::CLONE_SYSVSEM);
         /// create a new TLS for the child
-        const CLONE_SETTLS = libc::CLONE_SETTLS as u64;
+        const CLONE_SETTLS = clone_bits(libc::CLONE_SETTLS);
         /// set the TID in the parent
-        const CLONE_PARENT_SETTID = libc::CLONE_PARENT_SETTID as u64;
+        const CLONE_PARENT_SETTID = clone_bits(libc::CLONE_PARENT_SETTID);
         /// clear the TID in the child
-        const CLONE_CHILD_CLEARTID = libc::CLONE_CHILD_CLEARTID as u64;
+        const CLONE_CHILD_CLEARTID = clone_bits(libc::CLONE_CHILD_CLEARTID);
         /// Unused, ignored
-        const CLONE_DETACHED = libc::CLONE_DETACHED as u64;
+        const CLONE_DETACHED = clone_bits(libc::CLONE_DETACHED);
         /// set if the tracing process can't force CLONE_PTRACE on this clone
-        const CLONE_UNTRACED = libc::CLONE_UNTRACED as u64;
+        const CLONE_UNTRACED = clone_bits(libc::CLONE_UNTRACED);
         /// set the TID in the child
-        const CLONE_CHILD_SETTID = libc::CLONE_CHILD_SETTID as u64;
+        const CLONE_CHILD_SETTID = clone_bits(libc::CLONE_CHILD_SETTID);
         /// New cgroup namespace
-        const CLONE_NEWCGROUP = libc::CLONE_NEWCGROUP as u64;
+        const CLONE_NEWCGROUP = clone_bits(libc::CLONE_NEWCGROUP);
         /// New utsname namnespace
-        const CLONE_NEWUTS = libc::CLONE_NEWUTS as u64;
+        const CLONE_NEWUTS = clone_bits(libc::CLONE_NEWUTS);
         /// New ipc namespace
-        const CLONE_NEWIPC = libc::CLONE_NEWIPC as u64;
+        const CLONE_NEWIPC = clone_bits(libc::CLONE_NEWIPC);
         /// New user namespace
-        const CLONE_NEWUSER = libc::CLONE_NEWUSER as u64;
+        const CLONE_NEWUSER = clone_bits(libc::CLONE_NEWUSER);
         /// New pid namespace
-        const CLONE_NEWPID = libc::CLONE_NEWPID as u64;
+        const CLONE_NEWPID = clone_bits(libc::CLONE_NEWPID);
         /// New network namespace
-        const CLONE_NEWNET = libc::CLONE_NEWNET as u64;
-        /// Clone io context
-        const CLONE_IO = libc::CLONE_IO as u64;
+        const CLONE_NEWNET = clone_bits(libc::CLONE_NEWNET);
+        /// Clone io context. libc's value is a negative `c_int` (0x80000000), so
+        /// it is widened by `clone_bits`.
+        const CLONE_IO = clone_bits(libc::CLONE_IO);
         /// Set if a pidfd should be placed in parent.
         const CLONE_PIDFD = 0x00001000;
         /// Clear any signal handler and reset to SIG_DFL. Only used with clone3.
@@ -74,7 +85,7 @@ bitflags::bitflags! {
         /// New time namespace
         const CLONE_NEWTIME	= 0x00000080;
         /// Get signaled when the child exits.
-        const SIGCHLD = libc::SIGCHLD as u64;
+        const SIGCHLD = clone_bits(libc::SIGCHLD);
     }
 }
 
@@ -101,7 +112,7 @@ impl FromToRaw for CloneFlags {
 
 impl From<nix::sched::CloneFlags> for CloneFlags {
     fn from(flags: nix::sched::CloneFlags) -> Self {
-        CloneFlags::from_bits_retain(flags.bits() as u64)
+        CloneFlags::from_bits_retain(clone_bits(flags.bits()))
     }
 }
 
@@ -163,6 +174,53 @@ impl Displayable for CloneArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `CLONE_IO` is bit 31 alone, so a clone3 flags word with only bit 31
+    /// set contains it.
+    #[test]
+    fn clone_io_is_bit_31_alone() {
+        assert_eq!(CloneFlags::CLONE_IO.bits(), 1 << 31);
+        let word: u64 = 1 << 31;
+        assert!(CloneFlags::from_bits_retain(word).contains(CloneFlags::CLONE_IO));
+        assert_eq!(CloneFlags::from_bits(word), Some(CloneFlags::CLONE_IO));
+    }
+
+    /// No flag is named at or above bit 34, so each such bit stays unknown:
+    /// `from_bits` refuses it and `from_bits_truncate` drops it.
+    #[test]
+    fn bits_above_the_clone3_flags_are_unknown() {
+        assert_eq!(CloneFlags::all().bits() >> 34, 0);
+        for bit in 34..64 {
+            let word: u64 = 1 << bit;
+            assert_eq!(CloneFlags::from_bits(word), None, "bit {bit}");
+            assert!(CloneFlags::from_bits_truncate(word).is_empty(), "bit {bit}");
+        }
+    }
+
+    /// The clone3-only flags at bits 32 and 33 stay named.
+    #[test]
+    fn the_clone3_high_flags_stay_named() {
+        assert_eq!(CloneFlags::CLONE_CLEAR_SIGHAND.bits(), 1 << 32);
+        assert_eq!(CloneFlags::CLONE_INTO_CGROUP.bits(), 1 << 33);
+        assert_eq!(
+            CloneFlags::from_bits(1 << 32),
+            Some(CloneFlags::CLONE_CLEAR_SIGHAND)
+        );
+        assert_eq!(
+            CloneFlags::from_bits(1 << 33),
+            Some(CloneFlags::CLONE_INTO_CGROUP)
+        );
+    }
+
+    /// nix's `CLONE_IO`, a negative `c_int`, converts to bit 31 alone: a legacy
+    /// clone with `CLONE_IO` must not read as the clone3-only high flags.
+    #[test]
+    fn nix_clone_io_converts_to_bit_31_alone() {
+        let flags = CloneFlags::from(nix::sched::CloneFlags::CLONE_IO);
+        assert_eq!(flags.bits(), 1 << 31);
+        assert_eq!(flags, CloneFlags::CLONE_IO);
+        assert!(!flags.contains(CloneFlags::CLONE_CLEAR_SIGHAND));
+    }
 
     #[test]
     fn check_size() {
