@@ -107,6 +107,13 @@ fn mapping_at(text: &str, address: usize) -> Result<Option<Mapping>> {
 }
 
 fn readable(maps: &[Mapping], address: usize, length: usize, pkru: Option<u32>) -> Result<()> {
+    // x86 user pointers, including LAM-tagged ones, have bit 63 clear.
+    // Linux USER_PTR_MAX is at most (1ul << 63) - PAGE_SIZE; its masked
+    // user-copy path sends larger pointers to the unmapped guard address.
+    // Decide this before end arithmetic, including address == usize::MAX.
+    if address & (1usize << 63) != 0 {
+        return Err(Fault);
+    }
     let end = address
         .checked_add(length)
         .ok_or(Unproven("address-overflow"))?;
@@ -283,6 +290,17 @@ mod tests {
         );
         assert_eq!(observed_text(&text, 0x6000, 0), Err(Fault));
     }
+    #[test]
+    fn kernel_half_addresses_are_native_faults_before_range_arithmetic() {
+        for address in [1usize << 63, usize::MAX] {
+            assert_eq!(
+                readable(&[], address, 1, None),
+                Err(Fault),
+                "kernel-half pathname must be a native fault: address={address:#x}"
+            );
+        }
+    }
+
     #[test]
     fn write_only_is_native_readable_but_none_is_not() {
         assert_eq!(

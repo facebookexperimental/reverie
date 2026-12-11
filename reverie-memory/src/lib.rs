@@ -230,12 +230,13 @@ pub trait MemoryAccess {
         }
     }
 
-    /// Reads exactly the number of bytes wanted by `buf`, while respecting the
-    /// target process's userspace memory protections.
+    /// Reads exactly the number of bytes wanted by `buf` using the provider's
+    /// observer-access restrictions, without retrying a partial transfer.
     ///
-    /// This performs one read rather than retrying a partial transfer. A short
-    /// read therefore reports `EFAULT`, matching the all-or-error behavior of
-    /// Linux helpers such as `copy_from_user`.
+    /// A short transfer reports `EFAULT` from this observer API. This does not
+    /// prove that the target's own Linux copy would fault: foreign GUP can reject
+    /// x86 write-only mappings and ignore target PKRU. Use `read_native_user_page`
+    /// when a caller needs a proved native read denial rather than observer errno.
     fn read_exact_with_user_access<'a, A>(&self, addr: A, buf: &mut [u8]) -> Result<(), Errno>
     where
         A: Into<Addr<'a, u8>>,

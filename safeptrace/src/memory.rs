@@ -21,14 +21,6 @@ use syscalls::Errno;
 use super::Stopped;
 
 impl Stopped {
-    /// Does a read that is already page-aligned.
-    fn read_aligned(&self, addr: Addr<u8>, buf: &mut [u8]) -> Result<usize, Errno> {
-        let slice = unsafe { AddrSlice::from_raw_parts(addr, buf.len()) };
-        let from = [unsafe { slice.as_ioslice() }];
-        let mut to = [io::IoSliceMut::new(buf)];
-        self.read_vectored(&from, &mut to)
-    }
-
     /// Does a write that is already page-aligned.
     fn write_aligned(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
         let mut slice = unsafe { AddrSliceMut::from_raw_parts(addr, buf.len()) };
@@ -195,7 +187,10 @@ impl MemoryAccess for Stopped {
         let size = buf.len();
         if size == 0 {
             return Ok(0);
-        } else if size <= mem::size_of::<u64>() {
+        }
+        let address = addr.as_raw();
+        address.checked_add(size).ok_or(Errno::EFAULT)?;
+        if size <= mem::size_of::<u64>() {
             // This needs to be benchmarked, but according to @wangbj
             // PTRACE_PEEKDATA is faster than `process_vm_readv` for small
             // reads.
@@ -205,23 +200,46 @@ impl MemoryAccess for Stopped {
             return Ok(size);
         }
 
-        let addr_slice = unsafe { AddrSlice::from_raw_parts(addr, buf.len()) };
-
-        // Since process_vm_readv partial transfers apply at the granularity of
-        // the iovec elements, we need to know if the address range spans a page
-        // boundary and split the remote read if it does. This helps ensure that
-        // we get a read length >0 while there is still more data to read.
-        if let Some((first, second)) = addr_slice.split_at_page_boundary() {
-            let remote = unsafe { [first.as_ioslice(), second.as_ioslice()] };
-
-            // The two remote reads are merged into a single local buffer.
-            let mut local = [io::IoSliceMut::new(buf)];
-
-            self.read_vectored(&remote, &mut local)
-        } else {
-            // The address range fits into one page. Nothing special to do.
-            self.read_aligned(addr, buf)
-        }
+        // Preserve the first-page split used for partial remote reads, but
+        // keep foreign addresses numeric. Forming a Rust slice and computing
+        // its next page could overflow while formatting a guest syscall.
+        let first = (4096 - address % 4096).min(size);
+        let remote = [
+            libc::iovec {
+                iov_base: address as *mut libc::c_void,
+                iov_len: first,
+            },
+            libc::iovec {
+                iov_base: (address + first) as *mut libc::c_void,
+                iov_len: size - first,
+            },
+        ];
+        let local = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: size,
+        };
+        self.1
+            .on_held_tid(|| {
+                Errno::result(unsafe {
+                    libc::process_vm_readv(
+                        self.0.as_raw(),
+                        &local,
+                        1,
+                        remote.as_ptr(),
+                        if first == size { 1 } else { 2 },
+                        0,
+                    )
+                })
+                .map(|count| count as usize)
+            })
+            .or_else(|error| {
+                // Keep the observer API's existing EOF convention for faults.
+                if error == Errno::EFAULT {
+                    Ok(0)
+                } else {
+                    Err(error)
+                }
+            })
     }
 
     fn read_exact_with_user_access<'a, A>(&self, addr: A, buf: &mut [u8]) -> Result<(), Errno>
@@ -606,6 +624,36 @@ mod test {
     }
 
     #[test]
+    fn remote_observer_top_page_is_an_error_not_a_formatting_panic() {
+        let passed = fork_helper(
+            (),
+            move |child, ()| {
+                let memory = Stopped::new_unchecked(child);
+                for address in [usize::MAX, usize::MAX - 1024, usize::MAX - 4095] {
+                    let address = Addr::from_raw(address).unwrap();
+                    if memory.read(address, &mut []) != Ok(0) {
+                        return false;
+                    }
+                    let mut bytes = [0xa5; 512];
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        memory.read(address, &mut bytes)
+                    }));
+                    if !matches!(result, Ok(Err(Errno::EFAULT)) | Ok(Ok(0))) || bytes != [0xa5; 512]
+                    {
+                        return false;
+                    }
+                }
+                true
+            },
+            |_| {},
+        );
+        assert!(
+            passed,
+            "observer top-page reads must fail without panic or destination changes"
+        );
+    }
+
+    #[test]
     fn remote_user_copy_preserves_non_fault_errno() {
         // An invalid PID cannot be recycled into a live target. The unchecked
         // handle deliberately exercises a kernel error, not a stopped child.
@@ -628,7 +676,15 @@ mod test {
     fn native_user_read_matches_real_copy_for_write_none_exec_and_protection_keys() {
         // These are actual stopped children, with Linux access() as the oracle.
         // The pkey cases call the kernel directly, never consult guest CPUID.
+        // This is the tracer's host CPUID, outside a guest or virtual mask.
+        let ospke = core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 4) != 0;
         for mode in 0..5 {
+            if mode >= 3 && !ospke {
+                eprintln!(
+                    "SKIP native_user_read_matches_real_copy_for_write_none_exec_and_protection_keys::mode_{mode}: host OSPKE is absent"
+                );
+                continue;
+            }
             let (mapping, total) = map_pages(2);
             unsafe { std::ptr::copy_nonoverlapping(b"/proc\0".as_ptr(), mapping, 6) };
             let passed = fork_helper(
@@ -643,10 +699,17 @@ mod test {
                         .read_exact_with_user_access(Addr::from_raw(address).unwrap(), &mut legacy);
                     let mut observed = [0; 6];
                     let result = memory.read_native_user_page(address, &mut observed);
-                    let expected_fault = matches!(mode, 1 | 2 | 3);
+                    let native_return = i64::from_ne_bytes(native);
+                    // PROT_EXEC data access follows the native host: without
+                    // OSPKE Linux can read it; with the implicit key it faults.
                     let oracle_ok = oracle_read.is_ok()
-                        && i64::from_ne_bytes(native) == if expected_fault { -14 } else { 0 };
-                    let native_ok = if expected_fault {
+                        && match mode {
+                            0 | 4 => native_return == 0,
+                            1 | 3 => native_return == -14,
+                            2 => matches!(native_return, 0 | -14),
+                            _ => unreachable!(),
+                        };
+                    let native_ok = if native_return == -14 {
                         result == Err(reverie_memory::NativeUserReadError::Fault)
                     } else {
                         result.is_ok() && observed == *b"/proc\0"
