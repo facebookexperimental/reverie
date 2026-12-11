@@ -9126,10 +9126,13 @@ mod tests {
     impl UnhandedChild {
         fn is_timer(self) -> bool {
             #[cfg(target_arch = "x86_64")]
-            if self == Self::TimerFork {
-                return true;
+            {
+                self == Self::TimerFork
             }
-            false
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
         }
 
         fn op(self) -> ChildOp {
