@@ -47,6 +47,18 @@ impl Command {
     /// Executes the command as a child process, returning a handle to it.
     ///
     /// By default, stdin, stdout and stderr are inherited from the parent.
+    ///
+    /// Signal dispositions: if the executable recorded its launcher's
+    /// dispositions
+    /// ([`register_before_constructors!`](crate::register_before_constructors)),
+    /// the program starts with them, as a shell's child would: this process's
+    /// own differing ignores, such as the SIGPIPE ignore of Rust's runtime or a
+    /// signal it took over ([`crate::host_signal`]), are not passed on. Without
+    /// a record the program gets this process's ignores, apart from SIGPIPE,
+    /// which is reset to the default action. Either way, set a disposition the
+    /// program must have in a `pre_exec` callback; it runs after the restore.
+    /// A child that runs a closure in this image (`Container::run`) keeps this
+    /// process's own dispositions.
     pub fn spawn(&mut self) -> Result<Child, Error> {
         self.container.validate_pinned_clone()?;
         self.validate_requested_pid()?;
@@ -247,7 +259,11 @@ impl Command {
         if self.terminal_execve.is_some() && !self.program.to_bytes().starts_with(b"/") {
             return Error::new(Errno::EINVAL, Context::Exec);
         }
-        if let Err(err) = self.container.setup(context, &mut self.pre_exec) {
+        if let Err(err) = self.container.setup(
+            context,
+            &mut self.pre_exec,
+            crate::container::ChildEntry::Exec,
+        ) {
             return err;
         }
         if let Some(entry) = self.terminal_execve {

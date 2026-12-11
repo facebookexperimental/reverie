@@ -644,7 +644,7 @@ impl Container {
             if let Some(error) = &failure {
                 return Err(error.clone());
             }
-            self.setup_before_filter(context, &mut [])
+            self.setup_before_filter(context, &mut [], super::ChildEntry::Closure)
                 .map_err(StartupError::Setup)?;
             let mut child_context = ChildParentResourceStartContext {
                 socket: &socket,

@@ -114,6 +114,18 @@ impl Default for Container {
     }
 }
 
+/// What a container child does once its setup is done: exec a program, or run
+/// a closure in this image. Only an exec restores the signal dispositions this
+/// process's launcher left ([`crate::launcher_signals`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildEntry {
+    /// The child execs a program next.
+    Exec,
+    /// The child runs a closure in this image, with this process's own
+    /// dispositions.
+    Closure,
+}
+
 impl Container {
     /// Returns the configured features that cannot be represented by
     /// `std::process::Command`.
@@ -681,8 +693,9 @@ impl Container {
         &mut self,
         context: &ChildContext,
         pre_exec: &mut [Box<dyn FnMut() -> Result<(), Errno> + Send + Sync>],
+        entry: ChildEntry,
     ) -> Result<(), Error> {
-        self.setup_before_filter(context, pre_exec)?;
+        self.setup_before_filter(context, pre_exec, entry)?;
         self.setup_filter(context)
     }
 
@@ -690,6 +703,7 @@ impl Container {
         &mut self,
         context: &ChildContext,
         pre_exec: &mut [Box<dyn FnMut() -> Result<(), Errno> + Send + Sync>],
+        entry: ChildEntry,
     ) -> Result<(), Error> {
         // NOTE: This function MUST NOT allocate or deallocate any memory! Doing
         // so can cause random, difficult to diagnose deadlocks.
@@ -718,6 +732,17 @@ impl Container {
         }
 
         unsafe { reset_signal_handling() }.context(Context::ResetSignals)?;
+
+        // A program this child execs starts with the signal dispositions this
+        // process's launcher left (when the executable recorded them; without
+        // a record this changes nothing), as on Linux: after the reset above, and
+        // before the caller's pre_exec callbacks, so a disposition one of them
+        // sets on purpose stays. A child that runs a closure in this image
+        // keeps this process's own, a signal taken over for its waits included.
+        if entry == ChildEntry::Exec {
+            unsafe { crate::launcher_signals::restore_launcher_dispositions() }
+                .context(Context::ResetSignals)?;
+        }
 
         // Set up UID and GID maps.
         if !context.uid_map.is_empty() {
@@ -905,7 +930,9 @@ impl Container {
 
         let result = clone_with_stack(
             || {
-                let value = self.setup(&context, &mut []).map(|()| f());
+                let value = self
+                    .setup(&context, &mut [], ChildEntry::Closure)
+                    .map(|()| f());
 
                 let mut writer = std::io::BufWriter::new(Fd::new(writer_fd));
 
@@ -1180,7 +1207,7 @@ impl Container {
             deadline,
         };
         let startup = (|| {
-            self.setup_before_filter(context, &mut [])
+            self.setup_before_filter(context, &mut [], ChildEntry::Closure)
                 .map_err(StartupError::Setup)?;
             let mut child_context = ChildStartContext {
                 deadline,
@@ -1422,7 +1449,7 @@ impl Container {
                 // Only the child writer is transferred into an owning wrapper.
                 // Close the inherited reader before setup or workload effects.
                 unsafe { libc::close(reader_fd) };
-                let (value, deferred) = match self.setup(&context, &mut []) {
+                let (value, deferred) = match self.setup(&context, &mut [], ChildEntry::Closure) {
                     Ok(()) => {
                         let (value, deferred) = run();
                         (Ok(value), Some(deferred))
@@ -1511,7 +1538,7 @@ impl Container {
 
         let result = clone_with_stack(
             || {
-                let (value, deferred) = match self.setup(&context, &mut []) {
+                let (value, deferred) = match self.setup(&context, &mut [], ChildEntry::Closure) {
                     Ok(()) => {
                         let (value, deferred) = f();
                         (Ok(value), Some(deferred))

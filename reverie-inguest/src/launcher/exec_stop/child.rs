@@ -404,6 +404,13 @@ impl<'fd> PreparedExec<'fd> {
             {
                 exit_child();
             }
+            // The guest starts with the signal dispositions this process's
+            // launcher left (when the executable recorded them; without a record
+            // this changes nothing), before the launch facts below set their
+            // own, as reverie-process's exec path does. Allocation free.
+            if reverie::process::launcher_signals::restore_launcher_dispositions().is_err() {
+                exit_child();
+            }
             if self.ptrace_launch_facts {
                 // Same request as reverie-ptrace::tracer::init_tracee. Raw
                 // syscalls keep this existing post-clone boundary allocation

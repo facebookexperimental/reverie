@@ -6,16 +6,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The one rule for reserving a host signal that the KVM backend uses for
-//! itself (SIGSTKFLT for timer kicks, signal 64 for entry control): what a
-//! reservation may do with the disposition it finds on the signal.
+//! Reserving a host signal that the KVM backend uses for itself (SIGSTKFLT for
+//! timer kicks, signal 64 for entry control): what a reservation may do with
+//! the disposition it finds on the signal.
 //!
-//! The default action is free. An ignore is taken over: an exec carries an
+//! The rule is reverie-process's ([`reverie::process::host_signal`]): the
+//! default action is free; an ignore is taken over, because an exec carries an
 //! ignore across but never a handler, so an ignore names no owner in this
 //! process (a runner that starts its commands with `&` from a non-interactive
-//! shell, for example, leaves some signals ignored). Taking one over is
-//! reported once, by an audit line naming the signal. A handler is someone
-//! else's in this process, and the reservation is refused with `EBUSY`.
+//! shell, for example, leaves some signals ignored); a handler is someone
+//! else's in this process, and the reservation is refused with `EBUSY`. This
+//! module reports a takeover once, by the rule's audit line, through this
+//! backend's log.
 //!
 //! This concerns the host signal in the embedding process only. What a guest
 //! inherits is a separate model.
@@ -24,6 +26,8 @@
 use std::sync::atomic::AtomicU32;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::Ordering;
+
+use reverie::process::host_signal::TakeoverAudit;
 
 /// How many reservations took a host signal over from an ignore, for tests.
 #[cfg(any(test, feature = "test-support"))]
@@ -34,16 +38,12 @@ static TAKEOVERS: AtomicU32 = AtomicU32::new(0);
 /// `Ok` for the default action, and for an ignore after one audit line;
 /// `Err(EBUSY)` for a handler.
 pub fn host_signal_reservable(name: &str, disposition: usize) -> Result<(), i32> {
-    if disposition == libc::SIG_DFL {
-        return Ok(());
-    }
-    if disposition == libc::SIG_IGN {
-        tracing::warn!("taking over host signal {name} (inherited disposition SIG_IGN)");
+    if reverie::process::host_signal::takeover(disposition)? {
+        tracing::warn!("{}", TakeoverAudit(name));
         #[cfg(any(test, feature = "test-support"))]
         TAKEOVERS.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
     }
-    Err(libc::EBUSY)
+    Ok(())
 }
 
 /// How many reservations in this process have taken a host signal over from

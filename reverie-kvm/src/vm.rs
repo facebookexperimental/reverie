@@ -2552,12 +2552,6 @@ impl KvmBackend {
     }
 
     fn new_with_memory(memory: GuestMemory, stdin: Option<File>) -> Result<Self> {
-        // The launcher's state is read once, here, before this backend takes
-        // any host signal for itself (SIGURG below, SIGSTKFLT at the first
-        // timer, signal 64 at the first entry), so the first guest starts with
-        // the dispositions this process had. An error is reported where the
-        // image is loaded, which reads the same snapshot.
-        let _ = reverie_linuxemu::credentials::LauncherCredentials::get();
         install_worker_interrupt_handler()?;
         const INITIALIZATION_ATTEMPTS: usize = 3;
         let mut attempts = 0;

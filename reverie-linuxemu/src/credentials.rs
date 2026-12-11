@@ -73,10 +73,10 @@ pub struct LauncherCredentials {
     pub root: RootIds,
     pub umask: libc::mode_t,
     pub personality: u32,
-    /// The signals this process ignored when this was first read, bit
-    /// `n - 1` for signal `n`, which a child keeps ignored across exec
-    /// ([`ignored_signals`]). A backend reads this before it takes any host
-    /// signal for itself, so the guest sees the launcher's dispositions.
+    /// The signals this process's launcher left ignored, bit `n - 1` for
+    /// signal `n`, which a child keeps ignored across exec
+    /// ([`ignored_signals`]), recorded before the executable's constructors;
+    /// none without a record.
     pub ignored_signals: u64,
 }
 
@@ -113,48 +113,18 @@ impl LauncherCredentials {
     }
 }
 
-/// The signals this process ignores now, 1 to 64 (bit `n - 1` for signal
-/// `n`), as a child keeps them ignored across exec, which resets handlers but
-/// keeps an ignore. Read with the x86_64 `rt_sigaction` system call, which
-/// also answers for the signals the C library keeps for itself.
-///
-/// Known divergences, because this reads the dispositions of now rather than
-/// those the launcher left:
-/// - SIGPIPE is left out: Rust's runtime ignores it in every Rust program
-///   before `main`, so this process can no longer tell whether its launcher
-///   ignored it. A guest whose runner ignored SIGPIPE deliberately starts with
-///   the default action, as on the ptrace backend, whose process setup resets
-///   SIGPIPE.
-/// - Signal 33 is not seen when the launcher ignored it, if this process has
-///   started a second thread by the time of the read: the C library then
-///   installs its own handler for that signal.
+/// The signals this process's launcher left ignored, 1 to 64 (bit `n - 1`
+/// for signal `n`), as a child keeps them ignored across exec, which resets
+/// handlers but keeps an ignore. They come from the record the executable took
+/// before its constructors ([`reverie::process::launcher_signals`]), so neither
+/// Rust's runtime, which ignores SIGPIPE before `main`, nor the C library,
+/// which installs its own handler for signal 33 once a second thread starts,
+/// nor a signal this process takes over for itself changes what the first
+/// guest inherits. Without a record (an executable that did not register the
+/// recorder), the first guest starts with every signal at its default action,
+/// as before the record existed.
 fn ignored_signals() -> std::io::Result<u64> {
-    // The x86_64 kernel's signal set, `_NSIG` (64) bits.
-    const KERNEL_SIGSET_BYTES: usize = 8;
-    let mut ignored = 0u64;
-    for signal in 1..=64 {
-        // The x86_64 kernel `struct sigaction`: handler, flags, restorer and
-        // mask.
-        let mut current = [0u64; 4];
-        // SAFETY: a query: no new action, and the old one is written to
-        // storage that outlives the call and is as large as the kernel's.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_rt_sigaction,
-                libc::c_long::from(signal),
-                std::ptr::null::<u64>(),
-                current.as_mut_ptr(),
-                KERNEL_SIGSET_BYTES,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if current[0] == libc::SIG_IGN as u64 && signal != libc::SIGPIPE {
-            ignored |= 1 << (signal - 1);
-        }
-    }
-    Ok(ignored)
+    Ok(reverie::process::launcher_signals::launcher_ignored_signals().unwrap_or(0))
 }
 
 /// The host kernel's highest capability number, from
@@ -303,51 +273,57 @@ mod tests {
 
     const ALL: u64 = (1 << 41) - 1;
 
-    /// The launcher's ignored signals are those this process ignores, SIGPIPE
-    /// aside, whatever the process inherited. Checked in a fresh process,
-    /// which reads, then ignores SIGUSR1, signal 33 (one the C library keeps
-    /// for itself) and SIGPIPE, and reads again: the second reading is the
-    /// first plus SIGUSR1 and 33, even if either was ignored already.
+    /// Without a record of the launcher's dispositions (this test binary does
+    /// not register reverie-process's recorder), the first guest starts with
+    /// every signal at its default action, whatever the launcher left: in a
+    /// fresh process whose launcher ignored SIGUSR1, signal 33 and SIGPIPE,
+    /// there is no record and no ignored signal.
     #[test]
-    fn ignored_signals_are_this_process_s_but_sigpipe() {
-        const CHILD: &str = "REVERIE_LINUXEMU_IGNORED_SIGNALS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "credentials::tests::ignored_signals_are_this_process_s_but_sigpipe",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+    fn without_a_record_no_signal_is_ignored() {
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "REVERIE_LINUXEMU_NO_RECORD_CHILD";
+        const TEST: &str = "credentials::tests::without_a_record_no_signal_is_ignored";
+        const ADDED: [i32; 3] = [libc::SIGUSR1, 33, libc::SIGPIPE];
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                reverie::process::launcher_signals::launcher_ignored_signals(),
+                Err(reverie::process::launcher_signals::LauncherSignalsError::NotRecorded)
             );
+            assert_eq!(ignored_signals().unwrap(), 0);
             return;
         }
-        let bit = |signal: i32| 1u64 << (signal - 1);
-        let before = ignored_signals().unwrap();
-        for signal in [libc::SIGUSR1, 33, libc::SIGPIPE] {
-            let ignore = [libc::SIG_IGN as u64, 0, 0, 0];
-            // SAFETY: installs SIG_IGN in this fresh child process only.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_rt_sigaction,
-                    libc::c_long::from(signal),
-                    ignore.as_ptr(),
-                    std::ptr::null_mut::<u64>(),
-                    8usize,
-                )
-            };
-            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([TEST, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null());
+        // SAFETY: async-signal-safe calls in the child about to exec.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in ADDED {
+                    let ignore = [libc::SIG_IGN as u64, 0, 0, 0];
+                    if libc::syscall(
+                        libc::SYS_rt_sigaction,
+                        libc::c_long::from(signal),
+                        ignore.as_ptr(),
+                        std::ptr::null_mut::<u64>(),
+                        8usize,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
-        let after = ignored_signals().unwrap();
-        assert_eq!(after, before | bit(libc::SIGUSR1) | bit(33));
-        assert_eq!(after & bit(libc::SIGPIPE), 0);
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{:?}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

@@ -22,9 +22,11 @@ mod env;
 mod error;
 mod exit_status;
 mod fd;
+pub mod host_signal;
 mod id_map;
 #[doc(hidden)]
 pub mod launch_window;
+pub mod launcher_signals;
 mod mount;
 mod namespace;
 mod net;
@@ -158,6 +160,16 @@ impl Command {
     /// discarding that configuration. This includes namespaces, mounts,
     /// seccomp filters, pseudoterminals, CPU affinity, and a requested process
     /// ID.
+    ///
+    /// Signal dispositions, as with [`Command::spawn`]: if the executable
+    /// recorded its launcher's dispositions
+    /// ([`register_before_constructors!`](crate::register_before_constructors)),
+    /// the program starts with them; this process's own differing ignores,
+    /// such as the SIGPIPE ignore of Rust's runtime, are not passed on. Without
+    /// a record the standard library's behaviour stands: the program gets this
+    /// process's ignores, apart from SIGPIPE, which is reset to the default
+    /// action. Either way, set a disposition the program must have in a
+    /// `pre_exec` callback; it runs after the restore.
     pub fn try_into_std(self) -> io::Result<std::process::Command> {
         let mut blockers = self.container.std_conversion_blockers();
         if self.pid.is_some() {
@@ -246,6 +258,12 @@ impl Command {
             use std::os::unix::process::CommandExt;
 
             result.arg0(OsStr::from_bytes(args.get(0).to_bytes()));
+
+            // The program starts with the signal dispositions this process's
+            // launcher left, as a program `Command::spawn` execs does; the
+            // caller's callbacks run after, so a disposition one of them sets
+            // on purpose stays.
+            crate::launcher_signals::with_launcher_dispositions(&mut result);
 
             for mut f in pre_exec {
                 unsafe {
