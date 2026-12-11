@@ -706,7 +706,7 @@ mod test {
                         && match mode {
                             0 | 4 => native_return == 0,
                             1 | 3 => native_return == -14,
-                            2 => matches!(native_return, 0 | -14),
+                            2 => native_return == if ospke { -14 } else { 0 },
                             _ => unreachable!(),
                         };
                     let native_ok = if native_return == -14 {
