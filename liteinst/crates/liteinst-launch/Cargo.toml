@@ -1,0 +1,43 @@
+[package]
+name = "liteinst-launch"
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.94"
+description = "Stopped first-instruction launch checkpoints for standalone LiteInst"
+license = "BSD-2-Clause"
+repository = "https://github.com/rrnewton/liteinst2"
+readme = "README.md"
+
+# Linux x86-64 only (ptrace launch checkpoints); restrict docs.rs targets.
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+libc = "0.2.186"
+sha2 = { version = "0.10.9", optional = true }
+liteinst-admission = { version = "0.2.1", path = "../liteinst-admission" }
+liteinst = { version = "0.2.0", path = "../.." }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder"] }
+
+# Fixed development-only native resource controls; no default runtime API.
+[features]
+dev-exec-backing-cleanup = []
+dev-owned-stack-consumer-oracle = ["dep:sha2"]
+
+[dev-dependencies]
+liteinst-launch = { path = ".", features = ["dev-exec-backing-cleanup"] }
+
+# Not in default `cargo test` selection: this harness takes no libtest
+# arguments, and Reverie's workspace runs pass them (--test-threads=1,
+# --skip, nextest's --list). CI runs it by name:
+# `cargo test --test exec_backing_cleanup`.
+[[test]]
+name = "exec_backing_cleanup"
+path = "tests/exec_backing_cleanup.rs"
+harness = false
+test = false
+
+[[example]]
+name = "runtime_stack_consumer_oracle"
+path = "examples/runtime_stack_consumer_oracle.rs"
+required-features = ["dev-owned-stack-consumer-oracle"]

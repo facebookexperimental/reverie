@@ -1,0 +1,603 @@
+load("@fbcode//hermetic_infra/reverie/constraints:liteinst-runtime-flags.bzl", "LITEINST_RUNTIME_FLAGS_CONSTRAINT")
+load("@fbcode//hermetic_infra/reverie/fb-only:defs.bzl", "REVERIE_ONCALL", "run_gated_only")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
+load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
+
+oncall(REVERIE_ONCALL)
+
+# Cargo gives a crate's tests and binaries every dependency of the package;
+# Buck refuses a dependency a target does not use. _UNUSED_DEPS names, per
+# target, the shared dependencies its sources do not use; each deps list
+# below filters them out.
+_UNUSED_DEPS = {
+    "liteinst-a2-oracle-test": [":liteinst-x86"],
+    "liteinst-adc-state-oracle-test": [":liteinst-x86"],
+    "liteinst-arena-fork-test": [":liteinst", ":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-bin-boundary-signal-oracle-driver": [":liteinst-x86"],
+    "liteinst-bin-elf-exec-oracle": [":liteinst-x86"],
+    "liteinst-bin-eviction-chain-extension-driver": [":liteinst-x86"],
+    "liteinst-bin-eviction-chain-oracle-driver": [":liteinst-x86"],
+    "liteinst-bin-liteinst-preempt": [":liteinst-x86"],
+    "liteinst-bin-liteinst2-arena-fork-fixture": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-bin-successor-eviction-oracle-driver": [":liteinst-x86"],
+    "liteinst-bin-sync-core-capability-driver": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-boundary-signal-oracle-test": [":liteinst-x86"],
+    "liteinst-bounded-proc-stat-test": [":liteinst", ":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-bundle-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-call-return-oracle-test": [":liteinst-x86"],
+    "liteinst-compiled-selected-state-oracle-test": [":liteinst-x86"],
+    "liteinst-concurrent-overlap-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-controlled-coalescing-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-controlled-oracle-test": [":liteinst-x86"],
+    "liteinst-early-control-oracle-test": [":liteinst-x86"],
+    "liteinst-early-control-planning-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86", "fbsource//third-party/rust:libc"],
+    "liteinst-early-control-race-oracle-test": [":liteinst-x86"],
+    "liteinst-entry-admission-planning-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86", "fbsource//third-party/rust:libc"],
+    "liteinst-entry-backedge-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-entry-paths-oracle-test": [":liteinst-x86"],
+    "liteinst-eviction-chain-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86", "fbsource//third-party/rust:libc"],
+    "liteinst-eviction-chain-extensions-test": [":liteinst-x86"],
+    "liteinst-eviction-chain-grouping-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86", "fbsource//third-party/rust:libc"],
+    "liteinst-eviction-chain-oracle-test": [":liteinst-x86"],
+    "liteinst-exact-syscall-test": [":liteinst-x86"],
+    "liteinst-generalized-pun-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-mandatory-prefix-oracle-test": [":liteinst-x86"],
+    "liteinst-neighbor-eviction-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-neighbor-eviction-oracle-test": [":liteinst-x86"],
+    "liteinst-overlap-concurrency-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-owned-group-candidate-test": [":liteinst", ":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-parked-context-oracle-test": [":liteinst-x86"],
+    "liteinst-pc-relative-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-prefixed-pun-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-prefixed-pun-oracle-test": [":liteinst-x86"],
+    "liteinst-quiescent-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-quiescent-oracle-test": [":liteinst-x86"],
+    "liteinst-rel32-endpoint-oracle-test": [":liteinst-x86"],
+    "liteinst-replace-first-cet-test": [":liteinst-x86", "fbsource//third-party/rust:libc"],
+    "liteinst-sigtrap-origin-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-stress-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-successor-eviction-contract-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-successor-eviction-oracle-test": [":liteinst-x86"],
+    "liteinst-sync-core-capability-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-tactic-engine-test": [":liteinst-x86", "fbsource//third-party/rust:iced-x86"],
+    "liteinst-trampoline-tail-test": [":liteinst-x86"],
+    "liteinst-whole-adc-state-oracle-test": [":liteinst-x86"],
+}
+
+# LiteInst: the liteinst crate (this directory) and its workspace crates
+# (crates/), folded into Reverie with their crate names and versions unchanged.
+# The JIT, liteinst-jit, is its own package (jit/). Each Cargo integration test
+# (tests/*.rs) is one rust_unittest target, built as Cargo builds it: with the
+# package's [[bin]]s as CARGO_BIN_EXE_<name> and a CARGO_MANIFEST_DIR holding
+# the crate's files.
+
+_X86_64_LINUX = [
+    "ovr_config//cpu:x86_64",
+    "ovr_config//os:linux",
+]
+
+# Test and binary targets link with the system allocator, as Cargo does:
+# fbcode's default jemalloc starts a background thread, and the native
+# fixtures require a single-threaded process.
+
+# The liteinst-runtime select of the two LiteInst crates in the
+# liteinst-runtime closure (liteinst, liteinst-x86): overflow checks only.
+# Their codegen units and debuginfo stay at toolchain defaults, unlike
+# Reverie's own targets, which take LITEINST_RUNTIME_SELECT_RUSTC_FLAGS.
+# This is the select their third-party fixups carried before the fold;
+# Hermit's fb-only/check-liteinst-runtime-closure.py pins it.
+_LITEINST_OVERFLOW_ONLY_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    LITEINST_RUNTIME_FLAGS_CONSTRAINT: ["-Coverflow-checks=yes"],
+})
+
+# Every file of the package, laid out as in the source tree, for the tests'
+# CARGO_MANIFEST_DIR.
+buck_filegroup(
+    name = "liteinst-test-tree",
+    srcs = {
+        src: src
+        for src in glob(
+            ["**"],
+            exclude = [
+                "**/.gitignore",
+                "BUCK",
+                "crates/liteinst-launch/test-tmp/**",
+                "ignored/**",
+            ],
+        )
+    },
+)
+
+_TREE = "$(location :liteinst-test-tree)"
+
+# This package's Cargo manifests, for the root cargo-manifests group.
+buck_filegroup(
+    name = "cargo-manifests",
+    srcs = {"Cargo.toml": "Cargo.toml"} | {src: src for src in glob(["crates/*/Cargo.toml"])} | {"jit": "//hermetic_infra/reverie/liteinst/jit:cargo-manifests"},
+)
+
+# ---------------------------------------------------------------------------
+# liteinst-x86
+# ---------------------------------------------------------------------------
+
+# With `instr-info`, which liteinst-jit enables (Cargo unifies it across the
+# workspace).
+_X86_FEATURES = [
+    "default",
+    "instr-info",
+    "std",
+]
+
+rust_library(
+    name = "liteinst-x86",
+    srcs = glob(["crates/liteinst-x86/*.md", "crates/liteinst-x86/src/**"]),
+    crate = "liteinst_x86",
+    crate_root = "crates/liteinst-x86/src/lib.rs",
+    features = _X86_FEATURES,
+    rustc_flags = _LITEINST_OVERFLOW_ONLY_RUSTC_FLAGS,
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = ["fbsource//third-party/rust:iced-x86"],
+)
+
+rust_unittest(
+    name = "liteinst-x86-unittest",
+    srcs = glob(["crates/liteinst-x86/*.md", "crates/liteinst-x86/src/**"]),
+    allocator = "malloc",
+    crate = "liteinst_x86",
+    crate_root = "crates/liteinst-x86/src/lib.rs",
+    features = _X86_FEATURES,
+    target_compatible_with = _X86_64_LINUX,
+    deps = ["fbsource//third-party/rust:iced-x86"],
+)
+
+# ---------------------------------------------------------------------------
+# liteinst-artifact
+# ---------------------------------------------------------------------------
+
+_ARTIFACT_NAMED_DEPS = {"sha2": "fbsource//third-party/rust:sha2-010"}
+
+rust_library(
+    name = "liteinst-artifact",
+    srcs = glob(["crates/liteinst-artifact/*.md", "crates/liteinst-artifact/src/**"]),
+    crate = "liteinst_artifact",
+    crate_root = "crates/liteinst-artifact/src/lib.rs",
+    named_deps = _ARTIFACT_NAMED_DEPS,
+    unittests = False,
+)
+
+rust_unittest(
+    name = "liteinst-artifact-unittest",
+    srcs = glob(["crates/liteinst-artifact/*.md", "crates/liteinst-artifact/src/**"]),
+    allocator = "malloc",
+    crate = "liteinst_artifact",
+    crate_root = "crates/liteinst-artifact/src/lib.rs",
+    named_deps = _ARTIFACT_NAMED_DEPS,
+)
+
+# ---------------------------------------------------------------------------
+# liteinst-aarch64 and liteinst-aarch64-patch
+# ---------------------------------------------------------------------------
+
+# A portable decoder with no dependencies.
+rust_library(
+    name = "liteinst-aarch64",
+    srcs = glob(["crates/liteinst-aarch64/*.md", "crates/liteinst-aarch64/src/**"]),
+    crate = "liteinst_aarch64",
+    crate_root = "crates/liteinst-aarch64/src/lib.rs",
+    unittests = False,
+)
+
+# Without the `yaxpeax-oracle` feature: fbsource's third-party set has no
+# yaxpeax-arm, so the differential oracle tests (src/differential_tests.rs)
+# run in the Cargo build only.
+rust_unittest(
+    name = "liteinst-aarch64-unittest",
+    srcs = glob(["crates/liteinst-aarch64/*.md", "crates/liteinst-aarch64/src/**"]),
+    allocator = "malloc",
+    crate = "liteinst_aarch64",
+    crate_root = "crates/liteinst-aarch64/src/lib.rs",
+)
+
+# Its one execution test file holds AArch64-only cases.
+rust_unittest(
+    name = "liteinst-aarch64-emit-exec-test",
+    srcs = ["crates/liteinst-aarch64/tests/emit_exec.rs"],
+    allocator = "malloc",
+    crate = "emit_exec",
+    crate_root = "crates/liteinst-aarch64/tests/emit_exec.rs",
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":liteinst-aarch64",
+    ],
+)
+
+# With `test-support`, which reverie-liteinst's tests enable.
+rust_library(
+    name = "liteinst-aarch64-patch",
+    srcs = glob(["crates/liteinst-aarch64-patch/*.md", "crates/liteinst-aarch64-patch/src/**"]),
+    crate = "liteinst_aarch64_patch",
+    crate_root = "crates/liteinst-aarch64-patch/src/lib.rs",
+    features = ["test-support"],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":liteinst-aarch64",
+    ],
+)
+
+rust_unittest(
+    name = "liteinst-aarch64-patch-unittest",
+    srcs = glob(["crates/liteinst-aarch64-patch/*.md", "crates/liteinst-aarch64-patch/src/**"]),
+    allocator = "malloc",
+    crate = "liteinst_aarch64_patch",
+    crate_root = "crates/liteinst-aarch64-patch/src/lib.rs",
+    features = ["test-support"],
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":liteinst-aarch64",
+    ],
+)
+
+rust_unittest(
+    name = "liteinst-aarch64-patch-flip-exec-test",
+    srcs = ["crates/liteinst-aarch64-patch/tests/flip_exec.rs"],
+    allocator = "malloc",
+    crate = "flip_exec",
+    crate_root = "crates/liteinst-aarch64-patch/tests/flip_exec.rs",
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":liteinst-aarch64",
+        ":liteinst-aarch64-patch",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# liteinst
+# ---------------------------------------------------------------------------
+
+# Cargo.toml also declares memmap2 and nix, which no liteinst code uses; Buck
+# refuses unused dependencies, so they are left out here.
+_LITEINST_DEPS = [
+    "fbsource//third-party/rust:iced-x86",
+    "fbsource//third-party/rust:libc",
+    ":liteinst-x86",
+]
+
+rust_library(
+    name = "liteinst",
+    srcs = glob([
+        "*.md",
+        "src/**",
+    ]),
+    rustc_flags = _LITEINST_OVERFLOW_ONLY_RUSTC_FLAGS,
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = _LITEINST_DEPS,
+)
+
+# The files the unit and integration tests include by path or with
+# include_str!, besides their own: every file of the crate.
+_LITEINST_TEST_SRCS = glob(
+    ["**"],
+    exclude = [
+        "BUCK",
+        "crates/**",
+    ],
+)
+
+# The unit tests run with the crate's two features on, as Cargo's test runs
+# do (scripts/stable-features.sh lists every workspace feature).
+rust_unittest(
+    name = "liteinst-unittest",
+    srcs = _LITEINST_TEST_SRCS,
+    allocator = "malloc",
+    crate = "liteinst",
+    crate_root = "src/lib.rs",
+    env = {"CARGO_MANIFEST_DIR": _TREE},
+    features = [
+        "offline-router",
+        "saved-pkru-probe",
+    ],
+    resources = [":liteinst-test-tree"],
+    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=" + _TREE],
+    target_compatible_with = _X86_64_LINUX,
+    deps = _LITEINST_DEPS + [":liteinst-artifact"],
+)
+
+# The [[bin]]s, which the integration tests run through CARGO_BIN_EXE_<name>.
+_LITEINST_BINS = {
+    "boundary-signal-oracle-driver": "tests/support/boundary_signal_driver.rs",
+    "elf-exec-oracle": "tests/support/elf_exec_driver.rs",
+    "eviction-chain-extension-driver": "tests/support/eviction_chain_extension_driver.rs",
+    "eviction-chain-oracle-driver": "tests/support/eviction_chain_driver.rs",
+    "liteinst-preempt": "tools/software-preemption/main.rs",
+    "liteinst2-arena-fork-fixture": "tests/support/arena_fork_fixture.rs",
+    "successor-eviction-oracle-driver": "tests/support/successor_eviction_driver.rs",
+    "sync-core-capability-driver": "tests/support/sync_core_driver.rs",
+}
+
+[
+    rust_binary(
+        name = "liteinst-bin-{}".format(name),
+        srcs = _LITEINST_TEST_SRCS,
+        allocator = "malloc",
+        crate = name.replace("-", "_"),
+        crate_root = root,
+        env = {"CARGO_MANIFEST_DIR": _TREE},
+        resources = [":liteinst-test-tree"],
+        rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=" + _TREE],
+        target_compatible_with = _X86_64_LINUX,
+        unittests = False,
+        deps = [dep for dep in _LITEINST_DEPS + [":liteinst"] if dep not in _UNUSED_DEPS.get("liteinst-bin-{}".format(name), [])],
+    )
+    for name, root in _LITEINST_BINS.items()
+]
+
+# liteinst-preempt is a [[bin]] with `test = true`.
+rust_unittest(
+    name = "liteinst-bin-liteinst-preempt-unittest",
+    srcs = _LITEINST_TEST_SRCS,
+    allocator = "malloc",
+    crate = "liteinst_preempt",
+    crate_root = "tools/software-preemption/main.rs",
+    target_compatible_with = _X86_64_LINUX,
+    deps = [
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        ":liteinst",
+    ],
+)
+
+# The one [[example]] with `test = true`.
+rust_unittest(
+    name = "liteinst-example-owned-region-clock-unittest",
+    srcs = ["examples/owned_region_clock.rs"],
+    allocator = "malloc",
+    crate = "owned_region_clock",
+    crate_root = "examples/owned_region_clock.rs",
+    target_compatible_with = _X86_64_LINUX,
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":liteinst",
+    ],
+)
+
+_LITEINST_BIN_EXE = {"CARGO_BIN_EXE_" + name: "$(location :liteinst-bin-{})".format(name) for name in _LITEINST_BINS}
+
+_LITEINST_TEST_ENV = dict(
+    _LITEINST_BIN_EXE,
+    CARGO_MANIFEST_DIR = _TREE,
+    CARGO_PKG_VERSION = "0.2.0",
+)
+
+# `harness = false` tests: native oracles that run their cases on a fresh
+# process main thread, built here as binaries. Their gated run is not wired up
+# yet (see the tests' own files); Cargo runs them.
+_LITEINST_HARNESS_FALSE_TESTS = ["precontext_native"]
+
+rust_binary(
+    name = "liteinst-precontext-native-test",
+    srcs = _LITEINST_TEST_SRCS,
+    allocator = "malloc",
+    crate = "precontext_native",
+    crate_root = "tests/precontext_native.rs",
+    env = _LITEINST_TEST_ENV,
+    resources = [":liteinst-test-tree"],
+    # Cargo compiles a `harness = false` test with `--cfg test`.
+    rustc_flags = ["--cfg=test"] + ["--env-set={}={}".format(k, v) for k, v in _LITEINST_TEST_ENV.items()],
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        ":liteinst",
+    ],
+)
+
+_LITEINST_TESTS = [
+    f.removeprefix("tests/").removesuffix(".rs")
+    for f in glob(
+        ["tests/*.rs"],
+        exclude = ["tests/{}.rs".format(t) for t in _LITEINST_HARNESS_FALSE_TESTS],
+    )
+]
+
+# Tests built in CI but run only through gated runs, each with why.
+_PATH_REASON = "its driver binaries must be absolute paths (Cargo's CARGO_BIN_EXE_*); Buck's are project-relative"
+
+_LITEINST_GATED_TESTS = {
+    "boundary_signal_oracle": _PATH_REASON,
+    "eviction_chain_extensions": _PATH_REASON,
+    "eviction_chain_oracle": _PATH_REASON,
+    "successor_eviction_oracle": _PATH_REASON,
+    "sync_core_capability": _PATH_REASON,
+}
+
+[
+    rust_unittest(
+        name = "liteinst-{}-test".format(test.replace("_", "-")),
+        srcs = _LITEINST_TEST_SRCS,
+        allocator = "malloc",
+        crate = test,
+        crate_root = "tests/{}.rs".format(test),
+        env = _LITEINST_TEST_ENV,
+        labels = run_gated_only() if test in _LITEINST_GATED_TESTS else [],
+        resources = [":liteinst-test-tree"] + [":liteinst-bin-{}".format(name) for name in _LITEINST_BINS],
+        rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _LITEINST_TEST_ENV.items()],
+        target_compatible_with = _X86_64_LINUX,
+        deps = [dep for dep in _LITEINST_DEPS + [":liteinst"] if dep not in _UNUSED_DEPS.get("liteinst-{}-test".format(test.replace("_", "-")), [])],
+    )
+    for test in _LITEINST_TESTS
+]
+
+# ---------------------------------------------------------------------------
+# liteinst-admission, liteinst-inprocess and liteinst-launch
+# ---------------------------------------------------------------------------
+
+_ADMISSION_DEPS = [
+    "fbsource//third-party/rust:iced-x86",
+    ":liteinst",
+]
+
+_INPROCESS_DEPS = [
+    "fbsource//third-party/rust:iced-x86",
+    "fbsource//third-party/rust:libc",
+    ":liteinst",
+]
+
+_LAUNCH_DEPS = [
+    "fbsource//third-party/rust:iced-x86",
+    "fbsource//third-party/rust:libc",
+    ":liteinst",
+    ":liteinst-admission",
+]
+
+rust_library(
+    name = "liteinst-admission",
+    srcs = glob(["crates/liteinst-admission/*.md", "crates/liteinst-admission/src/**"]),
+    crate = "liteinst_admission",
+    crate_root = "crates/liteinst-admission/src/lib.rs",
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = _ADMISSION_DEPS,
+)
+
+rust_library(
+    name = "liteinst-inprocess",
+    srcs = glob(["crates/liteinst-inprocess/*.md", "crates/liteinst-inprocess/src/**"]),
+    crate = "liteinst_inprocess",
+    crate_root = "crates/liteinst-inprocess/src/lib.rs",
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = _INPROCESS_DEPS,
+)
+
+# liteinst-launch's sources include its test support and a root liteinst
+# file by path.
+_LAUNCH_SRCS = glob(["crates/liteinst-launch/**"]) + ["src/trampoline/xstate_semantic_eq_copy7.txt"]
+
+rust_library(
+    name = "liteinst-launch",
+    srcs = _LAUNCH_SRCS,
+    crate = "liteinst_launch",
+    crate_root = "crates/liteinst-launch/src/lib.rs",
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = _LAUNCH_DEPS,
+)
+
+# liteinst-launch with `dev-exec-backing-cleanup`, which its self
+# dev-dependency enables for its tests.
+rust_library(
+    name = "liteinst-launch-dev",
+    srcs = _LAUNCH_SRCS,
+    crate = "liteinst_launch",
+    crate_root = "crates/liteinst-launch/src/lib.rs",
+    features = ["dev-exec-backing-cleanup"],
+    # The feature's test fixtures read env!("CARGO_MANIFEST_DIR").
+    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR={}/crates/liteinst-launch".format(_TREE)],
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    visibility = [],
+    deps = _LAUNCH_DEPS,
+)
+
+# Per crate: (directory, library deps for its unit tests, the library its
+# integration tests link, unit-test features, `harness = false` tests).
+_CRATES = {
+    "liteinst-admission": ("crates/liteinst-admission", _ADMISSION_DEPS, ":liteinst-admission", [], []),
+    "liteinst-inprocess": ("crates/liteinst-inprocess", _INPROCESS_DEPS, ":liteinst-inprocess", [], []),
+    "liteinst-launch": (
+        "crates/liteinst-launch",
+        _LAUNCH_DEPS,
+        ":liteinst-launch-dev",
+        ["dev-exec-backing-cleanup", "dev-owned-stack-consumer-oracle"],
+        ["exec_backing_cleanup"],
+    ),
+}
+
+# Unit-test named deps: dev-owned-stack-consumer-oracle needs sha2.
+_UNITTEST_NAMED_DEPS = {"liteinst-launch": _ARTIFACT_NAMED_DEPS}
+
+# Integration tests of the three crates built in CI but run only through
+# gated runs, each with why.
+_UNFILTERED_PTRACE_REASON = "needs an unfiltered ptrace tracer (shadow-stack absence) and native mapping state that seccomp-filtered CI containers do not give"
+
+_CRATE_GATED_TESTS = {
+    "liteinst-inprocess:zpoline": "maps the zero page (zpoline), which needs vm.mmap_min_addr=0",
+    "liteinst-launch:b3_exec_admission": "compares paths under CARGO_MANIFEST_DIR with canonical absolute ones; Buck's CARGO_MANIFEST_DIR is project-relative",
+    "liteinst-launch:b3_mapping_admission": _UNFILTERED_PTRACE_REASON,
+    "liteinst-launch:b3_signal_admission": _UNFILTERED_PTRACE_REASON,
+    "liteinst-launch:dynamic_admission": _UNFILTERED_PTRACE_REASON,
+    "liteinst-launch:dynamic_thread": _UNFILTERED_PTRACE_REASON,
+}
+
+# Unit-test targets built in CI but run only through gated runs.
+_UNITTEST_GATED = {
+    "liteinst-launch": "its native ptrace cases need "
+    + _UNFILTERED_PTRACE_REASON.removeprefix("needs ")
+    + ", and its fixture paths must be absolute (Buck's CARGO_MANIFEST_DIR is project-relative)",
+}
+
+[
+    rust_unittest(
+        name = "{}-unittest".format(name),
+        srcs = glob([dir + "/**"]) + ["src/trampoline/xstate_semantic_eq_copy7.txt"],
+        allocator = "malloc",
+        crate = name.replace("-", "_"),
+        crate_root = dir + "/src/lib.rs",
+        env = {"CARGO_MANIFEST_DIR": "{}/{}".format(_TREE, dir)},
+        features = features,
+        labels = run_gated_only() if name in _UNITTEST_GATED else [],
+        named_deps = _UNITTEST_NAMED_DEPS.get(name, {}),
+        resources = [":liteinst-test-tree"],
+        rustc_flags = ["--env-set=CARGO_MANIFEST_DIR={}/{}".format(_TREE, dir)],
+        target_compatible_with = _X86_64_LINUX,
+        deps = [dep for dep in deps if dep not in _UNUSED_DEPS.get("{}-unittest".format(name), [])],
+    )
+    for name, (dir, deps, _lib, features, _harness_false) in _CRATES.items()
+]
+
+[
+    [
+        rust_unittest(
+            name = "{}-{}-test".format(name, test.replace("_", "-")),
+            srcs = glob([dir + "/**"]) + ["src/trampoline/xstate_semantic_eq_copy7.txt"],
+            allocator = "malloc",
+            crate = test,
+            crate_root = "{}/tests/{}.rs".format(dir, test),
+            env = {"CARGO_MANIFEST_DIR": "{}/{}".format(_TREE, dir)},
+            labels = run_gated_only() if "{}:{}".format(name, test) in _CRATE_GATED_TESTS else [],
+            resources = [":liteinst-test-tree"],
+            rustc_flags = ["--env-set=CARGO_MANIFEST_DIR={}/{}".format(_TREE, dir)],
+            target_compatible_with = _X86_64_LINUX,
+            deps = [dep for dep in deps + [lib] if dep not in _UNUSED_DEPS.get("{}-{}-test".format(name, test.replace("_", "-")), [])],
+        )
+        for test in [
+            f.removeprefix(dir + "/tests/").removesuffix(".rs")
+            for f in glob(
+                [dir + "/tests/*.rs"],
+                exclude = ["{}/tests/{}.rs".format(dir, t) for t in harness_false],
+            )
+        ]
+    ]
+    for name, (dir, deps, lib, _features, harness_false) in _CRATES.items()
+]
+
+# liteinst-launch's `harness = false` test, built as a binary (see
+# _LITEINST_HARNESS_FALSE_TESTS above).
+rust_binary(
+    name = "liteinst-launch-exec-backing-cleanup-test",
+    srcs = glob(["crates/liteinst-launch/**"]) + ["src/trampoline/xstate_semantic_eq_copy7.txt"],
+    allocator = "malloc",
+    crate = "exec_backing_cleanup",
+    crate_root = "crates/liteinst-launch/tests/exec_backing_cleanup.rs",
+    rustc_flags = ["--cfg=test"],
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = _LAUNCH_DEPS + [":liteinst-launch-dev"],
+)

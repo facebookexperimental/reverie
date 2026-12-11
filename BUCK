@@ -47,6 +47,7 @@ buck_filegroup(
     name = "cargo-manifests",
     srcs = {
         "experimental": "//hermetic_infra/reverie/experimental:cargo-manifests",
+        "liteinst": "//hermetic_infra/reverie/liteinst:cargo-manifests",
         "reverie-signal": "//hermetic_infra/reverie/reverie-signal:cargo-manifests",
     }
     | {
@@ -2801,8 +2802,9 @@ rust_library(
                     ("reverie-inguest", "//hermetic_infra/reverie:reverie-inguest"),
                 ],
             },
-            # Cargo's default `liteinst` feature adds the vendored liteinst
-            # crate for site patching; this target builds the crate without it.
+            # Cargo's default `liteinst` feature adds the liteinst crate
+            # (liteinst/) for site patching; this target builds the crate
+            # without it.
             "features": {
                 "default": ["preload-constructor"],
                 "liteinst": [],
@@ -2830,8 +2832,6 @@ rust_library(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:iced-x86",
         "fbsource//third-party/rust:libc",
-        "fbsource//third-party/rust:liteinst-aarch64",
-        "fbsource//third-party/rust:liteinst-aarch64-patch",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -2839,6 +2839,8 @@ rust_library(
         ":reverie",
         ":reverie-inguest-liteinst",  # @manual name:reverie_inguest
         ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst-aarch64",
+        "//hermetic_infra/reverie/liteinst:liteinst-aarch64-patch",
     ],
 )
 
@@ -2848,7 +2850,11 @@ rust_library(
 # so its manifests come from there.
 buck_filegroup(
     name = "liteinst-workspace-manifests",
-    srcs = {"experimental": "//hermetic_infra/reverie/experimental:cargo-manifests", "reverie-signal": "//hermetic_infra/reverie/reverie-signal:cargo-manifests"}
+    srcs = {
+        "experimental": "//hermetic_infra/reverie/experimental:cargo-manifests",
+        "liteinst": "//hermetic_infra/reverie/liteinst:cargo-manifests",
+        "reverie-signal": "//hermetic_infra/reverie/reverie-signal:cargo-manifests",
+    }
     | {src: src for src in glob(["**/Cargo.toml"])},
 )
 
@@ -2880,8 +2886,6 @@ rust_unittest(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:iced-x86",
         "fbsource//third-party/rust:libc",
-        "fbsource//third-party/rust:liteinst-aarch64",
-        "fbsource//third-party/rust:liteinst-aarch64-patch",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -2890,6 +2894,8 @@ rust_unittest(
         ":reverie",
         ":reverie-inguest-liteinst",  # @manual name:reverie_inguest
         ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst-aarch64",
+        "//hermetic_infra/reverie/liteinst:liteinst-aarch64-patch",
     ],
 )
 
@@ -2978,7 +2984,6 @@ rust_library(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:iced-x86",
         "fbsource//third-party/rust:libc",
-        "fbsource//third-party/rust:liteinst",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -2986,6 +2991,7 @@ rust_library(
         ":reverie",
         ":reverie-inguest-liteinst-test-features",  # @manual name:reverie_inguest
         ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst",
     ],
 )
 
@@ -3070,6 +3076,7 @@ buck_filegroup(
     name = "liteinst-test-tree",
     srcs = {
         "experimental": "//hermetic_infra/reverie/experimental:cargo-manifests",
+        "liteinst": "//hermetic_infra/reverie/liteinst:cargo-manifests",
         "reverie-signal": "//hermetic_infra/reverie/reverie-signal:cargo-manifests",
     }
     | {src: src for src in _LITEINST_TEST_TREE},
@@ -3159,7 +3166,6 @@ _LITEINST_TESTS = [
             "fbsource//third-party/rust:goblin",
             "fbsource//third-party/rust:hex",
             "fbsource//third-party/rust:libc",
-            "fbsource//third-party/rust:liteinst",
             "fbsource//third-party/rust:serde",
             "fbsource//third-party/rust:serde_json",
             "fbsource//third-party/rust:sha2",
@@ -3170,6 +3176,7 @@ _LITEINST_TESTS = [
             ":reverie-inguest-liteinst-test-features",  # @manual name:reverie_inguest
             ":reverie-liteinst-test-features",  # @manual name:reverie_liteinst
             ":reverie-rpc-transport",
+            "//hermetic_infra/reverie/liteinst:liteinst",
         ],
     )
     for test in _LITEINST_TESTS
@@ -3256,7 +3263,7 @@ rust_library(
 )
 
 # reverie-liteinst with Cargo's default `liteinst` feature: site patching
-# over the vendored liteinst trampoline builder and iced-x86. :reverie-liteinst
+# over the liteinst trampoline builder (liteinst/) and iced-x86. :reverie-liteinst
 # above builds the same crate without it (trap-only); the in-guest preloads
 # (:reverie-liteinst-preload, Hermit's detcore-liteinst) link this variant, as
 # their Cargo builds do. One final image must hold one reverie_liteinst:
@@ -3284,7 +3291,6 @@ rust_library(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:iced-x86",
         "fbsource//third-party/rust:libc",
-        "fbsource//third-party/rust:liteinst",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -3292,6 +3298,7 @@ rust_library(
         ":reverie",
         ":reverie-inguest-liteinst",  # @manual name:reverie_inguest
         ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst",
     ],
 )
 
@@ -3328,7 +3335,6 @@ rust_library(
         "fbsource//third-party/rust:bincode",
         "fbsource//third-party/rust:iced-x86",
         "fbsource//third-party/rust:libc",
-        "fbsource//third-party/rust:liteinst",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
@@ -3336,6 +3342,7 @@ rust_library(
         ":reverie",
         ":reverie-inguest-liteinst-allocator-fixture",  # @manual name:reverie_inguest
         ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst",
     ],
 )
 

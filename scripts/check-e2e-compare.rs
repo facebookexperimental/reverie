@@ -10,8 +10,9 @@
 //! Pin the hosted cross-backend comparison, `.github/workflows/e2e-compare.yml`,
 //! and lint the Ubuntu e2e ledgers.
 //!
-//! That workflow's conclusion is the merge evidence for a rrnewton/liteinst2
-//! pull request, so a weakening of it would read as a pass. This checker:
+//! That workflow's conclusion is the cross-backend evidence for LiteInst,
+//! which lives in this tree (liteinst/), so a weakening of it would read as a
+//! pass. This checker:
 //!
 //! 1. requires the workflow to equal the text pinned at the end of this file,
 //!    byte for byte, and reports the first line that differs;
@@ -43,9 +44,10 @@
 //!    nothing chained after it), the step just before it exactly the pinned
 //!    sources check, and every step after it a failure-only upload. Also
 //!    required, read from the same classified keys: exactly one job,
-//!    `e2e-compare`; the push trigger on `liteinst-main`, the `workflow_call`
-//!    trigger and its required `liteinst2_sha` input; and, present as text,
-//!    the mode step's two input checks and the identity check;
+//!    `e2e-compare`; the push trigger on `liteinst-main` (the former
+//!    `workflow_call` trigger, through which an rrnewton/liteinst2 pull
+//!    request compared its LiteInst, is not an allowed key); and, present as
+//!    text, the identity check;
 //! 3. lints every `reverie-examples/e2e/ledgers/ubuntu-*.tsv` against the
 //!    ledger bar (backend ptrace, liteinst or in-guest-trap, never `native`;
 //!    no `*` in the cell or signature column; no ` || `; verdict `mismatch`
@@ -120,8 +122,8 @@ const CHECKOUT_STEP: [&str; 6] = [
     "    - uses: actions/checkout@v4",
     "      timeout-minutes: 2",
     "      with:",
-    "        repository: ${{ github.event_name == 'pull_request' && 'rrnewton/reverie' || github.repository }}",
-    "        ref: ${{ github.event_name == 'pull_request' && 'liteinst-main' || github.sha }}",
+    "        repository: ${{ github.repository }}",
+    "        ref: ${{ github.sha }}",
     "        submodules: false",
 ];
 /// The second step, Mode, exactly: it decides which LiteInst a run compares.
@@ -129,38 +131,25 @@ const MODE_STEP_TEXT: &str = r####"    - name: Mode
       id: mode
       timeout-minutes: 1
       shell: bash
-      env:
-        LITEINST2_SHA: ${{ inputs.liteinst2_sha }}
       run: |
         set -euo pipefail
-        # Total over the event and the input, before anything is built.
+        # Total over the event, before anything is built.
         case $GITHUB_EVENT_NAME in
           push | schedule | workflow_dispatch) mode=reverie ;;
-          pull_request) mode=liteinst2-pr ;;
           *)
             printf '::error::e2e-compare does not run for event %q\n' "$GITHUB_EVENT_NAME"
             exit 1
             ;;
         esac
-        if [[ $mode == reverie && -n $LITEINST2_SHA ]]; then
-          printf '::error::liteinst2_sha given outside a liteinst2 pull request call: %q\n' "$LITEINST2_SHA"
-          exit 1
-        fi
-        if [[ $mode == liteinst2-pr && ! $LITEINST2_SHA =~ ^[0-9a-f]{40}$ ]]; then
-          printf '::error::liteinst2_sha missing or not a 40-hex commit: %q\n' "$LITEINST2_SHA"
-          exit 1
-        fi
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "e2e-compare mode: $mode""####;
 /// The step two before Compare, LiteInst source and identity, exactly: it
-/// builds against the pull request's LiteInst in liteinst2-pr mode and proves
-/// each crate's source in both modes.
+/// proves that each LiteInst crate resolves to its in-tree path (liteinst/).
 const LITEINST_STEP_TEXT: &str = r####"    - name: LiteInst source and identity
       timeout-minutes: 5
       shell: bash
       env:
         MODE: ${{ steps.mode.outputs.mode }}
-        LITEINST2_SHA: ${{ inputs.liteinst2_sha }}
       run: |
         set -euo pipefail
         {
@@ -168,83 +157,32 @@ const LITEINST_STEP_TEXT: &str = r####"    - name: LiteInst source and identity
           echo "- mode: $MODE"
           echo "- reverie: $(git rev-parse HEAD)"
         } >> "$GITHUB_STEP_SUMMARY"
+        # LiteInst is part of this tree: each crate must resolve to its
+        # in-tree path (liteinst/), never to a registry or git source.
         crates=(liteinst liteinst-aarch64 liteinst-aarch64-patch)
-        declare -A want
-        if [[ $MODE == liteinst2-pr ]]; then
-          # Reverie's liteinst-main, built against the pull request's LiteInst.
-          src="$RUNNER_TEMP/liteinst2"
-          git init -q "$src"
-          git -C "$src" fetch -q --depth 1 https://github.com/rrnewton/liteinst2 "$LITEINST2_SHA"
-          git -C "$src" checkout -q --detach FETCH_HEAD
-          got=$(git -C "$src" rev-parse HEAD)
-          if [[ $got != "$LITEINST2_SHA" ]]; then
-            echo "::error::the liteinst2 checkout is $got, not $LITEINST2_SHA"
+        root=$(pwd -P)
+        declare -A dir=(
+          [liteinst]="$root/liteinst"
+          [liteinst-aarch64]="$root/liteinst/crates/liteinst-aarch64"
+          [liteinst-aarch64-patch]="$root/liteinst/crates/liteinst-aarch64-patch"
+        )
+        for crate in "${crates[@]}"; do
+          if ! grep -qx "name = \"$crate\"" "${dir[$crate]}/Cargo.toml"; then
+            echo "::error::this tree has no package $crate in ${dir[$crate]}"
             exit 1
           fi
-          echo "- liteinst2: $got" >> "$GITHUB_STEP_SUMMARY"
-          declare -A dir=(
-            [liteinst]="$src"
-            [liteinst-aarch64]="$src/crates/liteinst-aarch64"
-            [liteinst-aarch64-patch]="$src/crates/liteinst-aarch64-patch"
-          )
-          for crate in "${crates[@]}"; do
-            if ! grep -qx "name = \"$crate\"" "${dir[$crate]}/Cargo.toml"; then
-              echo "::error::liteinst2 $got has no package $crate in ${dir[$crate]}"
-              exit 1
-            fi
-            want[$crate]="path ${dir[$crate]}"
-          done
-          config="${CARGO_HOME:-$HOME/.cargo}/config.toml"
-          if [[ -e $config ]]; then
-            echo "::error::$config exists; refusing to replace it with the liteinst2 patch"
-            exit 1
-          fi
-          mkdir -p "$(dirname "$config")"
-          {
-            echo '[patch.crates-io]'
-            echo "liteinst = { path = \"${dir[liteinst]}\" }"
-            echo '[patch."https://github.com/rrnewton/liteinst2"]'
-            echo "liteinst-aarch64 = { path = \"${dir[liteinst-aarch64]}\" }"
-            echo "liteinst-aarch64-patch = { path = \"${dir[liteinst-aarch64-patch]}\" }"
-          } > "$config"
-          cargo update -p liteinst -p liteinst-aarch64 -p liteinst-aarch64-patch
-        else
-          # The sources the manifest pins, never the lock (which cargo tree
-          # --locked only echoes): liteinst from crates.io at 0.2.x, and the
-          # two liteinst2 crates as git sources at the manifest's one rev.
-          revs=$(grep -E '^liteinst-aarch64(-patch)? = \{.*git = "https://github\.com/rrnewton/liteinst2"' reverie-liteinst/Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | sort -u || true)
-          pins=$(printf '%s\n' "$revs" | grep -c . || true)
-          if [[ $pins != 1 ]]; then
-            echo "::error::reverie-liteinst/Cargo.toml does not pin one liteinst2 rev: ${revs:-none}"
-            exit 1
-          fi
-          rev=${revs#rev = \"}
-          rev=${rev%\"}
-          want[liteinst]='registry ^liteinst v0\.2\.[0-9]+$'
-          for crate in liteinst-aarch64 liteinst-aarch64-patch; do
-            want[$crate]="git ^$crate v[0-9][^ ]* \\(https://github\\.com/rrnewton/liteinst2\\?rev=$rev#${rev:0:8}[0-9a-f]*\\)\$"
-          done
-        fi
-        # The identity check, in both modes and never skipped: each crate
-        # resolves to the source its mode requires, and any other source
-        # (a path in reverie mode, the registry in pull request mode) fails.
+        done
+        # The identity check, never skipped: each crate resolves to its
+        # in-tree path, and any other source fails.
         for crate in "${crates[@]}"; do
           if ! tree=$(cargo tree --locked --workspace --target x86_64-unknown-linux-gnu -i "$crate" --depth 0); then
             echo "::error::cargo tree -i $crate failed"
             exit 1
           fi
           line=${tree%%$'\n'*}
-          kind=${want[$crate]%% *}
-          expected=${want[$crate]#* }
-          ok=0
-          if [[ $kind == path ]]; then
-            [[ $line == "$crate v"*" ($expected)" ]] && ok=1
-          else
-            [[ $line =~ $expected ]] && ok=1
-          fi
           echo "- $crate: $line" >> "$GITHUB_STEP_SUMMARY"
-          if ((ok == 0)); then
-            echo "::error::$crate resolves to '$line', not the $kind source mode $MODE requires ($expected)"
+          if [[ $line != "$crate v"*" (${dir[$crate]})" ]]; then
+            echo "::error::$crate resolves to '$line', not its in-tree path ${dir[$crate]}"
             exit 1
           fi
         done"####;
@@ -256,15 +194,12 @@ const EXACT_VALUES: [(&str, &str); 4] = [
     ("permissions.contents", "read"),
     ("jobs.e2e-compare.runs-on", "ubuntu-24.04"),
 ];
-const MODE_SHA_CHECK: &str =
-    "if [[ $mode == liteinst2-pr && ! $LITEINST2_SHA =~ ^[0-9a-f]{40}$ ]]; then";
-const MODE_OUTSIDE_PR_CHECK: &str = "if [[ $mode == reverie && -n $LITEINST2_SHA ]]; then";
 const IDENTITY_CHECK: &str =
     "cargo tree --locked --workspace --target x86_64-unknown-linux-gnu -i \"$crate\" --depth 0";
 /// The only block scalar indicators accepted.
 const BLOCK_INDICATORS: [&str; 6] = ["|", "|-", "|+", ">", ">-", ">+"];
 /// Every key path the workflow may use; `-` stands for a list item.
-const ALLOWED_PATHS: [&str; 44] = [
+const ALLOWED_PATHS: [&str; 37] = [
     "name",
     "on",
     "on.push",
@@ -272,12 +207,6 @@ const ALLOWED_PATHS: [&str; 44] = [
     "on.schedule",
     "on.schedule.-.cron",
     "on.workflow_dispatch",
-    "on.workflow_call",
-    "on.workflow_call.inputs",
-    "on.workflow_call.inputs.liteinst2_sha",
-    "on.workflow_call.inputs.liteinst2_sha.description",
-    "on.workflow_call.inputs.liteinst2_sha.type",
-    "on.workflow_call.inputs.liteinst2_sha.required",
     "permissions",
     "permissions.contents",
     "concurrency",
@@ -306,7 +235,6 @@ const ALLOWED_PATHS: [&str; 44] = [
     "jobs.e2e-compare.steps.-.run",
     "jobs.e2e-compare.steps.-.shell",
     "jobs.e2e-compare.steps.-.env",
-    "jobs.e2e-compare.steps.-.env.LITEINST2_SHA",
     "jobs.e2e-compare.steps.-.env.MODE",
     "jobs.e2e-compare.steps.-.timeout-minutes",
 ];
@@ -323,7 +251,7 @@ const REFUSED_KEYS: [(&str, &str); 4] = [
     ("needs", "needs: (a job dependency)"),
 ];
 /// The self-test's case count, pinned: deleting a mutant must fail.
-const SELF_TEST_CASES: usize = 101;
+const SELF_TEST_CASES: usize = 95;
 /// The synthetic corpus size the self-test lints against (23 x 3 = 69 rows).
 const SYNTHETIC_CELLS: usize = 23;
 
@@ -681,16 +609,6 @@ fn structural(text: &str) -> Vec<String> {
     {
         problems.push("the push trigger on liteinst-main is missing".to_owned());
     }
-    if keys_at(&keys, "on.workflow_call").is_empty() {
-        problems.push("the workflow_call trigger is missing".to_owned());
-    }
-    if !matches!(
-        keys_at(&keys, "on.workflow_call.inputs.liteinst2_sha.required").as_slice(),
-        [key] if key.value == Some("true")
-    ) {
-        problems
-            .push("the workflow_call liteinst2_sha input is missing (required: true)".to_owned());
-    }
     if keys_at(&keys, "jobs").is_empty() {
         problems.push("there is no jobs: section".to_owned());
     } else {
@@ -844,14 +762,14 @@ fn structural(text: &str) -> Vec<String> {
                 .to_owned(),
         );
     }
-    // The Mode step decides liteinst2-pr against reverie mode; it must be the
-    // second step, exactly, so that the LiteInst step reads its output.
+    // The Mode step refuses an event the workflow does not serve; it must be
+    // the second step, exactly, so that the LiteInst step reads its output.
     if steps
         .get(1)
         .is_none_or(|step| step_text(step).join("\n") != MODE_STEP_TEXT)
     {
         problems.push(
-            "the second step is not the pinned Mode step (its id, its LITEINST2_SHA input and its checks)"
+            "the second step is not the pinned Mode step (its id and its event check)"
                 .to_owned(),
         );
     }
@@ -880,8 +798,7 @@ fn structural(text: &str) -> Vec<String> {
                         .to_owned(),
                 );
             }
-            // Which LiteInst is compared: the pull request's in liteinst2-pr
-            // mode, the manifest's in reverie mode, each proven.
+            // Which LiteInst is compared: the in-tree one, proven.
             let liteinst = if *at < 2 {
                 String::new()
             } else {
@@ -915,21 +832,9 @@ fn structural(text: &str) -> Vec<String> {
         many => problems.push(format!("{} steps are named Compare; one may", many.len())),
     }
 
-    // The mode step's input checks and the identity check.
-    if !lines.iter().any(|line| line.trim() == MODE_SHA_CHECK) {
-        problems.push("the mode step's 40-hex liteinst2_sha check is missing".to_owned());
-    }
-    if !lines
-        .iter()
-        .any(|line| line.trim() == MODE_OUTSIDE_PR_CHECK)
-    {
-        problems.push(
-            "the mode step's check for a liteinst2_sha outside a liteinst2 pull request is missing"
-                .to_owned(),
-        );
-    }
+    // The identity check.
     if !lines.iter().any(|line| line.contains(IDENTITY_CHECK)) {
-        problems.push("the identity check (cargo tree -i, both modes) is missing".to_owned());
+        problems.push("the identity check (cargo tree -i) is missing".to_owned());
     }
     problems
 }
@@ -1137,28 +1042,16 @@ fn mutants() -> Vec<Mutant> {
             "push trigger",
         ),
         mutant(
-            "workflow_call removed",
+            "the cross-repository workflow_call trigger re-added",
             Kind::Workflow,
             |t| {
                 replace_once(
                     t,
-                    "  workflow_call:\n    inputs:\n      liteinst2_sha:\n        description: The rrnewton/liteinst2 commit a pull request compares.\n        type: string\n        required: true\n",
-                    "",
+                    "  workflow_dispatch:\n",
+                    "  workflow_dispatch:\n  workflow_call:\n",
                 )
             },
-            "workflow_call trigger",
-        ),
-        mutant(
-            "liteinst2_sha input removed",
-            Kind::Workflow,
-            |t| {
-                replace_once(
-                    t,
-                    "      liteinst2_sha:\n        description: The rrnewton/liteinst2 commit a pull request compares.\n        type: string\n        required: true\n",
-                    "",
-                )
-            },
-            "liteinst2_sha input",
+            "key `workflow_call` is not allowed",
         ),
         mutant(
             "needs: regular added",
@@ -1267,30 +1160,6 @@ fn mutants() -> Vec<Mutant> {
                 )
             },
             "--require-compared lacks ptrace",
-        ),
-        mutant(
-            "the mode step's sha check removed",
-            Kind::Workflow,
-            |t| {
-                replace_once(
-                    t,
-                    &format!("        {MODE_SHA_CHECK}\n"),
-                    "        if false; then\n",
-                )
-            },
-            "40-hex",
-        ),
-        mutant(
-            "the liteinst2_sha-outside-a-pull-request check removed",
-            Kind::Workflow,
-            |t| {
-                replace_once(
-                    t,
-                    &format!("        {MODE_OUTSIDE_PR_CHECK}\n"),
-                    "        if false; then\n",
-                )
-            },
-            "outside a liteinst2 pull request",
         ),
         mutant(
             "the identity check removed",
@@ -1578,11 +1447,11 @@ fn mutants() -> Vec<Mutant> {
             |t| {
                 replace_once(
                     t,
-                    "        type: string\n",
-                    "        type: string\n       type: string\n",
+                    "        submodules: false\n",
+                    "        submodules: false\n       submodules: false\n",
                 )
             },
-            "duplicate key `on.workflow_call.inputs.liteinst2_sha.type`",
+            "duplicate key `jobs.e2e-compare.steps.-.with.submodules`",
         ),
         mutant(
             "BASH_ENV in the workflow env",
@@ -1684,7 +1553,7 @@ fn mutants() -> Vec<Mutant> {
             |t| {
                 replace_once(
                     t,
-                    "        ref: ${{ github.event_name == 'pull_request' && 'liteinst-main' || github.sha }}\n",
+                    "        ref: ${{ github.sha }}\n",
                     "        ref: some-branch\n",
                 )
             },
@@ -1863,7 +1732,7 @@ fn mutants() -> Vec<Mutant> {
         mutant(
             "a quote inside a flow sequence",
             Kind::Workflow,
-            |t| replace_once(t, "        type: string\n", "        type: [string, 'x]\n"),
+            |t| replace_once(t, "        submodules: false\n", "        submodules: [false, 'x]\n"),
             "a flow sequence holding more",
         ),
         mutant(
@@ -1907,19 +1776,19 @@ fn mutants() -> Vec<Mutant> {
         mutant(
             "a space-# comment inside a flow sequence",
             Kind::Workflow,
-            |t| replace_once(t, "        type: string\n", "        type: [string #]\n"),
+            |t| replace_once(t, "        submodules: false\n", "        submodules: [false #]\n"),
             "a flow sequence holding more",
         ),
         mutant(
             "a tab-# comment inside a flow sequence",
             Kind::Workflow,
-            |t| replace_once(t, "        type: string\n", "        type: [string,\t#]\n"),
+            |t| replace_once(t, "        submodules: false\n", "        submodules: [false,\t#]\n"),
             "a flow sequence holding more",
         ),
         mutant(
             "a double quote inside a flow sequence",
             Kind::Workflow,
-            |t| replace_once(t, "        type: string\n", "        type: [string, \"x]\n"),
+            |t| replace_once(t, "        submodules: false\n", "        submodules: [false, \"x]\n"),
             "a flow sequence holding more",
         ),
         mutant(
@@ -1939,30 +1808,6 @@ fn mutants() -> Vec<Mutant> {
             Kind::Workflow,
             |t| replace_once(t, "      id: mode\n", ""),
             "pinned Mode step",
-        ),
-        mutant(
-            "the Mode step's LITEINST2_SHA fixed",
-            Kind::Workflow,
-            |t| {
-                replace_once(
-                    t,
-                    "        LITEINST2_SHA: ${{ inputs.liteinst2_sha }}\n      run: |\n        set -euo pipefail\n        # Total over the event",
-                    "        LITEINST2_SHA: 0123456789abcdef0123456789abcdef01234567\n      run: |\n        set -euo pipefail\n        # Total over the event",
-                )
-            },
-            "pinned Mode step",
-        ),
-        mutant(
-            "the LiteInst step's LITEINST2_SHA fixed",
-            Kind::Workflow,
-            |t| {
-                replace_once(
-                    t,
-                    "        MODE: ${{ steps.mode.outputs.mode }}\n        LITEINST2_SHA: ${{ inputs.liteinst2_sha }}\n",
-                    "        MODE: ${{ steps.mode.outputs.mode }}\n        LITEINST2_SHA: 0123456789abcdef0123456789abcdef01234567\n",
-                )
-            },
-            "pinned LiteInst step",
         ),
         // A value that begins with more white space after `KEY: `, which YAML
         // reads as a value form the classifier would otherwise never see (the
@@ -2116,19 +1961,6 @@ fn mutants() -> Vec<Mutant> {
                 )
             },
             "the push trigger on liteinst-main is missing",
-        ),
-        mutant(
-            "the workflow_call trigger only inside a `name: |` block",
-            Kind::Workflow,
-            |t| {
-                let t = replace_once(t, "  workflow_call:\n", "")?;
-                replace_once(
-                    &t,
-                    "name: E2E compare\n",
-                    "name: |\n  E2E compare\n  workflow_call:\n",
-                )
-            },
-            "the workflow_call trigger is missing",
         ),
         mutant(
             "an upload named only inside a run body",
@@ -2303,14 +2135,13 @@ const PINNED: &str = r###"name: E2E compare
 # earlier step's accidental change; an earlier step that commits its change
 # or redirects git is guarded only by review of this pinned file.
 #
-# It runs for every push to liteinst-main, weekly, on dispatch, and for every
-# rrnewton/liteinst2 pull request, whose workflow calls this one with the
-# pull request's head commit (liteinst2_sha): Reverie's liteinst-main is then
-# built against that LiteInst. Best-effort signal only: it never gates a
-# Reverie merge and must never become a required status check. For a
-# liteinst2 pull request, this job's conclusion at the pull request's exact
-# head commit is the merge evidence; a skipped, absent or cancelled run is no
-# verdict.
+# It runs for every push to liteinst-main, weekly and on dispatch. LiteInst
+# is part of this tree (liteinst/), so a LiteInst change is a Reverie change
+# and is compared here; the former cross-repository mode, in which an
+# rrnewton/liteinst2 pull request called this workflow with its head commit,
+# is gone with that separate tree. Best-effort signal only: it never gates a
+# Reverie merge and must never become a required status check; a skipped,
+# absent or cancelled run is no verdict.
 #
 # scripts/check-e2e-compare.rs pins this file byte for byte and checks its
 # structure (validate.sh runs it): change the two together.
@@ -2320,12 +2151,6 @@ on:
   schedule:
     - cron: "41 5 * * 2"
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      liteinst2_sha:
-        description: The rrnewton/liteinst2 commit a pull request compares.
-        type: string
-        required: true
 
 permissions:
   contents: read
@@ -2351,34 +2176,23 @@ jobs:
     - uses: actions/checkout@v4
       timeout-minutes: 2
       with:
-        repository: ${{ github.event_name == 'pull_request' && 'rrnewton/reverie' || github.repository }}
-        ref: ${{ github.event_name == 'pull_request' && 'liteinst-main' || github.sha }}
+        repository: ${{ github.repository }}
+        ref: ${{ github.sha }}
         submodules: false
     - name: Mode
       id: mode
       timeout-minutes: 1
       shell: bash
-      env:
-        LITEINST2_SHA: ${{ inputs.liteinst2_sha }}
       run: |
         set -euo pipefail
-        # Total over the event and the input, before anything is built.
+        # Total over the event, before anything is built.
         case $GITHUB_EVENT_NAME in
           push | schedule | workflow_dispatch) mode=reverie ;;
-          pull_request) mode=liteinst2-pr ;;
           *)
             printf '::error::e2e-compare does not run for event %q\n' "$GITHUB_EVENT_NAME"
             exit 1
             ;;
         esac
-        if [[ $mode == reverie && -n $LITEINST2_SHA ]]; then
-          printf '::error::liteinst2_sha given outside a liteinst2 pull request call: %q\n' "$LITEINST2_SHA"
-          exit 1
-        fi
-        if [[ $mode == liteinst2-pr && ! $LITEINST2_SHA =~ ^[0-9a-f]{40}$ ]]; then
-          printf '::error::liteinst2_sha missing or not a 40-hex commit: %q\n' "$LITEINST2_SHA"
-          exit 1
-        fi
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "e2e-compare mode: $mode"
     - name: Dependencies
@@ -2404,7 +2218,6 @@ jobs:
       shell: bash
       env:
         MODE: ${{ steps.mode.outputs.mode }}
-        LITEINST2_SHA: ${{ inputs.liteinst2_sha }}
       run: |
         set -euo pipefail
         {
@@ -2412,83 +2225,32 @@ jobs:
           echo "- mode: $MODE"
           echo "- reverie: $(git rev-parse HEAD)"
         } >> "$GITHUB_STEP_SUMMARY"
+        # LiteInst is part of this tree: each crate must resolve to its
+        # in-tree path (liteinst/), never to a registry or git source.
         crates=(liteinst liteinst-aarch64 liteinst-aarch64-patch)
-        declare -A want
-        if [[ $MODE == liteinst2-pr ]]; then
-          # Reverie's liteinst-main, built against the pull request's LiteInst.
-          src="$RUNNER_TEMP/liteinst2"
-          git init -q "$src"
-          git -C "$src" fetch -q --depth 1 https://github.com/rrnewton/liteinst2 "$LITEINST2_SHA"
-          git -C "$src" checkout -q --detach FETCH_HEAD
-          got=$(git -C "$src" rev-parse HEAD)
-          if [[ $got != "$LITEINST2_SHA" ]]; then
-            echo "::error::the liteinst2 checkout is $got, not $LITEINST2_SHA"
+        root=$(pwd -P)
+        declare -A dir=(
+          [liteinst]="$root/liteinst"
+          [liteinst-aarch64]="$root/liteinst/crates/liteinst-aarch64"
+          [liteinst-aarch64-patch]="$root/liteinst/crates/liteinst-aarch64-patch"
+        )
+        for crate in "${crates[@]}"; do
+          if ! grep -qx "name = \"$crate\"" "${dir[$crate]}/Cargo.toml"; then
+            echo "::error::this tree has no package $crate in ${dir[$crate]}"
             exit 1
           fi
-          echo "- liteinst2: $got" >> "$GITHUB_STEP_SUMMARY"
-          declare -A dir=(
-            [liteinst]="$src"
-            [liteinst-aarch64]="$src/crates/liteinst-aarch64"
-            [liteinst-aarch64-patch]="$src/crates/liteinst-aarch64-patch"
-          )
-          for crate in "${crates[@]}"; do
-            if ! grep -qx "name = \"$crate\"" "${dir[$crate]}/Cargo.toml"; then
-              echo "::error::liteinst2 $got has no package $crate in ${dir[$crate]}"
-              exit 1
-            fi
-            want[$crate]="path ${dir[$crate]}"
-          done
-          config="${CARGO_HOME:-$HOME/.cargo}/config.toml"
-          if [[ -e $config ]]; then
-            echo "::error::$config exists; refusing to replace it with the liteinst2 patch"
-            exit 1
-          fi
-          mkdir -p "$(dirname "$config")"
-          {
-            echo '[patch.crates-io]'
-            echo "liteinst = { path = \"${dir[liteinst]}\" }"
-            echo '[patch."https://github.com/rrnewton/liteinst2"]'
-            echo "liteinst-aarch64 = { path = \"${dir[liteinst-aarch64]}\" }"
-            echo "liteinst-aarch64-patch = { path = \"${dir[liteinst-aarch64-patch]}\" }"
-          } > "$config"
-          cargo update -p liteinst -p liteinst-aarch64 -p liteinst-aarch64-patch
-        else
-          # The sources the manifest pins, never the lock (which cargo tree
-          # --locked only echoes): liteinst from crates.io at 0.2.x, and the
-          # two liteinst2 crates as git sources at the manifest's one rev.
-          revs=$(grep -E '^liteinst-aarch64(-patch)? = \{.*git = "https://github\.com/rrnewton/liteinst2"' reverie-liteinst/Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | sort -u || true)
-          pins=$(printf '%s\n' "$revs" | grep -c . || true)
-          if [[ $pins != 1 ]]; then
-            echo "::error::reverie-liteinst/Cargo.toml does not pin one liteinst2 rev: ${revs:-none}"
-            exit 1
-          fi
-          rev=${revs#rev = \"}
-          rev=${rev%\"}
-          want[liteinst]='registry ^liteinst v0\.2\.[0-9]+$'
-          for crate in liteinst-aarch64 liteinst-aarch64-patch; do
-            want[$crate]="git ^$crate v[0-9][^ ]* \\(https://github\\.com/rrnewton/liteinst2\\?rev=$rev#${rev:0:8}[0-9a-f]*\\)\$"
-          done
-        fi
-        # The identity check, in both modes and never skipped: each crate
-        # resolves to the source its mode requires, and any other source
-        # (a path in reverie mode, the registry in pull request mode) fails.
+        done
+        # The identity check, never skipped: each crate resolves to its
+        # in-tree path, and any other source fails.
         for crate in "${crates[@]}"; do
           if ! tree=$(cargo tree --locked --workspace --target x86_64-unknown-linux-gnu -i "$crate" --depth 0); then
             echo "::error::cargo tree -i $crate failed"
             exit 1
           fi
           line=${tree%%$'\n'*}
-          kind=${want[$crate]%% *}
-          expected=${want[$crate]#* }
-          ok=0
-          if [[ $kind == path ]]; then
-            [[ $line == "$crate v"*" ($expected)" ]] && ok=1
-          else
-            [[ $line =~ $expected ]] && ok=1
-          fi
           echo "- $crate: $line" >> "$GITHUB_STEP_SUMMARY"
-          if ((ok == 0)); then
-            echo "::error::$crate resolves to '$line', not the $kind source mode $MODE requires ($expected)"
+          if [[ $line != "$crate v"*" (${dir[$crate]})" ]]; then
+            echo "::error::$crate resolves to '$line', not its in-tree path ${dir[$crate]}"
             exit 1
           fi
         done

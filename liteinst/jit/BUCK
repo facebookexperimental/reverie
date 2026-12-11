@@ -1,0 +1,153 @@
+load("@fbcode//hermetic_infra/reverie/fb-only:defs.bzl", "REVERIE_ONCALL", "run_gated_only")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
+load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
+
+oncall(REVERIE_ONCALL)
+
+# liteinst-jit, LiteInst's direct-block translator. Linux x86-64 only.
+
+_X86_64_LINUX = [
+    "ovr_config//cpu:x86_64",
+    "ovr_config//os:linux",
+]
+
+# Test and binary targets link with the system allocator, as Cargo does:
+# fbcode's default jemalloc starts a background thread, and the native
+# fixtures require a single-threaded process.
+
+_DEPS = [
+    "fbsource//third-party/rust:iced-x86",
+    "fbsource//third-party/rust:libc",
+    "//hermetic_infra/reverie/liteinst:liteinst-x86",
+]
+
+rust_library(
+    name = "liteinst-jit",
+    srcs = glob([
+        "*.md",
+        "src/**",
+    ]),
+    crate = "liteinst_jit",
+    crate_root = "src/lib.rs",
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    deps = _DEPS,
+)
+
+# The crate with `test-seams`, which its self dev-dependency enables for its
+# unit tests, integration tests and the [[bin]]s those tests run.
+rust_library(
+    name = "liteinst-jit-test-seams",
+    srcs = glob([
+        "*.md",
+        "src/**",
+    ]),
+    crate = "liteinst_jit",
+    crate_root = "src/lib.rs",
+    features = ["test-seams"],
+    target_compatible_with = _X86_64_LINUX,
+    unittests = False,
+    visibility = [],
+    deps = _DEPS,
+)
+
+# Every file of the package, laid out as in the source tree, for the tests'
+# CARGO_MANIFEST_DIR.
+buck_filegroup(
+    name = "jit-test-tree",
+    srcs = {
+        src: src
+        for src in glob(
+            ["**"],
+            exclude = ["BUCK"],
+        )
+    },
+)
+
+# This package's Cargo manifest, for the root cargo-manifests group.
+buck_filegroup(
+    name = "cargo-manifests",
+    srcs = {"Cargo.toml": "Cargo.toml"},
+)
+
+rust_unittest(
+    name = "liteinst-jit-unittest",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUCK"],
+    ),
+    allocator = "malloc",
+    crate = "liteinst_jit",
+    crate_root = "src/lib.rs",
+    env = {"CARGO_MANIFEST_DIR": "$(location :jit-test-tree)"},
+    features = ["test-seams"],
+    resources = [":jit-test-tree"],
+    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=$(location :jit-test-tree)"],
+    target_compatible_with = _X86_64_LINUX,
+    deps = _DEPS,
+)
+
+# The [[bin]]s: the run tool and the helper children the integration tests
+# spawn through CARGO_BIN_EXE_<name>, with `test-seams` as Cargo builds them
+# for the tests.
+_BINS = {
+    "liteinst-jit-custody-child": "src/bin/custody_child.rs",
+    "liteinst-jit-o1-child": "src/bin/o1_child.rs",
+    "liteinst-jit-remote-child": "src/bin/remote_child.rs",
+    "liteinst-jit-run": "src/bin/run.rs",
+    "liteinst-jit-signal-native-child": "src/bin/signal_native_child.rs",
+}
+
+[
+    rust_binary(
+        name = "{}-test-bin".format(name),
+        srcs = glob(["src/bin/**"]),
+        allocator = "malloc",
+        crate = name.replace("-", "_"),
+        crate_root = root,
+        target_compatible_with = _X86_64_LINUX,
+        unittests = False,
+        deps = _DEPS + [":liteinst-jit-test-seams"],
+    )
+    for name, root in _BINS.items()
+]
+
+_TEST_ENV = dict(
+    {"CARGO_BIN_EXE_" + name: "$(location :{}-test-bin)".format(name) for name in _BINS},
+    CARGO_MANIFEST_DIR = "$(location :jit-test-tree)",
+    # Cargo's target/tmp: a writable scratch directory.
+    CARGO_TARGET_TMPDIR = "/tmp",
+)
+
+_TESTS = [f.removeprefix("tests/").removesuffix(".rs") for f in glob(["tests/*.rs"])]
+
+# Tests built in CI but run only through gated runs, each with why: they
+# compare translated runs in the helper children (CARGO_BIN_EXE_*) with
+# native signal delivery, which seccomp-filtered CI containers change.
+_GATED_TESTS = {
+    "remote_signal": "helper-child signal comparison against native delivery",
+    "remote_signal_gate": "helper-child signal comparison against native delivery",
+    "remote_signal_rt": "helper-child signal comparison against native delivery",
+}
+
+[
+    rust_unittest(
+        name = "liteinst-jit-{}-test".format(test.replace("_", "-")),
+        srcs = glob(
+            ["**"],
+            exclude = ["BUCK"],
+        ),
+        allocator = "malloc",
+        crate = test,
+        crate_root = "tests/{}.rs".format(test),
+        env = _TEST_ENV,
+        labels = run_gated_only() if test in _GATED_TESTS else [],
+        resources = [":jit-test-tree"] + [":{}-test-bin".format(name) for name in _BINS],
+        rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _TEST_ENV.items()],
+        target_compatible_with = _X86_64_LINUX,
+        deps = _DEPS + [":liteinst-jit-test-seams"],
+    )
+    for test in _TESTS
+]

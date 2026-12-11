@@ -1,0 +1,6 @@
+# LiteInst's own formatting: rustfmt's defaults, as upstream liteinst2 checks
+# them (`cargo fmt --all -- --check`, no rustfmt.toml). Reverie's Rustfmt gate
+# checks liteinst/ with this file instead of the root rustfmt.toml
+# (ci/rustfmt-scopes.txt); several liteinst tests compare their sources byte
+# for byte, so the imported files keep their upstream formatting.
+edition = "2024"

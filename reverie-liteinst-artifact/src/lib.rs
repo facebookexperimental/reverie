@@ -2071,8 +2071,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "Cargo.toml",
-        791,
-        "f4c2f3f57486b4e023b61bf1a695a16677e7144d8da7d8ff2ccbff8967ab87f8",
+        1230,
+        "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
     ),
     (
         "reverie-liteinst-artifact/Cargo.toml",
@@ -2226,8 +2226,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie-liteinst/Cargo.toml",
-        7150,
-        "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
+        7026,
+        "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
     ),
     (
         "reverie-liteinst/src/lib.rs",
@@ -45116,6 +45116,16 @@ mod tests {
             685921,
             "3e3b6d7662f07b286014429f0c6a04c4954bb1f081345a43be1454ed4e57d310",
         ),
+        (
+            "Cargo.toml",
+            1230,
+            "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7026,
+            "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45277,6 +45287,10 @@ mod tests {
         (
             173,
             "c22d907a76e3329428502ecec8dfac856ba77edb0aebe5a45525fa367889d32f",
+        ),
+        (
+            175,
+            "d431d4d909819fa92fe08d2d27560801f70144e8c8507253373402e1143950ec",
         ),
     ];
 
@@ -47772,6 +47786,16 @@ mod tests {
                 "reverie-inguest/src/guest/host.rs",
                 454643,
                 "5cc00875e963e66f5f9c0fa0a8db5b31b78f11f64848b0425c641a604e3f90a3",
+            ),
+            (
+                "Cargo.toml",
+                791,
+                "f4c2f3f57486b4e023b61bf1a695a16677e7144d8da7d8ff2ccbff8967ab87f8",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7150,
+                "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
@@ -80018,6 +80042,15 @@ pub mod private_static {
     // update.
     const REVERIE_WORKSPACE_PACKAGES: &[&str] = &[
         "linux-ns-model",
+        "liteinst",
+        "liteinst-aarch64",
+        "liteinst-aarch64-patch",
+        "liteinst-admission",
+        "liteinst-artifact",
+        "liteinst-inprocess",
+        "liteinst-jit",
+        "liteinst-launch",
+        "liteinst-x86",
         "nostd-print",
         "reverie-core",
         "reverie-examples",

@@ -1,0 +1,16 @@
+[package]
+name = "liteinst-admission"
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.94"
+description = "Conservative x86-64 admission facts and publication model for LiteInst"
+license = "BSD-2-Clause"
+repository = "https://github.com/rrnewton/liteinst2"
+readme = "README.md"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder"] }
+liteinst = { version = "0.2.0", path = "../.." }

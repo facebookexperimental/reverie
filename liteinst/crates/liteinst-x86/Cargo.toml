@@ -1,0 +1,26 @@
+[package]
+name = "liteinst-x86"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.94"
+license = "BSD-2-Clause"
+repository = "https://github.com/rrnewton/liteinst2"
+description = "Shared descriptive x86 decode and selected-operand facts"
+readme = "README.md"
+
+# Portable no_std decoder; docs are built for the primary target only,
+# to match the rest of the published cohort.
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["decoder"] }
+
+[features]
+default = ["std"]
+std = ["iced-x86/std"]
+instr-info = ["iced-x86/instr_info"]
+
+# A freestanding consumer disables defaults and selects iced-x86/no_std in
+# its independent dependency graph. Do not expose an opposing no_std feature:
+# workspace --all-features must not select both iced memory modes.

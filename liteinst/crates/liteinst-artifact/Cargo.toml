@@ -1,0 +1,15 @@
+[package]
+name = "liteinst-artifact"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.94"
+license = "BSD-2-Clause"
+repository = "https://github.com/rrnewton/liteinst2"
+readme = "README.md"
+description = "Bounded content metadata and sparse overlays for liteinst"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+sha2 = "=0.10.9"

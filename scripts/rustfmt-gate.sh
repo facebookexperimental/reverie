@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 # The Rustfmt gate for the Reverie workspace: the workspace pass plus a
 # direct check of every file reached only through include!.
 #
@@ -8,9 +14,12 @@
 # reach their bodies that way (`mod real { include!("real_bodies/<bin>.rs"); }`),
 # so derive every literal include! target under reverie-liteinst/src/bin
 # and check those files directly; rustfmt follows each one's own
-# #[path] modules from there. The include targets elsewhere in the
-# workspace (in reverie-kvm, reverie-linuxemu, reverie-ptrace,
-# safeptrace and others) remain outside this gate.
+# #[path] modules from there. Each scoped tree (ci/rustfmt-scopes.txt)
+# gets the same direct check of every include! target under it, and any
+# include! there whose argument is not one plain string literal fails.
+# The include targets elsewhere in the workspace (in reverie-kvm,
+# reverie-linuxemu, reverie-ptrace, safeptrace and others) remain
+# outside this gate.
 #
 # Callers: validate.sh, the DAG node in ci/dag/validate.json, and the
 # format steps of the nightly and extended GitHub workflows. Keep all
@@ -57,12 +66,22 @@
 # written file must be exactly the list; any failure exits 2 before
 # anything is checked. `rustfmt-gate.sh --check-exclusions` runs those
 # checks alone.
+#
+# Scoped trees (ci/rustfmt-scopes.txt, one `DIR REASON` per line) keep a
+# rustfmt.toml of their own: imported code formatted under its upstream's
+# settings. The workspace pass ignores each DIR (an anchored `/DIR/`
+# entry in the same generated `ignore` list), and a third pass runs the
+# same pinned cargo fmt over the workspace packages under DIR with
+# --config-path DIR/rustfmt.toml. Each DIR must be a repository-relative
+# directory holding a rustfmt.toml that sets no `ignore`, listed once,
+# with at least one workspace package under it; any failure exits 2.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 
 EXCLUSIONS=ci/rustfmt-exclusions.txt
+SCOPES=ci/rustfmt-scopes.txt
 PIN=ci/rustfmt-toolchain.toml
 refuse() {
     echo "rustfmt gate: $*" >&2
@@ -183,6 +202,49 @@ done
 
 # The configuration both passes use: rustfmt.toml unchanged plus an
 # `ignore` list of exactly the listed paths.
+# The scoped trees: DIR REASON, as the exclusion list's PATH REASON.
+scopes=()
+declare -A scoped=()
+if [[ -f $SCOPES ]]; then
+    number=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        number=$((number + 1))
+        if [[ $line == *$'\t'* ]]; then
+            refuse "$SCOPES:$number: has a tab; separate DIR and REASON with spaces"
+        fi
+        [[ $line == \#* || -z ${line//[[:space:]]/} ]] && continue
+        if [[ $line == [[:space:]]* ]]; then
+            refuse "$SCOPES:$number: starts with whitespace (expected DIR REASON)"
+        fi
+        dir=${line%%[[:space:]]*}
+        reason=${line#"$dir"}
+        reason=${reason#"${reason%%[![:space:]]*}"}
+        if [[ -z $reason ]]; then
+            refuse "$SCOPES:$number: \`$dir\` has no reason (expected DIR REASON)"
+        fi
+        if [[ $dir == /* || $dir == */ || /$dir/ == *//* || /$dir/ == */./* ||
+            /$dir/ == */../* || $dir =~ $pattern_chars ]]; then
+            refuse "$SCOPES:$number: \`$dir\` is not a repository-relative directory free of gitignore pattern characters"
+        fi
+        if [[ -n ${scoped[$dir]:-} ]]; then
+            refuse "$SCOPES:$number: \`$dir\` is listed twice"
+        fi
+        scoped[$dir]=1
+        if [[ ! -d $dir || -L $dir || ! -f $dir/rustfmt.toml || -L $dir/rustfmt.toml ]]; then
+            refuse "$SCOPES:$number: \`$dir\` is not a directory holding a regular rustfmt.toml"
+        fi
+        if grep -Eq '^[[:space:]]*ignore[[:space:]]*=' "$dir/rustfmt.toml"; then
+            refuse "$SCOPES:$number: $dir/rustfmt.toml sets \`ignore\`; the only files the gate may skip are $EXCLUSIONS's"
+        fi
+        for path in "${excluded[@]}"; do
+            if [[ $path == "$dir"/* ]]; then
+                refuse "$SCOPES:$number: $EXCLUSIONS lists \`$path\`, which is under the scoped tree \`$dir\`"
+            fi
+        done
+        scopes+=("$dir")
+    done < "$SCOPES"
+fi
+
 [[ -f rustfmt.toml ]] || refuse "no rustfmt.toml in $ROOT"
 if grep -Eq '^[[:space:]]*ignore[[:space:]]*=' rustfmt.toml; then
     refuse "rustfmt.toml sets \`ignore\`; the only files the gate may skip are $EXCLUSIONS's"
@@ -196,6 +258,9 @@ trap 'rm -f -- "$config"' EXIT
     for path in "${excluded[@]}"; do
         printf '    "%s",\n' "$path"
     done
+    for dir in "${scopes[@]}"; do
+        printf '    "/%s/",\n' "$dir"
+    done
     printf ']\n'
 } > "$config" || refuse "cannot write $config"
 # Read the written file back: one `ignore` key, its entries exactly the
@@ -203,17 +268,21 @@ trap 'rm -f -- "$config"' EXIT
 keys=$(grep -Ec '^[[:space:]]*ignore[[:space:]]*=' "$config")
 ignored=$(sed -n '/^ignore = \[$/,/^\]$/s/^    "\(.*\)",$/\1/p' "$config")
 expected=
-if ((${#excluded[@]} > 0)); then
-    expected=$(printf '%s\n' "${excluded[@]}")
+if ((${#excluded[@]} + ${#scopes[@]} > 0)); then
+    expected=$(
+        printf '%s\n' "${excluded[@]}"
+        printf '/%s/\n' "${scopes[@]}"
+    )
+    expected=$(grep -v '^$\|^//$' <<< "$expected")
 fi
 if [[ $keys != 1 || $ignored != "$expected" ]]; then
-    refuse "$config ignores [${ignored//$'\n'/ }], but $EXCLUSIONS lists [${excluded[*]}]"
+    refuse "$config ignores [${ignored//$'\n'/ }], but $EXCLUSIONS lists [${excluded[*]}] and $SCOPES [${scopes[*]}]"
 fi
 if ! cmp -s -n "$(wc -c < rustfmt.toml)" rustfmt.toml "$config"; then
     refuse "$config does not start with rustfmt.toml unchanged"
 fi
 if [[ $mode == exclusions ]]; then
-    echo "rustfmt gate: $EXCLUSIONS is consistent: ${#excluded[@]} excluded file(s), each a file with a reason, and exactly those in the generated \`ignore\` list"
+    echo "rustfmt gate: $EXCLUSIONS is consistent: ${#excluded[@]} excluded file(s), each a file with a reason, and exactly those in the generated \`ignore\` list; $SCOPES: ${#scopes[@]} scoped tree(s)"
     exit 0
 fi
 
@@ -354,4 +423,78 @@ fi
         rc=$status
     fi
 }
+
+# The scoped trees: the same pinned cargo fmt over the workspace packages
+# under each DIR, with DIR's own rustfmt.toml, then the same formatter
+# directly on every include! target under DIR (any other include! form
+# fails the gate).
+if ((${#scopes[@]} > 0)); then
+    metadata=$(cargo metadata --no-deps --format-version 1) ||
+        refuse "cargo metadata failed; cannot find the scoped trees' packages"
+fi
+for dir in "${scopes[@]}"; do
+    packages=$(python3 -I -c '
+import json, os, sys
+root, scope = sys.argv[1], os.path.join(sys.argv[1], sys.argv[2])
+data = json.load(sys.stdin)
+members = set(data["workspace_members"])
+for package in data["packages"]:
+    manifest_dir = os.path.dirname(package["manifest_path"])
+    if package["id"] in members and (manifest_dir == scope or manifest_dir.startswith(scope + os.sep)):
+        print(package["name"])
+' "$ROOT" "$dir" <<< "$metadata") || refuse "cannot list the workspace packages under $dir"
+    [[ -n $packages ]] || refuse "$SCOPES: no workspace package is under the scoped tree \`$dir\`"
+    package_args=()
+    while IFS= read -r package; do
+        package_args+=(-p "$package")
+    done <<< "$packages"
+    echo "rustfmt gate: scoped tree $dir ($((${#package_args[@]} / 2)) packages) with $dir/rustfmt.toml" >&2
+    REVERIE_RUSTFMT_GATE_RUSTFMT=$rustfmt_bin RUSTFMT=$wrapper "$cargo_fmt_bin" "${package_args[@]}" -- "${check[@]}" --config-path "$dir/rustfmt.toml" || {
+        status=$?
+        if ((rc == 0)); then
+            rc=$status
+        fi
+    }
+    # Every include! invocation under DIR, of any spelling, found by a
+    # tokenizer that skips comments and string, raw-string and char
+    # literals: cargo fmt does not expand include!, so a file reached only
+    # that way is otherwise never parsed. An invocation whose argument is
+    # one plain string literal in parentheses, naming a .rs file, has that
+    # file checked directly with DIR's rustfmt.toml (a target that a module
+    # also reaches is checked twice, which costs nothing). Any other form
+    # (a raw string, brackets or braces, a macro argument) fails the gate
+    # by file:line: the gate cannot tell what it would include. The scanner
+    # (scripts/rustfmt-include-scan.py) proves its own classification first.
+    scope_edition=$(sed -n 's/^edition = "\([0-9]*\)".*/\1/p' "$dir/Cargo.toml" | head -n 1)
+    [[ -n $scope_edition ]] || refuse "could not read the edition from $dir/Cargo.toml"
+    python3 -I -B scripts/rustfmt-include-scan.py --self-test >&2 ||
+        refuse "the include! scanner's self-test failed"
+    include_sites=$(python3 -I -B scripts/rustfmt-include-scan.py "$dir") || refuse "the include! scan of $dir failed"
+    include_targets=()
+    declare -A include_seen=()
+    while IFS=$'\t' read -r kind file number target; do
+        [[ -n $kind ]] || continue
+        if [[ $kind != OK ]]; then
+            echo "rustfmt gate: $file:$number: unrecognized include form: $target" >&2
+            if ((rc == 0)); then
+                rc=1
+            fi
+            continue
+        fi
+        path=$(dirname "$file")/$target
+        [[ -f $path ]] || refuse "$file:$number includes \`$target\`, which is not a file"
+        [[ -n ${include_seen[$path]:-} ]] && continue
+        include_seen[$path]=1
+        include_targets+=("$path")
+    done <<< "$include_sites"
+    if ((${#include_targets[@]} > 0)); then
+        echo "rustfmt gate: scoped tree $dir: ${#include_targets[@]} include! target(s) checked directly" >&2
+        "$rustfmt_bin" --edition "$scope_edition" "${check[@]}" --config-path "$dir/rustfmt.toml" "${include_targets[@]}" || {
+            status=$?
+            if ((rc == 0)); then
+                rc=$status
+            fi
+        }
+    fi
+done
 exit $rc

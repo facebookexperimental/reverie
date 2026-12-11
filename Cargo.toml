@@ -1,11 +1,22 @@
 [workspace]
 resolver = "2"
+# liteinst/ is LiteInst, folded in from github.com/rrnewton/liteinst2 with its
+# crate names and versions unchanged.
 members = [
     "experimental/nostd-print",
     "experimental/reverie-rpc-macros",
     "experimental/reverie-rpc",
     "experimental/riptrace/rpc",
     "linux-ns-model",
+    "liteinst",
+    "liteinst/crates/liteinst-aarch64",
+    "liteinst/crates/liteinst-aarch64-patch",
+    "liteinst/crates/liteinst-admission",
+    "liteinst/crates/liteinst-artifact",
+    "liteinst/crates/liteinst-inprocess",
+    "liteinst/crates/liteinst-launch",
+    "liteinst/crates/liteinst-x86",
+    "liteinst/jit",
     "reverie",
     "reverie-inguest",
     "reverie-examples",
