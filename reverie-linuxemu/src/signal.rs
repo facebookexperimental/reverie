@@ -342,6 +342,28 @@ impl Default for ProcessSignalState {
 }
 
 impl ProcessSignalState {
+    /// A first image's state: the signals in `ignored` (bit `n - 1` for
+    /// signal `n`) ignored, as a process keeps them across exec, and every
+    /// other action the default. SIGKILL and SIGSTOP cannot be ignored.
+    pub(crate) fn inheriting(ignored: u64) -> Self {
+        let mut state = Self::default();
+        for signal in 1..=64 {
+            if ignored & (1 << (signal - 1)) != 0
+                && signal != libc::SIGKILL
+                && signal != libc::SIGSTOP
+            {
+                state.dispositions.insert(
+                    signal,
+                    KernelSigaction {
+                        handler: libc::SIG_IGN as u64,
+                        ..KernelSigaction::default()
+                    },
+                );
+            }
+        }
+        state
+    }
+
     pub(crate) fn pending_generation(&self, signal: i32) -> u64 {
         self.pending_generations[usize::try_from(signal).expect("positive signal")]
     }
@@ -584,6 +606,28 @@ pub(crate) fn event_for_thread(signal: i32, pid: i32, tid: i32) -> Result<Signal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A first image's state ignores exactly the inherited signals but SIGKILL
+    /// and SIGSTOP, and has no entry, the default action, for the rest.
+    #[test]
+    fn a_first_image_inherits_its_launchers_ignores() {
+        let bit = |signal: i32| 1u64 << (signal - 1);
+        let inherited = bit(libc::SIGUSR1)
+            | bit(libc::SIGCHLD)
+            | bit(33)
+            | bit(libc::SIGKILL)
+            | bit(libc::SIGSTOP);
+        let state = ProcessSignalState::inheriting(inherited);
+        let ignored: Vec<i32> = state
+            .dispositions
+            .iter()
+            .filter(|(_, action)| action.handler == libc::SIG_IGN as u64)
+            .map(|(&signal, _)| signal)
+            .collect();
+        assert_eq!(ignored, vec![libc::SIGUSR1, libc::SIGCHLD, 33]);
+        assert_eq!(state.dispositions.len(), 3);
+        assert!(ProcessSignalState::inheriting(0).dispositions.is_empty());
+    }
 
     fn thread_event(signal: i32, marker: u8) -> SignalEvent {
         let mut info = signal_info_user(signal, 11, 12, libc::SI_TKILL);

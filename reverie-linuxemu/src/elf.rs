@@ -2662,7 +2662,10 @@ fn load_executable(
             credential_root: launcher.root,
         },
         dumpable: true,
-        process_signals: std::sync::Arc::new(std::sync::Mutex::new(ProcessSignalState::default())),
+        // The signals the launcher ignored stay ignored, as across exec.
+        process_signals: std::sync::Arc::new(std::sync::Mutex::new(
+            ProcessSignalState::inheriting(launcher.ignored_signals),
+        )),
         signal_transaction: Default::default(),
         thread_signals: SharedThreadSignalState::default(),
         signal_dequeue_failure: None,
