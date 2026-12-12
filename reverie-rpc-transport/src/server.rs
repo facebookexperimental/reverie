@@ -583,7 +583,7 @@ impl RpcIssueMonitor {
     pub fn snapshot(&self) -> Vec<ConnectionIssue> {
         self.issues.lock().unwrap().clone()
     }
-    /// Causes past [`MAX_RETAINED_ISSUES`] that were counted, not
+    /// Causes past `MAX_RETAINED_ISSUES` that were counted, not
     /// retained verbatim. Nonzero exactly when the snapshot ends in
     /// the named retention-exhausted marker, so incomplete evidence
     /// is itself named, never silent.

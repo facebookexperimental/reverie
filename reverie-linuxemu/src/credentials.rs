@@ -75,8 +75,10 @@ pub struct LauncherCredentials {
     pub personality: u32,
     /// The signals this process's launcher left ignored, bit `n - 1` for
     /// signal `n`, which a child keeps ignored across exec
-    /// ([`ignored_signals`]), recorded before the executable's constructors;
-    /// none without a record.
+    /// ([`launcher_ignored_signals`]), recorded before the executable's
+    /// constructors; none without a record.
+    ///
+    /// [`launcher_ignored_signals`]: reverie::process::launcher_signals::launcher_ignored_signals
     pub ignored_signals: u64,
 }
 
