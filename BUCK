@@ -494,7 +494,12 @@ rust_unittest(
     autocargo = {"ignore_rule": True},
     crate = "reverie_ptrace",
     crate_root = "reverie-ptrace/src/lib.rs",
-    env = {
+    features = ["nightly"],
+    # Run by :reverie-ptrace-unittest-gated (fb-only/gated_tests).
+    labels = run_gated_only(),
+    named_deps = {"reverie": ":reverie-perf-fixture"},
+    resources = [":ptrace-test-fixtures"],
+    run_env = {
         # Disable leak detection for the `exit_status::test::propagate_exit`
         # test. The test does an early exit post-fork which invokes the ASAN
         # atexit handler code. The Rust test harness never has a chance to
@@ -503,11 +508,6 @@ rust_unittest(
         "ASAN_OPTIONS": "detect_leaks=0",
         "CARGO_MANIFEST_DIR": "$(location :ptrace-test-fixtures)",
     },
-    features = ["nightly"],
-    # Run by :reverie-ptrace-unittest-gated (fb-only/gated_tests).
-    labels = run_gated_only(),
-    named_deps = {"reverie": ":reverie-perf-fixture"},
-    resources = [":ptrace-test-fixtures"],
     # Keep runtime env! paths project-relative across remote compilation.
     # rustc_action applies --env-set after canonicalizing path environment.
     rustc_flags = sanitized_feature
@@ -611,13 +611,13 @@ _PTRACE_TEST_ENV = {
         autocargo = {"ignore_rule": True},
         crate = test,
         crate_root = "reverie-ptrace/tests/{}.rs".format(test),
-        env = dict(_PTRACE_TEST_ENV),
         # The library's features, which Cargo gives the package's test crates.
         features = ["nightly"],
         labels = run_gated_only(),
         link_style = "static",
         named_deps = {"reverie": ":reverie"},
         resources = [":ptrace-test-fixtures"],
+        run_env = dict(_PTRACE_TEST_ENV),
         # As :reverie-ptrace-unittest: keeps env! paths project-relative.
         rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=$(location :ptrace-test-fixtures)"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
@@ -1376,19 +1376,18 @@ rust_unittest(
     # mapped and hands it back, so the exec fails at a later reservation.
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
+    # tests/support/broker_library_tests.rs names its launcher with env!.
+    compile_env = {"CARGO_PKG_NAME": "reverie-linuxemu"},
     crate = "reverie_linuxemu",
     crate_root = "reverie-linuxemu/src/lib.rs",
-    env = {
-        # Relative to the directory the test runs in: this tree's
-        # reverie-linuxemu, wherever fb-only/defs.bzl says Reverie's sources are.
-        "CARGO_MANIFEST_DIR": REVERIE_SOURCE_ROOT + "/reverie-linuxemu",
-        "CARGO_PKG_NAME": "reverie-linuxemu",
-    },
     features = ["broker-metadata-skip"],
     labels = run_gated_only(),
     named_deps = {"reverie": ":reverie"},
     resources = [":reverie-kvm-broker-test-launcher"],
     run_env = {
+        # Relative to the directory the test runs in: this tree's
+        # reverie-linuxemu, wherever fb-only/defs.bzl says Reverie's sources are.
+        "CARGO_MANIFEST_DIR": REVERIE_SOURCE_ROOT + "/reverie-linuxemu",
         # The broker-routed library tests re-run themselves under Cargo's
         # ordinary-main launcher bin (tests/support/broker_library_tests.rs).
         "REVERIE_KVM_TEST_BROKER_LAUNCHER": "$(location :reverie-kvm-broker-test-launcher)",
@@ -2627,7 +2626,7 @@ rpc_transport_library(
         "edge_features": [],
     },
     # Cargo sets this; the guest_log split tests read it with env!.
-    env = {"CARGO_CRATE_NAME": "reverie_rpc_transport"},
+    compile_env = {"CARGO_CRATE_NAME": "reverie_rpc_transport"},
     features = [],
     named_deps = {"reverie": ":reverie"},
     rustc_flags = select({
@@ -2740,13 +2739,13 @@ _RPC_TRANSPORT_TEST_ENV = {
         autocargo = {"ignore_rule": True},
         crate = test,
         crate_root = "reverie-rpc-transport/tests/{}.rs".format(test),
-        env = _RPC_TRANSPORT_TEST_ENV,
         labels = run_gated_only() if test in _RPC_TRANSPORT_GATED_TESTS else [],
         resources = [
             ":reverie-rpc-transport-guest-log-lifecycle-fixture",
             ":reverie-rpc-transport-mapped-rpc-fork-fixture",
             ":rpc-transport-test-fixtures",
         ],
+        run_env = _RPC_TRANSPORT_TEST_ENV,
         # Keep the env! paths project-relative across remote compilation.
         rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _RPC_TRANSPORT_TEST_ENV.items()] + HERMIT_X86_64_V2_RUSTC_FLAGS,
         target_compatible_with = [
@@ -3128,7 +3127,13 @@ _LITEINST_TESTS = [
         autocargo = {"ignore_rule": True},
         crate = test,
         crate_root = "reverie-liteinst/tests/{}.rs".format(test),
-        env = {
+        features = _LITEINST_TEST_FEATURES,
+        labels = [] if test in _LITEINST_PURE_TESTS else run_gated_only(),
+        link_style = "static",
+        # As the guest binaries above.
+        linker_flags = ["-Wl,--no-export-dynamic"],
+        resources = [":liteinst-test-tree"] + [":reverie-liteinst-{}".format(src.replace("_", "-")) for src in _LITEINST_TEST_BINARIES],
+        run_env = {
             # As Cargo sets it when it runs a test; the artifact tests read the
             # workspace through it at run time.
             "CARGO_MANIFEST_DIR": "$(location :liteinst-test-tree)/reverie-liteinst",
@@ -3136,12 +3141,6 @@ _LITEINST_TESTS = [
             # names its allocator-fixture build, whose variant stays gated off.
             "REVERIE_LITEINST_PRELOAD": "$(location :reverie-liteinst-preload[cdylib])",
         },
-        features = _LITEINST_TEST_FEATURES,
-        labels = [] if test in _LITEINST_PURE_TESTS else run_gated_only(),
-        link_style = "static",
-        # As the guest binaries above.
-        linker_flags = ["-Wl,--no-export-dynamic"],
-        resources = [":liteinst-test-tree"] + [":reverie-liteinst-{}".format(src.replace("_", "-")) for src in _LITEINST_TEST_BINARIES],
         # Compile-time env! paths, kept project-relative as in
         # :reverie-ptrace-unittest.
         rustc_flags = [
@@ -3848,7 +3847,6 @@ _EXAMPLES_TEST_PATHS = dict(
         autocargo = {"ignore_rule": True},
         crate = test,
         crate_root = "reverie-examples/tests/{}.rs".format(test),
-        env = dict(_EXAMPLES_TEST_PATHS, REVERIE_REQUIRE_KVM = "1"),
         flagged_deps = _EXAMPLES_TEST_FLAGGED_DEPS.get(test, []),
         labels = run_gated_only(),
         # A dev-mode shared link keeps reverie-liteinst's selected_backing(),
@@ -3861,6 +3859,7 @@ _EXAMPLES_TEST_PATHS = dict(
             ":reverie-examples-parallel-tasks",
         ]
         + [":reverie-examples-{}".format(bin.replace("_", "-")) for bin in _EXAMPLES_BINS],
+        run_env = dict(_EXAMPLES_TEST_PATHS, REVERIE_REQUIRE_KVM = "1"),
         # Keep the env! paths project-relative across remote compilation.
         rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _EXAMPLES_TEST_PATHS.items()],
         target_compatible_with = [
