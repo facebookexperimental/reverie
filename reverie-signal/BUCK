@@ -71,12 +71,15 @@ rust_unittest(
     name = "reverie-signal-unittest",
     srcs = glob(["src/**/*.rs"]),
     autocargo = {"ignore_rule": True},
-    crate = "reverie_signal",
-    crate_root = "src/lib.rs",
-    env = {
+    compile_env = {
         "CARGO_MANIFEST_DIR": "$(location :signal-test-fixtures)",
     },
+    crate = "reverie_signal",
+    crate_root = "src/lib.rs",
     resources = [":signal-test-fixtures"],
+    run_env = {
+        "CARGO_MANIFEST_DIR": "$(location :signal-test-fixtures)",
+    },
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
