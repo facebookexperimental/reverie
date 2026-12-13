@@ -1319,12 +1319,12 @@ rust_unittest(
         "reverie-linuxemu/tests/support/**/*.rs",
     ]),
     autocargo = {"ignore_rule": True},
-    crate = "reverie_kvm",
-    crate_root = "reverie-kvm/src/lib.rs",
-    env = {
+    compile_env = {
         "CARGO_MANIFEST_DIR": "$(location :kvm-signal-abi-fixtures)",
         "CARGO_PKG_NAME": "reverie-kvm",
     },
+    crate = "reverie_kvm",
+    crate_root = "reverie-kvm/src/lib.rs",
     # Run by :reverie-kvm-unittest-gated (fb-only/gated_tests).
     labels = run_gated_only(),
     named_deps = {"reverie": ":reverie"},
@@ -2864,13 +2864,13 @@ rust_unittest(
     autocargo = {"ignore_rule": True},
     crate = "reverie_liteinst",
     crate_root = "reverie-liteinst/src/lib.rs",
-    env = {
+    link_style = "static",
+    resources = [":liteinst-workspace-manifests"],
+    run_env = {
         # reverie-liteinst/ in the staged manifests; fbcode test runners
         # rewrite the run-time value to the staged resources path.
         "CARGO_MANIFEST_DIR": "$(location :liteinst-workspace-manifests)/reverie-liteinst",
     },
-    link_style = "static",
-    resources = [":liteinst-workspace-manifests"],
     rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
@@ -3350,10 +3350,10 @@ rust_library(
     )
     + ["reverie-liteinst-preload/build.rs"],
     autocargo = {"ignore_rule": True},
+    compile_env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     crate = "reverie_liteinst_preload",
     crate_root = "reverie-liteinst-preload/src/lib.rs",
     doctests = False,
-    env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     # Site patching comes from the :reverie-liteinst-sitepatch dependency,
     # as Cargo's default `liteinst` feature forwards it there; this crate's
     # own sources read no feature cfg.
@@ -3501,10 +3501,10 @@ rust_library(
     )
     + ["reverie-liteinst-preload/build.rs"],
     autocargo = {"ignore_rule": True},
+    compile_env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     crate = "reverie_liteinst_preload",
     crate_root = "reverie-liteinst-preload/src/lib.rs",
     doctests = False,
-    env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     # Site patching comes from the :reverie-liteinst-sitepatch dependency,
     # as Cargo's default `liteinst` feature forwards it there; this crate's
     # own sources read no feature cfg.
