@@ -1019,6 +1019,10 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_clock_gettime as u64 => {
             clock_gettime(&mut ProviderMemory(memory), args)
         }
+        _ if number == libc::SYS_clock_getres as u64 => {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            clock_getres(&mut ProviderMemory(memory), state, args)
+        }
         _ if number == libc::SYS_nanosleep as u64 => nanosleep(&mut ProviderMemory(memory), args),
         _ if number == libc::SYS_clock_nanosleep as u64 => {
             clock_nanosleep(&mut ProviderMemory(memory), args)

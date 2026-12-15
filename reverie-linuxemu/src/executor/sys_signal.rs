@@ -1000,6 +1000,7 @@ impl ElfExecutor {
                     | libc::SYS_chdir
                     | libc::SYS_chmod
                     | libc::SYS_chown
+                    | libc::SYS_clock_getres
                     | libc::SYS_clock_gettime
                     | libc::SYS_clock_nanosleep
                     | libc::SYS_close

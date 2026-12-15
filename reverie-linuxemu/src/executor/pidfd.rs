@@ -420,7 +420,7 @@ fn guest_pidfd_open(state: &mut LoadedStaticElf, pid: libc::pid_t, flags: libc::
 /// names no process.
 ///
 /// [kernel/fork.c:1844]: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/fork.c?h=v6.17#n1844
-fn pidfd_target(
+pub(super) fn pidfd_target(
     state: &LoadedStaticElf,
     pid: libc::pid_t,
 ) -> Result<reverie::SignalProcessId, libc::c_int> {

@@ -1653,6 +1653,110 @@ mod tests {
         );
     }
 
+    /// The id of a CPU clock, as Linux's MAKE_PROCESS_CPUCLOCK and
+    /// MAKE_THREAD_CPUCLOCK encode it (include/linux/posix-timers_types.h).
+    fn cpu_clock_id(pid: i32, which: i32, thread: bool) -> i64 {
+        i64::from(((!pid) << 3) | which | if thread { 4 } else { 0 })
+    }
+
+    /// The host kernel's clock_getres of `id`: its raw result and, when it
+    /// succeeds, the resolution it reports.
+    fn host_clock_getres(id: i64) -> (i64, Option<(i64, i64)>) {
+        let mut res = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the pointer names a live host timespec.
+        let result = unsafe { libc::syscall(libc::SYS_clock_getres, id, &mut res) };
+        if result == 0 {
+            (0, Some((res.tv_sec, res.tv_nsec)))
+        } else {
+            (io_error(std::io::Error::last_os_error()), None)
+        }
+    }
+
+    /// clock_getres answers as the host kernel answers the same call
+    /// (kernel/time/posix-timers.c, SYSCALL_DEFINE2(clock_getres)): the clock is
+    /// looked up first (EINVAL), and the resolution is stored only when that
+    /// succeeded and res is not NULL (EFAULT when the store fails). A CPU clock
+    /// is validated against the guest's own tasks, and its resolution is the
+    /// host's for the same clock of pid 0.
+    #[test]
+    fn clock_getres_answers_as_the_host_kernel() {
+        const RES: u64 = 0x100;
+        const SENTINEL: [u8; 16] = [0xa5; 16];
+
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut guest = |id: i64, res: u64| {
+            memory.write_raw(0, &SENTINEL).unwrap();
+            memory.write_raw(RES, &SENTINEL).unwrap();
+            let result = syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_clock_getres,
+                [id as u64, res, 0, 0, 0, 0],
+            );
+            // This guest memory maps address 0, so a store through a NULL res
+            // would land there instead of faulting: no call may store there.
+            let mut at_zero = [0; 16];
+            memory.read_raw(0, &mut at_zero).unwrap();
+            assert_eq!(
+                at_zero, SENTINEL,
+                "clock {id}, res {res:#x}: a store at address 0"
+            );
+            let mut stored = [0; 16];
+            memory.read_raw(RES, &mut stored).unwrap();
+            let resolution = (stored != SENTINEL).then(|| {
+                let time = read_struct::<libc::timespec>(&memory, RES);
+                (time.tv_sec, time.tv_nsec)
+            });
+            (result, resolution)
+        };
+        // The fixed clocks, removed and absent ids, and ids past the table.
+        for id in (0..=11).chain([12, 16, 24, 1000]) {
+            assert_eq!(guest(id, RES), host_clock_getres(id), "clock {id}");
+        }
+        // NULL res: the id is still checked, and nothing is stored.
+        assert_eq!(guest(1, 0), (0, None));
+        assert_eq!(guest(12, 0), (negative_errno(libc::EINVAL), None));
+        // A res that cannot be stored to: EFAULT for a valid clock, but EINVAL
+        // first for an id that names none.
+        assert_eq!(guest(1, PAGE_SIZE), (negative_errno(libc::EFAULT), None));
+        assert_eq!(guest(12, PAGE_SIZE), (negative_errno(libc::EINVAL), None));
+        // CPU clocks of the caller (pid 0, and its own pid and tid, 1): valid,
+        // with the host's resolution for the same clock of pid 0.
+        for (pid, which, thread) in [
+            (0, 2, false),
+            (0, 2, true),
+            (0, 0, false),
+            (0, 1, true),
+            (1, 2, false),
+            (1, 2, true),
+        ] {
+            let id = cpu_clock_id(pid, which, thread);
+            assert_eq!(
+                guest(id, RES),
+                host_clock_getres(cpu_clock_id(0, which, thread)),
+                "CPU clock {id} (pid {pid}, clock {which}, thread {thread})"
+            );
+        }
+        // A pid that names no task, as a process and as a thread clock.
+        for thread in [false, true] {
+            assert_eq!(
+                guest(cpu_clock_id(4242, 2, thread), RES),
+                (negative_errno(libc::EINVAL), None),
+                "thread {thread}"
+            );
+        }
+        // -1: CPUCLOCK_WHICH 3 with the thread bit, Linux's EINVAL.
+        assert_eq!(guest(-1, RES), (negative_errno(libc::EINVAL), None));
+        // -5: a descriptor clock (CLOCKFD) of descriptor 0. EINVAL, the named
+        // limit: a guest descriptor is not a host posix-clock file.
+        assert_eq!(guest(-5, RES), (negative_errno(libc::EINVAL), None));
+    }
+
     #[test]
     fn time_returns_host_seconds_and_stores_them_whole_or_not_at_all() {
         const TLOC: u64 = 0x100;

@@ -123,6 +123,93 @@ fn pidfd_test_reap(parent: &mut ElfExecutor, memory: &GuestMemory, child_pid: i3
     );
 }
 
+/// clock_getres, with a NULL res, of the CPU clock that Linux's
+/// MAKE_PROCESS_CPUCLOCK or MAKE_THREAD_CPUCLOCK makes of `pid` and the
+/// scheduler clock (include/linux/posix-timers_types.h): 0 when the id names a
+/// task, -EINVAL when it names none.
+fn cpu_clock_getres(executor: &mut ElfExecutor, memory: &GuestMemory, pid: i32, thread: bool) -> i64 {
+    let id = ((!pid) << 3) | 2 | if thread { 4 } else { 0 };
+    pidfd_test_call(
+        executor,
+        memory,
+        libc::SYS_clock_getres,
+        [i64::from(id) as u64, 0, 0, 0, 0, 0],
+    )
+}
+
+/// A CPU clock's id names a task as Linux's pid_for_clock finds it
+/// (kernel/time/posix-cpu-timers.c): a process until it is reaped, a group's
+/// leader while its group lives, and a thread of the caller's own group while
+/// it lives. The same rule pidfd_open uses to find a process.
+#[test]
+fn clock_getres_cpu_clocks_name_tasks_until_reaped() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (mut parent, mut child) = pidfd_test_family(&root, 2);
+    let einval = negative_errno(libc::EINVAL);
+    // A live child: its process clock is valid, but its thread clock names a
+    // task outside the caller's group.
+    assert_eq!(cpu_clock_getres(&mut parent, &memory, 2, false), 0);
+    assert_eq!(cpu_clock_getres(&mut parent, &memory, 2, true), einval);
+    // Exited and not yet reaped: still valid. Reaped: no longer.
+    pidfd_test_exit(&mut parent, &mut child);
+    assert_eq!(cpu_clock_getres(&mut parent, &memory, 2, false), 0);
+    pidfd_test_reap(&mut parent, &memory, 2);
+    assert_eq!(cpu_clock_getres(&mut parent, &memory, 2, false), einval);
+    // A leader that exited while a second thread lives: from that thread, the
+    // leader's tid as a thread clock and its pid as a process clock are valid.
+    let mut thread = parent.thread_child(9).unwrap();
+    let _ = parent.retire_current_thread(reverie::ExitStatus::Exited(0), false);
+    assert_eq!(cpu_clock_getres(&mut thread, &memory, 1, true), 0);
+    assert_eq!(cpu_clock_getres(&mut thread, &memory, 1, false), 0);
+    assert_eq!(cpu_clock_getres(&mut thread, &memory, 9, true), 0);
+    // A thread's tid that leads no group is not a process.
+    assert_eq!(cpu_clock_getres(&mut thread, &memory, 9, false), einval);
+}
+
+/// When the root guest is not PID 1, the namespace init it is parented to is
+/// synthesized, and pid 1's process clock is valid, as kill(1, 0) finds it.
+#[test]
+fn clock_getres_process_clock_of_a_synthesized_init_is_valid() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let mut state = test_state(&root.0);
+    state.pid = 3;
+    state.pgid = 3;
+    state.tid = 3;
+    state.ppid = 1;
+    state.task_lifecycle = Arc::new(std::sync::Mutex::new(
+        crate::elf::TaskLifecycleTable::with_root(3, 3, 3, true),
+    ));
+    let mut executor = ElfExecutor::new(state, false);
+    assert_eq!(cpu_clock_getres(&mut executor, &memory, 1, false), 0);
+    assert_eq!(cpu_clock_getres(&mut executor, &memory, 3, false), 0);
+    assert_eq!(
+        cpu_clock_getres(&mut executor, &memory, 2, false),
+        negative_errno(libc::EINVAL)
+    );
+    // A non-NULL res: pid 1's process clock stores the host's resolution for
+    // the same clock of pid 0, as every valid CPU clock does.
+    const RES: u64 = 0x100;
+    memory.write_raw(RES, &[0xa5; 16]).unwrap();
+    let result = pidfd_test_call(
+        &mut executor,
+        &memory,
+        libc::SYS_clock_getres,
+        [cpu_clock_id(1, 2, false) as u64, RES, 0, 0, 0, 0],
+    );
+    let mut stored = [0; 16];
+    memory.read_raw(RES, &mut stored).unwrap();
+    let resolution = (
+        i64::from_ne_bytes(stored[..8].try_into().unwrap()),
+        i64::from_ne_bytes(stored[8..].try_into().unwrap()),
+    );
+    assert_eq!(
+        (result, Some(resolution)),
+        host_clock_getres(cpu_clock_id(0, 2, false))
+    );
+}
+
 /// The guest descriptors of `executor`'s table.
 fn pidfd_test_guest_fds(executor: &ElfExecutor) -> BTreeMap<i32, RawFd> {
     executor

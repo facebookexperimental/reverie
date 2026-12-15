@@ -27,8 +27,8 @@ pub(super) fn sched_priority_bound(number: libc::c_long, policy: u64) -> i64 {
 // The time family goes to the host clock and host sleeps, as Linux answers the
 // guest's host process. Detcore answers all of it on every backend: with
 // virtual time it never injects these calls, and without it, it injects
-// gettimeofday, time and clock_gettime to read the host clock, which is what
-// these forwards return (ai_docs/2026-10-16-a2-kvm-keep-in-detcore-proof.md in
+// gettimeofday, time, clock_gettime and clock_getres to read the host clock,
+// which is what these forwards return (ai_docs/2026-10-16-a2-kvm-keep-in-detcore-proof.md in
 // the dev-hermit workspace).
 
 /// Whether `clock_id` names a clock by itself, rather than a process, thread or
@@ -131,6 +131,110 @@ pub(super) fn clock_gettime<M: GuestMemoryAccess<Error = crate::Error>>(
         return io_error(std::io::Error::last_os_error());
     }
     write_struct(memory, args[1], &time)
+}
+
+/// A CPU-time clock id's fields (include/linux/posix-timers_types.h in
+/// v7.1.3): the low two bits pick the clock (`CPUCLOCK_WHICH`), bit 2 makes it
+/// a thread's rather than a process's (`CPUCLOCK_PERTHREAD_MASK`), and the bits
+/// above hold the complement of the pid (`CPUCLOCK_PID`). The clock value 3 is
+/// `CLOCKFD`, a descriptor clock, when the thread bit is clear, and is past
+/// `CPUCLOCK_MAX` when it is set.
+const CPUCLOCK_WHICH_MASK: libc::clockid_t = 3;
+const CPUCLOCK_PERTHREAD_MASK: libc::clockid_t = 4;
+const CPUCLOCK_FIELDS_MASK: libc::clockid_t = 7;
+const CLOCKFD: libc::clockid_t = 3;
+
+/// `clock_getres(2)`, answered in Linux's order (kernel/time/posix-timers.c in
+/// v7.1.3): an id that names no clock is EINVAL, before `res` is looked at;
+/// the resolution is stored only for a valid clock and only when `res` is not
+/// NULL; a failed store is EFAULT.
+///
+/// A clock named by itself (a non-negative id) goes to the host, whose answer
+/// is the guest's, as for `clock_gettime`. A CPU-time clock (a negative id)
+/// names a guest process or thread by its guest number, which the host does
+/// not know, so it is checked against the guest's own tasks
+/// ([`guest_cpu_clock_is_valid`]); its resolution depends only on the clock's
+/// kind (posix-cpu-timers.c: 1 ns for the scheduler clock, else one tick), so
+/// the host answers for the same kind of clock of the calling process (pid 0).
+/// A descriptor clock is EINVAL, a limit: its id names a guest descriptor,
+/// which is not resolved to a host posix-clock file, so a guest that opened a
+/// posix-clock device gets EINVAL where Linux answers for it. Linux answers
+/// EINVAL for every other descriptor (posix-clock.c).
+pub(super) fn clock_getres<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
+    let clock_id = args[0] as libc::clockid_t;
+    let host_id = if clock_id < 0 {
+        if !guest_cpu_clock_is_valid(state, clock_id) {
+            return negative_errno(libc::EINVAL);
+        }
+        (!0 << 3) | (clock_id & CPUCLOCK_FIELDS_MASK)
+    } else {
+        clock_id
+    };
+    let mut resolution = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer names a live host timespec.
+    if unsafe { libc::syscall(libc::SYS_clock_getres, host_id, &mut resolution) } != 0 {
+        return io_error(std::io::Error::last_os_error());
+    }
+    if args[1] == 0 {
+        return 0;
+    }
+    // Linux stores it with put_timespec64, which is copy_to_user: the
+    // writable prefix is stored, and a short store is EFAULT
+    // (kernel/time/time.c). A read-only page takes no byte.
+    let bytes = [
+        resolution.tv_sec.to_ne_bytes(),
+        resolution.tv_nsec.to_ne_bytes(),
+    ]
+    .concat();
+    if memory.copy_to_user(args[1], &bytes).is_err() {
+        return negative_errno(libc::EFAULT);
+    }
+    0
+}
+
+/// Whether the negative `clock_id` names a CPU-time clock that the calling
+/// thread may name, as Linux's `pid_for_clock(clock, false)` decides
+/// (kernel/time/posix-cpu-timers.c in v7.1.3). A descriptor clock and the
+/// clock value past `CPUCLOCK_MAX` name none. Pid 0 is the caller itself. A
+/// thread clock names a thread of the caller's own thread group, the group
+/// leader included even after it has exited, as it stays until the whole group
+/// has. A process clock names a thread group leader's pid: a live process, even
+/// once its leader has exited, or one that has exited and has not been reaped,
+/// which is what `pidfd_open` finds ([`pidfd_target`]); or pid 1 where the
+/// namespace init is synthesized, as `getppid` reports it alive.
+///
+/// The task table's lock is taken alone and released before [`pidfd_target`]
+/// takes it again, so no lock is held across the host call or the store.
+fn guest_cpu_clock_is_valid(state: &LoadedStaticElf, clock_id: libc::clockid_t) -> bool {
+    if clock_id & CPUCLOCK_WHICH_MASK == CLOCKFD {
+        return false;
+    }
+    let pid = !(clock_id >> 3);
+    if pid == 0 {
+        return true;
+    }
+    let lifecycle = state
+        .task_lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if clock_id & CPUCLOCK_PERTHREAD_MASK != 0 {
+        return pid == state.tid
+            || pid == state.pid
+            || lifecycle
+                .get(pid)
+                .is_some_and(|task| task.tgid == state.pid);
+    }
+    let synthesized_init =
+        pid == crate::elf::CONTAINER_INIT_PID && lifecycle.synthesizes_namespace_init();
+    drop(lifecycle);
+    synthesized_init || pidfd_target(state, pid).is_ok()
 }
 
 /// `gettimeofday(2)` from the host. As Linux, `tv_sec` and then `tv_usec` are

@@ -6141,6 +6141,178 @@ fn kvm_available(test: &str) -> bool {
     }
 }
 
+/// Prints, on one line, what clock_getres answers: for each clock, the raw
+/// result through the vDSO's __vdso_clock_getres and as a syscall, then the
+/// resolution each stored in nanoseconds (-1 for none); NULL res through both;
+/// a read-only res as a syscall only, since Linux's vDSO stores these clocks'
+/// resolution in user space and would fault; and the CPU clocks glibc makes,
+/// clock_getcpuclockid(0) (GHC's runtime probes it) and pthread_getcpuclockid.
+const CLOCK_GETRES_SOURCE: &str = r#"#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef int (*getres_fn)(clockid_t, struct timespec *);
+
+/* __vdso_clock_getres, found through AT_SYSINFO_EHDR as Linux's
+ * tools/testing/selftests/vDSO/parse_vdso.c finds a symbol. */
+static getres_fn vdso_clock_getres(void) {
+    uintptr_t base = getauxval(AT_SYSINFO_EHDR);
+    if (!base) return NULL;
+    const Elf64_Ehdr *header = (const Elf64_Ehdr *)base;
+    const Elf64_Phdr *phdrs = (const Elf64_Phdr *)(base + header->e_phoff);
+    uintptr_t load_offset = 0;
+    const Elf64_Dyn *dynamic = NULL;
+    int load_seen = 0;
+    for (int index = 0; index < header->e_phnum; ++index) {
+        if (phdrs[index].p_type == PT_LOAD && !load_seen) {
+            load_seen = 1;
+            load_offset = base + phdrs[index].p_offset - phdrs[index].p_vaddr;
+        } else if (phdrs[index].p_type == PT_DYNAMIC) {
+            dynamic = (const Elf64_Dyn *)(base + phdrs[index].p_offset);
+        }
+    }
+    if (!load_seen || !dynamic) return NULL;
+    const Elf64_Sym *symbols = NULL;
+    const char *names = NULL;
+    const uint32_t *hash = NULL;
+    for (; dynamic->d_tag != DT_NULL; ++dynamic) {
+        if (dynamic->d_tag == DT_SYMTAB)
+            symbols = (const Elf64_Sym *)(load_offset + dynamic->d_un.d_ptr);
+        else if (dynamic->d_tag == DT_STRTAB)
+            names = (const char *)(load_offset + dynamic->d_un.d_ptr);
+        else if (dynamic->d_tag == DT_HASH)
+            hash = (const uint32_t *)(load_offset + dynamic->d_un.d_ptr);
+    }
+    if (!symbols || !names || !hash) return NULL;
+    for (uint32_t index = 0; index < hash[1]; ++index) {
+        if (symbols[index].st_shndx != SHN_UNDEF &&
+            ELF64_ST_TYPE(symbols[index].st_info) == STT_FUNC &&
+            strcmp(names + symbols[index].st_name, "__vdso_clock_getres") == 0)
+            return (getres_fn)(load_offset + symbols[index].st_value);
+    }
+    return NULL;
+}
+
+/* syscall(2)'s result as a raw syscall returns it: the value, or the negated
+ * errno. */
+static long raw(long result) {
+    return result == -1 ? -errno : result;
+}
+
+static long nanoseconds(struct timespec time) {
+    return time.tv_sec < 0 ? -1 : time.tv_sec * 1000000000L + time.tv_nsec;
+}
+
+static void both(const char *name, getres_fn vdso, clockid_t id) {
+    struct timespec through_vdso = {-1, -1}, through_syscall = {-1, -1};
+    long vdso_result = vdso(id, &through_vdso);
+    long syscall_result = raw(syscall(SYS_clock_getres, id, &through_syscall));
+    printf(" %s=%ld/%ld:%ld/%ld", name, vdso_result, syscall_result, nanoseconds(through_vdso),
+           nanoseconds(through_syscall));
+}
+
+int main(void) {
+    getres_fn vdso = vdso_clock_getres();
+    if (!vdso) {
+        puts("no __vdso_clock_getres");
+        return 1;
+    }
+    static const struct {
+        const char *name;
+        clockid_t id;
+    } clocks[] = {
+        {"realtime", CLOCK_REALTIME},
+        {"monotonic", CLOCK_MONOTONIC},
+        {"monotonic_raw", CLOCK_MONOTONIC_RAW},
+        {"realtime_coarse", CLOCK_REALTIME_COARSE},
+        {"monotonic_coarse", CLOCK_MONOTONIC_COARSE},
+        {"boottime", CLOCK_BOOTTIME},
+        {"tai", CLOCK_TAI},
+        {"process", CLOCK_PROCESS_CPUTIME_ID},
+        {"thread", CLOCK_THREAD_CPUTIME_ID},
+        {"realtime_alarm", CLOCK_REALTIME_ALARM},
+        {"boottime_alarm", CLOCK_BOOTTIME_ALARM},
+        {"id10", 10},
+        {"id12", 12},
+        {"id1000", 1000},
+    };
+    printf("clock_getres");
+    for (size_t index = 0; index < sizeof clocks / sizeof clocks[0]; ++index)
+        both(clocks[index].name, vdso, clocks[index].id);
+    printf(" null=%ld/%ld", (long)vdso(CLOCK_MONOTONIC, NULL),
+           raw(syscall(SYS_clock_getres, CLOCK_MONOTONIC, NULL)));
+    void *page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        puts(" mmap failed");
+        return 1;
+    }
+    printf(" readonly=%ld readonly_id12=%ld", raw(syscall(SYS_clock_getres, CLOCK_MONOTONIC, page)),
+           raw(syscall(SYS_clock_getres, 12, page)));
+    clockid_t process_clock = 0, thread_clock = 0;
+    struct timespec process_res = {-1, -1}, thread_res = {-1, -1};
+    int process_error = clock_getcpuclockid(0, &process_clock);
+    long process_result =
+        process_error ? -1 : raw(syscall(SYS_clock_getres, process_clock, &process_res));
+    int thread_error = pthread_getcpuclockid(pthread_self(), &thread_clock);
+    long thread_result =
+        thread_error ? -1 : raw(syscall(SYS_clock_getres, thread_clock, &thread_res));
+    printf(" cpuclock=%d:%ld:%ld threadclock=%d:%ld:%ld\n", process_error, process_result,
+           nanoseconds(process_res), thread_error, thread_result, nanoseconds(thread_res));
+    return 0;
+}
+"#;
+
+/// clock_getres answers as Linux does, through the vDSO and as a syscall:
+/// each clock's result and resolution, the invalid ids, NULL res, a res that
+/// cannot be stored to, and the CPU clocks glibc makes. Native Linux is the
+/// oracle: the KVM runs, direct and under a Tool, must print its line.
+#[test]
+fn static_elf_clock_getres_answers_as_linux() {
+    if !kvm_available("static_elf_clock_getres_answers_as_linux") {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let executable = compile_c_program(&directory.0, "clock-getres", CLOCK_GETRES_SOURCE);
+    let native = std::process::Command::new(&executable).output().unwrap();
+    let expected = String::from_utf8_lossy(&native.stdout).into_owned();
+    assert_eq!(native.status.code(), Some(0), "native: {expected}");
+    // Linux answers these on every host, so a KVM line equal to native's
+    // cannot be one where both sides failed.
+    for field in [" monotonic=0/0:", " null=0/0", " cpuclock=0:0:1 "] {
+        assert!(
+            expected.contains(field),
+            "native lacks {field:?}: {expected}"
+        );
+    }
+    let program = executable.to_str().unwrap();
+    for (runtime, (stdout, stderr)) in [
+        (
+            "direct",
+            run_host_program_captured(program, &[program], &directory.0),
+        ),
+        (
+            "tool",
+            run_host_program_with_tool_captured(program, &[program], &directory.0),
+        ),
+    ] {
+        assert_eq!(String::from_utf8_lossy(&stdout), expected, "{runtime}");
+        assert!(
+            stderr.is_empty(),
+            "{runtime}: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+}
+
 // The Tool completion API retains a lone fault in one shared ownership envelope.
 // Unwrap only that exact shape: cleanup, worker and signal-effect context must
 // still fail these fault-only assertions instead of being hidden by primary().
