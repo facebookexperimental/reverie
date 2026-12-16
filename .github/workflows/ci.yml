@@ -22,7 +22,9 @@ name: Rust
 # keeps the build, the locked-dependency fetch, the skill-discovery check and
 # the LiteInst allocator fixture build, which pass reliably on hosted runners,
 # so it is named "Build (GitHub-hosted)"; merge-gate.yml selects it by that
-# name and reports it as build-only. Its job id stays `regular`. The full
+# name and reports it as build-only. Its job id stays `regular`. The hosted
+# `liteinst` job runs LiteInst's own tests (liteinst/), as liteinst2's CI
+# ran them on its pull requests before LiteInst moved into this tree. The full
 # workspace test suite, documentation tests, Clippy, formatting and the
 # API-docs build moved to the manual/scheduled Extended checks workflow
 # (extended.yml), unchanged. The no-device cross-backend check runs in
@@ -147,6 +149,107 @@ jobs:
         cargo install --locked rust-script
         generation="$RUNNER_TEMP/liteinst-allocator-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
         scripts/build-liteinst-test-runtime.rs --for-ci "$generation"
+
+  # LiteInst's own tests (liteinst/), as liteinst2's CI ran them before the
+  # fold: per package group, debug and release, --all-features, on hosted
+  # runners, plus the release-only packaged-consumer check and the stress
+  # cases it ran by name. They are not in `hardware`: run single-threaded
+  # they need far more than its 10-minute box. Each `harness = false` oracle
+  # is `test = false` (it refuses libtest arguments) and runs here by name.
+  # Same triggers as `regular`.
+  liteinst:
+    name: LiteInst tests (${{ matrix.group.name }}, ${{ matrix.profile }})
+    if: github.event_name != 'pull_request' || (github.event.pull_request.user.login != 'hermit-bot3' && !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.group.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+        group:
+          - name: liteinst
+            packages: "-p liteinst"
+            harness: "--test precontext_native"
+            timeout: 30
+          - name: liteinst-launch
+            packages: "-p liteinst-launch"
+            harness: "--test exec_backing_cleanup"
+            timeout: 30
+          - name: liteinst-jit
+            packages: "-p liteinst-jit"
+            harness: ""
+            timeout: 30
+          - name: small-crates
+            packages: "-p liteinst-x86 -p liteinst-aarch64 -p liteinst-aarch64-patch -p liteinst-artifact -p liteinst-admission -p liteinst-inprocess"
+            harness: ""
+            timeout: 15
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: false
+    - name: Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y liblzma-dev
+    - name: Rust toolchain
+      run: |
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        fi
+        channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+        rustup toolchain install "$channel" --profile minimal
+        rustc --version
+    # --all-targets also runs the fixture-driver [[bin]]s' own unit tests,
+    # which find the driver binaries only through these variables; without
+    # them those cohorts fail closed instead of running (liteinst2's CI set
+    # the same ones).
+    - name: Tests (${{ matrix.group.name }}, ${{ matrix.profile }})
+      env:
+        LITEINST_BOUNDARY_SIGNAL_MAIN_THREAD_DRIVER: ${{ github.workspace }}/target/${{ matrix.profile }}/boundary-signal-oracle-driver
+        LITEINST_CHAIN_MAIN_THREAD_DRIVER: ${{ github.workspace }}/target/${{ matrix.profile }}/eviction-chain-oracle-driver
+        LITEINST_CHAIN_EXTENSION_MAIN_THREAD_DRIVER: ${{ github.workspace }}/target/${{ matrix.profile }}/eviction-chain-extension-driver
+        LITEINST_SYNC_CORE_MAIN_THREAD_DRIVER: ${{ github.workspace }}/target/${{ matrix.profile }}/sync-core-capability-driver
+        LITEINST_T2_MAIN_THREAD_DRIVER: ${{ github.workspace }}/target/${{ matrix.profile }}/successor-eviction-oracle-driver
+      run: >
+        cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }}
+        ${{ matrix.group.packages }}
+        --all-targets --all-features
+    - name: Harness-free oracle (${{ matrix.group.name }}, ${{ matrix.profile }})
+      if: matrix.group.harness != ''
+      run: >
+        cargo test --locked ${{ matrix.profile == 'release' && '--release' || '' }}
+        ${{ matrix.group.packages }} --all-features ${{ matrix.group.harness }}
+    # As liteinst2's CI did: package liteinst, extract the archive and build
+    # the preload_consumer example from it alone. Nothing is published.
+    - name: Verify published package consumer
+      if: matrix.group.name == 'liteinst' && matrix.profile == 'release'
+      run: |
+        package_root="$(mktemp -d)"
+        # cargo copies the new crate into an existing target/package crate
+        # without truncating it; a longer cache-restored crate would leave
+        # a stale tail after the new gzip stream.
+        rm -f target/package/liteinst-*.crate
+        cargo package --locked -p liteinst
+        package_archive="$(find target/package -maxdepth 1 -name 'liteinst-*.crate' -print -quit)"
+        tar -xf "$package_archive" -C "$package_root"
+        package_dir="$(find "$package_root" -mindepth 1 -maxdepth 1 -type d -name 'liteinst-*' -print -quit)"
+        cd "$package_dir"
+        cargo build --locked --example preload_consumer
+    - name: Live patching stress
+      if: matrix.group.name == 'liteinst' && matrix.profile == 'release'
+      run: >-
+        cargo test --locked --release -p liteinst --all-features --test stress
+        live_probe_stress_matrix -- --ignored --exact --nocapture
+    - name: Active-hook callback loop
+      if: matrix.group.name == 'liteinst' && matrix.profile == 'release'
+      env:
+        LITEINST_BENCH_ITERATIONS: "1000000"
+      run: >-
+        cargo test --locked --release -p liteinst --all-features --test stress
+        probe_overhead_benchmark -- --ignored --exact --nocapture
 
   hardware:
     name: Host-dependent tests (self-hosted)
@@ -278,7 +381,20 @@ jobs:
         watchdog=$!
         set +e
         source scripts/stable-features.sh
-        cargo test --workspace --features "${STABLE_FEATURES}" -- --test-threads=1
+        # The LiteInst packages (liteinst/) run in the hosted `liteinst` job
+        # below: run single-threaded they need far more than this box (see
+        # that job). Cargo refuses features naming excluded packages, so
+        # theirs are dropped from the list here.
+        feats=""
+        for f in $STABLE_FEATURES; do
+          case $f in liteinst/*|liteinst-*/*) ;; *) feats="$feats $f" ;; esac
+        done
+        cargo test --workspace \
+          --exclude liteinst --exclude liteinst-x86 --exclude liteinst-aarch64 \
+          --exclude liteinst-aarch64-patch --exclude liteinst-artifact \
+          --exclude liteinst-admission --exclude liteinst-inprocess \
+          --exclude liteinst-launch --exclude liteinst-jit \
+          --features "${feats}" -- --test-threads=1
         status=$?
         kill "$watchdog" 2>/dev/null || true
         wait "$watchdog" 2>/dev/null || true

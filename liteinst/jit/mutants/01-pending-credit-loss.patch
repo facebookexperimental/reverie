@@ -1,0 +1,16 @@
+diff --git a/crates/liteinst-jit/src/recovery.rs b/crates/liteinst-jit/src/recovery.rs
+--- a/crates/liteinst-jit/src/recovery.rs
++++ b/crates/liteinst-jit/src/recovery.rs
+@@ -184,10 +184,10 @@
+             successor, stage, ..
+         } => {
+             match stage {
+-                StubStage::BeforeCreditPristine => branches += 1,
++                // MUTANT 01: pending retirement credit dropped.
++                StubStage::BeforeCreditPristine => {}
+                 StubStage::BeforeCreditSpilled => {
+                     state.rax = input.spill_rax;
+-                    branches += 1;
+                 }
+                 StubStage::AfterCreditSpilled => {
+                     state.rax = input.spill_rax;

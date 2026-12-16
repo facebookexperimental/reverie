@@ -1,0 +1,14 @@
+diff --git a/crates/liteinst-jit/src/exec.rs b/crates/liteinst-jit/src/exec.rs
+index 34896239..3fff1754 100644
+--- a/crates/liteinst-jit/src/exec.rs
++++ b/crates/liteinst-jit/src/exec.rs
+@@ -1339,7 +1339,8 @@ impl Executable {
+         src_end: u64,
+         new_generation: Generation,
+     ) -> Result<usize, Refuse> {
+-        self.apply_event(src_start, src_end, None, Some(new_generation))
++        // MUTANT 03: invalidation does not stop execution.
++        self.index.invalidate(src_start, src_end, new_generation)
+     }
+ 
+     /// Apply the caller's mapping events as one batch (one global

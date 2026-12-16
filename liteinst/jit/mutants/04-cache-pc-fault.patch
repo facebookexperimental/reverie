@@ -1,0 +1,12 @@
+diff --git a/crates/liteinst-jit/src/recovery.rs b/crates/liteinst-jit/src/recovery.rs
+--- a/crates/liteinst-jit/src/recovery.rs
++++ b/crates/liteinst-jit/src/recovery.rs
+@@ -356,6 +356,8 @@
+         kind
+     };
+     state.rip = src_pc;
++    // MUTANT 04: report the raw generated PC.
++    let src_pc = gen_pc;
+     // Preserve siginfo address semantics by access provenance,
+     // never by numerical equality: SIGFPE/SIGILL name the
+     // faulting instruction, and a page-fault error code with the

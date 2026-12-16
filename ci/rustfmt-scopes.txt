@@ -1,0 +1,8 @@
+# Trees the Rustfmt gate checks with their own rustfmt.toml instead of the
+# root one, one per line: DIR REASON.
+#
+# DIR is a repository-relative directory holding a rustfmt.toml that sets no
+# `ignore`. scripts/rustfmt-gate.sh leaves DIR out of the workspace pass and
+# checks the workspace packages under DIR with DIR/rustfmt.toml, using the
+# same pinned formatter. Separate the fields with spaces, never a tab.
+liteinst  LiteInst, imported from liteinst2 with upstream's rustfmt defaults; tests read some of its sources with include_str!

@@ -93,13 +93,14 @@ fn validation_dag_builds_once_and_counts_every_test_node() {
     );
     // No DAG test node may fall back to serialized libtest execution.
     assert!(!VALIDATE_DAG.contains("--test-threads=1"));
-    // Nine counted nextest test nodes (the launch_descriptor_window
-    // binary runs at low width in its own node), each over one shared skip list
-    // derived in validate.sh from REGULAR_TEST_SKIP_ARGS.
-    assert_eq!(VALIDATE_DAG.matches("counts-test-").count(), 9);
+    // Twelve counted nextest test nodes (the launch_descriptor_window
+    // binary runs at low width in its own node; three cover the LiteInst
+    // packages), each over one shared skip list derived in validate.sh from
+    // REGULAR_TEST_SKIP_ARGS.
+    assert_eq!(VALIDATE_DAG.matches("counts-test-").count(), 12);
     assert_eq!(
         VALIDATE_DAG.matches("REVERIE_NEXTEST_SKIP_FILTER").count(),
-        9
+        12
     );
     assert!(VALIDATE_SCRIPT.contains("derive_nextest_skip_filter"));
     assert!(VALIDATE_SCRIPT.contains("run_validation_dag"));
@@ -113,7 +114,7 @@ fn validation_dag_builds_once_and_counts_every_test_node() {
     assert!(!VALIDATE_SCRIPT.contains("--skip authenticated_"));
     // Every counted test node waits for the one build and the fixtures
     // node; fixtures therefore run concurrently with the test build.
-    assert_eq!(VALIDATE_DAG.matches("\"build.test_binaries\",").count(), 9);
+    assert_eq!(VALIDATE_DAG.matches("\"build.test_binaries\",").count(), 12);
     // CPU-first limits: every step declares a CPU timeout.
     assert_eq!(
         VALIDATE_DAG.matches("\"cpu_timeout\"").count(),
@@ -387,11 +388,12 @@ required-features = ["allocator-fixture"]"#;
             .contains("build-liteinst-test-runtime.rs\" --for-ci \"$generation\" || return")
     );
     assert!(EXTENDED_WORKFLOW.contains("cargo test --workspace --exclude reverie-kvm --exclude reverie-kvm-core --exclude reverie-linuxemu --exclude reverie-inguest --features \"${STABLE_FEATURES_REGULAR}\" --no-fail-fast --"));
-    assert!(
-        CI_WORKFLOW.contains(
-            "cargo test --workspace --features \"${STABLE_FEATURES}\" -- --test-threads=1"
-        )
-    );
+    // The hardware job runs every package but LiteInst's, whose tests run in
+    // the hosted `liteinst` job.
+    assert!(CI_WORKFLOW.contains(
+        "--exclude liteinst-launch --exclude liteinst-jit \\\n          --features \"${feats}\" -- --test-threads=1"
+    ));
+    assert!(CI_WORKFLOW.contains("\n  liteinst:\n"));
     for (file, workflow, job) in [
         ("extended.yml", EXTENDED_WORKFLOW, "regular"),
         ("ci.yml", CI_WORKFLOW, "hardware"),
@@ -412,4 +414,85 @@ required-features = ["allocator-fixture"]"#;
             section[..tests].contains("cat \"$generation/bundle/github.env\" >> \"$GITHUB_ENV\"")
         );
     }
+}
+
+/// The packages the self-hosted hardware job excludes (its `--exclude` words)
+/// that no package group of the hosted `liteinst` job names with `-p`.
+fn liteinst_packages_left_untested(workflow: &str) -> Vec<String> {
+    // A job's lines: from its key to the next two-space-indented key.
+    let section = |job: &str| {
+        let start = workflow
+            .find(&format!("\n  {job}:\n"))
+            .unwrap_or_else(|| panic!("ci.yml has no {job} job"));
+        workflow[start + 1..]
+            .lines()
+            .enumerate()
+            .take_while(|(i, line)| {
+                *i == 0
+                    || !(line.starts_with("  ")
+                        && !line.starts_with("   ")
+                        && !line.starts_with("  #")
+                        && line.ends_with(':'))
+            })
+            .map(|(_, line)| format!("{line}\n"))
+            .collect::<String>()
+    };
+    let hardware = section("hardware");
+    let excluded: Vec<&str> = hardware
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|pair| pair[0] == "--exclude")
+        .map(|pair| pair[1])
+        .collect();
+    let liteinst = section("liteinst");
+    let named: Vec<&str> = liteinst
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("packages: "))
+        .flat_map(|packages| {
+            let words: Vec<&str> = packages.trim_matches('"').split_whitespace().collect();
+            words
+                .chunks(2)
+                .filter(|pair| pair.len() == 2 && pair[0] == "-p")
+                .map(|pair| pair[1])
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    excluded
+        .iter()
+        .filter(|package| package.starts_with("liteinst") && !named.contains(package))
+        .map(|package| package.to_string())
+        .collect()
+}
+
+#[test]
+fn hosted_liteinst_job_names_every_package_the_hardware_job_excludes() {
+    let missing = liteinst_packages_left_untested(CI_WORKFLOW);
+    assert!(
+        missing.is_empty(),
+        "the hardware job excludes {missing:?}, but no group of the hosted liteinst job names them"
+    );
+    for package in [
+        "liteinst",
+        "liteinst-x86",
+        "liteinst-aarch64",
+        "liteinst-aarch64-patch",
+        "liteinst-artifact",
+        "liteinst-admission",
+        "liteinst-inprocess",
+        "liteinst-launch",
+        "liteinst-jit",
+    ] {
+        assert!(
+            CI_WORKFLOW.contains(&format!("--exclude {package} ")),
+            "the hardware job does not exclude {package}"
+        );
+    }
+    // Negative case: a matrix that drops one package names it.
+    let dropped = CI_WORKFLOW.replace(" -p liteinst-admission", "");
+    assert_ne!(dropped, CI_WORKFLOW);
+    assert_eq!(
+        liteinst_packages_left_untested(&dropped),
+        vec!["liteinst-admission".to_string()]
+    );
 }

@@ -409,6 +409,134 @@
     },
     {
       "group": "test",
+      "job": "liteinst_crate",
+      "desc": "Tests: LiteInst crate",
+      "description": "Counted nextest over the in-tree liteinst package (liteinst/). Measured at 32 threads: 1675 tests, 118 s wall, 194 s CPU; the long native oracles set the wall time.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/libtest-counts.rs run-nextest target/validate/counts-test-liteinst_crate.json -- cargo nextest run --binaries-metadata target/validate/binaries-metadata.json -E \"(package(liteinst)) & $REVERIE_NEXTEST_SKIP_FILTER\"",
+      "deps": [
+        "build.test_binaries",
+        "fixtures.liteinst"
+      ],
+      "env": {
+        "REVERIE_NEXTEST_TEST_THREADS": "32",
+        "REVERIE_LITEINST_PRELOAD": "",
+        "REVERIE_LITEINST_TEST_RUNTIME_MANIFEST": "",
+        "REVERIE_LITEINST_ALLOCATOR_GUEST": "",
+        "REVERIE_LITEINST_ALLOCATOR_GUEST_MANIFEST": ""
+      },
+      "timeout": 600,
+      "cpu_timeout": 600,
+      "priority": 40,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 120,
+        "rss_baseline_bytes": 8000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 32
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "test",
+      "job": "liteinst_launch",
+      "desc": "Tests: LiteInst launch",
+      "description": "Counted nextest over liteinst-launch. Measured passing at 32 threads on a host with unfiltered ptrace (liteinst2 64a0cbac, 3 runs, median): 1159 tests, all passed, 0 flaky; 24 s wall, 64.9 s CPU (worst run 70.9 s). 17 runtime_stack native tests skip themselves without CAP_SYS_ADMIN.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/libtest-counts.rs run-nextest target/validate/counts-test-liteinst_launch.json -- cargo nextest run --binaries-metadata target/validate/binaries-metadata.json -E \"(package(liteinst-launch)) & $REVERIE_NEXTEST_SKIP_FILTER\"",
+      "deps": [
+        "build.test_binaries",
+        "fixtures.liteinst"
+      ],
+      "env": {
+        "REVERIE_NEXTEST_TEST_THREADS": "32",
+        "REVERIE_LITEINST_PRELOAD": "",
+        "REVERIE_LITEINST_TEST_RUNTIME_MANIFEST": "",
+        "REVERIE_LITEINST_ALLOCATOR_GUEST": "",
+        "REVERIE_LITEINST_ALLOCATOR_GUEST_MANIFEST": ""
+      },
+      "timeout": 600,
+      "cpu_timeout": 300,
+      "priority": 40,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 60,
+        "rss_baseline_bytes": 8000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 32
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "test",
+      "job": "liteinst_jit_small",
+      "desc": "Tests: LiteInst JIT + small crates",
+      "description": "Counted nextest over liteinst-jit, liteinst-x86, liteinst-aarch64, liteinst-aarch64-patch, liteinst-artifact, liteinst-admission and liteinst-inprocess. Measured passing at 32 threads on a host with unfiltered ptrace (liteinst2 64a0cbac, 3 runs, median): 566 tests, all passed (102 ignored), 0 flaky; 13 s wall, 35.0 s CPU.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/libtest-counts.rs run-nextest target/validate/counts-test-liteinst_jit_small.json -- cargo nextest run --binaries-metadata target/validate/binaries-metadata.json -E \"(package(liteinst-jit) | package(liteinst-x86) | package(liteinst-aarch64) | package(liteinst-aarch64-patch) | package(liteinst-artifact) | package(liteinst-admission) | package(liteinst-inprocess)) & $REVERIE_NEXTEST_SKIP_FILTER\"",
+      "deps": [
+        "build.test_binaries",
+        "fixtures.liteinst"
+      ],
+      "env": {
+        "REVERIE_NEXTEST_TEST_THREADS": "32",
+        "REVERIE_LITEINST_PRELOAD": "",
+        "REVERIE_LITEINST_TEST_RUNTIME_MANIFEST": "",
+        "REVERIE_LITEINST_ALLOCATOR_GUEST": "",
+        "REVERIE_LITEINST_ALLOCATOR_GUEST_MANIFEST": ""
+      },
+      "timeout": 600,
+      "cpu_timeout": 300,
+      "priority": 40,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 30,
+        "rss_baseline_bytes": 8000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 32
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "test",
+      "job": "liteinst_harness_free",
+      "desc": "Tests: LiteInst harness-free oracles",
+      "description": "Runs LiteInst's two `harness = false` oracles by name (precontext_native, exec_backing_cleanup). They are `test = false`, because they refuse libtest and nextest arguments, so no counted node lists them; each fails by its exit status. Measured: 8 s wall, 12 s CPU.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "source scripts/stable-features.sh && cargo test --workspace --features \"$STABLE_FEATURES\" --test precontext_native --test exec_backing_cleanup",
+      "deps": [
+        "build.test_binaries"
+      ],
+      "env": {},
+      "timeout": 600,
+      "cpu_timeout": 300,
+      "priority": 40,
+      "hint": {
+        "resources": {
+          "cargo-build": 1
+        },
+        "est_duration_s": 30,
+        "rss_baseline_bytes": 4000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 8
+      },
+      "jobs_flag": "",
+      "jobs_env": "CARGO_BUILD_JOBS"
+    },
+    {
+      "group": "test",
       "job": "ptrace",
       "desc": "Tests: ptrace backend",
       "description": "Counted nextest over reverie-ptrace, including the gdbstub suites.",

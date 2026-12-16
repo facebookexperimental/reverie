@@ -13,11 +13,10 @@ load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
 # required: this tree's own targets and its consumers' targets in
 # their shared BUCK files append
 # `select({LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS, "DEFAULT": []})`
-# to their rustc_flags; the two vendored LiteInst crates key an
-# overflow-only list on the same constraint through third-party
-# fixups (that list lives in the profile and the hand-maintained
-# fixups, not here); every other vendored crate carries no such
-# select. The liteinst-runtime configured alias adds the constraint
+# to their rustc_flags; the two LiteInst crates (liteinst/) key an
+# overflow-only list on the same constraint in their BUCK file
+# (that list lives in the profile and that BUCK file, not here);
+# no vendored crate carries such a select. The liteinst-runtime configured alias adds the constraint
 # to the closure's configuration. These two names
 # live in this minimal package, next to the constraint they name, so
 # every consumer depends on nothing else here; the profile that

@@ -1,0 +1,166 @@
+[package]
+name = "liteinst"
+version = "0.2.0"
+edition = "2024"
+description = "Online x86-64 instrumentation using instruction punning"
+repository = "https://github.com/rrnewton/liteinst2"
+readme = "README.md"
+license = "BSD-2-Clause"
+keywords = ["instrumentation", "x86-64", "patching", "trampoline"]
+categories = ["development-tools", "os::linux-apis"]
+rust-version = "1.94"
+# Root anchors keep explicit documentation names out of private work directories.
+include = [
+    "/CHANGELOG.md",
+    "/Cargo.lock",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/INTERFACES.md",
+    "/A1-QUIESCENT.md",
+    "/A2-COMPOSITION.md",
+    "/A3-OFFLINE.md",
+    "/A4-SYNCHRONIZED.md",
+    "/COALESCED-CONTROLS.md",
+    "/SEARCH-EVIDENCE.md",
+    "/PATCH_SITE_DECISION_TREE.md",
+    "/README.md",
+    "/examples/owned_loop_clock.rs",
+    "/examples/owned_region_clock.rs",
+    "/examples/preload_consumer.rs",
+    "/examples/replace_first.rs",
+    "/examples/saved_pkru_probe.rs",
+    "/src/**",
+    "/tools/software-preemption/**",
+    "/tests/**",
+    "/tools/word-sync-oracle/README.md",
+    "/tools/word-sync-oracle/adapter.py",
+    "/tools/word-sync-oracle/bounded_command.py",
+    "/tools/word-sync-oracle/baseline-expected.json",
+    "/tools/word-sync-oracle/inventory.json",
+    "/tools/word-sync-oracle/*.rs",
+    "/tools/word-sync-oracle/runtime/*.py",
+    "/tools/unwind-oracle/README.md",
+    "/tools/unwind-oracle/*.py",
+    "/tools/unwind-oracle/*.json",
+    "/tools/unwind-oracle/*.rs",
+    "/tools/unwind-oracle/*.cpp",
+    "/tools/unwind-oracle/*.S",
+    "/tools/unwind-oracle/*.h",
+    "/tools/unwind-oracle/runtime/*.py",
+]
+
+# The library is Linux x86-64 only; build docs for that target and include
+# the offline-router surface, which is empty under default features.
+# This table must stay AFTER `include` above: TOML would otherwise
+# reassign the allowlist into docs.rs metadata (see guide CI guard).
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+features = ["offline-router"]
+
+# Explicit native client: compile with all-target checks; run only when requested.
+[[example]]
+name = "owned_loop_clock"
+path = "examples/owned_loop_clock.rs"
+test = false
+bench = false
+
+# Unit tests are pure; native publication runs only through the example main.
+[[example]]
+name = "owned_region_clock"
+path = "examples/owned_region_clock.rs"
+test = true
+bench = false
+
+[[example]]
+name = "preload_consumer"
+path = "examples/preload_consumer.rs"
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+liteinst-x86 = { version = "0.2.0", path = "crates/liteinst-x86" }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "code_asm", "instr_info"] }
+libc = "0.2.186"
+memmap2 = "0.9.11"
+liteinst-artifact = { version = "0.2.0", path = "crates/liteinst-artifact", optional = true }
+nix = { version = "0.32.0", features = ["mman", "process", "signal"] }
+
+[[bin]]
+name = "liteinst2-arena-fork-fixture"
+path = "tests/support/arena_fork_fixture.rs"
+
+# Explicit host-only physical evidence; no runtime activation or default code.
+[features]
+saved-pkru-probe = []
+# Explicit offline startup authority; absent from default core builds.
+offline-router = ["dep:liteinst-artifact"]
+
+[[example]]
+name = "saved_pkru_probe"
+path = "examples/saved_pkru_probe.rs"
+required-features = ["saved-pkru-probe"]
+test = false
+bench = false
+
+# Native state fixtures execute on a fresh process main thread.
+[[bin]]
+name = "successor-eviction-oracle-driver"
+path = "tests/support/successor_eviction_driver.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "eviction-chain-oracle-driver"
+path = "tests/support/eviction_chain_driver.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "eviction-chain-extension-driver"
+path = "tests/support/eviction_chain_extension_driver.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "boundary-signal-oracle-driver"
+path = "tests/support/boundary_signal_driver.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "sync-core-capability-driver"
+path = "tests/support/sync_core_driver.rs"
+test = false
+bench = false
+doc = false
+
+# Normal-kernel-exec offline-image oracle; run explicitly after fixture emission.
+[[bin]]
+name = "elf-exec-oracle"
+path = "tests/support/elf_exec_driver.rs"
+test = false
+bench = false
+doc = false
+
+# Explicit finite software-preemption experiment; no automatic runtime activation.
+[[bin]]
+name = "liteinst-preempt"
+path = "tools/software-preemption/main.rs"
+test = true
+bench = false
+doc = false
+
+# Additive fixed optional-profile native oracle, on a fresh single main thread.
+# Not in default `cargo test` selection: this harness takes no libtest
+# arguments, and Reverie's workspace runs pass them (--test-threads=1,
+# --skip, nextest's --list). CI runs it by name:
+# `cargo test --test precontext_native`.
+[[test]]
+name = "precontext_native"
+path = "tests/precontext_native.rs"
+harness = false
+test = false

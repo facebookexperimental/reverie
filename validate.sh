@@ -1072,6 +1072,10 @@ run_test_check "Test regular workspace cases" cargo test --workspace --features 
 export -n REVERIE_LITEINST_PRELOAD REVERIE_LITEINST_TEST_RUNTIME_MANIFEST \
     REVERIE_LITEINST_ALLOCATOR_GUEST REVERIE_LITEINST_ALLOCATOR_GUEST_MANIFEST
 run_test_check "Documentation tests" cargo test --workspace --doc --features "$STABLE_FEATURES"
+# LiteInst's two `harness = false` oracles are `test = false` (they refuse
+# libtest arguments), so "Test regular workspace cases" does not run them.
+run_check "LiteInst harness-free oracles" cargo test --workspace --features "$STABLE_FEATURES" \
+    --test precontext_native --test exec_backing_cleanup
 # Every backend this host has, against the ledger for its environment; a
 # backend whose inputs are missing is refused by name, and a host with no
 # ledger fails by name (NO LEDGER) before the build
