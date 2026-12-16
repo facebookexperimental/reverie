@@ -1064,6 +1064,42 @@ fn read_status<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<String> {
     crate::launch_window::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The errno for a failed open or read of a thread's procfs `status`. A
+/// thread that is gone reads as procfs's `ENOENT`; it is reported as ESRCH,
+/// as a ptrace request on it would be, so that `dead_or` takes it as one.
+/// One mapping for every status read, fresh or held.
+fn status_errno(err: &std::io::Error) -> Errno {
+    match err.raw_os_error() {
+        Some(libc::ENOENT) | None => Errno::ESRCH,
+        Some(raw) => Errno::new(raw),
+    }
+}
+
+/// The buffer a held status read takes (`TimerStepShield::pending_sigtrap`).
+const HELD_STATUS_BYTES: usize = 8192;
+
+/// SIGTRAP's pending bit (`SigPnd` or `ShdPnd`) from one read of a status
+/// file into a buffer of `capacity` bytes, or `None` when the read filled
+/// the buffer: the text may then go on past it, with a field cut short or
+/// missing, so the caller reads the file whole instead of parsing it.
+fn held_pending(read: &[u8], capacity: usize) -> Option<Result<u64, Errno>> {
+    if read.len() == capacity {
+        return None;
+    }
+    let status = String::from_utf8_lossy(read);
+    Some((|| {
+        Ok((status_field(&status, "SigPnd:")? | status_field(&status, "ShdPnd:")?) & SIGTRAP_BIT)
+    })())
+}
+
+fn status_field(status: &str, name: &str) -> Result<u64, Errno> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(name))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        .ok_or(Errno::EPROTO)
+}
+
 /// Whether an in-place injection must not be admitted for the
 /// stopped `task` because of a pending signal: one its current mask
 /// does not block, or a blocked synchronous one (one procfs status
@@ -1368,20 +1404,9 @@ impl ProcSignalState {
     /// `dead_or`, so that the paths that handle a killed tracee take it.
     fn read(task: &Stopped) -> Result<Self, TraceError> {
         let tid = task.pid();
-        let status = read_status(format!("/proc/{tid}/status")).map_err(|err| {
-            let errno = match err.raw_os_error() {
-                Some(libc::ENOENT) | None => Errno::ESRCH,
-                Some(raw) => Errno::new(raw),
-            };
-            dead_or(task, errno.into())
-        })?;
-        let field = |name: &str| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(name))
-                .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
-                .ok_or(Errno::EPROTO)
-        };
+        let status = read_status(format!("/proc/{tid}/status"))
+            .map_err(|err| dead_or(task, status_errno(&err).into()))?;
+        let field = |name: &str| status_field(&status, name);
         let (sigtrap_ignored, sigtrap_caught) =
             parse_sigtrap_disposition(&status).ok_or(Errno::EPROTO)?;
         Ok(Self {
@@ -1630,9 +1655,95 @@ struct TimerStepShield {
     sigtrap_stashed: bool,
     /// Whether `pending_trap` was set for such an `rt_sigreturn`.
     sigreturn_unblocks_stashed: bool,
+    /// A held-open `/proc/<tid>/status` for the per-step pending check,
+    /// reopened when the tid changes.
+    status_file: Option<(Pid, std::fs::File)>,
 }
 
 impl TimerStepShield {
+    /// SIGTRAP's pending bit from a held-open status descriptor: the same
+    /// file `ProcSignalState::read` opens, re-read with `pread` at offset 0,
+    /// so the answer at a stopped task is the same. A read that fills the
+    /// buffer is not parsed (`held_pending`); the file is then read whole, as
+    /// `ProcSignalState::read` reads it. A dead task's descriptor fails its
+    /// read or reads empty; either is reported through `dead_or`, with the
+    /// errno a fresh read reports (`status_errno`).
+    ///
+    /// The open itself is a transient open in `launch_window`'s sense, and a
+    /// `TransientOpen` guards it: it waits for another thread's launch in
+    /// progress, so it is kept out of any launch that ends within
+    /// `OPEN_WAIT_LIMIT`, as every guarded open is. The guarded scope holds
+    /// the open and nothing else, as the module's rules require: the path is
+    /// built before it, and `dead_or`, which may log, runs after it ends.
+    ///
+    /// The descriptor's later life is not guarded. It is held beyond one
+    /// call: from the step that opens it to the end of the sequence that
+    /// built this shield (`drive_timer`), across that sequence's awaits, its
+    /// log events and its lock on the shield, none of which a `TransientOpen`
+    /// scope may contain. There it is in the class `launch_window` says it
+    /// does not cover, descriptors held beyond one call (pidfds, perf
+    /// counters): if another thread of this process launches a guest while a
+    /// sequence holds it, it occupies a number during that launch and reaches
+    /// the forked child. `File::open` sets `O_CLOEXEC`, so a child that execs
+    /// closes it; a child that does not exec (`spawn_fn_with_config`, which
+    /// closes descriptors 3 to 255) keeps it only if its number is 256 or
+    /// more.
+    fn pending_sigtrap(&mut self, task: &Stopped) -> Result<u64, TraceError> {
+        use std::os::unix::fs::FileExt;
+        let tid = task.pid();
+        if self
+            .status_file
+            .as_ref()
+            .is_none_or(|(held, _)| *held != tid)
+        {
+            let path = format!("/proc/{tid}/status");
+            #[cfg(test)]
+            let began = std::time::Instant::now();
+            let opened = {
+                let _open = crate::launch_window::TransientOpen::begin();
+                let opened = std::fs::File::open(&path);
+                #[cfg(test)]
+                HELD_STATUS_OPEN_FOR_TEST.with(|seen| {
+                    seen.set(Some((began.elapsed(), crate::launch_window::launching())))
+                });
+                opened
+            };
+            let file = opened.map_err(|err| dead_or(task, status_errno(&err).into()))?;
+            #[cfg(test)]
+            HELD_STATUS_OPENS_FOR_TEST.with(|count| count.set(count.get() + 1));
+            self.status_file = Some((tid, file));
+        }
+        let mut bytes = [0u8; HELD_STATUS_BYTES];
+        #[cfg(test)]
+        let capacity = HELD_STATUS_CAPACITY_FOR_TEST
+            .with(std::cell::Cell::get)
+            .map_or(HELD_STATUS_BYTES, |capacity| {
+                capacity.min(HELD_STATUS_BYTES)
+            });
+        #[cfg(not(test))]
+        let capacity = HELD_STATUS_BYTES;
+        let buffer = &mut bytes[..capacity];
+        let file = &self.status_file.as_ref().expect("just opened").1;
+        let count = file
+            .read_at(buffer, 0)
+            .map_err(|err| dead_or(task, status_errno(&err).into()))?;
+        if count == 0 {
+            return Err(dead_or(task, Errno::ESRCH.into()));
+        }
+        match held_pending(&buffer[..count], capacity) {
+            Some(result) => {
+                #[cfg(test)]
+                HELD_STATUS_PREADS_PARSED_FOR_TEST.with(|count| count.set(count.get() + 1));
+                Ok(result?)
+            }
+            None => {
+                #[cfg(test)]
+                HELD_STATUS_FULL_READS_FOR_TEST.with(|count| count.set(count.get() + 1));
+                Ok(ProcSignalState::read(task)?.pending & SIGTRAP_BIT)
+            }
+        }
+    }
+
     /// Before a step: shield SIGTRAP as `unblock_sigtrap_for_timer_step` does,
     /// or, for a guest `rt_sigreturn`, in the frame it restores.
     fn prepare(
@@ -1742,7 +1853,7 @@ impl TimerStepShield {
             Some(state) => {
                 #[cfg(test)]
                 TIMER_STEP_PENDING_READS_FOR_TEST.with(|count| count.set(count.get() + 1));
-                let pending = ProcSignalState::read(task)?.pending & SIGTRAP_BIT;
+                let pending = self.pending_sigtrap(task)?;
                 Some(ProcSignalState { pending, ..state })
             }
             None if mask & SIGTRAP_BIT != 0 => {
@@ -4911,6 +5022,34 @@ thread_local! {
     /// earlier step (`TimerStepShield::known_mask`). Per thread, as above.
     pub(crate) static TIMER_STEP_PENDING_READS_FOR_TEST: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+
+    /// The status descriptors `TimerStepShield::pending_sigtrap` opened.
+    /// Per thread, as above.
+    pub(crate) static HELD_STATUS_OPENS_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// The held status reads whose `pread` was parsed (`held_pending`
+    /// answered). Per thread, as above.
+    pub(crate) static HELD_STATUS_PREADS_PARSED_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// The held status reads whose `pread` filled the buffer, so that the
+    /// file was read whole instead. Per thread, as above.
+    pub(crate) static HELD_STATUS_FULL_READS_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Set by a test to shorten the held status read's buffer below
+    /// `HELD_STATUS_BYTES`, so that a real tracee's status text fills it.
+    /// Per thread, as above.
+    pub(crate) static HELD_STATUS_CAPACITY_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+
+    /// The last status open of `TimerStepShield::pending_sigtrap`: how long
+    /// it took from just before its guard to just after the open, and
+    /// whether some thread held a launch just after the open, both taken
+    /// inside the open's scope. Per thread, as above.
+    pub(crate) static HELD_STATUS_OPEN_FOR_TEST: std::cell::Cell<Option<(std::time::Duration, bool)>> =
+        const { std::cell::Cell::new(None) };
 
     /// The injections whose SIGTRAP state was read before their step
     /// (`read_sigtrap_before_injection` past its quiet case). Per thread, as
@@ -22185,14 +22324,55 @@ mod tests {
     /// A SIGTRAP queued between two steps of a timer sequence, after the
     /// first step's shield read and kept the guest's mask and procfs state:
     /// the tracee's own POSIX timer (`timer_create` with `SIGEV_SIGNAL` =
-    /// SIGTRAP) expires while it is stopped, with SIGTRAP blocked. The later
-    /// step's shield, through the production `TimerStepShield::prepare`,
-    /// reads SIGTRAP's pending state again and refuses the step
+    /// SIGTRAP, process-directed, so queued in `ShdPnd`) expires while it is
+    /// stopped, with SIGTRAP blocked: the case `TimerStepShield::known_mask`
+    /// cites for reading the pending sets again at every step. A second step
+    /// before the timer opens the held status descriptor and reads nothing
+    /// pending through it. The third step's shield, through the production
+    /// `TimerStepShield::prepare`, reads SIGTRAP's pending state again
+    /// through the same descriptor, parsing its `pread`, and refuses the step
     /// (`PendingTrap`), so SIGTRAP stays blocked and pending and no step lets
     /// the kernel select it. It still reads neither the mask nor procfs
     /// again. Drives a real stopped tracee.
     #[test]
     fn a_timer_step_refuses_a_sigtrap_queued_after_an_earlier_step() {
+        queued_after_step(QueuedTrap::Process)
+    }
+
+    /// As above, with a thread-directed timer (`SIGEV_THREAD_ID`, the
+    /// tracee's own tid), so SIGTRAP is queued in `SigPnd`.
+    #[test]
+    fn a_timer_step_refuses_a_thread_sigtrap_queued_after_an_earlier_step() {
+        queued_after_step(QueuedTrap::Thread)
+    }
+
+    /// As the process-directed case, with the held read's buffer ending
+    /// inside `ShdPnd`'s digits, before the digit that holds SIGTRAP's bit,
+    /// at the third step. The `pread` fills the buffer, so the shield reads
+    /// the file whole (`held_pending`'s fallback) and still refuses the step.
+    /// Parsing the cut text would read SIGTRAP as not pending and let the
+    /// step take it.
+    #[test]
+    fn a_timer_step_refuses_a_sigtrap_past_a_full_held_status_buffer() {
+        queued_after_step(QueuedTrap::ProcessPastFullBuffer)
+    }
+
+    /// The tracee's timer kind in `queued_after_step`, and how the third
+    /// step's held read sees its SIGTRAP.
+    #[derive(Clone, Copy, PartialEq)]
+    enum QueuedTrap {
+        /// `SIGEV_SIGNAL`: queued to the process, in `ShdPnd`; the `pread`
+        /// is parsed.
+        Process,
+        /// `SIGEV_THREAD_ID`: queued to the thread, in `SigPnd`; the `pread`
+        /// is parsed.
+        Thread,
+        /// `SIGEV_SIGNAL`, with the `pread`'s buffer cut inside `ShdPnd`'s
+        /// digits, so the file is read whole.
+        ProcessPastFullBuffer,
+    }
+
+    fn queued_after_step(kind: QueuedTrap) {
         use std::time::Duration;
         use std::time::Instant;
 
@@ -22219,14 +22399,20 @@ mod tests {
         // `_exit`, each async-signal-safe.
         let pid = match unsafe { nix::unistd::fork() }.expect("fork the tracee") {
             ForkResult::Child => unsafe {
-                // Block SIGTRAP, then arm a one-shot process timer that
-                // queues it after EXPIRY.
+                // Block SIGTRAP, then arm a one-shot POSIX timer that queues
+                // it after EXPIRY: to the process (`SIGEV_SIGNAL`), or to
+                // this thread (`SIGEV_THREAD_ID`, which takes the thread from
+                // `sigev_notify_thread_id`; `SIGEV_SIGNAL` does not read it).
                 let mut trap: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut trap);
                 libc::sigaddset(&mut trap, libc::SIGTRAP);
                 let mut event: libc::sigevent = std::mem::zeroed();
-                event.sigev_notify = libc::SIGEV_SIGNAL;
+                event.sigev_notify = match kind {
+                    QueuedTrap::Thread => libc::SIGEV_THREAD_ID,
+                    QueuedTrap::Process | QueuedTrap::ProcessPastFullBuffer => libc::SIGEV_SIGNAL,
+                };
                 event.sigev_signo = libc::SIGTRAP;
+                event.sigev_notify_thread_id = libc::syscall(libc::SYS_gettid) as libc::c_int;
                 let mut timer: libc::c_int = 0;
                 let expiry = libc::itimerspec {
                     it_interval: libc::timespec {
@@ -22271,6 +22457,10 @@ mod tests {
         };
         let state_reads = || TIMER_STEP_STATE_READS_FOR_TEST.with(|count| count.get());
         let pending_reads = || TIMER_STEP_PENDING_READS_FOR_TEST.with(|count| count.get());
+        let opens = || HELD_STATUS_OPENS_FOR_TEST.with(|count| count.get());
+        let parsed = || HELD_STATUS_PREADS_PARSED_FOR_TEST.with(|count| count.get());
+        let full_reads = || HELD_STATUS_FULL_READS_FOR_TEST.with(|count| count.get());
+        let held_before = (opens(), parsed(), full_reads());
 
         // The first step reads the mask and procfs, keeps them, and unblocks
         // SIGTRAP for the step's trap; its stop blocks SIGTRAP again.
@@ -22286,9 +22476,36 @@ mod tests {
             "the timer expired before the first step; EXPIRY is too short for this host"
         );
         assert!(shield.known_mask.is_some(), "the first step kept its reads");
+        assert_eq!(
+            (opens(), parsed(), full_reads()),
+            held_before,
+            "the first step made no held read"
+        );
         assert_eq!(task.getsigmask().expect("mask"), blocked & !SIGTRAP_BIT);
         shield.settle(&task, false).expect("the first step's stop");
         assert_eq!(task.getsigmask().expect("mask"), blocked);
+
+        // A second step before the timer fires opens the held descriptor and
+        // reads no pending SIGTRAP through it, from its `pread`: the status
+        // text is shorter than the buffer.
+        shield
+            .prepare(
+                &task,
+                #[cfg(target_arch = "x86_64")]
+                None,
+            )
+            .expect("the second step's shield");
+        assert!(!shield.pending_trap);
+        assert_eq!(
+            (opens(), parsed(), full_reads()),
+            (held_before.0 + 1, held_before.1 + 1, held_before.2),
+            "the second step opened the held descriptor and parsed its pread"
+        );
+        let held_fd = {
+            use std::os::unix::io::AsRawFd;
+            shield.status_file.as_ref().expect("held").1.as_raw_fd()
+        };
+        shield.settle(&task, false).expect("the second step's stop");
 
         // The timer queues SIGTRAP while the tracee is stopped.
         let deadline = Instant::now() + EXPIRY * 10;
@@ -22297,6 +22514,52 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // In the queue the timer's kind names, and only there.
+        let status = crate::launch_window::read(format!("/proc/{pid}/status")).expect("procfs");
+        let text = String::from_utf8_lossy(&status);
+        let thread = status_field(&text, "SigPnd:").expect("SigPnd") & SIGTRAP_BIT;
+        let group = status_field(&text, "ShdPnd:").expect("ShdPnd") & SIGTRAP_BIT;
+        match kind {
+            QueuedTrap::Thread => assert_eq!(
+                (thread, group),
+                (SIGTRAP_BIT, 0),
+                "SIGEV_THREAD_ID queues to the thread (SigPnd)"
+            ),
+            QueuedTrap::Process | QueuedTrap::ProcessPastFullBuffer => assert_eq!(
+                (thread, group),
+                (0, SIGTRAP_BIT),
+                "SIGEV_SIGNAL queues to the process (ShdPnd)"
+            ),
+        }
+
+        /// Puts the held read's buffer back for the rest of the thread.
+        struct HeldCapacity;
+        impl Drop for HeldCapacity {
+            fn drop(&mut self) {
+                HELD_STATUS_CAPACITY_FOR_TEST.with(|capacity| capacity.set(None));
+            }
+        }
+        let _capacity = (kind == QueuedTrap::ProcessPastFullBuffer).then(|| {
+            // The buffer ends after 14 of `ShdPnd`'s 16 digits; SIGTRAP's bit
+            // (0x10) is in the 15th, so the cut text reads it as not pending.
+            let label = b"ShdPnd:\t";
+            let digits = status
+                .windows(label.len())
+                .position(|window| window == label)
+                .expect("ShdPnd")
+                + label.len();
+            let capacity = digits + 14;
+            assert!(status.len() > capacity, "the text goes on past the cut");
+            assert_eq!(
+                status_field(&String::from_utf8_lossy(&status[..capacity]), "ShdPnd:"),
+                Ok(0),
+                "parsing the cut text reads SIGTRAP as not pending"
+            );
+            HELD_STATUS_CAPACITY_FOR_TEST.with(|cell| cell.set(Some(capacity)));
+            HeldCapacity
+        });
+
+        let held_at_third = (opens(), parsed(), full_reads());
         let (states_before, pendings_before) = (state_reads(), pending_reads());
         assert!(
             shield
@@ -22320,6 +22583,190 @@ mod tests {
         assert_eq!(state.blocked, blocked);
         assert_eq!(state_reads(), states_before, "the kept mask was used");
         assert_eq!(pending_reads(), pendings_before + 1);
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                shield.status_file.as_ref().expect("held").1.as_raw_fd(),
+                held_fd,
+                "the same descriptor saw the change"
+            );
+        }
+        let (opens_at_third, parsed_at_third, full_reads_at_third) = held_at_third;
+        assert_eq!(
+            opens(),
+            opens_at_third,
+            "the held descriptor was not reopened"
+        );
+        match kind {
+            QueuedTrap::Process | QueuedTrap::Thread => assert_eq!(
+                (parsed(), full_reads()),
+                (parsed_at_third + 1, full_reads_at_third),
+                "the held pread was parsed"
+            ),
+            QueuedTrap::ProcessPastFullBuffer => assert_eq!(
+                (parsed(), full_reads()),
+                (parsed_at_third, full_reads_at_third + 1),
+                "the full buffer was not parsed; the file was read whole"
+            ),
+        }
+    }
+
+    #[test]
+    fn status_field_reads_past_a_long_groups_line() {
+        let text = format!(
+            "Groups:\t{}\nSigPnd:\t0000000000000010\nShdPnd:\t0000000000000000\n",
+            "123456 ".repeat(2000)
+        );
+        assert!(text.len() > 8192);
+        assert_eq!(status_field(&text, "SigPnd:").unwrap(), 16);
+        assert!(held_pending(&text.as_bytes()[..8192], 8192).is_none());
+        let mut cut = "x".repeat(8160);
+        cut.push_str("\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000010\n");
+        assert!(held_pending(&cut.as_bytes()[..8192], 8192).is_none());
+        assert_eq!(
+            held_pending(b"SigPnd:\t10\nShdPnd:\t0\n", 8192)
+                .unwrap()
+                .unwrap(),
+            16
+        );
+    }
+
+    /// The held status read's buffer decision (`held_pending`). A read that
+    /// fills the buffer is not parsed: here `ShdPnd`'s digits straddle the
+    /// buffer's end with SIGTRAP's bit only in a digit past it, so a parse of
+    /// the buffer reads a wrong 0. A text exactly as long as the buffer also
+    /// falls back; one byte shorter is parsed. A shorter read gives SIGTRAP's
+    /// bit from either field and no other signal's, and a field missing from
+    /// it is a protocol error, not a 0.
+    #[test]
+    fn a_held_status_read_that_fills_its_buffer_is_not_parsed() {
+        const CAPACITY: usize = HELD_STATUS_BYTES;
+        let fields = "\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000010\n";
+        let digits = fields.find("ShdPnd:\t").unwrap() + "ShdPnd:\t".len();
+        // 14 of ShdPnd's 16 digits fit; SIGTRAP's bit (0x10) is in the 15th.
+        let text = format!("{}{fields}", "x".repeat(CAPACITY - digits - 14));
+        assert!(text.len() > CAPACITY);
+        let cut = &text.as_bytes()[..CAPACITY];
+        assert!(cut.ends_with(b"\nShdPnd:\t00000000000000"));
+        assert_eq!(status_field(&text, "ShdPnd:"), Ok(SIGTRAP_BIT));
+        assert_eq!(
+            status_field(&String::from_utf8_lossy(cut), "ShdPnd:"),
+            Ok(0),
+            "parsing the cut text reads SIGTRAP as not pending"
+        );
+        assert_eq!(held_pending(cut, CAPACITY), None);
+        assert_eq!(
+            held_pending(text.as_bytes(), CAPACITY * 2),
+            Some(Ok(SIGTRAP_BIT)),
+            "the same text, read whole, is parsed"
+        );
+
+        let exact = format!("{}{fields}", "x".repeat(CAPACITY - fields.len()));
+        assert_eq!(exact.len(), CAPACITY);
+        assert_eq!(held_pending(exact.as_bytes(), CAPACITY), None);
+        assert_eq!(
+            held_pending(&exact.as_bytes()[1..], CAPACITY),
+            Some(Ok(SIGTRAP_BIT))
+        );
+
+        let short = |sigpnd: &str, shdpnd: &str| {
+            held_pending(
+                format!("SigPnd:\t{sigpnd}\nShdPnd:\t{shdpnd}\n").as_bytes(),
+                CAPACITY,
+            )
+        };
+        let (trap, none, all_but_trap) =
+            ("0000000000000010", "0000000000000000", "ffffffffffffffef");
+        assert_eq!(short(trap, none), Some(Ok(SIGTRAP_BIT)), "SigPnd alone");
+        assert_eq!(short(none, trap), Some(Ok(SIGTRAP_BIT)), "ShdPnd alone");
+        assert_eq!(short(trap, trap), Some(Ok(SIGTRAP_BIT)), "both");
+        assert_eq!(short(none, none), Some(Ok(0)), "neither");
+        assert_eq!(
+            short(all_but_trap, all_but_trap),
+            Some(Ok(0)),
+            "no other signal's bit"
+        );
+        assert_eq!(
+            held_pending(b"SigPnd:\t0000000000000010\n", CAPACITY),
+            Some(Err(Errno::EPROTO)),
+            "ShdPnd missing"
+        );
+        assert_eq!(
+            held_pending(b"ShdPnd:\t0000000000000010\n", CAPACITY),
+            Some(Err(Errno::EPROTO)),
+            "SigPnd missing"
+        );
+    }
+
+    /// The held status open is a transient open in `launch_window`'s sense
+    /// for the open alone: while another thread holds a launch, it waits for
+    /// that launch to end, and proceeds during it only after
+    /// `OPEN_WAIT_LIMIT`, as every guarded open does (`launch_window`'s
+    /// `a_transient_open_waits_for_a_launch_to_finish`). The launch here
+    /// outlasts the open, so the open must wait the whole limit; without the
+    /// guard it opens at once, during the launch.
+    #[test]
+    fn a_held_status_open_waits_for_another_threads_launch() {
+        use std::sync::mpsc;
+
+        use nix::unistd::ForkResult;
+
+        use crate::launch_window::Launch;
+        use crate::launch_window::OPEN_WAIT_LIMIT;
+
+        /// Kills and reaps the tracee on every exit from the test.
+        struct Reap(Pid);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let pid = self.0.as_raw();
+                // SAFETY: kill and waitpid take plain values and a local status.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(pid, &mut status, libc::__WALL) < 0
+                        && *libc::__errno_location() == libc::EINTR
+                    {}
+                }
+            }
+        }
+
+        // SAFETY: the child makes only `traceme_and_stop` and `_exit`, each
+        // async-signal-safe.
+        let pid = match unsafe { nix::unistd::fork() }.expect("fork the tracee") {
+            ForkResult::Child => unsafe {
+                safeptrace::traceme_and_stop().expect("TRACEME");
+                libc::_exit(0)
+            },
+            ForkResult::Parent { child } => Pid::from(child),
+        };
+        let _reap = Reap(pid);
+        let (task, event) = Running::new(pid).wait().expect("wait").assume_stopped();
+        assert_eq!(event, Event::Signal(Signal::SIGSTOP));
+
+        // Another thread holds a launch until this thread's open has returned.
+        let (held_tx, held_rx) = mpsc::channel();
+        let (end_tx, end_rx) = mpsc::channel::<()>();
+        let launcher = std::thread::spawn(move || {
+            let launch = Launch::begin();
+            held_tx.send(()).unwrap();
+            end_rx.recv().unwrap();
+            drop(launch);
+        });
+        held_rx.recv().expect("the launch began");
+        let mut shield = TimerStepShield::default();
+        HELD_STATUS_OPEN_FOR_TEST.with(|seen| seen.set(None));
+        let pending = shield.pending_sigtrap(&task);
+        end_tx.send(()).unwrap();
+        launcher.join().unwrap();
+        assert_eq!(pending.expect("the held read"), 0, "no SIGTRAP is pending");
+        let (waited, during) = HELD_STATUS_OPEN_FOR_TEST
+            .with(std::cell::Cell::get)
+            .expect("pending_sigtrap opened the status file");
+        assert!(during, "the launch was still held when the open returned");
+        assert!(
+            waited >= OPEN_WAIT_LIMIT,
+            "the held open ran during another thread's launch after {waited:?}, before {OPEN_WAIT_LIMIT:?}"
+        );
     }
 
     /// A poll or wait whose registers name no temporary mask is taken as a
