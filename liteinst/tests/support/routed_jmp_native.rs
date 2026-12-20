@@ -37,6 +37,7 @@ struct Owner {
 }
 impl Owner {
     fn new(row: Row, record: bool) -> Self {
+        require_fixture_pages_free();
         let mut oracle = NativeOracle::from_code_mapping(&[], Mapping::exact_page(SOURCE));
         let original = source_page(row);
         oracle.code.initialize(0, &original);

@@ -24,6 +24,53 @@ pub const IMAGE_PAGES: [u64; 3] = [0x06500000, 0x5f2000, 0x073c0000];
 pub const NULL_HOOK: u64 = 0x480000;
 pub const RECORD_HOOK: u64 = 0x481000;
 pub const JOURNAL: u64 = 0x482000;
+
+/// Refuses by name unless every frozen fixture page is free in this process.
+///
+/// The geometry above is deliberately frozen: displacements, generated images
+/// and journal bytes all refer to these absolute pages. The test binary must
+/// therefore be position-independent, and this check proves that requirement
+/// against the actual loaded layout instead of assuming it. Owner::new runs
+/// it before its first mapping. Another thread could still map a later page
+/// after the snapshot, and then the no-replace mapping itself refuses.
+pub fn require_fixture_pages_free() {
+    let maps = std::fs::read_to_string("/proc/self/maps")
+        .expect("routed-jump fixture layout unavailable: cannot read process maps");
+    require_fixture_pages_free_in(&maps);
+}
+
+pub fn require_fixture_pages_free_in(maps: &str) {
+    let occupied: Vec<(u64, u64)> = maps
+        .lines()
+        .map(|line| {
+            let range = line
+                .split_whitespace()
+                .next()
+                .expect("routed-jump fixture layout unavailable: malformed maps line");
+            let (start, end) = range
+                .split_once('-')
+                .expect("routed-jump fixture layout unavailable: malformed maps range");
+            (
+                u64::from_str_radix(start, 16)
+                    .expect("routed-jump fixture layout unavailable: malformed maps start"),
+                u64::from_str_radix(end, 16)
+                    .expect("routed-jump fixture layout unavailable: malformed maps end"),
+            )
+        })
+        .collect();
+    for page in [SOURCE, NULL_HOOK, RECORD_HOOK, JOURNAL]
+        .into_iter()
+        .chain(IMAGE_PAGES)
+    {
+        assert!(
+            !occupied
+                .iter()
+                .any(|&(start, end)| page < end && start < page + 4096),
+            "routed-jump fixture page {page:#x} is occupied in this layout; \
+             the test binary must not load over the frozen fixture pages"
+        );
+    }
+}
 pub const SEEDS: [u64; 2] = [0x1234567887654320, 0xfedcba9801234567];
 pub const FUNCTION: &[u8] = &[
     0x49, 0x83, 0xc5, 0x1, 0xeb, 0x33, 0x66, 0xf, 0x1f, 0x84, 0x0, 0x0, 0x0, 0x0, 0x0, 0x66, 0xf,
@@ -494,4 +541,26 @@ pub fn refused(f: impl FnOnce()) {
         .unwrap_or_else(|_| panic!("expected-panic hook retained unexpectedly"));
     std::panic::set_hook(previous);
     assert!(result.is_err(), "required mutant was accepted");
+}
+
+#[cfg(test)]
+mod fixture_layout_tests {
+    use super::*;
+
+    #[test]
+    fn an_occupied_fixture_page_refuses_by_name() {
+        // A non-PIE binary's text over SOURCE, plus ranges that merely touch
+        // fixture pages at their edges and must not count as collisions.
+        let free = "003ff000-00401000 r-xp 0\n00402000-00480000 r-xp 0\n";
+        require_fixture_pages_free_in(free);
+        let occupied = "003e4000-00490000 r-xp 0\n";
+        let panic =
+            std::panic::catch_unwind(|| require_fixture_pages_free_in(occupied));
+        let message = *panic.unwrap_err().downcast::<String>().unwrap();
+        assert!(
+            message.contains(&format!("fixture page {SOURCE:#x} is occupied")),
+            "{message}"
+        );
+        eprintln!("occupied fixture refusal: {message}");
+    }
 }

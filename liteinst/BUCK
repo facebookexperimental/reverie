@@ -302,6 +302,11 @@ rust_unittest(
         "offline-router",
         "saved-pkru-probe",
     ],
+    # Native routed-jump fixtures map frozen low pages with
+    # MAP_FIXED_NOREPLACE. A non-PIE optimized binary loads over them, while
+    # Cargo and dev modes already produce a position-independent executable.
+    # The fixture still verifies its actual maps before mapping anything.
+    link_style = "static_pic",
     resources = [":liteinst-test-tree"],
     run_env = {"CARGO_MANIFEST_DIR": _TREE},
     rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=" + _TREE],
