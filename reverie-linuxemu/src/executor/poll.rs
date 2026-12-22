@@ -1338,18 +1338,21 @@ fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
             }
         }
     }
-    // The signals of every signalfd asked for POLLIN, the only readiness a
-    // signalfd reports: a signal for one asked only for POLLOUT ends no wait.
-    let mut signal_mask = KernelSigset::default();
-    let mut polls_signalfds = false;
+    // The descriptions of every signalfd asked for POLLIN, the only readiness
+    // a signalfd reports: a signal for one asked only for POLLOUT ends no
+    // wait. A poll may name a descriptor and its alias, so each description
+    // is registered once. Their masks aren't read here, because an alias may
+    // change one while the poll waits.
+    let mut descriptions: Vec<SharedSignalFdMask> = Vec::new();
     for (mask, events) in signalfds.iter().zip(&guest_events) {
         if let Some(mask) = mask
             && events & libc::POLLIN != 0
+            && !descriptions.iter().any(|held| held.ptr_eq(mask))
         {
-            signal_mask.union_with(mask.snapshot());
-            polls_signalfds = true;
+            descriptions.push(mask.clone());
         }
     }
+    let may_wait = timeout != 0 && !invalid.iter().any(|invalid| *invalid);
 
     // SYS_poll remains nonblocking for deterministic personality calls. The
     // concurrent KVM ppoll path may block in the host so QEMU's root event loop
@@ -1361,20 +1364,17 @@ fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
         .map(|milliseconds| Instant::now() + Duration::from_millis(milliseconds));
     let mut first = true;
     let ready_count = loop {
-        // A signalfd already readable by this thread ends the call at once,
-        // as an already-ready descriptor ends Linux's do_poll.
-        let waits = timeout != 0
-            && !invalid.iter().any(|invalid| *invalid)
-            && !(polls_signalfds && signalfd_readable(state, signal_mask));
-        let waiter = if waits && polls_signalfds {
-            match SignalFdWait::register(state, signal_mask) {
-                Ok(Some(waiter)) => Some(waiter),
-                // A covered signal arrived since the check above.
-                Ok(None) => continue,
+        // Registration itself decides whether anything is already readable,
+        // under the masks current at the check. A signalfd that is ends the
+        // call at once, as an already-ready descriptor ends Linux's do_poll.
+        let (waits, waiter) = if may_wait && !descriptions.is_empty() {
+            match SignalFdWait::register(state, &descriptions) {
+                Ok(Some(waiter)) => (true, Some(waiter)),
+                Ok(None) => (false, None),
                 Err(error) => return io_error(error),
             }
         } else {
-            None
+            (may_wait, None)
         };
         let host_timeout = match (waits, first, deadline) {
             (false, _, _) => 0,
@@ -1422,11 +1422,14 @@ fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
             .iter()
             .filter(|poll_fd| poll_fd.revents != 0)
             .count() as libc::c_int;
-        // A wake for a signal that another thread took, or that an ignored
-        // disposition discarded, waits again for the time left.
+        // Nothing ready while time remains waits again, registering afresh
+        // under whatever the masks are then. That covers a signal another
+        // thread took, one an ignored disposition discarded, a mask change
+        // that removed the last ready signal, and a signal taken between
+        // registration's check and the sample above.
         if ready_count == 0
-            && waits
-            && polls_signalfds
+            && may_wait
+            && !descriptions.is_empty()
             && deadline.is_none_or(|deadline| Instant::now() < deadline)
         {
             continue;
@@ -1469,14 +1472,25 @@ struct SignalFdWait<'a> {
 }
 
 impl<'a> SignalFdWait<'a> {
-    /// Registers this thread as waiting for a signal in `mask`, unless one is
-    /// already pending for it or its process. Both are checked under the
-    /// signal transaction and the thread's own lock, the lock a sender holds
-    /// while it queues a private signal and wakes the waiter, so no signal
-    /// queued after the check is missed. The transaction also keeps the
-    /// keepers' shared readiness consistent with the queues at the check.
-    fn register(state: &'a LoadedStaticElf, mask: KernelSigset) -> std::io::Result<Option<Self>> {
-        let waiter = SignalFdWaiter::new(mask)?;
+    /// Registers this thread as waiting on `descriptions`, unless a signal
+    /// they cover is already pending for it or its process.
+    ///
+    /// The waiter joins the descriptions and the thread first, and only then
+    /// reads their live masks and checks both queues, all under the process's
+    /// signal transaction. Joining first is what leaves no gap for a mask
+    /// change: [`SharedSignalFdMask::replace`] swaps a mask and collects its
+    /// waiters in one critical section, so a change before the join is
+    /// visible to the check that follows, and a change after it wakes this
+    /// waiter. A sender queuing a signal for this thread alone holds the same
+    /// transaction, so it either queued before the check or finds the waiter
+    /// afterwards and asks the descriptions what they cover then. The
+    /// transaction also keeps the keepers' shared readiness consistent with
+    /// the queues at the check.
+    fn register(
+        state: &'a LoadedStaticElf,
+        descriptions: &[SharedSignalFdMask],
+    ) -> std::io::Result<Option<Self>> {
+        let waiter = SignalFdWaiter::new(descriptions.to_vec())?;
         let transaction = state.signal_transaction.clone();
         let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
         let process = state
@@ -1484,14 +1498,20 @@ impl<'a> SignalFdWait<'a> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut thread = state.thread_signals.lock();
+        waiter.join_descriptions();
+        thread.signalfd_waiter = Some(waiter.clone());
+        let mask = waiter.mask();
         if thread
             .pending
             .any_matching(mask, &process.pending_generations)
             || shared_queue_covers(&process, mask)
         {
+            thread.signalfd_waiter = None;
+            drop(thread);
+            drop(process);
+            waiter.leave_descriptions();
             return Ok(None);
         }
-        thread.signalfd_waiter = Some(waiter.clone());
         Ok(Some(Self { state, waiter }))
     }
 
@@ -1503,6 +1523,7 @@ impl<'a> SignalFdWait<'a> {
 impl Drop for SignalFdWait<'_> {
     fn drop(&mut self) {
         self.state.thread_signals.lock().signalfd_waiter = None;
+        self.waiter.leave_descriptions();
     }
 }
 

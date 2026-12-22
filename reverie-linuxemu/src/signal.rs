@@ -264,24 +264,50 @@ impl Eq for SignalFdCarrier {}
 /// Linux mutates this mask in the shared `signalfd_ctx`, so an update
 /// after a duplicate has been captured but before it is installed
 /// still applies to that duplicate.
+///
+/// The description also holds the polls currently waiting on it, since it is
+/// the one object every alias shares: an update through any of them reaches
+/// every waiter of this description and no waiter of another.
 #[derive(Clone, Debug)]
-pub(crate) struct SharedSignalFdMask(Arc<Mutex<KernelSigset>>);
+pub(crate) struct SharedSignalFdMask(Arc<Mutex<SignalFdDescription>>);
+
+#[derive(Debug)]
+struct SignalFdDescription {
+    mask: KernelSigset,
+    /// The wake eventfds of the polls waiting on this description. A poll
+    /// joins before it checks the pending queues and leaves when its host
+    /// poll returns, so this stays bounded by live waits.
+    waiters: Vec<Arc<std::fs::File>>,
+}
 
 impl SharedSignalFdMask {
     pub(crate) fn new(mask: KernelSigset) -> Self {
-        Self(Arc::new(Mutex::new(mask)))
+        Self(Arc::new(Mutex::new(SignalFdDescription {
+            mask,
+            waiters: Vec::new(),
+        })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SignalFdDescription> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn snapshot(&self) -> KernelSigset {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.lock().mask
     }
 
     pub(crate) fn contains(&self, signal: i32) -> bool {
-        self.snapshot().contains(signal)
+        self.lock().mask.contains(signal)
     }
 
-    pub(crate) fn replace(&self, mask: KernelSigset) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = mask;
+    /// Replaces the mask and collects the polls waiting on this description
+    /// in the same critical section, so a poll either joins after the change
+    /// and checks the queues under the new mask, or joined before it and is
+    /// in the returned wake list.
+    pub(crate) fn replace(&self, mask: KernelSigset) -> SignalFdMaskChange {
+        let mut description = self.lock();
+        description.mask = mask;
+        SignalFdMaskChange(description.waiters.clone())
     }
 
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
@@ -296,20 +322,48 @@ impl PartialEq for SharedSignalFdMask {
 }
 impl Eq for SharedSignalFdMask {}
 
+/// Writes `wake`, a nonblocking eventfd, which never blocks and whose count
+/// persists until the host poll waiting on it returns.
+fn wake_signalfd_waiter(mut wake: &std::fs::File) -> std::io::Result<()> {
+    use std::io::Write;
+    wake.write_all(&1u64.to_ne_bytes())
+}
+
+/// The polls a mask change has to wake ([`SharedSignalFdMask::replace`]).
+pub(crate) struct SignalFdMaskChange(Vec<Arc<std::fs::File>>);
+
+impl SignalFdMaskChange {
+    /// Wakes every poll the change affected, trying each one before it
+    /// reports the first failure: one broken waiter must not leave the rest
+    /// asleep under a mask they never checked.
+    pub(crate) fn wake(self) -> std::io::Result<()> {
+        let mut failure = None;
+        for waiter in &self.0 {
+            if let Err(error) = wake_signalfd_waiter(waiter) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
 /// A thread waiting in a host poll that includes signalfds. Their eventfd
 /// keepers show only the process's shared queue, so a covered signal queued
-/// for this thread alone wakes the wait through `wake` instead.
+/// for this thread alone wakes the wait through `wake` instead, as does a
+/// mask change on any description the poll waits on.
 #[derive(Clone, Debug)]
 pub(crate) struct SignalFdWaiter {
-    /// The signals of every signalfd the poll waits on.
-    mask: KernelSigset,
+    /// The descriptions the poll asked for `POLLIN`, each once. The waiter
+    /// names the descriptions rather than a snapshot of their masks, so an
+    /// alias changing one mid-wait is visible to whoever wakes it next.
+    descriptions: Vec<SharedSignalFdMask>,
     wake: Arc<std::fs::File>,
 }
 
 impl SignalFdWaiter {
-    /// A waiter for `mask` with a fresh nonblocking eventfd, kept out of the
-    /// host's standard descriptor slots.
-    pub(crate) fn new(mask: KernelSigset) -> std::io::Result<Self> {
+    /// A waiter on `descriptions` with a fresh nonblocking eventfd, kept out
+    /// of the host's standard descriptor slots.
+    pub(crate) fn new(descriptions: Vec<SharedSignalFdMask>) -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
         // SAFETY: eventfd validates its constant flags and returns a new fd.
         let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -319,18 +373,49 @@ impl SignalFdWaiter {
         // SAFETY: eventfd returned a new owned descriptor.
         let created = unsafe { std::fs::File::from_raw_fd(raw) };
         let wake = SignalFdCarrier::pin_eventfd(&created)?.0;
-        Ok(Self { mask, wake })
+        Ok(Self { descriptions, wake })
     }
 
     pub(crate) fn file(&self) -> &std::fs::File {
         &self.wake
     }
 
-    /// Wakes the wait if it covers `signal`. The eventfd write never blocks.
+    /// The signals the descriptions cover right now.
+    pub(crate) fn mask(&self) -> KernelSigset {
+        let mut mask = KernelSigset::default();
+        for description in &self.descriptions {
+            mask.union_with(description.snapshot());
+        }
+        mask
+    }
+
+    /// Joins every description's waiter list. Each description's lock is a
+    /// leaf taken one at a time, as a mask snapshot already takes it under
+    /// the process lock, and nothing is acquired while it is held.
+    pub(crate) fn join_descriptions(&self) {
+        for description in &self.descriptions {
+            description.lock().waiters.push(self.wake.clone());
+        }
+    }
+
+    pub(crate) fn leave_descriptions(&self) {
+        for description in &self.descriptions {
+            description
+                .lock()
+                .waiters
+                .retain(|waiter| !Arc::ptr_eq(waiter, &self.wake));
+        }
+    }
+
+    /// Wakes the wait if a description it waits on covers `signal` now, which
+    /// need not be what it covered when the poll began.
     pub(crate) fn wake_for(&self, signal: i32) -> std::io::Result<()> {
-        use std::io::Write;
-        if self.mask.contains(signal) {
-            (&*self.wake).write_all(&1u64.to_ne_bytes())?;
+        if self
+            .descriptions
+            .iter()
+            .any(|description| description.contains(signal))
+        {
+            wake_signalfd_waiter(&self.wake)?;
         }
         Ok(())
     }
@@ -338,7 +423,13 @@ impl SignalFdWaiter {
 
 impl PartialEq for SignalFdWaiter {
     fn eq(&self, other: &Self) -> bool {
-        self.mask == other.mask && Arc::ptr_eq(&self.wake, &other.wake)
+        Arc::ptr_eq(&self.wake, &other.wake)
+            && self.descriptions.len() == other.descriptions.len()
+            && self
+                .descriptions
+                .iter()
+                .zip(&other.descriptions)
+                .all(|(one, other)| one.ptr_eq(other))
     }
 }
 impl Eq for SignalFdWaiter {}

@@ -142,7 +142,7 @@ pub(super) fn signalfd(
     };
 
     if let Some((description, alias_fds)) = update_aliases {
-        let ready = {
+        let (ready, change) = {
             let process_signals = state
                 .process_signals
                 .lock()
@@ -150,17 +150,31 @@ pub(super) fn signalfd(
             // Mutate the description's mask in place: aliases already in
             // the map and an in-flight captured duplicate share this
             // same object, as Linux aliases share signalfd_ctx.
-            description.replace(mask);
-            shared_queue_covers(&process_signals, mask)
+            let change = description.replace(mask);
+            (shared_queue_covers(&process_signals, mask), change)
         };
+        // The keeper shows only the shared queue, so it can't publish this
+        // change to a poll whose own queue already holds a newly covered
+        // signal, or take a removed one out of a poll still waiting on it.
+        // The description's waiters wake either way, even when a keeper
+        // update fails, because the mask they checked is already gone.
+        let mut failure = None;
         for fd in alias_fds {
             let file = state
                 .files
                 .get(&fd)
                 .expect("signalfd alias disappeared during mask update");
             if let Err(error) = set_signalfd_ready(file, ready) {
-                return error;
+                failure = Some(error);
+                break;
             }
+        }
+        let woken = change.wake();
+        if let Some(error) = failure {
+            return error;
+        }
+        if let Err(error) = woken {
+            return io_error(error);
         }
         return i64::from(requested_fd);
     }
