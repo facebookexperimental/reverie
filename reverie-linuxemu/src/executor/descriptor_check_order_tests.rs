@@ -48,11 +48,18 @@ mod descriptor_check_order_tests {
     /// valid or not, gives the checks' error.
     #[test]
     fn scalar_read_descriptor_errors_do_not_depend_on_the_destination() {
-        let directory = open_fixture(c".", libc::O_RDONLY | libc::O_DIRECTORY);
+        // The test owns its directory fixture: the process cwd can sit
+        // on a FUSE checkout, whose native directory-read ordering
+        // isn't the kernel-filesystem behaviour this fixture checks.
+        let root = TestDir::new();
+        let root_path =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(root.0.as_os_str()))
+                .unwrap();
+        let directory = open_fixture(&root_path, libc::O_RDONLY | libc::O_DIRECTORY);
         assert_read_zero_fixture_filesystem(&directory);
         for (name, file) in [
             ("directory", directory),
-            ("path", open_fixture(c".", libc::O_PATH)),
+            ("path", open_fixture(&root_path, libc::O_PATH)),
             ("write-only", open_fixture(c"/dev/null", libc::O_WRONLY)),
             ("epoll", epoll_fixture()),
             ("inotify-path", inotify_path_fixture()),
@@ -60,7 +67,7 @@ mod descriptor_check_order_tests {
             let expected = ensure_read_capable(&file)
                 .and_then(|()| ensure_readable(&file))
                 .expect_err("each fixture is refused by the descriptor checks");
-            let mut state = test_state(&std::env::current_dir().unwrap());
+            let mut state = test_state(&root.0);
             state.files.insert(3, file);
             let mut memory = read_zero_memory();
             for address in READ_ZERO_ADDRESSES {

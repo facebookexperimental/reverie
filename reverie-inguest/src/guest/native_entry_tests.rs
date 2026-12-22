@@ -403,6 +403,13 @@ fn native_actual_entries_preserve_initialized_lifecycle_and_event_order() {
 
 #[test]
 fn native_real_tool_rpc_allows_sibling_progress_while_primary_waits() {
+    crate::run_isolated(
+        crate::isolated_name!(native_real_tool_rpc_allows_sibling_progress_while_primary_waits),
+        native_real_tool_rpc_allows_sibling_progress_while_primary_waits_isolated,
+    );
+}
+
+fn native_real_tool_rpc_allows_sibling_progress_while_primary_waits_isolated() {
     let server = Server::new();
     let (host, _peer) = make_host();
     let rpc = NativeRpc::new(server.path.clone(), host.rpc.shared_config()).unwrap();

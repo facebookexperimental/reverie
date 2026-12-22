@@ -26,4 +26,6 @@
 //! its `#[reverie::provider]` attribute, or the `async_trait` crate directly;
 //! this crate re-exports neither attribute.
 
+#![forbid(unsafe_code)]
+
 pub use reverie::provider::*;

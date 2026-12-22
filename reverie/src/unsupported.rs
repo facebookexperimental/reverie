@@ -152,6 +152,17 @@ pub enum UnsupportedOperation {
     /// refusal's diagnostic names when the backend makes it. A backend that
     /// refuses one received nothing.
     UnwritableRecordBuffer,
+    /// An operation whose answer depends on the caller's capability sets, the
+    /// part of its Linux credentials that `capset(2)` changes, such as
+    /// `access(2)`, on a backend that has the host decide it with the guest's
+    /// capability sets, when the backend cannot take those sets: the guest
+    /// holds a capability that the backend's own process does not, or the host
+    /// refused the backend the read of its own capability sets, or the thread
+    /// or the change of capability sets it decides with. The host's answer for
+    /// other capability sets need not be Linux's answer for the guest, so none
+    /// is given. A backend that refuses one changed nothing; the refusal's
+    /// diagnostic names the case.
+    CapabilitySets,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,

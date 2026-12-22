@@ -6,6 +6,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#![forbid(unsafe_code)]
+
 mod commandline;
 
 pub use commandline::CommonToolArguments;

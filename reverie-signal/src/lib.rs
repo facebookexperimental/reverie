@@ -9,10 +9,24 @@
 //! Shared Linux signal machinery for Reverie backends.
 //!
 //! The frame builder in `frame` (x86_64 only) was lifted from LinuxEmu so
-//! that every backend constructs and restores the same Linux signal frames.
+//! that every backend constructs and restores the same Linux signal frames. The
+//! architecture-independent restart mapping in [`restart`] is available on
+//! every Linux target; frame construction is Linux x86-64 only.
 
-#[cfg(target_arch = "x86_64")]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod frame;
+
+pub mod restart;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[expect(
+    unsafe_code,
+    reason = "the crate's unsafe operations live only in this module, each behind a safe API whose soundness the module argues"
+)]
+mod r#unsafe;
 
 /// Size in bytes of Linux's `siginfo_t` userspace ABI representation.
 pub const SIGNAL_INFO_SIZE: usize = 128;

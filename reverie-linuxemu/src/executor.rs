@@ -62,7 +62,9 @@ use crate::provider_memory::LentOperandMut;
 use crate::provider_memory::MapError;
 use crate::provider_memory::ProviderMemory;
 use crate::provider_memory::RangeState;
+use crate::signal::DISABLED_ALTSTACK;
 use crate::signal::GuestStack;
+use crate::signal::INITIAL_ALTSTACK;
 use crate::signal::KERNEL_SIGACTION_SIZE;
 use crate::signal::KERNEL_SIGSET_SIZE;
 use crate::signal::KernelSigaction;
@@ -71,6 +73,7 @@ use crate::signal::KernelSigset;
 use crate::signal::ProcessSignalState;
 use crate::signal::SIGINFO_SIZE;
 use crate::signal::SS_AUTODISARM;
+use crate::signal::SharedSignalFdMask;
 #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
 use crate::signal::SharedThreadSignalState;
 use crate::signal::SignalTrapFields;
@@ -193,11 +196,38 @@ pub(crate) enum SyscallAction {
     Failure(crate::Error),
 }
 
-#[derive(Default)]
 struct CapturedOutputInner {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// The `f_flags` of each capture pipe's write end. Linux makes a pipe's
+    /// write end O_WRONLY plus whichever of O_NONBLOCK and O_DIRECT the
+    /// caller requested (fs/pipe.c:944-946 at v7.1.3); this sink requests
+    /// neither, so it starts at O_WRONLY alone, with no O_LARGEFILE. Every
+    /// alias and forked task shares the one description, so the flags live
+    /// with the sink rather than with a descriptor.
+    stdout_flags: libc::c_int,
+    stderr_flags: libc::c_int,
 }
+
+impl Default for CapturedOutputInner {
+    fn default() -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_flags: libc::O_WRONLY,
+            stderr_flags: libc::O_WRONLY,
+        }
+    }
+}
+
+/// The status flags Linux lets F_SETFL change on this pipe. `SETFL_MASK`
+/// itself is O_APPEND | O_NONBLOCK | O_NDELAY | O_DIRECT | O_NOATIME
+/// (fs/fcntl.c:37 at v7.1.3; O_NDELAY is O_NONBLOCK on x86), and `setfl`
+/// sets FASYNC separately through the file's `->fasync` (lines 39-84).
+/// This folds the visible asynchronous bit into the one replacement;
+/// notification itself still isn't modelled.
+pub(super) const SETTABLE_STATUS_FLAGS: libc::c_int =
+    libc::O_APPEND | libc::O_ASYNC | libc::O_DIRECT | libc::O_NOATIME | libc::O_NONBLOCK;
 
 #[derive(Clone)]
 // TODO-HUMAN-REVIEW(PR-172): Review cross-thread captured-output ownership.
@@ -234,6 +264,50 @@ impl CapturedOutput {
             std::mem::take(&mut inner.stdout),
             std::mem::take(&mut inner.stderr),
         )
+    }
+
+    /// The status flags of the capture pipe `alias` names (`F_GETFL`, which
+    /// Linux answers from `filp->f_flags` alone, fs/fcntl.c:473-474 at
+    /// v7.1.3).
+    fn status_flags(&self, alias: OutputAlias) -> libc::c_int {
+        let inner = self.inner.lock().expect("captured output lock poisoned");
+        match alias {
+            OutputAlias::Stdout => inner.stdout_flags,
+            OutputAlias::Stderr => inner.stderr_flags,
+        }
+    }
+
+    /// Applies F_SETFL to the capture pipe `alias` names. The pipe isn't
+    /// append-only, a FIFO takes O_DIRECT as packet mode, and pipeanon_fops
+    /// has no check_flags, but Linux could still refuse O_NOATIME to a
+    /// guest that no longer owns the pipe, or fail `->fasync`
+    /// (fs/fcntl.c:46-81 and fs/pipe.c:1257-1267 at v7.1.3). Neither case
+    /// is modelled here. Asynchronous notification still
+    /// isn't modelled for the sink, as it wasn't when the flag went to the
+    /// supervisor's descriptor.
+    fn set_status_flags(&self, alias: OutputAlias, flags: libc::c_int) {
+        let mut inner = self.inner.lock().expect("captured output lock poisoned");
+        let held = match alias {
+            OutputAlias::Stdout => &mut inner.stdout_flags,
+            OutputAlias::Stderr => &mut inner.stderr_flags,
+        };
+        *held = (flags & SETTABLE_STATUS_FLAGS) | (*held & !SETTABLE_STATUS_FLAGS);
+    }
+
+    /// Applies FIONBIO to the capture pipe `alias` names, changing only
+    /// O_NONBLOCK and leaving the other shared-description flags alone
+    /// (`ioctl_fionbio`, fs/ioctl.c:340-361 at v7.1.3).
+    fn set_nonblocking(&self, alias: OutputAlias, nonblocking: bool) {
+        let mut inner = self.inner.lock().expect("captured output lock poisoned");
+        let held = match alias {
+            OutputAlias::Stdout => &mut inner.stdout_flags,
+            OutputAlias::Stderr => &mut inner.stderr_flags,
+        };
+        if nonblocking {
+            *held |= libc::O_NONBLOCK;
+        } else {
+            *held &= !libc::O_NONBLOCK;
+        }
     }
 
     fn append(&self, stderr: bool, bytes: &[u8]) -> bool {
@@ -580,6 +654,8 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         file_retirement: crate::elf::FileRetirement::default(),
         signal_refusal: None,
         pidfd_refusal: None,
+        capability_refusal: None,
+        captured_getfd_install: None,
         pipe_owners: Default::default(),
         guest_pidfds: Default::default(),
         pidfd_holds: Vec::new(),
@@ -644,6 +720,7 @@ mod tests {
     include!("executor/exec_interpreter_tests.rs");
     include!("executor/exec_native_resolution_tests.rs");
     include!("executor/tool_directory_tests.rs");
+    include!("executor/access_capability_tests.rs");
     include!("executor/host_resources_tests.rs");
     include!("executor/script_line_tests.rs");
     include!("executor/pkeys_tests.rs");
@@ -654,6 +731,7 @@ mod tests {
     use std::io::Read;
     use std::io::Seek;
     use std::io::SeekFrom;
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -5125,6 +5203,136 @@ mod tests {
                 segment: None
             } if result == negative_errno(libc::ESPIPE)
         ));
+    }
+
+    #[test]
+    fn captured_output_status_flags_are_the_capture_pipes_own() {
+        // The alias sits on a seekable host file opened O_RDWR|O_LARGEFILE,
+        // which is the control: F_GETFL through the host fallback would
+        // report those bits, where the capture pipe starts at O_WRONLY.
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let mut output = CapturedOutput::default();
+        let path = root.0.join("captured-stderr-flags");
+        std::fs::write(&path, b"flags").unwrap();
+        let alias = insert_file_with_flags(
+            &mut state,
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap(),
+            false,
+            Some(OutputAlias::Stderr),
+        );
+        let call = |memory: &mut GuestMemory,
+                    state: &mut LoadedStaticElf,
+                    output: &mut CapturedOutput,
+                    number: i64,
+                    args: [u64; 6]| {
+            match execute_basic_syscall_with_output(
+                memory,
+                state,
+                &SyscallRequest::new(number as u64, args),
+                None,
+                Some(output),
+            ) {
+                SyscallAction::Continue { result, .. } => result,
+                _ => panic!("syscall did not continue"),
+            }
+        };
+        let getfl = |memory: &mut GuestMemory,
+                     state: &mut LoadedStaticElf,
+                     output: &mut CapturedOutput,
+                     fd: i64| {
+            call(
+                memory,
+                state,
+                output,
+                libc::SYS_fcntl,
+                [fd as u64, libc::F_GETFL as u64, 0, 0, 0, 0],
+            )
+        };
+        assert_eq!(
+            getfl(&mut memory, &mut state, &mut output, alias),
+            i64::from(libc::O_WRONLY)
+        );
+        // F_SETFL changes only the settable bits: the access mode and
+        // O_LARGEFILE in the argument don't reach f_flags. The change is the
+        // description's, so stderr itself sees it and stdout doesn't.
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::SYS_fcntl,
+                [
+                    alias as u64,
+                    libc::F_SETFL as u64,
+                    (libc::O_NONBLOCK | libc::O_APPEND | libc::O_LARGEFILE) as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+            0
+        );
+        assert_eq!(
+            getfl(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::STDERR_FILENO as i64
+            ),
+            i64::from(libc::O_WRONLY | libc::O_NONBLOCK | libc::O_APPEND)
+        );
+        assert_eq!(
+            getfl(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::STDOUT_FILENO as i64
+            ),
+            i64::from(libc::O_WRONLY)
+        );
+        // FIONBIO moves O_NONBLOCK alone, on the same description.
+        memory.write(0x100, &0i32.to_ne_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::SYS_ioctl,
+                [alias as u64, libc::FIONBIO, 0x100, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(
+            getfl(&mut memory, &mut state, &mut output, alias),
+            i64::from(libc::O_WRONLY | libc::O_APPEND)
+        );
+        // A forked task shares the sink, so it shares the description's flags.
+        assert_eq!(
+            output.clone().status_flags(OutputAlias::Stderr),
+            libc::O_WRONLY | libc::O_APPEND
+        );
+        // Without capture the same descriptor keeps reporting the host file.
+        match execute_basic_syscall_with_output(
+            &mut memory,
+            &mut state,
+            &SyscallRequest::new(
+                libc::SYS_fcntl as u64,
+                [alias as u64, libc::F_GETFL as u64, 0, 0, 0, 0],
+            ),
+            None,
+            None,
+        ) {
+            SyscallAction::Continue { result, .. } => {
+                assert_eq!(result as libc::c_int & libc::O_ACCMODE, libc::O_RDWR)
+            }
+            _ => panic!("syscall did not continue"),
+        }
     }
 
     /// The executor has no copy of `/proc/self/loginuid` or of the cpufreq
@@ -10291,14 +10499,209 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"01stream-datadef");
     }
 
+    /// The operator's direct-I/O base, when `REVERIE_DIRECT_IO_TEST_DIR`
+    /// names one. A checkout on btrfs or tmpfs can't take the real
+    /// route from any directory it owns, so an operator may provision
+    /// a separate directory on a filesystem whose statx reports
+    /// DIOALIGN (ext4, for example), owned by the test user and not
+    /// writable by anyone else, and point the test at it:
+    ///
+    /// ```sh
+    /// install -d -m 700 /mnt/ext4/reverie-direct-io
+    /// REVERIE_DIRECT_IO_TEST_DIR=/mnt/ext4/reverie-direct-io \
+    ///   cargo test -p reverie-linuxemu --lib \
+    ///   positioned_vectored_io_preserves_direct_io_alignment_and_shape
+    /// ```
+    ///
+    /// Setting it chooses that base exactly: the test never falls back
+    /// to a default directory, and an empty, relative, symlinked,
+    /// shared or unusable base fails by name even where a default
+    /// would have worked. The test creates one private child below it
+    /// and removes only that child.
+    fn direct_io_override_base(
+        value: Option<std::ffi::OsString>,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let refuse = |why: String| Err(format!("REVERIE_DIRECT_IO_TEST_DIR {why}"));
+        if value.is_empty() {
+            return refuse("is set but empty".into());
+        }
+        let base = PathBuf::from(value);
+        if !base.is_absolute() {
+            return refuse(format!("must be an absolute path, got {}", base.display()));
+        }
+        let metadata = std::fs::symlink_metadata(&base)
+            .map_err(|error| format!("REVERIE_DIRECT_IO_TEST_DIR {}: {error}", base.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return refuse(format!("{} is not a real directory", base.display()));
+        }
+        // SAFETY: geteuid only reads this process's credentials.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return refuse(format!("{} isn't owned by the test user", base.display()));
+        }
+        // Canonical equality refuses a symlink however it's spelled
+        // (a trailing slash evades symlink_metadata), a redirected
+        // ancestor, and .. components. Path equality normalizes an
+        // interior dot away, so that spelling names the same real
+        // directory and isn't a refusal.
+        if std::fs::canonicalize(&base).ok().as_deref() != Some(base.as_path()) {
+            return refuse(format!(
+                "{} is not its own canonical path; name the real directory",
+                base.display()
+            ));
+        }
+        // Checked from the mode itself, not by trying: a privileged
+        // user could write a 0500 directory the operator sealed.
+        if metadata.permissions().mode() & 0o300 != 0o300 {
+            return refuse(format!(
+                "{} lacks owner write and search permission",
+                base.display()
+            ));
+        }
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return refuse(format!(
+                "{} is writable by other users; provision it private",
+                base.display()
+            ));
+        }
+        Ok(Some(base))
+    }
+
+    /// One unique private child below `base`, created with mode 700.
+    /// An existing child name advances the counter on the same base,
+    /// leaving that directory untouched; an override never moves to
+    /// an alternate base, and every other error propagates.
+    fn direct_io_private_child(base: &Path) -> Result<PathBuf, String> {
+        direct_io_private_child_for(base, std::process::id(), &NEXT_TEST_DIR)
+    }
+
+    // Split for the collision coverage, as TestDir::create is: an
+    // existing name is never ours to touch, whether it's a leak or a
+    // live peer sharing the base, so the counter advances on the same
+    // base and every other error propagates.
+    fn direct_io_private_child_for(
+        base: &Path,
+        pid: u32,
+        counter: &AtomicU64,
+    ) -> Result<PathBuf, String> {
+        loop {
+            let id = counter.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("reverie-direct-io-{pid}-{id}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    if let Err(error) =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                    {
+                        // Only the empty child this call just created.
+                        let cleanup = std::fs::remove_dir(&path)
+                            .map(|()| String::new())
+                            .unwrap_or_else(|cleanup| format!("; cleanup failed: {cleanup}"));
+                        return Err(format!(
+                            "private child {}: {error}{cleanup}",
+                            path.display()
+                        ));
+                    }
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(format!(
+                        "direct-I/O base {} can't hold the test's private child {}: {error}",
+                        base.display(),
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_io_override_refuses_unsafe_bases() {
+        assert_eq!(direct_io_override_base(None), Ok(None));
+        for bad in ["", "relative/dir"] {
+            assert!(
+                direct_io_override_base(Some(bad.into())).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+        let mut root = TestDir::new();
+        root.0 = std::fs::canonicalize(&root.0).unwrap();
+        assert!(direct_io_override_base(Some(root.0.join("absent").into_os_string())).is_err());
+        let file = root.0.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&root.0, &link).unwrap();
+        let shared = root.0.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // A symlink spelled with a trailing slash, a redirected
+        // ancestor and a .. component are all noncanonical.
+        let sub = root.0.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for bad in [
+            format!("{}/", link.display()),
+            link.join("sub").display().to_string(),
+            sub.join("../sub").display().to_string(),
+        ] {
+            assert!(
+                direct_io_override_base(Some(bad.clone().into())).is_err(),
+                "{bad} was accepted"
+            );
+        }
+        for bad in [&file, &link, &shared] {
+            assert!(
+                direct_io_override_base(Some(bad.clone().into_os_string())).is_err(),
+                "{} was accepted",
+                bad.display()
+            );
+        }
+        // The owned private base passes, whatever the umask left the
+        // test root as, and its child is private too.
+        let private = root.0.join("private");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private)
+            .unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let base = direct_io_override_base(Some(private.into_os_string()))
+            .unwrap()
+            .unwrap();
+        let child = direct_io_private_child(&base).unwrap();
+        assert_eq!(child.parent(), Some(base.as_path()));
+        assert_eq!(
+            std::fs::metadata(&child).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::remove_dir_all(&child).unwrap();
+        // A sealed base refuses from its mode alone, which holds
+        // under root and CAP_DAC_OVERRIDE too.
+        let sealed = root.0.join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = direct_io_override_base(Some(sealed.clone().into_os_string()));
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.is_err());
+        // A peer's directory under the next name is avoided on the
+        // same base, sentinel intact, in the TestDir::create shape.
+        // The counter is this test's own, so parallel tests can't
+        // advance it past the plant.
+        let pid = u32::MAX;
+        let counter = AtomicU64::new(41);
+        let peer = base.join(format!("reverie-direct-io-{pid}-41"));
+        std::fs::create_dir(&peer).unwrap();
+        std::fs::write(peer.join("sentinel"), b"peer").unwrap();
+        let child = direct_io_private_child_for(&base, pid, &counter).unwrap();
+        assert_eq!(child, base.join(format!("reverie-direct-io-{pid}-42")));
+        assert_eq!(std::fs::read(peer.join("sentinel")).unwrap(), b"peer");
+        std::fs::remove_dir_all(&peer).unwrap();
+        std::fs::remove_dir_all(&child).unwrap();
+    }
+
     #[test]
     fn positioned_vectored_io_preserves_direct_io_alignment_and_shape() {
-        const FIRST: u64 = 0x4000;
-        const SECOND: u64 = 0x8000;
-        const READ_FIRST: u64 = 0xc000;
-        const READ_SECOND: u64 = 0x10_000;
         const IOV: u64 = 0x1000;
-        const LENGTH: usize = PAGE_SIZE as usize;
 
         fn host_direct_write(
             path: &Path,
@@ -10314,7 +10717,11 @@ mod tests {
                 .custom_flags(libc::O_DIRECT)
                 .open(path)
                 .unwrap();
-            let staging_alignment = direct_io_memory_alignment(file.as_raw_fd());
+            // The oracle is native: its buffers use a fixed 64 KiB
+            // modulus independent of the staging helper under test, so
+            // a wrong production modulus cannot make both sides agree
+            // on the same wrong answer.
+            let staging_alignment = 64 * 1024;
             let mut staged = vectors
                 .iter()
                 .map(|&(address, length)| {
@@ -10357,82 +10764,354 @@ mod tests {
             }
         }
 
-        let root = TestDir::new();
-        let path = root.0.join("direct-vectors");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(&path)
-            .unwrap();
+        fn host_direct_read(path: &Path, vectors: &[(u64, usize)]) -> i64 {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(path)
+                .unwrap();
+            // Fixed native-oracle modulus, as in host_direct_write.
+            let staging_alignment = 64 * 1024;
+            let mut staged = vectors
+                .iter()
+                .map(|&(address, length)| {
+                    StagedIoVector::new(
+                        GuestIoVec {
+                            base: address,
+                            length,
+                        },
+                        length,
+                        staging_alignment,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let mut iovecs = staged_host_iovecs(&mut staged);
+            // SAFETY: every iovec points into arena for its full declared
+            // length, and file owns a live O_DIRECT descriptor.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_preadv,
+                    file.as_raw_fd(),
+                    iovecs.as_mut_ptr(),
+                    iovecs.len(),
+                    0usize,
+                    0usize,
+                    0usize,
+                ) as i64
+            };
+            if result < 0 {
+                io_error(std::io::Error::last_os_error())
+            } else {
+                result
+            }
+        }
+
+        // The real direct-I/O route needs a filesystem whose statx
+        // reports DIOALIGN, and the usual temporary directory may not
+        // be one (tmpfs and btrfs report none). Probe the directories
+        // this test process already owns for its temporary files ---
+        // TestDir's /tmp directory, the system temporary directory
+        // and the test binary's own directory --- with a real
+        // O_DIRECT file in each, and run on the first capable one.
+        // Probing creates only this test's own directories, which the
+        // guard removes. When none is capable the oracle comparisons
+        // below still run on TestDir, and the test then fails by
+        // name: a host without the route is a red result, never a
+        // skip or a pass.
+        struct ProbeDir(PathBuf);
+        impl Drop for ProbeDir {
+            fn drop(&mut self) {
+                if let Err(error) = std::fs::remove_dir_all(&self.0)
+                    && !std::thread::panicking()
+                {
+                    panic!("direct-I/O probe cleanup {}: {error}", self.0.display());
+                }
+            }
+        }
+        // An operator base replaces the whole probe list: no ambient
+        // scan, no fallback where it turns out unusable, and no need
+        // for a usable /tmp at all.
+        let override_base = direct_io_override_base(std::env::var_os("REVERIE_DIRECT_IO_TEST_DIR"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let fallback = override_base.is_none().then(TestDir::new);
+        let bases = match &override_base {
+            Some(base) => vec![base.clone()],
+            None => {
+                let mut bases = vec![fallback.as_ref().unwrap().0.clone(), std::env::temp_dir()];
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(parent) = exe.parent()
+                {
+                    bases.push(parent.to_path_buf());
+                }
+                bases.dedup();
+                bases
+            }
+        };
+        let mut probed = Vec::new();
+        let mut chosen = None;
+        let mut uncapable = None;
+        for base in bases {
+            // Every base gets the same private atomic child, the
+            // default test directory included.
+            let dir = {
+                match direct_io_private_child(&base) {
+                    Ok(path) => Some(ProbeDir(path)),
+                    Err(error) if override_base.is_some() => {
+                        panic!("REVERIE_DIRECT_IO_TEST_DIR: {error}")
+                    }
+                    Err(error) => {
+                        probed.push(format!("{}: {error}", base.display()));
+                        continue;
+                    }
+                }
+            };
+            let root_path = dir
+                .as_ref()
+                .map_or_else(|| base.clone(), |dir| dir.0.clone());
+            let probe_path = root_path.join("direct-vectors");
+            let opened = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&probe_path);
+            let file = match opened {
+                Ok(file) => file,
+                Err(error) if override_base.is_some() => panic!(
+                    "REVERIE_DIRECT_IO_TEST_DIR {} can't hold an O_DIRECT file: {error}",
+                    root_path.display()
+                ),
+                Err(error) => {
+                    probed.push(format!("{}: {error}", root_path.display()));
+                    continue;
+                }
+            };
+            match direct_io_alignments(file.as_raw_fd()) {
+                Some(alignments) => {
+                    chosen = Some((dir, root_path, file, alignments));
+                    break;
+                }
+                None => {
+                    probed.push(format!(
+                        "{}: statx reports no DIOALIGN",
+                        root_path.display()
+                    ));
+                    if override_base.is_some() {
+                        uncapable = Some((dir, root_path, file));
+                    }
+                }
+            }
+        }
+        // Keep the chosen directory alive for the whole test; the
+        // fallback TestDir serves when no probe was capable.
+        let (_probe_dir, root_path, mut file, alignments) = match chosen {
+            Some((dir, root_path, file, alignments)) => (dir, root_path, file, Some(alignments)),
+            None if uncapable.is_some() => {
+                let (dir, root_path, file) = uncapable.unwrap();
+                (dir, root_path, file, None)
+            }
+            None => {
+                let fallback = fallback.as_ref().unwrap();
+                let path = fallback.0.join("direct-vectors");
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(&path)
+                    .unwrap();
+                (None, fallback.0.clone(), file, None)
+            }
+        };
+        let root = &root_path;
+        let path = root.join("direct-vectors");
+        // The aligned geometry comes from this file's statx DIOALIGN
+        // answer, never from an assumed PAGE_SIZE: the vector length is
+        // aligned to stx_dio_offset_align and every guest base to the
+        // staging alignment stx_dio_mem_align implies. Where statx
+        // reports no direct I/O (alignments is None), no genuinely
+        // aligned geometry exists on this filesystem; the page geometry
+        // below only feeds the host-oracle comparisons, which assert the
+        // staged result is exactly the Linux answer instead of skipping
+        // the case or treating that answer as success.
+        eprintln!(
+            "direct-io route: {}",
+            if alignments.is_some() {
+                "DIOALIGN"
+            } else {
+                "native-oracle"
+            }
+        );
+        let (length, staging_alignment) = match alignments {
+            Some(alignments) => (
+                direct_io_aligned_length(alignments),
+                alignments
+                    .mem
+                    .max(alignments.offset)
+                    .max(PAGE_SIZE as usize),
+            ),
+            None => (PAGE_SIZE as usize, PAGE_SIZE as usize),
+        };
+        let align_up = |value: u64| {
+            let alignment = staging_alignment as u64;
+            value.div_ceil(alignment) * alignment
+        };
+        let stride = align_up(length as u64);
+        let first = align_up(0x4000);
+        let second = first + stride;
+        let read_first = second + stride;
+        let read_second = read_first + stride;
         file.seek(SeekFrom::Start(123)).unwrap();
-        let mut state = test_state(&root.0);
+        let mut state = test_state(root);
         state.files.insert(3, file);
-        let mut memory = GuestMemory::new(0, 0x18_000).unwrap();
-        memory.write(FIRST, &vec![b'a'; LENGTH]).unwrap();
-        memory.write(SECOND, &vec![b'b'; LENGTH]).unwrap();
+        let mut memory = GuestMemory::new(
+            0,
+            usize::try_from(read_second + length as u64)
+                .expect("direct-I/O test guest memory size fits usize"),
+        )
+        .unwrap();
+        memory.write(first, &vec![b'a'; length]).unwrap();
+        memory.write(second, &vec![b'b'; length]).unwrap();
 
         // Aligned vectors, including an intervening zero-length entry, retain
         // their original boundaries and succeed under O_DIRECT.
         write_guest_iovecs(
             &mut memory,
             IOV,
-            &[(FIRST, LENGTH), (FIRST + 1, 0), (SECOND, LENGTH)],
+            &[(first, length), (first + 1, 0), (second, length)],
         );
-        assert_eq!(
-            syscall_result(
-                &mut memory,
-                &mut state,
-                libc::SYS_pwritev,
-                [3, IOV, 3, 0, 0, 0],
-            ),
-            (2 * LENGTH) as i64
+        let written = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_pwritev,
+            [3, IOV, 3, 0, 0, 0],
         );
+        let native_write = host_direct_write(
+            &root.join("direct-vectors-oracle"),
+            &[(first, length), (first + 1, 0), (second, length)],
+            libc::SYS_pwritev,
+            0,
+        );
+        if alignments.is_some() {
+            assert_eq!(
+                written,
+                (2 * length) as i64,
+                "native oracle for the same shape: {native_write}"
+            );
+        } else {
+            assert_eq!(written, native_write);
+        }
         assert_eq!(
             state.files.get_mut(&3).unwrap().stream_position().unwrap(),
             123
         );
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..LENGTH], &vec![b'a'; LENGTH]);
-        assert_eq!(&bytes[LENGTH..], &vec![b'b'; LENGTH]);
+        if written == (2 * length) as i64 {
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[..length], &vec![b'a'; length]);
+            assert_eq!(&bytes[length..], &vec![b'b'; length]);
+        }
 
         write_guest_iovecs(
             &mut memory,
             IOV,
-            &[(READ_FIRST, LENGTH), (READ_SECOND, LENGTH)],
+            &[(read_first, length), (read_second, length)],
         );
-        assert_eq!(
-            syscall_result(
-                &mut memory,
-                &mut state,
-                libc::SYS_preadv,
-                [3, IOV, 2, 0, 0, 0],
-            ),
-            (2 * LENGTH) as i64
+        let read_result = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_preadv,
+            [3, IOV, 2, 0, 0, 0],
         );
-        let mut first = vec![0; LENGTH];
-        let mut second = vec![0; LENGTH];
-        memory.read(READ_FIRST, &mut first).unwrap();
-        memory.read(READ_SECOND, &mut second).unwrap();
-        assert!(first.iter().all(|byte| *byte == b'a'));
-        assert!(second.iter().all(|byte| *byte == b'b'));
+        let native_read = host_direct_read(
+            &root.join("direct-vectors-oracle"),
+            &[(read_first, length), (read_second, length)],
+        );
+        if alignments.is_some() {
+            assert_eq!(
+                read_result,
+                (2 * length) as i64,
+                "native oracle for the same shape: {native_read}"
+            );
+        } else {
+            assert_eq!(read_result, native_read);
+        }
+        if written == (2 * length) as i64 && read_result == (2 * length) as i64 {
+            let mut read_back_first = vec![0; length];
+            let mut read_back_second = vec![0; length];
+            memory.read(read_first, &mut read_back_first).unwrap();
+            memory.read(read_second, &mut read_back_second).unwrap();
+            assert!(read_back_first.iter().all(|byte| *byte == b'a'));
+            assert!(read_back_second.iter().all(|byte| *byte == b'b'));
+        }
         assert_eq!(
             state.files.get_mut(&3).unwrap().stream_position().unwrap(),
             123
         );
+
+        // Scalar positioned I/O stages through the same alignment: on a
+        // DIOALIGN filesystem its fully accessible buffers must also
+        // transfer the full aligned length, not a Vec-aligned answer.
+        if alignments.is_some() {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_pwrite64,
+                    [3, first, length as u64, 0, 0, 0],
+                ),
+                length as i64
+            );
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_pread64,
+                    [3, read_first, length as u64, 0, 0, 0],
+                ),
+                length as i64
+            );
+            let mut scalar = vec![0; length];
+            memory.read(read_first, &mut scalar).unwrap();
+            assert!(scalar.iter().all(|byte| *byte == b'a'));
+            // The unpositioned scalar read takes host_read's arena path.
+            state
+                .files
+                .get_mut(&3)
+                .unwrap()
+                .seek(SeekFrom::Start(0))
+                .unwrap();
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_read,
+                    [3, read_first, length as u64, 0, 0, 0],
+                ),
+                length as i64
+            );
+            memory.read(read_first, &mut scalar).unwrap();
+            assert!(scalar.iter().all(|byte| *byte == b'a'));
+            state
+                .files
+                .get_mut(&3)
+                .unwrap()
+                .seek(SeekFrom::Start(123))
+                .unwrap();
+        }
 
         // Compare a guest pointer misaligned by one byte to the host result for
         // that same misalignment. Some filesystems reject it and some fall back
         // to buffered I/O; either way, staging must not change the answer.
         let misaligned_oracle = host_direct_write(
-            &root.0.join("direct-base-oracle"),
-            &[(FIRST + 1, LENGTH)],
+            &root.join("direct-base-oracle"),
+            &[(first + 1, length)],
             libc::SYS_pwritev,
             0,
         );
-        write_guest_iovecs(&mut memory, IOV, &[(FIRST + 1, LENGTH)]);
+        write_guest_iovecs(&mut memory, IOV, &[(first + 1, length)]);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -10444,10 +11123,10 @@ mod tests {
         );
 
         // The second vector has a misaligned base even though the aggregate is
-        // one aligned page. The host comparison keeps the guest vector shape.
-        let shape = [(FIRST, LENGTH / 2), (SECOND + 1, LENGTH / 2)];
+        // one aligned length. The host comparison keeps the guest vector shape.
+        let shape = [(first, length / 2), (second + 1, length / 2)];
         let shape_oracle = host_direct_write(
-            &root.0.join("direct-shape-oracle"),
+            &root.join("direct-shape-oracle"),
             &shape,
             libc::SYS_pwritev,
             0,
@@ -10467,15 +11146,15 @@ mod tests {
         // during staging. The current validation filesystem accepts HIPRI and
         // reports EOPNOTSUPP for ATOMIC; comparing to the host also remains
         // correct on a filesystem with different support.
-        let aligned = [(FIRST, LENGTH), (SECOND, LENGTH)];
+        let aligned = [(first, length), (second, length)];
         let hipri_oracle = host_direct_write(
-            &root.0.join("direct-hipri-oracle"),
+            &root.join("direct-hipri-oracle"),
             &aligned,
             libc::SYS_pwritev2,
             libc::RWF_HIPRI,
         );
         let atomic_oracle = host_direct_write(
-            &root.0.join("direct-atomic-oracle"),
+            &root.join("direct-atomic-oracle"),
             &aligned,
             libc::SYS_pwritev2,
             libc::RWF_ATOMIC,
@@ -10504,10 +11183,10 @@ mod tests {
         // order, zero-length entries, lengths, and low address bits all remain
         // identical to the guest shape, and backing ranges do not overlap.
         let specifications = [
-            (FIRST + 1, 17usize),
-            (FIRST + 7, 0usize),
-            (SECOND + 512, 31usize),
-            (READ_FIRST, LENGTH),
+            (first + 1, 17usize),
+            (first + 7, 0usize),
+            (second + 512, 31usize),
+            (read_first, length),
         ];
         let mut staged = specifications
             .into_iter()
@@ -10557,8 +11236,8 @@ mod tests {
         // A partial vector remains one vector of its bounded declared length,
         // and a later vector remains independently backed after the guard.
         let partial_specifications = [
-            (FIRST + PAGE_SIZE - 4, 8usize, 4usize),
-            (SECOND, 4usize, 4usize),
+            (first + PAGE_SIZE - 4, 8usize, 4usize),
+            (second, 4usize, 4usize),
         ];
         let mut partial = partial_specifications
             .into_iter()
@@ -10585,8 +11264,165 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![8, 4]
         );
-        assert_eq!(partial_iovecs[0].iov_base as usize % (64 * 1024), 0x4ffc);
-        assert_eq!(partial_iovecs[1].iov_base as usize % (64 * 1024), 0x8000);
+        assert_eq!(
+            partial_iovecs[0].iov_base as usize % (64 * 1024),
+            (first as usize + PAGE_SIZE as usize - 4) % (64 * 1024)
+        );
+        assert_eq!(
+            partial_iovecs[1].iov_base as usize % (64 * 1024),
+            second as usize % (64 * 1024)
+        );
+
+        // The native-oracle equality above is a check, never a pass of
+        // the direct-I/O route: a passing run of this test must prove
+        // the DIOALIGN route ran. When no directory this process owns
+        // reports DIOALIGN the route was not taken, so fail by name,
+        // naming every directory probed, instead of letting this
+        // test report ok or a skip.
+        if alignments.is_none() {
+            panic!(
+                "capability-unavailable: statx-dioalign-direct-io: \
+                 direct-I/O route not taken on this host; probed: {}",
+                probed.join("; ")
+            );
+        }
+    }
+
+    /// Proves the fixture geometry follows both statx DIOALIGN fields
+    /// and that a zero or absent answer means no direct I/O, never an
+    /// invented page geometry. The statx answers are synthetic, so
+    /// this test's verdict does not depend on which host runs it.
+    #[test]
+    fn direct_io_geometry_comes_from_statx_dioalign() {
+        let wide = direct_io_alignments_from_statx(libc::STATX_DIOALIGN, 4096, 8192)
+            .expect("nonzero DIOALIGN answer reports direct-I/O support");
+        assert_eq!(
+            wide,
+            DirectIoAlignments {
+                mem: 4096,
+                offset: 8192
+            }
+        );
+        assert_eq!(direct_io_aligned_length(wide), 8192);
+        let narrow = direct_io_alignments_from_statx(libc::STATX_DIOALIGN, 512, 512)
+            .expect("nonzero DIOALIGN answer reports direct-I/O support");
+        assert_eq!(direct_io_aligned_length(narrow), PAGE_SIZE as usize);
+        assert_eq!(direct_io_alignments_from_statx(0, 4096, 4096), None);
+        assert_eq!(
+            direct_io_alignments_from_statx(libc::STATX_DIOALIGN, 0, 4096),
+            None
+        );
+        assert_eq!(
+            direct_io_alignments_from_statx(libc::STATX_DIOALIGN, 4096, 0),
+            None
+        );
+        assert_eq!(
+            direct_io_alignments_from_statx(libc::STATX_DIOALIGN, 0, 0),
+            None
+        );
+    }
+
+    /// Proves production staging preserves the guest remainder under
+    /// both statx alignments, with synthetic answers on any host.
+    #[test]
+    fn direct_io_staging_alignment_comes_from_statx_dioalign() {
+        assert_eq!(
+            direct_io_staging_alignment(libc::STATX_DIOALIGN, 4096, 8192),
+            8192
+        );
+        assert_eq!(
+            direct_io_staging_alignment(libc::STATX_DIOALIGN, 8192, 4096),
+            8192
+        );
+        assert_eq!(
+            direct_io_staging_alignment(0, 4096, 8192),
+            PAGE_SIZE as usize
+        );
+        assert_eq!(
+            direct_io_staging_alignment(libc::STATX_DIOALIGN, 0, 0),
+            PAGE_SIZE as usize
+        );
+    }
+
+    /// Every unsupported statx shape, deterministically: a clear mask
+    /// bit whatever the fields say, a set bit with both alignments
+    /// zero, and a set bit with either alignment zero. None of them
+    /// reports direct-I/O support, so none invents a geometry; the
+    /// staging modulus keeps the page fallback where the answer
+    /// carries no alignment at all, and still honours the one
+    /// alignment a partial answer does report, because staging to a
+    /// larger modulus can only preserve more remainders.
+    #[test]
+    fn direct_io_unsupported_statx_answers_report_no_support() {
+        for (mask, mem, offset) in [
+            (0, 0, 0),
+            (0, 4096, 4096),
+            (0, 0, 8192),
+            (0, 8192, 0),
+            // Other mask bits set, DIOALIGN clear.
+            (libc::STATX_BASIC_STATS, 4096, 4096),
+            (libc::STATX_DIOALIGN, 0, 0),
+            (libc::STATX_DIOALIGN, 0, 4096),
+            (libc::STATX_DIOALIGN, 4096, 0),
+        ] {
+            assert_eq!(
+                direct_io_alignments_from_statx(mask, mem, offset),
+                None,
+                "mask={mask:#x} mem={mem} offset={offset}"
+            );
+        }
+        // No alignment reported at all: the page fallback, exactly.
+        for (mask, mem, offset) in [
+            (0, 0, 0),
+            (0, 4096, 4096),
+            (libc::STATX_BASIC_STATS, 8192, 8192),
+            (libc::STATX_DIOALIGN, 0, 0),
+        ] {
+            assert_eq!(
+                direct_io_staging_alignment(mask, mem, offset),
+                PAGE_SIZE as usize,
+                "mask={mask:#x} mem={mem} offset={offset}"
+            );
+        }
+        // A partial answer honours the alignment it does report.
+        assert_eq!(
+            direct_io_staging_alignment(libc::STATX_DIOALIGN, 0, 8192),
+            8192
+        );
+        assert_eq!(
+            direct_io_staging_alignment(libc::STATX_DIOALIGN, 8192, 0),
+            8192
+        );
+        // A reported alignment below the page size never shrinks the
+        // staging modulus below what staging already promises.
+        assert_eq!(
+            direct_io_staging_alignment(libc::STATX_DIOALIGN, 4, 4096),
+            PAGE_SIZE as usize
+        );
+    }
+
+    /// The fallback on a real descriptor: a pipe has no direct I/O
+    /// and a regular file without O_DIRECT needs no direct alignment,
+    /// so both take the page modulus on every host.
+    #[test]
+    fn direct_io_fallback_covers_descriptors_without_direct_io() {
+        let root = TestDir::new();
+        let file = std::fs::File::create(root.0.join("plain")).unwrap();
+        assert_eq!(
+            direct_io_memory_alignment(file.as_raw_fd()),
+            PAGE_SIZE as usize
+        );
+        let mut ends = [-1 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        assert_eq!(direct_io_memory_alignment(ends[0]), PAGE_SIZE as usize);
+        assert_eq!(direct_io_alignments(ends[0]), None);
+        unsafe {
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+        }
     }
 
     #[test]
@@ -21255,7 +22091,7 @@ mod tests {
         const STATFS: u64 = 0x600;
 
         let root = TestDir::new();
-        let mut state = test_state(&root.0);
+        let mut state = with_own_capabilities(test_state(&root.0));
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         assert_eq!(
             syscall_result(
@@ -29071,7 +29907,7 @@ mod tests {
         const LONG_PATH_ADDRESS: u64 = 0x1000;
 
         let root = TestDir::new();
-        let mut state = test_state(&root.0);
+        let mut state = with_own_capabilities(test_state(&root.0));
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
         let proc_mem = format!("/proc/{}/mem\0", std::process::id());
         memory.write(PATH_ADDRESS, proc_mem.as_bytes()).unwrap();
@@ -29173,7 +30009,7 @@ mod tests {
         let moved = root.0.join("moved");
         std::fs::create_dir(&original).unwrap();
         std::fs::write(original.join("value"), b"original").unwrap();
-        let mut state = test_state(&original);
+        let mut state = with_own_capabilities(test_state(&original));
         std::fs::rename(&original, &moved).unwrap();
         std::fs::create_dir(&original).unwrap();
 
@@ -32581,7 +33417,7 @@ mod tests {
         for fd in aliases {
             assert!(masks[&(fd as i32)].contains(libc::SIGUSR1));
             assert!(
-                Arc::ptr_eq(&masks[&(signal_fd as i32)], &masks[&(fd as i32)]),
+                masks[&(signal_fd as i32)].ptr_eq(&masks[&(fd as i32)]),
                 "alias {fd} must retain the shared signalfd description",
             );
         }
@@ -39205,8 +40041,11 @@ mod tests {
         state
             .files
             .insert(4, std::fs::File::open("/dev/null").unwrap());
+        state
+            .files
+            .insert(5, std::fs::File::open("/dev/urandom").unwrap());
 
-        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         let mut executor = ElfExecutor::new(state, false);
 
         // TCGETS on the tty succeeds -> isatty() == true.
@@ -39238,6 +40077,64 @@ mod tests {
             negative_errno(libc::ENOTTY),
         );
 
+        // TCGETS2, glibc's own probe, forwards the same way. A terminal
+        // writes the whole termios2, and the bytes are the host terminal's.
+        let mut expected = [0u8; 44];
+        // SAFETY: the slave is live, and expected holds one termios2.
+        assert_eq!(
+            unsafe {
+                libc::ioctl(
+                    executor.state.files.get(&3).unwrap().as_raw_fd(),
+                    TCGETS2,
+                    expected.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        memory.write(0x200, &[0x5a; 64]).unwrap();
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(libc::SYS_ioctl as u64, [3, TCGETS2, 0x200, 0, 0, 0]),
+                &memory,
+            ),
+            0,
+        );
+        assert_eq!(
+            read_guest_bytes::<44>(&ProviderMemory(&memory), 0x200).unwrap(),
+            expected
+        );
+        assert_eq!(
+            read_guest_bytes::<20>(&ProviderMemory(&memory), 0x200 + 44).unwrap(),
+            [0x5a; 20],
+            "nothing past the termios2 is written"
+        );
+        // The errno is the device's: ENOTTY for /dev/null, EINVAL for the
+        // random device, which rejects a request it doesn't know. A blanket
+        // ENOTTY fallback got the second wrong, and that was the sole
+        // difference in two parity cells.
+        for (fd, errno) in [(4, libc::ENOTTY), (5, libc::EINVAL)] {
+            // Linux's command is unsigned int, so set high register bits
+            // must reach the same device arm rather than the fallback.
+            for request in [libc::TCGETS, TCGETS2, libc::TIOCGWINSZ, libc::TIOCGPGRP]
+                .into_iter()
+                .flat_map(|request| [request, request | (0xa5a5_u64 << 32)])
+            {
+                memory.write(0x200, &[0x5a; 64]).unwrap();
+                assert_eq!(
+                    executor.execute(
+                        &SyscallRequest::new(libc::SYS_ioctl as u64, [fd, request, 0x200, 0, 0, 0]),
+                        &memory,
+                    ),
+                    negative_errno(errno),
+                    "fd {fd} request {request:#x}"
+                );
+                assert_eq!(
+                    read_guest_bytes::<64>(&ProviderMemory(&memory), 0x200).unwrap(),
+                    [0x5a; 64],
+                    "a refused probe writes nothing"
+                );
+            }
+        }
         // SAFETY: `master` is the still-open master end owned by this test.
         unsafe {
             libc::close(master);
@@ -39455,8 +40352,9 @@ mod tests {
             ),
             negative_errno(libc::EFAULT)
         );
-        assert!(
-            state.thread_signals.lock().altstack.is_none(),
+        assert_eq!(
+            state.thread_signals.lock().altstack,
+            Some(DISABLED_ALTSTACK),
             "disabled altstack remains applied if copying the old stack fails"
         );
         assert_eq!(
@@ -39776,12 +40674,15 @@ mod tests {
         executor.state.thread_signals.lock().altstack = None;
         assert_eq!(
             executor.signal_altstack(),
-            GuestStack {
-                sp: 0,
-                flags: libc::SS_DISABLE,
-                size: 0,
-            },
-            "no stack, or one SS_AUTODISARM disarmed, saves SS_DISABLE",
+            INITIAL_ALTSTACK,
+            "a thread that never touched its stack saves the raw initial \
+             state, as unsafe_save_altstack writes sas_ss_flags itself",
+        );
+        executor.state.thread_signals.lock().altstack = Some(DISABLED_ALTSTACK);
+        assert_eq!(
+            executor.signal_altstack(),
+            DISABLED_ALTSTACK,
+            "a disabled stack, or one SS_AUTODISARM disarmed, saves SS_DISABLE",
         );
     }
 
@@ -39831,7 +40732,11 @@ mod tests {
             flags: SS_AUTODISARM,
             size: 0,
         };
-        for (before, after) in [(stack, Some(stack)), (autodisarm, None), (after_exec, None)] {
+        for (before, after) in [
+            (stack, Some(stack)),
+            (autodisarm, Some(DISABLED_ALTSTACK)),
+            (after_exec, Some(DISABLED_ALTSTACK)),
+        ] {
             let root = TestDir::new();
             let mut state = test_state(&root.0);
             let (pid, tid) = (state.pid, state.tid);
@@ -39995,8 +40900,16 @@ mod tests {
                 0,
                 "{flags:#x}"
             );
-            let held = (flags != 0).then_some(disabled_autodisarm);
-            assert_eq!(state.thread_signals.lock().altstack, held, "{flags:#x}");
+            let held = if flags != 0 {
+                disabled_autodisarm
+            } else {
+                DISABLED_ALTSTACK
+            };
+            assert_eq!(
+                state.thread_signals.lock().altstack,
+                Some(held),
+                "{flags:#x}"
+            );
         }
 
         // SS_ONSTACK is an input mode, stored as given; the report shows
@@ -40051,7 +40964,48 @@ mod tests {
             ..small
         };
         assert_eq!(call(&mut state, &mut memory, 0x4000, Some(disable)).0, 0);
+        assert_eq!(
+            state.thread_signals.lock().altstack,
+            Some(DISABLED_ALTSTACK)
+        );
+
+        // The initial state is its own state. Ruby asks for {0, 0, 0} during
+        // startup and Linux accepts it by the no-change return, although the
+        // size is below MINSIGSTKSZ and a query reports SS_DISABLE. The same
+        // request after an explicit SS_DISABLE is ENOMEM, because the raw
+        // flags differ, and so is one in a thread clone made.
+        state.thread_signals.lock().altstack = None;
+        assert_eq!(
+            call(&mut state, &mut memory, 0x4000, None),
+            (0, DISABLED_ALTSTACK),
+            "a query reports SS_DISABLE for a stack with no size"
+        );
+        assert_eq!(
+            call(&mut state, &mut memory, 0x4000, Some(INITIAL_ALTSTACK)),
+            (0, DISABLED_ALTSTACK)
+        );
         assert_eq!(state.thread_signals.lock().altstack, None);
+        assert_eq!(
+            call(&mut state, &mut memory, 0x4000, Some(INITIAL_ALTSTACK)).0,
+            0,
+            "asking again still changes nothing"
+        );
+        assert_eq!(
+            call(&mut state, &mut memory, 0x4000, Some(DISABLED_ALTSTACK)).0,
+            0
+        );
+        assert_eq!(
+            call(&mut state, &mut memory, 0x4000, Some(INITIAL_ALTSTACK)).0,
+            negative_errno(libc::ENOMEM),
+            "an explicitly disabled stack is not the initial state"
+        );
+        let cloned = state.thread_signals.lock().for_clone_thread().altstack;
+        state.thread_signals.lock().altstack = cloned;
+        assert_eq!(
+            call(&mut state, &mut memory, 0x4000, Some(INITIAL_ALTSTACK)).0,
+            negative_errno(libc::ENOMEM),
+            "a cloned thread starts from sas_ss_reset"
+        );
     }
 
     #[test]
@@ -46261,7 +47215,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        let mut state = test_state(&dir.0);
+        let mut state = with_own_capabilities(test_state(&dir.0));
         let mut memory = GuestMemory::new(0, 0x2000).unwrap();
 
         // access(2): an existing readable file resolves to success.

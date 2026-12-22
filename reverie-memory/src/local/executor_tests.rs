@@ -124,6 +124,8 @@ fn isolated(test: &str) -> bool {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn supplied_executor_forwards_scalar_and_vector_arguments_with_fresh_pids() {
     if !isolated("supplied_executor_forwards_scalar_and_vector_arguments_with_fresh_pids") {
         return;
@@ -181,9 +183,12 @@ fn supplied_executor_forwards_scalar_and_vector_arguments_with_fresh_pids() {
         );
         let result = unsafe {
             if write {
-                memory.write_vectored(read_descriptors(&local), write_descriptors(&mut remote))
+                memory.write_remote_vectored(read_descriptors(&local), remote_descriptors(&remote))
             } else {
-                memory.read_vectored(read_descriptors(&remote), write_descriptors(&mut local))
+                memory.read_remote_vectored(
+                    remote_descriptors(&remote),
+                    write_descriptors(&mut local),
+                )
             }
         };
         assert_eq!(result, Ok(4));
@@ -193,6 +198,8 @@ fn supplied_executor_forwards_scalar_and_vector_arguments_with_fresh_pids() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn supplied_executor_preserves_kernel_partial_fault_and_invalid_vector_results() {
     if !isolated("supplied_executor_preserves_kernel_partial_fault_and_invalid_vector_results") {
         return;
@@ -266,7 +273,7 @@ fn supplied_executor_preserves_kernel_partial_fault_and_invalid_vector_results()
                 }
             );
             let mut local = [iovec(observed.as_mut_ptr() as usize, observed.len())];
-            let mut remote = vectors(&candidate);
+            let remote = vectors(&candidate);
             prepare(
                 number,
                 local.as_ptr() as usize,
@@ -276,9 +283,15 @@ fn supplied_executor_preserves_kernel_partial_fault_and_invalid_vector_results()
             );
             let result = unsafe {
                 if write {
-                    memory.write_vectored(read_descriptors(&local), write_descriptors(&mut remote))
+                    memory.write_remote_vectored(
+                        read_descriptors(&local),
+                        remote_descriptors(&remote),
+                    )
                 } else {
-                    memory.read_vectored(read_descriptors(&remote), write_descriptors(&mut local))
+                    memory.read_remote_vectored(
+                        remote_descriptors(&remote),
+                        write_descriptors(&mut local),
+                    )
                 }
             };
             assert_eq!(
@@ -297,6 +310,8 @@ fn supplied_executor_preserves_kernel_partial_fault_and_invalid_vector_results()
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn executor_is_instance_owned_and_debug_and_scalar_bypasses_are_stable() {
     if !isolated("executor_is_instance_owned_and_debug_and_scalar_bypasses_are_stable") {
         return;
@@ -331,6 +346,8 @@ fn executor_is_instance_owned_and_debug_and_scalar_bypasses_are_stable() {
 
 #[cfg(target_arch = "x86_64")] // This test exercises the raw SYS_fork syscall.
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn inherited_executor_handle_uses_child_pid_after_a_real_fork() {
     if !isolated("inherited_executor_handle_uses_child_pid_after_a_real_fork") {
         return;

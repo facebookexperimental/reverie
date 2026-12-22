@@ -703,6 +703,31 @@ pub struct UnattributedSigtrap {
     pub addr: u64,
 }
 
+/// A guest thread in a pid namespace of its own took a SIGTRAP with a
+/// child-death code: Linux's notice that a child cloned with SIGTRAP as
+/// its exit signal died, or a copy a thread queued itself.
+///
+/// Reverie cannot corroborate either one there. The siginfo's pid is in
+/// the receiver's pid namespace and procfs shows the tracer's, so the
+/// zombie, the published terminal status and the child's own record all
+/// name a different number, and guessing a translation could deliver a
+/// forgery on a real death. The run ends, and it ends by this name
+/// rather than as a SIGTRAP no trap explains, because a real program in
+/// its own pid namespace reaches this without forging anything and
+/// should be told what the backend cannot do.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "thread {tid} took a SIGTRAP with child-death code {code} for child {child} in a guest pid namespace, which Reverie does not support: the siginfo pid is in the guest's namespace and procfs shows the tracer's, so the notice cannot be corroborated; the run is ended instead of guessing a translation"
+)]
+pub struct ChildSigtrapInPidNamespace {
+    /// The thread that took it, in the tracer's namespace.
+    pub tid: i32,
+    /// The child the siginfo names, in the guest's namespace.
+    pub child: i32,
+    /// Its `si_code`.
+    pub code: i32,
+}
+
 /// A guest made a syscall through the untraced `syscall` of Reverie's private
 /// page, outside any injection, and took the SIGILL of the `ud2` after it.
 ///

@@ -541,3 +541,86 @@ fn pending_policy_and_deadline_refusals_leave_old_api_contracts_intact() {
     );
     assert_eq!(ledger.obligations().count(), 0);
 }
+
+fn cpuid_bundle(sites: &[(u64, &[u8])]) -> Result<AdmissionBundle, GateError> {
+    let heads: Vec<_> = sites.iter().flat_map(|&(pc, _)| [pc, pc + 2]).collect();
+    let image = image(sites, &heads, &[]);
+    let publisher = CpuidPublisher::default();
+    prepare_admission(
+        (&image, &oracle()),
+        BASE,
+        &Policy::default(),
+        &CallReturnLedger::new(),
+        Some(&publisher),
+        None,
+        deadline(),
+    )
+}
+
+#[test]
+fn bundle_planning_moves_the_second_site_off_a_prior_allocation() {
+    // This admission loop is the one both gate owners call. The first
+    // site's pun takes 0x41000; the second window starts in that page
+    // but crosses into 0x42000, which placement must choose instead.
+    let bundle = cpuid_bundle(&[
+        (BASE + 0x300, &[0x0f, 0xa2, 0x0d, 0, 0, 0, 0]),
+        (BASE + 0xa00, &[0x0f, 0xa2, 0x15, 0, 0, 0, 0]),
+    ])
+    .unwrap();
+    assert_eq!(bundle.prepared.len(), 2);
+    let allocations: Vec<_> = bundle
+        .prepared
+        .values()
+        .map(|plan| plan.plan().parts().allocations[0].range)
+        .collect();
+    assert!(
+        !allocations[0].overlaps(allocations[1]),
+        "bundle allocations overlap: {allocations:?}"
+    );
+    assert_eq!(allocations[0].start(), 0x41000);
+    assert_eq!(allocations[1].start(), 0x42000);
+}
+
+#[test]
+fn known_occupied_holds_the_image_and_both_kinds_of_prior_allocation() {
+    // A real installed plan can't be fabricated here, because its receipt
+    // is issued only after publication. The aggregation takes plans, so
+    // this pins that both arguments contribute; the admission loop above
+    // passes the publisher's installed plans and this bundle's planned
+    // ones, and the bundle test covers the planned half end to end.
+    let bundle = cpuid_bundle(&[
+        (BASE + 0x300, &[0x0f, 0xa2, 0x0d, 0, 0, 0, 0]),
+        (BASE + 0xa00, &[0x0f, 0xa2, 0x15, 0, 0, 0, 0]),
+    ])
+    .unwrap();
+    let plans: Vec<_> = bundle.prepared.values().map(|item| item.plan()).collect();
+    let fixture = image(&[], &[], &[]);
+    let occupied = known_occupied(&fixture, &plans[..1], &plans[1..]).unwrap();
+    assert!(occupied.contains(&core::AddressRange::new(BASE, PAGE as usize).unwrap()));
+    for plan in &plans {
+        assert!(occupied.contains(&plan.parts().allocations[0].range));
+    }
+}
+
+#[test]
+fn same_window_bundle_refuses_by_name_instead_of_overlapping() {
+    // Both windows lie in one page and neither offers another candidate,
+    // so the honest answer is an early AllocationUnavailable rather
+    // than two plans that publication would have to refuse late.
+    let result = cpuid_bundle(&[
+        (BASE + 0x300, &[0x0f, 0xa2, 0x0d, 0, 0, 0, 0]),
+        (BASE + 0x400, &[0x0f, 0xa2, 0x0d, 0, 0, 0, 0]),
+    ]);
+    match result {
+        Err(GateError::Core(core::Refusal::AllocationUnavailable)) => {}
+        Err(error) => panic!("expected AllocationUnavailable, got {error:?}"),
+        Ok(bundle) => panic!(
+            "same-window bundle planned overlapping allocations: {:?}",
+            bundle
+                .prepared
+                .values()
+                .map(|plan| plan.plan().parts().allocations[0].range)
+                .collect::<Vec<_>>()
+        ),
+    }
+}

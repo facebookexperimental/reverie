@@ -38,6 +38,8 @@
 //! The formatting rules follow Linux's procfs (`fs/proc/`); each helper
 //! names the kernel source it matches.
 
+#![forbid(unsafe_code)]
+
 pub mod fdinfo;
 pub mod fixed;
 pub mod mountinfo;

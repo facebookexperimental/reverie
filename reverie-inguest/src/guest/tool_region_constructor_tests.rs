@@ -76,6 +76,14 @@ fn native_permanent_bitmap(region: &ToolRegion) -> bool {
 #[cfg(feature = "allocator-fixture")]
 #[test]
 fn generic_owned_stack_occupancy_guards_and_later_leases() {
+    crate::run_isolated(
+        crate::isolated_name!(generic_owned_stack_occupancy_guards_and_later_leases),
+        generic_owned_stack_occupancy_guards_and_later_leases_isolated,
+    );
+}
+
+#[cfg(feature = "allocator-fixture")]
+fn generic_owned_stack_occupancy_guards_and_later_leases_isolated() {
     isolated(
         "constructor::generic_owned_stack_occupancy_guards_and_later_leases",
         || {
@@ -133,6 +141,13 @@ fn generic_owned_stack_occupancy_guards_and_later_leases() {
 
 #[test]
 fn native_owned_stack_occupancy_guards_and_later_leases() {
+    crate::run_isolated(
+        crate::isolated_name!(native_owned_stack_occupancy_guards_and_later_leases),
+        native_owned_stack_occupancy_guards_and_later_leases_isolated,
+    );
+}
+
+fn native_owned_stack_occupancy_guards_and_later_leases_isolated() {
     isolated(
         "constructor::native_owned_stack_occupancy_guards_and_later_leases",
         || {
@@ -159,6 +174,14 @@ fn native_owned_stack_occupancy_guards_and_later_leases() {
 #[cfg(feature = "allocator-fixture")]
 #[test]
 fn scalar_query_reports_samples_without_initializing_absent_owner() {
+    crate::run_isolated(
+        crate::isolated_name!(scalar_query_reports_samples_without_initializing_absent_owner),
+        scalar_query_reports_samples_without_initializing_absent_owner_isolated,
+    );
+}
+
+#[cfg(feature = "allocator-fixture")]
+fn scalar_query_reports_samples_without_initializing_absent_owner_isolated() {
     isolated(
         "constructor::scalar_query_reports_samples_without_initializing_absent_owner",
         || {
@@ -222,6 +245,13 @@ extern "C" fn interrupt_initializer(_: i32) {
 
 #[test]
 fn genuine_handler_observes_nonwaiting_initialization_gate() {
+    crate::run_isolated(
+        crate::isolated_name!(genuine_handler_observes_nonwaiting_initialization_gate),
+        genuine_handler_observes_nonwaiting_initialization_gate_isolated,
+    );
+}
+
+fn genuine_handler_observes_nonwaiting_initialization_gate_isolated() {
     isolated(
         "constructor::genuine_handler_observes_nonwaiting_initialization_gate",
         || {
@@ -268,6 +298,13 @@ fn exited(status: i32, code: i32) {
 
 #[test]
 fn repeated_recursive_and_existing_owner_entries_are_terminal() {
+    crate::run_isolated(
+        crate::isolated_name!(repeated_recursive_and_existing_owner_entries_are_terminal),
+        repeated_recursive_and_existing_owner_entries_are_terminal_isolated,
+    );
+}
+
+fn repeated_recursive_and_existing_owner_entries_are_terminal_isolated() {
     isolated(
         "constructor::repeated_recursive_and_existing_owner_entries_are_terminal",
         || {
@@ -299,6 +336,13 @@ fn repeated_recursive_and_existing_owner_entries_are_terminal() {
 
 #[test]
 fn plain_fork_retains_bootstrap_occupancy_and_cow_contents() {
+    crate::run_isolated(
+        crate::isolated_name!(plain_fork_retains_bootstrap_occupancy_and_cow_contents),
+        plain_fork_retains_bootstrap_occupancy_and_cow_contents_isolated,
+    );
+}
+
+fn plain_fork_retains_bootstrap_occupancy_and_cow_contents_isolated() {
     isolated(
         "constructor::plain_fork_retains_bootstrap_occupancy_and_cow_contents",
         || {
@@ -444,6 +488,13 @@ extern "C" fn inspect_colliding_occupant(_: i32) {
 
 #[test]
 fn raw_kernel_errors_exit_and_denied_exit_reaches_ud2() {
+    crate::run_isolated(
+        crate::isolated_name!(raw_kernel_errors_exit_and_denied_exit_reaches_ud2),
+        raw_kernel_errors_exit_and_denied_exit_reaches_ud2_isolated,
+    );
+}
+
+fn raw_kernel_errors_exit_and_denied_exit_reaches_ud2_isolated() {
     isolated(
         "constructor::raw_kernel_errors_exit_and_denied_exit_reaches_ud2",
         || {
@@ -593,6 +644,13 @@ unsafe extern "C" {
 
 #[test]
 fn scalar_abi_genuine_return_and_full_red_zone_are_preserved() {
+    crate::run_isolated(
+        crate::isolated_name!(scalar_abi_genuine_return_and_full_red_zone_are_preserved),
+        scalar_abi_genuine_return_and_full_red_zone_are_preserved_isolated,
+    );
+}
+
+fn scalar_abi_genuine_return_and_full_red_zone_are_preserved_isolated() {
     isolated(
         "constructor::scalar_abi_genuine_return_and_full_red_zone_are_preserved",
         || {
@@ -645,6 +703,13 @@ fn scalar_abi_genuine_return_and_full_red_zone_are_preserved() {
 
 #[test]
 fn malformed_native_tickets_refuse_before_publication() {
+    crate::run_isolated(
+        crate::isolated_name!(malformed_native_tickets_refuse_before_publication),
+        malformed_native_tickets_refuse_before_publication_isolated,
+    );
+}
+
+fn malformed_native_tickets_refuse_before_publication_isolated() {
     isolated(
         "constructor::malformed_native_tickets_refuse_before_publication",
         || {

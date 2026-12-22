@@ -86,6 +86,14 @@ pub(super) const LINUX_F_SETSIG: libc::c_int = 10;
 pub(super) const LINUX_F_GETSIG: libc::c_int = 11;
 pub(super) const LINUX_F_SETOWN_EX: libc::c_int = 15;
 pub(super) const LINUX_F_GETOWN_EX: libc::c_int = 16;
+pub(super) const LINUX_F_GETOWNER_UIDS: libc::c_int = 17;
+// include/uapi/linux/fcntl.h, relative to F_LINUX_SPECIFIC_BASE.
+pub(super) const LINUX_F_DUPFD_QUERY: libc::c_int = 1024 + 3;
+pub(super) const LINUX_F_CREATED_QUERY: libc::c_int = 1024 + 4;
+pub(super) const LINUX_F_GET_RW_HINT: libc::c_int = 1024 + 11;
+pub(super) const LINUX_F_SET_RW_HINT: libc::c_int = 1024 + 12;
+pub(super) const LINUX_F_GETDELEG: libc::c_int = 1024 + 15;
+pub(super) const LINUX_F_SETDELEG: libc::c_int = 1024 + 16;
 pub(super) const SYNTHETIC_PROC_REQUIRED_SEALS: libc::c_int =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 pub(super) const SYNTHETIC_PROC_PRESERVED_STATUS_FLAGS: libc::c_int = libc::O_APPEND

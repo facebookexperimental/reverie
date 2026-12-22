@@ -67,6 +67,50 @@ mod reserved_input_signals;
 #[path = "gdbstub_breakpoints/reserved_input_interrupts.rs"]
 mod reserved_input_interrupts;
 
+#[path = "support/gdb_socket.rs"]
+mod gdb_socket;
+
+/// A GDB server socket must bind wherever the temporary folder is, and its
+/// file must stay under that folder. A Unix socket address holds at most 108
+/// bytes, and a test's temporary folder can take most of them, so the address
+/// must not grow with the folder's path.
+#[test]
+fn a_gdb_socket_address_fits_under_a_long_temp_folder() {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let base = std::env::temp_dir().join(format!("{}-{}", "d".repeat(120), std::process::id()));
+    assert!(
+        base.as_os_str().len() >= 108,
+        "the long folder is too long for a Unix socket address"
+    );
+    std::fs::create_dir_all(&base).expect("create the long folder");
+    {
+        let socket = gdb_socket::GdbSocket::new_in(&base, "mirror");
+        let listener = std::os::unix::net::UnixListener::bind(socket.path())
+            .expect("bind the GDB socket under the long folder");
+        let file = base
+            .join(format!("reverie-gdbstub-mirror-{}", std::process::id()))
+            .join("gdb.sock");
+        let kind = std::fs::symlink_metadata(&file)
+            .expect("the socket file is under the long folder")
+            .file_type();
+        assert!(
+            kind.is_socket(),
+            "the file under the long folder is a socket"
+        );
+        let mut client = std::os::unix::net::UnixStream::connect(socket.path())
+            .expect("connect to the GDB socket");
+        let (mut server, _) = listener.accept().expect("accept the client");
+        client.write_all(b"x").expect("send a byte");
+        let mut byte = [0u8; 1];
+        server.read_exact(&mut byte).expect("receive the byte");
+        assert_eq!(&byte, b"x");
+    }
+    std::fs::remove_dir(&base).expect("remove the long folder");
+}
+
 #[derive(Default)]
 struct NoopTool;
 
@@ -452,13 +496,9 @@ where
     F: FnOnce(Remote) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let socket = std::env::temp_dir().join(format!(
-        "reverie-gdbstub-{name}-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket);
+    let socket = gdb_socket::GdbSocket::new(name);
     let tracer = async {
-        let builder = TracerBuilder::<T>::new(command).gdbserver(socket.clone());
+        let builder = TracerBuilder::<T>::new(command).gdbserver(socket.path().to_path_buf());
         let builder = if sequentialized {
             builder.sequentialized_guest()
         } else {
@@ -474,7 +514,7 @@ where
             .0
     };
     let gdb = async {
-        let remote = Remote::connect(&socket).await;
+        let remote = Remote::connect(socket.path()).await;
         client(remote).await;
     };
     let (status, ()) = tokio::time::timeout(Duration::from_secs(120), async {
@@ -482,7 +522,6 @@ where
     })
     .await
     .expect("the guest and the GDB session finish");
-    let _ = std::fs::remove_file(&socket);
     status
 }
 
@@ -1411,16 +1450,12 @@ where
     Fut: Future<Output = ()>,
 {
     let guest = watched_store_guest();
-    let socket = std::env::temp_dir().join(format!(
-        "reverie-gdbstub-{name}-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket);
+    let socket = gdb_socket::GdbSocket::new(name);
     let command = Command::new(&guest.path);
     let tracer = async {
         TracerBuilder::<WatchStoreTool>::new(command)
             .config(guest.word)
-            .gdbserver(socket.clone())
+            .gdbserver(socket.path().to_path_buf())
             .spawn()
             .await
             .expect("spawn the guest under the GDB server")
@@ -1429,7 +1464,7 @@ where
             .expect("wait for the guest")
     };
     let gdb = async {
-        let remote = Remote::connect(&socket).await;
+        let remote = Remote::connect(socket.path()).await;
         client(remote).await;
     };
     let ((status, hits), ()) = tokio::time::timeout(Duration::from_secs(120), async {
@@ -1437,7 +1472,6 @@ where
     })
     .await
     .expect("the guest and the GDB session finish");
-    let _ = std::fs::remove_file(&socket);
     assert_eq!(status, ExitStatus::Exited(0));
     hits.0.into_inner().unwrap()
 }
@@ -1522,16 +1556,12 @@ where
     Fut: Future<Output = ()>,
 {
     let guest = watched_blocked_store_guest();
-    let socket = std::env::temp_dir().join(format!(
-        "reverie-gdbstub-{name}-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket);
+    let socket = gdb_socket::GdbSocket::new(name);
     let command = Command::new(&guest.path);
     let tracer = async {
         TracerBuilder::<ContractWatchTool>::new(command)
             .config(guest.word)
-            .gdbserver(socket.clone())
+            .gdbserver(socket.path().to_path_buf())
             .spawn()
             .await
             .expect("spawn the guest under the GDB server")
@@ -1540,7 +1570,7 @@ where
             .expect("wait for the guest")
     };
     let gdb = async {
-        let remote = Remote::connect(&socket).await;
+        let remote = Remote::connect(socket.path()).await;
         client(remote).await;
     };
     let ((status, hits), ()) = tokio::time::timeout(Duration::from_secs(120), async {
@@ -1548,7 +1578,6 @@ where
     })
     .await
     .expect("the guest and the GDB session finish");
-    let _ = std::fs::remove_file(&socket);
     assert_eq!(
         status,
         ExitStatus::Exited(0),
@@ -2557,16 +2586,12 @@ where
     Fut: Future<Output = ()>,
 {
     let guest = step_syscalls_guest();
-    let socket = std::env::temp_dir().join(format!(
-        "reverie-gdbstub-{name}-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket);
+    let socket = gdb_socket::GdbSocket::new(name);
     let command = Command::new(&guest.path);
     let tracer = async {
         TracerBuilder::<T>::new(command)
             .config(config)
-            .gdbserver(socket.clone())
+            .gdbserver(socket.path().to_path_buf())
             .spawn()
             .await
             .expect("spawn the guest under the GDB server")
@@ -2575,7 +2600,7 @@ where
             .expect("wait for the guest")
     };
     let gdb = async {
-        let remote = Remote::connect(&socket).await;
+        let remote = Remote::connect(socket.path()).await;
         client(remote).await;
     };
     let ((status, hits), ()) = tokio::time::timeout(Duration::from_secs(120), async {
@@ -2583,7 +2608,6 @@ where
     })
     .await
     .expect("the guest and the GDB session finish");
-    let _ = std::fs::remove_file(&socket);
     assert_eq!(status, ExitStatus::Exited(0));
     hits.0.into_inner().unwrap()
 }
@@ -2935,6 +2959,119 @@ async fn a_refused_watchpoint_is_refused_again_not_armed() {
         assert_eq!(remote.request(&format!("z2,{word:x},8")).await, "OK");
         assert_exited_zero(&remote.resume().await, "after removing the watchpoint");
     })
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
+#[derive(Default)]
+struct ToolStepTool;
+#[reverie::tool]
+impl Tool for ToolStepTool {
+    type GlobalState = ();
+    type ThreadState = ();
+    fn subscriptions(_cfg: &()) -> reverie::Subscription {
+        let mut s = reverie::Subscription::none();
+        s.syscalls([Sysno::clock_getres, Sysno::getppid]);
+        s
+    }
+    async fn handle_syscall_event<G: reverie::Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Syscall,
+    ) -> Result<i64, Error> {
+        let (nr, args) = syscall.into_parts();
+        let regs0 = guest.regs().await;
+        let magic_clock = nr == Sysno::clock_getres && args.arg0 == 0x7e57;
+        let procmask_setup = nr == Sysno::getppid
+            && regs0.rdi == 0
+            && regs0.rsi == 0
+            && regs0.r10 == 8
+            && regs0.rdx != 0;
+        if !magic_clock && !procmask_setup {
+            guest.tail_inject(syscall).await
+        }
+        let mut regs = regs0;
+        assert_eq!(regs.eflags & 0x100, 0);
+        regs.eflags |= 0x100;
+        guest.set_regs(regs).await?;
+        Ok(if procmask_setup { 14 } else { 0 })
+    }
+}
+
+/// Clears TF (eflags at g bytes 136..140) through supported g/G.
+async fn clear_tf(remote: &mut Remote) {
+    let all = remote.request("g").await;
+    assert!(all.len() >= 280, "short g reply {all:?}");
+    let le: Vec<u8> = (272..280)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&all[i..i + 2], 16).expect("eflags hex"))
+        .collect();
+    let eflags = u32::from_le_bytes(le.try_into().expect("4-byte eflags"));
+    assert_ne!(eflags & 0x100, 0, "TF must still be armed");
+    let patched: String = (eflags & !0x100)
+        .to_le_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let blob = format!("{}{}{}", &all[..272], patched, &all[280..]);
+    assert_eq!(remote.request(&format!("G{blob}")).await, "OK");
+}
+
+#[tokio::test]
+async fn tool_step_over_gdb_watched_store_names_the_watchpoint() {
+    let (path, a) = build_guest(
+        "gdbstub_tool_step_watch",
+        &[],
+        &["reverie_store", "reverie_after_store", "reverie_watched"],
+    );
+    let (after, word) = (a[1], a[2]);
+    let status = debug_to_end_with::<ToolStepTool, _, _>(
+        &path,
+        "tool-step-watch",
+        false,
+        |mut remote| async move {
+            assert_eq!(remote.request(&format!("Z2,{word:x},8")).await, "OK");
+            let stop = remote.resume().await;
+            assert!(
+                stop.starts_with(&format!("T05watch:{word:x};")),
+                "Tool step must name gdb watch, got {stop:?}"
+            );
+            assert_eq!(stop_rip(&stop), after);
+            clear_tf(&mut remote).await;
+            assert_eq!(remote.request(&format!("z2,{word:x},8")).await, "OK");
+            assert_exited_zero(&remote.resume().await, "after watch");
+        },
+    )
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
+#[tokio::test]
+async fn tool_step_over_internal_procmask_stops_before_next_instruction() {
+    let (path, a) = build_guest(
+        "gdbstub_tool_step_procmask",
+        &[],
+        &["reverie_after_procmask", "reverie_marker"],
+    );
+    let (after, marker) = (a[0], a[1]);
+    let status = debug_to_end_with::<ToolStepTool, _, _>(
+        &path,
+        "tool-step-procmask",
+        false,
+        |mut remote| async move {
+            let pid = remote.pid;
+            let stop = remote.resume().await;
+            assert!(stop.starts_with("T05"), "{stop:?}");
+            assert_eq!(
+                stop_rip(&stop),
+                after,
+                "step ran past internal syscall completion"
+            );
+            assert_eq!(guest_bytes(pid, marker, 8), [0; 8]);
+            clear_tf(&mut remote).await;
+            assert_exited_zero(&remote.resume().await, "after procmask step");
+        },
+    )
     .await;
     assert_eq!(status, ExitStatus::Exited(0));
 }

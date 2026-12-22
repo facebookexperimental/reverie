@@ -19,6 +19,10 @@
 //! write there fails too, and a forced one could replace the `ud2` that
 //! guards the untraced stub (<https://github.com/rrnewton/reverie/issues/1523>).
 //!
+//! The guest's own `/proc/<task>/mem` writes are not served through this
+//! layer at all: they take `Guest::write_proc_mem_prefix`, whose ptrace
+//! implementation stops before this backend's runtime-private pages.
+//!
 //! A scalar the kernel would publish with `put_user` (at most eight bytes) is
 //! one store: on a fault nothing is written. A copy that crosses into a
 //! non-writable page would instead leave its writable prefix behind, so
@@ -115,24 +119,24 @@ fn refuse_private_page_write(address: usize, length: usize) -> Result<(), Errno>
 }
 
 impl MemoryAccess for ToolMemory {
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [io::IoSliceMut],
     ) -> Result<usize, Errno> {
-        self.0.read_vectored(read_from, write_to)
+        self.0.read_remote_vectored(read_from, write_to)
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[io::IoSlice],
-        write_to: &mut [io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> Result<usize, Errno> {
         for remote in write_to.iter() {
-            refuse_private_page_write(remote.as_ptr() as usize, remote.len())?;
+            refuse_private_page_write(remote.address(), remote.length())?;
         }
         // process_vm_writev: permission-respecting.
-        self.0.write_vectored(read_from, write_to)
+        self.0.write_remote_vectored(read_from, write_to)
     }
 
     fn write_native_user_vectored(
@@ -172,6 +176,15 @@ impl MemoryAccess for ToolMemory {
     fn write_with_user_access(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
         refuse_private_page_write(addr.as_raw(), buf.len())?;
         self.0.write_with_user_access(addr, buf)
+    }
+
+    /// The debugger-style write of [`MemoryAccess::write_forced`], through
+    /// [`Stopped`]'s `PTRACE_POKEDATA` path, which ignores page protection.
+    /// Reverie's private page is refused, as for every Tool write: a forced
+    /// write there could replace the `ud2` that guards the untraced stub.
+    fn write_forced(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
+        refuse_private_page_write(addr.as_raw(), buf.len())?;
+        self.0.write_forced(addr, buf)
     }
 
     /// A value of at most eight bytes is published as `put_user` publishes

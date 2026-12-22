@@ -961,9 +961,14 @@ fn exact_code_allocation_initializes_offsets_and_refuses_collisions() {
             && mapping.permissions == "r-xp"
             && mapping.pathname.is_none()
     }));
+    let collision = hold
+        .map_private_code(address, &vec![0xcc; page], CONTROL_TIMEOUT)
+        .unwrap_err();
     assert!(
-        hold.map_private_code(address, &vec![0xcc; page], CONTROL_TIMEOUT)
-            .is_err()
+        collision
+            .to_string()
+            .contains("private code allocation overlaps mapping"),
+        "{collision}"
     );
     assert!(
         hold.map_private_code(EXEC_BASE, &vec![0xcc; page], CONTROL_TIMEOUT)

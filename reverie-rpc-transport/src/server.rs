@@ -202,7 +202,10 @@ fn tool_activation_peer(
 pub struct RpcServer<G: GlobalTool> {
     global: Arc<G>,
     config: G::Config,
-    listener: UnixListener,
+    /// Admission ownership: `serve_owned` takes the listener so it can
+    /// close admission (drop it) the moment serving ends, before any
+    /// connection teardown runs. `None` only after that take.
+    listener: Option<UnixListener>,
     path: PathBuf,
     cleanup_path: bool,
     readiness: Option<Arc<AtomicBool>>,
@@ -216,6 +219,10 @@ pub struct RpcServer<G: GlobalTool> {
     birth_authority: Option<Arc<crate::birth_authority::BirthAuthority>>,
     mapping_capture: Option<reverie::MappingCaptureRun>,
     tool_activation: Option<ActivationRun>,
+    /// Inert unless a crate-internal test installs it: invoked after the
+    /// shutdown backlog probe and before the listener is dropped. There
+    /// is deliberately no setter, so production configuration cannot set it.
+    shutdown_boundary_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -504,6 +511,57 @@ pub struct ConnectionIssue {
 /// failures themselves do not consume a dispatch slot once recorded.
 const MAX_OUTSTANDING_ISSUE_CONNECTIONS: usize = 64;
 
+/// How many accepted backpressure connections may additionally wait for a
+/// dispatch slot inside their connection tasks. The dispatch bound above
+/// says nothing about this pending set: without a separate bound the
+/// accept loop keeps accepting sockets and spawning waiting tasks, so the
+/// pending set grows until the kernel, not this server, refuses work.
+/// One dispatch batch of queue caps live connection tasks at twice the
+/// dispatched steady state; reporters past the bound stay in the kernel
+/// listen backlog — still counted by their coordinator connection, so a
+/// drain cannot pass them — and are accepted as slots free. Nobody is
+/// refused at this bound.
+const MAX_QUEUED_ISSUE_CONNECTIONS: usize = 64;
+
+/// Close AF_UNIX admission, then make the single backlog probe.
+///
+/// Every listener reaching this function is AF_UNIX: `bind` and
+/// `bind_exclusive` construct a `tokio::net::UnixListener` from a path,
+/// `bind_with_readiness` and `bind_with_connection_readiness` delegate to that
+/// constructor, and `from_prebound` accepts only
+/// `std::os::unix::net::UnixListener`. There is no TCP listener variant of
+/// `RpcServer`.
+///
+/// `shutdown(..., SHUT_RD)` is the kernel boundary. Every connect is
+/// either refused by the kernel or sits in the queue the probe reads.
+/// After that call succeeds the queue can only shrink, so the following
+/// single non-blocking accept is a complete snapshot: a descriptor means
+/// one was already queued, `EAGAIN` means empty for good, and there is no
+/// drain loop. A failed shutdown is uncertainty and reports unaccepted.
+fn close_admission_and_probe_backlog(listener: &UnixListener) -> bool {
+    // SAFETY: shutdown operates on the live AF_UNIX listening descriptor
+    // owned by `listener`; it does not consume or invalidate ownership.
+    if unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RD) } != 0 {
+        return true;
+    }
+    // SAFETY: accept4 on the listening descriptor with null address
+    // out-parameters; an accepted descriptor is closed unread below.
+    let accepted = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    if accepted >= 0 {
+        // SAFETY: the descriptor accept4 just returned.
+        unsafe { libc::close(accepted) };
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
+}
+
 /// How many retained failure causes are kept verbatim, independently of
 /// the dispatch slots. Past this bound, retention ends in a named
 /// terminal marker and a count of the causes not retained
@@ -545,9 +603,10 @@ impl Default for RpcIssueMonitor {
 
 impl RpcIssueMonitor {
     /// Wait for a dispatch slot (backpressure mode only; the accepted
-    /// connection's own task waits here before dispatch, so queued
-    /// connections are accepted and counted, never invisible in the
-    /// listener backlog).
+    /// connection's own task waits here before dispatch, so up to
+    /// MAX_QUEUED_ISSUE_CONNECTIONS queued connections are accepted and
+    /// counted; past that bound the accept loop pauses and reporters
+    /// wait in the listener backlog until slots free).
     async fn reserve_wait(&self) -> OwnedSemaphorePermit {
         self.slots
             .clone()
@@ -783,7 +842,7 @@ where
         Ok(Self {
             global,
             config,
-            listener,
+            listener: Some(listener),
             path,
             cleanup_path: true,
             readiness: None,
@@ -797,6 +856,7 @@ where
             birth_authority: None,
             mapping_capture: None,
             tool_activation: None,
+            shutdown_boundary_hook: None,
         })
     }
 
@@ -828,7 +888,7 @@ where
         Ok(Self {
             global,
             config,
-            listener,
+            listener: Some(listener),
             path,
             cleanup_path: false,
             readiness: None,
@@ -842,6 +902,7 @@ where
             birth_authority: None,
             mapping_capture: None,
             tool_activation: None,
+            shutdown_boundary_hook: None,
         })
     }
 
@@ -952,7 +1013,7 @@ where
         Ok(Self {
             global,
             config,
-            listener,
+            listener: Some(listener),
             path,
             cleanup_path: true,
             readiness,
@@ -966,6 +1027,7 @@ where
             birth_authority: None,
             mapping_capture: None,
             tool_activation: None,
+            shutdown_boundary_hook: None,
         })
     }
 
@@ -1203,7 +1265,7 @@ where
     }
 
     async fn serve_owned<F>(
-        self,
+        mut self,
         shutdown: F,
         cancellation: Option<RequestCancellation>,
     ) -> Result<(), RpcError>
@@ -1211,6 +1273,14 @@ where
         F: std::future::Future<Output = ()>,
     {
         tokio::pin!(shutdown);
+        // Take admission ownership up front: the moment the serving loop
+        // below ends, this listener is dropped before any connection
+        // teardown, so no connection can be admitted after shutdown (or a
+        // listener failure) begins. Constructors always install one.
+        let listener = self
+            .listener
+            .take()
+            .expect("serve_owned takes the installed listener exactly once");
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-170): Review connection cancellation on server shutdown.
         let mut connections = tokio::task::JoinSet::<Option<CancelledConnection>>::new();
@@ -1223,6 +1293,18 @@ where
                 {
                     cancellation.drained();
                 }
+                // Pending-queue bound (backpressure mode only): while one
+                // dispatch batch is already queued behind the slots, stop
+                // accepting so further reporters wait in the kernel listen
+                // backlog instead of in unbounded connection tasks. The
+                // join branch below still runs, so freed slots reopen
+                // admission; nobody is refused at this bound.
+                let queue_open = !(self
+                    .issues
+                    .as_ref()
+                    .is_some_and(|issues| issues.backpressure())
+                    && connections.len()
+                        >= MAX_OUTSTANDING_ISSUE_CONNECTIONS + MAX_QUEUED_ISSUE_CONNECTIONS);
                 let (issue_slot, (stream, _addr)) = tokio::select! {
                     biased;
                     () = &mut shutdown => return Ok(()),
@@ -1235,22 +1317,25 @@ where
                         continue;
                     },
                     accepted = async {
-                        // Backpressure only bounds dispatched connections. It
-                        // must not turn a 65th reporter into a server-ending
+                        // Backpressure bounds dispatched connections, and
+                        // the pending queue behind them (queue_open above).
+                        // It must not turn a 65th reporter into a server-ending
                         // capacity failure: retained causes live in the issue
                         // monitor after this slot is returned, below. Both
-                        // modes therefore accept first, so every queued
-                        // connection is counted by the connection monitor
+                        // modes therefore accept first, so queued
+                        // connections are counted by the connection monitor
                         // and a drain that waits for idle proves every
-                        // accepted reporter completed; shutdown then
-                        // records any still-unaccepted reporter as a
-                        // named incomplete outcome (below).
+                        // accepted reporter completed; reporters past the
+                        // queue bound wait in the kernel backlog, still
+                        // held by their coordinator connections, and
+                        // shutdown records any still-unaccepted reporter
+                        // as a named incomplete outcome (below).
                         // The opt-in's slot is
                         // then waited for inside the connection task,
                         // before dispatch; the fail-closed default tries
                         // after accept here, so 64 live connections run
                         // and only a real 65th is refused, by name.
-                        let accepted = self.listener.accept().await?;
+                        let accepted = listener.accept().await?;
                         let backpressure = self
                             .issues
                             .as_ref()
@@ -1261,7 +1346,7 @@ where
                             None => None,
                         };
                         std::io::Result::Ok((issue_slot, accepted))
-                    }, if accepting => accepted?,
+                    }, if accepting && queue_open => accepted?,
                     joined = connections.join_next(), if !connections.is_empty() => {
                         if let (Some(Ok(Some(outcome))), Some(cancellation)) =
                             (joined, &cancellation)
@@ -1406,31 +1491,11 @@ where
         // an unbounded join).
         if let Some(monitor) = &self.issues {
             if monitor.backpressure() {
-                // A direct non-blocking accept, not tokio's poll_accept:
-                // the reactor can report Pending from cached readiness
-                // without calling accept(2), exactly when a backlog
-                // connection arrived after its last turn. EAGAIN proves
-                // empty; any other error is uncertainty and refuses.
-                let unaccepted = {
-                    // SAFETY: accept4 on the listening descriptor with
-                    // null address out-parameters; an accepted
-                    // descriptor is closed without being read.
-                    let accepted = unsafe {
-                        libc::accept4(
-                            self.listener.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                        )
-                    };
-                    if accepted >= 0 {
-                        // SAFETY: the descriptor accept4 just returned.
-                        unsafe { libc::close(accepted) };
-                        true
-                    } else {
-                        std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
-                    }
-                };
+                // Close admission first and then make the existing
+                // single probe: with no await between them, every
+                // connect is either refused by the kernel or sits in
+                // the queue that probe reads.
+                let unaccepted = close_admission_and_probe_backlog(&listener);
                 if unaccepted || self.connections.active_connections() > 0 {
                     monitor.record(
                         0,
@@ -1443,6 +1508,12 @@ where
                 }
             }
         }
+        if let Some(hook) = &self.shutdown_boundary_hook {
+            hook();
+        }
+        // The backpressure path shut the listener down above; dropping it
+        // here finishes closing admission in every mode before teardown.
+        drop(listener);
         connections.abort_all();
         while let Some(joined) = connections.join_next().await {
             if let (Ok(Some(outcome)), Some(cancellation)) = (joined, &cancellation) {
@@ -1460,7 +1531,12 @@ where
     /// Accept and fully serve exactly one connection on the current task. This
     /// is primarily useful for tests and for single-guest scenarios.
     pub async fn serve_one(&self) -> Result<(), RpcError> {
-        let (mut stream, _addr) = self.listener.accept().await?;
+        let (mut stream, _addr) = self
+            .listener
+            .as_ref()
+            .expect("serve_one runs before serve_owned takes the listener")
+            .accept()
+            .await?;
         let _connection_guard = self.connections.connected();
         // Legacy serve_one retains its original error-return behavior. The
         // explicit InitialImage path also retains every admission/redemption
@@ -3462,5 +3538,58 @@ mod owned_request_cancellation_tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_boundary_tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct EmptyGlobal;
+
+    #[reverie::global_tool]
+    impl GlobalTool for EmptyGlobal {
+        type Request = ();
+        type Response = ();
+        type Config = ();
+
+        async fn receive_rpc(&self, _from: reverie::Tid, _request: ()) {}
+    }
+
+    #[tokio::test]
+    async fn connect_between_probe_and_drop_is_refused_or_recorded() {
+        let path = format!("/tmp/reverie-rpc-shutdown-boundary-{}", std::process::id());
+        let mut server = RpcServer::bind(&path, Arc::new(EmptyGlobal), ()).unwrap();
+        let monitor = server.retain_connection_issues_with_backpressure();
+        let hook_path = server.path().to_path_buf();
+        let late = Arc::new(Mutex::new(None));
+        let late_in_hook = late.clone();
+        server.shutdown_boundary_hook = Some(Arc::new(move || {
+            let result = std::os::unix::net::UnixStream::connect(&hook_path).map(|_| ());
+            *late_in_hook.lock().unwrap() = Some(result);
+        }));
+
+        tokio::time::timeout(Duration::from_secs(5), server.serve_until(async {}))
+            .await
+            .expect("shutdown hung at the boundary hook")
+            .unwrap();
+
+        let late = late
+            .lock()
+            .unwrap()
+            .take()
+            .expect("shutdown boundary hook did not run");
+        let recorded = monitor.snapshot().iter().any(|issue| {
+            format!("{:?}", issue.failure)
+                .contains("statistics incomplete: reporter(s) unaccepted at shutdown")
+        });
+        assert!(
+            late.is_err() || recorded,
+            "late connect was admitted and no incomplete marker was recorded: {late:?}"
+        );
     }
 }

@@ -869,6 +869,13 @@ mod tests {
     /// code addresses of the object.
     #[test]
     fn tool_heap_is_anonymous_memory() {
+        crate::run_isolated(
+            crate::isolated_name!(tool_heap_is_anonymous_memory),
+            tool_heap_is_anonymous_memory_isolated,
+        );
+    }
+
+    fn tool_heap_is_anonymous_memory_isolated() {
         assert!(align_of::<ToolHeapBytes>() >= MAX_PAGE_SIZE);
         let start = TOOL_HEAP.base() as u64;
         let page_size = crate::guest::support::page_size().unwrap();
@@ -902,6 +909,13 @@ mod tests {
 
     #[test]
     fn dispatch_heap_reuses_freed_blocks() {
+        crate::run_isolated(
+            crate::isolated_name!(dispatch_heap_reuses_freed_blocks),
+            dispatch_heap_reuses_freed_blocks_isolated,
+        );
+    }
+
+    fn dispatch_heap_reuses_freed_blocks_isolated() {
         let _test_guard = test_guard();
         let allocator = GuestAllocator;
         let layout = Layout::from_size_align(256, 64).unwrap();
@@ -922,6 +936,13 @@ mod tests {
 
     #[test]
     fn dispatch_heap_honors_large_alignment() {
+        crate::run_isolated(
+            crate::isolated_name!(dispatch_heap_honors_large_alignment),
+            dispatch_heap_honors_large_alignment_isolated,
+        );
+    }
+
+    fn dispatch_heap_honors_large_alignment_isolated() {
         let _test_guard = test_guard();
         let allocator = GuestAllocator;
         let _scope = enter_dispatch();
@@ -938,6 +959,13 @@ mod tests {
 
     #[test]
     fn dispatch_heap_realloc_preserves_bytes_when_growing_and_shrinking() {
+        crate::run_isolated(
+            crate::isolated_name!(dispatch_heap_realloc_preserves_bytes_when_growing_and_shrinking),
+            dispatch_heap_realloc_preserves_bytes_when_growing_and_shrinking_isolated,
+        );
+    }
+
+    fn dispatch_heap_realloc_preserves_bytes_when_growing_and_shrinking_isolated() {
         let _test_guard = test_guard();
         let allocator = GuestAllocator;
         let small = Layout::from_size_align(64, 32).unwrap();
@@ -972,6 +1000,13 @@ mod tests {
 
     #[test]
     fn failed_dispatch_realloc_keeps_the_source_live() {
+        crate::run_isolated(
+            crate::isolated_name!(failed_dispatch_realloc_keeps_the_source_live),
+            failed_dispatch_realloc_keeps_the_source_live_isolated,
+        );
+    }
+
+    fn failed_dispatch_realloc_keeps_the_source_live_isolated() {
         let _test_guard = test_guard();
         let allocator = GuestAllocator;
         let layout = Layout::from_size_align(64, 16).unwrap();
@@ -995,6 +1030,13 @@ mod tests {
 
     #[test]
     fn system_realloc_migrates_into_the_dispatch_heap() {
+        crate::run_isolated(
+            crate::isolated_name!(system_realloc_migrates_into_the_dispatch_heap),
+            system_realloc_migrates_into_the_dispatch_heap_isolated,
+        );
+    }
+
+    fn system_realloc_migrates_into_the_dispatch_heap_isolated() {
         let _test_guard = test_guard();
         let allocator = GuestAllocator;
         let layout = Layout::from_size_align(64, 16).unwrap();
@@ -1027,6 +1069,13 @@ mod tests {
     /// stalling the suite.
     #[test]
     fn fork_under_quiesce_child_allocates() {
+        crate::run_isolated(
+            crate::isolated_name!(fork_under_quiesce_child_allocates),
+            fork_under_quiesce_child_allocates_isolated,
+        );
+    }
+
+    fn fork_under_quiesce_child_allocates_isolated() {
         let _test_guard = test_guard();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let churn: Vec<_> = (0..3)
@@ -1138,6 +1187,13 @@ mod tests {
 
     #[test]
     fn dispatch_heap_supports_concurrent_allocate_free() {
+        crate::run_isolated(
+            crate::isolated_name!(dispatch_heap_supports_concurrent_allocate_free),
+            dispatch_heap_supports_concurrent_allocate_free_isolated,
+        );
+    }
+
+    fn dispatch_heap_supports_concurrent_allocate_free_isolated() {
         let _test_guard = test_guard();
         let threads: [_; 4] = std::array::from_fn(|thread_index| {
             std::thread::spawn(move || {

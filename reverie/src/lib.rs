@@ -181,6 +181,8 @@ pub use async_trait::async_trait as provider;
 pub use nix::sys::signal::Signal;
 /// CPUID result.
 pub use raw_cpuid::CpuIdResult;
+/// Linux syscall restart mapping for caught-signal returns.
+pub use reverie_signal::restart as signal_restart;
 /// typed syscalls.
 pub use reverie_syscalls as syscalls;
 

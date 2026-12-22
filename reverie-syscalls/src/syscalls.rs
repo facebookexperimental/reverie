@@ -2593,6 +2593,7 @@ typed_syscall! {
 /// This struct contains the flags, mode, and resolve parameters.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct OpenHow {
     /// O_* flags for opening the file.
     pub flags: u64,

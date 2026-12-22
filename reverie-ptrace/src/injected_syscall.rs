@@ -12,6 +12,9 @@ use reverie::Errno;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::Sysno;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 
 /// The register frame produced by e9tool's `state` call-trampoline argument.
 ///
@@ -22,7 +25,7 @@ use reverie::syscalls::Sysno;
 // TODO-HUMAN-REVIEW(PR-264): Review exposing the existing e9tool state frame
 // to the in-process AOT dispatcher.
 // AUTONOMOUS-BOT-IMPLEMENTED
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 pub struct InjectedSyscallFrame {
     flags: u64,

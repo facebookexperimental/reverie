@@ -16,6 +16,8 @@
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![cfg(target_os = "linux")]
 
 #[macro_use]
@@ -28,6 +30,12 @@ mod raw;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod reserved_fds;
 mod syscalls;
+
+#[expect(
+    unsafe_code,
+    reason = "the crate's production unsafe operations live only in this module, each with the justification or contract it had before the move; five test modules hold test-only unsafe under their own expects"
+)]
+mod r#unsafe;
 
 // Re-export the only things that might be needed from the syscalls crate
 pub use ::reverie_memory::*;

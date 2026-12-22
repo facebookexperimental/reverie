@@ -14,6 +14,7 @@ use reverie::Stack;
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 use safeptrace::Error as TraceError;
 use safeptrace::Stopped;
 
@@ -166,20 +167,20 @@ impl MemoryAccess for GuestStack {
         self.task.write_with_user_access(addr, buf)
     }
 
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[std::io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [std::io::IoSliceMut],
     ) -> Result<usize, Errno> {
-        self.task.read_vectored(read_from, write_to)
+        self.task.read_remote_vectored(read_from, write_to)
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[std::io::IoSlice],
-        write_to: &mut [std::io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> Result<usize, Errno> {
-        self.task.write_vectored(read_from, write_to)
+        self.task.write_remote_vectored(read_from, write_to)
     }
 }
 

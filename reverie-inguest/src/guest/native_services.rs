@@ -13,6 +13,7 @@ use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 
 use super::native_rpc::NativeInvocation;
 
@@ -330,9 +331,9 @@ fn vectored_result(value: Result<usize, Errno>) -> Result<usize, Errno> {
 }
 
 impl MemoryAccess for NativeMemory<'_> {
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        from: &[io::IoSlice],
+        from: &[RemoteIoVec],
         to: &mut [io::IoSliceMut],
     ) -> Result<usize, Errno> {
         vectored_result(self.copy(
@@ -343,10 +344,10 @@ impl MemoryAccess for NativeMemory<'_> {
             from.len(),
         ))
     }
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         from: &[io::IoSlice],
-        to: &mut [io::IoSliceMut],
+        to: &[RemoteIoVec],
     ) -> Result<usize, Errno> {
         vectored_result(self.copy(
             libc::SYS_process_vm_writev,

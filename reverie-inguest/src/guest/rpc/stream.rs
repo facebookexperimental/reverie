@@ -1574,6 +1574,13 @@ mod tests {
 
     #[test]
     fn ordinary_adapter_preserves_real_stream_partial_io_and_eof() {
+        crate::run_isolated(
+            crate::isolated_name!(ordinary_adapter_preserves_real_stream_partial_io_and_eof),
+            ordinary_adapter_preserves_real_stream_partial_io_and_eof_isolated,
+        );
+    }
+
+    fn ordinary_adapter_preserves_real_stream_partial_io_and_eof_isolated() {
         let (client, mut peer) = UnixStream::pair().unwrap();
         let fd = client.as_raw_fd();
         let mut stream = GuestRpcStream::from(client);
@@ -1606,6 +1613,13 @@ mod tests {
 
     #[test]
     fn callback_socket_keeps_short_io_empty_calls_and_kernel_errors() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_socket_keeps_short_io_empty_calls_and_kernel_errors),
+            callback_socket_keeps_short_io_empty_calls_and_kernel_errors_isolated,
+        );
+    }
+
+    fn callback_socket_keeps_short_io_empty_calls_and_kernel_errors_isolated() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let fd = socket.as_raw_fd();
@@ -1688,45 +1702,27 @@ mod tests {
 
     #[test]
     fn callback_socket_does_not_raise_sigpipe() {
-        const CHILD: &str = "REVERIE_RPC_SOCKET_SIGPIPE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            // This is an isolated child, not the multi-threaded test runner.
-            // SAFETY: setting SIG_DFL does not install a Rust signal handler.
-            assert_ne!(
-                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) },
-                libc::SIG_ERR
-            );
-            let (socket, peer) = UnixStream::pair().unwrap();
-            let mut adapter = GuestRpcStream::from(socket);
-            drop(peer);
-            assert_eq!(
-                callback_io(|| adapter.write(b"x"))
-                    .unwrap_err()
-                    .raw_os_error(),
-                Some(libc::EPIPE),
-            );
-            return;
-        }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "guest::rpc::stream::tests::callback_socket_does_not_raise_sigpipe",
-            ])
-            .env(CHILD, "1")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{status}");
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                let status = child.wait().unwrap();
-                panic!("SIGPIPE control exceeded its bound: {status}");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        crate::run_isolated(
+            crate::isolated_name!(callback_socket_does_not_raise_sigpipe),
+            callback_socket_does_not_raise_sigpipe_isolated,
+        );
+    }
+
+    fn callback_socket_does_not_raise_sigpipe_isolated() {
+        // This is an isolated child, not the multi-threaded test runner.
+        // SAFETY: setting SIG_DFL does not install a Rust signal handler.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) },
+            libc::SIG_ERR
+        );
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut adapter = GuestRpcStream::from(socket);
+        drop(peer);
+        assert_eq!(
+            callback_io(|| adapter.write(b"x"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPIPE),
+        );
     }
 }

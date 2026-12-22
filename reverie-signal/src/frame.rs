@@ -23,6 +23,8 @@ use kvm_bindings::kvm_regs;
 use kvm_bindings::kvm_xsave;
 use thiserror::Error;
 
+use crate::r#unsafe::FxsaveImage;
+
 pub const KERNEL_SIGSET_SIZE: usize = 8;
 pub const KERNEL_SIGACTION_SIZE: usize = 32;
 pub const SIGINFO_SIZE: usize = crate::SIGNAL_INFO_SIZE;
@@ -540,15 +542,7 @@ impl SignalFrameLayout {
 /// FXSAVE reports it too.
 fn hardware_mxcsr_mask() -> u32 {
     static MASK: OnceLock<u32> = OnceLock::new();
-    *MASK.get_or_init(|| {
-        #[repr(C, align(16))]
-        struct FxsaveArea([u8; LEGACY_FPSTATE_SIZE]);
-        let mut area = FxsaveArea([0; LEGACY_FPSTATE_SIZE]);
-        // SAFETY: FXSAVE writes exactly this 512-byte, 16-byte-aligned area,
-        // and FXSR is part of the x86-64 baseline.
-        unsafe { std::arch::x86_64::_fxsave64(area.0.as_mut_ptr()) };
-        read_u32(&area.0, MXCSR_MASK_OFFSET)
-    })
+    *MASK.get_or_init(|| read_u32(FxsaveImage::save().bytes(), MXCSR_MASK_OFFSET))
 }
 
 /// The MXCSR bits a signal frame may set: Linux's `mxcsr_feature_mask`, the

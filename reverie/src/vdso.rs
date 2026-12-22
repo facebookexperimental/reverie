@@ -461,6 +461,7 @@ static inline const struct reverie_vdso_symbol* reverie_vdso_symbol_lookup(
 }}
 
 #endif /* REVERIE_VDSO_SYMBOLS_H */
-"#, at = "@"
+"#,
+        at = "@"
     )
 }

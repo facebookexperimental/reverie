@@ -699,6 +699,11 @@ struct GuestConfig {
     /// Leaves read unsubscribed, so a step can reach one, of a signalfd for
     /// example, without a seccomp stop.
     read_unsubscribed: bool,
+    /// Keeps the result of the signal callback's own injections in the
+    /// guest's return register at the signal's delivery stop, where Reverie
+    /// leaves it unless the Tool writes the guest's registers back
+    /// (`reverie::Interruption`); by default this Tool writes them back.
+    keep_injected_result_at_delivery: bool,
 }
 
 /// The `rt_sigreturn` reports the regression Tool was given, as (thread,
@@ -1420,10 +1425,19 @@ impl Tool for GuestTool {
         // `sigtrap_signal_callback`: inject from the callback, then resume
         // the signal. SIGPROF injects getpid; SIGXCPU brackets it with
         // rt_sigprocmask injections that block every signal, as Detcore's
-        // disposition check does.
+        // disposition check does. At the signal's own delivery stop an
+        // injection leaves its result in the guest's return register, so
+        // the SIGPROF and SIGXCPU arms write back the guest's registers,
+        // `regs` from before their injections, before the signal is resumed
+        // (`reverie::Interruption`), unless the run keeps the injected result
+        // (`GuestConfig::keep_injected_result_at_delivery`). The SIGVTALRM
+        // arm injects its ppoll without writing them back.
         match signal {
             reverie::Signal::SIGPROF => {
                 let _ = guest.inject(reverie::syscalls::Getpid::new()).await;
+                if !guest.config().keep_injected_result_at_delivery {
+                    guest.set_regs(regs).await.map_err(|_| Errno::EIO)?;
+                }
             }
             // `sigtrap_int3_after_callback_wait`: a mask-swapping wait from
             // the callback, whose temporary mask blocks SIGTRAP and admits
@@ -1472,6 +1486,9 @@ impl Tool for GuestTool {
                             .with_sigsetsize(8),
                     )
                     .await?;
+                if !guest.config().keep_injected_result_at_delivery {
+                    guest.set_regs(regs).await.map_err(|_| Errno::EIO)?;
+                }
             }
             _ => {}
         }
@@ -1889,6 +1906,8 @@ struct GuestOptions {
     sigwait_unsubscribed: bool,
     /// `GuestConfig::read_unsubscribed`.
     read_unsubscribed: bool,
+    /// `GuestConfig::keep_injected_result_at_delivery`.
+    keep_injected_result_at_delivery: bool,
 }
 
 /// Installs a seccomp filter on the calling thread that returns `action` for
@@ -1971,6 +1990,7 @@ async fn run_guest_options(mode: &str, options: GuestOptions) -> Result<GuestRun
             clone_unsubscribed: options.clone_unsubscribed,
             sigwait_unsubscribed: options.sigwait_unsubscribed,
             read_unsubscribed: options.read_unsubscribed,
+            keep_injected_result_at_delivery: options.keep_injected_result_at_delivery,
         })
         .backend_stats(BackendStatsRequest::ENABLED)
         .final_resume_signal_for_test(resume_recorder(resumes.clone()))
@@ -4606,7 +4626,20 @@ async fn a_held_signal_mask_transition_decides_the_shield_as_before() {
 /// Both configurations.
 #[tokio::test(flavor = "current_thread")]
 async fn an_injection_at_a_pending_restore_keeps_sigtrap_under_either_mask() {
-    let runs = run_both_configurations("sigtrap_callback_restore").await;
+    // This run keeps the getpid's result in the guest's return register, as
+    // Reverie leaves it without a write-back: writing the guest's registers
+    // back would restart the interrupted ppoll, whose temporary mask admits
+    // SIGPROF again at every callback, without end
+    // (<https://github.com/rrnewton/reverie/issues/845>,
+    // <https://github.com/rrnewton/reverie/issues/892>).
+    let runs = run_both_configurations_with(
+        "sigtrap_callback_restore",
+        GuestOptions {
+            keep_injected_result_at_delivery: true,
+            ..GuestOptions::default()
+        },
+    )
+    .await;
     let expected = [
         // Pinned limit: the handler is lost (the unstepped query that would
         // read it is refused while the restore is pending), as on Reverie
@@ -5333,6 +5366,45 @@ async fn an_int3_right_after_an_interrupted_wait_runs_the_guest_handler() {
     assert_eq!(after.repairs - before.repairs, 0);
 }
 
+/// A SIGPROF that interrupts a blocked `read`, which the Tool leaves
+/// unsubscribed, stops the guest at the signal's own delivery stop with
+/// `-ERESTARTSYS` in its return register, and the Tool's callback injects
+/// `getpid` there before it resumes the signal. The callback then writes the
+/// guest's registers back (`reverie::Interruption`), and that write-back is
+/// what keeps `-ERESTARTSYS` for the kernel: the guest's handler runs with the
+/// timer's siginfo, and `read` fails with EINTR, as on Linux. Without it `read`
+/// returns the getpid's result. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_signal_callback_injection_at_an_interrupted_read_keeps_its_eintr() {
+    for tail in [false, true] {
+        let options = GuestOptions {
+            tail,
+            read_unsubscribed: true,
+            ..GuestOptions::default()
+        };
+        let run = run_guest_options("signal_callback_interrupted_read", options)
+            .await
+            .unwrap_or_else(|error| panic!("tail={tail}: the run failed: {error:#}"));
+        assert_eq!(
+            run.status,
+            ExitStatus::Exited(0),
+            "tail={tail}: {}",
+            run.report
+        );
+        assert!(
+            run.report
+                .contains("interrupted read: EINTR, handler ran=1 code=-2 value=1234\n"),
+            "tail={tail}: {}",
+            run.report
+        );
+        assert!(
+            run.report.ends_with("done\n"),
+            "tail={tail}: {}",
+            run.report
+        );
+    }
+}
+
 /// A Tool that injects from its signal callback, then resumes the signal,
 /// while the guest's SIGTRAP is default, ignored or caught
 /// (<https://github.com/rrnewton/hermit/issues/4409>). The repair a reset owes
@@ -5579,6 +5651,7 @@ async fn a_guest_elf_segment_at_the_repair_page_address_keeps_every_byte() {
                 clone_unsubscribed: false,
                 sigwait_unsubscribed: false,
                 read_unsubscribed: false,
+                keep_injected_result_at_delivery: false,
             })
             .spawn()
             .await
@@ -7652,6 +7725,348 @@ async fn a_self_queued_sigtrap_the_guest_ignores_is_dropped_as_natively() {
             "{}",
             run.report
         );
+    }
+}
+
+/// A child cloned with SIGTRAP as its exit signal, killed by its parent.
+/// Linux's `do_notify_parent` (kernel/signal.c at v7.1.3) sends that
+/// signal with the child fields of siginfo: `CLD_KILLED` (2, also
+/// `TRAP_TRACE`), `si_pid` the child where a trap's `si_addr` sits, and
+/// `si_status` SIGKILL. The code alone cannot tell this from a trap, so
+/// the backend corroborates it against the zombie child itself before
+/// delivering it as the guest's signal. Natively the handler runs once
+/// and the parent reaps the child; traced, the same. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_childs_sigtrap_exit_notice_is_delivered_as_natively() {
+    let expected = ["childexit handled=1 code=2 pid_is_child=1 siginfo_status=9 reaped=1 killed=1"];
+    let native = native_report("sigtrap_child_exit");
+    assert_eq!(
+        prefixed_lines(&native, &["childexit "]),
+        expected,
+        "{native}"
+    );
+    for run in run_both_configurations("sigtrap_child_exit").await {
+        assert_eq!(run.status, ExitStatus::Exited(0), "{}", run.report);
+        assert_eq!(
+            prefixed_lines(&run.report, &["childexit "]),
+            expected,
+            "{}",
+            run.report
+        );
+    }
+}
+
+/// The child-exit notice above in the worst order, forced rather than
+/// waited for. The guest blocks SIGTRAP, kills and reaps its child, and
+/// only then unblocks, while a test-only hold keeps the child task's
+/// death record back until the parent's notice has been classified. No
+/// zombie remains and the late record hasn't been written, so the
+/// notice is genuine only if the backend recorded the death before the
+/// guest could reap it. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_childs_sigtrap_notice_survives_reaping_before_any_late_record() {
+    // The hold belongs to the run this thread starts, so a test
+    // running beside this one in the same binary can neither be
+    // held by it nor release it early.
+    struct Clear(std::sync::Arc<crate::task::ChildDeathRecordHold>);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let expected =
+        ["reapedfirst handled=1 code=2 pid_is_child=1 siginfo_status=9 reaped=1 killed=1"];
+    let native = native_report("sigtrap_child_exit_reaped_first");
+    assert_eq!(
+        prefixed_lines(&native, &["reapedfirst "]),
+        expected,
+        "{native}"
+    );
+    for tail in [false, true] {
+        let _clear = Clear(crate::task::ChildDeathRecordHold::arm_on_this_thread());
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let run = run_guest_options("sigtrap_child_exit_reaped_first", options)
+            .await
+            .unwrap_or_else(|error| panic!("tail={tail}: genuine notice refused: {error:#}"));
+        assert_eq!(
+            run.status,
+            ExitStatus::Exited(0),
+            "tail={tail}: {}",
+            run.report
+        );
+        assert_eq!(
+            prefixed_lines(&run.report, &["reapedfirst "]),
+            expected,
+            "tail={tail}: {}",
+            run.report
+        );
+    }
+}
+
+/// The forged version of that notice: a thread queues itself a SIGTRAP
+/// with `CLD_KILLED` naming its own living child, whose exit signal is
+/// SIGCHLD. No zombie corroborates it, so it keeps the refusal a
+/// self-queued trap code gets above, rather than being delivered on the
+/// strength of its code. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_forged_child_exit_sigtrap_stays_refused() {
+    let native = native_report("sigtrap_child_exit_forged");
+    assert_eq!(
+        prefixed_lines(&native, &["forged "]),
+        ["forged r=0 handled=1 code=2 pid_is_child=1 reaped=1"],
+        "{native}"
+    );
+    for tail in [false, true] {
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let error = match run_guest_options("sigtrap_child_exit_forged", options).await {
+            Ok(run) => panic!(
+                "tail={tail}: the run was not refused: {:?}\n{}",
+                run.status, run.report
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("took a SIGTRAP with code 2")
+                && error.contains("no trap at its stop explains"),
+            "tail={tail}: {error}"
+        );
+    }
+}
+
+/// Runs a child-exit mode whose native report is `native_lines` and
+/// requires both traced configurations to refuse its SIGTRAP with
+/// `code`, rather than delivering it on the strength of a death that
+/// does not corroborate it.
+async fn assert_child_exit_refused(mode: &str, prefix: &str, native_lines: &[&str], code: i32) {
+    let native = native_report(mode);
+    assert_eq!(prefixed_lines(&native, &[prefix]), native_lines, "{native}");
+    for tail in [false, true] {
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let error = match run_guest_options(mode, options).await {
+            Ok(run) => panic!(
+                "{mode} tail={tail}: the run was not refused: {:?}\n{}",
+                run.status, run.report
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains(&format!("took a SIGTRAP with code {code}"))
+                && error.contains("no trap at its stop explains"),
+            "{mode} tail={tail}: {error}"
+        );
+    }
+}
+
+/// A forged notice queued first, so Linux coalesces the real death
+/// behind it and the zombie is still there at the unblock. The zombie
+/// has to corroborate the notice's own fields: a plausibility check
+/// on the code and status admits this, and the guest then sees a
+/// child that exited 7 where its child was killed. Both
+/// configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_forged_first_child_notice_with_wrong_fields_stays_refused() {
+    assert_child_exit_refused(
+        "sigtrap_child_exit_forged_first",
+        "forgedfirst ",
+        &["forgedfirst handled=1 code=1 pid_is_child=1 siginfo_status=7 killed=1"],
+        1,
+    )
+    .await;
+}
+
+/// The forged-first notice above with the child's own code and status
+/// and only the account id wrong. Linux fills `si_uid` from the
+/// child, so the corroboration binds it too. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_forged_first_child_notice_with_a_wrong_uid_stays_refused() {
+    assert_child_exit_refused(
+        "sigtrap_child_exit_forged_first_uid",
+        "forgedfirst ",
+        &["forgedfirst handled=1 code=2 pid_is_child=1 siginfo_status=9 killed=1"],
+        2,
+    )
+    .await;
+}
+
+/// Two children die behind one blocked signal, and Linux keeps only
+/// the first notice. The guest handles that one, then queues an exact
+/// copy of the second child's death. A death record that outlives the
+/// signal it was meant to corroborate admits the copy; the guest
+/// checks the first notice itself before queueing it, so a refusal
+/// here cannot be the first notice going missing. Both
+/// configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_coalesced_child_death_does_not_corroborate_a_later_copy() {
+    assert_child_exit_refused(
+        "sigtrap_child_exit_coalesced",
+        "coalesced ",
+        &["coalesced handled=2 code=2 pid_is_second=1 siginfo_status=9"],
+        2,
+    )
+    .await;
+}
+
+/// The real notice taken by `sigtimedwait`, then an exact copy queued
+/// and unblocked. The death happened, but its signal is gone, so the
+/// record must not still corroborate the copy. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_discarded_child_notice_does_not_corroborate_a_later_copy() {
+    assert_child_exit_refused(
+        "sigtrap_child_exit_discarded",
+        "discarded ",
+        &["discarded handled=1 code=2 pid_is_child=1 siginfo_status=9"],
+        2,
+    )
+    .await;
+}
+
+/// An exited child and a dumped one, each reaped before its notice is
+/// unblocked, beside the killed child above. Whether the host reports
+/// a dump is the host's answer, so the dumped line is compared with
+/// the native one rather than hardcoded. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn exited_and_dumped_child_notices_are_delivered_as_natively() {
+    let native = native_report("sigtrap_child_exit_exited_dumped");
+    assert_eq!(
+        prefixed_lines(&native, &["exited "]),
+        ["exited handled=1 code=1 pid_is_child=1 siginfo_status=7 exited=1"],
+        "{native}"
+    );
+    let expected = prefixed_lines(&native, &["exited ", "dumped "]);
+    assert_eq!(expected.len(), 2, "{native}");
+    for run in run_both_configurations("sigtrap_child_exit_exited_dumped").await {
+        assert_eq!(
+            prefixed_lines(&run.report, &["exited ", "dumped "]),
+            expected,
+            "{}",
+            run.report
+        );
+    }
+}
+
+/// A genuine code 1 trap whose fault address reads as a zombie
+/// child's notice: the child exited 0, and the `icebp` sits so that
+/// its address has the child's pid in its low bytes and zero where
+/// `si_status` sits. The notice is spent by then, and no guest can do
+/// better, which the fixture explains; provenance with an exact
+/// unspent death beside it is
+/// `a_trap_claims_its_stop_before_an_exact_unspent_death_is_read` in
+/// task.rs, for both architectures' rules. Natively the handler runs for the notice and
+/// the trap; traced, only the notice reaches it, and the trap keeps
+/// the handling every other unclaimed trap gets. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_code_1_trap_at_a_crafted_address_is_not_a_child_notice() {
+    let native = native_report("sigtrap_child_exit_crafted_trap");
+    let native_handled = if cfg!(target_arch = "x86_64") { 2 } else { 1 };
+    let native_line =
+        format!("crafted handled={native_handled} code=1 pid_is_child=1 siginfo_status=0 exited=1");
+    assert_eq!(
+        prefixed_lines(&native, &["crafted "]),
+        [native_line.as_str()],
+        "{native}"
+    );
+    for run in run_both_configurations("sigtrap_child_exit_crafted_trap").await {
+        assert_eq!(
+            prefixed_lines(&run.report, &["crafted "]),
+            ["crafted handled=1 code=1 pid_is_child=1 siginfo_status=0 exited=1"],
+            "{}",
+            run.report
+        );
+    }
+}
+
+/// A reparented child, reaped before its notice is taken. The root
+/// is a subreaper and an intermediate clones the SIGTRAP child and
+/// dies, and reparenting resets the child's exit signal to SIGCHLD,
+/// which the guest reads back from procfs. The adopter's notice is
+/// therefore a SIGCHLD, delivered as natively with no zombie left,
+/// and no SIGTRAP ever carries this death. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reparented_childs_notice_survives_reaping() {
+    let expected = [
+        "reparented handled=1 sig=17 code=2 pid_is_child=1 siginfo_status=9 exit_signal=17 killed=1",
+    ];
+    let native = native_report("sigtrap_child_exit_reparented");
+    assert_eq!(
+        prefixed_lines(&native, &["reparented "]),
+        expected,
+        "{native}"
+    );
+    for run in run_both_configurations("sigtrap_child_exit_reparented").await {
+        assert_eq!(
+            prefixed_lines(&run.report, &["reparented "]),
+            expected,
+            "{}",
+            run.report
+        );
+    }
+}
+
+/// An exact SIGTRAP copy of that reparented child's death, queued
+/// after the adopter reaped it. A record that kept the child's
+/// cached SIGTRAP, or that named the adopter from its exit stop
+/// without reading the exit signal again, would corroborate the
+/// copy; Linux sent the adopter SIGCHLD instead. Both
+/// configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reparented_child_death_does_not_corroborate_a_sigtrap_copy() {
+    assert_child_exit_refused(
+        "sigtrap_child_exit_reparented_forged",
+        "reparented ",
+        &["reparented handled=1 sig=5 code=2 pid_is_child=1 siginfo_status=9 exit_signal=17 killed=1"],
+        2,
+    )
+    .await;
+}
+
+/// A genuine notice in a pid namespace of the guest's own, which a
+/// real program reaches without forging anything. The siginfo pid is
+/// in the guest's namespace and procfs shows the tracer's, so no
+/// route can corroborate it; the run ends by that name rather than as
+/// a SIGTRAP no trap explains, and the notice is never admitted on a
+/// guessed translation. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_notice_in_a_guest_pid_namespace_is_refused_by_name() {
+    let native = native_report("sigtrap_child_exit_pid_namespace");
+    assert_eq!(
+        prefixed_lines(&native, &["pidns "]),
+        ["pidns handled=1 code=1 pid_is_child=1 siginfo_status=7 own_pid=1 exited=1"],
+        "{native}"
+    );
+    for tail in [false, true] {
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let error = match run_guest_options("sigtrap_child_exit_pid_namespace", options).await {
+            Ok(run) => panic!(
+                "tail={tail}: the run was not refused: {:?}\n{}",
+                run.status, run.report
+            ),
+            Err(error) => error,
+        };
+        // The type, not its text: a reworded message shouldn't be
+        // what this guest stands or falls on, and the fields are
+        // what a caller would actually use.
+        let refusal = match &error {
+            Error::Tool(inner) => inner.downcast_ref::<crate::ChildSigtrapInPidNamespace>(),
+            _ => None,
+        };
+        let refusal = refusal.unwrap_or_else(|| {
+            panic!("expected ChildSigtrapInPidNamespace (tail={tail}), got {error:?}")
+        });
+        assert_eq!(refusal.code, libc::CLD_EXITED, "tail={tail}: {refusal}");
+        assert!(refusal.child > 1, "tail={tail}: {refusal}");
+        assert!(refusal.tid > 0, "tail={tail}: {refusal}");
     }
 }
 

@@ -642,6 +642,10 @@ fn an_interpreter_this_loader_cannot_load_is_enoexec() {
 /// before the NUL and runs that interpreter.
 #[test]
 fn a_pt_interp_without_its_nul_or_with_an_embedded_nul_is_enoexec() {
+    const TEST: &str = "a_pt_interp_without_its_nul_or_with_an_embedded_nul_is_enoexec";
+    if !host_resources_is_child(TEST) {
+        return host_resources_run_isolated(TEST);
+    }
     let root = TestDir::new();
     let interpreter = root.0.join("interpreter");
     exec_interpreter_write(&interpreter);
@@ -652,13 +656,10 @@ fn a_pt_interp_without_its_nul_or_with_an_embedded_nul_is_enoexec() {
         &unterminated,
         &crate::elf::minimal_test_elf_with_interpreter(&[0x0f, 0x0b], path),
     );
-    let native = std::process::Command::new(&unterminated)
-        .status()
-        .expect_err("Linux refuses the exec");
     assert_eq!(
-        native.raw_os_error(),
-        Some(libc::ENOEXEC),
-        "natively: {native}"
+        host_resources_linux_execve_errno(&unterminated),
+        libc::ENOEXEC,
+        "natively"
     );
     exec_interpreter_assert_refused(
         exec_interpreter_exec(test_state(&root.0), unterminated.to_str().unwrap()),

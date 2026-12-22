@@ -13,6 +13,8 @@ keywords = ["instrumentation", "linux", "signals"]
 categories = ["development-tools::debugging", "os::linux-apis"]
 
 [dependencies]
-kvm-bindings = "0.14.2"
 libc = "0.2.186"
 thiserror = "2.0.21"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+kvm-bindings = "0.14.2"

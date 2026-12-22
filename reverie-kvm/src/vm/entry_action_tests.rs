@@ -29,10 +29,11 @@ pub(crate) mod entry_action_tests {
     const ORIGINAL_CHILD: i32 = -202;
     const STOP: i32 = 29;
     const EXEC_EXIT: i32 = 53;
-    const STAGES: [&str; 13] = [
+    const STAGES: [&str; 14] = [
         "snapshot",
         "fork_backend",
         "thread_backend",
+        "thread_executor",
         "exec_image",
         "parent_capture",
         "park_restore",
@@ -376,6 +377,114 @@ pub(crate) mod entry_action_tests {
         }
     }
 
+    fn exhausted_transport(site: Site) {
+        let (mut backend, mut executor, stack) = fixture();
+        backend.thread_ownership = if site == Site::ToolThread {
+            ThreadOwnership::Tool
+        } else {
+            ThreadOwnership::Host
+        };
+        let group = backend.thread_group.clone();
+        let memory = backend.memory.clone();
+        let peer = KvmBackend::new_with_memory(memory.clone(), None).unwrap();
+        assert!(!Arc::ptr_eq(&peer.thread_group, &group));
+        let held: Vec<_> = (0..MAX_GUEST_THREADS as i32)
+            .map(|index| {
+                let owner = if index % 2 == 0 { &backend } else { &peer };
+                owner.memory.reserve_transport_slot(100 + index).unwrap()
+            })
+            .collect();
+        let mut peer_bytes = vec![0; (BOOT_RESERVED_END - THREAD_SYSCALL_AREA_START) as usize];
+        memory
+            .read_raw(THREAD_SYSCALL_AREA_START, &mut peer_bytes)
+            .unwrap();
+        let log = Arc::new(ActionLog::default());
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let stages = Arc::new(Stages::default());
+        let _observations = ObservationScope::new(stages.clone());
+        // LinuxEmu has already staged CHILD when the backend sees this action.
+        let result = if site == Site::ToolThread {
+            futures::executor::block_on(backend.run_process_action_with_tool_inner(
+                &mut executor,
+                action(site, stack),
+                true,
+                ToolContext::<ActionTool> {
+                    pid: Pid::from_raw(1),
+                    tid: Pid::from_raw(1),
+                    process_state: Arc::new(ActionTool {
+                        observed: log.clone(),
+                    }),
+                    thread_state: &Arc::new(1usize),
+                    global_state: Some(log.clone()),
+                    config: &(),
+                    subscriptions: reverie::Subscription::none(),
+                    pending_child_starts: starts.clone(),
+                },
+                None,
+            ))
+        } else {
+            futures::executor::block_on(backend.run_process_action_inner(
+                &mut executor,
+                action(site, stack),
+                true,
+                None,
+                Box::pin(std::future::pending()).as_mut(),
+                None,
+            ))
+        };
+        assert!(matches!(
+            result,
+            Err(Error::GuestThreadLimitExceeded(CHILD))
+        ));
+        let word = |address| {
+            let mut buf = [0; 4];
+            memory.read_raw(address, &mut buf).unwrap();
+            i32::from_le_bytes(buf)
+        };
+        let mut after = vec![0; peer_bytes.len()];
+        memory
+            .read_raw(THREAD_SYSCALL_AREA_START, &mut after)
+            .unwrap();
+        assert!(after == peer_bytes, "exhaustion changed peer transports");
+        assert!(!group.has_worker_handles());
+        assert!(group.workers.lock().unwrap().is_empty());
+        assert!(starts.lock().unwrap().is_empty());
+        assert_eq!(log.initialized.load(Ordering::SeqCst), 0);
+        assert!(log.events.lock().unwrap().is_empty());
+        assert_eq!(
+            (
+                word(PARENT_TID),
+                word(CHILD_TID),
+                word(CHILD_RAN),
+                stages.count("tid_store"),
+                stages.count("thread_executor"),
+                stages.count("thread_backend"),
+                stages.count("host_spawn"),
+                stages.count("tool_spawn")
+            ),
+            (ORIGINAL_PARENT, ORIGINAL_CHILD, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            memory.test_transport_slots(),
+            vec![true; MAX_GUEST_THREADS as usize]
+        );
+        drop(held);
+        assert_eq!(
+            memory.test_transport_slots(),
+            vec![false; MAX_GUEST_THREADS as usize]
+        );
+    }
+
+    #[test]
+    fn host_transport_exhaustion_precedes_thread_effects() {
+        exhausted_transport(Site::HostThread);
+    }
+
+    #[test]
+    fn tool_transport_exhaustion_precedes_thread_effects() {
+        exhausted_transport(Site::ToolThread);
+    }
+
     fn case(site: Site, event: Event) {
         let (mut backend, mut executor, stack) = fixture();
         backend.thread_ownership = if site == Site::ToolThread {
@@ -388,18 +497,19 @@ pub(crate) mod entry_action_tests {
         // after release. Initialize through its real reserve/release path
         // before measurement so exact equality detects any live slot rather
         // than comparing initialized storage with an empty representation.
-        assert!(group.transport_slots.lock().unwrap().is_empty());
-        let initial_slot = group.reserve_transport_slot(CHILD).unwrap();
+        assert!(backend.memory.test_transport_slots().is_empty());
+        let lease = backend.memory.reserve_transport_slot(CHILD).unwrap();
+        let initial_slot = lease.index();
         assert_eq!(initial_slot, 0);
         {
-            let allocated = group.transport_slots.lock().unwrap();
+            let allocated = backend.memory.test_transport_slots();
             assert_eq!(allocated.len(), MAX_GUEST_THREADS as usize);
             for (index, in_use) in allocated.iter().enumerate() {
                 assert_eq!(*in_use, index == initial_slot);
             }
         }
-        group.release_transport_slot(initial_slot);
-        let slots = group.transport_slots.lock().unwrap().clone();
+        drop(lease);
+        let slots = backend.memory.test_transport_slots();
         assert_eq!(slots, vec![false; MAX_GUEST_THREADS as usize]);
         let memory = backend.memory.clone();
         let mut original_image = [0; 64];
@@ -491,7 +601,7 @@ pub(crate) mod entry_action_tests {
         };
         stages.assert_exact(&prepared);
         no_entry(&run_probe, &exits);
-        assert_eq!(*group.transport_slots.lock().unwrap(), slots);
+        assert_eq!(memory.test_transport_slots(), slots);
         assert!(!group.has_worker_handles());
         assert!(starts.lock().unwrap().is_empty());
         assert_eq!(log.initialized.load(Ordering::SeqCst), 0);
@@ -505,7 +615,7 @@ pub(crate) mod entry_action_tests {
         );
         stages.assert_exact(&prepared);
         no_entry(&run_probe, &exits);
-        assert_eq!(*group.transport_slots.lock().unwrap(), slots);
+        assert_eq!(memory.test_transport_slots(), slots);
         match event {
             Event::Failure if site == Site::ToolThread => {
                 log.failed.store(true, Ordering::Release);
@@ -577,12 +687,18 @@ pub(crate) mod entry_action_tests {
                 Site::Fork => {
                     completed.extend([("snapshot", 1), ("fork_backend", 1), ("tid_store", 2)])
                 }
-                Site::HostThread => {
-                    completed.extend([("thread_backend", 1), ("host_spawn", 1), ("tid_store", 2)])
-                }
-                Site::ToolThread => {
-                    completed.extend([("thread_backend", 1), ("tool_spawn", 1), ("tid_store", 2)])
-                }
+                Site::HostThread => completed.extend([
+                    ("thread_executor", 1),
+                    ("thread_backend", 1),
+                    ("host_spawn", 1),
+                    ("tid_store", 2),
+                ]),
+                Site::ToolThread => completed.extend([
+                    ("thread_executor", 1),
+                    ("thread_backend", 1),
+                    ("tool_spawn", 1),
+                    ("tid_store", 2),
+                ]),
                 Site::Exec => completed.push(("exec_image", 1)),
             }
             stages.assert_exact(&completed);
@@ -607,7 +723,7 @@ pub(crate) mod entry_action_tests {
             backend.guest_worker_teardown_result().unwrap();
             assert!(!group.has_worker_handles());
             assert!(starts.lock().unwrap().is_empty());
-            assert_eq!(*group.transport_slots.lock().unwrap(), slots);
+            assert_eq!(memory.test_transport_slots(), slots);
             if site == Site::Exec {
                 let (status, stdout, stderr) =
                     backend.run_static_elf_process(&mut executor).unwrap();
@@ -674,7 +790,7 @@ pub(crate) mod entry_action_tests {
             }
             stages.assert_exact(&completed);
         }
-        assert_eq!(*group.transport_slots.lock().unwrap(), slots);
+        assert_eq!(memory.test_transport_slots(), slots);
         assert!(!group.has_worker_handles());
         drop(backend);
         if event != Event::Reopen {

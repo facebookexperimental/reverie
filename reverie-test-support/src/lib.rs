@@ -13,6 +13,8 @@
 //! caller-owned Tool; there is no backend selector or implicit fallback here.
 //! Inherited function guests continue to use `reverie_ptrace::testing` directly.
 
+#![forbid(unsafe_code)]
+
 use reverie::Error;
 use reverie::GlobalTool;
 use reverie::Tool;

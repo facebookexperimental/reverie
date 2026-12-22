@@ -77,42 +77,7 @@ fn unused<T: Default>(_stat: &libc::stat) -> T {
     T::default()
 }
 
-impl From<StatBuf> for libc::stat {
-    #[cfg(not(target_arch = "aarch64"))]
-    fn from(buf: StatBuf) -> libc::stat {
-        // The layout and size is exactly the same, so this transmute is safe to
-        // do.
-        unsafe { core::mem::transmute(buf) }
-    }
-
-    // libc's aarch64 `stat` keeps its padding fields private, so it cannot be
-    // built field by field; start from zeroes, which Linux leaves in the
-    // padding too, and copy every public field.
-    #[cfg(target_arch = "aarch64")]
-    fn from(buf: StatBuf) -> libc::stat {
-        // SAFETY: `libc::stat` holds only integers, so all zeroes is a valid value.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        stat.st_dev = buf.st_dev;
-        stat.st_ino = buf.st_ino;
-        stat.st_mode = buf.st_mode;
-        stat.st_nlink = buf.st_nlink;
-        stat.st_uid = buf.st_uid;
-        stat.st_gid = buf.st_gid;
-        stat.st_rdev = buf.st_rdev;
-        stat.st_size = buf.st_size;
-        stat.st_blksize = buf.st_blksize;
-        stat.st_blocks = buf.st_blocks;
-        stat.st_atime = buf.st_atime;
-        stat.st_atime_nsec = buf.st_atime_nsec;
-        stat.st_mtime = buf.st_mtime;
-        stat.st_mtime_nsec = buf.st_mtime_nsec;
-        stat.st_ctime = buf.st_ctime;
-        stat.st_ctime_nsec = buf.st_ctime_nsec;
-        stat
-    }
-}
-
-/// A serializable version of `libc::statx`.
+/// A serializable version of `libc::statx_timestamp`.
 #[derive(Serialize, Deserialize, Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(C)]
 #[allow(missing_docs)]
@@ -123,21 +88,17 @@ pub struct StatxTimestamp {
     __statx_timestamp_pad1: [i32; 1],
 }
 
-#[cfg(not(target_env = "musl"))]
-impl From<StatxTimestamp> for libc::statx_timestamp {
-    fn from(buf: StatxTimestamp) -> libc::statx_timestamp {
-        // The layout and size is exactly the same, so this transmute is safe to
-        // do.
-        unsafe { core::mem::transmute(buf) }
-    }
-}
-
+/// Copies every named field. The padding word is zero: libc keeps its own
+/// private and `MaybeUninit`, so it is never read, and `serde(skip)` above
+/// never records it.
 #[cfg(not(target_env = "musl"))]
 impl From<libc::statx_timestamp> for StatxTimestamp {
     fn from(buf: libc::statx_timestamp) -> StatxTimestamp {
-        // The layout and size is exactly the same, so this transmute is safe to
-        // do.
-        unsafe { core::mem::transmute(buf) }
+        StatxTimestamp {
+            tv_sec: buf.tv_sec,
+            tv_nsec: buf.tv_nsec,
+            __statx_timestamp_pad1: [0],
+        }
     }
 }
 
@@ -168,27 +129,74 @@ pub struct StatxBuf {
     pub stx_dev_major: u32,
     pub stx_dev_minor: u32,
     pub stx_mnt_id: u64,
+    // Kernel fields added after this mirror was first written, in their
+    // kernel positions. `serde(skip)` keeps the recorded form exactly as
+    // it was, so no recording changes shape; a value held in memory keeps
+    // them, and a deserialized one reads them as zero.
     #[serde(skip)]
-    __statx_pad2: u64,
+    pub stx_dio_mem_align: u32,
     #[serde(skip)]
-    __statx_pad3: [u64; 12],
+    pub stx_dio_offset_align: u32,
+    #[serde(skip)]
+    pub stx_subvol: u64,
+    #[serde(skip)]
+    pub stx_atomic_write_unit_min: u32,
+    #[serde(skip)]
+    pub stx_atomic_write_unit_max: u32,
+    #[serde(skip)]
+    pub stx_atomic_write_segments_max: u32,
+    #[serde(skip)]
+    pub stx_dio_read_offset_align: u32,
+    #[serde(skip)]
+    pub stx_atomic_write_unit_max_opt: u32,
+    #[serde(skip)]
+    __statx_pad2: [u32; 1],
+    #[serde(skip)]
+    __statx_pad3: [u64; 8],
 }
 
-#[cfg(not(target_env = "musl"))]
-impl From<StatxBuf> for libc::statx {
-    fn from(buf: StatxBuf) -> libc::statx {
-        // The layout and size is exactly the same, so this transmute is safe to
-        // do.
-        unsafe { core::mem::transmute(buf) }
-    }
-}
-
+/// Copies every field libc publishes, by name, including the direct-I/O
+/// alignment, subvolume and atomic-write fields after `stx_mnt_id`. Those
+/// answers travel with bits in `stx_mask` (`STATX_DIOALIGN` and onward), so
+/// dropping them while keeping the mask would report values the mirror no
+/// longer holds. Only true padding comes out zero: libc keeps its own
+/// padding private and `MaybeUninit`, so it is never read here.
 #[cfg(not(target_env = "musl"))]
 impl From<libc::statx> for StatxBuf {
     fn from(buf: libc::statx) -> StatxBuf {
-        // The layout and size is exactly the same, so this transmute is safe to
-        // do.
-        unsafe { core::mem::transmute(buf) }
+        StatxBuf {
+            stx_mask: buf.stx_mask,
+            stx_blksize: buf.stx_blksize,
+            stx_attributes: buf.stx_attributes,
+            stx_nlink: buf.stx_nlink,
+            stx_uid: buf.stx_uid,
+            stx_gid: buf.stx_gid,
+            stx_mode: buf.stx_mode,
+            __statx_pad1: [0],
+            stx_ino: buf.stx_ino,
+            stx_size: buf.stx_size,
+            stx_blocks: buf.stx_blocks,
+            stx_attributes_mask: buf.stx_attributes_mask,
+            stx_atime: buf.stx_atime.into(),
+            stx_btime: buf.stx_btime.into(),
+            stx_ctime: buf.stx_ctime.into(),
+            stx_mtime: buf.stx_mtime.into(),
+            stx_rdev_major: buf.stx_rdev_major,
+            stx_rdev_minor: buf.stx_rdev_minor,
+            stx_dev_major: buf.stx_dev_major,
+            stx_dev_minor: buf.stx_dev_minor,
+            stx_mnt_id: buf.stx_mnt_id,
+            stx_dio_mem_align: buf.stx_dio_mem_align,
+            stx_dio_offset_align: buf.stx_dio_offset_align,
+            stx_subvol: buf.stx_subvol,
+            stx_atomic_write_unit_min: buf.stx_atomic_write_unit_min,
+            stx_atomic_write_unit_max: buf.stx_atomic_write_unit_max,
+            stx_atomic_write_segments_max: buf.stx_atomic_write_segments_max,
+            stx_dio_read_offset_align: buf.stx_dio_read_offset_align,
+            stx_atomic_write_unit_max_opt: buf.stx_atomic_write_unit_max_opt,
+            __statx_pad2: [0],
+            __statx_pad3: [0; 8],
+        }
     }
 }
 
@@ -280,6 +288,97 @@ mod tests {
         assert_eq!((stat.st_ctime, stat.st_ctime_nsec), (15, 16));
     }
 
+    /// Every field libc publishes survives the conversion from libc's
+    /// `statx` (and its four `statx_timestamp`s), and true padding comes
+    /// out zero. Each field gets a distinct value, so a swapped or dropped
+    /// one fails, and `stx_mask` carries the bits for the fields after
+    /// `stx_mnt_id`, as the kernel sets them together. libc's value is made
+    /// by the conversion the other way, from a mirror whose pad fields are
+    /// NOT zero, so libc's padding holds non-zero bytes. A conversion that
+    /// carried those bytes into the mirror's pads, as the earlier transmute
+    /// did, fails the last assertion just as surely as one that drops a
+    /// published field.
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn a_libc_statx_converts_field_for_field() {
+        let timestamp = |tv_sec, tv_nsec, pad| StatxTimestamp {
+            tv_sec,
+            tv_nsec,
+            __statx_timestamp_pad1: [pad],
+        };
+        let statx = |pad1, pad2, pad3, timestamp_pad| StatxBuf {
+            // STATX_DIOALIGN | STATX_SUBVOL | STATX_WRITE_ATOMIC |
+            // STATX_DIO_READ_ALIGN, the bits for the fields below.
+            stx_mask: 8192 | 32768 | 65536 | 131072,
+            stx_blksize: 2,
+            stx_attributes: 3,
+            stx_nlink: 4,
+            stx_uid: 5,
+            stx_gid: 6,
+            stx_mode: 7,
+            __statx_pad1: [pad1],
+            stx_ino: 8,
+            stx_size: 9,
+            stx_blocks: 10,
+            stx_attributes_mask: 11,
+            stx_atime: timestamp(12, 13, timestamp_pad),
+            stx_btime: timestamp(14, 15, timestamp_pad),
+            stx_ctime: timestamp(16, 17, timestamp_pad),
+            stx_mtime: timestamp(18, 19, timestamp_pad),
+            stx_rdev_major: 20,
+            stx_rdev_minor: 21,
+            stx_dev_major: 22,
+            stx_dev_minor: 23,
+            stx_mnt_id: 24,
+            stx_dio_mem_align: 25,
+            stx_dio_offset_align: 26,
+            stx_subvol: 27,
+            stx_atomic_write_unit_min: 28,
+            stx_atomic_write_unit_max: 29,
+            stx_atomic_write_segments_max: 30,
+            stx_dio_read_offset_align: 31,
+            stx_atomic_write_unit_max_opt: 32,
+            __statx_pad2: pad2,
+            __statx_pad3: pad3,
+        };
+        let padded = statx(0xa5a5, [0x5a5a_5a5a], [0x0123_4567_89ab_cdef; 8], -1);
+        let expected = statx(0, [0], [0; 8], 0);
+        let libc_statx = libc::statx::from(padded);
+        assert_eq!(
+            (
+                libc_statx.stx_mode,
+                libc_statx.stx_mnt_id,
+                libc_statx.stx_mtime.tv_nsec
+            ),
+            (7, 24, 19),
+            "libc's value should hold the mirror's fields"
+        );
+        assert_eq!(
+            (
+                libc_statx.stx_dio_mem_align,
+                libc_statx.stx_dio_offset_align,
+                libc_statx.stx_subvol,
+                libc_statx.stx_atomic_write_unit_max_opt
+            ),
+            (25, 26, 27, 32),
+            "libc's value should hold the fields after stx_mnt_id too"
+        );
+        let converted = StatxBuf::from(libc_statx);
+        assert_eq!(converted, expected);
+        // Back the other way, the alignment answers are still there under
+        // the mask that promised them.
+        let back = libc::statx::from(converted);
+        assert_eq!(
+            (
+                back.stx_mask & 8192,
+                back.stx_dio_mem_align,
+                back.stx_dio_offset_align,
+                back.stx_dio_read_offset_align
+            ),
+            (8192, 25, 26, 31)
+        );
+    }
+
     #[test]
     fn alignment() {
         assert_eq!(align_of::<StatBuf>(), align_of::<libc::stat>());
@@ -293,9 +392,11 @@ mod tests {
     }
 }
 
-// The adapter deliberately preserves the entire 256-byte image, including newer
-// kernel fields carried in its private reserved tail. Never rebuild this
-// image field by field and silently discard those bytes.
+// The KernelStatx adapter (the two `From` impls between `StatxBuf` and
+// `linux_abi::KernelStatx`, now in the crate's `unsafe` module) deliberately
+// preserves the entire 256-byte image, including newer kernel fields carried in
+// its private reserved tail. Never rebuild this image field by field and
+// silently discard those bytes.
 const _: () = {
     assert!(
         core::mem::size_of::<StatxBuf>() == core::mem::size_of::<crate::linux_abi::KernelStatx>()
@@ -408,31 +509,52 @@ const _: () = {
             == core::mem::offset_of!(crate::linux_abi::KernelStatx, __spare0)
     );
     assert!(
-        core::mem::offset_of!(StatxBuf, __statx_pad2)
+        core::mem::offset_of!(StatxBuf, stx_dio_mem_align)
             == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_dio_mem_align)
     );
     assert!(
-        core::mem::offset_of!(StatxBuf, __statx_pad3)
+        core::mem::offset_of!(StatxBuf, stx_dio_offset_align)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_dio_offset_align)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, stx_subvol)
             == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_subvol)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, stx_atomic_write_unit_min)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_atomic_write_unit_min)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, stx_atomic_write_unit_max)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_atomic_write_unit_max)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, stx_atomic_write_segments_max)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_atomic_write_segments_max)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, stx_dio_read_offset_align)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_dio_read_offset_align)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, stx_atomic_write_unit_max_opt)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, stx_atomic_write_unit_max_opt)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, __statx_pad2)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, __spare2)
+    );
+    assert!(
+        core::mem::offset_of!(StatxBuf, __statx_pad3)
+            == core::mem::offset_of!(crate::linux_abi::KernelStatx, __spare3)
     );
 };
 
-impl From<StatxBuf> for crate::linux_abi::KernelStatx {
-    fn from(value: StatxBuf) -> Self {
-        // SAFETY: integer-only representations; size, alignment and all named
-        // field offsets are checked above. The reserved tail is copied intact.
-        unsafe { core::mem::transmute(value) }
-    }
-}
-
-impl From<crate::linux_abi::KernelStatx> for StatxBuf {
-    fn from(value: crate::linux_abi::KernelStatx) -> Self {
-        // SAFETY: the same integer-only layout checks apply in reverse.
-        unsafe { core::mem::transmute(value) }
-    }
-}
-
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "the test reinterprets 256-byte images as the kernel's statx with transmute, to check that the adapter keeps every byte"
+)]
 mod kernel_abi_tests {
     use super::*;
 

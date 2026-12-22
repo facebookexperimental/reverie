@@ -70,7 +70,11 @@ fn host_resources_is_child(test: &str) -> bool {
 
 /// Runs `executor::tests::<test>` in a child process of this test binary and
 /// asserts that it passed. A child, because the test lowers a limit of its
-/// own process, which must bind no other test.
+/// own process, which must bind no other test, or because it forks an
+/// `execve` oracle: in the parallel parent another test's forked child could
+/// retain this test's pipe write end or a writable handle to its fixture
+/// (ETXTBSY in place of ENOEXEC), while an exact child runs one test and
+/// inherits neither.
 fn host_resources_run_isolated(test: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg(format!("executor::tests::{test}"))
@@ -89,7 +93,7 @@ fn host_resources_run_isolated(test: &str) {
 }
 
 /// The `ASAN_OPTIONS` of every isolated child [`host_resources_run_isolated`]
-/// starts (all nine of its callers' children): the inherited options, then
+/// starts (every caller's child): the inherited options, then
 /// `allocator_may_return_null=1`. It matters only to the children that lower
 /// their own `RLIMIT_AS`. It cannot change any child's outcome, because the
 /// flag acts only when an allocation fails and every caller's assertions
@@ -174,6 +178,131 @@ fn host_resources_exec_request(memory: &mut GuestMemory, path: &[u8]) -> Syscall
             0,
         ],
     )
+}
+
+/// The errno Linux itself gives an `execve` of `path`, with the path as the
+/// only argument and an empty environment. A child makes the call, because a
+/// successful exec must not replace the test binary, and reports the errno
+/// over a close-on-exec pipe.
+///
+/// `std::process::Command` cannot answer this. It reaches the program
+/// through `execvp` (`posix_spawnp`), and glibc's `execvp` answers ENOEXEC by
+/// running `/bin/sh` on the file instead of returning it: a refused ELF comes
+/// back as the shell's exit 126 ("cannot execute binary file"), and a refused
+/// script, whose `#!` line the shell reads as a comment, as exit 0. Only
+/// ENOEXEC is swallowed that way, which is why the ELOOP and EACCES oracles
+/// beside these tests still see the kernel's own error.
+///
+/// Callers run in an isolated child, and this checks that they do: there no
+/// parallel test can fork a child that retains the pipe's write end, delaying
+/// EOF, or a writable handle to a fixture being written, turning ENOEXEC
+/// into ETXTBSY. The fixtures are finite either way (a `ud2` entry, an
+/// interpreter that exits 0, printf), so the parent never signals the child
+/// by number. It reads to EOF, reaps the child with `waitpid`, and accepts
+/// only the exact four-byte errno payload from a reporter that exited 0; a
+/// successful exec, which closes the pipe without a payload, fails by name.
+fn host_resources_linux_execve_errno(path: &std::path::Path) -> i32 {
+    assert!(
+        std::env::var_os(HOST_RESOURCES_CHILD_ENV).is_some(),
+        "the execve oracle runs only in an isolated child (host_resources_run_isolated)"
+    );
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let argv = [c_path.as_ptr(), std::ptr::null()];
+    let envp = [std::ptr::null()];
+    let mut pipe = [-1_i32; 2];
+    // SAFETY: pipe has room for both new descriptors.
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "pipe2 for the execve oracle: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: the child makes only system calls on state built above, then
+    // leaves through _exit; it never returns, allocates, or unwinds.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: no child exists, and both descriptors are this call's.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        panic!("fork for the execve oracle: {error}");
+    }
+    if child == 0 {
+        // SAFETY: both descriptors are this call's, the path is
+        // NUL-terminated, and argv and envp end in a null pointer.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::execve(c_path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            // execve returned, so errno is Linux's refusal.
+            let bytes = (*libc::__errno_location()).to_ne_bytes();
+            let mut written = 0_usize;
+            while written < bytes.len() {
+                let count = libc::write(
+                    pipe[1],
+                    bytes[written..].as_ptr().cast(),
+                    bytes.len() - written,
+                );
+                if count > 0 {
+                    written += count as usize;
+                } else if count == 0 || *libc::__errno_location() != libc::EINTR {
+                    break;
+                }
+            }
+            libc::_exit(if written == bytes.len() { 0 } else { 77 })
+        }
+    }
+    // SAFETY: pipe[1] is owned by this call, and closing it leaves the child
+    // as the only writer.
+    unsafe { libc::close(pipe[1]) };
+    // Read to EOF, keeping the first four bytes and counting every byte, so
+    // a payload longer than the errno cannot pass as exact.
+    let mut raw = [0_u8; 4];
+    let mut read = 0_usize;
+    loop {
+        let mut chunk = [0_u8; 16];
+        // SAFETY: chunk has room for everything read can return here.
+        let count = unsafe { libc::read(pipe[0], chunk.as_mut_ptr().cast(), chunk.len()) };
+        if count > 0 {
+            let count = count as usize;
+            if read < raw.len() {
+                let kept = count.min(raw.len() - read);
+                raw[read..read + kept].copy_from_slice(&chunk[..kept]);
+            }
+            read += count;
+        } else if count == 0 {
+            break;
+        } else {
+            let error = std::io::Error::last_os_error();
+            assert!(
+                error.raw_os_error() == Some(libc::EINTR),
+                "read from the execve oracle: {error}"
+            );
+        }
+    }
+    // SAFETY: pipe[0] is owned by this call.
+    unsafe { libc::close(pipe[0]) };
+    let mut status = 0_i32;
+    loop {
+        // SAFETY: status is writable and child is our child.
+        let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+        if waited == child {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        assert!(
+            error.raw_os_error() == Some(libc::EINTR),
+            "waitpid for the execve oracle: {error}"
+        );
+    }
+    assert!(
+        read == 4 && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "Linux did not refuse an execve of {path:?}: the oracle child reported \
+         {read} payload bytes instead of the exact 4, and waitpid ended it with \
+         status {status:#x}"
+    );
+    i32::from_ne_bytes(raw)
 }
 
 /// Writes `image` to `path`, executable by its owner.
@@ -445,10 +574,11 @@ fn an_exec_whose_pt_interp_linux_refuses_is_enoexec_before_its_path_is_copied() 
         &crate::elf::minimal_test_elf_with_interpreter(&[0x0f, 0x0b], &interpreter),
     );
     drop(interpreter);
-    let native = std::process::Command::new(&path)
-        .output()
-        .expect_err("Linux refuses the exec");
-    assert_eq!(native.raw_os_error(), Some(libc::ENOEXEC), "{native}");
+    assert_eq!(
+        host_resources_linux_execve_errno(&path),
+        libc::ENOEXEC,
+        "natively"
+    );
     let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
     let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
     let mut leader = ElfExecutor::new(test_state(&root.0), false);

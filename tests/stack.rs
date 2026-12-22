@@ -80,8 +80,11 @@ impl Tool for LocalState {
 
                 let unamebuf: Addr<libc::utsname> =
                     Addr::from_raw(syscall.into_parts().1.arg0).unwrap();
-                let uname1 = memory.read_value(unamebuf)?;
-                let uname2 = memory.read_value(uname_on_stack)?;
+                // `utsname` is six `[c_char; 65]` arrays, 390 bytes with no
+                // padding, so comparing its bytes compares every field.
+                const UTSNAME_SIZE: usize = std::mem::size_of::<libc::utsname>();
+                let uname1: [u8; UTSNAME_SIZE] = memory.read_value(unamebuf.cast())?;
+                let uname2: [u8; UTSNAME_SIZE] = memory.read_value(uname_on_stack.cast())?;
 
                 if uname1 != uname2 {
                     guest.tail_inject(exit_failure).await

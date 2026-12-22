@@ -2161,6 +2161,13 @@ pub(crate) mod tests {
     /// guest owns, or carrying no control data, is sent as Linux sends it.
     #[test]
     fn scm_rights_never_sends_a_runtime_descriptor() {
+        crate::run_isolated(
+            crate::isolated_name!(scm_rights_never_sends_a_runtime_descriptor),
+            scm_rights_never_sends_a_runtime_descriptor_isolated,
+        );
+    }
+
+    fn scm_rights_never_sends_a_runtime_descriptor_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let file = pipe_file();
@@ -2207,6 +2214,13 @@ pub(crate) mod tests {
     /// an I/O completion) changes nothing that is sent.
     #[test]
     fn the_kernel_reads_the_checked_copy_not_guest_memory() {
+        crate::run_isolated(
+            crate::isolated_name!(the_kernel_reads_the_checked_copy_not_guest_memory),
+            the_kernel_reads_the_checked_copy_not_guest_memory_isolated,
+        );
+    }
+
+    fn the_kernel_reads_the_checked_copy_not_guest_memory_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let file = pipe_file();
@@ -2251,6 +2265,13 @@ pub(crate) mod tests {
     /// nothing, as Linux fails a message naming a closed number.
     #[test]
     fn sendmmsg_sends_only_the_messages_before_a_reserved_descriptor() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_sends_only_the_messages_before_a_reserved_descriptor),
+            sendmmsg_sends_only_the_messages_before_a_reserved_descriptor_isolated,
+        );
+    }
+
+    fn sendmmsg_sends_only_the_messages_before_a_reserved_descriptor_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let file = pipe_file();
@@ -2308,6 +2329,13 @@ pub(crate) mod tests {
     /// peer receives all three in order, the descriptor with the second.
     #[test]
     fn sendmmsg_sends_the_whole_blocking_vector() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_sends_the_whole_blocking_vector),
+            sendmmsg_sends_the_whole_blocking_vector_isolated,
+        );
+    }
+
+    fn sendmmsg_sends_the_whole_blocking_vector_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let file = pipe_file();
@@ -2358,6 +2386,13 @@ pub(crate) mod tests {
     /// the descriptor in them, straight to the kernel.)
     #[test]
     fn sendmmsg_over_uio_maxiov_is_clamped_and_checked() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_over_uio_maxiov_is_clamped_and_checked),
+            sendmmsg_over_uio_maxiov_is_clamped_and_checked_isolated,
+        );
+    }
+
+    fn sendmmsg_over_uio_maxiov_is_clamped_and_checked_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let pair = unix_pair();
@@ -2396,6 +2431,13 @@ pub(crate) mod tests {
     /// part sent, and nothing of the second message is delivered.
     #[test]
     fn sendmmsg_stops_after_a_partly_sent_message() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_stops_after_a_partly_sent_message),
+            sendmmsg_stops_after_a_partly_sent_message_isolated,
+        );
+    }
+
+    fn sendmmsg_stops_after_a_partly_sent_message_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let mut pair = [0 as libc::c_int; 2];
@@ -2497,6 +2539,13 @@ pub(crate) mod tests {
     /// snapshot taken once at entry cannot contain it.
     #[test]
     fn sendmmsg_rereads_the_reserved_descriptors_before_each_dispatch() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_rereads_the_reserved_descriptors_before_each_dispatch),
+            sendmmsg_rereads_the_reserved_descriptors_before_each_dispatch_isolated,
+        );
+    }
+
+    fn sendmmsg_rereads_the_reserved_descriptors_before_each_dispatch_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let pair = unix_pair();
@@ -2552,6 +2601,13 @@ pub(crate) mod tests {
     /// the fault as a first message, where it answers EFAULT.
     #[test]
     fn sendmmsg_a_later_control_copy_fault_returns_the_count() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_a_later_control_copy_fault_returns_the_count),
+            sendmmsg_a_later_control_copy_fault_returns_the_count_isolated,
+        );
+    }
+
+    fn sendmmsg_a_later_control_copy_fault_returns_the_count_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let pair = unix_pair();
@@ -2604,6 +2660,13 @@ pub(crate) mod tests {
     /// msg_len left as it was.
     #[test]
     fn sendmmsg_a_later_msg_len_store_failure_returns_the_stored_count() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_a_later_msg_len_store_failure_returns_the_stored_count),
+            sendmmsg_a_later_msg_len_store_failure_returns_the_stored_count_isolated,
+        );
+    }
+
+    fn sendmmsg_a_later_msg_len_store_failure_returns_the_stored_count_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let pair = unix_pair();
@@ -2694,6 +2757,14 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn write_only_control_data_is_checked_as_linux_reads_it() {
+        crate::run_isolated(
+            crate::isolated_name!(write_only_control_data_is_checked_as_linux_reads_it),
+            write_only_control_data_is_checked_as_linux_reads_it_isolated,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn write_only_control_data_is_checked_as_linux_reads_it_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let pair = unix_pair();
@@ -2808,6 +2879,13 @@ pub(crate) mod tests {
     /// reserved second half, which the kernel does not write.
     #[test]
     fn perf_buffer_control_data_is_checked_as_linux_reads_it() {
+        crate::run_isolated(
+            crate::isolated_name!(perf_buffer_control_data_is_checked_as_linux_reads_it),
+            perf_buffer_control_data_is_checked_as_linux_reads_it_isolated,
+        );
+    }
+
+    fn perf_buffer_control_data_is_checked_as_linux_reads_it_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let pair = unix_pair();
@@ -2855,6 +2933,13 @@ pub(crate) mod tests {
     /// sent. A filter cannot be removed, so each runs in a child of its own.
     #[test]
     fn a_faked_copy_never_sends_a_reserved_descriptor() {
+        crate::run_isolated(
+            crate::isolated_name!(a_faked_copy_never_sends_a_reserved_descriptor),
+            a_faked_copy_never_sends_a_reserved_descriptor_isolated,
+        );
+    }
+
+    fn a_faked_copy_never_sends_a_reserved_descriptor_isolated() {
         for (data, expected) in [
             (0_u32, -i64::from(libc::EFAULT)),
             (libc::EPERM as u32, -i64::from(libc::EPERM)),
@@ -2934,6 +3019,13 @@ pub(crate) mod tests {
     /// unreadable_guest_memory_is_left_to_linux, which let the call run.)
     #[test]
     fn unreadable_guest_memory_is_refused() {
+        crate::run_isolated(
+            crate::isolated_name!(unreadable_guest_memory_is_refused),
+            unreadable_guest_memory_is_refused_isolated,
+        );
+    }
+
+    fn unreadable_guest_memory_is_refused_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let file = pipe_file();
@@ -3012,6 +3104,13 @@ pub(crate) mod tests {
     /// limit, and is not sent.
     #[test]
     fn a_runtime_descriptor_gets_linux_s_answer_for_a_closed_number() {
+        crate::run_isolated(
+            crate::isolated_name!(a_runtime_descriptor_gets_linux_s_answer_for_a_closed_number),
+            a_runtime_descriptor_gets_linux_s_answer_for_a_closed_number_isolated,
+        );
+    }
+
+    fn a_runtime_descriptor_gets_linux_s_answer_for_a_closed_number_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = runtime_counter();
             let file = pipe_file();
@@ -3115,6 +3214,13 @@ pub(crate) mod tests {
     /// and delivers for the same vector on a second socket pair.
     #[test]
     fn sendmmsg_stops_where_linux_cannot_write_msg_len() {
+        crate::run_isolated(
+            crate::isolated_name!(sendmmsg_stops_where_linux_cannot_write_msg_len),
+            sendmmsg_stops_where_linux_cannot_write_msg_len_isolated,
+        );
+    }
+
+    fn sendmmsg_stops_where_linux_cannot_write_msg_len_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let mut first = *b"a";
@@ -3205,6 +3311,15 @@ pub(crate) mod tests {
     /// second socket pair.
     #[test]
     fn sendmmsg_stops_where_a_msg_len_becomes_unwritable_after_the_check() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                sendmmsg_stops_where_a_msg_len_becomes_unwritable_after_the_check
+            ),
+            sendmmsg_stops_where_a_msg_len_becomes_unwritable_after_the_check_isolated,
+        );
+    }
+
+    fn sendmmsg_stops_where_a_msg_len_becomes_unwritable_after_the_check_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let mut first = *b"a";
@@ -3343,6 +3458,14 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_copy_has_the_guest_s_protection_key_rights() {
+        crate::run_isolated(
+            crate::isolated_name!(the_copy_has_the_guest_s_protection_key_rights),
+            the_copy_has_the_guest_s_protection_key_rights_isolated,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn the_copy_has_the_guest_s_protection_key_rights_isolated() {
         in_child_with_soft_nofile(2048, || {
             let Some((page, key)) = keyed_page() else {
                 return;
@@ -3426,6 +3549,14 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_guest_s_key_rights_apply_where_the_runtime_s_deny_the_key() {
+        crate::run_isolated(
+            crate::isolated_name!(the_guest_s_key_rights_apply_where_the_runtime_s_deny_the_key),
+            the_guest_s_key_rights_apply_where_the_runtime_s_deny_the_key_isolated,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn the_guest_s_key_rights_apply_where_the_runtime_s_deny_the_key_isolated() {
         in_child_with_soft_nofile(2048, || {
             let Some((page, key)) = keyed_page() else {
                 return;
@@ -3505,6 +3636,13 @@ pub(crate) mod tests {
     /// words equal Linux's, 1 and 2.
     #[test]
     fn a_sendmmsg_sends_both_messages_in_one_call_as_linux_does() {
+        crate::run_isolated(
+            crate::isolated_name!(a_sendmmsg_sends_both_messages_in_one_call_as_linux_does),
+            a_sendmmsg_sends_both_messages_in_one_call_as_linux_does_isolated,
+        );
+    }
+
+    fn a_sendmmsg_sends_both_messages_in_one_call_as_linux_does_isolated() {
         in_child_with_soft_nofile(2048, || {
             let _counter = runtime_counter();
             let file = pipe_file();
@@ -3830,6 +3968,15 @@ pub(crate) mod tests {
     /// parent's stays open and recorded.
     #[test]
     fn recorded_descriptors_are_protected_and_a_fork_child_closes_its_copy() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                recorded_descriptors_are_protected_and_a_fork_child_closes_its_copy
+            ),
+            recorded_descriptors_are_protected_and_a_fork_child_closes_its_copy_isolated,
+        );
+    }
+
+    fn recorded_descriptors_are_protected_and_a_fork_child_closes_its_copy_isolated() {
         in_child_with_soft_nofile(2048, || {
             let counter = place_runtime_fd(open_eventfd()).unwrap();
             assert!(counter >= RUNTIME_FD_MIN, "placed at {counter}");
@@ -3895,6 +4042,13 @@ pub(crate) mod tests {
     /// copy first, and the guest's call goes ahead on the free number.
     #[test]
     fn a_guest_dup2_onto_a_recorded_number_goes_ahead() {
+        crate::run_isolated(
+            crate::isolated_name!(a_guest_dup2_onto_a_recorded_number_goes_ahead),
+            a_guest_dup2_onto_a_recorded_number_goes_ahead_isolated,
+        );
+    }
+
+    fn a_guest_dup2_onto_a_recorded_number_goes_ahead_isolated() {
         for dup_number in dup_numbers() {
             in_child_with_soft_nofile(2048, move || {
                 let recorded = place_runtime_fd(open_eventfd()).unwrap();
@@ -3926,6 +4080,13 @@ pub(crate) mod tests {
     /// above every runtime number is left alone.
     #[test]
     fn a_guest_f_dupfd_gets_the_number_the_runtime_held() {
+        crate::run_isolated(
+            crate::isolated_name!(a_guest_f_dupfd_gets_the_number_the_runtime_held),
+            a_guest_f_dupfd_gets_the_number_the_runtime_held_isolated,
+        );
+    }
+
+    fn a_guest_f_dupfd_gets_the_number_the_runtime_held_isolated() {
         in_child_with_soft_nofile(2048, || {
             let recorded = place_runtime_fd(open_eventfd()).unwrap();
             record_runtime_fd(recorded).unwrap();
@@ -3958,6 +4119,15 @@ pub(crate) mod tests {
     /// of the guest's first numbers; lower blocks follow, down to 3.
     #[test]
     fn a_descriptor_goes_just_below_a_limit_that_excludes_the_runtime_range() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                a_descriptor_goes_just_below_a_limit_that_excludes_the_runtime_range
+            ),
+            a_descriptor_goes_just_below_a_limit_that_excludes_the_runtime_range_isolated,
+        );
+    }
+
+    fn a_descriptor_goes_just_below_a_limit_that_excludes_the_runtime_range_isolated() {
         in_child_with_soft_nofile(1024, || {
             let minimums = runtime_fd_minimums().collect::<Vec<_>>();
             assert_eq!(
@@ -3990,6 +4160,15 @@ pub(crate) mod tests {
     /// limit only once none is.
     #[test]
     fn the_fallback_band_takes_a_descriptor_only_when_none_is_free_above_1025() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                the_fallback_band_takes_a_descriptor_only_when_none_is_free_above_1025
+            ),
+            the_fallback_band_takes_a_descriptor_only_when_none_is_free_above_1025_isolated,
+        );
+    }
+
+    fn the_fallback_band_takes_a_descriptor_only_when_none_is_free_above_1025_isolated() {
         in_child_with_soft_nofile(1030, || {
             let first = place_runtime_fd(open_eventfd()).unwrap();
             assert!((RUNTIME_FD_MIN..1030).contains(&first), "placed at {first}");
@@ -4007,6 +4186,13 @@ pub(crate) mod tests {
     /// lower block with a free number rather than stay where it is.
     #[test]
     fn a_full_band_sends_a_descriptor_to_the_next_block_down() {
+        crate::run_isolated(
+            crate::isolated_name!(a_full_band_sends_a_descriptor_to_the_next_block_down),
+            a_full_band_sends_a_descriptor_to_the_next_block_down_isolated,
+        );
+    }
+
+    fn a_full_band_sends_a_descriptor_to_the_next_block_down_isolated() {
         in_child_with_soft_nofile(1024, || {
             let spare = open_eventfd();
             fill_from(spare, 1024 - RUNTIME_FD_RESERVE);
@@ -4022,6 +4208,13 @@ pub(crate) mod tests {
     /// it has (the `EMFILE` fallback) and stays open.
     #[test]
     fn a_descriptor_keeps_its_number_when_the_table_is_full() {
+        crate::run_isolated(
+            crate::isolated_name!(a_descriptor_keeps_its_number_when_the_table_is_full),
+            a_descriptor_keeps_its_number_when_the_table_is_full_isolated,
+        );
+    }
+
+    fn a_descriptor_keeps_its_number_when_the_table_is_full_isolated() {
         in_child_with_soft_nofile(1024, || {
             let fd = open_eventfd();
             fill_from(fd, 0);
@@ -4034,6 +4227,13 @@ pub(crate) mod tests {
     /// is closed, and the old one was closed by the move.
     #[test]
     fn a_failed_record_closes_the_moved_number() {
+        crate::run_isolated(
+            crate::isolated_name!(a_failed_record_closes_the_moved_number),
+            a_failed_record_closes_the_moved_number_isolated,
+        );
+    }
+
+    fn a_failed_record_closes_the_moved_number_isolated() {
         in_child_with_soft_nofile(2048, || {
             let fd = open_eventfd();
             let mut seen = -1;
@@ -4053,6 +4253,13 @@ pub(crate) mod tests {
     /// full) closes that number.
     #[test]
     fn a_failed_record_closes_a_descriptor_that_kept_its_number() {
+        crate::run_isolated(
+            crate::isolated_name!(a_failed_record_closes_a_descriptor_that_kept_its_number),
+            a_failed_record_closes_a_descriptor_that_kept_its_number_isolated,
+        );
+    }
+
+    fn a_failed_record_closes_a_descriptor_that_kept_its_number_isolated() {
         in_child_with_soft_nofile(1024, || {
             let fd = open_eventfd();
             fill_from(fd, 0);
@@ -4071,6 +4278,13 @@ pub(crate) mod tests {
     /// descriptor it was given.
     #[test]
     fn a_placement_that_cannot_block_signals_closes_the_descriptor() {
+        crate::run_isolated(
+            crate::isolated_name!(a_placement_that_cannot_block_signals_closes_the_descriptor),
+            a_placement_that_cannot_block_signals_closes_the_descriptor_isolated,
+        );
+    }
+
+    fn a_placement_that_cannot_block_signals_closes_the_descriptor_isolated() {
         in_child(|| {
             let fd = open_eventfd();
             install_filter(
@@ -4384,11 +4598,25 @@ pub(crate) mod tests {
 
     #[test]
     fn a_faked_cleanup_close_is_attempted_once_and_records_nothing() {
+        crate::run_isolated(
+            crate::isolated_name!(a_faked_cleanup_close_is_attempted_once_and_records_nothing),
+            a_faked_cleanup_close_is_attempted_once_and_records_nothing_isolated,
+        );
+    }
+
+    fn a_faked_cleanup_close_is_attempted_once_and_records_nothing_isolated() {
         a_failed_cleanup_close_of_the_unmoved_descriptor(CloseAnswer::Fake);
     }
 
     #[test]
     fn a_refused_cleanup_close_is_attempted_once_and_records_nothing() {
+        crate::run_isolated(
+            crate::isolated_name!(a_refused_cleanup_close_is_attempted_once_and_records_nothing),
+            a_refused_cleanup_close_is_attempted_once_and_records_nothing_isolated,
+        );
+    }
+
+    fn a_refused_cleanup_close_is_attempted_once_and_records_nothing_isolated() {
         a_failed_cleanup_close_of_the_unmoved_descriptor(CloseAnswer::Refuse);
     }
 
@@ -4397,6 +4625,13 @@ pub(crate) mod tests {
     /// leaving it behind.
     #[test]
     fn a_failing_close_supervisor_kills_and_reaps_its_child() {
+        crate::run_isolated(
+            crate::isolated_name!(a_failing_close_supervisor_kills_and_reaps_its_child),
+            a_failing_close_supervisor_kills_and_reaps_its_child_isolated,
+        );
+    }
+
+    fn a_failing_close_supervisor_kills_and_reaps_its_child_isolated() {
         in_child(|| {
             let fd = open_eventfd();
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4450,11 +4685,20 @@ pub(crate) mod tests {
 
     #[test]
     fn a_faked_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing() {
+        crate::run_isolated(crate::isolated_name!(a_faked_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing), a_faked_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing_isolated);
+    }
+
+    fn a_faked_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing_isolated() {
         a_failed_cleanup_close_of_the_moved_number(CloseAnswer::Fake);
     }
 
     #[test]
     fn a_refused_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing() {
+        crate::run_isolated(crate::isolated_name!(a_refused_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing), a_refused_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing_isolated);
+    }
+
+    fn a_refused_cleanup_close_of_the_moved_number_is_attempted_once_and_records_nothing_isolated()
+    {
         a_failed_cleanup_close_of_the_moved_number(CloseAnswer::Refuse);
     }
 
@@ -4462,6 +4706,13 @@ pub(crate) mod tests {
     /// and nothing lower follows.
     #[test]
     fn the_fallback_band_never_reaches_the_standard_descriptors() {
+        crate::run_isolated(
+            crate::isolated_name!(the_fallback_band_never_reaches_the_standard_descriptors),
+            the_fallback_band_never_reaches_the_standard_descriptors_isolated,
+        );
+    }
+
+    fn the_fallback_band_never_reaches_the_standard_descriptors_isolated() {
         in_child_with_soft_nofile(8, || {
             assert_eq!(
                 runtime_fd_minimums().collect::<Vec<_>>(),
@@ -4480,17 +4731,18 @@ pub(crate) mod tests {
     /// A connected socket pair, close-on-exec.
     fn socket_pair() -> [libc::c_int; 2] {
         let mut pair = [0; 2];
-        assert_eq!(
-            unsafe {
-                libc::socketpair(
-                    libc::AF_UNIX,
-                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                    0,
-                    pair.as_mut_ptr(),
-                )
-            },
-            0
-        );
+        let result = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        };
+        // Read straight after the call, so a failure names its errno (EMFILE
+        // when no number is free under the limit).
+        let error = std::io::Error::last_os_error();
+        assert_eq!(result, 0, "socketpair: {error}");
         pair
     }
 
@@ -4517,6 +4769,13 @@ pub(crate) mod tests {
     /// block, staying the same socket throughout.
     #[test]
     fn every_guest_dup2_onto_the_band_under_a_1024_limit_goes_ahead() {
+        crate::run_isolated(
+            crate::isolated_name!(every_guest_dup2_onto_the_band_under_a_1024_limit_goes_ahead),
+            every_guest_dup2_onto_the_band_under_a_1024_limit_goes_ahead_isolated,
+        );
+    }
+
+    fn every_guest_dup2_onto_the_band_under_a_1024_limit_goes_ahead_isolated() {
         for dup_number in dup_numbers() {
             in_child_with_soft_nofile(1024, move || {
                 let pair = socket_pair();
@@ -4551,6 +4810,13 @@ pub(crate) mod tests {
     /// socket, stays the runtime's: protected and reported, never the guest's.
     #[test]
     fn a_refused_guest_dup2_leaves_a_surviving_old_number_protected() {
+        crate::run_isolated(
+            crate::isolated_name!(a_refused_guest_dup2_leaves_a_surviving_old_number_protected),
+            a_refused_guest_dup2_leaves_a_surviving_old_number_protected_isolated,
+        );
+    }
+
+    fn a_refused_guest_dup2_leaves_a_surviving_old_number_protected_isolated() {
         for dup_number in dup_numbers() {
             in_child_with_soft_nofile(2048, move || {
                 let pair = socket_pair();
@@ -4585,6 +4851,13 @@ pub(crate) mod tests {
     /// the runtime's.
     #[test]
     fn a_guest_dup2_onto_a_surviving_old_number_makes_it_the_guests() {
+        crate::run_isolated(
+            crate::isolated_name!(a_guest_dup2_onto_a_surviving_old_number_makes_it_the_guests),
+            a_guest_dup2_onto_a_surviving_old_number_makes_it_the_guests_isolated,
+        );
+    }
+
+    fn a_guest_dup2_onto_a_surviving_old_number_makes_it_the_guests_isolated() {
         for dup_number in dup_numbers() {
             in_child_with_soft_nofile(2048, move || {
                 let recorded = place_runtime_fd(open_eventfd()).unwrap();
@@ -4640,6 +4913,13 @@ pub(crate) mod tests {
     /// (locks_remove_posix).
     #[test]
     fn a_guest_f_dupfd_keeps_the_processs_posix_locks() {
+        crate::run_isolated(
+            crate::isolated_name!(a_guest_f_dupfd_keeps_the_processs_posix_locks),
+            a_guest_f_dupfd_keeps_the_processs_posix_locks_isolated,
+        );
+    }
+
+    fn a_guest_f_dupfd_keeps_the_processs_posix_locks_isolated() {
         in_child_with_soft_nofile(2048, || {
             let recorded = place_runtime_fd(open_eventfd()).unwrap();
             record_runtime_fd(recorded).unwrap();
@@ -4683,6 +4963,13 @@ pub(crate) mod tests {
     /// leaves it working.
     #[test]
     fn a_probe_that_survives_its_close_is_the_runtimes() {
+        crate::run_isolated(
+            crate::isolated_name!(a_probe_that_survives_its_close_is_the_runtimes),
+            a_probe_that_survives_its_close_is_the_runtimes_isolated,
+        );
+    }
+
+    fn a_probe_that_survives_its_close_is_the_runtimes_isolated() {
         in_child_with_soft_nofile(2048, || {
             let recorded = place_runtime_fd(open_eventfd()).unwrap();
             record_runtime_fd(recorded).unwrap();
@@ -4724,6 +5011,15 @@ pub(crate) mod tests {
     /// source's check (`EBADF`). Nothing moves.
     #[test]
     fn a_dup_naming_a_runtime_number_gets_linuxs_answer_for_a_closed_one() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                a_dup_naming_a_runtime_number_gets_linuxs_answer_for_a_closed_one
+            ),
+            a_dup_naming_a_runtime_number_gets_linuxs_answer_for_a_closed_one_isolated,
+        );
+    }
+
+    fn a_dup_naming_a_runtime_number_gets_linuxs_answer_for_a_closed_one_isolated() {
         in_child_with_soft_nofile(2048, || {
             const RUNTIME: u64 = u64::MAX;
             let recorded = place_runtime_fd(open_eventfd()).unwrap();
@@ -4771,12 +5067,42 @@ pub(crate) mod tests {
         });
     }
 
-    /// A guest `F_DUPFD` whose minimum leaves no free number up to the limit
-    /// gets the runtime's number there, as on Linux, when a free number is
-    /// left below the minimum for the runtime's descriptor to move to.
-    #[test]
-    fn a_guest_f_dupfd_with_every_number_above_its_minimum_taken_gets_the_runtimes() {
+    /// Makes a forked child's descriptor state what a fresh process's is: the
+    /// three standard descriptors and nothing else open, and no number under
+    /// the case's limit recorded as the runtime's. [`in_child`] forks the
+    /// multi-threaded test harness, so its child inherits whatever the tests
+    /// running beside it held at the fork, their runtime records included. A
+    /// case that counts free numbers under a low limit needs the table it
+    /// would have alone. Only the child's copies are closed; the parent and
+    /// the tests beside it keep theirs.
+    fn as_a_fresh_process() {
+        TOOL_OUTPUT_FD.store(-1, Ordering::Release);
+        COORDINATOR_FD.store(-1, Ordering::Release);
+        for slot in &COORDINATOR_CONN_FDS {
+            slot.store(-1, Ordering::Release);
+        }
+        for slot in &RECORDED_FDS {
+            slot.store(0, Ordering::Release);
+        }
+        for fd in 0..64 {
+            assert!(
+                !is_runtime_owned_fd(fd),
+                "descriptor {fd} is still recorded"
+            );
+        }
+        let closed =
+            unsafe { raw_syscall6(libc::SYS_close_range, [3, u64::from(u32::MAX), 0, 0, 0, 0]) };
+        assert_eq!(closed, 0, "close_range(3, ~0U, 0) failed: {closed}");
+        for fd in 3..64 {
+            assert!(!is_open(fd), "descriptor {fd} is still open");
+        }
+    }
+
+    /// The case of the test that follows, in a child with a soft
+    /// `RLIMIT_NOFILE` of 64.
+    fn f_dupfd_with_every_number_above_its_minimum_taken() {
         in_child_with_soft_nofile(64, || {
+            as_a_fresh_process();
             let pair = socket_pair();
             let tool = unsafe { reserve_tool_output_fd(pair[0], b"retired") }.unwrap();
             assert!(
@@ -4789,6 +5115,54 @@ pub(crate) mod tests {
             assert_eq!(run_guest_dup(dup), i64::from(tool));
             let moved = tool_output_fd().expect("the Tool output socket is kept");
             assert!(moved < 40, "moved to {moved}");
+        });
+    }
+
+    /// A guest `F_DUPFD` whose minimum leaves no free number up to the limit
+    /// gets the runtime's number there, as on Linux, when a free number is
+    /// left below the minimum for the runtime's descriptor to move to.
+    #[test]
+    fn a_guest_f_dupfd_with_every_number_above_its_minimum_taken_gets_the_runtimes() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                a_guest_f_dupfd_with_every_number_above_its_minimum_taken_gets_the_runtimes
+            ),
+            a_guest_f_dupfd_with_every_number_above_its_minimum_taken_gets_the_runtimes_isolated,
+        );
+    }
+
+    fn a_guest_f_dupfd_with_every_number_above_its_minimum_taken_gets_the_runtimes_isolated() {
+        f_dupfd_with_every_number_above_its_minimum_taken();
+    }
+
+    /// The case above holds whatever the harness left open at the fork. Here
+    /// the forking process holds every number from 3 to 64, which leaves no
+    /// room under the case's limit of 64, and runtime records for three of
+    /// them, one (50) inside the numbers the case fills, as the tests running
+    /// beside it can. The forking process sets its own soft limit (65), so the
+    /// flood does not depend on the runner's.
+    #[test]
+    fn the_f_dupfd_case_holds_whatever_the_harness_left_open() {
+        crate::run_isolated(
+            crate::isolated_name!(the_f_dupfd_case_holds_whatever_the_harness_left_open),
+            the_f_dupfd_case_holds_whatever_the_harness_left_open_isolated,
+        );
+    }
+
+    fn the_f_dupfd_case_holds_whatever_the_harness_left_open_isolated() {
+        in_child_with_soft_nofile(65, || {
+            as_a_fresh_process();
+            loop {
+                let taken = dup_at_least(0, 3);
+                assert!(taken >= 0, "F_DUPFD failed: {taken}");
+                if taken >= 64 {
+                    break;
+                }
+            }
+            register_coordinator_conn_fd(3).unwrap();
+            register_coordinator_conn_fd(50).unwrap();
+            reserve_coordinator_fd(4).unwrap();
+            f_dupfd_with_every_number_above_its_minimum_taken();
         });
     }
 
@@ -4873,6 +5247,13 @@ pub(crate) mod tests {
     /// descriptor is left reachable or unreported.
     #[test]
     fn an_old_number_that_survives_its_close_is_recorded_too() {
+        crate::run_isolated(
+            crate::isolated_name!(an_old_number_that_survives_its_close_is_recorded_too),
+            an_old_number_that_survives_its_close_is_recorded_too_isolated,
+        );
+    }
+
+    fn an_old_number_that_survives_its_close_is_recorded_too_isolated() {
         in_child_with_soft_nofile(2048, || {
             let fd = open_eventfd();
             suppress_close_of(fd);
@@ -4899,6 +5280,15 @@ pub(crate) mod tests {
     /// "closed" could leave a second name unprotected.
     #[test]
     fn a_placement_fails_when_the_kernel_will_not_say_whether_the_old_number_is_open() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                a_placement_fails_when_the_kernel_will_not_say_whether_the_old_number_is_open
+            ),
+            a_placement_fails_when_the_kernel_will_not_say_whether_the_old_number_is_open_isolated,
+        );
+    }
+
+    fn a_placement_fails_when_the_kernel_will_not_say_whether_the_old_number_is_open_isolated() {
         in_child_with_soft_nofile(2048, || {
             let fd = open_eventfd();
             // The number the move takes: the lowest free one from RUNTIME_FD_MIN.
@@ -4931,6 +5321,13 @@ pub(crate) mod tests {
     /// recorded as the runtime's.
     #[test]
     fn a_handler_cannot_run_between_the_close_and_the_check() {
+        crate::run_isolated(
+            crate::isolated_name!(a_handler_cannot_run_between_the_close_and_the_check),
+            a_handler_cannot_run_between_the_close_and_the_check_isolated,
+        );
+    }
+
+    fn a_handler_cannot_run_between_the_close_and_the_check_isolated() {
         use std::sync::atomic::AtomicI32;
         static HANDLER_FD: AtomicI32 = AtomicI32::new(-1);
         extern "C" fn open_from_handler(_: libc::c_int) {
@@ -5127,6 +5524,13 @@ pub(crate) mod tests {
     /// handler of a signal held during the placement cannot run before it.
     #[test]
     fn a_placements_record_runs_before_signals_are_unblocked() {
+        crate::run_isolated(
+            crate::isolated_name!(a_placements_record_runs_before_signals_are_unblocked),
+            a_placements_record_runs_before_signals_are_unblocked_isolated,
+        );
+    }
+
+    fn a_placements_record_runs_before_signals_are_unblocked_isolated() {
         in_child(|| {
             let mut blocked_in_record = 0_u64;
             let placed = place_runtime_fd_and(open_eventfd(), |_| {
@@ -5157,6 +5561,13 @@ pub(crate) mod tests {
     /// caller's signal mask as it found it.
     #[test]
     fn a_placement_restores_the_signal_mask() {
+        crate::run_isolated(
+            crate::isolated_name!(a_placement_restores_the_signal_mask),
+            a_placement_restores_the_signal_mask_isolated,
+        );
+    }
+
+    fn a_placement_restores_the_signal_mask_isolated() {
         in_child(|| {
             let read_mask = || {
                 let mut mask: u64 = 0;
@@ -5194,6 +5605,13 @@ pub(crate) mod tests {
     /// alternate-stack query are not refused and not recorded.
     #[test]
     fn refused_signal_controls_are_recorded_for_the_tool_once() {
+        crate::run_isolated(
+            crate::isolated_name!(refused_signal_controls_are_recorded_for_the_tool_once),
+            refused_signal_controls_are_recorded_for_the_tool_once_isolated,
+        );
+    }
+
+    fn refused_signal_controls_are_recorded_for_the_tool_once_isolated() {
         let _record = lock_signal_record();
         // A struct sigaction whose handler is an address, read from this
         // process's own memory as the runtime reads the guest's.
@@ -5260,6 +5678,13 @@ pub(crate) mod tests {
     /// not admitted and no handler installed.
     #[test]
     fn a_refused_sigalrm_handler_leaves_sigalrm_handlers_off() {
+        crate::run_isolated(
+            crate::isolated_name!(a_refused_sigalrm_handler_leaves_sigalrm_handlers_off),
+            a_refused_sigalrm_handler_leaves_sigalrm_handlers_off_isolated,
+        );
+    }
+
+    fn a_refused_sigalrm_handler_leaves_sigalrm_handlers_off_isolated() {
         let _admission = crate::guest::sigalrm::lock_admission_for_test();
         let _record = lock_signal_record();
         crate::guest::sigalrm::set_admitted(false);
@@ -5290,6 +5715,13 @@ pub(crate) mod tests {
     /// before one take merge into one set.
     #[test]
     fn refused_process_creations_are_recorded_for_the_tool_once() {
+        crate::run_isolated(
+            crate::isolated_name!(refused_process_creations_are_recorded_for_the_tool_once),
+            refused_process_creations_are_recorded_for_the_tool_once_isolated,
+        );
+    }
+
+    fn refused_process_creations_are_recorded_for_the_tool_once_isolated() {
         let _record = lock_refusal_record();
         let _ = take_refused_process_creations();
         let none = RefusedProcessCreations::default();
@@ -5428,6 +5860,14 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_tools_own_signal_controls_are_not_recorded() {
+        crate::run_isolated(
+            crate::isolated_name!(the_tools_own_signal_controls_are_not_recorded),
+            the_tools_own_signal_controls_are_not_recorded_isolated,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn the_tools_own_signal_controls_are_not_recorded_isolated() {
         let _record = lock_signal_record();
         let handler: [u64; 4] = [0x4000, 0, 0, 0];
         let stack = [0u64; 3];

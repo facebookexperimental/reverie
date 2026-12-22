@@ -98,10 +98,8 @@ impl LauncherCredentials {
         Ok(Self {
             capabilities: read_capability_sets()?,
             root: RootIds {
-                // SAFETY: geteuid and getuid cannot fail.
-                effective: unsafe { libc::geteuid() } == 0,
-                // SAFETY: as above.
-                real: unsafe { libc::getuid() } == 0,
+                effective: nix::unistd::Uid::effective().is_root(),
+                real: nix::unistd::Uid::current().is_root(),
             },
             umask: read_umask()?,
             personality: read_personality()?,
@@ -159,30 +157,169 @@ pub fn capability_mask() -> u64 {
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
+/// The version-3 capget(2) and capset(2) header.
+#[repr(C)]
+struct CapabilityHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+/// One element of the version-3 data array: 32 bits of each set.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapabilityData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// One thread's effective, permitted and inheritable capability sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadCapabilities {
+    effective: u64,
+    permitted: u64,
+    inheritable: u64,
+}
+
+impl ThreadCapabilities {
+    /// The calling thread's own sets: capget(2) with pid 0.
+    fn current() -> std::io::Result<Self> {
+        let mut header = CapabilityHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapabilityData::default(); 2];
+        // SAFETY: header and data are the version-3 capget ABI's header and
+        // two-element data array, writable for the call.
+        if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let join = |low: u32, high: u32| u64::from(low) | (u64::from(high) << 32);
+        Ok(Self {
+            effective: join(data[0].effective, data[1].effective),
+            permitted: join(data[0].permitted, data[1].permitted),
+            inheritable: join(data[0].inheritable, data[1].inheritable),
+        })
+    }
+
+    /// Makes these the calling thread's sets: capset(2) with pid 0 changes
+    /// that thread only. Linux lets a thread lower its permitted set and keep
+    /// its inheritable one (`cap_capset` in security/commoncap.c).
+    fn apply(self) -> std::io::Result<()> {
+        let header = CapabilityHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [
+            CapabilityData {
+                effective: self.effective as u32,
+                permitted: self.permitted as u32,
+                inheritable: self.inheritable as u32,
+            },
+            CapabilityData {
+                effective: (self.effective >> 32) as u32,
+                permitted: (self.permitted >> 32) as u32,
+                inheritable: (self.inheritable >> 32) as u32,
+            },
+        ];
+        // SAFETY: header and data are the version-3 capset ABI's header and
+        // two-element data array, readable for the call.
+        if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Why a host check cannot run with a guest's capability sets
+/// ([`CapabilityPlan`]). Each is a named refusal of the check, never an
+/// answer the host gave for other sets.
+#[derive(Debug)]
+pub(crate) enum GuestCapabilitiesError {
+    /// The guest holds a capability that the calling thread's permitted set
+    /// lacks. A thread can only lower its own sets (`cap_capset` in
+    /// security/commoncap.c), so no thread of this process can take the
+    /// guest's.
+    Unheld,
+    /// The host refused the calling thread's capget(2) of its own sets.
+    Capget,
+    /// The helper thread that takes the guest's sets could not start, as
+    /// under `RLIMIT_NPROC` or for want of memory for its stack.
+    HelperThread,
+    /// The host refused the helper thread's capset(2) to the guest's sets, as
+    /// a Linux security module's check of capset can, even for a lowering.
+    Capset,
+}
+
+/// How a host check whose answer depends on the caller's capabilities (such
+/// as faccessat2) runs with given effective and permitted sets, decided
+/// before the host is asked anything: the guest's, or the sets Linux derives
+/// from them for the call (for access(2), `access_override_creds`' effective
+/// set). LinuxEmu keeps the launcher's uids and gids for the guest, so its
+/// credentials differ from this process's only in those sets:
+/// - the calling thread's own sets: the check runs here;
+/// - a permitted set within the thread's: the check runs on a helper thread
+///   that first takes the sets, and that ends with the check;
+/// - a capability the thread's permitted set lacks: there is no plan
+///   ([`GuestCapabilitiesError::Unheld`]).
+///
+/// So a check runs with exactly the effective and permitted sets it was
+/// planned with, or not at all; deriving those sets as Linux does for the
+/// call is the caller's part. The inheritable set stays the thread's own; an
+/// access check does not read it.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(reverie-linuxemu): Review the helper thread that takes a guest's capability sets.
+pub(crate) struct CapabilityPlan {
+    /// The sets a helper thread takes, or `None` to run on the calling
+    /// thread, which already holds them.
+    helper: Option<ThreadCapabilities>,
+}
+
+impl CapabilityPlan {
+    /// The plan for a check with the `effective` and `permitted` sets, made
+    /// on the thread that will run [`CapabilityPlan::run`]. Nothing in this
+    /// process changes its own sets, so they hold until then.
+    pub(crate) fn new(effective: u64, permitted: u64) -> Result<Self, GuestCapabilitiesError> {
+        let own = ThreadCapabilities::current().map_err(|_| GuestCapabilitiesError::Capget)?;
+        if permitted & !own.permitted != 0 {
+            return Err(GuestCapabilitiesError::Unheld);
+        }
+        let helper = (own.effective != effective || own.permitted != permitted).then_some(
+            ThreadCapabilities {
+                effective,
+                permitted,
+                inheritable: own.inheritable,
+            },
+        );
+        Ok(Self { helper })
+    }
+
+    /// Runs `call` with the planned sets: here, or on a helper thread from
+    /// `supervisor_thread::builder()` that takes the sets first and runs
+    /// `call` only if it holds them.
+    pub(crate) fn run<T: Send + 'static>(
+        self,
+        call: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, GuestCapabilitiesError> {
+        let Some(guest) = self.helper else {
+            return Ok(call());
+        };
+        crate::supervisor_thread::builder()
+            .name("guest-capabilities".into())
+            .spawn(move || {
+                guest
+                    .apply()
+                    .map(|()| call())
+                    .map_err(|_| GuestCapabilitiesError::Capset)
+            })
+            .map_err(|_| GuestCapabilitiesError::HelperThread)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
 fn read_capability_sets() -> std::io::Result<CapabilitySets> {
-    #[repr(C)]
-    struct Header {
-        version: u32,
-        pid: libc::c_int,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct Data {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-    let mut header = Header {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0,
-    };
-    let mut data = [Data::default(); 2];
-    // SAFETY: header and data are the version-3 capget ABI's header and
-    // two-element data array, writable for the call.
-    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let join = |low: u32, high: u32| u64::from(low) | (u64::from(high) << 32);
+    let own = ThreadCapabilities::current()?;
     let mut bounding = 0;
     let mut ambient = 0;
     for capability in 0..=last_capability() {
@@ -207,9 +344,9 @@ fn read_capability_sets() -> std::io::Result<CapabilitySets> {
         ambient |= u64::from(in_ambient == 1) << capability;
     }
     Ok(CapabilitySets {
-        effective: join(data[0].effective, data[1].effective),
-        permitted: join(data[0].permitted, data[1].permitted),
-        inheritable: join(data[0].inheritable, data[1].inheritable),
+        effective: own.effective,
+        permitted: own.permitted,
+        inheritable: own.inheritable,
         bounding,
         ambient,
     })

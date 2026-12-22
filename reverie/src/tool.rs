@@ -32,6 +32,79 @@ use crate::guest::Guest;
 use crate::rdtsc::Rdtsc;
 use crate::rdtsc::RdtscResult;
 
+/// How a newly created thread's descriptor table relates to its
+/// parent's, as normalized by the layer that handled the clone
+/// creation. Delivered through
+/// [`Tool::on_descriptor_table_init`] before the child's state is
+/// built, so a tool that models descriptor tables never has to
+/// re-derive Linux table rules from thread-group ids.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorTableInit {
+    /// The root thread: a fresh table with no parent.
+    Fresh,
+    /// The child shares its parent's descriptor table
+    /// (`CLONE_FILES`).
+    SharedWithParent,
+    /// The child received a copy of its parent's descriptor table.
+    CopiedFromParent,
+}
+
+/// An exec's descriptor-table preparation, as normalized by the
+/// layer that owns the Linux descriptor-table model, delivered
+/// while the exec'ing thread still holds its turn and before the
+/// exec is attempted: `surviving_fds` are exactly the descriptor
+/// numbers its private post-exec table will hold if the exec
+/// succeeds. A consumer that keeps state by descriptor table
+/// preserves its associations for those numbers now, because
+/// after a successful exec another holder of the old shared
+/// table may run (and close or rebind its descriptors) before
+/// the survivor's post-exec continuation. The preparation is
+/// normally paired with exactly one of `DescriptorTableExec`
+/// (success) or an abandon delivery for the same thread
+/// (failure); a panic or refusal that tears the thread down
+/// instead retires it through the ordinary exit/scope cleanup,
+/// with no paired callback.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+#[derive(Debug, Clone, Copy)]
+pub struct DescriptorTableExecPrepare<'a> {
+    /// The exec'ing thread before the exec.
+    pub former: Tid,
+    /// Descriptor numbers its post-exec table will hold.
+    pub surviving_fds: &'a [std::os::fd::RawFd],
+    /// Whether the owning layer knows its table does not
+    /// account for every descriptor the thread holds (for
+    /// example one received without a modelled receipt), so
+    /// `surviving_fds` may be incomplete.
+    pub unaccounted_receipts: bool,
+}
+
+/// A successful exec's descriptor-table transition, as normalized
+/// by the layer that owns the Linux descriptor-table model.
+/// `former` is the exec'ing thread's TID before the exec;
+/// `current` is the TID it runs under in the new image (the
+/// process leader's, after `de_thread`). `surviving_fds` are
+/// exactly the descriptor numbers in the survivor's private
+/// post-exec table: the owning layer has already applied
+/// close-on-exec and the table copy, so a consumer must not
+/// re-derive either rule.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+#[derive(Debug, Clone, Copy)]
+pub struct DescriptorTableExec<'a> {
+    /// The exec'ing thread before the exec.
+    pub former: Tid,
+    /// The same thread in the new image.
+    pub current: Tid,
+    /// Descriptor numbers present in its post-exec table.
+    pub surviving_fds: &'a [std::os::fd::RawFd],
+    /// Whether `surviving_fds` may be incomplete (see
+    /// [`DescriptorTableExecPrepare::unaccounted_receipts`]).
+    pub unaccounted_receipts: bool,
+}
+
 /// Static stream role of a Tool, independent of mutable run configuration.
 ///
 /// This pure declaration is not serialized. A composing Tool must explicitly
@@ -1014,6 +1087,47 @@ pub trait Tool: Send + Sync + Default {
     ) -> Self::ThreadState {
         Default::default()
     }
+
+    /// Observe how a new thread's descriptor table relates to its
+    /// parent's, delivered by the layer that handled the clone
+    /// creation before [`Tool::init_thread_state`] builds the
+    /// child's state and before the child can execute. Failed
+    /// creation attempts deliver nothing. The default does
+    /// nothing, so an ordinary run of a tool that does not model
+    /// descriptor tables pays no probe, lock or allocation for it.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+    fn on_descriptor_table_init(
+        &self,
+        _child: Tid,
+        _parent: Option<Tid>,
+        _init: DescriptorTableInit,
+    ) {
+    }
+
+    /// Observe an exec's descriptor-table preparation (see
+    /// [`DescriptorTableExecPrepare`]). The default does nothing.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+    fn on_descriptor_table_exec_prepare(&self, _prepare: DescriptorTableExecPrepare<'_>) {}
+
+    /// Observe that a prepared exec failed and the old image
+    /// runs on with its old descriptor table: discard whatever
+    /// the matching preparation preserved for `former`. The
+    /// default does nothing.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+    fn on_descriptor_table_exec_abandon(&self, _former: Tid) {}
+
+    /// Observe a successful exec's descriptor-table transition,
+    /// delivered by the composing layer that owns the descriptor
+    /// table after it has installed the survivor's private table
+    /// and rebound a non-leader survivor to its new TID, and
+    /// before the new image executes. A failed exec delivers
+    /// nothing. The default does nothing.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+    fn on_descriptor_table_exec(&self, _exec: DescriptorTableExec<'_>) {}
 
     /// Bind a fresh root state to an initial image whose launch exec has
     /// already completed before this Tool's first registration.

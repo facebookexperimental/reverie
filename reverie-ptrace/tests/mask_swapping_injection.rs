@@ -183,9 +183,14 @@ impl Tool for MaskSwapTool {
             guest.tail_inject(syscall).await
         };
         let field = move |offset: usize| base + offset;
-        let args: WaitArgs = guest
-            .memory()
-            .read_value(Addr::<WaitArgs>::from_raw(base).ok_or(Errno::EFAULT)?)?;
+        // SAFETY: `WaitArgs` holds only u64 and i64 fields, a [u64; 2] and a libc::timespec of two
+        // integers, so every bit pattern is a valid value. TODO(zerocopy-mirror): use a derived
+        // zerocopy mirror instead.
+        let args: WaitArgs = unsafe {
+            guest
+                .memory()
+                .read_value_unchecked(Addr::<WaitArgs>::from_raw(base).ok_or(Errno::EFAULT)?)
+        }?;
         let unblocked = guest
             .inject(
                 RtSigprocmask::new()

@@ -10649,9 +10649,14 @@ impl Tool for RestartBlockInFirstSignalHook {
         if guest.memory().read_value(flag(&RESTART_BLOCK_POISON)?)? != 0 {
             let request = AddrMut::<libc::timespec>::from_raw(guest.regs().await.rdi as usize)
                 .ok_or(Errno::EFAULT)?;
-            guest
-                .memory()
-                .write_value(request, &RESTART_BLOCK_INVALID_SLEEP)?;
+            // SAFETY: `timespec` is two 8-byte integers, no padding (64-bit Linux; libc's pad words
+            // are 32-bit only), so every byte of the value is initialized. TODO(zerocopy-mirror):
+            // use a derived zerocopy mirror instead.
+            unsafe {
+                guest
+                    .memory()
+                    .write_value_unchecked(request, &RESTART_BLOCK_INVALID_SLEEP)
+            }?;
         }
         let verdict = guest.memory().read_value(flag(&RESTART_BLOCK_VERDICT)?)?;
         if verdict != 0 {

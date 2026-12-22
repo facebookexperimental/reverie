@@ -20,26 +20,50 @@ pub use addr::AddrSliceMut;
 pub use local::LocalMemory;
 use syscalls::Errno;
 use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 use zerocopy::TryFromBytes;
 
-/// One numeric destination in another process's address space.
+/// One numeric range of an address space accessed through a
+/// [`MemoryAccess`]: a start address and a length in bytes.
 ///
-/// Unlike [`io::IoSliceMut`], this forms no Rust reference to the remote
-/// address. The address is only a kernel operand for a backend that has
-/// independently authenticated the stopped target task.
+/// Unlike [`io::IoSlice`] and [`io::IoSliceMut`], this forms no Rust
+/// reference to the range, which is usually not mapped in this process at
+/// all. The address is only an operand for the backend, for example for the
+/// kernel's `process_vm_readv`, and the backend is responsible for whatever
+/// authority the access needs. `RemoteIoVec` has the layout of Linux's
+/// `struct iovec` (`iov_base`, then `iov_len`), so a slice of them can be
+/// passed where the kernel takes an iovec array.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RemoteIoVec {
     address: usize,
     length: usize,
 }
 
+const _: () = {
+    assert!(mem::size_of::<RemoteIoVec>() == 2 * mem::size_of::<usize>());
+    assert!(mem::align_of::<RemoteIoVec>() == mem::align_of::<usize>());
+    assert!(mem::offset_of!(RemoteIoVec, address) == 0);
+    assert!(mem::offset_of!(RemoteIoVec, length) == mem::size_of::<usize>());
+};
+
 impl RemoteIoVec {
+    /// A range to write. `EFAULT` if it wraps around the address space.
     pub fn new(address: AddrMut<u8>, length: usize) -> Result<Self, Errno> {
-        address.as_raw().checked_add(length).ok_or(Errno::EFAULT)?;
-        Ok(Self {
-            address: address.as_raw(),
-            length,
-        })
+        Self::from_raw(address.as_raw(), length)
+    }
+
+    /// A range to read. `EFAULT` if it wraps around the address space.
+    pub fn from_addr(address: Addr<u8>, length: usize) -> Result<Self, Errno> {
+        Self::from_raw(address.as_raw(), length)
+    }
+
+    /// A range by its numeric start address. `EFAULT` if it wraps around the
+    /// address space.
+    pub fn from_raw(address: usize, length: usize) -> Result<Self, Errno> {
+        address.checked_add(length).ok_or(Errno::EFAULT)?;
+        Ok(Self { address, length })
     }
 
     pub fn address(self) -> usize {
@@ -51,27 +75,107 @@ impl RemoteIoVec {
     }
 }
 
+/// Forwards a legacy [`MemoryAccess::read_vectored`] call to the numeric
+/// [`MemoryAccess::read_remote_vectored`], passing each slice's range by number:
+/// no reference to the remote range is formed here. It is the legacy method's
+/// default, and an implementation that still overrides the legacy method can
+/// call it.
+pub fn read_vectored_by_number<M: MemoryAccess + ?Sized>(
+    memory: &M,
+    read_from: &[io::IoSlice],
+    write_to: &mut [io::IoSliceMut],
+) -> Result<usize, Errno> {
+    let read_from = read_from
+        .iter()
+        .map(|slice| RemoteIoVec::from_raw(slice.as_ptr().expose_provenance(), slice.len()))
+        .collect::<Result<Vec<_>, _>>()?;
+    memory.read_remote_vectored(&read_from, write_to)
+}
+
+/// As [`read_vectored_by_number`], for [`MemoryAccess::write_vectored`].
+pub fn write_vectored_by_number<M: MemoryAccess + ?Sized>(
+    memory: &mut M,
+    read_from: &[io::IoSlice],
+    write_to: &mut [io::IoSliceMut],
+) -> Result<usize, Errno> {
+    let write_to = write_to
+        .iter()
+        .map(|slice| RemoteIoVec::from_raw(slice.as_ptr().expose_provenance(), slice.len()))
+        .collect::<Result<Vec<_>, _>>()?;
+    memory.write_remote_vectored(read_from, &write_to)
+}
+
 /// Trait for accessing potentially remote memory.
+///
+/// An implementation provides [`Self::read_remote_vectored`] and
+/// [`Self::write_remote_vectored`], which take the remote side of a copy as
+/// [`RemoteIoVec`], by number; [`Self::read`], [`Self::write`] and the other
+/// provided copies go through them. The legacy [`Self::read_vectored`] /
+/// [`Self::write_vectored`] take the remote side as Rust slices; they remain so
+/// that implementations which still override them compile, and their defaults
+/// pass each slice's range to the numeric pair by number. An implementation
+/// without the numeric pair does not compile:
+///
+/// ```compile_fail,E0046
+/// struct Neither;
+/// impl reverie_memory::MemoryAccess for Neither {}
+/// ```
 pub trait MemoryAccess {
+    /// Has no effect: every implementation provides the numeric pair, which
+    /// [`Self::read`] and [`Self::write`] always use. It remains so that
+    /// implementations which still declare it compile, and goes away with the
+    /// legacy pair.
+    const NUMERIC_VECTORED: bool = false;
+
     /// Reads bytes from the address space. Returns the number of bytes read.
+    ///
+    /// `read_from` names ranges of the address space by number. An
+    /// implementation must not form a Rust reference to one unless it knows
+    /// the range is mapped, readable memory of this process.
     ///
     /// Note that there is no guarantee that all of the requested buffers will be
     /// filled.
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [io::IoSliceMut],
     ) -> Result<usize, Errno>;
 
     /// Writes bytes to the address space. Returns the number of bytes written.
     ///
+    /// `write_to` names ranges of the address space by number, as for
+    /// [`Self::read_remote_vectored`].
+    ///
     /// Note that there is no guarantee that all of the requested buffers will
     /// be written.
+    fn write_remote_vectored(
+        &mut self,
+        read_from: &[io::IoSlice],
+        write_to: &[RemoteIoVec],
+    ) -> Result<usize, Errno>;
+
+    /// Legacy form of [`Self::read_remote_vectored`]: `read_from` names the
+    /// remote ranges as Rust slices, which forms references to memory that is
+    /// usually not mapped in this process. Call [`Self::read_remote_vectored`]
+    /// instead. The default passes each slice's range to it by number
+    /// ([`read_vectored_by_number`]).
+    fn read_vectored(
+        &self,
+        read_from: &[io::IoSlice],
+        write_to: &mut [io::IoSliceMut],
+    ) -> Result<usize, Errno> {
+        read_vectored_by_number(self, read_from, write_to)
+    }
+
+    /// Legacy form of [`Self::write_remote_vectored`], as for
+    /// [`Self::read_vectored`]; the default is [`write_vectored_by_number`].
     fn write_vectored(
         &mut self,
         read_from: &[io::IoSlice],
         write_to: &mut [io::IoSliceMut],
-    ) -> Result<usize, Errno>;
+    ) -> Result<usize, Errno> {
+        write_vectored_by_number(self, read_from, write_to)
+    }
 
     /// Performs one synchronous native write to the exact expected task.
     ///
@@ -103,20 +207,18 @@ pub trait MemoryAccess {
     where
         A: Into<Addr<'a, u8>>,
     {
-        let slice = unsafe { AddrSlice::from_raw_parts(addr.into(), buf.len()) };
-        let from = [unsafe { slice.as_ioslice() }];
+        let from = [RemoteIoVec::from_addr(addr.into(), buf.len())?];
         let mut to = [io::IoSliceMut::new(buf)];
-        self.read_vectored(&from, &mut to)
+        self.read_remote_vectored(&from, &mut to)
     }
 
     /// Performs a write starting at the given address. The number of bytes
     /// written is returned. There is no guarantee that the given buffer will be
     /// fully written.
     fn write(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
-        let mut slice = unsafe { AddrSliceMut::from_raw_parts(addr, buf.len()) };
         let from = [io::IoSlice::new(buf)];
-        let mut to = [unsafe { slice.as_ioslice_mut() }];
-        self.write_vectored(&from, &mut to)
+        let to = [RemoteIoVec::new(addr, buf.len())?];
+        self.write_remote_vectored(&from, &to)
     }
 
     /// Writes one prefix while respecting the target's user mapping permissions.
@@ -143,6 +245,43 @@ pub trait MemoryAccess {
     /// or snapshot of concurrent mapping changes. Permissions are those the
     /// backend supports; this does not add PKRU or tagged-address emulation.
     fn write_with_user_access(&mut self, _addr: AddrMut<u8>, _buf: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Writes `buf` at `addr` as a debugger writes: ignoring the target's
+    /// page protection, as Linux's `PTRACE_POKEDATA` does (`FOLL_FORCE`,
+    /// which copies a private read-only page on write and fails on a shared
+    /// mapping the target cannot write). A Tool emulating a guest's own
+    /// debugger-style access to its memory uses this; every other Tool write
+    /// respects the target's permissions.
+    ///
+    /// The bytes are written in order. The result is the number written
+    /// before the first byte the target's memory does not reach, or `EIO` if
+    /// it reaches none. Any other error is a backend failure (for example,
+    /// the target is no longer stopped) and keeps its identity even after
+    /// bytes were written: the caller reports it as a backend or Tool
+    /// failure, never as a guest syscall errno. A Tool memory that refuses a
+    /// range it protects returns `EFAULT` for any write that touches it, and
+    /// a range that would wrap past the top of the address space is `EFAULT`
+    /// before anything is written. A backend that writes in words reads a
+    /// partially covered word first and writes it back with the new bytes,
+    /// so nothing may store into that word between those two steps: not the
+    /// target, and not another thread or process sharing the memory (through
+    /// a writable shared mapping, for example), whose store the write-back
+    /// would undo. The caller ensures it.
+    ///
+    /// Which backends implement it: the ptrace backend (reverie-ptrace's Tool
+    /// memory, through safeptrace's `PTRACE_POKEDATA` word writes, refusing
+    /// Reverie's private page as every Tool write does). Every other backend
+    /// keeps the default.
+    ///
+    /// A supported empty write returns zero without inspecting `addr`, so a
+    /// Tool can ask whether the backend has the capability without touching
+    /// memory. The default is unsupported, including for empty writes:
+    /// `ENOSYS` means a missing backend capability, which the consuming Tool
+    /// must report as a backend or Tool failure, never as a guest syscall
+    /// errno.
+    fn write_forced(&mut self, _addr: AddrMut<u8>, _buf: &[u8]) -> Result<usize, Errno> {
         Err(Errno::ENOSYS)
     }
 
@@ -234,26 +373,36 @@ pub trait MemoryAccess {
     }
 
     /// Reads a value at the given address.
+    ///
+    /// The bytes come from memory this process does not control, so `T` must
+    /// be valid for every bit pattern ([`FromBytes`]) and have no padding
+    /// ([`IntoBytes`]). `zerocopy`'s derives check both at compile time, and
+    /// neither trait can be implemented by hand. A type with invalid bit
+    /// patterns (`bool`, an enum) goes through [`Self::try_read_value`],
+    /// which validates. A read of such a type through this method does not
+    /// compile:
+    ///
+    /// ```compile_fail,E0277
+    /// # use reverie_memory::{Addr, LocalMemory, MemoryAccess};
+    /// let byte = 2u8;
+    /// let addr: Addr<bool> = Addr::from_ptr(&byte as *const u8 as *const bool).unwrap();
+    /// // A byte holding 2 is not a valid `bool`; `bool` is not `FromBytes`.
+    /// let _ = LocalMemory::default().read_value(addr);
+    /// ```
     fn read_value<'a, A, T>(&self, addr: A) -> Result<T, Errno>
     where
         A: Into<Addr<'a, T>>,
-        T: Sized + 'a,
+        T: FromBytes + IntoBytes + 'a,
     {
-        let addr = addr.into();
-        let mut value = mem::MaybeUninit::uninit();
-
-        let value_buf = unsafe {
-            ::core::slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, mem::size_of::<T>())
-        };
-
-        self.read_exact(addr.cast::<u8>(), value_buf)?;
-
-        Ok(unsafe { value.assume_init() })
+        let mut value = T::new_zeroed();
+        self.read_exact(addr.into().cast::<u8>(), value.as_mut_bytes())?;
+        Ok(value)
     }
 
     /// Reads a value of a type with invalid bit patterns, such as `bool` or
-    /// an enum, and validates it. Returns `EINVAL`, without constructing a
-    /// `T`, when the bytes read are not a valid `T`.
+    /// an enum with no variant for some value of its representation, and
+    /// validates it. Returns `EINVAL`, without constructing a `T`, when the
+    /// bytes read are not a valid `T`.
     fn try_read_value<'a, A, T>(&self, addr: A) -> Result<T, Errno>
     where
         A: Into<Addr<'a, T>>,
@@ -267,7 +416,7 @@ pub trait MemoryAccess {
     /// Reads a value whose type is not yet proven valid for every bit
     /// pattern.
     ///
-    /// Transitional (dh-g80yq3): only call sites whose type does not yet
+    /// Transitional: only call sites whose type does not yet
     /// derive `FromBytes` and `IntoBytes` use this, each with a `SAFETY`
     /// comment, until they migrate to [`Self::read_value`] or
     /// [`Self::try_read_value`].
@@ -277,10 +426,12 @@ pub trait MemoryAccess {
     /// Every sequence of `size_of::<T>()` bytes that `addr` can hold must
     /// form a valid and safe `T`: `T` must be a type that could soundly
     /// implement zerocopy's `FromBytes`. Examples of what that excludes, at
-    /// any depth: `bool`, `char`, enums, `NonZero*`, `NonNull`, references,
-    /// function pointers, `Duration`, `OwnedFd` and `BorrowedFd`, and any type
-    /// whose methods or `Drop` rely on its field values, such as one that
-    /// frees or closes what a field names.
+    /// any depth: `bool`, `char`, enums with no variant for some value of
+    /// their representation (an enum with a variant for every value can be
+    /// `FromBytes`), `NonZero*`, `NonNull`, references, function pointers,
+    /// `Duration`, `OwnedFd` and `BorrowedFd`, and any type whose methods or
+    /// `Drop` rely on its field values, such as one that frees or closes what
+    /// a field names.
     unsafe fn read_value_unchecked<'a, A, T>(&self, addr: A) -> Result<T, Errno>
     where
         A: Into<Addr<'a, T>>,
@@ -311,25 +462,34 @@ pub trait MemoryAccess {
     }
 
     /// Writes a value to the given address.
+    ///
+    /// The value's bytes are handed to the implementation and copied out, so
+    /// `T` must have no padding or other uninitialized bytes ([`IntoBytes`])
+    /// and no interior mutability ([`Immutable`]); `zerocopy`'s derives check
+    /// both. A type that has not proven this does not compile:
+    ///
+    /// ```compile_fail,E0277
+    /// # use reverie_memory::{AddrMut, LocalMemory, MemoryAccess};
+    /// // `Immutable` holds, so the only unmet bound is `IntoBytes`, which a
+    /// // type with padding cannot implement.
+    /// #[derive(Clone, Copy, zerocopy::FromBytes, zerocopy::Immutable)]
+    /// #[repr(C)]
+    /// struct Padded { a: u8, b: u32 } // three padding bytes after `a`
+    /// let mut target = [0u8; 8];
+    /// let addr = AddrMut::<Padded>::from_ptr(target.as_mut_ptr().cast()).unwrap();
+    /// let _ = LocalMemory::default().write_value(addr, &Padded { a: 1, b: 2 });
+    /// ```
     fn write_value<'a, A, T>(&mut self, addr: A, value: &T) -> Result<(), Errno>
     where
         A: Into<AddrMut<'a, T>>,
-        T: Sized + 'a,
+        T: IntoBytes + Immutable + 'a,
     {
-        let addr = addr.into();
-
-        let value_buf = unsafe {
-            ::core::slice::from_raw_parts(value as *const _ as *const u8, mem::size_of::<T>())
-        };
-
-        self.write_exact(addr.cast::<u8>(), value_buf)?;
-
-        Ok(())
+        self.write_exact(addr.into().cast::<u8>(), value.as_bytes())
     }
 
     /// Writes a value whose type is not yet proven free of padding.
     ///
-    /// Transitional (dh-g80yq3): only call sites whose type does not yet
+    /// Transitional: only call sites whose type does not yet
     /// derive `IntoBytes` and `Immutable` use this, each with a `SAFETY`
     /// comment, until they migrate to [`Self::write_value`].
     ///
@@ -354,23 +514,19 @@ pub trait MemoryAccess {
     }
 
     /// Reads a slice of values. Returns an error if the buffer fails to get
-    /// fully filled.
+    /// fully filled. `T` is bounded as for [`Self::read_value`].
     fn read_values<T>(&self, addr: Addr<T>, buf: &mut [T]) -> Result<(), Errno>
     where
-        T: Sized,
+        T: FromBytes + IntoBytes,
     {
-        let buf = unsafe {
-            ::core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, mem::size_of_val(buf))
-        };
-
-        self.read_exact(addr.cast::<u8>(), buf)
+        self.read_exact(addr.cast::<u8>(), buf.as_mut_bytes())
     }
 
     /// Reads a slice of values whose type is not yet proven valid for every
     /// bit pattern. The bytes are read into a zeroed byte buffer first, so
     /// padding inside `buf` is never exposed to the implementation.
     ///
-    /// Transitional (dh-g80yq3), like [`Self::read_value_unchecked`].
+    /// Transitional, like [`Self::read_value_unchecked`].
     ///
     /// # Safety
     ///
@@ -399,7 +555,7 @@ pub trait MemoryAccess {
 
     /// Writes a slice of values whose type is not yet proven free of padding.
     ///
-    /// Transitional (dh-g80yq3), like [`Self::write_value_unchecked`].
+    /// Transitional, like [`Self::write_value_unchecked`].
     ///
     /// # Safety
     ///
@@ -419,16 +575,12 @@ pub trait MemoryAccess {
     }
 
     /// Writes a slice of values. Returns an error if the buffer fails to get
-    /// fully written.
+    /// fully written. `T` is bounded as for [`Self::write_value`].
     fn write_values<T>(&mut self, addr: AddrMut<T>, buf: &[T]) -> Result<(), Errno>
     where
-        T: Sized,
+        T: IntoBytes + Immutable,
     {
-        let buf = unsafe {
-            ::core::slice::from_raw_parts(buf.as_ptr() as *const u8, mem::size_of_val(buf))
-        };
-
-        self.write_exact(addr.cast::<u8>(), buf)
+        self.write_exact(addr.cast::<u8>(), buf.as_bytes())
     }
 
     /// Reads memory at the given starting address while the boolean returned by
@@ -531,7 +683,7 @@ impl<'a, M, T> MemoryReader<'a, M, T> {
 impl<'a, M, T> MemoryReader<'a, M, T>
 where
     M: MemoryAccess,
-    T: Sized + Copy,
+    T: FromBytes + IntoBytes,
 {
     /// Reads a single typed value from the buffer.
     pub fn read_value(&mut self) -> Result<T, Errno> {
@@ -572,7 +724,7 @@ impl<'a, M, T> MemoryWriter<'a, M, T> {
 impl<'a, M, T> MemoryWriter<'a, M, T>
 where
     M: MemoryAccess,
-    T: Sized + Copy,
+    T: IntoBytes + Immutable,
 {
     /// Reads a single typed value from the buffer.
     pub fn write_value(&mut self, value: &T) -> Result<(), Errno> {
@@ -602,11 +754,12 @@ where
 
 /// Compile-time guard, built by every Buck and Cargo build of this crate:
 /// types with invalid bit patterns must never implement `FromBytes`, the
-/// trait that admits a type to an unvalidated read from bytes; such types go
+/// bound that admits a type to `read_value`'s unvalidated read; such types go
 /// through `try_read_value`, which validates. If one of these types ever
 /// implemented `FromBytes`, both `AmbiguousIfFromBytes` impls would apply to
-/// it and the call below would stop resolving, failing the build. (Buck
-/// builds no doctest target for this crate, so a doctest could not check it.)
+/// it and the call below would stop resolving, failing the build. (The
+/// `compile_fail,E0277` examples on `read_value` and `write_value` check the
+/// API itself, but only Cargo runs doctests; Buck builds no doctest target.)
 const _: fn() = || {
     trait AmbiguousIfFromBytes<Marker> {
         fn check() {}
@@ -621,11 +774,13 @@ const _: fn() = || {
     <&'static u8 as AmbiguousIfFromBytes<_>>::check();
 };
 
-/// Tests of the typed value copies: `try_read_value` and the four
+/// Tests of the typed value copies: the bounded `read_value`, `read_values`,
+/// `write_value` and `write_values`, `try_read_value`, and the four
 /// `*_unchecked` methods. They issue no syscalls, so they also run under
-/// `cargo +nightly miri test -p reverie-memory --lib -- value_probe_tests`,
-/// which checks that no step reads an uninitialized byte. (The `local` tests
-/// issue real syscalls, which Miri cannot execute.)
+/// Miri, which checks that no step reads an uninitialized byte: CI runs the
+/// whole crate's tests as `reverie-memory-unittest-miri`, and Cargo runs them
+/// with `cargo +nightly miri test -p reverie-memory --lib`. The tests that
+/// issue real syscalls, which Miri cannot execute, are ignored under Miri.
 #[cfg(test)]
 mod value_probe_tests {
     use std::cell::Cell;
@@ -636,11 +791,13 @@ mod value_probe_tests {
     /// `LocalMemory`, but in safe code and without syscalls, so Miri can run
     /// it. A read copies at most `readable` bytes in total, then returns 0,
     /// as a remote read does at an unmapped page. Before each read it sums
-    /// the destination bytes it was handed: safe code may read them, so the
-    /// caller must hand over initialized bytes.
+    /// the destination bytes it was handed, and before each write the source
+    /// bytes: safe code may read both, so the caller must hand over
+    /// initialized bytes.
     struct InProcess {
         readable: Cell<usize>,
         destination_sum: Cell<u64>,
+        source_sum: u64,
     }
 
     impl InProcess {
@@ -652,24 +809,15 @@ mod value_probe_tests {
             Self {
                 readable: Cell::new(readable),
                 destination_sum: Cell::new(0),
+                source_sum: 0,
             }
-        }
-
-        fn copy(read_from: &[io::IoSlice], write_to: &mut [io::IoSliceMut], limit: usize) -> usize {
-            let mut copied = 0;
-            for (from, to) in read_from.iter().zip(write_to.iter_mut()) {
-                let length = from.len().min(to.len()).min(limit - copied);
-                to[..length].copy_from_slice(&from[..length]);
-                copied += length;
-            }
-            copied
         }
     }
 
     impl MemoryAccess for InProcess {
-        fn read_vectored(
+        fn read_remote_vectored(
             &self,
-            read_from: &[io::IoSlice],
+            read_from: &[RemoteIoVec],
             write_to: &mut [io::IoSliceMut],
         ) -> Result<usize, Errno> {
             let sum = write_to
@@ -678,18 +826,134 @@ mod value_probe_tests {
                 .map(|&byte| u64::from(byte))
                 .sum::<u64>();
             self.destination_sum.set(self.destination_sum.get() + sum);
-            let copied = Self::copy(read_from, write_to, self.readable.get());
+            let mut copied = 0;
+            for (from, to) in read_from.iter().zip(write_to.iter_mut()) {
+                let length = from
+                    .length()
+                    .min(to.len())
+                    .min(self.readable.get() - copied);
+                // SAFETY: the tests name only live buffers of this process,
+                // whose addresses `Addr::as_raw` exposed, and no `&mut` to
+                // them is live during the call.
+                let source = unsafe {
+                    core::slice::from_raw_parts(
+                        core::ptr::with_exposed_provenance::<u8>(from.address()),
+                        length,
+                    )
+                };
+                to[..length].copy_from_slice(source);
+                copied += length;
+            }
             self.readable.set(self.readable.get() - copied);
             Ok(copied)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             read_from: &[io::IoSlice],
-            write_to: &mut [io::IoSliceMut],
+            write_to: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
-            Ok(Self::copy(read_from, write_to, usize::MAX))
+            self.source_sum += read_from
+                .iter()
+                .flat_map(|from| from.iter())
+                .map(|&byte| u64::from(byte))
+                .sum::<u64>();
+            let mut copied = 0;
+            for (from, to) in read_from.iter().zip(write_to) {
+                let length = from.len().min(to.length());
+                // SAFETY: as in `read_remote_vectored`; the destination buffers are
+                // not otherwise borrowed during the call.
+                let target = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        core::ptr::with_exposed_provenance_mut::<u8>(to.address()),
+                        length,
+                    )
+                };
+                target.copy_from_slice(&from[..length]);
+                copied += length;
+            }
+            Ok(copied)
         }
+    }
+
+    /// A guest ABI struct declared the way the bounded methods require:
+    /// `repr(C)`, with what would otherwise be padding spelled out as a
+    /// field, so the derives can prove every byte is initialized.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+    #[repr(C)]
+    struct Explicit {
+        a: u8,
+        reserved: [u8; 3],
+        b: u32,
+    }
+
+    #[test]
+    fn read_value_builds_types_valid_for_every_bit_pattern() {
+        let backing = [2u8, 0x34, 0x12, 0xff];
+        let memory = InProcess::new();
+
+        let byte: u8 = memory
+            .read_value(Addr::from_ptr(backing.as_ptr()).unwrap())
+            .unwrap();
+        assert_eq!(byte, 2, "a u8 admits the byte 2");
+
+        let word: u32 = memory
+            .read_value(Addr::from_ptr(backing.as_ptr().cast::<u32>()).unwrap())
+            .unwrap();
+        assert_eq!(
+            word,
+            u32::from_ne_bytes(backing),
+            "all four bytes are copied"
+        );
+
+        let mut values = [0u16; 2];
+        memory
+            .read_values(
+                Addr::from_ptr(backing.as_ptr().cast::<u16>()).unwrap(),
+                &mut values,
+            )
+            .unwrap();
+        let expected = [
+            u16::from_ne_bytes([backing[0], backing[1]]),
+            u16::from_ne_bytes([backing[2], backing[3]]),
+        ];
+        assert_eq!(values, expected, "read_values fills the whole buffer");
+    }
+
+    #[test]
+    fn write_value_hands_over_only_initialized_bytes() {
+        let mut target = [0u8; 8];
+        let mut memory = InProcess::new();
+        let value = Explicit {
+            a: 1,
+            reserved: [0; 3],
+            b: 2,
+        };
+
+        memory
+            .write_value(
+                AddrMut::from_ptr(target.as_mut_ptr().cast::<Explicit>()).unwrap(),
+                &value,
+            )
+            .unwrap();
+        assert_eq!(memory.source_sum, 3, "the implementation saw exactly 1 + 2");
+
+        let read_back: Explicit = memory
+            .read_value(Addr::from_ptr(target.as_ptr().cast::<Explicit>()).unwrap())
+            .unwrap();
+        assert_eq!(read_back, value, "the bytes round-trip");
+
+        memory
+            .write_values(
+                AddrMut::from_ptr(target.as_mut_ptr().cast::<u32>()).unwrap(),
+                &[7u32, 9],
+            )
+            .unwrap();
+        assert_eq!(
+            memory.source_sum,
+            3 + 7 + 9,
+            "write_values hands over every byte"
+        );
     }
 
     /// `repr(C)` with 3 padding bytes after `tag` and 2 trailing: 12 bytes, 7
@@ -778,14 +1042,21 @@ mod value_probe_tests {
         let value = unsafe { memory.read_value_unchecked(at) };
         assert_eq!(value, Err(Errno::EFAULT), "a short read builds no value");
 
+        // A sentinel unlike the guest's value, so a partial or complete copy
+        // into the destination would show.
+        let sentinel = Padded {
+            tag: 0x5a,
+            word: 0x0bad_f00d,
+            half: 0x1357,
+        };
         let memory = InProcess::with_readable(7);
-        let mut values = [PADDED; 1];
+        let mut values = [sentinel; 1];
         // SAFETY: as above.
         let result = unsafe { memory.read_values_unchecked(at, &mut values) };
         assert_eq!(result, Err(Errno::EFAULT));
         assert_eq!(
             values,
-            [PADDED],
+            [sentinel],
             "a short read leaves the destination unchanged"
         );
     }
@@ -855,6 +1126,79 @@ mod value_probe_tests {
     }
 }
 
+/// The default `read` and `write`, and `AddrSlice`, name remote memory by
+/// number: they form no Rust reference to it, so an address with nothing
+/// mapped in this process is fine to pass. These tests also run under Miri
+/// (`reverie-memory-unittest-miri`), which reports any reference formed to
+/// such an address.
+#[cfg(test)]
+mod remote_range_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// Records the remote ranges it is handed, without touching them, and
+    /// fails every copy.
+    #[derive(Default)]
+    struct Recorder {
+        ranges: RefCell<Vec<(usize, usize)>>,
+    }
+
+    impl MemoryAccess for Recorder {
+        fn read_remote_vectored(
+            &self,
+            read_from: &[RemoteIoVec],
+            _: &mut [io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            let ranges = read_from
+                .iter()
+                .map(|range| (range.address(), range.length()));
+            self.ranges.borrow_mut().extend(ranges);
+            Err(Errno::EFAULT)
+        }
+
+        fn write_remote_vectored(
+            &mut self,
+            _: &[io::IoSlice],
+            write_to: &[RemoteIoVec],
+        ) -> Result<usize, Errno> {
+            let ranges = write_to
+                .iter()
+                .map(|range| (range.address(), range.length()));
+            self.ranges.borrow_mut().extend(ranges);
+            Err(Errno::EFAULT)
+        }
+    }
+
+    #[test]
+    fn default_read_and_write_pass_unmapped_addresses_by_number() {
+        let mut memory = Recorder::default();
+        let mut buf = [0u8; 16];
+        let unmapped = Addr::<u8>::from_raw(0x1000).unwrap();
+        assert_eq!(memory.read(unmapped, &mut buf), Err(Errno::EFAULT));
+        let unmapped = AddrMut::<u8>::from_raw(0x2000).unwrap();
+        assert_eq!(memory.write(unmapped, &[1, 2, 3]), Err(Errno::EFAULT));
+        assert_eq!(*memory.ranges.borrow(), [(0x1000, 16), (0x2000, 3)]);
+    }
+
+    #[test]
+    fn a_wrapping_range_is_refused_before_the_backend() {
+        let memory = Recorder::default();
+        let mut buf = [0u8; 16];
+        let near_the_top = Addr::<u8>::from_raw(usize::MAX - 3).unwrap();
+        assert_eq!(memory.read(near_the_top, &mut buf), Err(Errno::EFAULT));
+        assert!(memory.ranges.borrow().is_empty(), "the backend saw nothing");
+    }
+
+    #[test]
+    fn address_slices_split_at_a_page_boundary_by_number() {
+        let slice = AddrSlice::new(Addr::<u8>::from_raw(0x1ffc).unwrap(), 8);
+        let (first, second) = slice.split_at_page_boundary().unwrap();
+        assert_eq!(first.remote_iovec(), RemoteIoVec::from_raw(0x1ffc, 4));
+        assert_eq!(second.remote_iovec(), RemoteIoVec::from_raw(0x2000, 4));
+    }
+}
+
 #[cfg(test)]
 mod user_access_default_tests {
     use super::*;
@@ -862,17 +1206,17 @@ mod user_access_default_tests {
         calls: usize,
     }
     impl MemoryAccess for LegacyWriter {
-        fn read_vectored(
+        fn read_remote_vectored(
             &self,
-            _: &[io::IoSlice],
+            _: &[RemoteIoVec],
             _: &mut [io::IoSliceMut],
         ) -> Result<usize, Errno> {
             panic!("copyout must not probe memory")
         }
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _: &[io::IoSlice],
-            _: &mut [io::IoSliceMut],
+            _: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("new capability must not fall back to vectored debugger writes")
         }
@@ -905,18 +1249,18 @@ mod native_user_write_tests {
     fn native_user_write_default_refuses_without_using_ordinary_memory_access() {
         struct Unsupported;
         impl MemoryAccess for Unsupported {
-            fn read_vectored(
+            fn read_remote_vectored(
                 &self,
-                _: &[io::IoSlice],
+                _: &[RemoteIoVec],
                 _: &mut [io::IoSliceMut],
             ) -> Result<usize, Errno> {
                 panic!("native write must not call ordinary read");
             }
 
-            fn write_vectored(
+            fn write_remote_vectored(
                 &mut self,
                 _: &[io::IoSlice],
-                _: &mut [io::IoSliceMut],
+                _: &[RemoteIoVec],
             ) -> Result<usize, Errno> {
                 panic!("native write must not call ordinary write");
             }
@@ -941,18 +1285,18 @@ mod compare_exchange_default_tests {
     fn compare_exchange_default_refuses_without_using_ordinary_memory_access() {
         struct Unsupported;
         impl MemoryAccess for Unsupported {
-            fn read_vectored(
+            fn read_remote_vectored(
                 &self,
-                _: &[io::IoSlice],
+                _: &[RemoteIoVec],
                 _: &mut [io::IoSliceMut],
             ) -> Result<usize, Errno> {
                 panic!("compare-exchange must not fall back to a read");
             }
 
-            fn write_vectored(
+            fn write_remote_vectored(
                 &mut self,
                 _: &[io::IoSlice],
-                _: &mut [io::IoSliceMut],
+                _: &[RemoteIoVec],
             ) -> Result<usize, Errno> {
                 panic!("compare-exchange must not fall back to a write");
             }
@@ -965,5 +1309,129 @@ mod compare_exchange_default_tests {
             Err(Errno::ENOSYS)
         );
         assert_eq!(word, 7);
+    }
+}
+
+/// The legacy pair's defaults pass each slice's range to the numeric pair by
+/// number. (An implementation without the numeric pair does not compile: see
+/// the trait's `compile_fail` example.)
+#[cfg(test)]
+mod legacy_default_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// Records the numeric ranges it receives and copies nothing.
+    #[derive(Default)]
+    struct Recorder {
+        seen: RefCell<Vec<(usize, usize)>>,
+    }
+
+    impl MemoryAccess for Recorder {
+        fn read_remote_vectored(
+            &self,
+            read_from: &[RemoteIoVec],
+            _write_to: &mut [io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            let mut seen = self.seen.borrow_mut();
+            seen.extend(
+                read_from
+                    .iter()
+                    .map(|range| (range.address(), range.length())),
+            );
+            Ok(0)
+        }
+
+        fn write_remote_vectored(
+            &mut self,
+            _read_from: &[io::IoSlice],
+            write_to: &[RemoteIoVec],
+        ) -> Result<usize, Errno> {
+            let seen = self.seen.get_mut();
+            seen.extend(
+                write_to
+                    .iter()
+                    .map(|range| (range.address(), range.length())),
+            );
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn the_legacy_defaults_pass_each_slice_by_number() {
+        let first = [1u8, 2, 3];
+        let second = [4u8; 5];
+        let mut buf = [0u8; 8];
+        let recorder = Recorder::default();
+        let from = [io::IoSlice::new(&first), io::IoSlice::new(&second)];
+        assert_eq!(
+            recorder.read_vectored(&from, &mut [io::IoSliceMut::new(&mut buf)]),
+            Ok(0)
+        );
+        let expected = vec![
+            (first.as_ptr().expose_provenance(), 3),
+            (second.as_ptr().expose_provenance(), 5),
+        ];
+        assert_eq!(*recorder.seen.borrow(), expected);
+
+        let mut recorder = Recorder::default();
+        let mut target = [0u8; 2];
+        let target_at = target.as_ptr().expose_provenance();
+        let mut to = [io::IoSliceMut::new(&mut target)];
+        assert_eq!(
+            recorder.write_vectored(&[io::IoSlice::new(&first)], &mut to),
+            Ok(0)
+        );
+        assert_eq!(*recorder.seen.borrow(), vec![(target_at, 2)]);
+    }
+
+    #[test]
+    // Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+    #[cfg(not(miri))]
+    fn the_legacy_defaults_reach_a_numeric_implementation() {
+        let source = [5u8, 6];
+        let mut buf = [0u8; 2];
+        let from = [io::IoSlice::new(&source)];
+        let mut to = [io::IoSliceMut::new(&mut buf)];
+        assert_eq!(LocalMemory::new().read_vectored(&from, &mut to), Ok(2));
+        assert_eq!(buf, [5, 6]);
+    }
+}
+
+#[cfg(test)]
+mod forced_write_default_tests {
+    use super::*;
+
+    #[test]
+    fn forced_write_default_refuses_without_using_ordinary_memory_access() {
+        struct Unsupported;
+        impl MemoryAccess for Unsupported {
+            fn read_remote_vectored(
+                &self,
+                _: &[RemoteIoVec],
+                _: &mut [io::IoSliceMut],
+            ) -> Result<usize, Errno> {
+                panic!("a forced write must not fall back to a read");
+            }
+
+            fn write_remote_vectored(
+                &mut self,
+                _: &[io::IoSlice],
+                _: &[RemoteIoVec],
+            ) -> Result<usize, Errno> {
+                panic!("a forced write must not fall back to a write");
+            }
+        }
+
+        let target = [0xa5_u8; 8];
+        let address = AddrMut::from_ptr(target.as_ptr()).unwrap();
+        // Unsupported, including for the empty write a Tool asks the
+        // capability question with.
+        assert_eq!(Unsupported.write_forced(address, &[]), Err(Errno::ENOSYS));
+        assert_eq!(
+            Unsupported.write_forced(address, b"newbytes"),
+            Err(Errno::ENOSYS)
+        );
+        assert_eq!(target, [0xa5; 8]);
     }
 }

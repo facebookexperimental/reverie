@@ -20,10 +20,16 @@
 //! registers, so the step stops with a breakpoint `SIGTRAP` before the
 //! instruction runs, a trap that is neither the step's report nor any trap
 //! Reverie claims. The hook disarms it before the next step.
+//!
+//! The test runs alone in a process of its own: the count of unclaimed
+//! SIGTRAPs it checks is shared by every test in a process.
 
+use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use reverie::Error;
 use reverie::GlobalTool;
@@ -216,14 +222,69 @@ unsafe fn rep_stosb(dst: *mut u8, len: usize) {
     }
 }
 
+/// The test's full name, by which it runs itself alone (`run_alone`).
+const TEST_NAME: &str = "offset_step_interruption_tests::an_interrupted_in_place_step_past_the_target_is_witnessed_once";
+
+/// Set to `TEST_NAME` in the process `run_alone` starts.
+const ALONE: &str = "REVERIE_OFFSET_STEP_INTERRUPTION_ALONE";
+
+/// Wall-clock bound on that process, a backstop against a hang; the test
+/// alone takes well under a second.
+const ALONE_BOUND: Duration = Duration::from_secs(120);
+
+/// Runs this test alone, in a process of its own: this binary, by exact name,
+/// on one thread. The count the test checks,
+/// `crate::task::UNCLAIMED_SIGTRAPS_SUPPRESSED`, is shared by every test in a
+/// process, so a test running beside it can add its own unclaimed SIGTRAP
+/// between the test's two reads. The process must report exactly this one
+/// test passed, so a run that selected no test cannot pass.
+fn run_alone() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST_NAME, "--exact", "--test-threads=1", "--nocapture"])
+        .env(ALONE, TEST_NAME)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + ALONE_BOUND;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the test's own process did not end within {ALONE_BOUND:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let text = reader.join().unwrap();
+    print!("{text}");
+    assert!(status.success(), "the test's own process failed: {status}");
+    assert!(
+        text.contains("test result: ok. 1 passed; 0 failed"),
+        "the test's own process did not run exactly this test"
+    );
+}
+
 /// The interrupted step past the target branch at an in-place instruction is
 /// witnessed exactly once; the breakpoint's trap, which no Tool sees, is
 /// disregarded, the steps resume after it, and the event is delivered once,
 /// with no second witness. The guest's buffer shows the instruction ran to
-/// completion.
+/// completion. It runs alone in a process of its own (`run_alone`).
 #[test]
 fn an_interrupted_in_place_step_past_the_target_is_witnessed_once() {
     crate::ret_without_perf!();
+    if std::env::var(ALONE).as_deref() != Ok(TEST_NAME) {
+        run_alone();
+        return;
+    }
     *PROBE.lock().unwrap() = Some(Probe::default());
     let _ = reverie::take_skid_overshoot_count();
     let suppressed_before = crate::task::UNCLAIMED_SIGTRAPS_SUPPRESSED.load(Ordering::SeqCst);

@@ -36,6 +36,7 @@ use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::LocalMemory;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::SyscallInfo;
@@ -601,6 +602,15 @@ pub struct ToolHost<T: Tool, R: HostRuntime> {
     /// until the clone returns, and the record must exist before the
     /// child can be signalled as a thread).
     birth_stacks: SpinMutex<HashMap<i32, (usize, usize)>>,
+    /// Bumped, with a futex wake, each time a parent publishes the Tool
+    /// state it derived for a newborn thread (`forward_thread_creation`).
+    /// A newborn waits on it for its own state instead of building one
+    /// without its parent (`await_published_birth_state`).
+    birth_publications: core::sync::atomic::AtomicU32,
+    /// The runtime's TLS module constants for the birth-time TLS identity
+    /// gate, cached when thread admission is enabled
+    /// (`set_thread_admission`); `None` refuses every SETTLS birth.
+    tls_constants: Option<TlsConstants>,
     native_threads: Option<native_state::NativeThreads<T::ThreadState>>,
     // Prepared only by the ordinary installer, before publication. Keeping it
     // outside `states` preserves the real first-event lifecycle callbacks.
@@ -1057,6 +1067,8 @@ where
             install_gate: SpinMutex::new(()),
             admit_threads: false,
             birth_stacks: SpinMutex::new(HashMap::new()),
+            birth_publications: core::sync::atomic::AtomicU32::new(0),
+            tls_constants: None,
             native_threads: None,
             ordinary_root_state: SpinMutex::new(None),
             #[cfg(feature = "exec-private-init")]
@@ -1140,14 +1152,16 @@ where
     ///   that is mid-exchange answers EBUSY (by contract), which a
     ///   guest `dup2` onto that number surfaces as a refusal Linux
     ///   would not produce.
-    /// - `ThreadBirth` without `CLONE_SETTLS` runs the whole
-    ///   admission on the parent's TLS (the trampoline never
-    ///   changes FS): the parent's `LOCAL_DISPATCHES`,
-    ///   `DISPATCH_DEPTH`, `TOOL_CALLBACK_ACTIVE`, `IN_HANDLER`
-    ///   and `COMMITTED_STACKS` cells are written by two threads
-    ///   at once (the last is a non-atomic `RefCell`). Refusing
-    ///   no-SETTLS births by name, or giving admission
-    ///   runtime-owned TLS, is enabling-slice work.
+    /// - A `ThreadBirth` must carry `CLONE_SETTLS` onto a fresh
+    ///   glibc thread block of its own, or the birth-time TLS
+    ///   identity gate (`birth_tls_gate`) refuses it by name
+    ///   before any clone: without its own TLS, admission would
+    ///   run on the parent's (the trampoline never changes FS),
+    ///   writing the parent's `LOCAL_DISPATCHES`, `DISPATCH_DEPTH`,
+    ///   `TOOL_CALLBACK_ACTIVE`, `IN_HANDLER` and `COMMITTED_STACKS`
+    ///   cells from two threads at once. The gate is glibc- and
+    ///   x86_64-only, and checks guest-writable TLS before the
+    ///   clone.
     /// - A birth whose thread-start callback ends the thread
     ///   leaks its 64 KiB birth-stack mapping (and its birth
     ///   record) until process exit or exec — measured at about
@@ -1180,7 +1194,16 @@ where
     ///   parent's). With sibling threads, a call outside a fork child
     ///   would release a lock a live thread holds. It must check
     ///   first.
+    ///
+    /// Enabling caches the runtime's TLS module constants for the
+    /// birth-time TLS identity gate and marks this (the enabling)
+    /// thread's TLS identity canary as seen, both before admission is
+    /// on, so no birth can copy an unmarked block of this thread.
+    /// Enabling must run single-threaded: only this thread is marked.
     pub fn set_thread_admission(&mut self, enabled: bool) {
+        if enabled {
+            self.tls_constants = cache_tls_constants();
+        }
         self.admit_threads = enabled;
     }
 
@@ -1196,6 +1219,9 @@ where
         })
     }
 
+    /// A parentless state: the root's (prepared by the ordinary installer
+    /// when it was), or a thread first seen at a dispatch. Never a born
+    /// thread's: its parent derives that one (`forward_thread_creation`).
     fn new_thread_state(&self, tool: &ToolProcess<T>, tid: Pid) -> T::ThreadState {
         if tid == self.root_pid
             && let Some(state) = self.ordinary_root_state.lock().take()
@@ -1203,6 +1229,43 @@ where
             return state;
         }
         tool.init_thread_state(tid, None)
+    }
+
+    /// Lease newborn `tid`'s state, which its parent derives from its own
+    /// and publishes right after the creating clone returns
+    /// (`forward_thread_creation`). Waits for that publication, with no
+    /// parent-liveness check: the parent publishes within its own creating
+    /// call, between the clone and its return, and nothing on that path
+    /// ends only the parent's thread (its fatal paths end the whole thread
+    /// group). A Tool `init_thread_state` that ended its own thread there
+    /// would leave the newborn waiting.
+    fn await_published_birth_state(&self, tid: Pid) -> thread_lease::Lease<'_, T::ThreadState> {
+        loop {
+            // Read the generation before looking, so a publication after
+            // the look changes the word and the wait below returns at once.
+            let seen = self
+                .birth_publications
+                .load(core::sync::atomic::Ordering::Acquire);
+            if let Some(lease) = self.states.checkout_born(tid.as_raw()) {
+                return lease;
+            }
+            // SAFETY: a private futex wait on this host's own word, which
+            // lives for the process; a stale `seen` returns at once, and a
+            // spurious wake only repeats the look.
+            unsafe {
+                raw_syscall6(
+                    libc::SYS_futex,
+                    [
+                        core::ptr::from_ref(&self.birth_publications) as u64,
+                        (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as u64,
+                        u64::from(seen),
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            }
+        }
     }
 
     /// Install the inactive native exec driver exactly once, before dispatch.
@@ -1932,9 +1995,18 @@ where
                 };
                 // SAFETY: creation_admission classified this exact call
                 // ThreadBirth above; the event is this dispatch's live
-                // guest event with its saved context.
-                guest.event.result =
-                    unsafe { (birth.forward)(birth.host, number, args, guest.event) };
+                // guest event with its saved context, and the state is
+                // this thread's, leased for the whole call.
+                guest.event.result = unsafe {
+                    (birth.forward)(
+                        birth.host,
+                        guest.tid,
+                        core::ptr::from_ref(&*guest.state).cast(),
+                        number,
+                        args,
+                        guest.event,
+                    )
+                };
                 return;
             } else if number == libc::SYS_clone3
                 && self.admit_threads
@@ -2653,9 +2725,8 @@ fn finish_ending<T: Tool + 'static, R: HostRuntime>(
 /// inside the caller's allocation scope) and immediately before
 /// the terminal action in every arm. The birth-admission caller
 /// uses it to drop its dispatch guards, which the
-/// never-returning terminal action would otherwise leak on
-/// whichever TLS the admission ran (the parent's, without
-/// CLONE_SETTLS).
+/// never-returning terminal action would otherwise leak on the
+/// newborn's own TLS (CLONE_SETTLS is required).
 fn finish_ending_releasing<T: Tool + 'static, R: HostRuntime>(
     host: &ToolHost<T, R>,
     lease: thread_lease::Lease<'_, T::ThreadState>,
@@ -3099,11 +3170,13 @@ struct NativeGuestView<'callback, G: GlobalTool> {
 /// Type-erased physical thread creation for one host instantiation:
 /// performs an admitted CLONE_THREAD creation and returns in the parent
 /// only (child tid or negative errno); the child starts life in the
-/// birth path and never returns through the injecting frames.
+/// birth path and never returns through the injecting frames. The
+/// caller passes its own tid and its live thread state (type-erased),
+/// from which the newborn's state is derived in the caller's context.
 #[derive(Clone, Copy)]
 struct ThreadBirthOps {
     host: usize,
-    forward: unsafe fn(usize, i64, [u64; 6], &SyscallEvent) -> i64,
+    forward: unsafe fn(usize, Pid, *const (), i64, [u64; 6], &mut SyscallEvent) -> i64,
 }
 
 pub struct InGuest<'a, T: Tool, R: HostRuntime> {
@@ -4431,19 +4504,433 @@ struct ThreadBirth<T: Tool, R: HostRuntime> {
 // the birth was dispatched from.
 unsafe impl<T: Tool, R: HostRuntime> Send for ThreadBirth<T, R> {}
 
+/// The image value of the runtime's TLS identity canary: every static TLS
+/// block the C library builds for this module starts with it (`.tdata`).
+const TLS_CANARY_FRESH: u64 = 0x7f3a_91c4_5be2_0d61;
+/// The value the runtime writes into a canary it has seen: the enabling
+/// thread's, a newborn's before its clone, and a newborn's own at
+/// admission. A copy of such a block is therefore never taken for fresh.
+const TLS_CANARY_SEEN: u64 = 0x2c6e_d8f1_0a47_b395;
+// A zero image value would place the canary in `.tbss`, where a zeroed
+// block would pass for fresh.
+const _: () = assert!(TLS_CANARY_FRESH != 0 && TLS_CANARY_SEEN != TLS_CANARY_FRESH);
+
+thread_local! {
+    /// The runtime's TLS identity canary, read by the birth-time TLS gate's
+    /// check 5 in a new thread's block before its clone.
+    static TLS_IDENTITY_CANARY: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(TLS_CANARY_FRESH) };
+}
+
+/// The runtime module's TLS constants, cached at enablement: its module id
+/// and the signed offsets, from a thread pointer, of its static TLS block
+/// and of the canary within that block (x86_64 TLS variant II: negative).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct TlsConstants {
+    modid: usize,
+    block_off: isize,
+    canary_off: isize,
+}
+
+/// One loaded object, as the dynamic loader reports it: its PT_LOAD
+/// address ranges, TLS module id, this thread's TLS block address for it
+/// (0 when none) and its PT_TLS size.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct TlsObject {
+    load: Vec<(usize, usize)>,
+    modid: usize,
+    tls_data: usize,
+    memsz: usize,
+}
+
+/// Why no TLS constants could be cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+enum TlsConstantsMissing {
+    /// No loaded object contains the runtime's code.
+    NoObject,
+    /// The runtime's object has no TLS module (id 0).
+    NoModule,
+    /// The runtime's object has no static TLS block in this thread.
+    NoBlock,
+    /// The canary does not lie inside the runtime's TLS block.
+    CanaryOutside,
+    /// An offset does not fit a signed word.
+    Overflow,
+}
+
+/// Select the runtime's TLS constants from the loaded objects: the object
+/// containing `code_addr` must have a TLS module and a block in this
+/// thread (`tp`), and the canary at `canary_addr` must lie inside it.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn select_tls_constants(
+    objects: &[TlsObject],
+    code_addr: usize,
+    canary_addr: usize,
+    tp: usize,
+) -> Result<TlsConstants, TlsConstantsMissing> {
+    let object = objects
+        .iter()
+        .find(|object| {
+            object
+                .load
+                .iter()
+                .any(|&(start, end)| (start..end).contains(&code_addr))
+        })
+        .ok_or(TlsConstantsMissing::NoObject)?;
+    if object.modid == 0 {
+        return Err(TlsConstantsMissing::NoModule);
+    }
+    if object.tls_data == 0 {
+        return Err(TlsConstantsMissing::NoBlock);
+    }
+    let block_off = (object.tls_data as isize)
+        .checked_sub(tp as isize)
+        .ok_or(TlsConstantsMissing::Overflow)?;
+    let canary_off = (canary_addr as isize)
+        .checked_sub(tp as isize)
+        .ok_or(TlsConstantsMissing::Overflow)?;
+    let within = canary_off
+        .checked_sub(block_off)
+        .ok_or(TlsConstantsMissing::Overflow)?;
+    let memsz = isize::try_from(object.memsz).map_err(|_| TlsConstantsMissing::Overflow)?;
+    if within < 0 || within >= memsz {
+        return Err(TlsConstantsMissing::CanaryOutside);
+    }
+    Ok(TlsConstants {
+        modid: object.modid,
+        block_off,
+        canary_off,
+    })
+}
+
+/// The loaded objects, from the dynamic loader. It takes the loader's
+/// lock, so it runs only at enablement, never inside a dispatch.
+#[cfg(target_arch = "x86_64")]
+fn loaded_tls_objects() -> Vec<TlsObject> {
+    unsafe extern "C" fn visit(
+        info: *mut libc::dl_phdr_info,
+        _size: usize,
+        data: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: `data` is the vector passed below, for this call only;
+        // `info` and its program headers are the loader's, valid here.
+        let objects = unsafe { &mut *data.cast::<Vec<TlsObject>>() };
+        let info = unsafe { &*info };
+        let mut object = TlsObject {
+            modid: info.dlpi_tls_modid,
+            tls_data: info.dlpi_tls_data as usize,
+            ..TlsObject::default()
+        };
+        for index in 0..usize::from(info.dlpi_phnum) {
+            let header = unsafe { &*info.dlpi_phdr.add(index) };
+            let start = (info.dlpi_addr as usize).wrapping_add(header.p_vaddr as usize);
+            match header.p_type {
+                libc::PT_LOAD => object
+                    .load
+                    .push((start, start.wrapping_add(header.p_memsz as usize))),
+                libc::PT_TLS => object.memsz = header.p_memsz as usize,
+                _ => {}
+            }
+        }
+        objects.push(object);
+        0
+    }
+    let mut objects = Vec::new();
+    // SAFETY: the callback only reads the loader's records and appends to
+    // `objects`, which outlives the call.
+    unsafe { libc::dl_iterate_phdr(Some(visit), (&raw mut objects).cast()) };
+    objects
+}
+
+/// This thread's thread pointer (the FS base), by a raw ARCH_GET_FS.
+#[cfg(target_arch = "x86_64")]
+fn thread_pointer() -> Option<usize> {
+    let mut base = 0_u64;
+    // SAFETY: ARCH_GET_FS writes the FS base to `base`.
+    let rc = unsafe {
+        raw_syscall6(
+            libc::SYS_arch_prctl,
+            [0x1003, (&raw mut base) as u64, 0, 0, 0, 0],
+        )
+    };
+    (rc == 0).then_some(base as usize)
+}
+
+/// Cache the runtime's TLS constants, then mark this (the enabling)
+/// thread's canary as seen. `None` refuses every SETTLS birth (R0).
+fn cache_tls_constants() -> Option<TlsConstants> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let constants = thread_pointer().and_then(|tp| {
+            let canary_addr = TLS_IDENTITY_CANARY.with(|canary| canary.as_ptr() as usize);
+            select_tls_constants(
+                &loaded_tls_objects(),
+                select_tls_constants as *const () as usize,
+                canary_addr,
+                tp,
+            )
+            .ok()
+        });
+        TLS_IDENTITY_CANARY.with(|canary| canary.set(TLS_CANARY_SEEN));
+        constants
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+/// Why the birth-time TLS identity gate refused a thread birth. Every
+/// refusal is EOPNOTSUPP, `UnsupportedOperation::ThreadCreation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+enum BirthTlsRefusal {
+    /// G8: no CLONE_SETTLS.
+    NoSettls,
+    /// R0: the runtime's TLS constants are not cached.
+    UnknownModule,
+    /// R0 off x86_64, where no TLS identity check exists.
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    NotX86_64,
+    Check1,
+    Check2,
+    Check3,
+    Check4,
+    Check5,
+    /// R6: a read or the canary stamp failed, or an address overflowed.
+    Unreadable,
+}
+
+impl BirthTlsRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NoSettls => {
+                "thread birth: CLONE_SETTLS is required (a thread without its own TLS would run \
+                 admission on its parent's)"
+            }
+            Self::UnknownModule => "thread birth: the runtime's TLS module is not known",
+            Self::NotX86_64 => "thread birth: TLS identity checks exist only on x86_64",
+            Self::Check1 => "thread birth: TLS check 1 (the new thread's TLS is its parent's)",
+            Self::Check2 => "thread birth: TLS check 2 (no glibc thread header at the new TLS)",
+            Self::Check3 => "thread birth: TLS check 3 (the new thread's DTV is its parent's)",
+            Self::Check4 => {
+                "thread birth: TLS check 4 (the DTV does not route the runtime to the new block)"
+            }
+            Self::Check5 => {
+                "thread birth: TLS check 5 (the runtime's TLS block is not a fresh image)"
+            }
+            Self::Unreadable => "thread birth: the new thread's TLS could not be read",
+        }
+    }
+}
+
+/// The five TLS identity checks on a new thread's TLS at `child_tls`,
+/// against the parent's thread pointer and DTV, through `read` (8-byte
+/// words; false when not every byte was copied). The first miss decides.
+/// The admit decision is checks 2, 4 and 5 with every read complete;
+/// checks 1 and 3 refine the label (1 implies 3 fails, 3 implies 4 fails).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn tls_identity(
+    read: &mut impl FnMut(usize, &mut [u8]) -> bool,
+    parent_tp: usize,
+    dtv_parent: usize,
+    child_tls: usize,
+    constants: &TlsConstants,
+) -> Result<(), BirthTlsRefusal> {
+    let mut word = |address: Option<usize>| -> Result<usize, BirthTlsRefusal> {
+        let address = address.ok_or(BirthTlsRefusal::Unreadable)?;
+        let mut bytes = [0_u8; 8];
+        if read(address, &mut bytes) {
+            Ok(u64::from_ne_bytes(bytes) as usize)
+        } else {
+            Err(BirthTlsRefusal::Unreadable)
+        }
+    };
+    if child_tls == parent_tp {
+        return Err(BirthTlsRefusal::Check1);
+    }
+    let header = word(Some(child_tls))?;
+    let header_self = word(child_tls.checked_add(16))?;
+    if header != child_tls || header_self != child_tls {
+        return Err(BirthTlsRefusal::Check2);
+    }
+    let dtv_child = word(child_tls.checked_add(8))?;
+    if dtv_child == dtv_parent {
+        return Err(BirthTlsRefusal::Check3);
+    }
+    let entry = word(
+        constants
+            .modid
+            .checked_mul(16)
+            .and_then(|offset| dtv_child.checked_add(offset)),
+    )?;
+    let block = child_tls
+        .checked_add_signed(constants.block_off)
+        .ok_or(BirthTlsRefusal::Unreadable)?;
+    if entry != block {
+        return Err(BirthTlsRefusal::Check4);
+    }
+    let canary = word(child_tls.checked_add_signed(constants.canary_off))?;
+    if canary as u64 != TLS_CANARY_FRESH {
+        return Err(BirthTlsRefusal::Check5);
+    }
+    Ok(())
+}
+
+/// The birth-time TLS identity gate (G8, R0, checks 1-5 and R6), run in the
+/// parent before anything of the birth is mapped, cloned or published.
+/// Returns the address of the new thread's canary cell, for the stamp.
+fn birth_tls_gate(
+    constants: Option<TlsConstants>,
+    flags: u64,
+    child_tls: usize,
+) -> Result<usize, BirthTlsRefusal> {
+    if flags & libc::CLONE_SETTLS as u64 == 0 {
+        return Err(BirthTlsRefusal::NoSettls);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let constants = constants.ok_or(BirthTlsRefusal::UnknownModule)?;
+        let parent_tp = thread_pointer().ok_or(BirthTlsRefusal::Unreadable)?;
+        let mut bytes = [0_u8; 8];
+        let dtv_parent_at = parent_tp
+            .checked_add(8)
+            .ok_or(BirthTlsRefusal::Unreadable)?;
+        if !read_guest(dtv_parent_at, &mut bytes) {
+            return Err(BirthTlsRefusal::Unreadable);
+        }
+        let dtv_parent = u64::from_ne_bytes(bytes) as usize;
+        tls_identity(
+            &mut |address, buffer: &mut [u8]| read_guest(address, buffer),
+            parent_tp,
+            dtv_parent,
+            child_tls,
+            &constants,
+        )?;
+        child_tls
+            .checked_add_signed(constants.canary_off)
+            .ok_or(BirthTlsRefusal::Unreadable)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (constants, child_tls);
+        Err(BirthTlsRefusal::NotX86_64)
+    }
+}
+
+/// Copies `bytes` into guest memory at `address` without the guest's
+/// protection keys (process_vm_writev against this thread's own id); false
+/// unless every byte was copied.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn write_guest(address: usize, bytes: &[u8]) -> bool {
+    let local = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: address as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // A thread id names this address space even after the thread-group
+    // leader has exited, when its process id no longer does.
+    let tid = unsafe { raw_syscall6(libc::SYS_gettid, [0; 6]) };
+    if tid < 0 {
+        return false;
+    }
+    let written = unsafe {
+        raw_syscall6(
+            libc::SYS_process_vm_writev,
+            [
+                tid as u64,
+                (&raw const local) as u64,
+                1,
+                (&raw const remote) as u64,
+                1,
+                0,
+            ],
+        )
+    };
+    written == bytes.len() as i64
+}
+
+/// The canary stamp before a thread birth's clone could not be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CanaryStampFailed;
+
+/// Stamp, clone, restore. Writes `TLS_CANARY_SEEN` into the new thread's
+/// canary `cell` before `clone`, so a copy of its block taken after the
+/// clone is not fresh. If the clone fails, writes `TLS_CANARY_FRESH` back,
+/// so a retry on the same block (the C library's clone3-to-clone fallback
+/// on ENOSYS) passes check 5 again; a failed write-back leaves the block
+/// marked, and the retry is refused (fail-closed). `Err` when the stamp
+/// itself failed, in which case `clone` is never called.
+fn stamp_clone_restore(
+    write: &mut impl FnMut(usize, u64) -> bool,
+    cell: usize,
+    clone: impl FnOnce() -> i64,
+) -> Result<i64, CanaryStampFailed> {
+    if !write(cell, TLS_CANARY_SEEN) {
+        return Err(CanaryStampFailed);
+    }
+    let result = clone();
+    if result < 0 {
+        let _ = write(cell, TLS_CANARY_FRESH);
+    }
+    Ok(result)
+}
+
+/// Record a birth refusal as the event's typed refusal. On the dispatch and
+/// tail paths it stays there: it is the guest syscall's terminal record,
+/// which no live Tool callback consumes (event.rs,
+/// `SyscallEvent::unsupported_refusal`). On `inject` it is moved to the
+/// guest view, where the injecting Tool reads it, and the event's prior
+/// record is restored.
+fn record_birth_refusal(event: &mut SyscallEvent, refusal: BirthTlsRefusal) -> i64 {
+    event.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
+        reverie::UnsupportedOperation::ThreadCreation,
+        Errno::EOPNOTSUPP,
+        refusal.reason(),
+    ));
+    -i64::from(libc::EOPNOTSUPP)
+}
+
+/// Test switch: skip the newborn's own canary stamp, so that only the
+/// parent's stamp before the clone can mark the newborn's block.
+#[cfg(test)]
+static SKIP_NEWBORN_CANARY_STAMP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Perform one admitted `CLONE_THREAD` creation physically and return in
 /// the parent only. The child starts in [`thread_birth_admit`] on a
 /// runtime birth stack and resumes as guest code from its clone return;
 /// it never returns through the injecting frames it shares memory with.
 ///
+/// Before anything of the birth is mapped or cloned, the birth-time TLS
+/// identity gate (`birth_tls_gate`) refuses a birth without CLONE_SETTLS,
+/// or onto TLS that is not a fresh glibc thread block of its own, with a
+/// typed refusal on `event` (`record_birth_refusal`) and `-EOPNOTSUPP`.
+/// An admitted birth's canary is stamped before the clone and restored if
+/// the clone fails (`stamp_clone_restore`).
+///
+/// The child's Tool state is derived here, in the parent's context, from
+/// the parent's live state immediately upon the creating call, as
+/// [`Tool::init_thread_state`] documents (its `parent` is `None` only for
+/// the root of the guest process tree), and published for the child,
+/// which waits for it before its lease.
+///
 /// # Safety
 /// `host` must be the live `ToolHost<T, R>` this pointer was taken from,
+/// `parent_state` the calling dispatch's own `T::ThreadState` (thread
+/// `parent_tid`'s, which the caller holds leased for the whole call),
 /// and `event` the dispatch's event for the clone call.
 unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
     host: usize,
+    parent_tid: Pid,
+    parent_state: *const (),
     number: i64,
     args: [u64; 6],
-    event: &SyscallEvent,
+    event: &mut SyscallEvent,
 ) -> i64 {
     let host = unsafe { &*(host as *const ToolHost<T, R>) };
     if event.context == 0
@@ -4480,7 +4967,7 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
     // kernel's read could turn the admitted thread shape into a
     // shared-VM process the birth admission would then run in.
     let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
-    let physical_args = if number == libc::SYS_clone3 {
+    let (physical_args, flags, child_tls) = if number == libc::SYS_clone3 {
         let size = match copy_guest_clone_args(args[0], args[1], event.guest_pkru, &mut record) {
             Ok(size) => size,
             Err(Unperformed::Failed(errno)) => return -i64::from(errno),
@@ -4497,12 +4984,24 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
         if fields[5] != 0 {
             guest_regs[1] = fields[5].saturating_add(fields[6]);
         }
-        [record.as_ptr() as u64, size as u64, 0, 0, 0, 0]
+        // Flags and TLS from the checked copy (clone_args words 0 and 7).
+        (
+            [record.as_ptr() as u64, size as u64, 0, 0, 0, 0],
+            fields[0],
+            fields[7] as usize,
+        )
     } else {
         if args[1] != 0 {
             guest_regs[1] = args[1];
         }
-        args
+        // x86_64 clone is (flags, stack, parent_tid, child_tid, tls).
+        (args, args[0], args[4] as usize)
+    };
+    // The birth-time TLS identity gate, before anything of the birth is
+    // mapped, cloned or published: a refused birth leaves no state.
+    let canary_cell = match birth_tls_gate(host.tls_constants, flags, child_tls) {
+        Ok(cell) => cell,
+        Err(refusal) => return record_birth_refusal(event, refusal),
     };
     // SAFETY: anonymous private mapping owned by this birth until the
     // child registers it for retire-time release.
@@ -4537,8 +5036,19 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
         args,
         birth_stack: (birth_base, BIRTH_STACK_BYTES),
     });
-    let result = unsafe {
-        crate::trap::thread_clone(number, physical_args, core::ptr::addr_of_mut!(birth.trap))
+    // Stamp the new thread's canary before the clone and restore it if the
+    // clone fails (`stamp_clone_restore`). A failed stamp takes the
+    // failed clone's cleanup below and is refused as unreadable TLS.
+    let stamped = stamp_clone_restore(
+        &mut |address, value: u64| write_guest(address, &value.to_ne_bytes()),
+        canary_cell,
+        || unsafe {
+            crate::trap::thread_clone(number, physical_args, core::ptr::addr_of_mut!(birth.trap))
+        },
+    );
+    let result = match stamped {
+        Ok(result) => result,
+        Err(CanaryStampFailed) => -i64::from(libc::EOPNOTSUPP),
     };
     if result < 0 {
         // No child: reclaim the stack and record on the parent side.
@@ -4549,10 +5059,55 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
             );
         }
         drop(birth);
+        if stamped.is_err() {
+            return record_birth_refusal(event, BirthTlsRefusal::Unreadable);
+        }
         return result;
     }
     // The child owns the record and the birth stack from here.
     core::mem::forget(birth);
+    // Derive the child's state from this thread's, here in the parent's
+    // context, and publish it: the child waits for it before its lease
+    // (`ToolHost::await_published_birth_state`) and never builds a
+    // parentless one.
+    let child = Pid::from_raw(result as i32);
+    let state = {
+        let tool = host.tool_process().unwrap_or_else(|| fatal(126));
+        // SAFETY: the caller's live, leased state (this function's
+        // contract); only this thread reads it, before returning.
+        let parent = unsafe { &*parent_state.cast::<T::ThreadState>() };
+        tool.init_thread_state(child, Some((parent_tid, parent)))
+    };
+    // Published as a newborn's slot, which only the newborn's own birth
+    // checkout takes: a dispatch on its tid before that lease is refused
+    // (fatal 126 at the dispatch), never run ahead of its thread-start.
+    if host.states.try_publish_born(child.as_raw(), state).is_err() {
+        // A slot already exists for the tid this very clone just
+        // created (a dispatch on the newborn made one before this
+        // publication): a host invariant break.
+        tool_fatal(
+            126,
+            &Error::from(io::Error::other(
+                "thread birth: a state already exists for the newborn thread",
+            )),
+        );
+    }
+    host.birth_publications
+        .fetch_add(1, core::sync::atomic::Ordering::Release);
+    // SAFETY: a private futex wake on the host's own word.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_futex,
+            [
+                core::ptr::from_ref(&host.birth_publications) as u64,
+                (libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG) as u64,
+                i32::MAX as u64,
+                0,
+                0,
+                0,
+            ],
+        );
+    }
     result
 }
 
@@ -4579,13 +5134,25 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
     // registry inserts below would take glibc malloc under the
     // birth_stacks/slots locks — a lock-order inversion against
     // glibc fork's arena prepare on a sibling's fork. The scratch
-    // scope would additionally clear COMMITTED_STACKS, which must
-    // never happen here: without CLONE_SETTLS this admission runs
-    // on the parent's TLS, so clearing would free arenas the
-    // parent's live dispatch still references. The scope is
-    // dropped explicitly before the never-returning resume below,
-    // so DISPATCH_DEPTH is also restored on whichever TLS this is.
+    // scope would additionally clear COMMITTED_STACKS, which
+    // admission has no business doing: CLONE_SETTLS is required
+    // (`birth_tls_gate`), so this runs on the newborn's own fresh
+    // TLS, never on a parent whose live dispatch still references
+    // its committed arenas. The scope is dropped explicitly before
+    // the never-returning resume below, so DISPATCH_DEPTH is also
+    // restored on the newborn's TLS.
     let allocation_scope = super::alloc::enter_dispatch();
+    // The newborn marks its own TLS identity canary as seen (a backstop to
+    // the parent's stamp before the clone): a later copy of this thread's
+    // live block is then never taken for a fresh one. CLONE_SETTLS is
+    // required, so this is the newborn's own block.
+    #[cfg(test)]
+    let stamp = !SKIP_NEWBORN_CANARY_STAMP.load(core::sync::atomic::Ordering::Acquire);
+    #[cfg(not(test))]
+    let stamp = true;
+    if stamp {
+        TLS_IDENTITY_CANARY.with(|canary| canary.set(TLS_CANARY_SEEN));
+    }
     let host = unsafe { &*birth.host };
     let tid = raw_pid(libc::SYS_gettid);
     let pid = raw_pid(libc::SYS_getpid);
@@ -4600,17 +5167,15 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
     // thread's first RPC (slice 2), between lease and first callback use.
     let tool = host.tool_process().unwrap_or_else(|| fatal(126));
     let _active = host.begin_dispatch();
-    let mut lease = host
-        .states
-        .checkout(tid.as_raw(), || host.new_thread_state(&tool, tid))
-        .unwrap_or_else(|| fatal(126));
+    // The state the parent derived from its own and published right after
+    // the clone (`forward_thread_creation`), never a parentless one built
+    // here. Any other dispatch on this tid before this lease is a host
+    // invariant break, ended with 126 whichever side of the publication it
+    // falls: before it, its slot makes the publication fail; after it, the
+    // newborn's slot refuses every checkout but this one.
+    let mut lease = host.await_published_birth_state(tid);
     if let Err(error) = host.runtime.verify_thread_admission(tid) {
         tool_fatal(126, &Error::from(error));
-    }
-    if !lease.is_new() {
-        // A birth whose state already exists is a host invariant break:
-        // this thread was just created by this very clone.
-        fatal(126);
     }
     let mut event = SyscallEvent {
         number: birth.number,
@@ -4670,8 +5235,7 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
             // on every other dispatch path — and are released by
             // the hook immediately before the terminal action,
             // restoring the counters/depth this admission raised
-            // on whichever TLS it ran (the parent's, without
-            // SETTLS).
+            // on the newborn's own TLS (CLONE_SETTLS is required).
             host.birth_stacks.lock().remove(&tid.as_raw());
             let mut guards = Some((_active, allocation_scope));
             finish_ending_releasing(host, lease, (tid, pid), ending, &mut || {
@@ -4685,8 +5249,8 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
     drop(_active);
     // resume_guest_context never returns, so no guard drop would
     // run after it: release the allocation scope explicitly here,
-    // restoring DISPATCH_DEPTH on whichever thread's TLS this
-    // admission ran (the parent's, without CLONE_SETTLS).
+    // restoring DISPATCH_DEPTH on the newborn's own TLS
+    // (CLONE_SETTLS is required).
     drop(allocation_scope);
     // The context outlives the box on the birth stack copy below; read
     // the registers out before freeing the record.
@@ -5188,27 +5752,27 @@ unsafe fn runtime_tool_syscall(number: Sysno, args: [usize; 6]) -> Result<usize,
 // The primitives pass the same ending check. Exact-copy helpers may shortcut
 // empty buffers without invoking one; the native-user write stays unsupported.
 impl MemoryAccess for GuestMemory<'_> {
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [io::IoSliceMut],
     ) -> Result<usize, Errno> {
         self.check()?;
         match &self.kind {
-            GuestMemoryKind::Local(memory) => memory.read_vectored(read_from, write_to),
-            GuestMemoryKind::Native(memory) => memory.read_vectored(read_from, write_to),
+            GuestMemoryKind::Local(memory) => memory.read_remote_vectored(read_from, write_to),
+            GuestMemoryKind::Native(memory) => memory.read_remote_vectored(read_from, write_to),
         }
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[io::IoSlice],
-        write_to: &mut [io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> Result<usize, Errno> {
         self.check()?;
         match &mut self.kind {
-            GuestMemoryKind::Local(memory) => memory.write_vectored(read_from, write_to),
-            GuestMemoryKind::Native(memory) => memory.write_vectored(read_from, write_to),
+            GuestMemoryKind::Local(memory) => memory.write_remote_vectored(read_from, write_to),
+            GuestMemoryKind::Native(memory) => memory.write_remote_vectored(read_from, write_to),
         }
     }
 
@@ -5559,10 +6123,29 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             let Some(birth) = self.thread_birth else {
                 return Err(Errno::EOPNOTSUPP);
             };
+            let prior = self.event.unsupported_refusal.take();
             // SAFETY: creation_admission just classified this exact call
             // as an admissible thread shape, and the event is this
-            // dispatch's live guest event with its saved context.
-            let result = unsafe { (birth.forward)(birth.host, number, raw_args, self.event) };
+            // dispatch's live guest event with its saved context; the
+            // state is this thread's, leased for the whole call.
+            let result = unsafe {
+                (birth.forward)(
+                    birth.host,
+                    self.tid,
+                    core::ptr::from_ref(&*self.state).cast(),
+                    number,
+                    raw_args,
+                    self.event,
+                )
+            };
+            // A birth refused before its clone records its typed refusal on
+            // the event. For an injected call it belongs to the injecting
+            // Tool, which reads it from this guest view
+            // (`take_unsupported_refusal`), and the event keeps its prior
+            // record: an injection refusal a Tool handles is never attributed
+            // to the event (event.rs, `SyscallEvent::unsupported_refusal`).
+            self.unsupported_refusal = self.event.unsupported_refusal.take();
+            self.event.unsupported_refusal = prior;
             return Errno::from_ret(result as usize).map(|value| value as i64);
         }
 
@@ -5929,8 +6512,18 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             match self.thread_birth {
                 Some(birth) => {
                     // SAFETY: classified ThreadBirth just above; the
-                    // event is this dispatch's live guest event.
-                    let result = unsafe { (birth.forward)(birth.host, number, args, self.event) };
+                    // event is this dispatch's live guest event, and the
+                    // state is this thread's, leased for the whole call.
+                    let result = unsafe {
+                        (birth.forward)(
+                            birth.host,
+                            self.tid,
+                            core::ptr::from_ref(&*self.state).cast(),
+                            number,
+                            args,
+                            self.event,
+                        )
+                    };
                     self.tail.set_result(result);
                 }
                 None => self.tail.set_result(-i64::from(libc::EOPNOTSUPP)),
@@ -6247,8 +6840,24 @@ mod process_owner_tests {
     /// When set, the getpid handler rendezvouses on this barrier, so two
     /// dispatches must be inside the Tool at once for either to proceed.
     static RENDEZVOUS: Mutex<Option<std::sync::Arc<std::sync::Barrier>>> = Mutex::new(None);
-    /// When set, Probe's thread-start ends the newborn thread.
+    /// When set, Probe's thread-start ends a thread it recorded as a
+    /// newborn of this process (`NEWBORNS`); any other thread, such as a
+    /// test's own thread first seen by a dispatch, starts normally.
     static END_ON_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// The threads `init_thread_state` derived from a parent of this very
+    /// process: the only threads END_ON_START may end. Each record is taken
+    /// at that thread's own start, so a later thread reusing its tid is not
+    /// ended by it.
+    static NEWBORNS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    /// Takes `tid`'s newborn record; true if there was one.
+    fn take_newborn(tid: i32) -> bool {
+        let mut newborns = NEWBORNS.lock().unwrap();
+        let found = newborns.iter().position(|&newborn| newborn == tid);
+        if let Some(index) = found {
+            newborns.swap_remove(index);
+        }
+        found.is_some()
+    }
     /// Dispatch depth the Probe's on_exit_thread observed.
     static EXIT_SEEN_DEPTH: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(usize::MAX);
@@ -9249,7 +9858,7 @@ mod process_owner_tests {
             if let Some(base) = crumb::active_base() {
                 let iteration =
                     crumb::CURRENT_ITER.load(std::sync::atomic::Ordering::Acquire) as u32;
-                if parent.is_some() {
+                if parent.is_some_and(|(_, snapshot)| snapshot.pid != self.pid) {
                     crumb_lookup_publish(
                         crumb::KIND_FORK,
                         self.pid as u32,
@@ -9291,10 +9900,26 @@ mod process_owner_tests {
                     }
                 }
             }
-            assert_eq!(tid, raw_pid(libc::SYS_gettid));
-            if let Some((parent_tid, snapshot)) = parent {
-                assert_eq!(parent_tid.as_raw(), snapshot.tid);
-                assert_ne!(snapshot.pid, self.pid);
+            match parent {
+                // A thread of this very process: derived from its parent,
+                // in the parent's context, upon the creating call.
+                Some((parent_tid, snapshot)) if snapshot.pid == self.pid => {
+                    assert_eq!(parent_tid.as_raw(), snapshot.tid);
+                    assert_eq!(parent_tid, raw_pid(libc::SYS_gettid));
+                    assert_ne!(tid, parent_tid);
+                    EVENTS
+                        .lock()
+                        .unwrap()
+                        .push(("init-from-parent", parent_tid.as_raw()));
+                    NEWBORNS.lock().unwrap().push(tid.as_raw());
+                }
+                // A fork child's first thread, initialized by that thread
+                // itself from its parent's snapshot.
+                Some((parent_tid, snapshot)) => {
+                    assert_eq!(tid, raw_pid(libc::SYS_gettid));
+                    assert_eq!(parent_tid.as_raw(), snapshot.tid);
+                }
+                None => assert_eq!(tid, raw_pid(libc::SYS_gettid)),
             }
             EVENTS.lock().unwrap().push(("init", tid.as_raw()));
             State {
@@ -9346,7 +9971,10 @@ mod process_owner_tests {
             assert_eq!(guest.pid().as_raw(), self.pid);
             assert_eq!(guest.tid().as_raw(), guest.thread_state().tid);
             EVENTS.lock().unwrap().push(("start", guest.tid().as_raw()));
-            if END_ON_START.load(std::sync::atomic::Ordering::Acquire) {
+            // Taken whether or not END_ON_START is set, so no record outlives
+            // its thread's start.
+            let newborn = take_newborn(guest.tid().as_raw());
+            if newborn && END_ON_START.load(std::sync::atomic::Ordering::Acquire) {
                 // End this thread from its own start callback: the
                 // injected exit stages the ending the birth path
                 // must finish still on the birth stack.
@@ -9843,8 +10471,10 @@ mod process_owner_tests {
             | libc::CLONE_FILES
             | libc::CLONE_SIGHAND
             | libc::CLONE_THREAD
-            | libc::CLONE_SYSVSEM) as u64;
-        let call = RawClone([flags, stack_top, 0, 0, 0, 0]);
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SETTLS) as u64;
+        let tls = synthetic_child_tls();
+        let call = RawClone([flags, stack_top, 0, 0, tls.tp as u64, 0]);
         let mut tail_future = core::pin::pin!(guest.tail_inject(call));
         // tail_inject parks once it has stored the result.
         let waker = std::task::Waker::noop();
@@ -9885,6 +10515,1121 @@ mod process_owner_tests {
         unsafe { libc::munmap(guest_stack, guest_stack_len) };
     }
 
+    /// A born thread's Tool state is derived from its parent's, in the
+    /// parent's context, upon the creating call (`Tool::init_thread_state`:
+    /// `parent` is `None` only for the root of the guest process tree):
+    /// the newborn's one init sees `Some(parent)` on the parent thread, and
+    /// it never builds a parentless state of its own.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn born_thread_state_is_derived_from_its_parent() {
+        let _test = TEST_LOCK.lock().unwrap();
+        let (host, peer) = host(false, false);
+        // The newborn keeps this host's address, and its coordinator peer,
+        // for the rest of its life. Leak both before the birth, so their
+        // address is stable and no failure path below (a timed-out poll's
+        // assertion included) can drop them under a child still running.
+        let host: &'static mut ToolHost<Probe, Runtime> = Box::leak(Box::new(host));
+        let _peer: &'static UnixStream = Box::leak(Box::new(peer));
+        host.set_thread_admission(true);
+        static DERIVED_SEEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+        DERIVED_SEEN.store(0, core::sync::atomic::Ordering::Release);
+        EVENTS.lock().unwrap().clear();
+        let guest_stack_len = 64 * 1024usize;
+        let guest_stack = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                guest_stack_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(guest_stack, libc::MAP_FAILED);
+        let stack_top = guest_stack as u64 + guest_stack_len as u64;
+        unsafe extern "C" {
+            fn w7_birth_stub();
+        }
+        let mut saved = RegisterContext::default();
+        saved.rdi = core::ptr::addr_of!(DERIVED_SEEN) as u64;
+        let parent_tid = raw_pid(libc::SYS_gettid);
+        let pid = raw_pid(libc::SYS_getpid);
+        let mut event = SyscallEvent {
+            number: libc::SYS_getpid,
+            args: [0; 6],
+            instruction_pointer: w7_birth_stub as *const () as usize as u64,
+            result: 0,
+            context: &raw const saved as usize,
+            dispatch: SyscallDispatch::Trap,
+            guest_pkru: None,
+            unsupported_refusal: None,
+        };
+        let tail = TailResult::default();
+        let mut state = State {
+            pid: pid.as_raw(),
+            tid: parent_tid.as_raw(),
+            attempts: 0,
+        };
+        let mut guest = InGuest::<Probe, Runtime> {
+            event: &mut event,
+            tid: parent_tid,
+            pid,
+            ppid: None,
+            state: &mut state,
+            rpc: &host.rpc,
+            native: None,
+            tail: &tail,
+            cpuid_interception: false,
+            admit_threads: true,
+            thread_birth: host.thread_birth_ops(),
+            fork_parent_state: None,
+            runtime: &host.runtime,
+            staged_signals: Vec::new(),
+            staged_signal_delivery: false,
+            in_syscall_handler: true,
+            #[cfg(feature = "exec-native-injection")]
+            exec: None,
+            #[cfg(feature = "exec-native-injection")]
+            mapping_driver: None,
+            #[cfg(feature = "exec-native-injection")]
+            native_exec_admitted: host.native_exec_admitted(),
+            #[cfg(feature = "exec-native-injection")]
+            native_exec_route_active: host.native_exec_admitted(),
+            unsupported_refusal: None,
+            injected_syscalls: 0,
+        };
+        let flags = (libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_THREAD
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SETTLS) as u64;
+        let tls = synthetic_child_tls();
+        let call = RawClone([flags, stack_top, 0, 0, tls.tp as u64, 0]);
+        let mut tail_future = core::pin::pin!(guest.tail_inject(call));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        assert!(matches!(
+            tail_future.as_mut().poll(&mut context),
+            core::task::Poll::Pending
+        ));
+        let result = match crate::tool_host::drive_syscall(
+            std::future::pending::<Result<i64, Error>>(),
+            &tail,
+        ) {
+            crate::tool_host::SyscallOutcome::Return(result) => {
+                result.expect("tail thread creation failed")
+            }
+            _ => panic!("tail_inject did not park a result"),
+        };
+        assert!(result > 0, "child tid {result}");
+        let child_tid = result as i32;
+        let mut seen = 0;
+        for _ in 0..500 {
+            seen = DERIVED_SEEN.load(core::sync::atomic::Ordering::Acquire);
+            if seen != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(seen, i64::from(child_tid), "born thread ran its guest stub");
+        let events = EVENTS.lock().unwrap().clone();
+        let child_inits: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| **event == ("init", child_tid))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            child_inits.len(),
+            1,
+            "the born thread's state is initialized exactly once: {events:?}"
+        );
+        assert!(
+            child_inits[0] > 0
+                && events[child_inits[0] - 1] == ("init-from-parent", parent_tid.as_raw()),
+            "the born thread's state is derived from its parent's, on the parent thread: {events:?}"
+        );
+        assert!(host.states.contains(child_tid));
+        unsafe { libc::munmap(guest_stack, guest_stack_len) };
+    }
+
+    /// One loaded module's static TLS, from the dynamic loader: its module
+    /// id, this thread's block address for it, and its PT_TLS init image.
+    #[cfg(target_arch = "x86_64")]
+    struct TlsModuleImage {
+        modid: usize,
+        tls_data: usize,
+        image: usize,
+        filesz: usize,
+        memsz: usize,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tls_module_images() -> Vec<TlsModuleImage> {
+        unsafe extern "C" fn visit(
+            info: *mut libc::dl_phdr_info,
+            _size: usize,
+            data: *mut libc::c_void,
+        ) -> libc::c_int {
+            // SAFETY: `data` is the vector below; `info` is the loader's.
+            let modules = unsafe { &mut *data.cast::<Vec<TlsModuleImage>>() };
+            let info = unsafe { &*info };
+            for index in 0..usize::from(info.dlpi_phnum) {
+                let header = unsafe { &*info.dlpi_phdr.add(index) };
+                if header.p_type == libc::PT_TLS && !info.dlpi_tls_data.is_null() {
+                    modules.push(TlsModuleImage {
+                        modid: info.dlpi_tls_modid,
+                        tls_data: info.dlpi_tls_data as usize,
+                        image: (info.dlpi_addr as usize).wrapping_add(header.p_vaddr as usize),
+                        filesz: header.p_filesz as usize,
+                        memsz: header.p_memsz as usize,
+                    });
+                }
+            }
+            0
+        }
+        let mut modules = Vec::new();
+        // SAFETY: the callback only reads and appends to `modules`.
+        unsafe { libc::dl_iterate_phdr(Some(visit), (&raw mut modules).cast()) };
+        modules
+    }
+
+    /// The bytes a fresh static TLS block holds at `cell` (an address in this
+    /// thread's TLS) for `len` bytes: the module's init image, zeros past its
+    /// file size.
+    #[cfg(target_arch = "x86_64")]
+    fn tls_image_bytes(cell: usize, len: usize) -> Vec<u8> {
+        let module = tls_module_images()
+            .into_iter()
+            .find(|module| cell >= module.tls_data && cell + len <= module.tls_data + module.memsz)
+            .expect("the cell lies in a module's static TLS block");
+        let offset = cell - module.tls_data;
+        (offset..offset + len)
+            .map(|at| {
+                if at < module.filesz {
+                    // SAFETY: inside the module's mapped PT_TLS init image.
+                    unsafe { ((module.image + at) as *const u8).read() }
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    /// A glibc-like thread block for a test birth, built as the C library's
+    /// `_dl_allocate_tls_init` builds one: the thread header copied from this
+    /// thread above its thread pointer, every module's static TLS block a
+    /// fresh init image, both header self pointers retargeted, and a fresh
+    /// DTV routing each module to its new block. Leaked unless the caller
+    /// unmaps `base`/`len` once the newborn has exited.
+    #[cfg(target_arch = "x86_64")]
+    struct SyntheticTls {
+        base: usize,
+        len: usize,
+        tp: usize,
+    }
+
+    /// This thread's FS base, and how far its TLS mapping extends below and
+    /// above it (at most 64 KiB each way).
+    #[cfg(target_arch = "x86_64")]
+    fn fs_span() -> (usize, usize, usize) {
+        let span = 64 * 1024usize;
+        let mut fs_base: u64 = 0;
+        // SAFETY: ARCH_GET_FS writes the FS base to fs_base.
+        let got =
+            unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1003_i64, &mut fs_base as *mut u64) };
+        assert_eq!(got, 0, "ARCH_GET_FS failed");
+        // Clip both sides to the mappings that actually
+        // contain them: the thread-stack mapping ends only
+        // ~2.5 KiB above fs_base, so copying a full span
+        // upward reads into the next mapping (or a guard
+        // page) and segfaults beside sibling tests.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let clip = |addr: u64, want: usize, upward: bool| -> usize {
+            for line in maps.lines() {
+                let mut parts = line.split(['-', ' ']);
+                let Ok(start) = u64::from_str_radix(parts.next().unwrap_or(""), 16) else {
+                    continue;
+                };
+                let Ok(end) = u64::from_str_radix(parts.next().unwrap_or(""), 16) else {
+                    continue;
+                };
+                if upward && addr >= start && addr < end {
+                    return want.min((end - addr) as usize);
+                }
+                if !upward && addr > start && addr <= end {
+                    return want.min((addr - start) as usize);
+                }
+            }
+            0
+        };
+        let below = clip(fs_base, span, false);
+        assert!(below > 0, "FS mapping not found below fs_base");
+        let above = clip(fs_base, span, true);
+        assert!(above > 0, "FS mapping not found above fs_base");
+        (fs_base as usize, below, above)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn synthetic_child_tls() -> SyntheticTls {
+        // x86_64 TLS variant II: static TLS lives BELOW the FS base (the
+        // thread header).
+        let span = 64 * 1024usize;
+        let tls = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                span * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(tls, libc::MAP_FAILED);
+        let (tp, _below, above) = fs_span();
+        let new_tp = tls as usize + span;
+        // SAFETY: the header above tp is clipped to its mapping, and the
+        // destination is this test's private span.
+        unsafe { core::ptr::copy_nonoverlapping(tp as *const u8, new_tp as *mut u8, above) };
+        let modules = tls_module_images();
+        for module in &modules {
+            let block = new_tp
+                .checked_add_signed(module.tls_data as isize - tp as isize)
+                .expect("block address");
+            assert!(
+                block >= tls as usize && block + module.memsz <= new_tp,
+                "a static TLS block falls outside the synthetic span"
+            );
+            // SAFETY: inside this test's span (asserted above); the image is
+            // the module's mapped PT_TLS init image.
+            unsafe {
+                core::ptr::write_bytes(block as *mut u8, 0, module.memsz);
+                core::ptr::copy_nonoverlapping(
+                    module.image as *const u8,
+                    block as *mut u8,
+                    module.filesz,
+                );
+            }
+        }
+        // The DTV: glibc's TCB word at +8 points at entry 0 of an
+        // allocation whose entry -1 holds the slot count; 16-byte entries.
+        // SAFETY: this thread's own header and DTV.
+        let dtv_parent = unsafe { ((tp + 8) as *const usize).read() };
+        let count = unsafe { ((dtv_parent - 16) as *const usize).read() };
+        let words = 2 * (count + 2);
+        let dtv: &'static mut [usize] = Box::leak(vec![0_usize; words].into_boxed_slice());
+        // SAFETY: entries -1..=count of this thread's DTV.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (dtv_parent - 16) as *const usize,
+                dtv.as_mut_ptr(),
+                words,
+            )
+        };
+        for entry in 1..=count {
+            dtv[2 * (entry + 1) + 1] = 0; // to_free
+        }
+        for module in &modules {
+            assert!(module.modid <= count, "a module id beyond the DTV");
+            dtv[2 * (module.modid + 1)] = new_tp
+                .checked_add_signed(module.tls_data as isize - tp as isize)
+                .expect("block address");
+        }
+        // SAFETY: the new header lies in this test's span.
+        unsafe {
+            (new_tp as *mut usize).write(new_tp);
+            ((new_tp + 8) as *mut usize).write(dtv.as_ptr() as usize + 16);
+            ((new_tp + 16) as *mut usize).write(new_tp);
+        }
+        SyntheticTls {
+            base: tls as usize,
+            len: span * 2,
+            tp: new_tp,
+        }
+    }
+
+    /// The naive copy check 3 refuses: this thread's header and static TLS
+    /// copied as they are, both self pointers retargeted, and the DTV left
+    /// pointing at this thread's (leaked).
+    #[cfg(target_arch = "x86_64")]
+    fn copied_tcb() -> usize {
+        let span = 64 * 1024usize;
+        let copy = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                span * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(copy, libc::MAP_FAILED);
+        let (tp, below, above) = fs_span();
+        // SAFETY: both sides are clipped to their mappings; the destination
+        // is this test's private span, placed so the new base sits at the
+        // same offsets.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (tp - below) as *const u8,
+                (copy as usize + span - below) as *mut u8,
+                below + above,
+            );
+            let new_tp = copy as usize + span;
+            (new_tp as *mut usize).write(new_tp);
+            ((new_tp + 16) as *mut usize).write(new_tp);
+            new_tp
+        }
+    }
+
+    /// The five TLS identity checks over synthetic memory: one admitted
+    /// block, and one refusal per check, each by its exact label.
+    #[test]
+    fn tls_identity_table() {
+        use std::collections::HashMap;
+        let constants = TlsConstants {
+            modid: 2,
+            block_off: -0x200,
+            canary_off: -0x1f0,
+        };
+        let parent_tp = 0x10_0000_usize;
+        let dtv_parent = 0x30_0000_usize;
+        let child_tls = 0x20_0000_usize;
+        let dtv_child = 0x40_0000_usize;
+        let block = |tls: usize| tls.checked_add_signed(constants.block_off).unwrap();
+        let canary = |tls: usize| tls.checked_add_signed(constants.canary_off).unwrap();
+        // A fresh, correctly routed child block, plus the parent's DTV entry.
+        let fresh = || {
+            let mut memory = HashMap::new();
+            memory.insert(child_tls, child_tls as u64);
+            memory.insert(child_tls + 8, dtv_child as u64);
+            memory.insert(child_tls + 16, child_tls as u64);
+            memory.insert(dtv_child + 16 * constants.modid, block(child_tls) as u64);
+            memory.insert(canary(child_tls), TLS_CANARY_FRESH);
+            memory.insert(dtv_parent + 16 * constants.modid, block(parent_tp) as u64);
+            memory
+        };
+        let run = |memory: &HashMap<usize, u64>, child: usize| {
+            tls_identity(
+                &mut |address, buffer: &mut [u8]| match memory.get(&address) {
+                    Some(word) if buffer.len() == 8 => {
+                        buffer.copy_from_slice(&word.to_ne_bytes());
+                        true
+                    }
+                    _ => false,
+                },
+                parent_tp,
+                dtv_parent,
+                child,
+                &constants,
+            )
+        };
+        assert_eq!(run(&fresh(), child_tls), Ok(()), "admit");
+        assert_eq!(run(&fresh(), parent_tp), Err(BirthTlsRefusal::Check1), "C1");
+        let mut memory = fresh();
+        memory.insert(child_tls, 0x5000);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check2), "C2a");
+        let mut memory = fresh();
+        memory.insert(child_tls + 16, 0x5000);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check2), "C2b");
+        let mut memory = fresh();
+        memory.insert(child_tls + 16, parent_tp as u64);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check2), "C2c");
+        // The naive copy of a live (seen) thread's block: header self
+        // pointers retargeted, the DTV the parent's, the canary V1.
+        let mut memory = fresh();
+        memory.insert(child_tls + 8, dtv_parent as u64);
+        memory.insert(canary(child_tls), TLS_CANARY_SEEN);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check3), "C3");
+        let mut memory = fresh();
+        memory.insert(dtv_child + 16 * constants.modid, 0x7000);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check4), "C4");
+        let mut memory = fresh();
+        memory.insert(canary(child_tls), 0);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check5), "C5a");
+        let mut memory = fresh();
+        memory.insert(canary(child_tls), TLS_CANARY_SEEN);
+        assert_eq!(run(&memory, child_tls), Err(BirthTlsRefusal::Check5), "C5b");
+        assert_eq!(
+            run(&HashMap::new(), child_tls),
+            Err(BirthTlsRefusal::Unreadable),
+            "R6a"
+        );
+        // R6b-R6d also assert the exact words read, so each reaches R6 on
+        // its own labelled path.
+        let run_logged = |memory: &HashMap<usize, u64>, child: usize, constants: &TlsConstants| {
+            let mut reads = Vec::new();
+            let result = tls_identity(
+                &mut |address, buffer: &mut [u8]| {
+                    reads.push(address);
+                    match memory.get(&address) {
+                        Some(word) if buffer.len() == 8 => {
+                            buffer.copy_from_slice(&word.to_ne_bytes());
+                            true
+                        }
+                        _ => false,
+                    }
+                },
+                parent_tp,
+                dtv_parent,
+                child,
+                constants,
+            );
+            (result, reads)
+        };
+        // R6b: the header at the top of the address space reads, then the
+        // +16 self pointer's address overflows before any second read.
+        let high = usize::MAX - 8;
+        let memory = HashMap::from([(high, high as u64)]);
+        assert_eq!(
+            run_logged(&memory, high, &constants),
+            (Err(BirthTlsRefusal::Unreadable), vec![high]),
+            "R6b"
+        );
+        // R6c: the header and the DTV entry read, then the block address
+        // underflows (block_off reaches below a low child_tls).
+        let low = 0x100_usize;
+        let mut memory = HashMap::new();
+        memory.insert(low, low as u64);
+        memory.insert(low + 8, dtv_child as u64);
+        memory.insert(low + 16, low as u64);
+        memory.insert(dtv_child + 16 * constants.modid, 0);
+        assert_eq!(
+            run_logged(&memory, low, &constants),
+            (
+                Err(BirthTlsRefusal::Unreadable),
+                vec![low, low + 16, low + 8, dtv_child + 16 * constants.modid],
+            ),
+            "R6c"
+        );
+        // R6d: check 4 passes, then only the canary address underflows: the
+        // canary below the block, which no selection produces.
+        let skewed = TlsConstants {
+            modid: 2,
+            block_off: -0x100,
+            canary_off: -0x400,
+        };
+        let child = 0x300_usize;
+        let mut memory = HashMap::new();
+        memory.insert(child, child as u64);
+        memory.insert(child + 8, dtv_child as u64);
+        memory.insert(child + 16, child as u64);
+        memory.insert(dtv_child + 16 * skewed.modid, (child - 0x100) as u64);
+        assert_eq!(
+            run_logged(&memory, child, &skewed),
+            (
+                Err(BirthTlsRefusal::Unreadable),
+                vec![child, child + 16, child + 8, dtv_child + 16 * skewed.modid],
+            ),
+            "R6d"
+        );
+    }
+
+    /// Selecting the runtime's TLS constants: the admitted case (negative
+    /// offsets, as on x86_64) and each reason for none.
+    #[test]
+    fn select_tls_constants_table() {
+        let tp = 0x7000_0000_usize;
+        let object = |modid: usize, tls_data: usize| TlsObject {
+            load: vec![(0x1000, 0x9000)],
+            modid,
+            tls_data,
+            memsz: 0x110,
+        };
+        assert_eq!(
+            select_tls_constants(&[object(1, tp - 0x110)], 0x2000, tp - 0x100, tp),
+            Ok(TlsConstants {
+                modid: 1,
+                block_off: -0x110,
+                canary_off: -0x100,
+            }),
+            "admit, the block ending at tp"
+        );
+        assert_eq!(
+            select_tls_constants(&[object(1, tp - 0x110)], 0xa000, tp - 0x100, tp),
+            Err(TlsConstantsMissing::NoObject)
+        );
+        assert_eq!(
+            select_tls_constants(&[object(0, tp - 0x110)], 0x2000, tp - 0x100, tp),
+            Err(TlsConstantsMissing::NoModule)
+        );
+        assert_eq!(
+            select_tls_constants(&[object(1, 0)], 0x2000, tp - 0x100, tp),
+            Err(TlsConstantsMissing::NoBlock)
+        );
+        assert_eq!(
+            select_tls_constants(&[object(1, tp - 0x110)], 0x2000, tp + 0x10, tp),
+            Err(TlsConstantsMissing::CanaryOutside)
+        );
+        assert_eq!(
+            select_tls_constants(&[object(1, tp - 0x110)], 0x2000, tp - 0x120, tp),
+            Err(TlsConstantsMissing::CanaryOutside),
+            "the canary below the block"
+        );
+        assert_eq!(
+            select_tls_constants(&[object(1, isize::MAX as usize)], 0x2000, 0x10, usize::MAX),
+            Err(TlsConstantsMissing::Overflow),
+            "the block offset overflows"
+        );
+    }
+
+    /// Stamp, clone, restore: the stamp precedes the clone; a failed clone
+    /// restores the fresh value, so a retry on the same block passes check
+    /// 5; a failed stamp never clones; a failed restore leaves the block
+    /// marked (fail-closed).
+    #[test]
+    fn stamp_clone_restore_table() {
+        use std::cell::Cell;
+        let cell_address = 0x2000_usize;
+        let cell = Cell::new(TLS_CANARY_FRESH);
+        let writes = Cell::new(0_u32);
+        let write = |fail_at: Option<u32>| {
+            let cell = &cell;
+            let writes = &writes;
+            move |address: usize, value: u64| {
+                assert_eq!(address, cell_address);
+                writes.set(writes.get() + 1);
+                if fail_at == Some(writes.get()) {
+                    return false;
+                }
+                cell.set(value);
+                true
+            }
+        };
+        // ok: the clone sees the stamp, and the stamp stays.
+        let result = stamp_clone_restore(&mut write(None), cell_address, || {
+            assert_eq!(cell.get(), TLS_CANARY_SEEN, "the stamp precedes the clone");
+            4242
+        });
+        assert_eq!(result, Ok(4242));
+        assert_eq!(cell.get(), TLS_CANARY_SEEN);
+        // enosys: restored, and the block passes check 5 again.
+        cell.set(TLS_CANARY_FRESH);
+        writes.set(0);
+        let enosys = -i64::from(libc::ENOSYS);
+        let result = stamp_clone_restore(&mut write(None), cell_address, || enosys);
+        assert_eq!(result, Ok(enosys));
+        assert_eq!(
+            cell.get(),
+            TLS_CANARY_FRESH,
+            "a failed clone restores the canary"
+        );
+        let constants = TlsConstants {
+            modid: 1,
+            block_off: -0x100,
+            canary_off: -0x100,
+        };
+        let child_tls = cell_address + 0x100;
+        let dtv = 0x9000_usize;
+        let retry = tls_identity(
+            &mut |address, buffer: &mut [u8]| {
+                let word = match address {
+                    a if a == child_tls || a == child_tls + 16 => child_tls as u64,
+                    a if a == child_tls + 8 => dtv as u64,
+                    a if a == dtv + 16 => cell_address as u64,
+                    a if a == cell_address => cell.get(),
+                    _ => return false,
+                };
+                buffer.copy_from_slice(&word.to_ne_bytes());
+                true
+            },
+            0x100_0000,
+            0x200_0000,
+            child_tls,
+            &constants,
+        );
+        assert_eq!(
+            retry,
+            Ok(()),
+            "a retry on the restored block passes the gate"
+        );
+        // stamp-fails: no clone, the block unchanged.
+        cell.set(TLS_CANARY_FRESH);
+        writes.set(0);
+        let result = stamp_clone_restore(&mut write(Some(1)), cell_address, || {
+            panic!("the clone must not run when the stamp failed")
+        });
+        assert_eq!(result, Err(CanaryStampFailed));
+        assert_eq!(cell.get(), TLS_CANARY_FRESH);
+        // restore-fails: the errno passes through, the block stays marked.
+        cell.set(TLS_CANARY_FRESH);
+        writes.set(0);
+        let result = stamp_clone_restore(&mut write(Some(2)), cell_address, || enosys);
+        assert_eq!(result, Ok(enosys));
+        assert_eq!(
+            cell.get(),
+            TLS_CANARY_SEEN,
+            "a failed restore leaves the block marked"
+        );
+    }
+
+    /// An `InGuest` for this thread over `host`, for the birth tests.
+    #[cfg(target_arch = "x86_64")]
+    fn birth_guest<'a>(
+        host: &'a ToolHost<Probe, Runtime>,
+        event: &'a mut SyscallEvent,
+        state: &'a mut State,
+        tail: &'a TailResult,
+    ) -> InGuest<'a, Probe, Runtime> {
+        InGuest::<Probe, Runtime> {
+            event,
+            tid: raw_pid(libc::SYS_gettid),
+            pid: raw_pid(libc::SYS_getpid),
+            ppid: None,
+            state,
+            rpc: &host.rpc,
+            native: None,
+            tail,
+            cpuid_interception: false,
+            admit_threads: true,
+            thread_birth: host.thread_birth_ops(),
+            fork_parent_state: None,
+            runtime: &host.runtime,
+            staged_signals: Vec::new(),
+            staged_signal_delivery: false,
+            in_syscall_handler: true,
+            #[cfg(feature = "exec-native-injection")]
+            exec: None,
+            #[cfg(feature = "exec-native-injection")]
+            mapping_driver: None,
+            #[cfg(feature = "exec-native-injection")]
+            native_exec_admitted: host.native_exec_admitted(),
+            #[cfg(feature = "exec-native-injection")]
+            native_exec_route_active: host.native_exec_admitted(),
+            unsupported_refusal: None,
+            injected_syscalls: 0,
+        }
+    }
+
+    /// Under a red or mutant arm, a birth a test expects refused can be
+    /// admitted. With END_ON_START set before the birth, such a newborn
+    /// (recorded in `NEWBORNS` as its parent derives its state) ends at its
+    /// own start instead of resuming at the test's resume address. This
+    /// waits until every newborn the parent derived a state
+    /// for (its synchronous `("init", tid)` event) has really exited
+    /// (tgkill ESRCH), allocating nothing while it waits, so the refusal
+    /// assertions that follow fail as assertions while everything the
+    /// newborn uses is still alive. False if one did not exit, or if more
+    /// newborns appeared than it can track: the caller then keeps
+    /// END_ON_START set and its host alive, and fails by name.
+    #[cfg(target_arch = "x86_64")]
+    fn end_unexpected_newborns() -> bool {
+        let me = raw_pid(libc::SYS_gettid).as_raw();
+        let mut newborns = [0_i32; 8];
+        let mut found = 0;
+        for &(name, tid) in EVENTS.lock().unwrap().iter() {
+            if name == "init" && tid != me {
+                if found == newborns.len() {
+                    return false;
+                }
+                newborns[found] = tid;
+                found += 1;
+            }
+        }
+        let pid = raw_pid(libc::SYS_getpid).as_raw() as i64;
+        newborns[..found].iter().all(|&newborn| {
+            (0..500).any(|_| {
+                // SAFETY: signal 0 only probes existence.
+                let probe = unsafe { libc::syscall(libc::SYS_tgkill, pid, newborn as i64, 0_i64) };
+                let gone = probe == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if !gone {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                gone
+            })
+        })
+    }
+
+    /// The thread-creation flags of the birth tests, without CLONE_SETTLS.
+    #[cfg(target_arch = "x86_64")]
+    const BIRTH_FLAGS: u64 = (libc::CLONE_VM
+        | libc::CLONE_FS
+        | libc::CLONE_FILES
+        | libc::CLONE_SIGHAND
+        | libc::CLONE_THREAD
+        | libc::CLONE_SYSVSEM) as u64;
+
+    /// A birth onto a naive copy of this thread's header and static TLS,
+    /// both self pointers retargeted and the DTV still this thread's, is
+    /// refused by check 3 before any clone.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn thread_birth_onto_a_copied_tcb_is_refused_by_check_3() {
+        let _test = TEST_LOCK.lock().unwrap();
+        let (host, peer) = host(false, false);
+        let host: &'static mut ToolHost<Probe, Runtime> = Box::leak(Box::new(host));
+        let _peer: &'static UnixStream = Box::leak(Box::new(peer));
+        host.set_thread_admission(true);
+        EVENTS.lock().unwrap().clear();
+        let saved = RegisterContext::default();
+        let args = [
+            BIRTH_FLAGS | libc::CLONE_SETTLS as u64,
+            0,
+            0,
+            0,
+            copied_tcb() as u64,
+            0,
+        ];
+        let mut event = SyscallEvent {
+            number: libc::SYS_clone,
+            args,
+            instruction_pointer: 0x1000,
+            result: 0,
+            context: &raw const saved as usize,
+            dispatch: SyscallDispatch::Trap,
+            guest_pkru: None,
+            unsupported_refusal: None,
+        };
+        let parent_tid = raw_pid(libc::SYS_gettid);
+        let parent_state = State {
+            pid: raw_pid(libc::SYS_getpid).as_raw(),
+            tid: parent_tid.as_raw(),
+            attempts: 0,
+        };
+        let publications = host
+            .birth_publications
+            .load(core::sync::atomic::Ordering::Acquire);
+        // A child admitted under a red or mutant arm ends at its start
+        // instead of resuming at 0x1000 (`end_unexpected_newborns`).
+        END_ON_START.store(true, std::sync::atomic::Ordering::Release);
+        // SAFETY: the birth is refused before any clone.
+        let result = unsafe {
+            forward_thread_creation::<Probe, Runtime>(
+                core::ptr::from_ref(&*host) as usize,
+                parent_tid,
+                core::ptr::from_ref(&parent_state).cast(),
+                libc::SYS_clone,
+                args,
+                &mut event,
+            )
+        };
+        assert!(
+            end_unexpected_newborns(),
+            "an unexpected newborn did not exit (or over 8 were born)"
+        );
+        END_ON_START.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(result, -i64::from(libc::EOPNOTSUPP));
+        assert_eq!(
+            event
+                .unsupported_refusal
+                .as_ref()
+                .map(|refusal| refusal.diagnostic),
+            Some(BirthTlsRefusal::Check3.reason())
+        );
+        assert!(
+            !EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| *name == "init" || *name == "init-from-parent"),
+            "no child state was derived"
+        );
+        assert_eq!(
+            host.birth_publications
+                .load(core::sync::atomic::Ordering::Acquire),
+            publications,
+            "nothing was published"
+        );
+        // Secondary, asynchronous witnesses.
+        assert!(
+            !EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| *name == "start"),
+            "no thread-start ran"
+        );
+        assert!(
+            host.birth_stacks.lock().is_empty(),
+            "no birth stack was registered"
+        );
+    }
+
+    /// With no TLS constants cached, every SETTLS birth is refused (R0).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn thread_birth_without_tls_constants_is_refused() {
+        let _test = TEST_LOCK.lock().unwrap();
+        let (host, peer) = host(false, false);
+        let host: &'static mut ToolHost<Probe, Runtime> = Box::leak(Box::new(host));
+        let _peer: &'static UnixStream = Box::leak(Box::new(peer));
+        host.set_thread_admission(true);
+        host.tls_constants = None;
+        let saved = RegisterContext::default();
+        let args = [
+            BIRTH_FLAGS | libc::CLONE_SETTLS as u64,
+            0,
+            0,
+            0,
+            synthetic_child_tls().tp as u64,
+            0,
+        ];
+        let mut event = SyscallEvent {
+            number: libc::SYS_clone,
+            args,
+            instruction_pointer: 0x1000,
+            result: 0,
+            context: &raw const saved as usize,
+            dispatch: SyscallDispatch::Trap,
+            guest_pkru: None,
+            unsupported_refusal: None,
+        };
+        let parent_tid = raw_pid(libc::SYS_gettid);
+        let parent_state = State {
+            pid: raw_pid(libc::SYS_getpid).as_raw(),
+            tid: parent_tid.as_raw(),
+            attempts: 0,
+        };
+        EVENTS.lock().unwrap().clear();
+        let publications = host
+            .birth_publications
+            .load(core::sync::atomic::Ordering::Acquire);
+        // A child admitted under a red or mutant arm ends at its start
+        // instead of resuming at 0x1000 (`end_unexpected_newborns`).
+        END_ON_START.store(true, std::sync::atomic::Ordering::Release);
+        // SAFETY: the birth is refused before any clone.
+        let result = unsafe {
+            forward_thread_creation::<Probe, Runtime>(
+                core::ptr::from_ref(&*host) as usize,
+                parent_tid,
+                core::ptr::from_ref(&parent_state).cast(),
+                libc::SYS_clone,
+                args,
+                &mut event,
+            )
+        };
+        assert!(
+            end_unexpected_newborns(),
+            "an unexpected newborn did not exit (or over 8 were born)"
+        );
+        END_ON_START.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(result, -i64::from(libc::EOPNOTSUPP));
+        assert_eq!(
+            event
+                .unsupported_refusal
+                .as_ref()
+                .map(|refusal| refusal.diagnostic),
+            Some(BirthTlsRefusal::UnknownModule.reason())
+        );
+        assert!(
+            !EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| *name == "init" || *name == "init-from-parent"),
+            "no child state was derived"
+        );
+        assert_eq!(
+            host.birth_publications
+                .load(core::sync::atomic::Ordering::Acquire),
+            publications,
+            "nothing was published"
+        );
+        // Secondary, asynchronous witnesses.
+        assert!(
+            !EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| *name == "start"),
+            "no thread-start ran"
+        );
+        assert!(
+            host.birth_stacks.lock().is_empty(),
+            "no birth stack was registered"
+        );
+    }
+
+    /// Where a birth refusal goes: through `inject` to the injecting Tool
+    /// and not the event, with an earlier event record kept; through
+    /// dispatch and `tail_inject`, on the event (the guest syscall's
+    /// terminal record).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn birth_refusal_reaches_the_injecting_tool_and_stays_on_the_event_elsewhere() {
+        let _test = TEST_LOCK.lock().unwrap();
+        let (host, peer) = host(false, false);
+        let host: &'static mut ToolHost<Probe, Runtime> = Box::leak(Box::new(host));
+        let _peer: &'static UnixStream = Box::leak(Box::new(peer));
+        host.set_thread_admission(true);
+        EVENTS.lock().unwrap().clear();
+        // A child admitted under a red or mutant arm ends at its start
+        // instead of resuming at 0x1000 (`end_unexpected_newborns`).
+        END_ON_START.store(true, std::sync::atomic::Ordering::Release);
+        let g8 = Some(BirthTlsRefusal::NoSettls.reason());
+        let saved = RegisterContext::default();
+        let no_settls = [BIRTH_FLAGS, 0, 0, 0, 0, 0];
+        let new_event = || SyscallEvent {
+            number: libc::SYS_getpid,
+            args: [0; 6],
+            instruction_pointer: 0x1000,
+            result: 0,
+            context: &raw const saved as usize,
+            dispatch: SyscallDispatch::Trap,
+            guest_pkru: None,
+            unsupported_refusal: None,
+        };
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let prior = reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::ThreadCreation,
+            Errno::EOPNOTSUPP,
+            "an earlier refusal on the event",
+        );
+        for prior in [None, Some(prior)] {
+            // (a) and (b): inject.
+            let mut event = new_event();
+            event.unsupported_refusal = prior;
+            let mut state = State {
+                pid: raw_pid(libc::SYS_getpid).as_raw(),
+                tid: raw_pid(libc::SYS_gettid).as_raw(),
+                attempts: 0,
+            };
+            let tail = TailResult::default();
+            let mut guest = birth_guest(host, &mut event, &mut state, &tail);
+            let result = {
+                let mut injected = core::pin::pin!(guest.inject(RawClone(no_settls)));
+                injected.as_mut().poll(&mut context)
+            };
+            assert!(
+                end_unexpected_newborns(),
+                "an unexpected newborn did not exit (or over 8 were born)"
+            );
+            assert!(matches!(
+                result,
+                core::task::Poll::Ready(Err(errno)) if errno == Errno::EOPNOTSUPP
+            ));
+            assert_eq!(
+                guest
+                    .take_unsupported_refusal()
+                    .map(|refusal| refusal.diagnostic),
+                g8,
+                "the injecting Tool reads the birth refusal"
+            );
+            drop(guest);
+            assert_eq!(
+                event.unsupported_refusal, prior,
+                "the event keeps its prior record"
+            );
+        }
+        // (c) dispatch, the unsubscribed path.
+        let mut call = SyscallEvent {
+            number: libc::SYS_clone,
+            args: no_settls,
+            ..new_event()
+        };
+        // SAFETY: the birth is refused before any clone.
+        unsafe { host.dispatch(&mut call) };
+        assert!(
+            end_unexpected_newborns(),
+            "an unexpected newborn did not exit (or over 8 were born)"
+        );
+        assert_eq!(call.result, -i64::from(libc::EOPNOTSUPP));
+        assert_eq!(
+            call.unsupported_refusal
+                .as_ref()
+                .map(|refusal| refusal.diagnostic),
+            g8,
+            "dispatch keeps the birth refusal on the event"
+        );
+        // (d) tail_inject.
+        let mut event = new_event();
+        let mut state = State {
+            pid: raw_pid(libc::SYS_getpid).as_raw(),
+            tid: raw_pid(libc::SYS_gettid).as_raw(),
+            attempts: 0,
+        };
+        let tail = TailResult::default();
+        let mut guest = birth_guest(host, &mut event, &mut state, &tail);
+        {
+            let mut tailed = core::pin::pin!(guest.tail_inject(RawClone(no_settls)));
+            assert!(matches!(
+                tailed.as_mut().poll(&mut context),
+                core::task::Poll::Pending
+            ));
+        }
+        drop(guest);
+        assert!(
+            end_unexpected_newborns(),
+            "an unexpected newborn did not exit (or over 8 were born)"
+        );
+        END_ON_START.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            event
+                .unsupported_refusal
+                .as_ref()
+                .map(|refusal| refusal.diagnostic),
+            g8,
+            "tail_inject keeps the birth refusal on the event"
+        );
+        // Secondary, asynchronous witnesses, for every route above. This
+        // thread's own thread-start did run, in (c): `dispatch` first sees
+        // the thread there and starts it like any thread new to the host
+        // (END_ON_START spares it, not being a newborn). Only another
+        // thread's start would mean a birth.
+        let me = raw_pid(libc::SYS_gettid).as_raw();
+        assert!(
+            !EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(name, tid)| name == "start" && tid != me),
+            "no newborn's thread-start ran"
+        );
+        assert!(
+            host.birth_stacks.lock().is_empty(),
+            "no birth stack was registered"
+        );
+    }
+
+    /// END_ON_START ends only a thread Probe recorded as a newborn of this
+    /// process. A thread a dispatch first sees, as in route (c) above, runs
+    /// its own thread-start and its call, and the dispatch returns. The
+    /// dispatch runs on a helper thread under a bound, so a regression (the
+    /// helper ending itself in its thread-start) fails here by name instead
+    /// of hanging the test runner.
+    #[test]
+    fn end_on_start_spares_a_thread_first_seen_by_dispatch() {
+        let _test = TEST_LOCK.lock().unwrap();
+        let (host, _peer) = host(false, false);
+        let host = std::sync::Arc::new(host);
+        EVENTS.lock().unwrap().clear();
+        END_ON_START.store(true, std::sync::atomic::Ordering::Release);
+        let (done, returned) = std::sync::mpsc::channel();
+        // Spawned, not scoped: a helper that ends inside dispatch is never
+        // joined, and its handle keeps the host alive.
+        let helper = {
+            let host = std::sync::Arc::clone(&host);
+            std::thread::spawn(move || {
+                let tid = raw_pid(libc::SYS_gettid).as_raw();
+                let mut call = event(libc::SYS_getppid, [0; 6]);
+                // SAFETY: this thread owns the event and its argument-free
+                // call; dispatch runs as this thread.
+                unsafe { host.dispatch(&mut call) };
+                done.send((tid, call.result)).unwrap();
+            })
+        };
+        let outcome = returned.recv_timeout(std::time::Duration::from_secs(30));
+        END_ON_START.store(false, std::sync::atomic::Ordering::Release);
+        let Ok((tid, result)) = outcome else {
+            panic!("a thread first seen by a dispatch was ended");
+        };
+        helper.join().unwrap();
+        assert_eq!(result, -i64::from(Errno::EACCES.into_raw()));
+        assert!(
+            EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(name, started)| name == "start" && started == tid),
+            "the helper's own thread-start ran"
+        );
+    }
+
     /// Physical thread birth end to end: a real clone through the birth
     /// trampoline. The child is admitted (lease + thread-start) on its
     /// birth stack, then resumes at the stub above on its guest stack,
@@ -9893,7 +11638,12 @@ mod process_owner_tests {
     #[test]
     fn physical_thread_birth_admits_and_resumes() {
         let _test = TEST_LOCK.lock().unwrap();
-        let (mut host, _peer) = host(false, false);
+        let (host, peer) = host(false, false);
+        // Leaked, as for a red or mutant child: an assertion that fails
+        // while the newborn is still live (M-BYPASS fails the canary check
+        // right after forward) must not drop the host and peer under it.
+        let host: &'static mut ToolHost<Probe, Runtime> = Box::leak(Box::new(host));
+        let _peer: &'static UnixStream = Box::leak(Box::new(peer));
         host.set_thread_admission(true);
         static SEEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
         SEEN.store(0, core::sync::atomic::Ordering::Release);
@@ -9922,13 +11672,15 @@ mod process_owner_tests {
             | libc::CLONE_FILES
             | libc::CLONE_SIGHAND
             | libc::CLONE_THREAD
-            | libc::CLONE_SYSVSEM) as u64;
-        let args = [flags, stack_top, 0, 0, 0, 0];
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SETTLS) as u64;
+        let tls = synthetic_child_tls();
+        let args = [flags, stack_top, 0, 0, tls.tp as u64, 0];
         assert_eq!(
             creation_admission(libc::SYS_clone, args),
             CreationAdmission::ThreadBirth
         );
-        let event = SyscallEvent {
+        let mut event = SyscallEvent {
             number: libc::SYS_clone,
             args,
             instruction_pointer: w7_birth_stub as *const () as usize as u64,
@@ -9938,25 +11690,51 @@ mod process_owner_tests {
             guest_pkru: None,
             unsupported_refusal: None,
         };
-        // This shape has no CLONE_SETTLS, so the newborn's admission
-        // runs on THIS thread's TLS: it must leave the parent's
-        // dispatch depth and committed arenas exactly as they were
-        // (a leaked birth scope once raised the depth and cleared
-        // the arenas here).
+        // The newborn runs admission on its own fresh TLS (CLONE_SETTLS is
+        // required): the creating dispatch must leave the parent's dispatch
+        // depth and committed arenas as they were, and the newborn's own
+        // scope must be balanced at its resume (both asserted below).
         retain_committed_stack(vec![0_u8; 64].into_boxed_slice());
         let parent_depth = super::super::alloc::dispatch_depth_for_test();
         let parent_committed = COMMITTED_STACKS.with(|stacks| stacks.borrow().len());
-        // SAFETY: host/event as constructed above; the child resumes at
-        // the stub with SEEN's address in rdi and exits by raw syscall.
+        // This thread is the parent: the newborn's state is derived from
+        // this one.
+        let parent_tid = raw_pid(libc::SYS_gettid);
+        let parent_state = State {
+            pid: raw_pid(libc::SYS_getpid).as_raw(),
+            tid: parent_tid.as_raw(),
+            attempts: 0,
+        };
+        // With the newborn's own canary stamp switched off, only the
+        // parent's stamp before the clone can mark the newborn's block.
+        SKIP_NEWBORN_CANARY_STAMP.store(true, core::sync::atomic::Ordering::Release);
+        // SAFETY: host/event as constructed above, and this thread's own
+        // state; the child resumes at the stub with SEEN's address in rdi
+        // and exits by raw syscall.
         let child_tid = unsafe {
             forward_thread_creation::<Probe, Runtime>(
-                core::ptr::from_ref(&host) as usize,
+                core::ptr::from_ref(&*host) as usize,
+                parent_tid,
+                core::ptr::from_ref(&parent_state).cast(),
                 libc::SYS_clone,
                 args,
-                &event,
+                &mut event,
             )
         };
         assert!(child_tid > 0, "clone failed with {child_tid}");
+        let constants = host
+            .tls_constants
+            .expect("TLS constants cached at enablement");
+        let canary_cell = tls
+            .tp
+            .checked_add_signed(constants.canary_off)
+            .expect("canary cell");
+        // SAFETY: the synthetic block is this test's leaked mapping.
+        let canary = unsafe { core::ptr::read_volatile(canary_cell as *const u64) };
+        assert_eq!(
+            canary, TLS_CANARY_SEEN,
+            "the parent stamps the newborn's canary before its clone"
+        );
         // The child writes its own tid before exiting; poll briefly.
         let mut seen = 0;
         for _ in 0..500 {
@@ -9967,18 +11745,71 @@ mod process_owner_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(seen, child_tid, "born thread ran its guest stub");
+        // Wait for the newborn to really be gone before reading its TLS.
+        let mypid = raw_pid(libc::SYS_getpid);
+        let mut exited = false;
+        for _ in 0..500 {
+            // SAFETY: signal 0 only probes existence.
+            let probe =
+                unsafe { libc::syscall(libc::SYS_tgkill, mypid.as_raw() as i64, child_tid, 0_i64) };
+            if probe == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        SKIP_NEWBORN_CANARY_STAMP.store(false, core::sync::atomic::Ordering::Release);
+        assert!(exited, "born thread did not exit");
+        // With CLONE_SETTLS these witness that the creating dispatch leaves
+        // the parent's own depth and arenas as they were (forward runs in
+        // the parent's dispatch); balance on the newborn's TLS is asserted
+        // below.
         assert_eq!(
             super::super::alloc::dispatch_depth_for_test(),
             parent_depth,
-            "birth admission on the parent's TLS must restore its depth"
+            "the creating dispatch must leave the parent's dispatch depth as it was"
         );
         assert_eq!(
             COMMITTED_STACKS.with(|stacks| stacks.borrow().len()),
             parent_committed,
             "birth admission must not clear the parent's committed arenas"
         );
-        // Admission ran on the child: a lease exists for its tid and the
-        // birth stack is registered for retire-time release.
+        // The newborn's own TLS, read at the cells' static offsets: its
+        // dispatch scope is balanced at its resume (fresh value 0), and it
+        // retains no committed arena (an additional leak check: the
+        // over-clear hazard is unreachable on a fresh block).
+        let tp = thread_pointer().expect("thread pointer");
+        let depth_cell = tls
+            .tp
+            .checked_add_signed(
+                super::super::alloc::dispatch_depth_cell() as usize as isize - tp as isize,
+            )
+            .expect("depth cell");
+        // SAFETY: the newborn has exited; its block is this test's mapping.
+        let newborn_depth = unsafe { core::ptr::read_volatile(depth_cell as *const usize) };
+        assert_eq!(
+            newborn_depth, 0,
+            "the newborn's dispatch scope must be balanced at its resume"
+        );
+        let arena_cell = COMMITTED_STACKS.with(|stacks| core::ptr::from_ref(stacks) as usize);
+        let arena_len = core::mem::size_of::<CommittedStacks>();
+        let newborn_arena_cell = tls
+            .tp
+            .checked_add_signed(arena_cell as isize - tp as isize)
+            .expect("arena cell");
+        // SAFETY: the newborn has exited; its block is this test's mapping.
+        let newborn_arena =
+            unsafe { core::slice::from_raw_parts(newborn_arena_cell as *const u8, arena_len) }
+                .to_vec();
+        assert_eq!(
+            newborn_arena,
+            tls_image_bytes(arena_cell, arena_len),
+            "the newborn must retain no committed arena at its resume"
+        );
+        // The child's state exists (published by this parent; the child
+        // leases it at admission) and the child registered its birth stack
+        // for retire-time release; the thread-start event below and the
+        // stub's tid write above pin the admission itself.
         assert!(host.states.contains(child_tid as i32));
         assert!(host.birth_stacks.lock().contains_key(&(child_tid as i32)));
         assert!(
@@ -10000,15 +11831,19 @@ mod process_owner_tests {
     /// the newborn is gone, the parent's committed arenas are
     /// untouched, and no birth-stack entry remains (the mapping
     /// itself is deliberately leaked — unmapping the stack in use
-    /// is the SIGSEGV this guards against). Runs no-SETTLS first
-    /// (admission on the parent's TLS), then with CLONE_SETTLS
-    /// onto a copied FS page.
+    /// is the SIGSEGV this guards against). Runs no-SETTLS first,
+    /// which is now refused by name before any clone (G8), then with
+    /// CLONE_SETTLS onto a fresh synthetic thread block.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn birth_ending_on_start_restores_parent_dispatch_state() {
         let _test = TEST_LOCK.lock().unwrap();
         for settls in [false, true] {
-            let (mut host, _peer) = host(false, false);
+            let (host, _peer) = host(false, false);
+            // Boxed before any pointer to it is published (EXIT_HOST, a
+            // birth record): a failure path then leaks this very allocation
+            // while a newborn may still reference it, never a moved copy.
+            let mut host = Box::new(host);
             host.set_thread_admission(true);
             static END_SEEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
             END_SEEN.store(0, core::sync::atomic::Ordering::Release);
@@ -10016,7 +11851,7 @@ mod process_owner_tests {
             EXIT_SEEN_DEPTH.store(usize::MAX, std::sync::atomic::Ordering::Release);
             EXIT_SEEN_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
             EXIT_HOST.store(
-                core::ptr::from_ref(&host) as usize,
+                core::ptr::from_ref(&*host) as usize,
                 std::sync::atomic::Ordering::Release,
             );
             END_ON_START.store(true, std::sync::atomic::Ordering::Release);
@@ -10033,77 +11868,11 @@ mod process_owner_tests {
             };
             assert_ne!(guest_stack, libc::MAP_FAILED);
             let stack_top = guest_stack as u64 + guest_stack_len as u64;
-            // For SETTLS: a private FS page copied from the
-            // parent's, with its self-pointer retargeted. The DTV
-            // still aliases the parent's module blocks (only the
-            // depth/active invariants are under test, and those
-            // read the cells either way).
-            let tls_page = if settls {
-                // x86_64 TLS variant II: variables live BELOW the
-                // FS base (the TCB head), so copy the block on
-                // both sides of a retargeted self-pointer.
-                let span = 64 * 1024usize;
-                let tls = unsafe {
-                    libc::mmap(
-                        core::ptr::null_mut(),
-                        span * 2,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    )
-                };
-                assert_ne!(tls, libc::MAP_FAILED);
-                let mut fs_base: u64 = 0;
-                // SAFETY: ARCH_GET_FS writes the FS base to fs_base.
-                let got = unsafe {
-                    libc::syscall(libc::SYS_arch_prctl, 0x1003_i64, &mut fs_base as *mut u64)
-                };
-                assert_eq!(got, 0, "ARCH_GET_FS failed");
-                // Clip both sides to the mappings that actually
-                // contain them: the thread-stack mapping ends only
-                // ~2.5 KiB above fs_base, so copying a full span
-                // upward reads into the next mapping (or a guard
-                // page) and segfaults beside sibling tests.
-                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-                let clip = |addr: u64, want: usize, upward: bool| -> usize {
-                    for line in maps.lines() {
-                        let mut parts = line.split(['-', ' ']);
-                        let Ok(start) = u64::from_str_radix(parts.next().unwrap_or(""), 16) else {
-                            continue;
-                        };
-                        let Ok(end) = u64::from_str_radix(parts.next().unwrap_or(""), 16) else {
-                            continue;
-                        };
-                        if upward && addr >= start && addr < end {
-                            return want.min((end - addr) as usize);
-                        }
-                        if !upward && addr > start && addr <= end {
-                            return want.min((addr - start) as usize);
-                        }
-                    }
-                    0
-                };
-                let below = clip(fs_base, span, false);
-                assert!(below > 0, "FS mapping not found below fs_base");
-                let above = clip(fs_base, span, true);
-                assert!(above > 0, "FS mapping not found above fs_base");
-                // SAFETY: both sides are clipped to their mappings;
-                // the copy is this test's private span, placed so
-                // the new base sits at the same offsets.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (fs_base as *const u8).sub(below),
-                        (tls as *mut u8).add(span - below),
-                        below + above,
-                    );
-                    let new_base = (tls as u64) + span as u64;
-                    (new_base as *mut u64).write(new_base);
-                    new_base
-                }
-            } else {
-                0
-            };
+            // For SETTLS: a fresh glibc-like thread block of its own
+            // (`synthetic_child_tls`), unmapped once the newborn has
+            // exited.
+            let synthetic = settls.then(synthetic_child_tls);
+            let tls_page = synthetic.as_ref().map_or(0, |tls| tls.tp as u64);
             retain_committed_stack(vec![0_u8; 64].into_boxed_slice());
             let parent_depth = super::super::alloc::dispatch_depth_for_test();
             let parent_committed = COMMITTED_STACKS.with(|stacks| stacks.borrow().len());
@@ -10126,7 +11895,7 @@ mod process_owner_tests {
                 creation_admission(libc::SYS_clone, args),
                 CreationAdmission::ThreadBirth
             );
-            let event = SyscallEvent {
+            let mut event = SyscallEvent {
                 number: libc::SYS_clone,
                 args,
                 instruction_pointer: w7_birth_stub as *const () as usize as u64,
@@ -10136,14 +11905,122 @@ mod process_owner_tests {
                 guest_pkru: None,
                 unsupported_refusal: None,
             };
-            // SAFETY: host/event as constructed; the newborn's
-            // start callback ends it before any guest resume.
+            // This thread is the parent: the newborn's state is derived
+            // from this one.
+            let parent_tid = raw_pid(libc::SYS_gettid);
+            let parent_state = State {
+                pid: raw_pid(libc::SYS_getpid).as_raw(),
+                tid: parent_tid.as_raw(),
+                attempts: 0,
+            };
+            if !settls {
+                // No CLONE_SETTLS: refused by name (G8) before anything of
+                // the birth exists, first for a valid fresh block (where G8
+                // alone decides, so without G8 this birth is admitted), then
+                // for base's exact shape (tls 0).
+                for tls in [synthetic_child_tls().tp as u64, 0] {
+                    let args = [flags, stack_top, 0, 0, tls, 0];
+                    let mut refused_event = SyscallEvent {
+                        number: libc::SYS_clone,
+                        args,
+                        instruction_pointer: w7_birth_stub as *const () as usize as u64,
+                        result: 0,
+                        context: &raw const saved as usize,
+                        dispatch: SyscallDispatch::Trap,
+                        guest_pkru: None,
+                        unsupported_refusal: None,
+                    };
+                    let publications = host
+                        .birth_publications
+                        .load(core::sync::atomic::Ordering::Acquire);
+                    let stacks = host.birth_stacks.lock().len();
+                    // SAFETY: host/event as constructed, and this thread's
+                    // own state; the birth is refused before any clone.
+                    let refused = unsafe {
+                        forward_thread_creation::<Probe, Runtime>(
+                            core::ptr::from_ref(&*host) as usize,
+                            parent_tid,
+                            core::ptr::from_ref(&parent_state).cast(),
+                            libc::SYS_clone,
+                            args,
+                            &mut refused_event,
+                        )
+                    };
+                    // A newborn admitted under a red or mutant arm ends at
+                    // its start (END_ON_START is set); the boxed host must
+                    // outlive it, so wait for its exit before any assertion
+                    // can unwind, and leak the host if it stays.
+                    if !end_unexpected_newborns() {
+                        let _ = Box::leak(host);
+                        panic!("an unexpected newborn did not exit (or over 8 were born)");
+                    }
+                    assert_eq!(refused, -i64::from(libc::EOPNOTSUPP));
+                    assert_eq!(
+                        refused_event
+                            .unsupported_refusal
+                            .as_ref()
+                            .map(|refusal| refusal.diagnostic),
+                        Some(BirthTlsRefusal::NoSettls.reason())
+                    );
+                    // Synchronous witnesses that no clone happened: the
+                    // parent derives and publishes a child's state before
+                    // forward returns.
+                    assert!(
+                        !EVENTS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|(name, _)| *name == "init" || *name == "init-from-parent"),
+                        "no child state was derived"
+                    );
+                    assert_eq!(
+                        host.birth_publications
+                            .load(core::sync::atomic::Ordering::Acquire),
+                        publications,
+                        "nothing was published"
+                    );
+                    // Secondary, asynchronous witnesses.
+                    assert!(
+                        !EVENTS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|(name, _)| *name == "start"),
+                        "no thread-start ran"
+                    );
+                    assert_eq!(
+                        host.birth_stacks.lock().len(),
+                        stacks,
+                        "no birth stack was registered"
+                    );
+                    assert_eq!(
+                        super::super::alloc::dispatch_depth_for_test(),
+                        parent_depth,
+                        "parent dispatch depth changed by the ending birth"
+                    );
+                    assert_eq!(
+                        COMMITTED_STACKS.with(|stacks| stacks.borrow().len()),
+                        parent_committed,
+                        "parent committed arenas changed by the ending birth"
+                    );
+                    assert!(!host.dispatch_active());
+                }
+                END_ON_START.store(false, std::sync::atomic::Ordering::Release);
+                EXIT_HOST.store(0, std::sync::atomic::Ordering::Release);
+                unsafe { libc::munmap(guest_stack, guest_stack_len) };
+                continue;
+            }
+            // SAFETY: host/event as constructed, and this thread's own
+            // state; the newborn's start callback ends it before any
+            // guest resume.
             let child_tid = unsafe {
                 forward_thread_creation::<Probe, Runtime>(
-                    core::ptr::from_ref(&host) as usize,
+                    core::ptr::from_ref(&*host) as usize,
+                    parent_tid,
+                    core::ptr::from_ref(&parent_state).cast(),
                     libc::SYS_clone,
                     args,
-                    &event,
+                    &mut event,
                 )
             };
             assert!(child_tid > 0, "clone failed with {child_tid}");
@@ -10161,16 +12038,18 @@ mod process_owner_tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            END_ON_START.store(false, std::sync::atomic::Ordering::Release);
             if !finished {
                 // The newborn may still reach the host through
                 // its guard drops (inline fields included, which
                 // forget alone would leave in this unwound
                 // frame); leak it on the heap rather than turn
                 // this failure into a suite-wide SIGSEGV.
-                let _ = Box::leak(Box::new(host));
+                // END_ON_START stays set: a newborn that has not
+                // yet read it still ends at its start.
+                let _ = Box::leak(host);
                 panic!("ending birth did not finish (settls={settls})");
             }
+            END_ON_START.store(false, std::sync::atomic::Ordering::Release);
             // The poll above can complete as soon as on_exit_thread
             // ran — before the newborn released its guards and
             // exited. Wait for the thread to really be gone
@@ -10197,7 +12076,7 @@ mod process_owner_tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             if !exited {
-                let _ = Box::leak(Box::new(host));
+                let _ = Box::leak(host);
                 panic!("ending newborn thread did not exit");
             }
             EXIT_HOST.store(0, std::sync::atomic::Ordering::Release);
@@ -10221,9 +12100,10 @@ mod process_owner_tests {
             );
             assert!(!host.dispatch_active());
             unsafe { libc::munmap(guest_stack, guest_stack_len) };
-            if settls {
-                // SAFETY: the copied TLS span's base is 64 KiB in.
-                unsafe { libc::munmap((tls_page as *mut libc::c_void).sub(64 * 1024), 128 * 1024) };
+            if let Some(tls) = synthetic {
+                // SAFETY: the newborn has exited (ESRCH above); the span is
+                // this test's.
+                unsafe { libc::munmap(tls.base as *mut libc::c_void, tls.len) };
             }
         }
     }
@@ -10359,6 +12239,14 @@ mod process_owner_tests {
     #[cfg(feature = "exec-private-successor")]
     #[test]
     fn dispatch_with_prepared_exec_slot_under_contention_completes() {
+        crate::run_isolated(
+            crate::isolated_name!(dispatch_with_prepared_exec_slot_under_contention_completes),
+            dispatch_with_prepared_exec_slot_under_contention_completes_isolated,
+        );
+    }
+
+    #[cfg(feature = "exec-private-successor")]
+    fn dispatch_with_prepared_exec_slot_under_contention_completes_isolated() {
         let _test = TEST_LOCK.lock().unwrap();
         isolated(
             || {
@@ -10396,6 +12284,16 @@ mod process_owner_tests {
     #[cfg(feature = "exec-private-successor")]
     #[test]
     fn dispatch_instruction_with_prepared_exec_slot_under_contention_completes() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                dispatch_instruction_with_prepared_exec_slot_under_contention_completes
+            ),
+            dispatch_instruction_with_prepared_exec_slot_under_contention_completes_isolated,
+        );
+    }
+
+    #[cfg(feature = "exec-private-successor")]
+    fn dispatch_instruction_with_prepared_exec_slot_under_contention_completes_isolated() {
         let _test = TEST_LOCK.lock().unwrap();
         isolated(
             || {
@@ -13196,8 +15094,17 @@ mod process_owner_tests {
         };
         assert_ne!(page, libc::MAP_FAILED);
         let record = page as *mut u64;
+        // A birth must carry CLONE_SETTLS onto a fresh thread block of its
+        // own (`birth_tls_gate`): a CLONE_SETTLS shape's tls word (clone_args
+        // word 7) is the current block here, replaced once a birth used it.
+        static FLIP_TLS: AtomicU64 = AtomicU64::new(0);
         fn write_shape(record: *mut u64, flags: u64, exit_signal: u64, set_tid: u64) {
-            let words = [flags, 0, 0, 0, exit_signal, 0, 0, 0, set_tid, 0, 0];
+            let tls = if flags & libc::CLONE_SETTLS as u64 != 0 {
+                FLIP_TLS.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            let words = [flags, 0, 0, 0, exit_signal, 0, 0, tls, set_tid, 0, 0];
             for (index, word) in words.iter().enumerate() {
                 // SAFETY: the record fits the shared page.
                 unsafe { record.add(index).write_volatile(*word) };
@@ -13467,17 +15374,19 @@ mod process_owner_tests {
                 fn w7_birth_stub();
             }
             let set_tid_word = (page as u64) + 1024;
+            const FULL_ONLY: u64 = (libc::CLONE_THREAD
+                | libc::CLONE_VM
+                | libc::CLONE_FS
+                | libc::CLONE_FILES
+                | libc::CLONE_SIGHAND
+                | libc::CLONE_SETTLS) as u64;
+            FLIP_TLS.store(synthetic_child_tls().tp as u64, Ordering::Release);
             if phase_is_births {
                 // Pre-write the steady shape BEFORE spawning the
                 // flipper, so no iteration can read the zeroed
                 // record (an all-zero record classifies
                 // Unsupported and the early iterations would count
                 // as refusals, not births).
-                const FULL_ONLY: u64 = (libc::CLONE_THREAD
-                    | libc::CLONE_VM
-                    | libc::CLONE_FS
-                    | libc::CLONE_FILES
-                    | libc::CLONE_SIGHAND) as u64;
                 write_shape(record, FULL_ONLY, 0, 0);
             }
             let flipper = {
@@ -13490,13 +15399,9 @@ mod process_owner_tests {
                     }
                     let record = record_addr as *mut u64;
                     if phase_is_births {
-                        const FULL_ONLY: u64 = (libc::CLONE_THREAD
-                            | libc::CLONE_VM
-                            | libc::CLONE_FS
-                            | libc::CLONE_FILES
-                            | libc::CLONE_SIGHAND)
-                            as u64;
-                        write_shape(record, FULL_ONLY, 0, 0);
+                        // The main thread alone writes the steady shape,
+                        // with each iteration's fresh block: a rewrite
+                        // here could restore a block a birth already used.
                         while !stop.load(Ordering::Acquire) {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
@@ -13527,7 +15432,8 @@ mod process_owner_tests {
                             | libc::CLONE_VM
                             | libc::CLONE_FS
                             | libc::CLONE_FILES
-                            | libc::CLONE_SIGHAND) as u64;
+                            | libc::CLONE_SIGHAND
+                            | libc::CLONE_SETTLS) as u64;
                         const SHAPES: [(u64, u64, u64); 5] = [
                             (KD, 0, 0),
                             (PLAIN, libc::SIGCHLD as u64, 0),
@@ -13571,6 +15477,11 @@ mod process_owner_tests {
                 crumb::CURRENT_ITER.store(iteration as u64, Ordering::Release);
                 crumb_publish_direct(crumb::stage::ITER, 0);
                 FLIP_SEEN.store(0, Ordering::Release);
+                if phase_is_births {
+                    // This iteration's birth gets a fresh block of its own.
+                    FLIP_TLS.store(synthetic_child_tls().tp as u64, Ordering::Release);
+                    write_shape(record, FULL_ONLY, 0, 0);
+                }
                 // Authentic parent lease (B1): DIRECT's own
                 // identity (mypid/mytid, the guest state below),
                 // published and checked out under mytid. The
@@ -13894,6 +15805,9 @@ mod process_owner_tests {
                                     "unexpected-completion-witness failure: witness advanced on a birth outcome"
                                 );
                                 count(4);
+                                // The birth used the current block: the
+                                // next CLONE_SETTLS shape gets a fresh one.
+                                FLIP_TLS.store(synthetic_child_tls().tp as u64, Ordering::Release);
                             }
                         } else {
                             assert_eq!(
@@ -14748,8 +16662,8 @@ mod tests {
             Err(Errno::ESRCH)
         );
         assert_eq!(after.write(address.cast(), &[]), Err(Errno::ESRCH));
-        assert_eq!(before.read_vectored(&[], &mut []), Err(Errno::ESRCH));
-        assert_eq!(after.write_vectored(&[], &mut []), Err(Errno::ESRCH));
+        assert_eq!(before.read_remote_vectored(&[], &mut []), Err(Errno::ESRCH));
+        assert_eq!(after.write_remote_vectored(&[], &[]), Err(Errno::ESRCH));
         assert_eq!(
             before.read_exact(Addr::from_raw(address.as_raw()).unwrap(), &mut []),
             Ok(())

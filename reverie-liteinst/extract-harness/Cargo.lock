@@ -167,6 +167,7 @@ dependencies = [
  "reverie-memory",
  "serde",
  "syscalls",
+ "zerocopy",
 ]
 
 [[package]]

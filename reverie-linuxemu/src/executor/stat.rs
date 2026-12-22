@@ -534,7 +534,7 @@ fn fstatfs_host(memory: &mut GuestMemory, host_fd: RawFd, output: u64) -> i64 {
     write_struct(&mut ProviderMemory(memory), output, &stat)
 }
 
-pub(super) fn access(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn access(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // access(2) is faccessat2(AT_FDCWD, path, mode, 0): a real-UID check that
     // follows symlinks and rejects an empty path with ENOENT.
     faccessat_impl(
@@ -551,7 +551,7 @@ pub(super) fn access(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64;
 // TODO-HUMAN-REVIEW(reverie#124): faccessat access check so bash
 // `test -r/-w/-x` and program startup probes resolve correctly under the KVM
 // backend instead of falling through to ENOSYS.
-pub(super) fn faccessat(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn faccessat(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // faccessat(2) has no flags argument, so it behaves like access(2) relative
     // to the supplied directory descriptor: real-UID check, follow symlinks.
     faccessat_impl(
@@ -568,7 +568,11 @@ pub(super) fn faccessat(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u
 // TODO-HUMAN-REVIEW(reverie#124): faccessat2 access check. glibc routes the
 // C `access`/`euidaccess` helpers and the shell `test -r/-w/-x` operators
 // through faccessat2; without this arm every access probe returned ENOSYS.
-pub(super) fn faccessat2(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn faccessat2(
+    memory: &GuestMemory,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     faccessat_impl(
         memory,
         state,
@@ -580,13 +584,22 @@ pub(super) fn faccessat2(memory: &GuestMemory, state: &LoadedStaticElf, args: &[
 }
 
 // Shared access-check implementation for access(2)/faccessat(2)/faccessat2(2).
-// The guest dirfd, cwd, and AT_SYMLINK_NOFOLLOW are resolved locally into an
-// O_PATH descriptor; the permission decision itself is delegated to the host
-// kernel via AT_EMPTY_PATH so the answer matches what the ptrace backend sees.
+// The guest dirfd, cwd, and AT_SYMLINK_NOFOLLOW are resolved locally to a host
+// directory and path. The host kernel then walks that path to an O_PATH
+// descriptor and decides the check on it (AT_EMPTY_PATH), both with the
+// capability sets Linux gives the guest's call (`CapabilityPlan`): the guest's
+// permitted set, and the effective set `do_faccessat` (fs/open.c) walks and
+// checks with (`access_check_effective`). Errors the local resolution decides,
+// such as EBADF for a directory descriptor the guest has not open, answer
+// first: no capability set changes them. A guest whose permitted set no thread
+// of this process can take is then refused by name, before the host is asked
+// anything. An object this process's isolation rules refuse
+// (`ensure_path_object_allowed`) keeps that refusal, whatever the check
+// answered.
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for access checks.
 fn faccessat_impl(
     memory: &GuestMemory,
-    state: &LoadedStaticElf,
+    state: &mut LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
     mode: libc::c_int,
@@ -627,26 +640,110 @@ fn faccessat_impl(
         // itself rather than its target.
         return 0;
     }
-    let opened_file;
-    let host_fd = if let Some(metadata) = guest_path {
-        metadata.host_fd
-    } else {
-        opened_file = match open_metadata_path(
-            state,
-            guest_dirfd,
-            &path,
-            flags & libc::AT_SYMLINK_NOFOLLOW != 0,
-        ) {
-            Ok(file) => file,
+    // What the check runs on. It is resolved from the guest's descriptor table
+    // and the path's spelling alone, so no capability set changes its errors,
+    // and they answer before the refusal below: EBADF for a directory
+    // descriptor the guest has not open, as Linux's path walk answers any
+    // caller (`path_init` in fs/namei.c), and ENOENT or ENOTDIR for a spelling
+    // below a descriptor link the guest cannot follow.
+    let target = match guest_path {
+        Some(metadata) => AccessTarget::Descriptor(metadata.host_fd),
+        None => match host_dirfd_and_path(state, guest_dirfd, &path) {
+            Ok((host_dirfd, host_path)) => AccessTarget::Walk {
+                host_dirfd,
+                host_path,
+            },
             Err(error) => return error,
-        };
-        opened_file.as_raw_fd()
+        },
     };
-    let empty_path = b"\0";
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(reverie-linuxemu): Review access checks with the guest's capability sets.
+    // Decided before the host is asked anything, path walk included: a guest
+    // whose permitted set no thread of this process can take is refused by
+    // name.
+    let plan = match crate::credentials::CapabilityPlan::new(
+        access_check_effective(&state.credentials, flags),
+        state.credentials.capability_permitted,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return refuse_capability_check(state, error),
+    };
     // Forward AT_EACCESS so an effective-ID probe keeps its meaning; the O_PATH
     // fd is addressed with AT_EMPTY_PATH.
     let host_flags = libc::AT_EMPTY_PATH | (flags & libc::AT_EACCESS);
-    // SAFETY: empty_path is NUL-terminated and host_fd is live for the call.
+    let (host_dirfd, host_path) = match target {
+        AccessTarget::Descriptor(host_fd) => {
+            // A descriptor the guest's table names: there is no walk, and the
+            // check on its object runs with the planned sets. The table keeps
+            // host_fd open for the call.
+            return plan
+                .run(move || host_access_check(host_fd, mode, host_flags))
+                .unwrap_or_else(|error| refuse_capability_check(state, error));
+        }
+        AccessTarget::Walk {
+            host_dirfd,
+            host_path,
+        } => (host_dirfd, host_path),
+    };
+    // The walk to the object and the check on it both run with the planned
+    // sets, so search permission on every directory walked is decided with
+    // the sets Linux decides it with for the guest's call.
+    let nofollow = flags & libc::AT_SYMLINK_NOFOLLOW != 0;
+    let walked = plan.run(move || {
+        open_path_object(host_dirfd, &host_path, nofollow).map(|file| {
+            let answer = host_access_check(file.as_raw_fd(), mode, host_flags);
+            (file, answer)
+        })
+    });
+    match walked {
+        Err(error) => refuse_capability_check(state, error),
+        Ok(Err(error)) => error,
+        // This process's isolation rule for the object is checked here, on
+        // the calling thread; its refusal wins, as before any check.
+        Ok(Ok((file, answer))) => match ensure_path_object_allowed(state, &file) {
+            Err(error) => error,
+            Ok(()) => answer,
+        },
+    }
+}
+
+/// What `faccessat_impl` checks, resolved before its capability plan.
+enum AccessTarget {
+    /// The object of a descriptor the guest's table names, through its host
+    /// descriptor, which the table keeps open for the call.
+    Descriptor(RawFd),
+    /// The object the host reaches by walking `host_path` from `host_dirfd`.
+    Walk {
+        host_dirfd: RawFd,
+        host_path: CString,
+    },
+}
+
+/// The effective capability set Linux walks the path and checks with for the
+/// guest's access check (`do_faccessat` in fs/open.c): with AT_EACCESS, the
+/// guest's own; otherwise the one `access_override_creds` installs before the
+/// walk and keeps through the check, which is the permitted set for a
+/// real-uid root and empty for any other real uid. That holds while
+/// SECURE_NO_SETUID_FIXUP is clear, as it always is for a LinuxEmu guest:
+/// LinuxEmu keeps no securebits, and its prctl(2) answers PR_SET_SECUREBITS
+/// with ENOSYS (`identity::prctl`). The permitted set is the guest's either
+/// way, so this decides nothing about a refusal.
+fn access_check_effective(credentials: &crate::elf::Credentials, flags: libc::c_int) -> u64 {
+    if flags & libc::AT_EACCESS != 0 {
+        credentials.capability_effective
+    } else if credentials.credential_root.real {
+        credentials.capability_permitted
+    } else {
+        0
+    }
+}
+
+/// The host kernel's answer to `faccessat2(host_fd, "", mode, host_flags)`,
+/// decided with the calling thread's credentials.
+fn host_access_check(host_fd: RawFd, mode: libc::c_int, host_flags: libc::c_int) -> i64 {
+    let empty_path = b"\0";
+    // SAFETY: empty_path is NUL-terminated, and the caller keeps host_fd open
+    // for the call.
     let result = unsafe {
         libc::syscall(
             libc::SYS_faccessat2,

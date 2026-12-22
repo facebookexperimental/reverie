@@ -11,7 +11,9 @@ use core::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::AddrMut;
 use crate::Displayable;
+use crate::Errno;
 use crate::FromToRaw;
 use crate::MemoryAccess;
 
@@ -160,6 +162,51 @@ pub struct CloneArgs {
     // This struct is versioned by size and may grow in the future.
 }
 
+// These pin `CloneArgs` as eleven `u64`s with no padding (`CloneFlags` is one
+// `u64` wide), which the unchecked read of `CloneArgs` in reverie-ptrace's
+// tests/syscall_run_as_another.rs relies on. They also make the `[u64; 11]`
+// read in `CloneArgs::read_from` cover the same bytes as a `CloneArgs` read.
+const _: () = assert!(core::mem::size_of::<CloneFlags>() == 8);
+const _: () = assert!(core::mem::size_of::<CloneArgs>() == 11 * 8);
+
+impl CloneArgs {
+    /// Reads a `CloneArgs` from guest memory without an unchecked read: the
+    /// same 88 bytes are read as `[u64; 11]` (asserted above to be the
+    /// struct's size), and the struct is rebuilt field by field. `flags` keeps
+    /// unknown bits, as the kernel's `u64` does.
+    pub(crate) fn read_from<M: MemoryAccess>(
+        memory: &M,
+        addr: AddrMut<'_, CloneArgs>,
+    ) -> Result<Self, Errno> {
+        let [
+            flags,
+            pidfd,
+            child_tid,
+            parent_tid,
+            exit_signal,
+            stack,
+            stack_size,
+            tls,
+            set_tid,
+            set_tid_size,
+            cgroup,
+        ] = memory.read_value(addr.cast::<[u64; 11]>())?;
+        Ok(Self {
+            flags: CloneFlags::from_bits_retain(flags),
+            pidfd,
+            child_tid,
+            parent_tid,
+            exit_signal,
+            stack,
+            stack_size,
+            tls,
+            set_tid,
+            set_tid_size,
+            cgroup,
+        })
+    }
+}
+
 impl Displayable for CloneArgs {
     fn fmt<M: MemoryAccess>(
         &self,
@@ -228,5 +275,42 @@ mod tests {
         // size_of = #fields * alignment
         assert_eq!(core::mem::size_of::<CloneArgs>(), 11 * 8);
         assert_eq!(core::mem::align_of::<CloneArgs>(), 8);
+    }
+
+    /// `read_from` rebuilds every field from the bytes in memory and keeps a
+    /// flag bit that `CloneFlags` does not name. Each field holds a distinct
+    /// value, so a swapped or dropped field fails.
+    #[test]
+    fn read_from_rebuilds_every_field_and_keeps_unknown_flags() {
+        let unknown_flag: u64 = 1 << 40;
+        let flags = unknown_flag | libc::CLONE_VM as u64;
+        let raw: [u64; 11] = [flags, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let addr = AddrMut::from_ptr(raw.as_ptr().cast::<CloneArgs>())
+            .expect("a stack array's address is not null");
+
+        let args = CloneArgs::read_from(&crate::LocalMemory::new(), addr)
+            .expect("reading this process's own stack succeeds");
+
+        assert_eq!(
+            args,
+            CloneArgs {
+                flags: CloneFlags::from_bits_retain(flags),
+                pidfd: 2,
+                child_tid: 3,
+                parent_tid: 4,
+                exit_signal: 5,
+                stack: 6,
+                stack_size: 7,
+                tls: 8,
+                set_tid: 9,
+                set_tid_size: 10,
+                cgroup: 11,
+            }
+        );
+        assert_eq!(
+            args.flags.bits() & unknown_flag,
+            unknown_flag,
+            "an unnamed flag bit should survive the read"
+        );
     }
 }

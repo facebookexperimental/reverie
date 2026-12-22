@@ -16,6 +16,7 @@ use reverie_memory::AddrMut;
 use reverie_memory::AddrSlice;
 use reverie_memory::AddrSliceMut;
 use reverie_memory::MemoryAccess;
+use reverie_memory::RemoteIoVec;
 use syscalls::Errno;
 
 use super::Stopped;
@@ -23,18 +24,16 @@ use super::Stopped;
 impl Stopped {
     /// Does a read that is already page-aligned.
     fn read_aligned(&self, addr: Addr<u8>, buf: &mut [u8]) -> Result<usize, Errno> {
-        let slice = unsafe { AddrSlice::from_raw_parts(addr, buf.len()) };
-        let from = [unsafe { slice.as_ioslice() }];
+        let from = [RemoteIoVec::from_addr(addr, buf.len())?];
         let mut to = [io::IoSliceMut::new(buf)];
-        self.read_vectored(&from, &mut to)
+        self.read_remote_vectored(&from, &mut to)
     }
 
     /// Does a write that is already page-aligned.
     fn write_aligned(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
-        let mut slice = unsafe { AddrSliceMut::from_raw_parts(addr, buf.len()) };
         let from = [io::IoSlice::new(buf)];
-        let mut to = [unsafe { slice.as_ioslice_mut() }];
-        self.write_vectored(&from, &mut to)
+        let to = [RemoteIoVec::new(addr, buf.len())?];
+        self.write_remote_vectored(&from, &to)
     }
 
     /// Reads a single u64.
@@ -61,7 +60,122 @@ impl Stopped {
             .map_err(|err| Errno::new(err as i32))
         })
     }
+
+    /// Store a prefix of `buf` at `addr` for a guest write through its
+    /// own `/proc/<task>/mem`, as that file's kernel write performs
+    /// through `access_remote_vm` with `FOLL_FORCE`. The caller is the
+    /// one syscall-service path that has bound the descriptor to this
+    /// task's own address space; this is not a `MemoryAccess` operation
+    /// and no ordinary Tool memory write can reach it.
+    ///
+    /// The store first tries `MemoryAccess::write`: the ordinary vectored
+    /// store, except that an eight-byte buffer already takes that trait's
+    /// one-word `PTRACE_POKEDATA` path. Only the tail that first store
+    /// cannot take falls back to word-at-a-time
+    /// `PTRACE_PEEKDATA`/`PTRACE_POKEDATA`, which take the same forced
+    /// path, including its copy-on-write break; splicing each
+    /// overlapping word first preserves bytes outside the range in its
+    /// first and last words. Words are naturally aligned, so no forced
+    /// store can cross from a backed page into an unbacked one. The
+    /// fallback's read-modify-write can still lose a concurrent host
+    /// writer's bytes beside each end of a protected range; that
+    /// residual is the price of forcing through this interface.
+    ///
+    /// Unreachable memory ends the prefix, as the caller's contract
+    /// wants. A backend failure doesn't: the task dying partway keeps
+    /// its errno, so the caller can tell death from a short store.
+    pub fn write_proc_mem_prefix(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let address = addr.as_raw();
+        address.checked_add(buf.len()).ok_or(Errno::EFAULT)?;
+        let first = <Self as MemoryAccess>::write(self, addr, buf);
+        store_proc_mem_prefix(
+            address,
+            buf,
+            first,
+            self,
+            |task, aligned| task.read_u64(Addr::<u64>::from_raw(aligned).expect("a nonzero word")),
+            |task, aligned, value| {
+                task.write_u64(
+                    AddrMut::<u64>::from_raw(aligned).expect("a nonzero word"),
+                    value,
+                )
+            },
+        )
+    }
 }
+
+/// The store behind [`Stopped::write_proc_mem_prefix`], with its three
+/// accesses supplied so a test can plant a failure in each one. `first`
+/// is the ordinary write's result, and the closures peek and poke one
+/// aligned word at a nonzero address.
+///
+/// `EIO` and `EFAULT` are the kernel saying the target's memory doesn't
+/// reach a word, or won't take a forced store there, so they end the
+/// prefix: the count so far, or the error itself when nothing landed. An
+/// ordinary write that fails that way still leaves the word loop its
+/// work, since an eight-byte poke across into a hole fails whole where
+/// the loop can store the reachable part. Every other error keeps its
+/// identity, however much landed first. The task dying or ceasing to be
+/// stopped (`ESRCH`) isn't a short store, and reporting it as one would
+/// lose the backend failure the caller has to surface.
+fn store_proc_mem_prefix<S>(
+    address: usize,
+    buf: &[u8],
+    first: Result<usize, Errno>,
+    state: &mut S,
+    mut read_word: impl FnMut(&mut S, usize) -> Result<u64, Errno>,
+    mut write_word: impl FnMut(&mut S, usize, u64) -> Result<(), Errno>,
+) -> Result<usize, Errno> {
+    let mut done = match first {
+        Ok(done) => done.min(buf.len()),
+        Err(Errno::EIO | Errno::EFAULT) => 0,
+        Err(error) => return Err(error),
+    };
+    let end_of_prefix = |done: usize, error: Errno| {
+        if error == Errno::EIO || error == Errno::EFAULT {
+            if done == 0 { Err(error) } else { Ok(done) }
+        } else {
+            Err(error)
+        }
+    };
+    while done < buf.len() {
+        let at = address + done;
+        let aligned = at & !(mem::size_of::<u64>() - 1);
+        let offset = at - aligned;
+        let take = (mem::size_of::<u64>() - offset).min(buf.len() - done);
+        if aligned == 0 {
+            return end_of_prefix(done, Errno::EFAULT);
+        }
+        let bytes = if take == mem::size_of::<u64>() {
+            buf[done..done + take]
+                .try_into()
+                .expect("a full word slice is eight bytes")
+        } else {
+            match read_word(state, aligned) {
+                Ok(current) => {
+                    let mut spliced = current.to_ne_bytes();
+                    spliced[offset..offset + take].copy_from_slice(&buf[done..done + take]);
+                    spliced
+                }
+                Err(error) => return end_of_prefix(done, error),
+            }
+        };
+        match write_word(state, aligned, u64::from_ne_bytes(bytes)) {
+            Ok(()) => done += take,
+            Err(error) => return end_of_prefix(done, error),
+        }
+    }
+    Ok(done)
+}
+
+// The vectored methods pass `RemoteIoVec` arrays as the kernel's iovec arrays.
+const _: () = {
+    assert!(mem::size_of::<RemoteIoVec>() == mem::size_of::<libc::iovec>());
+    assert!(mem::align_of::<RemoteIoVec>() == mem::align_of::<libc::iovec>());
+};
 
 impl MemoryAccess for Stopped {
     fn write_native_user_vectored(
@@ -112,9 +226,9 @@ impl MemoryAccess for Stopped {
     /// Note that there is no guarantee that all of the requested buffers will be
     /// filled. See `man 2 process_vm_readv` for more information on specific
     /// behavior.
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        remote: &[io::IoSlice],
+        remote: &[RemoteIoVec],
         local: &mut [io::IoSliceMut],
     ) -> Result<usize, Errno> {
         self.1
@@ -147,10 +261,10 @@ impl MemoryAccess for Stopped {
     /// Note that there is no guarantee that all of the requested buffers will
     /// be written. See `man 2 process_vm_writev` for more information on
     /// specific behavior.
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         local: &[io::IoSlice],
-        remote: &mut [io::IoSliceMut],
+        remote: &[RemoteIoVec],
     ) -> Result<usize, Errno> {
         self.1
             .on_held_tid(|| {
@@ -196,19 +310,22 @@ impl MemoryAccess for Stopped {
             return Ok(size);
         }
 
-        let addr_slice = unsafe { AddrSlice::from_raw_parts(addr, buf.len()) };
+        // A range that wraps around the address space is refused whole, before
+        // it is split.
+        RemoteIoVec::from_addr(addr, size)?;
+        let addr_slice = AddrSlice::new(addr, size);
 
         // Since process_vm_readv partial transfers apply at the granularity of
         // the iovec elements, we need to know if the address range spans a page
         // boundary and split the remote read if it does. This helps ensure that
         // we get a read length >0 while there is still more data to read.
         if let Some((first, second)) = addr_slice.split_at_page_boundary() {
-            let remote = unsafe { [first.as_ioslice(), second.as_ioslice()] };
+            let remote = [first.remote_iovec()?, second.remote_iovec()?];
 
             // The two remote reads are merged into a single local buffer.
             let mut local = [io::IoSliceMut::new(buf)];
 
-            self.read_vectored(&remote, &mut local)
+            self.read_remote_vectored(&remote, &mut local)
         } else {
             // The address range fits into one page. Nothing special to do.
             self.read_aligned(addr, buf)
@@ -222,11 +339,10 @@ impl MemoryAccess for Stopped {
         let addr = addr.into();
         addr.as_raw().checked_add(buf.len()).ok_or(Errno::EFAULT)?;
 
-        let remote = unsafe { AddrSlice::from_raw_parts(addr, buf.len()) };
-        let remote = [unsafe { remote.as_ioslice() }];
+        let remote = [RemoteIoVec::from_addr(addr, buf.len())?];
         let mut local = [io::IoSliceMut::new(buf)];
 
-        if self.read_vectored(&remote, &mut local)? == buf.len() {
+        if self.read_remote_vectored(&remote, &mut local)? == buf.len() {
             Ok(())
         } else {
             Err(Errno::EFAULT)
@@ -243,19 +359,22 @@ impl MemoryAccess for Stopped {
             return Ok(size);
         }
 
-        let mut addr_slice = unsafe { AddrSliceMut::from_raw_parts(addr, buf.len()) };
+        // A range that wraps around the address space is refused whole, before
+        // it is split.
+        RemoteIoVec::new(addr, size)?;
+        let mut addr_slice = AddrSliceMut::new(addr, size);
 
         // Since process_vm_writev partial transfers apply at the granularity of
         // the iovec elements, we need to know if the address range spans a page
         // boundary and split the remote write if it does. This helps ensure that
         // we get a write length >0 before we hit a protected page.
-        if let Some((mut first, mut second)) = addr_slice.split_at_page_boundary() {
-            let mut remote = unsafe { [first.as_ioslice_mut(), second.as_ioslice_mut()] };
+        if let Some((first, second)) = addr_slice.split_at_page_boundary() {
+            let remote = [first.remote_iovec()?, second.remote_iovec()?];
 
             // The two remote writes come from a single local buffer.
             let local = [io::IoSlice::new(buf)];
 
-            self.write_vectored(&local, &mut remote)
+            self.write_remote_vectored(&local, &remote)
         } else {
             // The address range fits into one page. Nothing special to do.
             self.write_aligned(addr, buf)
@@ -285,6 +404,62 @@ impl MemoryAccess for Stopped {
         })? as usize;
         if written == 0 {
             Err(Errno::EFAULT)
+        } else {
+            Ok(written)
+        }
+    }
+
+    /// Word by word through `PTRACE_POKEDATA`, which ignores page protection:
+    /// Linux passes it `FOLL_FORCE | FOLL_WRITE` (`generic_ptrace_pokedata`
+    /// and `arch_ptrace`'s `PTRACE_POKEDATA`, kernel/ptrace.c). A partially
+    /// covered word is read first with `PTRACE_PEEKDATA` (`FOLL_FORCE`) and
+    /// written back with the new bytes; the caller keeps anything else from
+    /// storing into that word between the two (the target, or another thread
+    /// or process sharing the memory). An aligned word never crosses a page,
+    /// so the count stops exactly at the first page the target cannot write.
+    /// The word at address 0 is never written, since an address here is never
+    /// 0: a write starting at addresses 1 to 7 ends there, with EIO, as no
+    /// byte was written.
+    fn write_forced(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
+        const WORD: usize = mem::size_of::<u64>();
+        let start = addr.as_raw();
+        start.checked_add(buf.len()).ok_or(Errno::EFAULT)?;
+        let mut written = 0;
+        while written < buf.len() {
+            let at = start + written;
+            let word_start = at & !(WORD - 1);
+            let offset = at - word_start;
+            let take = (WORD - offset).min(buf.len() - written);
+            let (Some(read_at), Some(write_at)) = (
+                Addr::<u64>::from_raw(word_start),
+                AddrMut::<u64>::from_raw(word_start),
+            ) else {
+                break;
+            };
+            // EIO is Linux's only answer for a word the target's memory does
+            // not reach (`generic_ptrace_peekdata` and
+            // `generic_ptrace_pokedata`); it ends the write. Any other
+            // failure (ESRCH: the target is no longer stopped) is the
+            // backend's and keeps its identity.
+            let mut bytes = if offset == 0 && take == WORD {
+                [0_u8; WORD]
+            } else {
+                match self.read_u64(read_at) {
+                    Ok(word) => word.to_ne_bytes(),
+                    Err(Errno::EIO) => break,
+                    Err(errno) => return Err(errno),
+                }
+            };
+            bytes[offset..offset + take].copy_from_slice(&buf[written..written + take]);
+            match self.write_u64(write_at, u64::from_ne_bytes(bytes)) {
+                Ok(()) => {}
+                Err(Errno::EIO) => break,
+                Err(errno) => return Err(errno),
+            }
+            written += take;
+        }
+        if written == 0 && !buf.is_empty() {
+            Err(Errno::EIO)
         } else {
             Ok(written)
         }
@@ -569,6 +744,95 @@ mod test {
         assert!(passed);
     }
 
+    /// The bytes of the child's word at `address`, read back through
+    /// `PTRACE_PEEKDATA`.
+    fn word_at(memory: &Stopped, address: usize) -> [u8; 8] {
+        memory
+            .read_u64(Addr::from_raw(address).unwrap())
+            .unwrap()
+            .to_ne_bytes()
+    }
+
+    #[test]
+    fn forced_write_reaches_a_read_only_page_and_keeps_partial_words_neighbours() {
+        let (mapping, length) = map_pages(1);
+        let passed = fork_helper(
+            mapping as usize,
+            move |child, address| {
+                let mut memory = Stopped::new_unchecked(child);
+                let bytes: Vec<u8> = (0xa0..0xac).collect();
+                let destination = AddrMut::from_raw(address + 3).unwrap();
+                // The permission-respecting copy is refused on the read-only page.
+                assert_eq!(
+                    memory.write_with_user_access(destination, &bytes),
+                    Err(Errno::EFAULT)
+                );
+                // The forced write reaches it: 12 bytes from offset 3, [3, 15),
+                // covering both of its words partially: the first from byte 3,
+                // the second up to byte 15, whose own byte 15 must keep its
+                // value (a partial word written as a whole word would zero it).
+                assert_eq!(memory.write_forced(destination, &bytes), Ok(12));
+                let mut expect = [0x11_u8; 24];
+                expect[3..15].copy_from_slice(&bytes);
+                let mut got = Vec::new();
+                for word in 0..3 {
+                    got.extend_from_slice(&word_at(&memory, address + 8 * word));
+                }
+                assert_eq!(got, expect);
+                // An empty write writes nothing.
+                assert_eq!(memory.write_forced(destination, &[]), Ok(0));
+                true
+            },
+            move |address| {
+                unsafe { core::ptr::write_bytes(*address as *mut u8, 0x11, length) };
+                assert_eq!(
+                    unsafe {
+                        libc::mprotect(*address as *mut libc::c_void, length, libc::PROT_READ)
+                    },
+                    0
+                );
+            },
+        );
+        unmap_pages(mapping, length);
+        assert!(passed);
+    }
+
+    #[test]
+    fn forced_write_stops_at_the_first_unmapped_page() {
+        let page = page_size();
+        let (mapping, length) = map_pages(2);
+        let passed = fork_helper(
+            mapping as usize,
+            move |child, address| {
+                let mut memory = Stopped::new_unchecked(child);
+                // Eight bytes before the hole, then into it: the count stops
+                // exactly at the page boundary.
+                let before_hole = AddrMut::from_raw(address + page - 8).unwrap();
+                assert_eq!(memory.write_forced(before_hole, &[0x5a; 16]), Ok(8));
+                assert_eq!(word_at(&memory, address + page - 8), [0x5a; 8]);
+                // Starting inside the hole, nothing can be written.
+                let in_hole = AddrMut::from_raw(address + page + 8).unwrap();
+                assert_eq!(memory.write_forced(in_hole, &[0x5a; 4]), Err(Errno::EIO));
+                // An empty write is zero without inspecting its address, even
+                // in the hole or at the top of the address space: the
+                // capability question a Tool asks.
+                assert_eq!(memory.write_forced(in_hole, &[]), Ok(0));
+                let top = AddrMut::from_raw(usize::MAX).unwrap();
+                assert_eq!(memory.write_forced(top, &[]), Ok(0));
+                true
+            },
+            move |address| {
+                assert_eq!(
+                    unsafe { libc::munmap((*address + page) as *mut libc::c_void, page) },
+                    0
+                );
+            },
+        );
+        // The child unmapped only its own copy of the second page.
+        unmap_pages(mapping, length);
+        assert!(passed);
+    }
+
     #[test]
     fn remote_user_copy_empty_and_invalid_addresses_preserve_memory() {
         let (mapping, total) = map_pages(1);
@@ -593,6 +857,418 @@ mod test {
             |_| {},
         );
         unmap_pages(mapping, total);
+        assert!(passed);
+    }
+
+    fn filled_memfd_page() -> i32 {
+        let page = page_size();
+        let fd = unsafe { libc::memfd_create(c"safeptrace-proc-mem".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create");
+        assert_eq!(unsafe { libc::ftruncate(fd, page as libc::off_t) }, 0);
+        let bytes = vec![0xa5u8; page];
+        assert_eq!(
+            unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), 0) },
+            bytes.len() as libc::ssize_t
+        );
+        fd
+    }
+
+    fn map_file_page(fd: i32, protection: i32, flags: i32) -> (*mut u8, usize) {
+        let length = page_size();
+        let mapping =
+            unsafe { libc::mmap(core::ptr::null_mut(), length, protection, flags, fd, 0) };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        (mapping.cast(), length)
+    }
+
+    fn read_file_prefix(fd: i32) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        assert_eq!(
+            unsafe { libc::pread(fd, bytes.as_mut_ptr().cast(), bytes.len(), 0) },
+            bytes.len() as libc::ssize_t
+        );
+        bytes
+    }
+
+    fn close_fd(fd: i32) {
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
+
+    fn mapping_flags(child: Pid, address: usize) -> String {
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.as_raw())).unwrap();
+        for line in maps.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let Some(range) = fields.next() else {
+                continue;
+            };
+            let Some((start, end)) = range.split_once('-') else {
+                continue;
+            };
+            let start = usize::from_str_radix(start, 16).unwrap();
+            let end = usize::from_str_radix(end, 16).unwrap();
+            if (start..end).contains(&address) {
+                return fields.next().unwrap().to_owned();
+            }
+        }
+        panic!("no mapping covers {address:#x}");
+    }
+
+    /// A planted word store: reads answer a fixed word, writes are
+    /// recorded, and either access can be made to fail at one address.
+    #[derive(Default)]
+    struct PlantedWords {
+        writes: Vec<usize>,
+        read_failure: Option<(usize, Errno)>,
+        write_failure: Option<(usize, Errno)>,
+    }
+
+    fn planted_store(
+        address: usize,
+        buf: &[u8],
+        first: Result<usize, Errno>,
+        words: &mut PlantedWords,
+    ) -> Result<usize, Errno> {
+        store_proc_mem_prefix(
+            address,
+            buf,
+            first,
+            words,
+            |words, aligned| match words.read_failure {
+                Some((at, error)) if at == aligned => Err(error),
+                _ => Ok(u64::from_ne_bytes([0xa5; 8])),
+            },
+            |words, aligned, _value| match words.write_failure {
+                Some((at, error)) if at == aligned => Err(error),
+                _ => {
+                    words.writes.push(aligned);
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    /// Death partway through isn't a short store, whichever access meets
+    /// it, and the caller gets the backend's errno rather than a count
+    /// that looks like unmapped memory.
+    #[test]
+    fn proc_mem_store_keeps_a_backend_failure_after_a_prefix() {
+        // The poke after a stored word: eight bytes from the ordinary
+        // write, one forced word, then the task is gone.
+        for error in [Errno::ESRCH, Errno::EPERM] {
+            let mut words = PlantedWords {
+                write_failure: Some((0x1010, error)),
+                ..Default::default()
+            };
+            assert_eq!(
+                planted_store(0x1000, &[7; 24], Ok(8), &mut words),
+                Err(error)
+            );
+            assert_eq!(words.writes, [0x1008], "no write past the failure");
+        }
+        // The peek that splices a partial word can meet it too.
+        let mut words = PlantedWords {
+            read_failure: Some((0x1008, Errno::ESRCH)),
+            ..Default::default()
+        };
+        assert_eq!(
+            planted_store(0x1000, &[7; 12], Ok(8), &mut words),
+            Err(Errno::ESRCH)
+        );
+        assert!(words.writes.is_empty());
+        // And the ordinary write itself: nothing is attempted after it.
+        let mut words = PlantedWords::default();
+        assert_eq!(
+            planted_store(0x1000, &[7; 24], Err(Errno::ESRCH), &mut words),
+            Err(Errno::ESRCH)
+        );
+        assert!(words.writes.is_empty());
+    }
+
+    /// Unreachable memory still ends the prefix, at the same three
+    /// places, and a first write that fails that way doesn't take the
+    /// reachable part with it.
+    #[test]
+    fn proc_mem_store_still_ends_at_unreachable_memory() {
+        let mut words = PlantedWords {
+            write_failure: Some((0x1010, Errno::EIO)),
+            ..Default::default()
+        };
+        assert_eq!(planted_store(0x1000, &[7; 24], Ok(8), &mut words), Ok(16));
+        let mut words = PlantedWords {
+            read_failure: Some((0x1008, Errno::EIO)),
+            ..Default::default()
+        };
+        assert_eq!(planted_store(0x1000, &[7; 12], Ok(8), &mut words), Ok(8));
+        // Nothing reachable at all keeps the error, rather than Ok(0).
+        let mut words = PlantedWords {
+            write_failure: Some((0x1000, Errno::EIO)),
+            ..Default::default()
+        };
+        assert_eq!(
+            planted_store(0x1000, &[7; 8], Ok(0), &mut words),
+            Err(Errno::EIO)
+        );
+        // An eight-byte poke across into a hole fails whole in the
+        // ordinary write; the loop stores the three reachable bytes.
+        let mut words = PlantedWords {
+            read_failure: Some((0x2000, Errno::EIO)),
+            ..Default::default()
+        };
+        assert_eq!(
+            planted_store(0x1ffd, b"12345678", Err(Errno::EIO), &mut words),
+            Ok(3)
+        );
+        assert_eq!(words.writes, [0x1ff8]);
+    }
+
+    #[test]
+    fn proc_mem_store_breaks_cow_on_a_readonly_private_file_page() {
+        let fd = filled_memfd_page();
+        let (mapping, length) = map_file_page(fd, libc::PROT_READ, libc::MAP_PRIVATE);
+        let passed = fork_helper(
+            (mapping as usize, fd),
+            move |child, value| {
+                let (address, file) = value;
+                let mut memory = Stopped::new_unchecked(child);
+                assert_eq!(
+                    mapping_flags(child, address),
+                    "r--p",
+                    "mapping flags for the private readonly file page"
+                );
+                let payload = b"forced-cow";
+                let result =
+                    memory.write_proc_mem_prefix(AddrMut::from_raw(address + 3).unwrap(), payload);
+                assert_eq!(result, Ok(payload.len()), "forced store return value");
+                let mut expected = [0xa5; 32];
+                expected[3..3 + payload.len()].copy_from_slice(payload);
+                assert_eq!(
+                    native_write_readback(&memory, address),
+                    Some(expected),
+                    "bytes read back after the COW store"
+                );
+                assert_eq!(
+                    read_file_prefix(file),
+                    [0xa5; 32],
+                    "backing file bytes unchanged after the COW store"
+                );
+                true
+            },
+            |_| {},
+        );
+        unmap_pages(mapping, length);
+        close_fd(fd);
+        assert!(passed);
+    }
+
+    #[test]
+    fn proc_mem_store_crosses_writable_and_readonly_pages_to_an_unmapped_page() {
+        let page = page_size();
+        let (mapping, total) = map_pages(3);
+        unsafe { core::ptr::write_bytes(mapping, 0xa5, total) };
+        let passed = fork_helper(
+            mapping as usize,
+            move |child, address| {
+                let mut memory = Stopped::new_unchecked(child);
+                let source: Vec<_> = (0..page + 8).map(|i| (19 + i * 37) as u8).collect();
+                let offset = page - 3;
+                let copied = memory
+                    .write_proc_mem_prefix(AddrMut::from_raw(address + offset).unwrap(), &source);
+                assert_eq!(copied, Ok(page + 3));
+                assert_user_copy_bytes(&memory, address, 2 * page, offset, &source, page + 3);
+                true
+            },
+            move |_| {
+                assert_eq!(
+                    unsafe { libc::mprotect(mapping.add(page).cast(), page, libc::PROT_READ) },
+                    0
+                );
+                assert_eq!(
+                    unsafe { libc::munmap(mapping.add(2 * page).cast(), page) },
+                    0
+                );
+            },
+        );
+        unmap_pages(mapping, total);
+        assert!(passed);
+    }
+
+    #[test]
+    fn proc_mem_store_preserves_bytes_outside_an_unaligned_range() {
+        let (mapping, total) = map_pages(1);
+        unsafe { core::ptr::write_bytes(mapping, 0xa5, total) };
+        let passed = fork_helper(
+            mapping as usize,
+            move |child, address| {
+                let mut memory = Stopped::new_unchecked(child);
+                let payload = b"spliced-word";
+                let result =
+                    memory.write_proc_mem_prefix(AddrMut::from_raw(address + 3).unwrap(), payload);
+                let mut expected = [0xa5; 32];
+                expected[3..3 + payload.len()].copy_from_slice(payload);
+                result == Ok(payload.len())
+                    && native_write_readback(&memory, address) == Some(expected)
+            },
+            move |address| {
+                assert_eq!(
+                    unsafe {
+                        libc::mprotect(*address as *mut libc::c_void, total, libc::PROT_READ)
+                    },
+                    0
+                );
+            },
+        );
+        unmap_pages(mapping, total);
+        assert!(passed);
+    }
+
+    #[test]
+    fn proc_mem_store_refuses_a_shared_readonly_file_page() {
+        let fd = filled_memfd_page();
+        let path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+        let readonly_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+        assert!(readonly_fd >= 0, "reopen the memfd read-only");
+        let (mapping, length) = map_file_page(readonly_fd, libc::PROT_READ, libc::MAP_SHARED);
+        let passed = fork_helper(
+            (mapping as usize, fd),
+            move |child, value| {
+                let (address, file) = value;
+                let mut memory = Stopped::new_unchecked(child);
+                assert_eq!(
+                    mapping_flags(child, address),
+                    "r--s",
+                    "mapping flags for the shared readonly file page"
+                );
+                let result = memory.write_proc_mem_prefix(
+                    AddrMut::from_raw(address).unwrap(),
+                    b"must-not-be-stored",
+                );
+                assert!(
+                    result.is_err(),
+                    "forced store must be refused on a shared readonly page, got {result:?}"
+                );
+                assert_eq!(
+                    native_write_readback(&memory, address),
+                    Some([0xa5; 32]),
+                    "bytes read back after the refused store"
+                );
+                assert_eq!(
+                    read_file_prefix(file),
+                    [0xa5; 32],
+                    "backing file bytes unchanged after the refused store"
+                );
+                true
+            },
+            |_| {},
+        );
+        unmap_pages(mapping, length);
+        close_fd(readonly_fd);
+        close_fd(fd);
+        assert!(passed);
+    }
+
+    #[test]
+    fn proc_mem_store_refuses_an_unmapped_first_byte() {
+        let (mapping, total) = map_pages(1);
+        let passed = fork_helper(
+            mapping as usize,
+            move |child, address| {
+                let mut memory = Stopped::new_unchecked(child);
+                memory
+                    .write_proc_mem_prefix(AddrMut::from_raw(address).unwrap(), b"unmapped")
+                    .is_err()
+            },
+            move |address| {
+                assert_eq!(
+                    unsafe { libc::munmap(*address as *mut libc::c_void, total) },
+                    0
+                );
+            },
+        );
+        unmap_pages(mapping, total);
+        assert!(passed);
+    }
+
+    #[test]
+    fn proc_mem_store_empty_and_wrapping_ranges_make_no_access() {
+        let mut memory = Stopped::new_unchecked(Pid::from_raw(-1));
+        assert_eq!(
+            memory.write_proc_mem_prefix(AddrMut::from_raw(usize::MAX).unwrap(), &[]),
+            Ok(0)
+        );
+        assert_eq!(
+            memory.write_proc_mem_prefix(AddrMut::from_raw(usize::MAX - 3).unwrap(), b"12345678",),
+            Err(Errno::EFAULT)
+        );
+    }
+
+    #[test]
+    fn proc_mem_store_unaligned_word_stops_at_an_unmapped_page() {
+        let page = page_size();
+        let (mapping, total) = map_pages(2);
+        unsafe { core::ptr::write_bytes(mapping, 0xa5, total) };
+        let passed = fork_helper(
+            mapping as usize,
+            move |child, address| {
+                let mut memory = Stopped::new_unchecked(child);
+                let payload = b"12345678";
+                let result = memory
+                    .write_proc_mem_prefix(AddrMut::from_raw(address + page - 3).unwrap(), payload);
+                let mut expected = [0xa5; 32];
+                expected[29..].copy_from_slice(&payload[..3]);
+                result == Ok(3)
+                    && native_write_readback(&memory, address + page - 32) == Some(expected)
+            },
+            move |_| {
+                assert_eq!(unsafe { libc::munmap(mapping.add(page).cast(), page) }, 0);
+            },
+        );
+        unmap_pages(mapping, total);
+        assert!(passed);
+    }
+
+    #[test]
+    fn page_split_copies_refuse_wrapping_ranges_and_reach_the_last_page() {
+        let passed = fork_helper(
+            (),
+            |child, ()| {
+                let mut memory = Stopped::new_unchecked(child);
+                let last_page = usize::MAX - 0xfff;
+                // Ranges that wrap around the address space are refused whole,
+                // before the page split: short of the last page's boundary,
+                // ending exactly past usize::MAX, and crossing into the last
+                // page.
+                for (start, len) in [
+                    (usize::MAX - 3, 16),
+                    (usize::MAX - 15, 16),
+                    (last_page - 4, 0x2000),
+                ] {
+                    let mut buf = vec![0u8; len];
+                    let from = Addr::from_raw(start).unwrap();
+                    assert_eq!(memory.read(from, &mut buf), Err(Errno::EFAULT));
+                    let to = AddrMut::from_raw(start).unwrap();
+                    assert_eq!(memory.write(to, &buf), Err(Errno::EFAULT));
+                }
+                // Ranges at the top that do not wrap reach the kernel, which
+                // finds nothing mapped there: wholly inside the last page, and
+                // split at its first byte.
+                for start in [usize::MAX - 31, last_page - 8] {
+                    let mut buf = [0u8; 16];
+                    let from = Addr::from_raw(start).unwrap();
+                    assert_eq!(memory.read(from, &mut buf), Ok(0), "read at {start:#x}");
+                    let to = AddrMut::from_raw(start).unwrap();
+                    assert_eq!(memory.write(to, &buf), Ok(0), "write at {start:#x}");
+                }
+                // Empty copies at the very top copy nothing.
+                let top = Addr::from_raw(usize::MAX).unwrap();
+                assert_eq!(memory.read(top, &mut []), Ok(0));
+                assert_eq!(
+                    memory.write(AddrMut::from_raw(usize::MAX).unwrap(), &[]),
+                    Ok(0)
+                );
+                true
+            },
+            |_| {},
+        );
         assert!(passed);
     }
 

@@ -329,6 +329,13 @@ unsafe extern "C" fn sample(_context: *mut libc::c_void) {
 
 #[test]
 fn preparation_is_nonwaiting_and_publishes_all_guarded_leases() {
+    crate::run_isolated(
+        crate::isolated_name!(preparation_is_nonwaiting_and_publishes_all_guarded_leases),
+        preparation_is_nonwaiting_and_publishes_all_guarded_leases_isolated,
+    );
+}
+
+fn preparation_is_nonwaiting_and_publishes_all_guarded_leases_isolated() {
     isolated(
         "preparation_is_nonwaiting_and_publishes_all_guarded_leases",
         || {
@@ -391,6 +398,13 @@ unsafe extern "C" {
 
 #[test]
 fn production_entry_has_no_conditional_branch_and_one_body_call() {
+    crate::run_isolated(
+        crate::isolated_name!(production_entry_has_no_conditional_branch_and_one_body_call),
+        production_entry_has_no_conditional_branch_and_one_body_call_isolated,
+    );
+}
+
+fn production_entry_has_no_conditional_branch_and_one_body_call_isolated() {
     let start = entry as *const () as usize;
     let end = (&raw const reverie_inguest_installed_callback_entry_end) as usize;
     assert!(start < end && end - start < 4096);
@@ -544,6 +558,13 @@ unsafe extern "C" {
 
 #[test]
 fn real_abi_scalar_callee_state_return_slot_and_literal_red_zone() {
+    crate::run_isolated(
+        crate::isolated_name!(real_abi_scalar_callee_state_return_slot_and_literal_red_zone),
+        real_abi_scalar_callee_state_return_slot_and_literal_red_zone_isolated,
+    );
+}
+
+fn real_abi_scalar_callee_state_return_slot_and_literal_red_zone_isolated() {
     isolated(
         "real_abi_scalar_callee_state_return_slot_and_literal_red_zone",
         || {
@@ -648,6 +669,13 @@ unsafe extern "C" fn nested_body(context: *mut libc::c_void) {
 
 #[test]
 fn nested_callbacks_preserve_exact_live_bits_and_outer_stack() {
+    crate::run_isolated(
+        crate::isolated_name!(nested_callbacks_preserve_exact_live_bits_and_outer_stack),
+        nested_callbacks_preserve_exact_live_bits_and_outer_stack_isolated,
+    );
+}
+
+fn nested_callbacks_preserve_exact_live_bits_and_outer_stack_isolated() {
     isolated(
         "nested_callbacks_preserve_exact_live_bits_and_outer_stack",
         || {
@@ -733,6 +761,13 @@ unsafe extern "C" fn parked_body(context: *mut libc::c_void) {
 
 #[test]
 fn out_of_order_completion_never_reuses_a_live_slot() {
+    crate::run_isolated(
+        crate::isolated_name!(out_of_order_completion_never_reuses_a_live_slot),
+        out_of_order_completion_never_reuses_a_live_slot_isolated,
+    );
+}
+
+fn out_of_order_completion_never_reuses_a_live_slot_isolated() {
     isolated("out_of_order_completion_never_reuses_a_live_slot", || {
         prepare().unwrap();
         let a = Parked::new();
@@ -791,6 +826,13 @@ unsafe extern "C" fn forked_body(context: *mut libc::c_void) {
 
 #[test]
 fn plain_fork_returns_its_own_bit_and_retains_vanished_worker_holes() {
+    crate::run_isolated(
+        crate::isolated_name!(plain_fork_returns_its_own_bit_and_retains_vanished_worker_holes),
+        plain_fork_returns_its_own_bit_and_retains_vanished_worker_holes_isolated,
+    );
+}
+
+fn plain_fork_returns_its_own_bit_and_retains_vanished_worker_holes_isolated() {
     isolated(
         "plain_fork_returns_its_own_bit_and_retains_vanished_worker_holes",
         || {
@@ -941,6 +983,13 @@ unsafe extern "C" fn inner_signal_body(
 
 #[test]
 fn genuine_registered_altstack_keeps_current_position_and_nested_frames() {
+    crate::run_isolated(
+        crate::isolated_name!(genuine_registered_altstack_keeps_current_position_and_nested_frames),
+        genuine_registered_altstack_keeps_current_position_and_nested_frames_isolated,
+    );
+}
+
+fn genuine_registered_altstack_keeps_current_position_and_nested_frames_isolated() {
     isolated(
         "genuine_registered_altstack_keeps_current_position_and_nested_frames",
         || {
@@ -1009,6 +1058,13 @@ fn genuine_registered_altstack_keeps_current_position_and_nested_frames() {
 
 #[test]
 fn zero_length_atomic_publication_never_borrows_an_unpublished_base() {
+    crate::run_isolated(
+        crate::isolated_name!(zero_length_atomic_publication_never_borrows_an_unpublished_base),
+        zero_length_atomic_publication_never_borrows_an_unpublished_base_isolated,
+    );
+}
+
+fn zero_length_atomic_publication_never_borrows_an_unpublished_base_isolated() {
     isolated(
         "zero_length_atomic_publication_never_borrows_an_unpublished_base",
         || {
@@ -1060,6 +1116,15 @@ fn signal_default(number: i32) {
 
 #[test]
 fn unprepared_entry_attempts_native_exit127_without_incoming_stack_fallback() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            unprepared_entry_attempts_native_exit127_without_incoming_stack_fallback
+        ),
+        unprepared_entry_attempts_native_exit127_without_incoming_stack_fallback_isolated,
+    );
+}
+
+fn unprepared_entry_attempts_native_exit127_without_incoming_stack_fallback_isolated() {
     isolated(
         "unprepared_entry_attempts_native_exit127_without_incoming_stack_fallback",
         || {
@@ -1136,6 +1201,15 @@ fn exit_policy(action: u32) {
 
 #[test]
 fn external_exit_errno_and_forged_success_are_not_normal_terminal_success() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            external_exit_errno_and_forged_success_are_not_normal_terminal_success
+        ),
+        external_exit_errno_and_forged_success_are_not_normal_terminal_success_isolated,
+    );
+}
+
+fn external_exit_errno_and_forged_success_are_not_normal_terminal_success_isolated() {
     isolated(
         "external_exit_errno_and_forged_success_are_not_normal_terminal_success",
         || {
@@ -1399,6 +1473,15 @@ fn remote_slots(memory: &std::fs::File, address: usize) -> [StackDescriptor; CAP
 
 #[test]
 fn sixty_four_real_live_claims_preserve_every_byte_on_saturated_stderr_exit127() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            sixty_four_real_live_claims_preserve_every_byte_on_saturated_stderr_exit127
+        ),
+        sixty_four_real_live_claims_preserve_every_byte_on_saturated_stderr_exit127_isolated,
+    );
+}
+
+fn sixty_four_real_live_claims_preserve_every_byte_on_saturated_stderr_exit127_isolated() {
     const NAME: &str =
         "sixty_four_real_live_claims_preserve_every_byte_on_saturated_stderr_exit127";
     isolated(NAME, || {
@@ -1584,6 +1667,13 @@ unsafe extern "C" fn escape_body(_context: *mut libc::c_void) {
 
 #[test]
 fn genuine_nonlocal_escape_retains_exact_bit_and_every_old_stack_byte() {
+    crate::run_isolated(
+        crate::isolated_name!(genuine_nonlocal_escape_retains_exact_bit_and_every_old_stack_byte),
+        genuine_nonlocal_escape_retains_exact_bit_and_every_old_stack_byte_isolated,
+    );
+}
+
+fn genuine_nonlocal_escape_retains_exact_bit_and_every_old_stack_byte_isolated() {
     isolated(
         "genuine_nonlocal_escape_retains_exact_bit_and_every_old_stack_byte",
         || {
@@ -1666,6 +1756,13 @@ fn registers(tid: i64) -> libc::user_regs_struct {
 
 #[test]
 fn registered_alt_headroom_refusal_preserves_full_interior_and_word() {
+    crate::run_isolated(
+        crate::isolated_name!(registered_alt_headroom_refusal_preserves_full_interior_and_word),
+        registered_alt_headroom_refusal_preserves_full_interior_and_word_isolated,
+    );
+}
+
+fn registered_alt_headroom_refusal_preserves_full_interior_and_word_isolated() {
     isolated(
         "registered_alt_headroom_refusal_preserves_full_interior_and_word",
         || {
@@ -1793,6 +1890,13 @@ fn debug_register(tid: i64, index: usize, value: usize) {
 
 #[test]
 fn real_handlers_preserve_claims_at_three_prefixes_and_live_body() {
+    crate::run_isolated(
+        crate::isolated_name!(real_handlers_preserve_claims_at_three_prefixes_and_live_body),
+        real_handlers_preserve_claims_at_three_prefixes_and_live_body_isolated,
+    );
+}
+
+fn real_handlers_preserve_claims_at_three_prefixes_and_live_body_isolated() {
     isolated(
         "real_handlers_preserve_claims_at_three_prefixes_and_live_body",
         || {
@@ -1976,6 +2080,13 @@ unsafe extern "C" fn held_fault(
 
 #[test]
 fn caught_fallback_fault_is_observed_held_then_explicitly_killed() {
+    crate::run_isolated(
+        crate::isolated_name!(caught_fallback_fault_is_observed_held_then_explicitly_killed),
+        caught_fallback_fault_is_observed_held_then_explicitly_killed_isolated,
+    );
+}
+
+fn caught_fallback_fault_is_observed_held_then_explicitly_killed_isolated() {
     isolated(
         "caught_fallback_fault_is_observed_held_then_explicitly_killed",
         || {

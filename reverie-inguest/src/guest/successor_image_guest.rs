@@ -684,6 +684,13 @@ mod tests {
 
     #[test]
     fn mapped_and_native_successor_callback_sequences_match() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_and_native_successor_callback_sequences_match),
+            mapped_and_native_successor_callback_sequences_match_isolated,
+        );
+    }
+
+    fn mapped_and_native_successor_callback_sequences_match_isolated() {
         isolated(
             || {
                 let selected = (99, 0x1234_5678_abcd_4321);
@@ -734,6 +741,13 @@ mod tests {
 
     #[test]
     fn mapped_second_restore_is_refused_by_name() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_second_restore_is_refused_by_name),
+            mapped_second_restore_is_refused_by_name_isolated,
+        );
+    }
+
+    fn mapped_second_restore_is_refused_by_name_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -767,6 +781,13 @@ mod tests {
 
     #[test]
     fn mapped_refused_post_exec_poisons_lifecycle_restore_and_finish() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_refused_post_exec_poisons_lifecycle_restore_and_finish),
+            mapped_refused_post_exec_poisons_lifecycle_restore_and_finish_isolated,
+        );
+    }
+
+    fn mapped_refused_post_exec_poisons_lifecycle_restore_and_finish_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -814,6 +835,13 @@ mod tests {
 
     #[test]
     fn mapped_successor_post_exec_injects_regs_and_rpc() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_successor_post_exec_injects_regs_and_rpc),
+            mapped_successor_post_exec_injects_regs_and_rpc_isolated,
+        );
+    }
+
+    fn mapped_successor_post_exec_injects_regs_and_rpc_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -842,6 +870,13 @@ mod tests {
 
     #[test]
     fn mapped_restore_refuses_fresh_initial_lifecycle() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_restore_refuses_fresh_initial_lifecycle),
+            mapped_restore_refuses_fresh_initial_lifecycle_isolated,
+        );
+    }
+
+    fn mapped_restore_refuses_fresh_initial_lifecycle_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -871,6 +906,13 @@ mod tests {
 
     #[test]
     fn mapped_successor_entry_mismatch_is_refused_before_post_exec() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_successor_entry_mismatch_is_refused_before_post_exec),
+            mapped_successor_entry_mismatch_is_refused_before_post_exec_isolated,
+        );
+    }
+
+    fn mapped_successor_entry_mismatch_is_refused_before_post_exec_isolated() {
         for mode in 0..4 {
             isolated(
                 move || {
@@ -901,6 +943,13 @@ mod tests {
 
     #[test]
     fn mapped_lifecycle_without_selected_restore_is_refused() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_lifecycle_without_selected_restore_is_refused),
+            mapped_lifecycle_without_selected_restore_is_refused_isolated,
+        );
+    }
+
+    fn mapped_lifecycle_without_selected_restore_is_refused_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -927,6 +976,13 @@ mod tests {
 
     #[test]
     fn mapped_successor_refusals_are_sticky_and_named() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_successor_refusals_are_sticky_and_named),
+            mapped_successor_refusals_are_sticky_and_named_isolated,
+        );
+    }
+
+    fn mapped_successor_refusals_are_sticky_and_named_isolated() {
         for (mode, name) in [
             (1, "mapped successor lifecycle guarded injection refused"),
             (
@@ -992,6 +1048,13 @@ mod tests {
 
     #[test]
     fn mapped_permit_invalidated_after_begin_blocks_injection() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_permit_invalidated_after_begin_blocks_injection),
+            mapped_permit_invalidated_after_begin_blocks_injection_isolated,
+        );
+    }
+
+    fn mapped_permit_invalidated_after_begin_blocks_injection_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1028,6 +1091,13 @@ mod tests {
 
     #[test]
     fn mapped_failed_syscall_restores_phase_and_errno() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_failed_syscall_restores_phase_and_errno),
+            mapped_failed_syscall_restores_phase_and_errno_isolated,
+        );
+    }
+
+    fn mapped_failed_syscall_restores_phase_and_errno_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1051,6 +1121,13 @@ mod tests {
 
     #[test]
     fn native_regs_after_guest_fs_injection() {
+        crate::run_isolated(
+            crate::isolated_name!(native_regs_after_guest_fs_injection),
+            native_regs_after_guest_fs_injection_isolated,
+        );
+    }
+
+    fn native_regs_after_guest_fs_injection_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1072,6 +1149,13 @@ mod tests {
 
     #[test]
     fn mapped_arch_set_fs_is_refused_and_regs_keep_original_fs() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_arch_set_fs_is_refused_and_regs_keep_original_fs),
+            mapped_arch_set_fs_is_refused_and_regs_keep_original_fs_isolated,
+        );
+    }
+
+    fn mapped_arch_set_fs_is_refused_and_regs_keep_original_fs_isolated() {
         isolated(
             || {
                 let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1236,6 +1320,11 @@ mod tests {
 
     #[test]
     fn successor_real_post_exec_continues_state_and_physical_injection_before_dispatch_once() {
+        crate::run_isolated(crate::isolated_name!(successor_real_post_exec_continues_state_and_physical_injection_before_dispatch_once), successor_real_post_exec_continues_state_and_physical_injection_before_dispatch_once_isolated);
+    }
+
+    fn successor_real_post_exec_continues_state_and_physical_injection_before_dispatch_once_isolated()
+     {
         isolated(
             || {
                 let (native, owner, mut entry) = successor_test_owner();
@@ -1288,6 +1377,15 @@ mod tests {
 
     #[test]
     fn successor_ignored_refusal_and_hook_error_never_publish_completed_state() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_ignored_refusal_and_hook_error_never_publish_completed_state
+            ),
+            successor_ignored_refusal_and_hook_error_never_publish_completed_state_isolated,
+        );
+    }
+
+    fn successor_ignored_refusal_and_hook_error_never_publish_completed_state_isolated() {
         for mode in [2, 3, 4] {
             isolated(
                 move || {
@@ -1345,6 +1443,10 @@ mod tests {
 
     #[test]
     fn successor_pending_state_cannot_enter_dispatch_or_completed_restore_or_tail_route() {
+        crate::run_isolated(crate::isolated_name!(successor_pending_state_cannot_enter_dispatch_or_completed_restore_or_tail_route), successor_pending_state_cannot_enter_dispatch_or_completed_restore_or_tail_route_isolated);
+    }
+
+    fn successor_pending_state_cannot_enter_dispatch_or_completed_restore_or_tail_route_isolated() {
         for mode in [0, 5] {
             isolated(
                 move || {
@@ -1387,6 +1489,13 @@ mod tests {
     /// then exits 125, not 127.
     #[test]
     fn successor_pending_state_cannot_enter_dispatch_instruction() {
+        crate::run_isolated(
+            crate::isolated_name!(successor_pending_state_cannot_enter_dispatch_instruction),
+            successor_pending_state_cannot_enter_dispatch_instruction_isolated,
+        );
+    }
+
+    fn successor_pending_state_cannot_enter_dispatch_instruction_isolated() {
         isolated(
             || {
                 let (_native, owner, _entry) = successor_test_owner();
@@ -1405,6 +1514,15 @@ mod tests {
 
     #[test]
     fn successor_duplicate_restore_and_wrong_host_cannot_use_restored_state() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_duplicate_restore_and_wrong_host_cannot_use_restored_state
+            ),
+            successor_duplicate_restore_and_wrong_host_cannot_use_restored_state_isolated,
+        );
+    }
+
+    fn successor_duplicate_restore_and_wrong_host_cannot_use_restored_state_isolated() {
         isolated(
             || {
                 let (_native, owner, mut entry) = successor_test_owner();

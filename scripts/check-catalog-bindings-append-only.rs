@@ -8,10 +8,15 @@
  */
 //! Refuse a change that removes or modifies recorded content-catalogue history.
 //!
-//! `reverie-liteinst-artifact/src/lib.rs` keeps three tables in its test module:
-//! `CONTENT_REVERIE_CATALOG_BINDINGS` (every catalogue binding since that list
-//! was added), `CONTENT_REVERIE_CATALOG_BINDING_SEALS` (digests over prefixes of
-//! it) and the `rejected_prior` list of `content_source_identity_controls`. The
+//! `reverie-liteinst-artifact/src/lib.rs` keeps its recorded history in test
+//! module tables: `CONTENT_REVERIE_CATALOG_BINDINGS` (every catalogue binding
+//! since that list was added), `CONTENT_REVERIE_CATALOG_ROW_SEALS` (one seal
+//! per binding; before the row-seal migration,
+//! `CONTENT_REVERIE_CATALOG_BINDING_SEALS` held digests over prefixes of it),
+//! `POST_MIGRATION_BINDINGS` (every binding recorded since the migration,
+//! so the crate test can keep the bindings exactly the pre-migration
+//! history plus the later re-binds) and the `rejected_prior` list of
+//! `content_source_identity_controls`. The
 //! crate test checks one revision against itself, so an edit that rewrites a
 //! table and its seals together passes there. This script compares the change
 //! with an independent preceding state, its BASE, and requires every BASE row of
@@ -60,7 +65,7 @@ struct Table {
     markers: &'static [&'static str],
 }
 
-const TABLES: [Table; 3] = [
+const TABLES: [Table; 5] = [
     Table {
         name: "CONTENT_REVERIE_CATALOG_BINDINGS",
         opens: &["    const CONTENT_REVERIE_CATALOG_BINDINGS: &[(&str, u64, &str)] = &[\n"],
@@ -74,6 +79,22 @@ const TABLES: [Table; 3] = [
         closes: "];\n",
         arity: 2,
         markers: &["CONTENT_REVERIE_CATALOG_BINDING_SEALS"],
+    },
+    Table {
+        name: "CONTENT_REVERIE_CATALOG_ROW_SEALS",
+        opens: &["    const CONTENT_REVERIE_CATALOG_ROW_SEALS: &[(&str, u64, &str, &str)] = &[\n"],
+        closes: "\n    ];\n",
+        arity: 4,
+        markers: &["CONTENT_REVERIE_CATALOG_ROW_SEALS"],
+    },
+    Table {
+        name: "POST_MIGRATION_BINDINGS",
+        // No newline in either delimiter: the pinned formatter collapses
+        // a one-row table onto its opening and closing lines.
+        opens: &["    const POST_MIGRATION_BINDINGS: &[(&str, u64, &str)] = &["],
+        closes: "];\n",
+        arity: 3,
+        markers: &["POST_MIGRATION_BINDINGS"],
     },
     Table {
         name: "rejected_prior",
@@ -197,11 +218,56 @@ fn tokens(body: &str) -> Result<Vec<String>, String> {
 fn compare(base: &str, head: &str) -> Result<(Vec<String>, Vec<String>), String> {
     let mut refusals = Vec::new();
     let mut notes = Vec::new();
+    // The legacy prefix-seals table is retired: HEAD lacking it is accepted
+    // only while the row seals cover every BASE binding. That gate is the
+    // standing rule for the retired table, in both its absent-at-HEAD cases.
+    let base_bindings = rows(base, &TABLES[0]).map_err(|error| format!("BASE {error}"))?;
+    let head_row_seals = rows(head, &TABLES[2]).map_err(|error| format!("HEAD {error}"))?;
+    let legacy_seals_superseded = match (&head_row_seals, &base_bindings) {
+        (Some(seals), base_bindings) => base_bindings.as_ref().is_none_or(|bindings| {
+            bindings
+                .iter()
+                .all(|row| seals.iter().any(|seal| &seal[..3] == &row[..]))
+        }),
+        (None, _) => false,
+    };
     for table in &TABLES {
         let base_rows = rows(base, table).map_err(|error| format!("BASE {error}"))?;
         let head_rows = rows(head, table).map_err(|error| format!("HEAD {error}"))?;
+        let legacy_seals = table.name == "CONTENT_REVERIE_CATALOG_BINDING_SEALS";
         match (base_rows, head_rows) {
-            (_, None) => refusals.push(format!("HEAD has no {} table", table.name)),
+            (None, None) => {
+                if legacy_seals {
+                    if legacy_seals_superseded {
+                        notes.push(format!(
+                            "{}: retired; row seals cover every BASE binding",
+                            table.name
+                        ));
+                    } else {
+                        refusals.push(format!(
+                            "{} is absent and the row seals do not cover every BASE binding",
+                            table.name
+                        ));
+                    }
+                } else {
+                    notes.push(format!("{}: neither side has this table", table.name));
+                }
+            }
+            (Some(_), None) => {
+                if legacy_seals && legacy_seals_superseded {
+                    notes.push(format!(
+                        "{}: superseded by row seals covering every BASE binding",
+                        table.name
+                    ));
+                } else if legacy_seals {
+                    refusals.push(format!(
+                        "{} is absent and the row seals do not cover every BASE binding",
+                        table.name
+                    ));
+                } else {
+                    refusals.push(format!("HEAD has no {} table", table.name));
+                }
+            }
             (None, Some(head_rows)) => notes.push(format!(
                 "{}: BASE has no such table; HEAD's {} rows are new",
                 table.name,
@@ -231,6 +297,9 @@ fn compare(base: &str, head: &str) -> Result<(Vec<String>, Vec<String>), String>
     }
     if rows(head, &TABLES[0])?.is_some_and(|rows| rows.is_empty()) {
         refusals.push("CONTENT_REVERIE_CATALOG_BINDINGS is empty at HEAD".to_owned());
+    }
+    if rows(head, &TABLES[2])?.is_some_and(|rows| rows.is_empty()) {
+        refusals.push("CONTENT_REVERIE_CATALOG_ROW_SEALS is empty at HEAD".to_owned());
     }
     Ok((refusals, notes))
 }
@@ -281,7 +350,20 @@ fn regression_controls() -> Result<(), String> {
             \"22\",
         ),
     ];
-    const CONTENT_REVERIE_CATALOG_BINDING_SEALS: &[(usize, &str)] = &[(2, \"s2\")];
+    const CONTENT_REVERIE_CATALOG_ROW_SEALS: &[(&str, u64, &str, &str)] = &[
+        (
+            \"a.rs\",
+            1,
+            \"11\",
+            \"s1\",
+        ),
+        (
+            \"a.rs\",
+            2,
+            \"22\",
+            \"s2\",
+        ),
+    ];
         let rejected_prior = [
             (
                 \"a.rs\",
@@ -306,7 +388,10 @@ fn regression_controls() -> Result<(), String> {
             "            \"22\",\n        ),\n    ];",
             "            \"22\",\n        ),\n        (\n            \"b.rs\",\n            3,\n            \"33\",\n        ),\n    ];",
         )
-        .replace("&[(2, \"s2\")]", "&[(2, \"s2\"), (3, \"s3\")]");
+        .replace(
+            "            \"s2\",\n        ),\n    ];",
+            "            \"s2\",\n        ),\n        (\n            \"b.rs\",\n            3,\n            \"33\",\n            \"s3\",\n        ),\n    ];",
+        );
     if !check(&appended)?.is_empty() {
         return Err("control: an append was refused".into());
     }
@@ -352,8 +437,8 @@ fn regression_controls() -> Result<(), String> {
             "const  CONTENT_REVERIE_CATALOG_BINDINGS",
         )
         .replace(
-            "const CONTENT_REVERIE_CATALOG_BINDING_SEALS",
-            "const  CONTENT_REVERIE_CATALOG_BINDING_SEALS",
+            "const CONTENT_REVERIE_CATALOG_ROW_SEALS",
+            "const  CONTENT_REVERIE_CATALOG_ROW_SEALS",
         )
         .replace("let rejected_prior", "let  rejected_prior");
     if compare(&respaced, &deleted).is_ok() {
@@ -375,6 +460,35 @@ fn regression_controls() -> Result<(), String> {
     {
         return Err(format!(
             "control: an old BASE gave {refusals:?} / {notes:?}"
+        ));
+    }
+    // The migration transition: a BASE with the legacy prefix seals against a
+    // migrated HEAD (row seals covering every BASE binding) is accepted; one
+    // missing a BASE binding's row seal is refused by the transition gate.
+    let legacy_base = base.replace(
+        "    const CONTENT_REVERIE_CATALOG_ROW_SEALS: &[(&str, u64, &str, &str)] = &[\n        (\n            \"a.rs\",\n            1,\n            \"11\",\n            \"s1\",\n        ),\n        (\n            \"a.rs\",\n            2,\n            \"22\",\n            \"s2\",\n        ),\n    ];",
+        "    const CONTENT_REVERIE_CATALOG_BINDING_SEALS: &[(usize, &str)] = &[(2, \"s2\")];",
+    );
+    if legacy_base == base {
+        return Err("control: the legacy fixture did not differ".into());
+    }
+    let (refusals, _) = compare(&legacy_base, base)?;
+    if !refusals.is_empty() {
+        return Err(format!(
+            "control: the migration transition was refused: {refusals:?}"
+        ));
+    }
+    let uncovered = base.replace(
+        "        (\n            \"a.rs\",\n            1,\n            \"11\",\n            \"s1\",\n        ),\n",
+        "",
+    );
+    let (refusals, _) = compare(&legacy_base, &uncovered)?;
+    if !refusals
+        .iter()
+        .any(|r| r.contains("row seals do not cover"))
+    {
+        return Err(format!(
+            "control: an uncovered transition gave {refusals:?}"
         ));
     }
     Ok(())

@@ -942,7 +942,12 @@ fn stage_guest_write(
         ) => 0,
         Err(_) => return Err(negative_errno(libc::EFAULT)),
     };
-    if prefix == length {
+    // An O_DIRECT write must reach the host from a buffer with the
+    // guest address's alignment remainder, which a Vec allocation does
+    // not promise, so a fully readable direct-I/O buffer takes the
+    // arena path below like a partial one.
+    if prefix == length && !fd_status_flags(host_fd).is_ok_and(|flags| flags & libc::O_DIRECT != 0)
+    {
         return Ok(StagedWrite::Whole(bytes));
     }
     let vector = GuestIoVec {
@@ -1390,12 +1395,52 @@ pub(super) fn host_read(memory: &mut GuestMemory, fd: RawFd, address: u64, lengt
         Ok(bytes) => bytes,
         Err(error) => return error,
     };
-    // SAFETY: bytes is writable for its full length and fd is a live host descriptor.
-    let count = unsafe { libc::read(fd, bytes.as_mut_ptr().cast::<libc::c_void>(), bytes.len()) };
+    // An O_DIRECT read must land in a buffer with the guest address's
+    // alignment remainder, which a Vec allocation does not promise, so
+    // it reads into the staged arena instead. Both buffers feed the
+    // one host read below.
+    let writable = bytes.len();
+    let mut staged = if fd_status_flags(fd).is_ok_and(|flags| flags & libc::O_DIRECT != 0) {
+        match StagedIoVector::new(
+            GuestIoVec {
+                base: address,
+                length,
+            },
+            writable,
+            direct_io_memory_alignment(fd),
+        ) {
+            Ok(staged) => Some(staged),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    let (buffer, buffer_length) = match &mut staged {
+        Some(staged) => {
+            let iovec = staged.host_iovec();
+            (iovec.iov_base, iovec.iov_len)
+        }
+        None => (bytes.as_mut_ptr().cast::<libc::c_void>(), bytes.len()),
+    };
+    // SAFETY: the buffer is writable for buffer_length (a staged
+    // arena's inaccessible suffix is PROT_NONE) and fd is a live
+    // host descriptor.
+    let count = unsafe { libc::read(fd, buffer, buffer_length) };
     if count < 0 {
         return io_error(std::io::Error::last_os_error());
     }
-    finish_host_read(memory, address, &bytes, count)
+    match &staged {
+        Some(staged) => {
+            let copied = (count as usize).min(writable);
+            finish_host_read(
+                memory,
+                address,
+                staged.accessible_slice(copied),
+                copied as isize,
+            )
+        }
+        None => finish_host_read(memory, address, &bytes, count),
+    }
 }
 
 /// [`host_read`] for a guest's read of host descriptor `fd`, which may be a
@@ -1678,6 +1723,37 @@ pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
     };
     if writable == 0 {
         return negative_errno(libc::EFAULT);
+    }
+    // An O_DIRECT pread must land in a buffer with the guest address's
+    // alignment remainder, which a Vec allocation does not promise, so
+    // it reads into the staged arena instead.
+    if fd_status_flags(file.as_raw_fd()).is_ok_and(|flags| flags & libc::O_DIRECT != 0) {
+        let mut staged = match StagedIoVector::new(
+            GuestIoVec {
+                base: args[1],
+                length,
+            },
+            writable,
+            direct_io_memory_alignment(file.as_raw_fd()),
+        ) {
+            Ok(staged) => staged,
+            Err(error) => return error,
+        };
+        let read = match host_description(state, fd) {
+            Some(description) => super::vfs_file::FileDescription::read_at(
+                &description,
+                staged.accessible_slice_mut(writable),
+                args[3],
+            ),
+            None => file.read_at(staged.accessible_slice_mut(writable), args[3]),
+        };
+        return match read {
+            Ok(count) => match memory.write_exact(args[1], staged.accessible_slice(count)) {
+                Ok(()) => count as i64,
+                Err(_) => negative_errno(libc::EFAULT),
+            },
+            Err(error) => io_error(error),
+        };
     }
     let mut bytes = vec![0; writable];
     // R2 slice 6: positioned read through the description when the entry
@@ -1990,10 +2066,38 @@ pub(super) fn staged_host_iovecs(staged_vectors: &mut [StagedIoVector]) -> Vec<l
     host_iovecs
 }
 
-pub(super) fn direct_io_memory_alignment(host_fd: RawFd) -> usize {
-    if fd_status_flags(host_fd).is_ok_and(|flags| flags & libc::O_DIRECT == 0) {
-        return PAGE_SIZE as usize;
+/// The direct-I/O alignments statx reports for one file: `mem` aligns
+/// buffer addresses (`stx_dio_mem_align`), `offset` aligns the file
+/// offset and each I/O length (`stx_dio_offset_align`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectIoAlignments {
+    pub(super) mem: usize,
+    pub(super) offset: usize,
+}
+
+/// Interprets one statx DIOALIGN answer. A clear mask bit, or either
+/// alignment reported as 0, means the file has no direct-I/O support;
+/// callers must not invent a PAGE_SIZE geometry for that case.
+#[cfg(test)]
+pub(super) fn direct_io_alignments_from_statx(
+    mask: u32,
+    dio_mem_align: u32,
+    dio_offset_align: u32,
+) -> Option<DirectIoAlignments> {
+    if mask & libc::STATX_DIOALIGN == 0 || dio_mem_align == 0 || dio_offset_align == 0 {
+        None
+    } else {
+        Some(DirectIoAlignments {
+            mem: dio_mem_align as usize,
+            offset: dio_offset_align as usize,
+        })
     }
+}
+
+/// The raw `(stx_mask, stx_dio_mem_align, stx_dio_offset_align)` triple
+/// for `host_fd`, or `None` when statx itself fails.
+fn host_statx_dioalign(host_fd: RawFd) -> Option<(u32, u32, u32)> {
     let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: the empty path is NUL terminated, AT_EMPTY_PATH selects host_fd,
     // and stat is writable. Kernels without STATX_DIOALIGN leave the fallback.
@@ -2007,14 +2111,62 @@ pub(super) fn direct_io_memory_alignment(host_fd: RawFd) -> usize {
         )
     };
     if result != 0 {
-        return PAGE_SIZE as usize;
+        return None;
     }
     // SAFETY: statx initialized stat on success.
     let stat = unsafe { stat.assume_init() };
-    if stat.stx_mask & libc::STATX_DIOALIGN == 0 || stat.stx_dio_mem_align == 0 {
+    Some((
+        stat.stx_mask,
+        stat.stx_dio_mem_align,
+        stat.stx_dio_offset_align,
+    ))
+}
+
+/// The file's direct-I/O alignments, when statx reports direct-I/O
+/// support for it (`direct_io_alignments_from_statx`).
+#[cfg(test)]
+pub(super) fn direct_io_alignments(host_fd: RawFd) -> Option<DirectIoAlignments> {
+    let (mask, dio_mem_align, dio_offset_align) = host_statx_dioalign(host_fd)?;
+    direct_io_alignments_from_statx(mask, dio_mem_align, dio_offset_align)
+}
+
+/// The smallest I/O length that is at least one page and aligned to
+/// the file's offset alignment, for tests that must build a genuinely
+/// host-aligned direct-I/O vector on any filesystem.
+#[cfg(test)]
+pub(super) fn direct_io_aligned_length(alignments: DirectIoAlignments) -> usize {
+    (PAGE_SIZE as usize).div_ceil(alignments.offset) * alignments.offset
+}
+
+/// The staging modulus for one statx DIOALIGN answer. Kernel
+/// alignments are powers of two, so the maximum of both reported
+/// alignments (and the page size staging already promises) preserves
+/// the guest address remainder under each of them. An absent answer
+/// keeps the page-size staging fallback; the host call itself still
+/// decides the operation's result.
+pub(super) fn direct_io_staging_alignment(
+    mask: u32,
+    dio_mem_align: u32,
+    dio_offset_align: u32,
+) -> usize {
+    if mask & libc::STATX_DIOALIGN == 0 || (dio_mem_align == 0 && dio_offset_align == 0) {
         PAGE_SIZE as usize
     } else {
-        (stat.stx_dio_mem_align as usize).max(PAGE_SIZE as usize)
+        (dio_mem_align as usize)
+            .max(dio_offset_align as usize)
+            .max(PAGE_SIZE as usize)
+    }
+}
+
+pub(super) fn direct_io_memory_alignment(host_fd: RawFd) -> usize {
+    if fd_status_flags(host_fd).is_ok_and(|flags| flags & libc::O_DIRECT == 0) {
+        return PAGE_SIZE as usize;
+    }
+    match host_statx_dioalign(host_fd) {
+        Some((mask, dio_mem_align, dio_offset_align)) => {
+            direct_io_staging_alignment(mask, dio_mem_align, dio_offset_align)
+        }
+        None => PAGE_SIZE as usize,
     }
 }
 
@@ -2970,25 +3122,38 @@ pub(super) fn sendfile(
     if count == 0 {
         return 0;
     }
-    let mut bytes = vec![0u8; count];
+    // From an O_DIRECT input the mediated copy must read into an
+    // aligned arena; a Vec buffer's alignment would get EINVAL where
+    // the kernel's own sendfile succeeds.
+    let mut direct_arena =
+        if fd_status_flags(in_host).is_ok_and(|flags| flags & libc::O_DIRECT != 0) {
+            match AlignedIoArena::new(count, direct_io_memory_alignment(in_host)) {
+                Ok(arena) => Some(arena),
+                Err(error) => return error,
+            }
+        } else {
+            None
+        };
+    let mut vec_bytes = vec![0u8; count];
+    let buffer = match &mut direct_arena {
+        Some(arena) => arena.as_mut_ptr(0),
+        None => vec_bytes.as_mut_ptr().cast::<libc::c_void>(),
+    };
     let read = if offset_ptr == 0 {
-        // SAFETY: in_host is live and bytes is a writable host buffer of `count`.
-        unsafe { libc::read(in_host, bytes.as_mut_ptr().cast::<libc::c_void>(), count) }
+        // SAFETY: in_host is live and buffer is a writable host buffer of `count`.
+        unsafe { libc::read(in_host, buffer, count) }
     } else {
         let host_offset = match read_sendfile_offset(memory, offset_ptr) {
             Ok(offset) => offset,
             Err(error) => return error,
         };
-        // SAFETY: in_host is live, bytes is a writable host buffer of `count`,
+        // SAFETY: in_host is live, buffer is a writable host buffer of `count`,
         // and pread does not disturb in_fd's own file position.
-        unsafe {
-            libc::pread(
-                in_host,
-                bytes.as_mut_ptr().cast::<libc::c_void>(),
-                count,
-                host_offset,
-            )
-        }
+        unsafe { libc::pread(in_host, buffer, count, host_offset) }
+    };
+    let mut bytes = match &mut direct_arena {
+        Some(arena) if read > 0 => arena.as_mut_slice(0, read as usize).to_vec(),
+        _ => vec_bytes,
     };
     if read < 0 {
         return io_error(std::io::Error::last_os_error());

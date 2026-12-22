@@ -23,10 +23,9 @@ mod entry_multi_owner_tests {
     use futures::FutureExt;
     use futures::task::AtomicWaker;
     use reverie::Guest;
-    use reverie::syscalls::Addr;
-    use reverie::syscalls::AddrSlice;
     use reverie::syscalls::Errno;
     use reverie::syscalls::MemoryAccess;
+    use reverie::syscalls::RemoteIoVec;
     use reverie::syscalls::Sysno;
 
     use super::*;
@@ -673,12 +672,10 @@ mod entry_multi_owner_tests {
 
     fn copy<G: Guest<MultiTool>>(guest: &mut G, observed: &Observed, role: Role) {
         assert!(!observed.copy_armed[role as usize].swap(true, Ordering::SeqCst));
-        let remote =
-            unsafe { AddrSlice::from_raw_parts(Addr::<u8>::from_raw(BYTES as usize).unwrap(), 4) };
-        let from = [unsafe { remote.as_ioslice() }];
+        let from = [RemoteIoVec::from_raw(BYTES as usize, 4).unwrap()];
         let mut bytes = [0xa5; 4];
         let mut to = [IoSliceMut::new(&mut bytes)];
-        let result = guest.memory().read_vectored(&from, &mut to);
+        let result = guest.memory().read_remote_vectored(&from, &mut to);
         assert!(!observed.copy_armed[role as usize].load(Ordering::SeqCst));
         if observed.case != Case::Healthy && matches!(role, Role::A | Role::B) {
             assert_eq!(result, Err(Errno::EIO));

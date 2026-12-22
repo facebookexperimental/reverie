@@ -36,6 +36,8 @@ use serde::Serialize;
 pub use stat::*;
 pub use sysinfo::*;
 pub use time::*;
+use zerocopy::FromBytes;
+use zerocopy::IntoBytes;
 
 use crate::Addr;
 use crate::AddrMut;
@@ -58,7 +60,7 @@ pub trait ReadAddr {
 
 impl<'a, T> ReadAddr for Addr<'a, T>
 where
-    T: Copy + Sized,
+    T: FromBytes + IntoBytes,
 {
     type Target = T;
     type Error = Errno;
@@ -70,7 +72,7 @@ where
 
 impl<'a, T> ReadAddr for AddrMut<'a, T>
 where
-    T: Copy + Sized,
+    T: FromBytes + IntoBytes,
 {
     type Target = T;
     type Error = Errno;
@@ -86,18 +88,20 @@ pub struct CArrayPtr<'a, T>(Addr<'a, Option<T>>);
 
 impl<'a, T> ReadAddr for CArrayPtr<'a, T>
 where
-    T: Copy,
+    Option<T>: FromToRaw,
 {
     type Target = Vec<T>;
     type Error = Errno;
 
+    /// Reads the NULL-terminated array as raw words and converts each word
+    /// with `FromToRaw`, so no `T` is ever built from unchecked bytes.
     fn read<M: MemoryAccess>(&self, memory: &M) -> Result<Self::Target, Self::Error> {
         let mut v = Vec::new();
 
-        let mut r = memory.reader(self.0);
+        let mut r = memory.reader(self.0.cast::<usize>());
 
-        while let Some(addr) = r.read_value()? {
-            v.push(addr);
+        while let Some(element) = Option::<T>::from_raw(r.read_value()?) {
+            v.push(element);
         }
 
         Ok(v)
@@ -117,6 +121,7 @@ impl<'a, T> FromToRaw for Option<CArrayPtr<'a, T>> {
 impl<'a, T> Displayable for Option<CArrayPtr<'a, T>>
 where
     T: Copy + Displayable,
+    Option<T>: FromToRaw,
 {
     fn fmt<M: MemoryAccess>(
         &self,
@@ -204,7 +209,8 @@ impl<'a> Displayable for CStrPtr<'a> {
                 if s.as_bytes().len() > 64 {
                     let mut bytes = s.into_bytes();
                     bytes.truncate(64);
-                    let s = unsafe { CString::from_vec_unchecked(bytes) };
+                    let s = CString::new(bytes)
+                        .expect("should hold no NUL: a prefix of a CString's bytes has none");
                     write!(f, "{} -> {:?}...", self.0, s)
                 } else {
                     write!(f, "{} -> {:?}", self.0, s)
@@ -291,15 +297,6 @@ impl<'a> StatPtr<'a> {
     }
 }
 
-impl<'a> ReadAddr for StatPtr<'a> {
-    type Target = libc::stat;
-    type Error = Errno;
-
-    fn read<M: MemoryAccess>(&self, memory: &M) -> Result<Self::Target, Self::Error> {
-        memory.read_value(self.0)
-    }
-}
-
 impl<'a> FromToRaw for Option<StatPtr<'a>> {
     fn from_raw(raw: usize) -> Self {
         Option::<AddrMut<'a, libc::stat>>::from_raw(raw).map(StatPtr)
@@ -352,15 +349,6 @@ impl<'a> StatxPtr<'a> {
     /// pointer is NULL.
     pub fn from_ptr(r: *const crate::linux_abi::Statx) -> Option<Self> {
         AddrMut::from_ptr(r).map(StatxPtr)
-    }
-}
-
-impl<'a> ReadAddr for StatxPtr<'a> {
-    type Target = crate::linux_abi::Statx;
-    type Error = Errno;
-
-    fn read<M: MemoryAccess>(&self, memory: &M) -> Result<Self::Target, Self::Error> {
-        memory.read_value(self.0)
     }
 }
 

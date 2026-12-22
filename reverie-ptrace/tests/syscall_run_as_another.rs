@@ -118,7 +118,10 @@ fn asks_for_a_fork<T: Guest<RunAsAnother>>(guest: &T, clone3: &Clone3) -> bool {
     clone3.size() == std::mem::size_of::<CloneArgs>()
         && clone3
             .args()
-            .and_then(|args| guest.memory().read_value(args).ok())
+            // SAFETY: `CloneArgs` holds only u64 fields and a CloneFlags, a bitflags type over one
+            // u64 (8 bytes, asserted beside CloneArgs), so every bit pattern is a valid value.
+            // TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+            .and_then(|args| unsafe { guest.memory().read_value_unchecked(args) }.ok())
             == Some(FORK)
 }
 

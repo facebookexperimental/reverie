@@ -979,6 +979,20 @@ fn open_metadata_path_unchecked(
     nofollow: bool,
 ) -> Result<std::fs::File, i64> {
     let (host_dirfd, path) = host_dirfd_and_path(state, guest_dirfd, path)?;
+    open_path_object(host_dirfd, &path, nofollow)
+}
+
+/// An O_PATH descriptor for the host `path` below `host_dirfd`
+/// ([`host_dirfd_and_path`]), opened by openat2 with RESOLVE_NO_MAGICLINKS,
+/// and O_NOFOLLOW for `nofollow`. The kernel walks the path with the calling
+/// thread's credentials. It reads no executor state, so a helper thread that
+/// holds a guest's capability sets can make the walk
+/// (`crate::credentials::CapabilityPlan`).
+pub(super) fn open_path_object(
+    host_dirfd: RawFd,
+    path: &CStr,
+    nofollow: bool,
+) -> Result<std::fs::File, i64> {
     let mut flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
     if nofollow {
         flags |= libc::O_NOFOLLOW as u64;
@@ -1944,11 +1958,10 @@ pub(super) fn host_fd(state: &LoadedStaticElf, guest_fd: libc::c_int) -> Option<
 
 // TODO-HUMAN-REVIEW(PR-52): Review KVM guest fcntl compatibility boundaries.
 /// EBADF for an O_PATH descriptor, refused where Linux's filtered descriptor
-/// lookup refuses it, before any operand is checked or copied: fcntl lets an
-/// O_PATH descriptor run only its descriptor-flag, status-flag and
-/// duplication commands (every lock command fails before its flock structure
-/// is copied), and fallocate, readahead and sync_file_range look their
-/// descriptor up with fdget before checking their ranges.
+/// lookup refuses it, before any operand is checked or copied. For example,
+/// fcntl rejects a lock command before copying its flock structure, and
+/// fallocate, readahead and sync_file_range look their descriptor up with
+/// fdget before checking their ranges.
 fn refuse_o_path_descriptor(host_fd: RawFd) -> Result<(), i64> {
     if fd_status_flags(host_fd)? & libc::O_PATH != 0 {
         Err(negative_errno(libc::EBADF))
@@ -1957,7 +1970,12 @@ fn refuse_o_path_descriptor(host_fd: RawFd) -> Result<(), i64> {
     }
 }
 
-pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn fcntl(
+    memory: &GuestMemory,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+    output: Option<&CapturedOutput>,
+) -> i64 {
     let guest_fd = args[0] as libc::c_int;
     let source_alias = output_alias(state, guest_fd);
     let source_proc_inode = state.proc_files.get(&guest_fd).copied();
@@ -1965,6 +1983,7 @@ pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u
     let source_fdinfo = state.fdinfo_files.get(&guest_fd).cloned();
     let source_native_poll = native_poll_description(state, guest_fd);
     let source_signalfd_mask = signalfd_mask(state, guest_fd);
+    let source_signalfd_carrier = signalfd_carrier(state, guest_fd);
     let source_pipe_owner = state.pipe_owners.get(&guest_fd).cloned();
     let source_pidfd = guest_pidfd(state, guest_fd);
     let Some(host_fd) = host_fd(state, guest_fd) else {
@@ -1991,7 +2010,8 @@ pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u
                 synthetic_proc_nofollow: source_synthetic_proc_nofollow,
                 fdinfo: source_fdinfo,
                 object_inode: source_object_inode,
-                signalfd_mask: source_signalfd_mask,
+                signalfd_mask: source_signalfd_mask.clone(),
+                signalfd_carrier: source_signalfd_carrier.clone(),
                 native_poll: source_native_poll,
                 pipe_owner: source_pipe_owner,
                 guest_pidfd: source_pidfd,
@@ -2009,11 +2029,20 @@ pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u
                 fdinfo: source_fdinfo,
                 object_inode: source_object_inode,
                 signalfd_mask: source_signalfd_mask,
+                signalfd_carrier: source_signalfd_carrier,
                 native_poll: source_native_poll,
                 pipe_owner: source_pipe_owner,
                 guest_pidfd: source_pidfd,
             },
         ),
+        libc::F_GETFL if output.is_some() && source_alias.is_some() => {
+            // Captured output is a pipe of its own, as fstat and lseek
+            // already model it. Asking the supervisor's descriptor leaked
+            // however the launcher happened to open it: a captured stderr
+            // came back with O_LARGEFILE (32769) where ptrace's real capture
+            // pipe answers O_WRONLY (1).
+            i64::from(output.unwrap().status_flags(source_alias.unwrap()))
+        }
         libc::F_GETFL => match fd_status_flags(host_fd) {
             Ok(flags) => i64::from(
                 match signalfd_carrier(state, guest_fd) {
@@ -2060,12 +2089,11 @@ pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u
         // programs that set O_NONBLOCK on a freshly created pipe (e.g. xz)
         // observe ENOSYS and abort.
         libc::F_SETFL => {
-            let settable = libc::O_APPEND
-                | libc::O_ASYNC
-                | libc::O_DIRECT
-                | libc::O_NOATIME
-                | libc::O_NONBLOCK;
-            let flags = args[2] as libc::c_int & settable;
+            let flags = args[2] as libc::c_int & SETTABLE_STATUS_FLAGS;
+            if let Some((output, alias)) = output.zip(source_alias) {
+                output.set_status_flags(alias, flags);
+                return 0;
+            }
             if source_fdinfo.is_some() && flags & libc::O_DIRECT != 0 {
                 // proc fdinfo lacks FMODE_CAN_ODIRECT, unlike its private
                 // memfd carrier. Reject before applying any requested status
@@ -2200,7 +2228,29 @@ pub(super) fn fcntl(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u
                 i64::from(result)
             }
         }
-        _ => negative_errno(libc::ENOSYS),
+        // Both queries pass Linux's O_PATH filter even though the provider
+        // does not yet implement them.
+        LINUX_F_DUPFD_QUERY | LINUX_F_CREATED_QUERY => negative_errno(libc::ENOSYS),
+        command => {
+            if let Err(error) = refuse_o_path_descriptor(host_fd) {
+                return error;
+            }
+            // Keep unsupported Linux operations distinct from the EINVAL
+            // that do_fcntl returns for an unknown command.
+            match command {
+                LINUX_F_GETOWNER_UIDS
+                | libc::F_SETLEASE
+                | libc::F_GETLEASE
+                | libc::F_NOTIFY
+                | libc::F_ADD_SEALS
+                | libc::F_GET_SEALS
+                | LINUX_F_GET_RW_HINT
+                | LINUX_F_SET_RW_HINT
+                | LINUX_F_GETDELEG
+                | LINUX_F_SETDELEG => negative_errno(libc::ENOSYS),
+                _ => negative_errno(libc::EINVAL),
+            }
+        }
     }
 }
 
@@ -2274,7 +2324,7 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
             state.closed_standard_fds.insert(fd);
         }
         state.cloexec_fds.remove(&fd);
-        replace_signalfd_mask(state, fd, None);
+        replace_signalfd_mask(state, fd, None, None);
         state.proc_files.remove(&fd);
         state.synthetic_proc_nofollow_fds.remove(&fd);
         state.fdinfo_files.remove(&fd);
@@ -2293,7 +2343,7 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         };
         state.closed_standard_fds.insert(fd);
         state.cloexec_fds.remove(&fd);
-        replace_signalfd_mask(state, fd, None);
+        replace_signalfd_mask(state, fd, None, None);
         state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
         set_output_alias(state, fd, None);

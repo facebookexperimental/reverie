@@ -538,6 +538,17 @@ pub fn watch_traps_claimed() -> u64 {
     crate::task::WATCH_TRAPS_CLAIMED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Stale private step traps by branch: (fell through, re-stepped,
+/// discarded). Concurrent tests in one process share the counts.
+pub fn stale_step_traps() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        crate::task::STALE_STEP_TRAPS_FELL_THROUGH.load(Relaxed),
+        crate::task::STALE_STEP_TRAPS_RESTEPPED.load(Relaxed),
+        crate::task::STALE_STEP_TRAPS_DISCARDED.load(Relaxed),
+    )
+}
+
 /// The precise timer's step stops, of a single step or a block step, at
 /// which this process found that a hardware watchpoint fired too: a stepped
 /// instruction made the access. Concurrent tests in one process share the

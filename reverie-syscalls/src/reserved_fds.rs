@@ -424,55 +424,13 @@ impl Iterator for CloseRangeGaps<'_> {
     }
 }
 
-/// Runs a `close_range` with `args` without closing any of `reserved` (sorted
-/// ascending), through `syscall`, the caller's raw syscall entry, which takes a
-/// syscall number and its six arguments and returns the kernel's result. The
-/// checks come first, in the kernel's order: flags other than
-/// `CLOSE_RANGE_UNSHARE` and `CLOSE_RANGE_CLOEXEC`, then `first > last`, both
-/// `EINVAL`. `CLOSE_RANGE_UNSHARE` unshares the descriptor table once, and then
-/// each gap between the reserved descriptors is closed with the remaining
-/// flags. Returns 0, or the first error.
-///
-/// # Safety
-///
-/// `args` must be a `close_range` the guest asked for, run in the guest's own
-/// descriptor table: every descriptor in its range other than `reserved` is
-/// closed. The caller must hold no live owner or borrow (`OwnedFd`, `File`,
-/// `BorrowedFd` and the like) of a descriptor the call closes.
-pub unsafe fn close_range_sparing(
-    args: &[u64; 6],
-    reserved: &[u64],
-    mut syscall: impl FnMut(i64, [u64; 6]) -> i64,
-) -> i64 {
-    const CLOSE_RANGE_UNSHARE: u64 = 1 << 1;
-    const CLOSE_RANGE_CLOEXEC: u64 = 1 << 2;
-
-    let first = descriptor_arg(args, 0);
-    let last = descriptor_arg(args, 1);
-    let mut flags = descriptor_arg(args, 2);
-    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
-        return -i64::from(libc::EINVAL);
-    }
-    if flags & CLOSE_RANGE_UNSHARE != 0 {
-        let result = syscall(libc::SYS_unshare, [libc::CLONE_FILES as u64, 0, 0, 0, 0, 0]);
-        if result < 0 {
-            return result;
-        }
-        flags &= !CLOSE_RANGE_UNSHARE;
-    }
-    for (gap_first, gap_last) in close_range_gaps(first as u32, last as u32, reserved) {
-        let result = syscall(
-            libc::SYS_close_range,
-            [u64::from(gap_first), u64::from(gap_last), flags, 0, 0, 0],
-        );
-        if result < 0 {
-            return result;
-        }
-    }
-    0
-}
+pub use crate::r#unsafe::close_range_sparing;
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "the tests call the unsafe close_range_sparing with stand-in syscall entries that close no descriptor"
+)]
 mod tests {
     use super::*;
 

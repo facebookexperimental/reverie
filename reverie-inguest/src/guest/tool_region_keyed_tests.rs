@@ -343,6 +343,13 @@ fn vma(address: usize) -> Result<(bool, u32), i32> {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn collision_preserves_occupant_and_retains_failure() {
+    crate::run_isolated(
+        crate::isolated_name!(collision_preserves_occupant_and_retains_failure),
+        collision_preserves_occupant_and_retains_failure_isolated,
+    );
+}
+
+fn collision_preserves_occupant_and_retains_failure_isolated() {
     isolated(
         "keyed_owner::collision_preserves_occupant_and_retains_failure",
         || {
@@ -399,6 +406,13 @@ fn collision_preserves_occupant_and_retains_failure() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn actual_key_exhaustion_is_retained_without_mapping() {
+    crate::run_isolated(
+        crate::isolated_name!(actual_key_exhaustion_is_retained_without_mapping),
+        actual_key_exhaustion_is_retained_without_mapping_isolated,
+    );
+}
+
+fn actual_key_exhaustion_is_retained_without_mapping_isolated() {
     isolated(
         "keyed_owner::actual_key_exhaustion_is_retained_without_mapping",
         || {
@@ -436,6 +450,13 @@ fn actual_key_exhaustion_is_retained_without_mapping() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn reuse_resets_keys_and_retention_keeps_owner_key() {
+    crate::run_isolated(
+        crate::isolated_name!(reuse_resets_keys_and_retention_keeps_owner_key),
+        reuse_resets_keys_and_retention_keeps_owner_key_isolated,
+    );
+}
+
+fn reuse_resets_keys_and_retention_keeps_owner_key_isolated() {
     isolated(
         "keyed_owner::reuse_resets_keys_and_retention_keeps_owner_key",
         || {
@@ -553,6 +574,13 @@ fn deny_discard() -> Result<(), i32> {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn actual_reset_and_discard_failures_quarantine_extents() {
+    crate::run_isolated(
+        crate::isolated_name!(actual_reset_and_discard_failures_quarantine_extents),
+        actual_reset_and_discard_failures_quarantine_extents_isolated,
+    );
+}
+
+fn actual_reset_and_discard_failures_quarantine_extents_isolated() {
     isolated(
         "keyed_owner::actual_reset_and_discard_failures_quarantine_extents",
         || {
@@ -615,6 +643,13 @@ fn actual_reset_and_discard_failures_quarantine_extents() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn actual_unmapped_interior_quarantines_failed_lease_rollback() {
+    crate::run_isolated(
+        crate::isolated_name!(actual_unmapped_interior_quarantines_failed_lease_rollback),
+        actual_unmapped_interior_quarantines_failed_lease_rollback_isolated,
+    );
+}
+
+fn actual_unmapped_interior_quarantines_failed_lease_rollback_isolated() {
     isolated(
         "keyed_owner::actual_unmapped_interior_quarantines_failed_lease_rollback",
         || {
@@ -645,6 +680,13 @@ fn actual_unmapped_interior_quarantines_failed_lease_rollback() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn closed_key_descriptors_never_read_control() {
+    crate::run_isolated(
+        crate::isolated_name!(closed_key_descriptors_never_read_control),
+        closed_key_descriptors_never_read_control_isolated,
+    );
+}
+
+fn closed_key_descriptors_never_read_control_isolated() {
     isolated(
         "keyed_owner::closed_key_descriptors_never_read_control",
         || {
@@ -675,6 +717,13 @@ fn closed_key_descriptors_never_read_control() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn ready_fork_preserves_cow_occupied_stack_and_key() {
+    crate::run_isolated(
+        crate::isolated_name!(ready_fork_preserves_cow_occupied_stack_and_key),
+        ready_fork_preserves_cow_occupied_stack_and_key_isolated,
+    );
+}
+
+fn ready_fork_preserves_cow_occupied_stack_and_key_isolated() {
     isolated(
         "keyed_owner::ready_fork_preserves_cow_occupied_stack_and_key",
         || {
@@ -722,6 +771,13 @@ fn ready_fork_preserves_cow_occupied_stack_and_key() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn inherited_preparing_gate_never_resets_in_child() {
+    crate::run_isolated(
+        crate::isolated_name!(inherited_preparing_gate_never_resets_in_child),
+        inherited_preparing_gate_never_resets_in_child_isolated,
+    );
+}
+
+fn inherited_preparing_gate_never_resets_in_child_isolated() {
     isolated(
         "keyed_owner::inherited_preparing_gate_never_resets_in_child",
         || {
@@ -755,6 +811,13 @@ fn inherited_preparing_gate_never_resets_in_child() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn inherited_allocation_gate_refuses_and_drop_quarantines() {
+    crate::run_isolated(
+        crate::isolated_name!(inherited_allocation_gate_refuses_and_drop_quarantines),
+        inherited_allocation_gate_refuses_and_drop_quarantines_isolated,
+    );
+}
+
+fn inherited_allocation_gate_refuses_and_drop_quarantines_isolated() {
     isolated(
         "keyed_owner::inherited_allocation_gate_refuses_and_drop_quarantines",
         || {
@@ -846,6 +909,13 @@ impl NativeCalls for FaultCalls {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn failed_control_tagging_precedes_every_typed_write() {
+    crate::run_isolated(
+        crate::isolated_name!(failed_control_tagging_precedes_every_typed_write),
+        failed_control_tagging_precedes_every_typed_write_isolated,
+    );
+}
+
+fn failed_control_tagging_precedes_every_typed_write_isolated() {
     isolated(
         "keyed_owner::failed_control_tagging_precedes_every_typed_write",
         || {
@@ -881,6 +951,13 @@ fn failed_control_tagging_precedes_every_typed_write() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn uncertain_tagged_cleanup_keeps_mapping_and_key() {
+    crate::run_isolated(
+        crate::isolated_name!(uncertain_tagged_cleanup_keeps_mapping_and_key),
+        uncertain_tagged_cleanup_keeps_mapping_and_key_isolated,
+    );
+}
+
+fn uncertain_tagged_cleanup_keeps_mapping_and_key_isolated() {
     isolated(
         "keyed_owner::uncertain_tagged_cleanup_keeps_mapping_and_key",
         || {
@@ -920,6 +997,13 @@ fn uncertain_tagged_cleanup_keeps_mapping_and_key() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn key_free_failure_retains_key_after_complete_unmap() {
+    crate::run_isolated(
+        crate::isolated_name!(key_free_failure_retains_key_after_complete_unmap),
+        key_free_failure_retains_key_after_complete_unmap_isolated,
+    );
+}
+
+fn key_free_failure_retains_key_after_complete_unmap_isolated() {
     isolated(
         "keyed_owner::key_free_failure_retains_key_after_complete_unmap",
         || {
@@ -951,6 +1035,13 @@ fn key_free_failure_retains_key_after_complete_unmap() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn relocated_return_cleanup_never_unmaps_requested_occupant() {
+    crate::run_isolated(
+        crate::isolated_name!(relocated_return_cleanup_never_unmaps_requested_occupant),
+        relocated_return_cleanup_never_unmaps_requested_occupant_isolated,
+    );
+}
+
+fn relocated_return_cleanup_never_unmaps_requested_occupant_isolated() {
     isolated(
         "keyed_owner::relocated_return_cleanup_never_unmaps_requested_occupant",
         || {
@@ -1003,6 +1094,13 @@ impl NativeCalls for ForkCalls {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn copied_builder_cannot_publish_or_clean_inherited_resources() {
+    crate::run_isolated(
+        crate::isolated_name!(copied_builder_cannot_publish_or_clean_inherited_resources),
+        copied_builder_cannot_publish_or_clean_inherited_resources_isolated,
+    );
+}
+
+fn copied_builder_cannot_publish_or_clean_inherited_resources_isolated() {
     isolated(
         "keyed_owner::copied_builder_cannot_publish_or_clean_inherited_resources",
         || {
@@ -1074,6 +1172,13 @@ impl NativeCalls for UnsupportedCalls {
 
 #[test]
 fn unsupported_is_terminal_without_key_or_mapping_attempt() {
+    crate::run_isolated(
+        crate::isolated_name!(unsupported_is_terminal_without_key_or_mapping_attempt),
+        unsupported_is_terminal_without_key_or_mapping_attempt_isolated,
+    );
+}
+
+fn unsupported_is_terminal_without_key_or_mapping_attempt_isolated() {
     isolated(
         "keyed_owner::unsupported_is_terminal_without_key_or_mapping_attempt",
         || {

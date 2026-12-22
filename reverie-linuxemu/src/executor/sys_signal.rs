@@ -2296,7 +2296,8 @@ impl ElfExecutor {
     /// The `uc_stack` a signal frame saves: the alternate stack as
     /// `sigaltstack` installed it, with the flags it was given (after an exec,
     /// or SS_DISABLE with SS_AUTODISARM, with no address or size and those
-    /// flags), or `SS_DISABLE` and no stack when there is none. Linux writes
+    /// flags), or the initial `{0, 0, 0}` when the thread never touched it.
+    /// Linux writes
     /// the task's own `sas_ss_flags` there (`unsafe_save_altstack`,
     /// include/linux/signal.h): SS_ONSTACK only when a caller gave it as the
     /// mode, never for running on the stack, which only `sigaltstack`'s report
@@ -2306,7 +2307,7 @@ impl ElfExecutor {
             .thread_signals
             .lock()
             .altstack
-            .unwrap_or(DISABLED_ALTSTACK)
+            .unwrap_or(INITIAL_ALTSTACK)
     }
 
     pub fn signal_stack_top(
@@ -2376,7 +2377,9 @@ impl ElfExecutor {
             .altstack
             .is_some_and(|stack| stack.flags & SS_AUTODISARM != 0)
         {
-            thread_signals.altstack = None;
+            // sas_ss_reset, so SS_DISABLE rather than the initial state: a
+            // handler asking for {0, 0, 0} gets ENOMEM, as on Linux.
+            thread_signals.altstack = Some(DISABLED_ALTSTACK);
         }
     }
 
@@ -2562,8 +2565,24 @@ impl ElfExecutor {
             // lifecycle, so it cannot observe a dead parent generation before
             // `record_process_exit` makes the corresponding terminal state
             // visible.
-            self.signal_registry
+            let family_exit = self
+                .signal_registry
                 .record_process_exit(self.admitted_signal_identity().process, process_status);
+            // The family ledger is the reap authority: only a waitable
+            // child exit keeps the leader's zombie credentials. An
+            // autoreaped or terminal-family exit releases them at the
+            // same transition, before any later physical publication.
+            let retain_zombie = matches!(
+                family_exit,
+                ProcessFamilyExit::Child(snapshot) if snapshot.completion.waitable
+            );
+            if !retain_zombie {
+                self.state
+                    .task_lifecycle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .release_zombie_capabilities(self.state.pid, self.process_generation);
+            }
         }
         Some(ProcessExit { status, group })
     }
@@ -2765,7 +2784,7 @@ pub(super) fn rt_sigaction(
                 .signalfd_masks
                 .iter()
                 .filter(|(_, mask)| mask.contains(signal))
-                .map(|(&fd, mask)| (fd, shared_queue_covers(&process_signals, **mask)))
+                .map(|(&fd, mask)| (fd, shared_queue_covers(&process_signals, mask.snapshot())))
                 .collect()
         } else {
             Vec::new()
@@ -3166,7 +3185,7 @@ fn own_process(
 /// Whether host descriptor `fd` is a pidfd, or anything else the host's
 /// `pidfd_send_signal` takes as one (a `/proc/<pid>` directory). The host
 /// answers signal 0, which sends nothing, with EBADF for anything else.
-fn host_pidfd(fd: RawFd) -> bool {
+pub(super) fn host_pidfd(fd: RawFd) -> bool {
     // SAFETY: signal 0 sends nothing, and the call reads no siginfo when the
     // pointer is null.
     let result = unsafe {
@@ -4035,15 +4054,6 @@ fn signal_is_blocked(state: &LoadedStaticElf, signal: libc::c_int) -> bool {
     state.thread_signals.lock().blocked.contains(signal)
 }
 
-/// The alternate stack a thread holds when it has none: Linux's initial and
-/// reset state (`sas_ss_reset`), which `ThreadSignalState::altstack` stores as
-/// `None`.
-const DISABLED_ALTSTACK: GuestStack = GuestStack {
-    sp: 0,
-    flags: libc::SS_DISABLE,
-    size: 0,
-};
-
 /// The stack a thread holds after asking for `requested`, as Linux's
 /// `do_sigaltstack` (kernel/signal.c) decides it, in its order: EPERM while
 /// `current_stack_pointer` runs on the current stack; EINVAL unless the mode,
@@ -4065,7 +4075,7 @@ fn validate_altstack_update(
     if mode != 0 && mode != libc::SS_ONSTACK && mode != libc::SS_DISABLE {
         return Err(negative_errno(libc::EINVAL));
     }
-    if requested == current.unwrap_or(DISABLED_ALTSTACK) {
+    if requested == current.unwrap_or(INITIAL_ALTSTACK) {
         return Ok(current);
     }
     if mode == libc::SS_DISABLE {
@@ -4074,7 +4084,10 @@ fn validate_altstack_update(
             size: 0,
             ..requested
         };
-        return Ok((disabled != DISABLED_ALTSTACK).then_some(disabled));
+        // Stored as given, SS_DISABLE included. Collapsing it into the
+        // initial state would make a later {0, 0, 0} request succeed by the
+        // no-change return above, where Linux answers ENOMEM.
+        return Ok(Some(disabled));
     }
     if requested.size < libc::MINSIGSTKSZ as u64 {
         return Err(negative_errno(libc::ENOMEM));
@@ -4126,6 +4139,8 @@ pub(super) fn sigaltstack(
             previous.flags = status | (previous.flags & SS_AUTODISARM);
             return write_bytes(&mut ProviderMemory(memory), args[1], &previous.encode());
         }
+        // The initial state reports as disabled, whatever its raw flags:
+        // sas_ss_flags answers SS_DISABLE for a stack with no size.
         return write_bytes(
             &mut ProviderMemory(memory),
             args[1],

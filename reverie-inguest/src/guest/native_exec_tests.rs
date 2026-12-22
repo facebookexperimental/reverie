@@ -715,6 +715,11 @@ fn run_model_watched(
 
 #[test]
 fn mock_driver_exact_original_and_detcore_normalization_borrow_real_state_before_rollback() {
+    crate::run_isolated(crate::isolated_name!(mock_driver_exact_original_and_detcore_normalization_borrow_real_state_before_rollback), mock_driver_exact_original_and_detcore_normalization_borrow_real_state_before_rollback_isolated);
+}
+
+fn mock_driver_exact_original_and_detcore_normalization_borrow_real_state_before_rollback_isolated()
+{
     for execve in [false, true] {
         isolated(
             move || run_model(1, execve, true, true, SyscallDispatch::Fallback),
@@ -725,6 +730,13 @@ fn mock_driver_exact_original_and_detcore_normalization_borrow_real_state_before
 }
 #[test]
 fn mock_driver_default_absent_reports_the_named_exec_refusal() {
+    crate::run_isolated(
+        crate::isolated_name!(mock_driver_default_absent_reports_the_named_exec_refusal),
+        mock_driver_default_absent_reports_the_named_exec_refusal_isolated,
+    );
+}
+
+fn mock_driver_default_absent_reports_the_named_exec_refusal_isolated() {
     isolated(
         || run_model(0, false, false, false, SyscallDispatch::Fallback),
         0,
@@ -732,6 +744,15 @@ fn mock_driver_default_absent_reports_the_named_exec_refusal() {
 }
 #[test]
 fn mock_driver_capture_error_is_deferred_until_the_actual_nested_exec_and_rolled_back() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            mock_driver_capture_error_is_deferred_until_the_actual_nested_exec_and_rolled_back
+        ),
+        mock_driver_capture_error_is_deferred_until_the_actual_nested_exec_and_rolled_back_isolated,
+    );
+}
+
+fn mock_driver_capture_error_is_deferred_until_the_actual_nested_exec_and_rolled_back_isolated() {
     isolated(
         || run_model(2, false, true, true, SyscallDispatch::Fallback),
         0,
@@ -739,6 +760,10 @@ fn mock_driver_capture_error_is_deferred_until_the_actual_nested_exec_and_rolled
 }
 #[test]
 fn mock_driver_altered_argument_wrong_original_and_installed_hook_cannot_borrow_receipt() {
+    crate::run_isolated(crate::isolated_name!(mock_driver_altered_argument_wrong_original_and_installed_hook_cannot_borrow_receipt), mock_driver_altered_argument_wrong_original_and_installed_hook_cannot_borrow_receipt_isolated);
+}
+
+fn mock_driver_altered_argument_wrong_original_and_installed_hook_cannot_borrow_receipt_isolated() {
     for mode in [3, 10] {
         isolated(
             move || run_model(mode, false, true, true, SyscallDispatch::Fallback),
@@ -752,6 +777,10 @@ fn mock_driver_altered_argument_wrong_original_and_installed_hook_cannot_borrow_
 }
 #[test]
 fn mock_driver_prepared_and_final_refusals_cancel_only_owned_provision_before_rollback() {
+    crate::run_isolated(crate::isolated_name!(mock_driver_prepared_and_final_refusals_cancel_only_owned_provision_before_rollback), mock_driver_prepared_and_final_refusals_cancel_only_owned_provision_before_rollback_isolated);
+}
+
+fn mock_driver_prepared_and_final_refusals_cancel_only_owned_provision_before_rollback_isolated() {
     for mode in [4, 5, 16] {
         isolated(
             move || run_model(mode, false, true, true, SyscallDispatch::Fallback),
@@ -761,6 +790,15 @@ fn mock_driver_prepared_and_final_refusals_cancel_only_owned_provision_before_ro
 }
 #[test]
 fn admitted_exec_final_refusal_never_reaches_issue_for_any_driver_errno_mode() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            admitted_exec_final_refusal_never_reaches_issue_for_any_driver_errno_mode
+        ),
+        admitted_exec_final_refusal_never_reaches_issue_for_any_driver_errno_mode_isolated,
+    );
+}
+
+fn admitted_exec_final_refusal_never_reaches_issue_for_any_driver_errno_mode_isolated() {
     for mode in [1, 6, 7, 8, 9] {
         isolated(
             move || run_model(mode, false, true, true, SyscallDispatch::Fallback),
@@ -770,6 +808,15 @@ fn admitted_exec_final_refusal_never_reaches_issue_for_any_driver_errno_mode() {
 }
 #[test]
 fn mock_driver_receipt_is_single_attempt_and_injection_record_is_consumed_or_replaced() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            mock_driver_receipt_is_single_attempt_and_injection_record_is_consumed_or_replaced
+        ),
+        mock_driver_receipt_is_single_attempt_and_injection_record_is_consumed_or_replaced_isolated,
+    );
+}
+
+fn mock_driver_receipt_is_single_attempt_and_injection_record_is_consumed_or_replaced_isolated() {
     for mode in [13, 17] {
         isolated(
             move || run_model(mode, false, true, true, SyscallDispatch::Fallback),
@@ -779,6 +826,15 @@ fn mock_driver_receipt_is_single_attempt_and_injection_record_is_consumed_or_rep
 }
 #[test]
 fn mock_driver_cancel_transport_failure_and_abandoned_transaction_are_terminal() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            mock_driver_cancel_transport_failure_and_abandoned_transaction_are_terminal
+        ),
+        mock_driver_cancel_transport_failure_and_abandoned_transaction_are_terminal_isolated,
+    );
+}
+
+fn mock_driver_cancel_transport_failure_and_abandoned_transaction_are_terminal_isolated() {
     for mode in [14, 15, 18] {
         isolated(
             move || run_model(mode, false, true, true, SyscallDispatch::Fallback),
@@ -788,6 +844,13 @@ fn mock_driver_cancel_transport_failure_and_abandoned_transaction_are_terminal()
 }
 #[test]
 fn mock_driver_assertion_panic_is_an_explicit_nonzero_child_failure() {
+    crate::run_isolated(
+        crate::isolated_name!(mock_driver_assertion_panic_is_an_explicit_nonzero_child_failure),
+        mock_driver_assertion_panic_is_an_explicit_nonzero_child_failure_isolated,
+    );
+}
+
+fn mock_driver_assertion_panic_is_an_explicit_nonzero_child_failure_isolated() {
     isolated(|| panic!("deliberate mock driver assertion"), 125);
 }
 
@@ -814,6 +877,13 @@ fn mock_driver_tail_exec_keeps_the_original_process_guard_refusal() {
 
 #[test]
 fn admitted_final_refusal_applies_no_kernel_permission_effect() {
+    crate::run_isolated(
+        crate::isolated_name!(admitted_final_refusal_applies_no_kernel_permission_effect),
+        admitted_final_refusal_applies_no_kernel_permission_effect_isolated,
+    );
+}
+
+fn admitted_final_refusal_applies_no_kernel_permission_effect_isolated() {
     // Component-level only: with issue unreachable, cancellation
     // cannot carry a returned PKRU effect into the event.
     isolated(
@@ -824,6 +894,13 @@ fn admitted_final_refusal_applies_no_kernel_permission_effect() {
 
 #[test]
 fn installed_driver_without_admission_keeps_named_exec_refusal() {
+    crate::run_isolated(
+        crate::isolated_name!(installed_driver_without_admission_keeps_named_exec_refusal),
+        installed_driver_without_admission_keeps_named_exec_refusal_isolated,
+    );
+}
+
+fn installed_driver_without_admission_keeps_named_exec_refusal_isolated() {
     for execve in [false, true] {
         isolated(
             move || run_model(1, execve, true, false, SyscallDispatch::Fallback),
@@ -834,6 +911,13 @@ fn installed_driver_without_admission_keeps_named_exec_refusal() {
 
 #[test]
 fn admitted_empty_path_execveat_refuses_by_name_before_prepare() {
+    crate::run_isolated(
+        crate::isolated_name!(admitted_empty_path_execveat_refuses_by_name_before_prepare),
+        admitted_empty_path_execveat_refuses_by_name_before_prepare_isolated,
+    );
+}
+
+fn admitted_empty_path_execveat_refuses_by_name_before_prepare_isolated() {
     isolated(
         || run_model(20, false, true, true, SyscallDispatch::Fallback),
         0,
@@ -842,6 +926,13 @@ fn admitted_empty_path_execveat_refuses_by_name_before_prepare() {
 
 #[test]
 fn clone_refusal_names_admitted_final_step_only_when_admitted() {
+    crate::run_isolated(
+        crate::isolated_name!(clone_refusal_names_admitted_final_step_only_when_admitted),
+        clone_refusal_names_admitted_final_step_only_when_admitted_isolated,
+    );
+}
+
+fn clone_refusal_names_admitted_final_step_only_when_admitted_isolated() {
     isolated(
         || run_model(21, false, true, true, SyscallDispatch::Fallback),
         0,
@@ -854,6 +945,13 @@ fn clone_refusal_names_admitted_final_step_only_when_admitted() {
 
 #[test]
 fn admission_requires_installed_driver_and_is_single_shot() {
+    crate::run_isolated(
+        crate::isolated_name!(admission_requires_installed_driver_and_is_single_shot),
+        admission_requires_installed_driver_and_is_single_shot_isolated,
+    );
+}
+
+fn admission_requires_installed_driver_and_is_single_shot_isolated() {
     isolated(
         || {
             let (rpc, worker) = rpc();
@@ -895,6 +993,13 @@ fn admission_requires_installed_driver_and_is_single_shot() {
 
 #[test]
 fn component_only_final_refusal_keeps_model_old_image_dispatching() {
+    crate::run_isolated(
+        crate::isolated_name!(component_only_final_refusal_keeps_model_old_image_dispatching),
+        component_only_final_refusal_keeps_model_old_image_dispatching_isolated,
+    );
+}
+
+fn component_only_final_refusal_keeps_model_old_image_dispatching_isolated() {
     // COMPONENT-ONLY evidence: mock driver, synthetic events, manual
     // state rollback. This proves the host dispatch boundary stays
     // live after a final-step refusal (second dispatch captures and
@@ -976,6 +1081,13 @@ fn component_only_final_refusal_keeps_model_old_image_dispatching() {
 
 #[test]
 fn refused_first_empty_path_consumes_the_single_attempt() {
+    crate::run_isolated(
+        crate::isolated_name!(refused_first_empty_path_consumes_the_single_attempt),
+        refused_first_empty_path_consumes_the_single_attempt_isolated,
+    );
+}
+
+fn refused_first_empty_path_consumes_the_single_attempt_isolated() {
     // Refused-first probe: plain-path original; first injection adds
     // AT_EMPTY_PATH (scope refusal), second injects the exact
     // original and must meet the already-attempted latch, with no
@@ -1050,6 +1162,13 @@ fn refused_first_empty_path_consumes_the_single_attempt() {
 
 #[test]
 fn admission_after_dispatch_is_refused() {
+    crate::run_isolated(
+        crate::isolated_name!(admission_after_dispatch_is_refused),
+        admission_after_dispatch_is_refused_isolated,
+    );
+}
+
+fn admission_after_dispatch_is_refused_isolated() {
     // Pins the states-nonempty guard: once a dispatch created Tool
     // state, admission follows dispatch and must fail. The sibling
     // dispatch-active WouldBlock guard (install gate held, an active
@@ -1108,6 +1227,13 @@ fn admission_after_dispatch_is_refused() {
 
 #[test]
 fn mock_driver_watched_ordinary_inject_keeps_native_priority() {
+    crate::run_isolated(
+        crate::isolated_name!(mock_driver_watched_ordinary_inject_keeps_native_priority),
+        mock_driver_watched_ordinary_inject_keeps_native_priority_isolated,
+    );
+}
+
+fn mock_driver_watched_ordinary_inject_keeps_native_priority_isolated() {
     // Capture-refusing driver (mode 2) with the watch armed: the
     // ordinary subscribed route must still consult the admitted
     // native route and surface its exact NativeExec refusal.
@@ -1352,6 +1478,13 @@ fn run_watched_case_admission(
 
 #[test]
 fn watched_tail_exec_refuses_with_admitted_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_tail_exec_refuses_with_admitted_driver),
+        watched_tail_exec_refuses_with_admitted_driver_isolated,
+    );
+}
+
+fn watched_tail_exec_refuses_with_admitted_driver_isolated() {
     for number in [libc::SYS_execve, libc::SYS_execveat] {
         isolated(
             move || {
@@ -1376,6 +1509,13 @@ fn watched_tail_exec_refuses_with_admitted_driver() {
 
 #[test]
 fn watched_tail_exec_forwards_without_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_tail_exec_forwards_without_driver),
+        watched_tail_exec_forwards_without_driver_isolated,
+    );
+}
+
+fn watched_tail_exec_forwards_without_driver_isolated() {
     for number in [libc::SYS_execve, libc::SYS_execveat] {
         isolated(
             move || {
@@ -1389,6 +1529,13 @@ fn watched_tail_exec_forwards_without_driver() {
 
 #[test]
 fn watched_lifecycle_exec_refuses_with_admitted_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_lifecycle_exec_refuses_with_admitted_driver),
+        watched_lifecycle_exec_refuses_with_admitted_driver_isolated,
+    );
+}
+
+fn watched_lifecycle_exec_refuses_with_admitted_driver_isolated() {
     for action in [WatchAction::ThreadStartInject, WatchAction::PostExecInject] {
         for number in [libc::SYS_execve, libc::SYS_execveat] {
             isolated(
@@ -1412,6 +1559,13 @@ fn watched_lifecycle_exec_refuses_with_admitted_driver() {
 
 #[test]
 fn watched_lifecycle_exec_forwards_without_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_lifecycle_exec_forwards_without_driver),
+        watched_lifecycle_exec_forwards_without_driver_isolated,
+    );
+}
+
+fn watched_lifecycle_exec_forwards_without_driver_isolated() {
     for action in [WatchAction::ThreadStartInject, WatchAction::PostExecInject] {
         for number in [libc::SYS_execve, libc::SYS_execveat] {
             isolated(
@@ -1428,6 +1582,13 @@ fn watched_lifecycle_exec_forwards_without_driver() {
 
 #[test]
 fn watched_unsubscribed_exec_refuses_with_admitted_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_unsubscribed_exec_refuses_with_admitted_driver),
+        watched_unsubscribed_exec_refuses_with_admitted_driver_isolated,
+    );
+}
+
+fn watched_unsubscribed_exec_refuses_with_admitted_driver_isolated() {
     for number in [libc::SYS_execve, libc::SYS_execveat] {
         isolated(
             move || {
@@ -1446,6 +1607,13 @@ fn watched_unsubscribed_exec_refuses_with_admitted_driver() {
 
 #[test]
 fn watched_unsubscribed_exec_forwards_without_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_unsubscribed_exec_forwards_without_driver),
+        watched_unsubscribed_exec_forwards_without_driver_isolated,
+    );
+}
+
+fn watched_unsubscribed_exec_forwards_without_driver_isolated() {
     for number in [libc::SYS_execve, libc::SYS_execveat] {
         isolated(
             move || {
@@ -1459,6 +1627,13 @@ fn watched_unsubscribed_exec_forwards_without_driver() {
 
 #[test]
 fn watched_handled_inject_refusal_stays_off_event() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_handled_inject_refusal_stays_off_event),
+        watched_handled_inject_refusal_stays_off_event_isolated,
+    );
+}
+
+fn watched_handled_inject_refusal_stays_off_event_isolated() {
     // The Tool receives the installed driver's refusal, handles it
     // without taking the optional tag, and answers with its own
     // result. That handled refusal is not behind the terminal
@@ -1484,6 +1659,13 @@ fn watched_handled_inject_refusal_stays_off_event() {
 
 #[test]
 fn watched_consumed_tag_stays_off_event() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_consumed_tag_stays_off_event),
+        watched_consumed_tag_stays_off_event_isolated,
+    );
+}
+
+fn watched_consumed_tag_stays_off_event_isolated() {
     // Positive control: the Tool takes the tag inside the handler;
     // the event carries no refusal and the taken identity is exact.
     for number in [libc::SYS_execve, libc::SYS_execveat] {
@@ -1506,6 +1688,13 @@ fn watched_consumed_tag_stays_off_event() {
 
 #[test]
 fn watched_tail_mapping_refusal_identity_reaches_event() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_tail_mapping_refusal_identity_reaches_event),
+        watched_tail_mapping_refusal_identity_reaches_event_isolated,
+    );
+}
+
+fn watched_tail_mapping_refusal_identity_reaches_event_isolated() {
     // check_native_mapping's terminal tail return: the driver's
     // typed refusal must surface on the outward event, whose
     // terminal result it is — not die in the guest-local slot.
@@ -1533,6 +1722,13 @@ fn watched_tail_mapping_refusal_identity_reaches_event() {
 
 #[test]
 fn watched_unsubscribed_mapping_refusal_identity_reaches_event() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_unsubscribed_mapping_refusal_identity_reaches_event),
+        watched_unsubscribed_mapping_refusal_identity_reaches_event_isolated,
+    );
+}
+
+fn watched_unsubscribed_mapping_refusal_identity_reaches_event_isolated() {
     isolated(
         || {
             let outcome = run_watched_case(WatchAction::Plain, libc::SYS_mprotect, true, false);
@@ -1555,6 +1751,13 @@ fn watched_unsubscribed_mapping_refusal_identity_reaches_event() {
 
 #[test]
 fn watched_ordinary_inject_forwards_without_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_ordinary_inject_forwards_without_driver),
+        watched_ordinary_inject_forwards_without_driver_isolated,
+    );
+}
+
+fn watched_ordinary_inject_forwards_without_driver_isolated() {
     for number in [libc::SYS_execve, libc::SYS_execveat] {
         isolated(
             move || {
@@ -1568,6 +1771,13 @@ fn watched_ordinary_inject_forwards_without_driver() {
 
 #[test]
 fn watched_exec_forwards_with_installed_unadmitted_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_exec_forwards_with_installed_unadmitted_driver),
+        watched_exec_forwards_with_installed_unadmitted_driver_isolated,
+    );
+}
+
+fn watched_exec_forwards_with_installed_unadmitted_driver_isolated() {
     // Adaptation 7 policy pin: an installed driver that was never
     // admitted is not native authority. With the watch armed every
     // exec route forwards to the kernel (NULL path -> untagged
@@ -1612,6 +1822,13 @@ fn watched_exec_forwards_with_installed_unadmitted_driver() {
 
 #[test]
 fn watched_lifecycle_exec_forwards_with_installed_unadmitted_driver() {
+    crate::run_isolated(
+        crate::isolated_name!(watched_lifecycle_exec_forwards_with_installed_unadmitted_driver),
+        watched_lifecycle_exec_forwards_with_installed_unadmitted_driver_isolated,
+    );
+}
+
+fn watched_lifecycle_exec_forwards_with_installed_unadmitted_driver_isolated() {
     for action in [WatchAction::ThreadStartInject, WatchAction::PostExecInject] {
         for number in [libc::SYS_execve, libc::SYS_execveat] {
             isolated(

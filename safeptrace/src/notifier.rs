@@ -736,7 +736,11 @@ struct Event {
     #[cfg(test)]
     regs_kernel_writes: AtomicUsize,
 
-    /// Waker for regular status events.
+    /// Waker for regular status events. It holds one task: a poll with
+    /// another waker replaces the registered one WITHOUT waking it
+    /// ([`WakerSlot::register`]), so a second task polling this Event's status
+    /// while the first still waits leaves the first unwoken. Callers keep one
+    /// status poller per Event at a time.
     status_waker: WakerSlot,
 
     /// Ordered regular statuses plus a retained terminal publication. Never
@@ -1827,12 +1831,15 @@ impl Event {
     /// This runs only on the ptracer thread: its callers run after their
     /// ptrace request succeeded, and Linux accepts a request only from the
     /// tracer task (`ptrace_check_attach`). Each waker in a Procfs Event's
-    /// `exit_waiters` and `status_waker` was registered by a poll that passed
+    /// `status_waker`, and each in its `exit_waiters` except those of refused
+    /// [`PtracerExitDriver`] polls, was registered by a poll that passed
     /// [`PtracerAffinity::check_host`] for this ptracer thread (the Native
-    /// policy is refused for Procfs). The wakes hand the waiting tasks to
-    /// their executors through [`Waker::wake_by_ref`], outside every lock of
-    /// this crate ([`WakerSlot::wake`]); they notify no condvar of this
-    /// crate.
+    /// policy is refused for Procfs). A [`PtracerExitDriver`] poll, on any
+    /// thread, registers before check_host: a refused one's registration
+    /// grants nothing, and its wake only asks that task to poll, and be
+    /// refused, again. The wakes hand the waiting tasks to their executors
+    /// through [`Waker::wake_by_ref`], outside every lock of this crate
+    /// ([`WakerSlot::wake`]); they notify no condvar of this crate.
     ///
     /// Bound: the wait returns at most `LEGACY_POLL_PERIOD` (plus scheduling
     /// delay) after the later of the stop and the first assist after the
@@ -3211,6 +3218,21 @@ impl Event {
         result
     }
 
+    /// Whether a poll of `waiter`'s epoch would be ready now, as
+    /// [`Self::poll_exit_epoch`] decides, without claiming anything: the epoch
+    /// moved on, the generation ended (ECHILD), or the capability left PENDING
+    /// and FINALIZING. It may say ready where that poll still waits (the
+    /// defensively modeled old publication order); a wake for that is only
+    /// spurious. Every publication stores this state before its wake_all.
+    fn exit_epoch_is_ready(&self, waiter: &ExitWaiter) -> bool {
+        waiter.epoch != self.exit_epoch.load(Ordering::Acquire)
+            || self.exit_status.load(Ordering::Acquire) == EXIT_ECHILD
+            || !matches!(
+                self.exit_capability.load(Ordering::Acquire),
+                EXIT_CAP_PENDING | EXIT_CAP_FINALIZING
+            )
+    }
+
     fn poll_exit_epoch(&self, waiter: &ExitWaiter) -> Poll<Result<(), Errno>> {
         if waiter.epoch != self.exit_epoch.load(Ordering::Acquire) {
             return Poll::Ready(Err(Errno::EALREADY));
@@ -3958,8 +3980,15 @@ impl EventHandle {
     /// Redirects this requested generation to the registry's authoritative
     /// generation. The registry mutex serializes production adoption; this
     /// additional lock makes the primitive independently cycle-free under
-    /// racing test or future call sites.
-    fn adopt_authoritative(&self, authoritative: &Self) -> Result<Self, Errno> {
+    /// racing test or future call sites. A successful redirect owes a wake to
+    /// the waiters registered on this generation, so that each polls again,
+    /// and registers, on the generation it now names; `wakes` delivers it
+    /// once its caller's registry transaction has released its locks.
+    fn adopt_authoritative_into(
+        &self,
+        authoritative: &Self,
+        wakes: &AdoptionWakes,
+    ) -> Result<Self, Errno> {
         static ADOPTION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
         let _adoption = ADOPTION_LOCK.lock();
@@ -3977,7 +4006,10 @@ impl EventHandle {
         let adopted = self.0.authoritative.set(authoritative.clone());
         drop(gate);
         match adopted {
-            Ok(()) => Ok(authoritative),
+            Ok(()) => {
+                wakes.owe(&self.0.event);
+                Ok(authoritative)
+            }
             Err(_) => {
                 let selected = self.resolved_handle();
                 if Arc::ptr_eq(&selected.0, &authoritative.0) {
@@ -3986,6 +4018,36 @@ impl EventHandle {
                     Err(Errno::EALREADY)
                 }
             }
+        }
+    }
+
+    /// [`Self::adopt_authoritative_into`], delivering the owed wakes as it
+    /// returns, for tests, which hold no registry lock around it.
+    #[cfg(test)]
+    fn adopt_authoritative(&self, authoritative: &Self) -> Result<Self, Errno> {
+        self.adopt_authoritative_into(authoritative, &AdoptionWakes::default())
+    }
+}
+
+/// The wakes owed to the waiters of generations that adoptions redirected.
+/// They run when this is dropped. Each registry entry point declares it before
+/// it takes `pids` or any other guard of its transaction, so the wakes run
+/// after all of those are released: a wake callback is arbitrary code, and it
+/// may itself enter the registry. A wake grants nothing.
+#[derive(Default)]
+struct AdoptionWakes(std::cell::RefCell<Vec<Arc<Event>>>);
+
+impl AdoptionWakes {
+    fn owe(&self, event: &Arc<Event>) {
+        self.0.borrow_mut().push(Arc::clone(event));
+    }
+}
+
+impl Drop for AdoptionWakes {
+    fn drop(&mut self) {
+        for event in std::mem::take(self.0.get_mut()) {
+            event.exit_waiters.wake_all();
+            event.status_waker.wake();
         }
     }
 }
@@ -6590,7 +6652,7 @@ impl Notifier {
     /// (`unregistered`) to `handle`, which is about to become the first
     /// registered generation of the same live task `current`. Capabilities
     /// that carry an earlier generation then reach the TID gate that
-    /// `handle`'s reaper marks; `adopt_authoritative` first waits for their
+    /// `handle`'s reaper marks; `adopt_authoritative_into` first waits for their
     /// requests already holding the earlier gate. The cached generations stay
     /// cached: if this registration fails, the next one must find them again.
     /// Called with `pids` held.
@@ -6599,6 +6661,7 @@ impl Notifier {
         pid: Pid,
         current: &WorkerIdentity,
         handle: &EventHandle,
+        wakes: &AdoptionWakes,
     ) -> Result<(), Errno> {
         let earlier: Vec<EventHandle> = self
             .unregistered
@@ -6630,7 +6693,7 @@ impl Notifier {
                     // A dead task's generation: nothing live can reach it.
                     _ => break,
                 }
-                match resolved.adopt_authoritative(handle) {
+                match resolved.adopt_authoritative_into(handle, wakes) {
                     Ok(_) => {
                         #[cfg(test)]
                         {
@@ -6691,6 +6754,7 @@ impl Notifier {
         pids: &HashMap<Pid, NotifierEntry>,
         pid: Pid,
         handle: &EventHandle,
+        wakes: &AdoptionWakes,
     ) {
         let Some(identity) = handle.identity().cloned() else {
             return;
@@ -6706,7 +6770,7 @@ impl Notifier {
                 if occupied.handle.chain_contains(&resolved.0) {
                     return;
                 }
-                match resolved.adopt_authoritative(&occupied.handle) {
+                match resolved.adopt_authoritative_into(&occupied.handle, wakes) {
                     Ok(_) => return,
                     // Another adoption redirected it first; follow it again.
                     Err(Errno::EALREADY) => continue,
@@ -6875,14 +6939,17 @@ impl Notifier {
         policy: WaitPolicy,
     ) -> Result<EventHandle, Errno> {
         policy.check_handle(requested)?;
-        let result = self.resolve_sync_handle_for_policy(pid, requested, policy);
+        // Declared before every guard below, so that it is dropped, and the
+        // adoptions' wakes run, after all of them (`AdoptionWakes`).
+        let wakes = AdoptionWakes::default();
+        let result = self.resolve_sync_handle_for_policy(pid, requested, policy, &wakes);
         if result.is_err() {
             #[cfg(test)]
             if let Some(pause) = RETENTION_PAUSES.lock().remove(&pid) {
                 let _ = pause.reached.send(());
                 let _ = pause.resume.recv();
             }
-            self.retain_failed_registrant(&self.pids.lock(), pid, requested);
+            self.retain_failed_registrant(&self.pids.lock(), pid, requested, &wakes);
         }
         result
     }
@@ -6892,6 +6959,7 @@ impl Notifier {
         pid: Pid,
         requested: &EventHandle,
         policy: WaitPolicy,
+        wakes: &AdoptionWakes,
     ) -> Result<EventHandle, Errno> {
         let mut capture_retries = 0;
         loop {
@@ -6931,9 +6999,9 @@ impl Notifier {
                 && Self::matches_current_for_policy(&occupied.identity, &current, policy)?
             {
                 let authoritative = Self::view_for_policy(&occupied.handle, &current, policy)?;
-                return requested.adopt_authoritative(&authoritative);
+                return requested.adopt_authoritative_into(&authoritative, wakes);
             }
-            if let Err(error) = self.absorb_unregistered(pid, &current, requested) {
+            if let Err(error) = self.absorb_unregistered(pid, &current, requested, wakes) {
                 self.keep_unregistered(pid, requested);
                 return Err(error);
             }
@@ -7175,14 +7243,18 @@ impl Notifier {
         policy: WaitPolicy,
     ) -> Result<EventRegistration, Errno> {
         policy.check_handle(handle)?;
-        let result = self.register_with_owner(pid, handle, requested, owner, policy);
+        // Declared before every guard below, so that it is dropped, and the
+        // adoptions' wakes run, after all of them, `owner` included, which
+        // register_with_owner commits or drops (`AdoptionWakes`).
+        let wakes = AdoptionWakes::default();
+        let result = self.register_with_owner(pid, handle, requested, owner, policy, &wakes);
         if result.is_err() {
             #[cfg(test)]
             if let Some(pause) = RETENTION_PAUSES.lock().remove(&pid) {
                 let _ = pause.reached.send(());
                 let _ = pause.resume.recv();
             }
-            self.retain_failed_registrant(&self.pids.lock(), pid, handle);
+            self.retain_failed_registrant(&self.pids.lock(), pid, handle, &wakes);
         }
         result
     }
@@ -7194,6 +7266,7 @@ impl Notifier {
         requested: &Arc<Event>,
         owner: NotifierWaitOwner<'_>,
         policy: WaitPolicy,
+        wakes: &AdoptionWakes,
     ) -> Result<EventRegistration, Errno> {
         if requested.is_terminal() {
             owner.commit();
@@ -7331,7 +7404,7 @@ impl Notifier {
                             let authoritative =
                                 Self::view_for_policy(&occupied.get().handle, &current, policy)?;
                             drop(pids);
-                            handle.adopt_authoritative(&authoritative)?;
+                            handle.adopt_authoritative_into(&authoritative, wakes)?;
                             drop(owner);
                             return Ok(EventRegistration::Adopted);
                         }
@@ -7344,7 +7417,7 @@ impl Notifier {
                     // The entry names a reaped generation; the generations
                     // cached for this live one follow this registration as
                     // they would into a vacant slot.
-                    if let Err(error) = self.absorb_unregistered(pid, &current, handle) {
+                    if let Err(error) = self.absorb_unregistered(pid, &current, handle, wakes) {
                         self.keep_unregistered(pid, handle);
                         Self::record_registration_error(handle, error);
                         return Err(error);
@@ -7359,7 +7432,7 @@ impl Notifier {
                     handle.clone()
                 }
                 Entry::Vacant(vacant) => {
-                    if let Err(error) = self.absorb_unregistered(pid, &current, handle) {
+                    if let Err(error) = self.absorb_unregistered(pid, &current, handle, wakes) {
                         self.keep_unregistered(pid, handle);
                         Self::record_registration_error(handle, error);
                         return Err(error);
@@ -9427,10 +9500,39 @@ impl PtracerExitDriver {
     /// Polls the same exit epoch only on its original ptracer OS thread.
     /// Genuine terminal and already-spent epoch results do not require a
     /// fresh lookup of a target that has already retired.
+    ///
+    /// Every poll, refused or not, first registers its waker for this epoch's
+    /// exit stop, replacing the waker of any earlier poll of this driver: poll
+    /// it from the task that will retry. A stop claimed by a poll whose host
+    /// check after the claim refused is kept, and the next poll on the
+    /// original host delivers it; it is never claimed twice. A refused poll
+    /// whose epoch is already ready also wakes its caller (`Self::refuse`), so
+    /// a publication that completed before its registration is not lost. A
+    /// caller refused again and again on an already-ready epoch is therefore
+    /// woken after every refused poll: a busy retry, unless it bounds its
+    /// retries.
     pub fn poll_on_ptracer_thread(&mut self, cx: &mut Context<'_>) -> Poll<Result<Stopped, Error>> {
+        // Register first: a refusal below keeps this epoch for a retry, so the
+        // caller must still be woken when the exit stop is published. A
+        // registration is not a claim and grants no stopped capability. An
+        // adoption that redirects the handle between the look-up and the
+        // registration has already run its wakes, so register again on the
+        // generation the handle now names, as `EventHandle::hold_tid` does.
+        // A publication on that generation that completed before the
+        // registration is caught by the refusal's readiness check.
+        loop {
+            let event = self.inner.event.event();
+            event.exit_waiters.register(&self.inner.waiter, cx.waker());
+            if Arc::ptr_eq(self.inner.event.event(), event) {
+                break;
+            }
+        }
         let handle = &self.inner.event;
         if let Err(error) = self.affinity.check_host(handle) {
-            return Poll::Ready(Err(error.into()));
+            return self.refuse(cx, error);
+        }
+        if let Some(stopped) = self.inner.managed_delivery.take() {
+            return Poll::Ready(Ok(stopped));
         }
         let event = handle.event();
         let settled = event.is_terminal()
@@ -9444,16 +9546,43 @@ impl PtracerExitDriver {
             && !event.is_terminal()
             && !*event.terminal_reaping.read()
         {
-            return Poll::Ready(Err(error.into()));
+            return self.refuse(cx, error);
         }
         match self.inner.poll_for_policy(cx, WaitPolicy::PtracerThread) {
             Poll::Ready(Ok(mut stopped)) => {
                 stopped.1.ptracer_owner = self.affinity.owner.clone();
                 stopped.1.ptracer_wait_role = self.affinity.wait_role;
+                // That poll can run waker callbacks (adoption wakes, its own
+                // registration's clone and drop, the claim's wakes), and a
+                // callback may fork. Check the host again before delivery; on
+                // refusal keep the claimed stop for the original host's next
+                // poll, as `ExitFuture::poll_with_ptracer_guard` does.
+                if let Err(error) = self.affinity.check_host(&self.inner.event) {
+                    self.inner.managed_delivery = Some(stopped);
+                    return self.refuse(cx, error);
+                }
                 Poll::Ready(Ok(stopped))
             }
             result => result,
         }
+    }
+
+    /// Refuses this poll. Its waiter was registered first, but a publication
+    /// that completed before that registration woke nothing: if the epoch is
+    /// already ready on the Event the handle names, the caller is woken now to
+    /// retry. The registration takes the waiters lock that every publication's
+    /// wake_all takes after storing its state, so a publication whose wake_all
+    /// missed the registration is seen by this check. A wake grants nothing.
+    fn refuse(&self, cx: &Context<'_>, error: Errno) -> Poll<Result<Stopped, Error>> {
+        if self
+            .inner
+            .event
+            .event()
+            .exit_epoch_is_ready(&self.inner.waiter)
+        {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Ready(Err(error.into()))
     }
 }
 
@@ -13913,6 +14042,164 @@ mod test {
         // next read from the write needs no second kernel read.
         assert_eq!(regs_scratch(&stopped.getregs().unwrap()), 0x5eed);
         assert_eq!(regs_kernel_reads(&stopped), 1);
+        drop(stopped);
+        reap_stopped_process(cleanup);
+    }
+
+    /// Raw regset access orders against the write-back register cache:
+    /// a raw read observes the latest `setregs`, a raw write is what
+    /// `getregs` and the next resume observe, a partial write composes
+    /// with the cached values it does not cover, and a failed write
+    /// leaves the cached state consistent. On the head that added the
+    /// raw methods every case but the last fails: the raw path neither
+    /// flushed nor invalidated the cache.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn regset_raw_orders_against_the_register_cache() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (_pid, stopped, cleanup) = spawn_traced_process(None).unwrap();
+
+        let prstatus = |stopped: &Stopped| {
+            let mut img = [0u8; 216];
+            assert_eq!(
+                stopped
+                    .getregset_raw(libc::NT_PRSTATUS as u32, &mut img)
+                    .unwrap(),
+                216
+            );
+            // SAFETY: 216 bytes is exactly one x86_64 user_regs_struct.
+            unsafe { std::ptr::read_unaligned(img.as_ptr() as *const libc::user_regs_struct) }
+        };
+        let image = |regs: &libc::user_regs_struct| {
+            let mut img = [0u8; 216];
+            // SAFETY: copying the 216-byte register image out is the
+            // regset wire form.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    regs as *const libc::user_regs_struct as *const u8,
+                    img.as_mut_ptr(),
+                    216,
+                );
+            }
+            img
+        };
+
+        // setregs(A), then a raw read returns A, not the older kernel
+        // image.
+        let mut a = stopped.getregs().unwrap();
+        a.rbx = 0xA5A5;
+        stopped.setregs(&a).unwrap();
+        assert_eq!(prstatus(&stopped).rbx, 0xA5A5);
+
+        // A raw write is what getregs returns, with a clean cache
+        // already holding the old values.
+        let mut b = a;
+        b.rbx = 0x5A5A;
+        assert_eq!(
+            stopped
+                .setregset_raw(libc::NT_PRSTATUS as u32, &image(&b))
+                .unwrap(),
+            216
+        );
+        assert_eq!(stopped.getregs().unwrap().rbx, 0x5A5A);
+
+        // setregs(A2), then a raw write of B2, then a step: the
+        // kernel holds B2; the resume does not flush A2 over it.
+        let mut a2 = b;
+        a2.rbx = 0x1111;
+        stopped.setregs(&a2).unwrap();
+        let mut b2 = a2;
+        b2.rbx = 0x3333;
+        stopped
+            .setregset_raw(libc::NT_PRSTATUS as u32, &image(&b2))
+            .unwrap();
+        let stopped = next_stopped(stopped.step(None).unwrap(), deadline).await;
+        assert_eq!(stopped.getregs().unwrap().rbx, 0x3333);
+
+        // A partial (64-byte) raw write composes: rbx (offset 40) is
+        // covered, rdi (offset 112) keeps the cached value.
+        let mut a3 = stopped.getregs().unwrap();
+        a3.rbx = 0x4444;
+        a3.rdi = 0x5555;
+        stopped.setregs(&a3).unwrap();
+        let mut b3 = a3;
+        b3.rbx = 0x6666;
+        b3.rdi = 0x7777;
+        assert_eq!(
+            stopped
+                .setregset_raw(libc::NT_PRSTATUS as u32, &image(&b3)[..64])
+                .unwrap(),
+            64
+        );
+        let merged = stopped.getregs().unwrap();
+        assert_eq!(merged.rbx, 0x6666);
+        assert_eq!(merged.rdi, 0x5555);
+
+        // A failed raw write (non-multiple length) leaves the cached
+        // state consistent.
+        let mut a4 = merged;
+        a4.rbx = 0x8888;
+        stopped.setregs(&a4).unwrap();
+        assert!(matches!(
+            stopped.setregset_raw(libc::NT_PRSTATUS as u32, &[0u8; 7]),
+            Err(crate::Error::Errno(crate::Errno::EINVAL))
+        ));
+        assert_eq!(stopped.getregs().unwrap().rbx, 0x8888);
+
+        drop(stopped);
+        reap_stopped_process(cleanup);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn regset_raw_xstate_roundtrip_and_kernel_errors() {
+        let (_pid, stopped, cleanup) = spawn_traced_process(None).unwrap();
+
+        // Size the buffers from the host's own xstate length: a
+        // complete image can exceed any fixed size (an AMX layout
+        // passes 8192), and a truncated image proves no round trip.
+        // There is no skip: a length that is not a multiple of the
+        // 8-byte element fails by name.
+        let len = stopped.getxstate().unwrap().0.len();
+        assert!(
+            len > 0 && len % 8 == 0,
+            "xstate length {len} is not a positive multiple of 8"
+        );
+        let mut buf = vec![0u8; len];
+        assert_eq!(stopped.getregset_raw(0x202, &mut buf).unwrap(), len);
+        // An oversized buffer truncates to that same length
+        // (`ptrace_regset` write-back).
+        let mut big = vec![0u8; len + 4096];
+        assert_eq!(stopped.getregset_raw(0x202, &mut big).unwrap(), len);
+
+        // NT_PRFPREG is the 512-byte fxsave area.
+        let mut fp = vec![0u8; 4096];
+        assert_eq!(stopped.getregset_raw(2, &mut fp).unwrap(), 512);
+
+        // A modified xmm0 byte (fxsave offset 160 in the xstate
+        // legacy region) round-trips through SETREGSET. Set the SSE
+        // bit in XSTATE_BV (offset 512) first, so the kernel does
+        // not ignore the edited byte on a tracee whose BV had it
+        // clear.
+        buf[512] |= 0b10;
+        buf[160] ^= 0xff;
+        assert_eq!(stopped.setregset_raw(0x202, &buf[..len]).unwrap(), len);
+        let mut back = vec![0u8; len];
+        assert_eq!(stopped.getregset_raw(0x202, &mut back).unwrap(), len);
+        assert_eq!(back[160], buf[160]);
+
+        // Kernel errors stand: a length that is not a multiple of
+        // the element size, and an unknown regset type, are EINVAL.
+        let mut short = [0u8; 7];
+        assert!(matches!(
+            stopped.getregset_raw(0x202, &mut short),
+            Err(crate::Error::Errno(crate::Errno::EINVAL))
+        ));
+        assert!(matches!(
+            stopped.getregset_raw(0x9999, &mut buf),
+            Err(crate::Error::Errno(crate::Errno::EINVAL))
+        ));
+
         drop(stopped);
         reap_stopped_process(cleanup);
     }

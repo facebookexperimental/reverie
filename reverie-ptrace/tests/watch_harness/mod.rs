@@ -110,6 +110,32 @@ core::arch::global_asm!(
     clock_getres = const libc::SYS_clock_getres,
 );
 
+// A magic syscall, then one store. The Tool callback arms TF at
+// the store, so its watch hit and Tool step report coincide.
+core::arch::global_asm!(
+    ".pushsection .text.watch_test_step_store,\"ax\",@progbits",
+    ".globl watch_test_step_store",
+    ".type watch_test_step_store, @function",
+    "watch_test_step_store:",
+    ".cfi_startproc",
+    "mov r8, rdi",
+    "mov r9, rsi",
+    "mov edi, {step}",
+    "xor esi, esi",
+    "xor edx, edx",
+    "mov eax, {clock_getres}",
+    "syscall",
+    "mov qword ptr [r8], r9",
+    ".globl watch_test_after_step_store",
+    "watch_test_after_step_store:",
+    "ret",
+    ".cfi_endproc",
+    ".size watch_test_step_store, . - watch_test_step_store",
+    ".popsection",
+    step = const STEP_STORE,
+    clock_getres = const libc::SYS_clock_getres,
+);
+
 unsafe extern "C" {
     fn watch_test_store(at: *mut u64, value: u64);
     fn watch_test_load(at: *const u64) -> u64;
@@ -119,6 +145,8 @@ unsafe extern "C" {
     static watch_test_after_store: u8;
     static watch_test_after_load: u8;
     static watch_test_after_popfq: u8;
+    fn watch_test_step_store(at: *mut u64, value: u64);
+    static watch_test_after_step_store: u8;
 }
 
 /// The instruction after the store, where a hit of the store reports.
@@ -149,6 +177,14 @@ pub fn store(n: usize, value: u64) {
     unsafe { watch_test_store(word(n), value) }
 }
 
+pub fn after_step_store() -> u64 {
+    (&raw const watch_test_after_step_store) as u64
+}
+
+pub fn step_store(n: usize, value: u64) {
+    unsafe { watch_test_step_store(word(n), value) }
+}
+
 pub fn load(n: usize) -> u64 {
     unsafe { watch_test_load(word(n)) }
 }
@@ -171,6 +207,10 @@ pub const ARM: usize = 0x5741_5443;
 /// 1 reads and writes) and the stacks its hits may carry. A zero address
 /// disarms the thread's watches instead.
 pub const ARM_AT: usize = 0x5741_5441;
+
+/// The `clock_getres` clock that asks the Tool to arm TF at the
+/// next instruction, the watched store in `watch_test_step_store`.
+pub const STEP_STORE: usize = 0x5354_4550;
 
 /// Asks the Tool to arm the calling thread with watch set `set`.
 pub fn arm(set: usize) {
@@ -396,6 +436,12 @@ impl Tool for WatchTool {
         syscall: Syscall,
     ) -> Result<i64, Error> {
         let (nr, args) = syscall.into_parts();
+        if nr == Sysno::clock_getres && args.arg0 == STEP_STORE {
+            let mut regs = guest.regs().await;
+            regs.eflags |= 0x100;
+            guest.set_regs(regs).await?;
+            return Ok(0);
+        }
         if nr == Sysno::clock_getres && args.arg0 == ARM {
             let cfg = guest.config().clone();
             Self::arm(guest, &cfg, args.arg1, args.arg2).await;

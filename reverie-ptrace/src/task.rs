@@ -199,6 +199,9 @@ mod thread_state_ready_tests;
 #[cfg(test)]
 mod sigtrap_repair_page_tests;
 
+#[cfg(test)]
+mod regset_tests;
+
 #[cfg(target_arch = "x86_64")]
 fn is_legacy_vsyscall_ip(ip: Reg) -> bool {
     const VSYSCALL_START: Reg = 0xffff_ffff_ff60_0000;
@@ -999,7 +1002,8 @@ struct SignalApproval {
     /// The approved signal: the one the callback reports.
     signal: AnySignal,
     /// Whether an injection completed (`note_injection_stop`), or the Tool
-    /// wrote the registers (`Guest::set_regs`), after the approval. The
+    /// wrote state the delivery checks read (`Guest::set_regs` or
+    /// `Guest::set_regset` with `NT_PRSTATUS`), after the approval. The
     /// thread is then at another stop, or in another state, than the one the
     /// checks read, so the approval no longer holds.
     voided: bool,
@@ -2792,6 +2796,28 @@ pub(crate) fn classify_rolled_back_syscall_exit(
     }
 }
 
+/// Whether the stop a single step of an injected clone's parent ended at is
+/// one that step owns, as `status_to_result`'s `Event::NewChild` arm takes it
+/// (`event`: `None` for a task that has exited). A single step ends at a
+/// signal-delivery stop (its own SIGTRAP, or another signal that cut it short,
+/// a timer overflow included), at a vfork parent's `VforkDone`, or at the
+/// task's exit, which the task's exit owner also takes. Any other stop is an
+/// event the step did not make, and the arm would lose it for good: an exec
+/// would never reach `handle_exec_event`, and a seccomp stop would let a
+/// syscall pass the Tool. Its name is returned, for a refusal.
+fn injected_clone_step_end(event: Option<&Event>) -> Result<(), &'static str> {
+    match event {
+        None | Some(Event::Signal(_) | Event::RawSignal(_) | Event::VforkDone | Event::Exit) => {
+            Ok(())
+        }
+        Some(Event::Exec(_)) => Err("an exec stop"),
+        Some(Event::NewChild(..)) => Err("a new-child stop"),
+        Some(Event::Seccomp) => Err("a seccomp stop"),
+        Some(Event::Stop) => Err("a group or interrupt stop"),
+        Some(Event::Syscall) => Err("a syscall stop"),
+    }
+}
+
 /// The states of an address space's SIGTRAP repair page
 /// (`TracedTask::sigtrap_scratch_state`): not set up yet (a new image before
 /// pre-init), sealed, unsealed (`mseal` unavailable; checked by its canary
@@ -2882,9 +2908,10 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// Whether thread `tid`'s address space still holds the canary at the end of
-/// its unsealed repair page, read with `process_vm_readv`.
-fn scratch_canary_intact(tid: Pid) -> bool {
+/// What reading the canary at the end of thread `tid`'s unsealed
+/// repair page, with `process_vm_readv`, proves: a short or failed
+/// read is a failed observation, not an absent canary.
+fn scratch_canary_observation(tid: Pid) -> ScratchObservation {
     let mut found = [0u8; SCRATCH_CANARY.len()];
     let local = libc::iovec {
         iov_base: found.as_mut_ptr().cast(),
@@ -2897,7 +2924,20 @@ fn scratch_canary_intact(tid: Pid) -> bool {
     // SAFETY: `local` describes `found`, which outlives the call; the remote
     // side is only read.
     let read = unsafe { libc::process_vm_readv(tid.as_raw(), &local, 1, &remote, 1, 0) };
-    read == found.len() as isize && found == SCRATCH_CANARY
+    if read != found.len() as isize {
+        return ScratchObservation::Failed;
+    }
+    if found == SCRATCH_CANARY {
+        ScratchObservation::Owned
+    } else {
+        ScratchObservation::NotOwned
+    }
+}
+
+/// Whether thread `tid`'s address space still holds the canary at the end of
+/// its unsealed repair page, read with `process_vm_readv`.
+fn scratch_canary_intact(tid: Pid) -> bool {
+    scratch_canary_observation(tid) == ScratchObservation::Owned
 }
 
 /// Whether the mapping that holds the repair page in thread `tid`'s address
@@ -2923,19 +2963,21 @@ fn scratch_canary_intact(tid: Pid) -> bool {
 /// the contract, another guest thread can remap the page in between, and
 /// the write then lands in whatever that thread mapped there: a mapping the
 /// guest itself made at the address Reverie reserves.
-fn scratch_mapping_owned(tid: Pid) -> bool {
+fn scratch_mapping_observation(tid: Pid) -> ScratchObservation {
     use std::io::BufRead;
     // One transient descriptor, which a concurrent launch must not take.
     let _open = crate::launch_window::TransientOpen::begin();
     let Ok(maps) = std::fs::File::open(format!("/proc/{tid}/maps")) else {
-        return false;
+        return ScratchObservation::Failed;
     };
     let mut maps = std::io::BufReader::new(maps);
     let mut line = Vec::new();
     loop {
         line.clear();
         match maps.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return false,
+            // Every mapping is below the scratch page: a proven hole.
+            Ok(0) => return ScratchObservation::NotOwned,
+            Err(_) => return ScratchObservation::Failed,
             Ok(_) => {}
         }
         // A path may be any bytes; every field read here is ASCII.
@@ -2948,7 +2990,7 @@ fn scratch_mapping_owned(tid: Pid) -> bool {
             fields.next(),
             fields.next(),
         ) else {
-            return false;
+            return ScratchObservation::Failed;
         };
         let Some((Ok(low), Ok(high))) = range.split_once('-').map(|(low, high)| {
             (
@@ -2956,14 +2998,14 @@ fn scratch_mapping_owned(tid: Pid) -> bool {
                 usize::from_str_radix(high, 16),
             )
         }) else {
-            return false;
+            return ScratchObservation::Failed;
         };
         // The lines are in address order.
         if high <= cp::SCRATCH_BASE {
             continue;
         }
         let perms = perms.as_bytes();
-        return low <= cp::SCRATCH_BASE
+        let owned = low <= cp::SCRATCH_BASE
             && cp::SCRATCH_BASE + cp::SCRATCH_SIZE <= high
             && perms.len() == 4
             && perms[..2] == *b"rw"
@@ -2972,7 +3014,20 @@ fn scratch_mapping_owned(tid: Pid) -> bool {
             && device == "00:00"
             && inode == "0"
             && fields.next().is_none();
+        return if owned {
+            ScratchObservation::Owned
+        } else {
+            ScratchObservation::NotOwned
+        };
     }
+}
+
+/// Whether the mapping observation proved the pre-init kind above.
+/// Repairs keep their bool contract (a failed observation does not
+/// authorize a repair); forced-store authorization uses the
+/// tri-state observation directly.
+fn scratch_mapping_owned(tid: Pid) -> bool {
+    scratch_mapping_observation(tid) == ScratchObservation::Owned
 }
 
 /// The `si_code` of a SIGILL for an illegal operand (`ud2`), which `libc`
@@ -3079,6 +3134,471 @@ thread_local! {
     pub(crate) static TIMER_STEP_HOOK: std::cell::RefCell<Option<TimerStepHook>> = const { std::cell::RefCell::new(None) };
 }
 
+/// One child death as Linux notified it: the kernel parent at the
+/// death, and the `si_code`, `si_status` and `si_uid` of the notice.
+/// Every field has to match before a notice is delivered, because a
+/// thread may queue itself any of them that looks plausible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChildDeath {
+    parent: i32,
+    code: i32,
+    status: i32,
+    uid: u32,
+}
+
+impl ChildDeath {
+    /// The death `status` reports, with the code and status
+    /// `do_notify_parent` gives the parent.
+    fn from_status(parent: i32, uid: u32, status: ExitStatus) -> Self {
+        let (code, status) = match status {
+            ExitStatus::Exited(code) => (libc::CLD_EXITED, code),
+            ExitStatus::Signaled(signal, dumped) => (
+                if dumped {
+                    libc::CLD_DUMPED
+                } else {
+                    libc::CLD_KILLED
+                },
+                signal as i32,
+            ),
+            ExitStatus::SignaledRaw(signal, dumped) => (
+                if dumped {
+                    libc::CLD_DUMPED
+                } else {
+                    libc::CLD_KILLED
+                },
+                signal,
+            ),
+        };
+        Self {
+            parent,
+            code,
+            status,
+            uid,
+        }
+    }
+
+    /// The death a zombie's raw wait status (procfs `exit_code`)
+    /// reports, or `None` where it reports no death at all.
+    fn from_raw(parent: i32, uid: u32, raw: i32) -> Option<Self> {
+        if libc::WIFEXITED(raw) {
+            Some(Self {
+                parent,
+                code: libc::CLD_EXITED,
+                status: libc::WEXITSTATUS(raw),
+                uid,
+            })
+        } else if libc::WIFSIGNALED(raw) {
+            Some(Self {
+                parent,
+                code: if libc::WCOREDUMP(raw) {
+                    libc::CLD_DUMPED
+                } else {
+                    libc::CLD_KILLED
+                },
+                status: libc::WTERMSIG(raw),
+                uid,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// The child fields of one SIGTRAP siginfo with a death code, whether
+/// Linux filled them in or a thread queued them itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChildNotice {
+    child: i32,
+    code: i32,
+    status: i32,
+    uid: u32,
+}
+
+impl ChildNotice {
+    fn matches(&self, child: i32, death: &ChildDeath, receiver: i32) -> bool {
+        self.child == child
+            && death.parent == receiver
+            && self.code == death.code
+            && self.status == death.status
+            && self.uid == death.uid
+    }
+}
+
+/// The child fields of `info`, where it carries a death code and a
+/// status that code can carry. Plausibility only decides whether the
+/// fields are worth corroborating; it never admits anything.
+fn child_notice(info: &libc::siginfo_t) -> Option<ChildNotice> {
+    if info.si_signo != libc::SIGTRAP || info.si_errno != 0 {
+        return None;
+    }
+    // SAFETY: these read the child member, which the codes checked
+    // below fill in; for another code they read the same bytes, and
+    // the code check then refuses them.
+    let (child, uid, status) = unsafe { (info.si_pid(), info.si_uid(), info.si_status()) };
+    let plausible = match info.si_code {
+        libc::CLD_EXITED => (0..=255).contains(&status),
+        libc::CLD_KILLED | libc::CLD_DUMPED => (1..=64).contains(&status),
+        _ => return None,
+    };
+    (plausible && child > 0).then_some(ChildNotice {
+        child,
+        code: info.si_code,
+        status,
+        uid,
+    })
+}
+
+/// A leader the backend traces whose exit signal is SIGTRAP, with the
+/// kernel parent it last saw and the child's real account id. The
+/// parent starts as the creator and is read again at the child's exit
+/// stop, where a reparented child names its adopter; it becomes
+/// `None` when that parent dies or its pid is reused, since the
+/// adopter is not known until the exit stop reads it.
+#[derive(Clone, Copy, Default)]
+struct KnownSigtrapChild {
+    parent: Option<i32>,
+    uid: Option<u32>,
+}
+
+/// Everything the backend knows about SIGTRAP death notices, under one
+/// lock so that a stop can reconcile the records against the kernel's
+/// queue without a death landing between the two reads
+/// (`reconcile_child_exits`).
+///
+/// A death corroborates at most one signal: the notice Linux queued
+/// for the parent's thread group. `deaths` holds the deaths whose
+/// notice may still be that queued signal, and `spent` the children
+/// whose notice is known to be gone, by child with the parent it was
+/// for. A spent child stays spent while a zombie or a published
+/// terminal status could otherwise corroborate a copy, and is pruned
+/// once neither remains, so neither map grows past the deaths since
+/// the parent's last stop plus the zombies it has not reaped.
+#[derive(Default)]
+struct SigtrapChildExits {
+    children: BTreeMap<i32, KnownSigtrapChild>,
+    deaths: BTreeMap<i32, ChildDeath>,
+    spent: BTreeMap<i32, i32>,
+    /// Whether this run has already said out loud that a filter on
+    /// the tracer, or a failed queue read, left deaths unexpired.
+    /// Once each: a persistent cause would otherwise warn at every
+    /// stop, and silence would let a reader take the exact fields
+    /// alone for the whole rule.
+    queue_filtered_warned: bool,
+    queue_error_warned: bool,
+    queue_account_map_warned: bool,
+    /// This run's forced-order hold, where a test armed one
+    /// (`ChildDeathRecordHold`).
+    #[cfg(test)]
+    record_hold: Option<Arc<ChildDeathRecordHold>>,
+}
+
+/// Why a stop could not read the kernel's queue, so the diagnostic
+/// for each cause is said once and not at every stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueUnread {
+    TracerFiltered,
+    ReadFailed,
+    /// The queue holds a child notice whose account id cannot be
+    /// translated: the receiver's `uid_map` cannot be read, or it
+    /// doesn't cover the id.
+    AccountMapUnusable,
+}
+
+/// What the kernel's queue holds for a thread group, as much of it as
+/// a reconciliation may act on. `Untranslatable` is not `None`: a
+/// child notice is queued there, the backend just can't tell whose
+/// account id it carries, so treating it as an empty queue would
+/// expire the very death that notice belongs to.
+enum QueuedNotice {
+    None,
+    Notice(ChildNotice),
+    Untranslatable,
+}
+
+/// What one terminals read reports (`terminal_children`): the deaths
+/// expiry and notice matching can act on, and the pids pruning keeps
+/// children by. The two aren't the same question, so the read
+/// answers both rather than leaving pruning to read a death list
+/// for a purpose it wasn't built for.
+#[derive(Default)]
+struct TerminalChildren {
+    deaths: Vec<(i32, ChildDeath)>,
+    published: Vec<i32>,
+}
+
+impl SigtrapChildExits {
+    /// A run's empty state, taking the forced-order hold the thread
+    /// that starts the tracer armed, where a test armed one.
+    fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            record_hold: ChildDeathRecordHold::of_this_thread(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether `cause` still needs its diagnostic: true the first
+    /// time this run cannot read the queue for that cause, and
+    /// never again.
+    fn note_queue_unread(&mut self, cause: QueueUnread) -> bool {
+        let warned = match cause {
+            QueueUnread::TracerFiltered => &mut self.queue_filtered_warned,
+            QueueUnread::ReadFailed => &mut self.queue_error_warned,
+            QueueUnread::AccountMapUnusable => &mut self.queue_account_map_warned,
+        };
+        !std::mem::replace(warned, true)
+    }
+    /// Notes `child` as a SIGTRAP leader, keeping whichever of the
+    /// parent and account id this read could not supply.
+    fn note_child(&mut self, child: i32, parent: Option<i32>, uid: Option<u32>) {
+        let known = self.children.entry(child).or_default();
+        if parent.is_some() {
+            known.parent = parent;
+        }
+        if uid.is_some() {
+            known.uid = uid;
+        }
+    }
+
+    /// Records `child`'s death, unless its notice is already known to
+    /// be gone. A stop of the parent can reconcile the child's
+    /// published terminal status before the child's own task writes
+    /// this record, and the late record must not resurrect it.
+    fn record(&mut self, child: i32, death: ChildDeath) {
+        if !self.spent.contains_key(&child) {
+            self.deaths.insert(child, death);
+        }
+    }
+
+    /// Forgets every trace of `pid` before a new task takes it, as a
+    /// child and as a parent. Cleanup by the reused key alone left
+    /// records naming the pid as parent, which the new process could
+    /// then spend.
+    fn forget_pid(&mut self, pid: i32) {
+        self.deaths
+            .retain(|child, death| *child != pid && death.parent != pid);
+        self.spent
+            .retain(|child, parent| *child != pid && *parent != pid);
+        self.children.remove(&pid);
+        for known in self.children.values_mut() {
+            if known.parent == Some(pid) {
+                known.parent = None;
+            }
+        }
+    }
+
+    /// Forgets `child` as a SIGTRAP child, where its exit stop shows
+    /// Linux changed its exit signal. Reparenting does that: the
+    /// adopter gets SIGCHLD, so no SIGTRAP record may corroborate a
+    /// copy of the death.
+    fn forget_child(&mut self, child: i32) {
+        self.children.remove(&child);
+        self.deaths.remove(&child);
+    }
+
+    /// Drops the notices `pid` can no longer take, now that it has
+    /// died, and unparents its living children until their exit stops
+    /// name their adopters.
+    fn parent_died(&mut self, pid: i32) {
+        let dead: Vec<i32> = self
+            .deaths
+            .iter()
+            .filter(|(_, death)| death.parent == pid)
+            .map(|(child, _)| *child)
+            .collect();
+        for child in dead {
+            self.children.remove(&child);
+        }
+        self.deaths.retain(|_, death| death.parent != pid);
+        // Its spent entries go too, known-child entries included: no
+        // stop of this parent will ever prune them, and a spent child
+        // has no exit stop left to name an adopter, so keeping them
+        // would grow the maps with every process that ever lost a
+        // SIGTRAP child.
+        let spent: Vec<i32> = self
+            .spent
+            .iter()
+            .filter(|(_, parent)| **parent == pid)
+            .map(|(child, _)| *child)
+            .collect();
+        for child in spent {
+            self.children.remove(&child);
+            self.spent.remove(&child);
+        }
+        for known in self.children.values_mut() {
+            if known.parent == Some(pid) {
+                known.parent = None;
+            }
+        }
+    }
+
+    /// Expires `receiver`'s deaths, recorded and `terminals` alike,
+    /// that the kernel's queue no longer accounts for. Linux queues a
+    /// death notice for the thread group, which holds one SIGTRAP, so
+    /// at a stop the only deaths still corroborating anything are the
+    /// one whose exact notice is `queued` there and, at a SIGTRAP
+    /// stop, the child the stop's own notice names (`keep`), since
+    /// that signal has already left the queue. Every other death was
+    /// coalesced behind another SIGTRAP, taken by `sigtimedwait` or a
+    /// signalfd, flushed by an ignored disposition, or sent as
+    /// SIGCHLD instead, and an exact copy queued later is a forgery.
+    fn reconcile(
+        &mut self,
+        receiver: i32,
+        queued: Option<ChildNotice>,
+        keep: Option<i32>,
+        terminals: &[(i32, ChildDeath)],
+    ) {
+        let mut candidates: BTreeMap<i32, Vec<ChildDeath>> = BTreeMap::new();
+        for (child, death) in &self.deaths {
+            if death.parent == receiver {
+                candidates.entry(*child).or_default().push(*death);
+            }
+        }
+        for (child, death) in terminals {
+            candidates.entry(*child).or_default().push(*death);
+        }
+        for (child, deaths) in candidates {
+            let pending = keep == Some(child)
+                || queued.is_some_and(|notice| {
+                    deaths
+                        .iter()
+                        .any(|death| notice.matches(child, death, receiver))
+                });
+            if !pending {
+                self.deaths.remove(&child);
+                self.spent.insert(child, receiver);
+            }
+        }
+    }
+
+    /// Drops `receiver`'s spent children that `remains` no longer
+    /// reports, a zombie or a published terminal status being all
+    /// that could still corroborate a copy of their notice.
+    fn prune_spent(&mut self, receiver: i32, remains: impl Fn(i32) -> bool) {
+        self.spent
+            .retain(|child, parent| *parent != receiver || remains(*child));
+    }
+
+    /// Drops `receiver`'s known children that `remains` no longer
+    /// reports. A living child, a zombie, a published terminal status
+    /// and a death still to be accounted for all remain; a child
+    /// reaped with its notice taken does not.
+    fn prune_children(&mut self, receiver: i32, remains: impl Fn(i32) -> bool) {
+        self.children
+            .retain(|child, known| known.parent != Some(receiver) || remains(*child));
+    }
+
+    /// Every child `receiver` can still lose entries for: the known
+    /// children that name it as parent and the spent children whose
+    /// notice was its. Pruning and the terminals read share this
+    /// list, so the read can't cover fewer children than the prune
+    /// it feeds.
+    fn children_of(&self, receiver: i32) -> Vec<i32> {
+        let mut candidates: Vec<i32> = self
+            .children
+            .iter()
+            .filter(|(_, known)| known.parent == Some(receiver))
+            .map(|(child, _)| *child)
+            .chain(
+                self.spent
+                    .iter()
+                    .filter(|(_, parent)| **parent == receiver)
+                    .map(|(child, _)| *child),
+            )
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+    }
+
+    /// Prunes `receiver`'s spent and known children against what
+    /// still remains of them: a death still to be accounted for, a
+    /// published terminal status, or a process `present` still
+    /// finds, a living child or an unreaped zombie. The caller at a
+    /// stop is `reconcile_child_exits`, which reads `present` from
+    /// procfs; the rule lives here so a test can drive it directly.
+    ///
+    /// Presence is read first and the terminals only afterwards, and
+    /// that order is the whole soundness of dropping anything. A
+    /// terminal snapshot taken before the queue read, checked
+    /// against procfs after it, forgets a child that died, published
+    /// its terminal and was reaped by a sibling in between, and the
+    /// child's late record then has no parent or account id to be
+    /// written under. Read this way round, a child procfs no longer
+    /// shows was reaped before that check, and the notifier
+    /// publishes the terminal before the zombie can be reaped at
+    /// all, so the fresh snapshot has it. The terminal can't have
+    /// been retired meanwhile either: the exits lock is held across
+    /// both reads, and the child's task records its death, or finds
+    /// it spent, before the session forgets its task.
+    ///
+    /// Pruning keeps a child by the published pids that read
+    /// reports, never by its deaths. The deaths still need a known
+    /// child of the receiver with an account id, because expiry and
+    /// notice matching act on exact fields, and nothing makes that
+    /// id present; the published pids cover every candidate here —
+    /// known or spent, an account id or none — that has a terminal
+    /// task. A child is therefore kept exactly while that task
+    /// exists, and a prune after it's retired drops the child once
+    /// procfs and the deaths are gone too, so the absence isn't
+    /// paid for with an entry that never leaves.
+    fn prune(
+        &mut self,
+        receiver: i32,
+        present: impl Fn(i32) -> bool,
+        terminals: impl FnOnce(&Self) -> TerminalChildren,
+    ) {
+        let candidates = self.children_of(receiver);
+        let present: Vec<i32> = candidates
+            .into_iter()
+            .filter(|child| present(*child))
+            .collect();
+        let terminals = terminals(self);
+        // `spent` itself is deliberately not in this list. A spent
+        // child is in that map by definition, so counting membership
+        // as what remains kept every spent child, and its known-child
+        // entry with it, for the whole run.
+        let remains = |state: &SigtrapChildExits, child: i32| {
+            state.deaths.contains_key(&child)
+                || terminals.published.contains(&child)
+                || present.contains(&child)
+        };
+        let spent: Vec<i32> = self
+            .spent
+            .keys()
+            .copied()
+            .filter(|child| remains(self, *child))
+            .collect();
+        self.prune_spent(receiver, |child| spent.contains(&child));
+        let kept: Vec<i32> = self
+            .children
+            .keys()
+            .copied()
+            .filter(|child| remains(self, *child))
+            .collect();
+        self.prune_children(receiver, |child| kept.contains(&child));
+    }
+
+    /// Whether `notice` is the death one of `corroborations` reports
+    /// for `receiver`, field for field. An admitted notice spends the
+    /// death, so a later copy is not delivered on it; a notice that
+    /// matches nothing changes nothing, since the real notice may
+    /// still be queued behind it.
+    fn admit(&mut self, receiver: i32, notice: ChildNotice, corroborations: &[ChildDeath]) -> bool {
+        if self.spent.contains_key(&notice.child)
+            || !corroborations
+                .iter()
+                .any(|death| notice.matches(notice.child, death, receiver))
+        {
+            return false;
+        }
+        self.deaths.remove(&notice.child);
+        self.spent.insert(notice.child, receiver);
+        true
+    }
+}
+
 /// Whether the SIGTRAP `task` stopped to take was sent by a process: by
 /// `kill`, `tgkill`, `raise`, `sigqueue`, or a POSIX timer or `F_SETSIG` file
 /// that names SIGTRAP (`is_sender_coded_sigtrap`). A siginfo that cannot be
@@ -3131,8 +3651,490 @@ fn trap_siginfo_names_stop(info: &libc::siginfo_t, ip: u64, step_report_is_si_us
         || unsafe { info.si_addr() } as u64 == ip
 }
 
+/// `notice` with its account id translated out of `receiver`'s user
+/// namespace, which is the namespace Linux filled `si_uid` in, into
+/// the tracer's, which is the one procfs shows the child in. An id
+/// the map does not cover, or a map that cannot be read, refuses the
+/// notice: left as it was, an untranslated id could equal the
+/// recorded one by number alone and pass as an exact match.
+fn notice_in_tracer_namespace(notice: ChildNotice, receiver: i32) -> Option<ChildNotice> {
+    let map = read_status(format!("/proc/{receiver}/uid_map")).ok()?;
+    translate_notice(notice, &map)
+}
+
+/// `notice` translated through the `uid_map` text `map`, or `None`
+/// where the map does not cover its account id.
+fn translate_notice(notice: ChildNotice, map: &str) -> Option<ChildNotice> {
+    Some(ChildNotice {
+        uid: uid_outside_namespace(notice.uid, map)?,
+        ..notice
+    })
+}
+
+/// Whether a receiver's pid namespace is not the tracer's, from the
+/// two `/proc/<pid>/ns/pid` links. A link that cannot be read counts
+/// as different: the classifier cannot establish that a siginfo pid
+/// and a procfs pid name the same process, so it must not guess.
+fn pid_namespace_differs(receiver: Option<&str>, tracer: Option<&str>) -> bool {
+    receiver.is_none() || tracer.is_none() || receiver != tracer
+}
+
+/// Whether `receiver` lives in a pid namespace other than this
+/// tracer thread's (`pid_namespace_differs`).
+fn in_other_pid_namespace(receiver: i32) -> bool {
+    let link = |path: String| {
+        std::fs::read_link(path)
+            .ok()
+            .map(|target| target.to_string_lossy().into_owned())
+    };
+    pid_namespace_differs(
+        link(format!("/proc/{receiver}/ns/pid")).as_deref(),
+        link("/proc/self/ns/pid".to_owned()).as_deref(),
+    )
+}
+
+/// The child notice `info` may carry at a stop at `ip`, once traps
+/// have had their say by provenance. A trap of Reverie's that claims
+/// the stop (`trap_claims_stop`), and a kernel trap that names the
+/// stop's own address, are refused here before any field is read as
+/// a notice, however exactly those fields match a death that is
+/// still unspent. That order is the whole rule, so it lives in one
+/// place a test can drive with an exact death beside it.
+fn child_notice_candidate(
+    info: &libc::siginfo_t,
+    ip: u64,
+    trap_claims_stop: bool,
+    step_report_is_si_user: bool,
+) -> Option<ChildNotice> {
+    if trap_claims_stop || trap_siginfo_names_stop(info, ip, step_report_is_si_user) {
+        return None;
+    }
+    child_notice(info)
+}
+
+/// The account id outside a user namespace for `uid` inside it, from
+/// its `uid_map` text: each line is the first id inside, the first
+/// outside, and how many ids the line maps.
+fn uid_outside_namespace(uid: u32, map: &str) -> Option<u32> {
+    map.lines().find_map(|line| {
+        let mut fields = line
+            .split_whitespace()
+            .filter_map(|value| value.parse::<u64>().ok());
+        let (inside, outside, count) = (fields.next()?, fields.next()?, fields.next()?);
+        let offset = u64::from(uid).checked_sub(inside)?;
+        (offset < count)
+            .then(|| u32::try_from(outside + offset).ok())
+            .flatten()
+    })
+}
+
+/// The published terminals of `receiver`'s children, or of `child`
+/// alone where one is named. The notifier publishes a child's final
+/// wait status when it consumes that wait, which is what makes the
+/// zombie reapable by the guest at all, so a notice the guest can
+/// take always has that status behind it, however far the child's
+/// own task has got with its record.
+fn terminal_children(
+    state: &SigtrapChildExits,
+    receiver: i32,
+    child: Option<i32>,
+    session: &FatalSession,
+) -> TerminalChildren {
+    let tree = session.tree.lock().unwrap();
+    select_terminal_children(state, receiver, child, |pid| {
+        tree.tasks
+            .iter()
+            .find(|stop| stop.tid.as_raw() == pid)
+            .and_then(|stop| stop.terminal.observed_exit_status().ok().flatten())
+    })
+}
+
+/// `terminal_children`'s selection, behind the observed-status
+/// lookup so a test can drive the real filters rather than a fake
+/// that mimics them. The candidates are pruning's own
+/// (`SigtrapChildExits::children_of`), and every one with a
+/// published terminal is in the published pids, an account id or
+/// none. A death needs more: a known child of this receiver whose
+/// account id some read supplied, since expiry and notice matching
+/// compare that id field for field. A spent child whose known entry
+/// names another parent therefore keeps its entries while its
+/// terminal task exists and still reports no death of this
+/// receiver's.
+fn select_terminal_children(
+    state: &SigtrapChildExits,
+    receiver: i32,
+    child: Option<i32>,
+    observed: impl Fn(i32) -> Option<ExitStatus>,
+) -> TerminalChildren {
+    let mut terminals = TerminalChildren::default();
+    for pid in state.children_of(receiver) {
+        if child.is_some_and(|child| child != pid) {
+            continue;
+        }
+        let Some(observed) = observed(pid) else {
+            continue;
+        };
+        terminals.published.push(pid);
+        if let Some(known) = state.children.get(&pid)
+            && known.parent == Some(receiver)
+            && let Some(uid) = known.uid
+        {
+            terminals
+                .deaths
+                .push((pid, ChildDeath::from_status(receiver, uid, observed)));
+        }
+    }
+    terminals
+}
+
+/// Reconciles `receiver`'s death records against the SIGTRAP Linux
+/// still holds for its thread group, at a stop of `task`
+/// (`SigtrapChildExits::reconcile`). The state lock is held across
+/// the queue read: a child that dies meanwhile has its notice queued
+/// before its record can be written, so the read either sees the
+/// notice or the record lands after the reconciliation, and neither
+/// order expires a genuine notice. A queue that cannot be read
+/// expires nothing. `keep` names the child a SIGTRAP stop's own
+/// notice carries, that signal having left the queue already.
+fn reconcile_child_exits(
+    task: &Stopped,
+    receiver: Pid,
+    exits: &StdMutex<SigtrapChildExits>,
+    session: &FatalSession,
+    keep: Option<i32>,
+    tracer_filtered: impl FnOnce() -> bool,
+) {
+    let receiver = receiver.as_raw();
+    let mut state = exits.lock().unwrap();
+    reconcile_child_exits_with(
+        &mut state,
+        receiver,
+        keep,
+        &mut ChildExitReads {
+            terminals: &mut |state| terminal_children(state, receiver, None, session),
+            present: &|child| std::path::Path::new(&format!("/proc/{child}")).exists(),
+            warn: &mut warn_queue_unread(receiver),
+        },
+        tracer_filtered,
+        || {
+            queued_sigtrap(task, true)
+                .map(|queued| {
+                    let Some(bytes) = queued else {
+                        return QueuedNotice::None;
+                    };
+                    // SAFETY: `siginfo_t` is plain old data of this size.
+                    let info = unsafe {
+                        std::mem::transmute_copy::<SiginfoBytes, libc::siginfo_t>(&bytes)
+                    };
+                    match child_notice(&info) {
+                        None => QueuedNotice::None,
+                        Some(notice) => match notice_in_tracer_namespace(notice, receiver) {
+                            Some(notice) => QueuedNotice::Notice(notice),
+                            None => QueuedNotice::Untranslatable,
+                        },
+                    }
+                })
+                .map_err(|error| format!("{error:?}"))
+        },
+    );
+}
+
+/// The stop caller's diagnostics for a queue it couldn't use, one
+/// warning per cause (`SigtrapChildExits::note_queue_unread`).
+fn warn_queue_unread(receiver: i32) -> impl FnMut(QueueUnread, Option<&str>) {
+    move |cause, error| match cause {
+        QueueUnread::TracerFiltered => tracing::warn!(
+            "[scheduler/tool] a seccomp filter may restrict this tracer thread, so child SIGTRAP death records are not expired against the kernel queue in this run; the exact fields are what remains, and an exact copy of a coalesced or discarded death can still be admitted"
+        ),
+        QueueUnread::ReadFailed => tracing::warn!(
+            "[scheduler/tool] (pid = {receiver}) the kernel's SIGTRAP queue could not be read ({}), so no child death record expired at this stop; a persistent failure leaves the exact fields as the only rule",
+            error.unwrap_or_default()
+        ),
+        QueueUnread::AccountMapUnusable => tracing::warn!(
+            "[scheduler/tool] (pid = {receiver}) the kernel's SIGTRAP queue holds a child notice whose account id cannot be translated out of the receiver's user namespace, so no child death record expired at this stop; the notice itself is refused when it is taken"
+        ),
+    }
+}
+
+/// The reads and diagnostic a reconciliation runs behind
+/// (`reconcile_child_exits_with`).
+struct ChildExitReads<'a> {
+    terminals: &'a mut dyn FnMut(&SigtrapChildExits) -> TerminalChildren,
+    present: &'a dyn Fn(i32) -> bool,
+    warn: &'a mut dyn FnMut(QueueUnread, Option<&str>),
+}
+
+/// `reconcile_child_exits` behind its reads, so a test can force the
+/// order a stop can meet: a child dying, publishing its terminal
+/// status and being reaped by a sibling while the reconciliation is
+/// between its reads. The caller holds the state lock throughout, so
+/// the child's own record lands only after this returns, and its
+/// terminal status can't be retired meanwhile, since the child's
+/// task records its death before the session forgets its task.
+fn reconcile_child_exits_with(
+    state: &mut SigtrapChildExits,
+    receiver: i32,
+    keep: Option<i32>,
+    reads: &mut ChildExitReads<'_>,
+    tracer_filtered: impl FnOnce() -> bool,
+    read_queue: impl FnOnce() -> Result<QueuedNotice, String>,
+) {
+    if !state.deaths.values().any(|death| death.parent == receiver)
+        && !state
+            .children
+            .values()
+            .any(|known| known.parent == Some(receiver))
+        && !state.spent.values().any(|parent| *parent == receiver)
+    {
+        return;
+    }
+    // This snapshot decides whether the queue is worth reading and
+    // which terminals it can expire, so only its deaths count here:
+    // a published terminal with no account id behind it has no death
+    // the queue could expire. A child that dies after the snapshot
+    // isn't among those candidates, so the queue read can't spend
+    // it, and pruning re-reads the terminals after procfs rather
+    // than trusting this list (`SigtrapChildExits::prune`).
+    let snapshot = (reads.terminals)(state);
+    if !state.deaths.values().any(|death| death.parent == receiver) && snapshot.deaths.is_empty() {
+        state.prune(receiver, reads.present, |state| (reads.terminals)(state));
+        return;
+    }
+    // The queue read is a ptrace request main does not make at these
+    // stops, and a filter on the tracer thread may refuse it or kill
+    // the tracer at it. Under one, nothing expires here and the
+    // classifier's exact fields are what remains.
+    if tracer_filtered() {
+        if state.note_queue_unread(QueueUnread::TracerFiltered) {
+            (reads.warn)(QueueUnread::TracerFiltered, None);
+        }
+        state.prune(receiver, reads.present, |state| (reads.terminals)(state));
+        return;
+    }
+    let queued = match read_queue() {
+        Ok(QueuedNotice::Notice(notice)) => Some(notice),
+        Ok(QueuedNotice::None) => None,
+        // A notice is queued there; the backend just can't translate
+        // its account id. Expiring against it as an empty queue
+        // would spend the death that notice belongs to, so nothing
+        // expires at this stop and the classifier refuses the notice
+        // itself when the guest takes it.
+        Ok(QueuedNotice::Untranslatable) => {
+            if state.note_queue_unread(QueueUnread::AccountMapUnusable) {
+                (reads.warn)(QueueUnread::AccountMapUnusable, None);
+            }
+            state.prune(receiver, reads.present, |state| (reads.terminals)(state));
+            return;
+        }
+        Err(error) => {
+            if state.note_queue_unread(QueueUnread::ReadFailed) {
+                (reads.warn)(QueueUnread::ReadFailed, Some(&error));
+            }
+            state.prune(receiver, reads.present, |state| (reads.terminals)(state));
+            return;
+        }
+    };
+    state.reconcile(receiver, queued, keep, &snapshot.deaths);
+    state.prune(receiver, reads.present, |state| (reads.terminals)(state));
+}
+
+/// The child the SIGTRAP `task` stopped to take may be a notice for,
+/// which a reconciliation at that stop must not expire. A trap names
+/// its own stop, so one whose siginfo does that names no child.
+fn stopped_child_candidate(task: &Stopped) -> Option<i32> {
+    let info = task.getsiginfo().ok()?;
+    let notice = child_notice(&info)?;
+    match task.getregs() {
+        Ok(regs) if trap_siginfo_names_stop(&info, regs.ip(), !cfg!(target_arch = "x86_64")) => {
+            None
+        }
+        _ => Some(notice.child),
+    }
+}
+
+/// Whether the SIGTRAP `task` stopped to take is Linux's notice that
+/// a child of `receiver` died, where that child was cloned with
+/// SIGTRAP as its exit signal.
+///
+/// `si_code` alone cannot tell this from a trap. The kernel reuses
+/// the numbers (`CLD_EXITED`/`CLD_KILLED`/`CLD_DUMPED` are 1 to 3, as
+/// are `TRAP_BRKPT`/`TRAP_TRACE`/`TRAP_BRANCH`), and the child fields
+/// of the siginfo union sit where a fault's `si_addr` does.
+/// `do_notify_parent` (kernel/signal.c at v7.1.3) sends the child's
+/// exit signal with those child fields filled in, while stopped and
+/// continued notices always go out as SIGCHLD, so only codes 1 to 3
+/// can be a death carried by SIGTRAP.
+///
+/// A trap is told apart first, by provenance rather than by fields:
+/// `trap_claims_stop` says a validated injected trap or a breakpoint
+/// of Reverie's owns this stop, and a kernel trap with one of these
+/// codes names the stop's own address in `si_addr`, which a death
+/// notice does only where a guest arranged to take it at the address
+/// its child's pid and account id spell. That collision stays a
+/// trap, as it was before child notices were recognized at all.
+///
+/// What remains needs a death that matches it field for field, the
+/// parent, code, status and account id alike: the zombie's own
+/// `exit_code`, the terminal status the notifier published, or the
+/// record the child's task wrote, whichever still exists. The
+/// zombie covers a child the backend never traced, and the other two
+/// a parent that reaped the zombie first. A reparented child is not
+/// among them: Linux resets its exit signal to SIGCHLD, which the
+/// child's exit stop reads back, so its adopter's notice never
+/// reaches here at all.
+/// A notice that matches nothing, and one whose death a stop has
+/// already reconciled away (`reconcile_child_exits`), keeps the
+/// fail-closed refusal for a self-queued trap code. A receiver in a
+/// pid namespace of its own is refused by that name instead: its
+/// siginfo pid is in the guest's namespace and procfs shows the
+/// tracer's, so no route here can corroborate the notice, and a
+/// real program hits that without forging anything.
+enum ChildExitSigtrap {
+    /// Linux's notice, corroborated field for field.
+    Notice,
+    /// No death corroborates it, or a trap claimed the stop.
+    NotNotice,
+    /// A child-death code in a pid namespace of the guest's own,
+    /// where a siginfo pid and a procfs pid do not name the same
+    /// process. Refused by that name, rather than falling through
+    /// to the refusal for a SIGTRAP no trap explains: a real
+    /// program in its own pid namespace hits this without forging
+    /// anything, and it deserves to be told what happened.
+    PidNamespace { child: i32, code: i32 },
+}
+
+fn is_child_exit_sigtrap(
+    task: &Stopped,
+    receiver: Pid,
+    ip: u64,
+    trap_claims_stop: bool,
+    exits: &StdMutex<SigtrapChildExits>,
+    session: &FatalSession,
+) -> ChildExitSigtrap {
+    let Ok(info) = task.getsiginfo() else {
+        return ChildExitSigtrap::NotNotice;
+    };
+    let Some(notice) =
+        child_notice_candidate(&info, ip, trap_claims_stop, !cfg!(target_arch = "x86_64"))
+    else {
+        return ChildExitSigtrap::NotNotice;
+    };
+    if in_other_pid_namespace(receiver.as_raw()) {
+        return ChildExitSigtrap::PidNamespace {
+            child: notice.child,
+            code: notice.code,
+        };
+    }
+    let Some(notice) = notice_in_tracer_namespace(notice, receiver.as_raw()) else {
+        return ChildExitSigtrap::NotNotice;
+    };
+    if notice.child == receiver.as_raw() {
+        return ChildExitSigtrap::NotNotice;
+    }
+    let mut state = exits.lock().unwrap();
+    let mut corroborations: Vec<ChildDeath> = state
+        .deaths
+        .get(&notice.child)
+        .copied()
+        .into_iter()
+        .collect();
+    corroborations.extend(
+        terminal_children(&state, receiver.as_raw(), Some(notice.child), session)
+            .deaths
+            .into_iter()
+            .map(|(_, death)| death),
+    );
+    if let Some(zombie) = child_exit_zombie(
+        notice.child,
+        receiver.as_raw(),
+        &read_status(format!("/proc/{}/status", notice.child)).unwrap_or_default(),
+        &read_status(format!("/proc/{}/stat", notice.child)).unwrap_or_default(),
+    ) {
+        corroborations.push(zombie);
+    }
+    #[cfg(test)]
+    if let Some(hold) = &state.record_hold {
+        hold.classified.store(true, Ordering::SeqCst);
+    }
+    if state.admit(receiver.as_raw(), notice, &corroborations) {
+        ChildExitSigtrap::Notice
+    } else {
+        ChildExitSigtrap::NotNotice
+    }
+}
+
+/// The signal Linux notifies `pid`'s parent with when it dies, from
+/// `/proc/<pid>/stat`, or `None` where procfs doesn't show it.
+fn proc_exit_signal(pid: i32) -> Option<i32> {
+    let stat = read_status(format!("/proc/{pid}/stat")).ok()?;
+    stat_exit_signal(&stat)
+}
+
+/// One numbered field of `/proc/<pid>/stat`, counted from the state
+/// after the parenthesised name, which may itself hold spaces and
+/// parens.
+fn stat_field(stat: &str, index: usize) -> Option<&str> {
+    stat.rsplit_once(") ")
+        .and_then(|(_, fields)| fields.split_whitespace().nth(index))
+}
+
+/// `stat`'s exit_signal, its 38th field, which is the 36th after the
+/// parenthesised name.
+fn stat_exit_signal(stat: &str) -> Option<i32> {
+    stat_field(stat, 35).and_then(|value| value.parse::<i32>().ok())
+}
+
+/// One `name` field of a `/proc/<pid>/status` text.
+fn status_text_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(name))
+        .map(str::trim)
+}
+
+/// The kernel parent and real account id procfs shows for `pid`,
+/// each `None` where procfs doesn't show it.
+fn proc_parent_and_uid(pid: i32) -> (Option<i32>, Option<u32>) {
+    let status = read_status(format!("/proc/{pid}/status")).unwrap_or_default();
+    (
+        status_text_field(&status, "PPid:").and_then(|value| value.parse::<i32>().ok()),
+        status_text_field(&status, "Uid:")
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u32>().ok()),
+    )
+}
+
+/// The death `child`'s zombie reports for `receiver`, from its
+/// `status` and `stat` text, where procfs shows a zombie leader of
+/// `receiver` whose exit signal is SIGTRAP (`is_child_exit_sigtrap`).
+/// `exit_code`, the 52nd field, is the raw wait status, so the
+/// zombie binds the code and status itself rather than leaving them
+/// to plausibility.
+fn child_exit_zombie(child: i32, receiver: i32, status: &str, stat: &str) -> Option<ChildDeath> {
+    let pid_field =
+        |name: &str| status_text_field(status, name).and_then(|value| value.parse::<i32>().ok());
+    if !status_text_field(status, "State:").is_some_and(|state| state.starts_with('Z'))
+        || pid_field("Tgid:") != Some(child)
+        || pid_field("PPid:") != Some(receiver)
+        || stat_exit_signal(stat) != Some(libc::SIGTRAP)
+    {
+        return None;
+    }
+    let uid = status_text_field(status, "Uid:")
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u32>().ok())?;
+    let raw = stat_field(stat, 49).and_then(|value| value.parse::<i32>().ok())?;
+    ChildDeath::from_raw(receiver, uid, raw)
+}
+
 /// SIGTRAP stops that `handle_sigtrap` took as watch hits only.
 pub(crate) static WATCH_TRAPS_CLAIMED: AtomicU64 = AtomicU64::new(0);
+
+/// Stale private step traps by branch, for tests that must prove the
+/// stale arm ran: fall-through at after-syscall, re-step, discard.
+pub(crate) static STALE_STEP_TRAPS_FELL_THROUGH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STALE_STEP_TRAPS_RESTEPPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STALE_STEP_TRAPS_DISCARDED: AtomicU64 = AtomicU64::new(0);
 
 /// Holds the intended run's unclaimed-SIGTRAP classification
 /// (`TracedTask::unattributed_sigtrap`, reached from `handle_sigtrap`)
@@ -3151,6 +4153,55 @@ pub(crate) static SIGTRAP_CLASSIFY_EXIT_HOLD: AtomicBool = AtomicBool::new(false
 pub(crate) static SIGTRAP_CLASSIFY_EXIT_OBSERVED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) static SIGTRAP_CLASSIFY_HOLD_FIRED: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only ordering point: holds a leader's death record, where the
+/// run loop writes it after the final wait, until a SIGTRAP
+/// classification has run. That forces the order a loaded host
+/// produces by chance, with the parent reaping the zombie and taking
+/// the notice before the child's task records anything.
+///
+/// The hold belongs to one run, never to the process. A test arms it
+/// on its own thread, the tracer that thread starts takes it into
+/// that run's `SigtrapChildExits`, and no other run can see it, so
+/// tests running beside each other in one binary can neither hold
+/// each other's children nor release the forced order early. That
+/// is the same arrangement as `SigtrapRepairTestSwitches`.
+#[cfg(test)]
+pub(crate) struct ChildDeathRecordHold {
+    classified: AtomicBool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The hold the tracers this thread starts take, where a test
+    /// armed one.
+    static CHILD_DEATH_RECORD_HOLD: std::cell::RefCell<Option<Arc<ChildDeathRecordHold>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl ChildDeathRecordHold {
+    /// Arms a fresh hold for the tracers the calling thread starts
+    /// from now on, and returns it so the test can release it.
+    pub(crate) fn arm_on_this_thread() -> Arc<Self> {
+        let hold = Arc::new(Self {
+            classified: AtomicBool::new(false),
+        });
+        CHILD_DEATH_RECORD_HOLD.with(|slot| *slot.borrow_mut() = Some(hold.clone()));
+        hold
+    }
+
+    /// Releases this hold and stops later tracers on this thread
+    /// from taking it.
+    pub(crate) fn release(&self) {
+        self.classified.store(true, Ordering::SeqCst);
+        CHILD_DEATH_RECORD_HOLD.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    fn of_this_thread() -> Option<Arc<Self>> {
+        CHILD_DEATH_RECORD_HOLD.with(|slot| slot.borrow().clone())
+    }
+}
 
 /// Precise-timer step stops at which a watch fired too.
 pub(crate) static WATCH_HITS_IN_TIMER_STEPS: AtomicU64 = AtomicU64::new(0);
@@ -3215,6 +4266,59 @@ fn report_watch_hits<G: GlobalTool>(global: &G, hits: &[reverie::WatchHit]) {
     for hit in hits {
         global.on_watchpoint_hit(hit);
     }
+}
+
+/// Whether the registers carry x86_64 TF. Elsewhere false:
+/// arm64 SPSR.SS in tracer registers reflects kernel
+/// `TIF_SINGLESTEP`, including Reverie's own steps, and neither
+/// guest nor Tool can arm a step through pstate. Aarch64
+/// behaviour was not run on this host.
+fn regs_step_armed(regs: &libc::user_regs_struct) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        regs.eflags & 0x100 != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = regs;
+        false
+    }
+}
+
+/// Whether two register images hold the same value in every register.
+fn same_registers(a: &libc::user_regs_struct, b: &libc::user_regs_struct) -> bool {
+    fn bytes(regs: &libc::user_regs_struct) -> &[u8] {
+        // SAFETY: a register image is plain 64-bit words with no
+        // padding, and the slice borrows it.
+        unsafe {
+            core::slice::from_raw_parts(
+                (regs as *const libc::user_regs_struct).cast::<u8>(),
+                core::mem::size_of::<libc::user_regs_struct>(),
+            )
+        }
+    }
+    bytes(a) == bytes(b)
+}
+
+/// Whether `task` stopped with the single-step trap of a pending
+/// Tool step at `rip`; the caller asks only while one is pending.
+/// X86_64 only. An ordinary stepped instruction reports
+/// `TRAP_TRACE` just past it (`get_si_code`); a stepped syscall
+/// reports `TRAP_BRKPT` at the same address
+/// (`user_single_step_report`). Gap: ordinary arm64 steps report
+/// `TRAP_TRACE` at pc and syscall-exit steps use the generic
+/// report; neither is delivered here yet.
+fn is_tool_step_trap(task: &Stopped, rip: u64) -> Result<bool, TraceError> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(false);
+    }
+    let siginfo = task.getsiginfo()?;
+    if siginfo.si_signo != libc::SIGTRAP {
+        return Ok(false);
+    }
+    // SAFETY: these SIGTRAP reports fill the fault-address member.
+    let addr = unsafe { siginfo.si_addr() } as u64;
+    Ok(addr == rip && matches!(siginfo.si_code, libc::TRAP_TRACE | libc::TRAP_BRKPT))
 }
 
 /// Whether the SIGTRAP `task` stopped with is the guest's own `int3`, retired
@@ -4880,6 +5984,13 @@ struct GlobalState<G: GlobalTool> {
     /// not run yet. Any thread that uses the table writes it back at its next
     /// stop that can take it, so that no thread reads the reset action.
     sigtrap_tables: Arc<StdMutex<SigtrapTables>>,
+    /// The SIGTRAP death notices this run may still have to tell from
+    /// traps (`SigtrapChildExits`): the leaders cloned with SIGTRAP as
+    /// their exit signal, the deaths whose notice may still be queued
+    /// for a parent, and the children whose notice is known to be
+    /// gone. One lock, because a stop reconciles the records against
+    /// the kernel's queue and no death may land between the two reads.
+    sigtrap_child_exits: Arc<StdMutex<SigtrapChildExits>>,
     /// Serializes the SIGTRAP repairs, so that a repair reads the owed entry
     /// and the action, and writes it, before another thread's repair of the
     /// same table runs (`TracedTask::apply_sigtrap_repair`).
@@ -5300,6 +6411,7 @@ impl<G: GlobalTool> Clone for GlobalState<G> {
             injected_syscall_trap: self.injected_syscall_trap.clone(),
             fatal_session: self.fatal_session.clone(),
             sigtrap_tables: self.sigtrap_tables.clone(),
+            sigtrap_child_exits: self.sigtrap_child_exits.clone(),
             sigtrap_scratch_lock: self.sigtrap_scratch_lock.clone(),
             seccomp_filter_baseline: self.seccomp_filter_baseline,
             pidfd_self_spelling: self.pidfd_self_spelling,
@@ -5391,6 +6503,14 @@ pub struct TracedTask<L: Tool> {
 
     /// Parent process ID.
     ppid: Option<Pid>,
+
+    /// The signal Linux notifies this process's parent with when it
+    /// dies, read from procfs when the process was made and read again
+    /// at the leader's start and exit stop where that first read came
+    /// back empty (`note_sigtrap_exit_stop`). A thread carries its
+    /// process's value, and only a leader is ever recorded from it,
+    /// since Linux notifies a parent for the leader alone.
+    exit_signal: Option<i32>,
 
     /// State associated with the thread. Unique for each thread.
     thread_state: L::ThreadState,
@@ -5508,6 +6628,11 @@ pub struct TracedTask<L: Tool> {
     /// step's siginfo is discarded instead of being read as a later step's
     /// completion or reported as an unexpected trap.
     stale_private_step_trap: bool,
+    /// Whether a Tool register write moved TF clear-to-armed and that
+    /// step has not reported or been cancelled. Guest-held TF and GDB
+    /// steps never set it. Limit: already-armed guest TF cannot express
+    /// a separate Tool step without an explicit Guest step API.
+    tool_step_pending: std::sync::atomic::AtomicBool,
     /// Whether the OS thread named here, the one that made this traced
     /// thread's ptrace requests when it was read, had no seccomp filter
     /// (`thread_may_be_seccomp_filtered`, shared with
@@ -5942,6 +7067,7 @@ impl<L: Tool> TracedTask<L> {
             injected_syscall_trap: options.injected_syscall_trap.clone(),
             fatal_session,
             sigtrap_tables: Arc::new(StdMutex::new(SigtrapTables::default())),
+            sigtrap_child_exits: Arc::new(StdMutex::new(SigtrapChildExits::new())),
             sigtrap_scratch_lock: Arc::new(Mutex::new(())),
             seccomp_filter_baseline: read_status("/proc/thread-self/status")
                 .ok()
@@ -5991,6 +7117,7 @@ impl<L: Tool> TracedTask<L> {
             tid,
             pid: tid,
             ppid: None,
+            exit_signal: proc_exit_signal(tid.as_raw()),
             thread_state,
             process_state,
             global_state,
@@ -6032,6 +7159,7 @@ impl<L: Tool> TracedTask<L> {
             signal_approval: None,
             signal_delivery_mismatched: false,
             stale_private_step_trap: false,
+            tool_step_pending: std::sync::atomic::AtomicBool::new(false),
             exec_sigtrap_quiet: false,
             injection_installs_caught: false,
             step_choice: None,
@@ -6118,6 +7246,13 @@ impl<L: Tool> TracedTask<L> {
         let (gdb_resume_tx, gdb_resume_rx) = mpsc::channel(1);
         let (gdb_request_tx, gdb_request_rx) = mpsc::channel(1);
         let (exit_suspend_tx, exit_suspend_rx) = mpsc::channel(16);
+        // A thread can take a former leader's pid, which then carries
+        // none of that leader's death records either.
+        self.global_state
+            .sigtrap_child_exits
+            .lock()
+            .unwrap()
+            .forget_pid(child.as_raw());
         self.ntasks.fetch_add(1, Ordering::SeqCst);
         Self {
             reserved_input_task: self
@@ -6131,6 +7266,7 @@ impl<L: Tool> TracedTask<L> {
             tid: child,
             pid: self.pid,
             ppid: self.ppid,
+            exit_signal: self.exit_signal,
             thread_state,
             process_state,
             global_state,
@@ -6168,6 +7304,7 @@ impl<L: Tool> TracedTask<L> {
             signal_approval: None,
             signal_delivery_mismatched: false,
             stale_private_step_trap: false,
+            tool_step_pending: std::sync::atomic::AtomicBool::new(false),
             exec_sigtrap_quiet: false,
             injection_installs_caught: false,
             step_choice: None,
@@ -6274,6 +7411,13 @@ impl<L: Tool> TracedTask<L> {
         let (gdb_resume_tx, gdb_resume_rx) = mpsc::channel(1);
         let (gdb_request_tx, gdb_request_rx) = mpsc::channel(1);
         let (exit_suspend_tx, exit_suspend_rx) = mpsc::channel(16);
+        // A reused pid inherits nothing of an earlier child's death,
+        // as the child or as the parent a record names.
+        self.global_state
+            .sigtrap_child_exits
+            .lock()
+            .unwrap()
+            .forget_pid(child.as_raw());
         self.ntasks.fetch_add(1, Ordering::SeqCst);
         Self {
             reserved_input_task: self
@@ -6287,6 +7431,7 @@ impl<L: Tool> TracedTask<L> {
             tid: child,
             pid: child,
             ppid: Some(self.pid),
+            exit_signal: proc_exit_signal(child.as_raw()),
             thread_state,
             process_state,
             global_state: self.global_state.clone(),
@@ -6330,6 +7475,7 @@ impl<L: Tool> TracedTask<L> {
             signal_approval: None,
             signal_delivery_mismatched: false,
             stale_private_step_trap: false,
+            tool_step_pending: std::sync::atomic::AtomicBool::new(false),
             exec_sigtrap_quiet: false,
             injection_installs_caught: false,
             step_choice: None,
@@ -6457,21 +7603,53 @@ impl<L: Tool> TracedTask<L> {
         Ok(regs)
     }
 
+    fn note_tool_step_write(
+        &self,
+        before: &libc::user_regs_struct,
+        after: &libc::user_regs_struct,
+    ) {
+        match (regs_step_armed(before), regs_step_armed(after)) {
+            (false, true) => self.tool_step_pending.store(true, Ordering::Relaxed),
+            (true, false) => self.tool_step_pending.store(false, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    /// Before a resume, forgets a pending Tool step whose TF is no
+    /// longer armed (the Tool or a signal frame cleared it). With no
+    /// Tool step pending there is nothing to forget, so the resume
+    /// paths read no registers and gain no failure point.
+    fn clear_cancelled_tool_step(&self, task: &Stopped) -> Result<(), TraceError> {
+        if !self.tool_step_pending.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !regs_step_armed(&task.getregs()?) {
+            self.tool_step_pending.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn write_guest_registers(
         &self,
         task: &Stopped,
         regs: &libc::user_regs_struct,
     ) -> Result<(), TraceError> {
-        if let Some(address) = self.injected_syscall_frame {
+        let before = self.read_guest_registers(task)?;
+        let result = if let Some(address) = self.injected_syscall_frame {
             let mut frame = self.read_injected_syscall_frame(task, address)?;
-            let current = self.read_guest_registers(task)?;
-            InjectedSyscallFrame::validate_user_regs_update(&current, regs)?;
+            InjectedSyscallFrame::validate_user_regs_update(&before, regs)?;
             frame.copy_from_user_regs(regs);
             self.write_injected_syscall_frame(task, address, &frame)
         } else {
             task.setregs(regs)
+        };
+        // Frame TF resumes through the stub and traps naturally;
+        // only a direct write can be single-stepped at resume.
+        if result.is_ok() && self.injected_syscall_frame.is_none() {
+            self.note_tool_step_write(&before, regs);
         }
+        result
     }
 
     // Only the x86_64 rewritten-trap path sets `injected_syscall_frame`.
@@ -8492,6 +9670,20 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     async fn handle_sigtrap(&mut self, task: Stopped) -> Result<HandleSignalResult, TraceError> {
+        // Whatever this stop is, the thread group's queue now says
+        // which child death, if any, still has its notice queued
+        // there. Deaths it cannot account for expire here, before any
+        // arm can deliver a copy of one; the child this stop's own
+        // notice may name is kept, since that signal has left the
+        // queue (`reconcile_child_exits`).
+        reconcile_child_exits(
+            &task,
+            self.pid(),
+            &self.global_state.sigtrap_child_exits,
+            &self.fatal_session(),
+            stopped_child_candidate(&task),
+            || self.thread_may_be_seccomp_filtered(),
+        );
         // SIGTRAP's disposition as known before this stop, which a hardware
         // watchpoint hit's repair reads (`restore_sigtrap_after_hit`).
         let remembered = if self.watches.is_armed() {
@@ -8575,15 +9767,41 @@ impl<L: Tool + 'static> TracedTask<L> {
                 (cp::PRIVATE_PAGE_OFFSET + cp::SYSCALL_INSTR_SIZE) as u64,
             )?
         {
-            tracing::debug!(
-                "[scheduler/tool] (pid = {}) discarding the step SIGTRAP of an injected syscall that ended at a held signal",
-                task.pid()
-            );
-            return Ok(HandleSignalResult::SignalSuppressed(
-                self.resume_stopped(task, None)?
-                    .next_state_with_owner(&self.ptracer_waits)
-                    .await?,
-            ));
+            let after_syscall = (cp::PRIVATE_PAGE_OFFSET + cp::SYSCALL_INSTR_SIZE) as u64;
+            if self.tool_step_pending.load(Ordering::Relaxed)
+                && task.getregs()?.ip() == after_syscall
+            {
+                // Untested safeguard: a trap at after-syscall may be
+                // the pending step's own report, so fall through to
+                // delivery rather than discard it. No fixture has
+                // reached this branch.
+                STALE_STEP_TRAPS_FELL_THROUGH.fetch_add(1, Ordering::Relaxed);
+            } else if self.tool_step_pending.load(Ordering::Relaxed) {
+                STALE_STEP_TRAPS_RESTEPPED.fetch_add(1, Ordering::Relaxed);
+                // Untested safeguard: a stale trap before the stepped
+                // instruction is dropped and stepped again. No fixture
+                // has reached this branch.
+                tracing::debug!(
+                    "[scheduler/tool] (pid = {}) discarding a stale injected step SIGTRAP ahead of a Tool step; stepping again",
+                    task.pid()
+                );
+                return Ok(HandleSignalResult::SignalSuppressed(
+                    self.step_stopped_input(task, None, None)?
+                        .next_state_with_owner(&self.ptracer_waits)
+                        .await?,
+                ));
+            } else {
+                STALE_STEP_TRAPS_DISCARDED.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    "[scheduler/tool] (pid = {}) discarding the step SIGTRAP of an injected syscall that ended at a held signal",
+                    task.pid()
+                );
+                return Ok(HandleSignalResult::SignalSuppressed(
+                    self.resume_stopped(task, None)?
+                        .next_state_with_owner(&self.ptracer_waits)
+                        .await?,
+                ));
+            }
         }
         // A hit of one of gdb's own watches is the debugger's stop, as a
         // breakpoint's trap is: the thread stops here for gdb instead of
@@ -8651,6 +9869,51 @@ impl<L: Tool + 'static> TracedTask<L> {
         if is_sigtrap_sent_by_a_process(&task) {
             return self.deliver_guest_sigtrap(task, regs).await;
         }
+        // Linux's notice that a child cloned with SIGTRAP as its exit
+        // signal died, corroborated field for field against a death
+        // that still has its notice to account for
+        // (`is_child_exit_sigtrap`). It is asked before the trap arms
+        // below, because its code (1 to 3) is also a trap code, but a
+        // trap of Reverie's keeps its stop: a validated injected trap
+        // or a breakpoint just before the stop claims it by
+        // provenance, and a kernel trap names the stop's own address.
+        // Before this, a genuine notice fell through to
+        // `unattributed_sigtrap`, which read the child's pid as a
+        // fault address and ended the run.
+        #[cfg(target_arch = "x86_64")]
+        let injected_trap = self
+            .global_state
+            .injected_syscall_trap
+            .as_ref()
+            .is_some_and(|trap| {
+                regs.rax == trap.marker
+                    && self
+                        .read_injected_syscall_frame(&task, regs.rdi as usize)
+                        .is_ok_and(|frame| {
+                            trap.validates_site_provenance(task.pid(), regs.ip(), &frame)
+                        })
+            });
+        #[cfg(not(target_arch = "x86_64"))]
+        let injected_trap = false;
+        let trap_claims_stop = injected_trap
+            || regs
+                .ip()
+                .checked_sub(1)
+                .is_some_and(|site| self.breakpoints().contains_key(&site));
+        match is_child_exit_sigtrap(
+            &task,
+            self.pid(),
+            regs.ip(),
+            trap_claims_stop,
+            &self.global_state.sigtrap_child_exits,
+            &self.fatal_session(),
+        ) {
+            ChildExitSigtrap::Notice => return self.deliver_guest_sigtrap(task, regs).await,
+            ChildExitSigtrap::PidNamespace { child, code } => {
+                return Err(self.fail_child_sigtrap_in_pid_namespace(task.pid(), child, code));
+            }
+            ChildExitSigtrap::NotNotice => {}
+        }
         // TODO-HUMAN-REVIEW(PR-103): Review rewritten-trap provenance validation.
         #[cfg(target_arch = "x86_64")]
         if let Some(trap) = self.global_state.injected_syscall_trap.as_ref()
@@ -8674,6 +9937,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
 
         let rip_minus_one = regs.ip() - 1;
+        let tool_step_pending = self.tool_step_pending.load(Ordering::Relaxed);
 
         Ok(if self.breakpoints().contains_key(&rip_minus_one) {
             *regs.ip_mut() = rip_minus_one;
@@ -8685,6 +9949,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             };
             HandleSignalResult::SignalSuppressed(next_state)
         } else if resumed_by_gdb_step {
+            self.tool_step_pending.store(false, Ordering::Relaxed);
             // A watch gdb set that the stepped instruction touched names
             // the step's stop, as it does for a native gdbserver — only a
             // hit taken at this stop's own instruction pointer may name it
@@ -8710,6 +9975,31 @@ impl<L: Tool + 'static> TracedTask<L> {
             HandleSignalResult::SignalSuppressed(
                 running.next_state_with_owner(&self.ptracer_waits).await?,
             )
+        } else if tool_step_pending && is_tool_step_trap(&task, regs.ip())? {
+            self.tool_step_pending.store(false, Ordering::Relaxed);
+            // A gdb watch hit at this rip names the stop, as in the
+            // gdb-step arm, rather than being dropped for a plain SIGTRAP.
+            if self.attached_by_gdb
+                && let Some((ty, addr, _)) = self.take_pending_gdb_watch_at(regs.ip())
+            {
+                WATCH_TRAPS_CLAIMED.fetch_add(1, Ordering::Relaxed);
+                let wait = self.resume_from_watchpoint(task, ty, addr).await?;
+                return Ok(HandleSignalResult::SignalSuppressed(wait));
+            }
+            // The trap of the Tool's pending step: a Tool register
+            // write moved TF from clear to armed (`note_tool_step_write`),
+            // as a nested backend does to step its guest over a
+            // private-page injection. Linux reports it as a SIGTRAP
+            // signal stop, so the Tool sees it like the guest's own
+            // int3 below: suppressing it ran the guest past the
+            // stepped instruction (a nested stub syscall ran to its
+            // ud2 and SIGILLed). Only a pending Tool step is claimed
+            // here. Any other single-step trap is the guest's own TF
+            // or one of Reverie's internal steps (blocked, requeued,
+            // exec), and falls to the last arm, which resumes the
+            // guest without it, as before Tool steps existed
+            // (`single_step_trap_flag.rs`).
+            self.deliver_guest_sigtrap(task, regs).await?
         } else if is_guest_int3_trap(&task, regs.ip())?
             || (HeldRootStop::take_first_exec_cont(&self.ordinary_held_stop, &task)? && {
                 let info = task.getsiginfo()?;
@@ -9373,6 +10663,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         let native = self.prepare_deferred_native(&task, deferred)?;
         let running = if step {
+            // Only GDB sets this step; it has its own arm.
             self.step_stopped_any_input(task, signal, native)?
         } else {
             self.resume_stopped_any_input(task, signal, native)?
@@ -9570,6 +10861,21 @@ impl<L: Tool + 'static> TracedTask<L> {
             stats.record_signal_stop(&task, sig);
         }
         tracing::debug!("[{}] handle_signal: received signal {}", task.pid(), sig);
+        // A stop for another signal leaves the thread group's SIGTRAP
+        // queue as it was, so it can say which child deaths still have
+        // their notice queued there (`reconcile_child_exits`). A
+        // SIGTRAP stop reconciles in `handle_sigtrap`, where the child
+        // its own notice names has to be kept.
+        if sig.as_nix() != Some(Signal::SIGTRAP) {
+            reconcile_child_exits(
+                &task,
+                self.pid(),
+                &self.global_state.sigtrap_child_exits,
+                &self.fatal_session(),
+                None,
+                || self.thread_may_be_seccomp_filtered(),
+            );
+        }
         let group_stop = sig != Signal::SIGSTOP
             && is_group_stop_unless_filtered(&task, sig, || self.thread_may_be_seccomp_filtered())?;
         if group_stop && !report_group_stop {
@@ -9714,6 +11020,25 @@ impl<L: Tool + 'static> TracedTask<L> {
                 phase: "ptrace exec return boundary",
             },
             error.context("ptrace-exec-return-unobserved").into(),
+        );
+        Errno::EPROTO.into()
+    }
+
+    /// Ends the run by name where the step of an injected clone's parent
+    /// stopped at an event the step did not make (`injected_clone_step_end`),
+    /// instead of dropping that stop.
+    fn refuse_unowned_clone_stop(&self, stop: &'static str) -> TraceError {
+        self.fatal_session().fail_at(
+            BackendFailure {
+                pid: self.pid(),
+                tid: self.tid(),
+                phase: "ptrace injected clone parent step",
+            },
+            anyhow::anyhow!(
+                "the parent's step after an injected clone stopped at {stop}, which the step does not own"
+            )
+            .context("ptrace-injected-clone-unowned-stop")
+            .into(),
         );
         Errno::EPROTO.into()
     }
@@ -10208,7 +11533,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         // syscall: step it (the kernel runs the call and traps at the
         // next instruction) rather than running it to an exit stop
         // and continuing, which would cancel gdb's step.
-        let stepping = self.gdb_step_in_progress();
+        self.clear_cancelled_tool_step(&task)?;
+        let stepping =
+            self.gdb_step_in_progress() || self.tool_step_pending.load(Ordering::Relaxed);
         let wait = if stepping {
             self.step_stopped_input(task, None, Some(&native))
                 .tracee_context(tid, "step unsubscribed internal syscall")?
@@ -10265,6 +11592,20 @@ impl<L: Tool + 'static> TracedTask<L> {
 
     async fn handle_seccomp(&mut self, mut task: Stopped) -> Result<Wait, Error> {
         let tid = self.tid();
+        // Before the syscall runs: the thread group's queue says
+        // which child death, if any, still has its notice queued
+        // there. A notice the guest has already taken, flushed or
+        // coalesced away expires its death here, so the call that
+        // might queue an exact copy of it cannot be corroborated by
+        // it (`reconcile_child_exits`).
+        reconcile_child_exits(
+            &task,
+            self.pid(),
+            &self.global_state.sigtrap_child_exits,
+            &self.fatal_session(),
+            None,
+            || self.thread_may_be_seccomp_filtered(),
+        );
         self.native_user_continuation(&task)
             .tracee_context(tid, "account previous native continuation")?;
         #[cfg(target_arch = "aarch64")]
@@ -10428,7 +11769,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                 // with the call: step it (the kernel runs the return
                 // and traps at the restored instruction), never
                 // continue past it.
-                let stepping = self.gdb_step_in_progress();
+                self.clear_cancelled_tool_step(&task)?;
+                let stepping =
+                    self.gdb_step_in_progress() || self.tool_step_pending.load(Ordering::Relaxed);
                 if self.keeps_segv_state() || self.records_watch_sigtrap() {
                     let wait = if stepping {
                         self.step_stopped_input(task, None, Some(&native))
@@ -11023,6 +12366,17 @@ impl<L: Tool + 'static> TracedTask<L> {
             return Err(Errno::ECANCELED.into());
         }
         let signal = signal.into();
+        // Only a pending Tool step single-steps. Its syscall-exit
+        // report needs TIF_SINGLESTEP, which only
+        // PTRACE_SINGLESTEP sets; a private stub would otherwise
+        // run into ud2. Guest-held TF is a plain continue, as
+        // Linux traps it. A signal resume is also plain: gap, a
+        // Tool step through signal delivery does not stop at
+        // handler entry.
+        self.clear_cancelled_tool_step(&task)?;
+        if signal.is_none() && self.tool_step_pending.load(Ordering::Relaxed) {
+            return self.step_stopped_input(task, signal, input);
+        }
         self.note_segv_resume(&task, signal.map(|signal| signal as i32));
         let guard = self.exit_stop_guard(&task);
         self.native_transition_started(input);
@@ -11118,6 +12472,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 if self.global_state.fatal_session.is_failed() {
                     return Err(Errno::ECANCELED.into());
                 }
+                self.clear_cancelled_tool_step(&task)?;
                 self.note_segv_resume(&task, Some(signal.raw()));
                 let guard = self.exit_stop_guard(&task);
                 self.native_transition_started(input);
@@ -12245,6 +13600,57 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
     }
 
+    /// Notes this leader in the SIGTRAP child-exit state, where SIGTRAP
+    /// is its exit signal. At its start the parent is its creator; at
+    /// its exit stop, and again beside its death record while a zombie
+    /// may still exist, the parent is the one procfs shows. A child
+    /// Linux reparented has SIGCHLD by then and is forgotten instead,
+    /// since its adopter takes no SIGTRAP notice. An
+    /// exit stop can still turn into an exec, so this records no death
+    /// and the next exit stop reads the parent again. An exit signal
+    /// the first read missed is read again here, and one still missing
+    /// at the exit is said out loud, since only a zombie can then
+    /// corroborate the notice.
+    fn note_sigtrap_child(&mut self, at_exit: bool) {
+        if !self.is_main_thread() || self.ppid.is_none() {
+            return;
+        }
+        if at_exit || self.exit_signal.is_none() {
+            // Read again rather than trusting the first read:
+            // reparenting resets a child's exit signal to SIGCHLD, so
+            // an adopter never takes a SIGTRAP notice for it, and a
+            // cached SIGTRAP would record a death no signal carries.
+            if let Some(signal) = proc_exit_signal(self.pid().as_raw()) {
+                self.exit_signal = Some(signal);
+            }
+            if at_exit && self.exit_signal.is_none() {
+                tracing::warn!(
+                    "[scheduler/tool] (pid = {}) procfs never showed an exit signal, so only a zombie can corroborate a SIGTRAP death notice for it",
+                    self.pid()
+                );
+            }
+        }
+        if self.exit_signal != Some(libc::SIGTRAP) {
+            self.global_state
+                .sigtrap_child_exits
+                .lock()
+                .unwrap()
+                .forget_child(self.pid().as_raw());
+            return;
+        }
+        let (kernel_parent, uid) = proc_parent_and_uid(self.pid().as_raw());
+        let parent = if at_exit {
+            kernel_parent
+        } else {
+            self.ppid.map(|parent| parent.as_raw())
+        };
+        self.global_state
+            .sigtrap_child_exits
+            .lock()
+            .unwrap()
+            .note_child(self.pid().as_raw(), parent, uid);
+    }
+
     async fn run_ordinary_owned(
         mut self,
         mut start: OrdinaryStart,
@@ -12300,6 +13706,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         };
         let exec_owners = self.ordinary_exec.clone();
         let newborn = session.register(stop.clone());
+        self.note_sigtrap_child(false);
         let mut exit_event = match newborn {
             Some(newborn) => newborn.into_exit(),
             None => match &start {
@@ -12465,6 +13872,47 @@ impl<L: Tool + 'static> TracedTask<L> {
                         // exit to the guest parent, so report it now
                         // (BackendCapabilities::reports_child_exit_publication),
                         // before the Tool's exit hooks run.
+                        // A leader cloned with SIGTRAP as its exit signal:
+                        // record the notice Linux just published, for the
+                        // kernel parent its exit stop read, since that
+                        // parent may reap the zombie before taking the
+                        // pending SIGTRAP (`is_child_exit_sigtrap`). The
+                        // notices this leader itself can no longer take
+                        // go with it, and its living children wait for
+                        // their own exit stops to name their adopters.
+                        self.note_sigtrap_child(true);
+                        #[cfg(test)]
+                        if self.exit_signal == Some(libc::SIGTRAP) {
+                            // This run's own hold, where a test armed
+                            // one; the lock is dropped before yielding,
+                            // since the classification needs it.
+                            let hold = self
+                                .global_state
+                                .sigtrap_child_exits
+                                .lock()
+                                .unwrap()
+                                .record_hold
+                                .clone();
+                            if let Some(hold) = hold {
+                                while !hold.classified.load(Ordering::SeqCst) {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                        }
+                        {
+                            let mut exits = self.global_state.sigtrap_child_exits.lock().unwrap();
+                            exits.parent_died(self.pid().as_raw());
+                            if self.exit_signal == Some(libc::SIGTRAP)
+                                && let Some(known) =
+                                    exits.children.get(&self.pid().as_raw()).copied()
+                                && let (Some(parent), Some(uid)) = (known.parent, known.uid)
+                            {
+                                exits.record(
+                                    self.pid().as_raw(),
+                                    ChildDeath::from_status(parent, uid, status),
+                                );
+                            }
+                        }
                         self.global_state
                             .gs_ref
                             .on_backend_process_exited(self.pid().as_raw());
@@ -12617,6 +14065,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                     self.unreported_stop_signal = None;
                     self.reported_requeued_signals.clear();
                     self.stale_private_step_trap = false;
+                    self.tool_step_pending.store(false, Ordering::Relaxed);
                     self.pending_syscall = None;
                     self.cancel_handler.store(false, Ordering::Release);
                     stop.frozen.store(false, Ordering::Release);
@@ -12866,6 +14315,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                 }
                 stop.frozen.store(true, Ordering::Release);
                 session.changed.notify_waiters();
+                // Held at the exit stop, where a reparented child still
+                // names the adopter Linux is about to notify.
+                self.note_sigtrap_child(true);
                 crate::tracer::finish_ordinary_exit(stopped, stop, session).await
             }
             failure => {
@@ -12926,6 +14378,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                         Err(error) => session.retry_after(anyhow::Error::new(error).into()).await,
                     }
                 };
+                self.note_sigtrap_child(true);
                 crate::tracer::finish_ordinary_exit(stopped, stop, session).await
             }
         }
@@ -14937,6 +16390,25 @@ impl<L: Tool + 'static> TracedTask<L> {
                 tid: tid.as_raw(),
                 code,
                 addr,
+            })
+            .into(),
+        );
+        Errno::ECANCELED.into()
+    }
+
+    /// Records `ChildSigtrapInPidNamespace` with the session, which
+    /// ends the run, and returns the error that unwinds the handler.
+    fn fail_child_sigtrap_in_pid_namespace(&self, tid: Pid, child: i32, code: i32) -> TraceError {
+        self.fatal_session().fail_at(
+            BackendFailure {
+                pid: self.pid(),
+                tid: self.tid(),
+                phase: "child SIGTRAP death notice in a guest pid namespace",
+            },
+            anyhow::Error::new(crate::ChildSigtrapInPidNamespace {
+                tid: tid.as_raw(),
+                child,
+                code,
             })
             .into(),
         );
@@ -18934,6 +20406,16 @@ impl<L: Tool + 'static> TracedTask<L> {
                         }
                         wait => wait,
                     };
+                    // The step's end is the only stop this arm takes. Any other
+                    // stop is refused by name, never dropped
+                    // (`injected_clone_step_end`).
+                    let end = match &wait {
+                        Wait::Stopped(_, event) => Some(event),
+                        Wait::Exited(..) => None,
+                    };
+                    if let Err(stop) = injected_clone_step_end(end) {
+                        return Err(self.refuse_unowned_clone_stop(stop));
+                    }
                     self.report_vfork_done_in_place(&wait).await?;
                     // That stop, not the event stop, is the one a resume from
                     // a signal callback leaves (`report_held_signal`).
@@ -20499,6 +21981,273 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 }
 
+/// Maps a raw regset failure for the Guest surface: the kernel
+/// errno stands; a tracee that died under the request is `ESRCH`,
+/// the errno a tracer sees for a gone tracee.
+fn regset_guest_error(err: safeptrace::Error) -> reverie::Error {
+    match err {
+        safeptrace::Error::Errno(errno) => errno.into(),
+        safeptrace::Error::Died(_) => reverie::syscalls::Errno::ESRCH.into(),
+    }
+}
+
+/// Whether `raw` (a `sysconf(_SC_PAGESIZE)` result) is a verified native
+/// base-page size this backend's fixed pages can be measured in.
+fn verified_native_page_size_from(raw: i64) -> Option<usize> {
+    let page = usize::try_from(raw).ok()?;
+    (page >= 4096 && page.is_power_of_two()).then_some(page)
+}
+
+/// The verified native base-page size. A fixed backend mapping made
+/// with a smaller logical size still spans this whole page in the
+/// guest, so owned-page arithmetic must never estimate it: an
+/// unverified size (a failed or implausible `sysconf`) yields
+/// `None` and callers that authorize stores by page must refuse.
+/// Substituting a 4 KiB logical size would understate the protected
+/// span on a larger-page host.
+fn native_page_size() -> Option<usize> {
+    // SAFETY: sysconf takes a plain name and writes nothing.
+    verified_native_page_size_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+}
+
+/// The native-page span covering `[base, base + len)`: the EFFECTIVE
+/// destination pages of a store there, start aligned down and end
+/// aligned up to whole native pages. `None` on overflow, which an
+/// authorizing caller refuses rather than wraps.
+fn native_page_span(base: usize, len: usize, native_page: usize) -> Option<(usize, usize)> {
+    let start = base / native_page * native_page;
+    let end = base
+        .checked_add(len)?
+        .div_ceil(native_page)
+        .checked_mul(native_page)?;
+    Some((start, end - start))
+}
+
+/// What the backend can prove about the SIGTRAP repair page in one
+/// address space. Only `Unowned` authorizes treating the fixed
+/// scratch address as ordinary guest memory; `Unknown` (a failed
+/// observation, or a state that proves nothing about the mapping)
+/// clips exactly like `Owned`, because a failed observation is not
+/// evidence that no backend page is there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchOwnership {
+    Owned,
+    Unowned,
+    Unknown,
+}
+
+/// One scratch-ownership observation: what it proved, or that it
+/// could not be made. A failed observation is unknown, never a
+/// proof of absence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchObservation {
+    Owned,
+    NotOwned,
+    Failed,
+}
+
+fn scratch_ownership_from(
+    state: u8,
+    canary: ScratchObservation,
+    mapping: ScratchObservation,
+) -> ScratchOwnership {
+    match state {
+        SCRATCH_SEALED => ScratchOwnership::Owned,
+        // No backend page has been mapped in this image yet: setup
+        // has not run, so there is nothing of the backend's to own.
+        SCRATCH_PENDING => ScratchOwnership::Unowned,
+        SCRATCH_UNSEALED => match (canary, mapping) {
+            (ScratchObservation::Owned, ScratchObservation::Owned) => ScratchOwnership::Owned,
+            // Both observations succeeded and agree the backend page
+            // is gone: only then is absence proven in an unsealed
+            // space, where the guest could also have moved the page.
+            (ScratchObservation::NotOwned, ScratchObservation::NotOwned) => {
+                ScratchOwnership::Unowned
+            }
+            _ => ScratchOwnership::Unknown,
+        },
+        // Repairs off (`SCRATCH_UNAVAILABLE`) and any unknown state
+        // prove nothing about whether a backend page is mapped.
+        _ => ScratchOwnership::Unknown,
+    }
+}
+
+/// The repair page's ownership in `tid`'s address space right now,
+/// for the forced store's authorization. Sealed is owned by the
+/// seal itself. Unsealed consults the canary and the mapping kind;
+/// either observation failing is `Unknown`, not unowned. Pending
+/// setup has mapped nothing in this image. Repairs-off
+/// (`SCRATCH_UNAVAILABLE`) proves nothing about whether the page
+/// is mapped, so it is `Unknown` here even though repairs do not
+/// use the page.
+fn proc_mem_scratch_ownership(state: u8, tid: Pid) -> ScratchOwnership {
+    if state != SCRATCH_UNSEALED {
+        return scratch_ownership_from(
+            state,
+            ScratchObservation::Failed,
+            ScratchObservation::Failed,
+        );
+    }
+    scratch_ownership_from(
+        state,
+        scratch_canary_observation(tid),
+        scratch_mapping_observation(tid),
+    )
+}
+
+/// Whether a forced store must stop before the scratch page: it is
+/// the backend's, or ownership could not be proven either way.
+fn proc_mem_scratch_owned(state: u8, tid: Pid) -> bool {
+    proc_mem_scratch_ownership(state, tid) != ScratchOwnership::Unowned
+}
+
+/// The native guest ABI of this backend's tasks, for effective-address
+/// admission: the same selection the reserved-input layout is
+/// authenticated with (`task::reserved_input`).
+fn native_input_abi() -> reverie::reserved_input::InputAbi {
+    #[cfg(target_arch = "x86_64")]
+    {
+        reverie::reserved_input::InputAbi::X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        reverie::reserved_input::InputAbi::Aarch64
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        compile_error!("effective-address admission needs a native input ABI for this arch")
+    }
+}
+
+/// The prefix of `[address, address + length)` proven not to land on a
+/// page this backend owns in the guest, under every supported
+/// effective user-address spelling. The trampoline is always owned; the
+/// SIGTRAP repair page only while `scratch_owned`, and the reserved input
+/// page only while its authenticated `reserved_input` layout is set. Those
+/// pages are host mappings, not guest memory, so a guest's own
+/// `/proc/<task>/mem` store treats them as unbacked and stops there.
+///
+/// Admission is by effective destination, not raw spelling: each owned
+/// range, expanded to the whole native pages it effectively occupies, is
+/// tested with the reserved-input conservative rule
+/// ([`reverie::reserved_input::ReservedInputLayout::possibly_overlaps`]),
+/// which a tagged or LAM spelling cannot slip past merely because the
+/// raw address misses the page. A candidate whose end overflows is
+/// uncertainty and refuses (`None`), never disjoint. Only the longest
+/// prefix proven disjoint under every spelling is preserved.
+fn proc_mem_prefix_len_before_owned_pages(
+    address: u64,
+    length: usize,
+    native_page: usize,
+    scratch_owned: bool,
+    reserved_input: Option<reverie::reserved_input::ReservedInputLayout>,
+    abi: reverie::reserved_input::InputAbi,
+) -> Option<usize> {
+    // Every owned range is checked as the whole native pages it
+    // effectively occupies, not only its logical extent: a store
+    // landing anywhere in one of those pages lands on this
+    // backend's page.
+    let mut ranges = [(0, 0), (0, 0), (0, 0)];
+    let mut count = 0;
+    ranges[count] = native_page_span(cp::TRAMPOLINE_BASE, cp::TRAMPOLINE_SIZE, native_page)?;
+    count += 1;
+    if scratch_owned {
+        ranges[count] = native_page_span(cp::SCRATCH_BASE, cp::SCRATCH_SIZE, native_page)?;
+        count += 1;
+    }
+    if let Some(layout) = reserved_input {
+        ranges[count] = native_page_span(
+            usize::try_from(layout.base).ok()?,
+            layout.page_bytes,
+            native_page,
+        )?;
+        count += 1;
+    }
+    let mut allowed = length;
+    for &(page_start, page_size) in &ranges[..count] {
+        // The layout is the rule's carrier only: its extent is this
+        // owned range's whole-page span, never a write authority.
+        let range = reverie::reserved_input::ReservedInputLayout {
+            base: page_start as u64,
+            page_bytes: page_size,
+            abi,
+        };
+        if !range.possibly_overlaps(address, allowed).ok()? {
+            continue;
+        }
+        // Possibly-overlap is monotone in length for a fixed start, and
+        // length 0 never overlaps: binary-search the longest prefix
+        // still proven disjoint from this range.
+        let mut safe = 0;
+        let mut unsafe_len = allowed;
+        while safe + 1 < unsafe_len {
+            let mid = safe + (unsafe_len - safe) / 2;
+            if range.possibly_overlaps(address, mid).ok()? {
+                unsafe_len = mid;
+            } else {
+                safe = mid;
+            }
+        }
+        allowed = safe;
+        if allowed == 0 {
+            break;
+        }
+    }
+    Some(allowed)
+}
+
+impl<L: Tool + 'static> TracedTask<L> {
+    /// [`Guest::write_proc_mem_prefix`] with the native page-size lookup
+    /// supplied by the caller, so a test can drive a failed lookup
+    /// through the same nonempty-write guard. An empty store succeeds
+    /// before the lookup is consulted, as the trait contract requires.
+    fn write_proc_mem_prefix_with_page_size(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        native_page: Option<usize>,
+    ) -> Result<usize, Errno> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        // This is the guest's bound mem-file write, not a Tool memory write,
+        // so it does not go through ToolMemory. It nevertheless stops at
+        // the pages this backend owns in this address space right now,
+        // which are not guest memory.
+        let scratch_owned = proc_mem_scratch_owned(
+            self.sigtrap_scratch_state.load(Ordering::SeqCst),
+            self.tid(),
+        );
+        let reserved_input = match (self.input_control(), self.reserved_input_task) {
+            (Some(control), Some(identity)) => control.layout(identity),
+            _ => None,
+        };
+        // No verified native page size, no authorization: owned-page
+        // arithmetic in an assumed size could understate the span a
+        // store must stop before.
+        let Some(native_page) = native_page else {
+            return Err(Errno::EIO);
+        };
+        let Some(allowed) = proc_mem_prefix_len_before_owned_pages(
+            address,
+            bytes.len(),
+            native_page,
+            scratch_owned,
+            reserved_input,
+            native_input_abi(),
+        ) else {
+            return Err(Errno::EIO);
+        };
+        if allowed == 0 {
+            return Err(Errno::EIO);
+        }
+        let address = usize::try_from(address).map_err(|_| Errno::EIO)?;
+        let addr = AddrMut::<u8>::from_raw(address).ok_or(Errno::EIO)?;
+        self.assume_stopped()
+            .write_proc_mem_prefix(addr, &bytes[..allowed])
+    }
+}
+
 #[async_trait]
 impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
     type Memory = crate::tool_memory::ToolMemory;
@@ -20677,6 +22426,10 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
         crate::tool_memory::ToolMemory::new(self.assume_stopped())
     }
 
+    fn write_proc_mem_prefix(&mut self, address: u64, bytes: &[u8]) -> Result<usize, Errno> {
+        self.write_proc_mem_prefix_with_page_size(address, bytes, native_page_size())
+    }
+
     async fn regs(&mut self) -> libc::user_regs_struct {
         let task = self.assume_stopped();
 
@@ -20771,6 +22524,105 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
             self.abort(Err(err)).await;
         }
         Ok(())
+    }
+
+    async fn get_regset(&mut self, nt: u32, buf: &mut [u8]) -> Result<usize, reverie::Error> {
+        let task = self.assume_stopped();
+        if nt == libc::NT_PRSTATUS as u32 && self.injected_syscall_frame.is_some() {
+            // In an injected frame the guest registers live in the
+            // frame, as regs() reads them. Kernel length rules first.
+            if !buf.len().is_multiple_of(8) {
+                return Err(Errno::EINVAL.into());
+            }
+            let regs = self
+                .read_guest_registers(&task)
+                .map_err(regset_guest_error)?;
+            let n = buf
+                .len()
+                .min(core::mem::size_of::<libc::user_regs_struct>());
+            // SAFETY: user_regs_struct is a plain register image and
+            // n does not pass either it or buf.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    &regs as *const libc::user_regs_struct as *const u8,
+                    buf.as_mut_ptr(),
+                    n,
+                );
+            }
+            return Ok(n);
+        }
+        task.getregset_raw(nt, buf).map_err(regset_guest_error)
+    }
+
+    async fn set_regset(&mut self, nt: u32, buf: &[u8]) -> Result<usize, reverie::Error> {
+        let task = self.assume_stopped();
+        // Other regsets do not feed the delivery checks.
+        if nt != libc::NT_PRSTATUS as u32 {
+            return task.setregset_raw(nt, buf).map_err(regset_guest_error);
+        }
+        // NT_PRSTATUS writes the general registers. The ones it
+        // replaces, in the view `regs()` reads.
+        let before = self
+            .read_guest_registers(&task)
+            .map_err(regset_guest_error)?;
+        let result = if self.injected_syscall_frame.is_some() {
+            // The frame view set_regs writes, all-or-nothing: frame
+            // validation refuses a rip change with ENOTSUPP, returned
+            // here instead of aborting. The kernel per-register
+            // partial application is not reproduced in frame mode.
+            if !buf.len().is_multiple_of(8) {
+                return Err(Errno::EINVAL.into());
+            }
+            let mut regs = before;
+            let n = buf
+                .len()
+                .min(core::mem::size_of::<libc::user_regs_struct>());
+            // SAFETY: n does not pass buf or the register image.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr(),
+                    &mut regs as *mut libc::user_regs_struct as *mut u8,
+                    n,
+                );
+            }
+            self.write_guest_registers(&task, &regs).map(|()| n)
+        } else {
+            task.setregset_raw(nt, buf)
+        };
+        // A write that took effect voids an approved delivery exactly
+        // as `set_regs` does, and the held-signal restart note reads
+        // the registers it replaced. A refused write (ENOTSUPP,
+        // EINVAL) left the thread as the approval read it, so it
+        // voids nothing. A failed direct write may still have applied
+        // the registers ahead of the one the kernel refused
+        // (`genregs_set` stops at the first), so a failure counts as
+        // a write unless the registers read back unchanged.
+        let took_effect = result.is_ok()
+            || !self
+                .read_guest_registers(&task)
+                .is_ok_and(|now| same_registers(&before, &now));
+        if took_effect {
+            if let Some(approval) = &mut self.signal_approval {
+                approval.voided = true;
+            }
+            if self.in_held_signal_callback {
+                self.note_guest_restart_block(&before, before.ret());
+            }
+        }
+        // Frame TF resumes through the stub (`write_guest_registers`);
+        // only a direct write can arm a Tool step. A failed direct write
+        // that took effect may have armed TF ahead of the register the
+        // kernel refused (eflags precedes ss), so it is noted as a landed
+        // write is; if its registers cannot be read back, its own error
+        // is the one returned.
+        if took_effect && self.injected_syscall_frame.is_none() {
+            match task.getregs() {
+                Ok(after) => self.note_tool_step_write(&before, &after),
+                Err(err) if result.is_ok() => return Err(regset_guest_error(err)),
+                Err(_) => {}
+            }
+        }
+        result.map_err(regset_guest_error)
     }
 
     async fn stack(&mut self) -> Self::Stack {
@@ -21205,8 +23057,23 @@ fn breakpoint_removed(current: u64, saved: u64) -> u64 {
 
 #[cfg(test)]
 mod sender_coded_sigtrap_tests {
+    use super::ChildDeath;
+    use super::ChildExitReads;
+    use super::ChildNotice;
+    use super::ExitStatus;
+    use super::QueueUnread;
+    use super::QueuedNotice;
+    use super::SigtrapChildExits;
+    use super::TerminalChildren;
+    use super::child_exit_zombie;
+    use super::child_notice_candidate;
     use super::is_sender_coded_sigtrap;
+    use super::pid_namespace_differs;
+    use super::reconcile_child_exits_with;
+    use super::select_terminal_children;
     use super::sender_coded_sigtrap;
+    use super::translate_notice;
+    use super::uid_outside_namespace;
 
     /// A siginfo for `signo` with `code` and, in its kill member, sender
     /// `pid`.
@@ -21265,6 +23132,750 @@ mod sender_coded_sigtrap_tests {
             cfg!(target_arch = "x86_64"),
             "this host's rule"
         );
+    }
+
+    /// Only a zombie leader of the receiver, with SIGTRAP as its exit
+    /// signal, reports a death, and the death is the zombie's own: its
+    /// raw wait status gives the code and status, for an exited, a
+    /// killed and a dumped child alike, and its status text gives the
+    /// account id. A living child, a zombie of someone else, and an
+    /// ordinary SIGCHLD child report nothing.
+    #[test]
+    fn only_a_sigtrap_zombie_of_the_receiver_reports_its_own_death() {
+        fn stat(exit_signal: i32, exit_code: i32) -> String {
+            // Fields 3 to 37, exit_signal (38), fields 39 to 51, then
+            // exit_code (52). The name holds a space and a paren, as a
+            // guest-chosen name may.
+            let mut fields = vec!["Z".to_owned()];
+            fields.extend((0..34).map(|_| "0".to_owned()));
+            fields.push(exit_signal.to_string());
+            fields.extend((0..13).map(|_| "0".to_owned()));
+            fields.push(exit_code.to_string());
+            format!("4242 (od d) name) {}\n", fields.join(" "))
+        }
+        fn status(state: &str, tgid: i32, ppid: i32) -> String {
+            format!(
+                "Name:\tx\nState:\t{state}\nTgid:\t{tgid}\nPid:\t4242\nPPid:\t{ppid}\n\
+                 Uid:\t1000\t1000\t1000\t1000\n"
+            )
+        }
+        let zombie = status("Z (zombie)", 4242, 100);
+        for (raw, code, notice_status) in [
+            (7 << 8, libc::CLD_EXITED, 7),
+            (libc::SIGKILL, libc::CLD_KILLED, libc::SIGKILL),
+            (libc::SIGABRT | 0x80, libc::CLD_DUMPED, libc::SIGABRT),
+        ] {
+            assert_eq!(
+                child_exit_zombie(4242, 100, &zombie, &stat(libc::SIGTRAP, raw)),
+                Some(ChildDeath {
+                    parent: 100,
+                    code,
+                    status: notice_status,
+                    uid: 1000
+                }),
+                "raw {raw:#x}"
+            );
+        }
+        for (status_text, stat_text) in [
+            (status("S (sleeping)", 4242, 100), stat(libc::SIGTRAP, 9)),
+            (status("Z (zombie)", 4242, 101), stat(libc::SIGTRAP, 9)),
+            (status("Z (zombie)", 4240, 100), stat(libc::SIGTRAP, 9)),
+            (zombie.clone(), stat(libc::SIGCHLD, 9)),
+            (zombie.clone(), stat(libc::SIGTRAP, 0x7f)),
+            (String::new(), stat(libc::SIGTRAP, 9)),
+            (zombie, String::new()),
+        ] {
+            assert_eq!(child_exit_zombie(4242, 100, &status_text, &stat_text), None);
+        }
+    }
+
+    /// The records against the kernel's queue, which is the only thing
+    /// that knows whether a notice is still there to be taken. A
+    /// wrong notice deletes nothing while the real one is queued; a
+    /// death the queue cannot account for expires, terminal status
+    /// and late record alike; and a reused or dead pid leaves nothing
+    /// behind, as a child or as a parent.
+    #[test]
+    fn child_deaths_expire_with_the_signal_they_corroborate() {
+        fn death(parent: i32) -> ChildDeath {
+            ChildDeath {
+                parent,
+                code: libc::CLD_KILLED,
+                status: libc::SIGKILL,
+                uid: 1000,
+            }
+        }
+        fn notice(child: i32) -> ChildNotice {
+            ChildNotice {
+                child,
+                code: libc::CLD_KILLED,
+                status: libc::SIGKILL,
+                uid: 1000,
+            }
+        }
+
+        // A forged-first notice with wrong fields, and one with only
+        // the account id wrong, match nothing and delete nothing.
+        let mut state = SigtrapChildExits::default();
+        state.record(4242, death(100));
+        for wrong in [
+            ChildNotice {
+                code: libc::CLD_EXITED,
+                status: 7,
+                ..notice(4242)
+            },
+            ChildNotice {
+                uid: 1001,
+                ..notice(4242)
+            },
+        ] {
+            assert!(!state.admit(100, wrong, &[death(100)]));
+            assert_eq!(state.deaths.get(&4242), Some(&death(100)));
+            assert!(state.spent.is_empty());
+        }
+        // The real notice still queued keeps its death, and taking it
+        // spends the death against a later copy.
+        state.reconcile(100, Some(notice(4242)), None, &[]);
+        assert_eq!(state.deaths.get(&4242), Some(&death(100)));
+        assert!(state.admit(100, notice(4242), &[death(100)]));
+        assert!(!state.admit(100, notice(4242), &[death(100)]));
+        state.record(4242, death(100));
+        assert!(state.deaths.is_empty(), "a late record resurrects nothing");
+        // Once no zombie or terminal status remains, the spent child
+        // goes too, so the maps stay bounded by what still exists.
+        state.prune_spent(100, |_| false);
+        assert!(state.spent.is_empty());
+
+        // Two deaths behind one queued notice: the queued one stays,
+        // the coalesced one expires. A stop's own notice keeps its
+        // child the same way, that signal having left the queue.
+        let mut state = SigtrapChildExits::default();
+        state.record(4242, death(100));
+        state.record(4243, death(100));
+        state.reconcile(100, Some(notice(4242)), None, &[(4243, death(100))]);
+        assert_eq!(state.deaths.len(), 1);
+        assert!(!state.admit(100, notice(4243), &[death(100)]));
+        state.reconcile(100, None, Some(4242), &[]);
+        assert_eq!(state.deaths.get(&4242), Some(&death(100)));
+        // An empty queue, or one holding something else, accounts for
+        // no death: a discarded notice expires its terminal status
+        // too, before the child's task has written any record.
+        state.reconcile(100, None, None, &[(4244, death(100))]);
+        assert!(state.deaths.is_empty());
+        assert!(!state.admit(100, notice(4244), &[death(100)]));
+        state.record(4244, death(100));
+        assert!(state.deaths.is_empty());
+
+        // A dead parent's notices go with it and its children wait for
+        // their adopters; a reused pid leaves nothing naming it, as a
+        // child or as a parent.
+        let mut state = SigtrapChildExits::default();
+        state.note_child(4242, Some(100), Some(1000));
+        state.note_child(4243, Some(4242), Some(1000));
+        state.record(4242, death(100));
+        state.record(4243, death(4242));
+        state.parent_died(100);
+        assert!(!state.deaths.contains_key(&4242));
+        assert!(!state.children.contains_key(&4242));
+        state.forget_pid(4242);
+        assert!(state.deaths.is_empty());
+        assert!(!state.children.contains_key(&4242));
+        assert_eq!(state.children[&4243].parent, None);
+
+        // The account id Linux filled in is the receiver's namespace's,
+        // and procfs shows the tracer's.
+        assert_eq!(uid_outside_namespace(0, "0 100000 1\n"), Some(100000));
+        assert_eq!(
+            uid_outside_namespace(5, "0 100000 1\n1 200000 10\n"),
+            Some(200004)
+        );
+        assert_eq!(uid_outside_namespace(5, "0 100000 1\n"), None);
+        assert_eq!(uid_outside_namespace(5, ""), None);
+    }
+
+    /// The entry count after many deaths, through the same `prune`
+    /// the stop caller runs. Each child dies, its notice is taken,
+    /// and the child is reaped with its terminal status gone, which
+    /// is what an ordinary program that forks in a loop does; a
+    /// spent entry that counts itself as what remains would keep
+    /// every one of them, and the scan at every later stop would
+    /// grow with the loop. A child something still remains of, a
+    /// terminal status or a process procfs still shows, stays.
+    #[test]
+    fn spent_children_do_not_grow_with_every_death() {
+        fn death(parent: i32) -> ChildDeath {
+            ChildDeath {
+                parent,
+                code: libc::CLD_KILLED,
+                status: libc::SIGKILL,
+                uid: 1000,
+            }
+        }
+        let mut state = SigtrapChildExits::default();
+        for child in 10_000..10_200 {
+            state.note_child(child, Some(100), Some(1000));
+            state.record(child, death(100));
+            assert!(state.admit(
+                100,
+                ChildNotice {
+                    child,
+                    code: libc::CLD_KILLED,
+                    status: libc::SIGKILL,
+                    uid: 1000,
+                },
+                &[death(100)],
+            ));
+            state.prune(100, |_| false, |_| TerminalChildren::default());
+        }
+        assert_eq!(
+            (state.children.len(), state.deaths.len(), state.spent.len()),
+            (0, 0, 0),
+            "200 reaped deaths leave no entries behind"
+        );
+
+        // What remains keeps its child: a terminal status for one,
+        // a process procfs still shows for another, and a living
+        // child with no death at all.
+        let mut state = SigtrapChildExits::default();
+        for child in [4242, 4243, 4244] {
+            state.note_child(child, Some(100), Some(1000));
+        }
+        for child in [4242, 4243] {
+            state.spent.insert(child, 100);
+        }
+        state.prune(
+            100,
+            |child| child != 4242,
+            |_| TerminalChildren {
+                deaths: vec![(4242, death(100))],
+                published: vec![4242],
+            },
+        );
+        assert_eq!(state.spent.len(), 2, "a terminal and a zombie stay spent");
+        assert_eq!(state.children.len(), 3);
+        state.prune(100, |child| child == 4244, |_| TerminalChildren::default());
+        assert_eq!(
+            (state.children.len(), state.spent.len()),
+            (1, 0),
+            "only the living child remains"
+        );
+        assert!(state.children.contains_key(&4244));
+
+        // A dead parent takes its spent entries with it, since no
+        // stop of that parent will ever prune them.
+        state.note_child(4245, Some(100), Some(1000));
+        state.spent.insert(4245, 100);
+        state.parent_died(100);
+        assert!(state.spent.is_empty());
+        assert!(!state.children.contains_key(&4245));
+        assert_eq!(state.children[&4244].parent, None, "the living child waits");
+    }
+
+    /// Provenance on its own, with the death still unspent and the
+    /// fields exact. A guest cannot isolate this: a notice the guest
+    /// still has queued is either delivered before a trap can run,
+    /// or blocked, and a blocked trap resets the disposition, while
+    /// a notice that is gone has already expired at the stop. So the
+    /// rule is driven here, where the siginfo of a code 1 trap at
+    /// the address the child's pid and account id spell is exactly
+    /// the child's notice, and only the stop tells them apart. Both
+    /// architectures' step-report rules run, since a guest trap is
+    /// x86_64's alone in the fixture.
+    #[test]
+    fn a_trap_claims_its_stop_before_an_exact_unspent_death_is_read() {
+        let death = ChildDeath {
+            parent: 100,
+            code: libc::CLD_EXITED,
+            status: 0,
+            uid: 1000,
+        };
+        // The child member: pid, account id and status, which sit
+        // where a trap's fault address does.
+        let mut info = siginfo(libc::SIGTRAP, libc::CLD_EXITED, 4242);
+        // SAFETY: within the 128-byte siginfo, past its fifth int.
+        unsafe {
+            let ints = std::ptr::addr_of_mut!(info) as *mut i32;
+            ints.add(5).write(1000);
+            ints.add(6).write(0);
+        }
+        let crafted = (1000u64 << 32) | 4242;
+        // SAFETY: the fault member reads the same bytes.
+        assert_eq!(unsafe { info.si_addr() } as u64, crafted);
+        for step_report in [false, true] {
+            let mut state = SigtrapChildExits::default();
+            state.record(4242, death);
+            assert_eq!(
+                child_notice_candidate(&info, crafted, false, step_report),
+                None,
+                "a trap naming its own stop, step_report={step_report}"
+            );
+            assert_eq!(
+                child_notice_candidate(&info, 0x40_0000, true, step_report),
+                None,
+                "a trap of Reverie's claiming the stop"
+            );
+            assert_eq!(
+                (state.deaths.len(), state.spent.len()),
+                (1, 0),
+                "the trap spent nothing"
+            );
+            // The same bytes at a stop they do not name are the
+            // notice, and the unspent death admits them.
+            let notice = child_notice_candidate(&info, 0x40_0000, false, step_report)
+                .expect("the notice at another stop");
+            assert_eq!(
+                notice,
+                ChildNotice {
+                    child: 4242,
+                    code: libc::CLD_EXITED,
+                    status: 0,
+                    uid: 1000
+                }
+            );
+            assert!(state.admit(100, notice, &[death]));
+        }
+    }
+
+    /// The world a reconciliation reads, with the order a stop can
+    /// meet forced into it. `after_snapshot` dies, publishes its
+    /// terminal status and is reaped by a sibling just after a
+    /// terminal snapshot is taken, which is the window the exits lock
+    /// can't close: the notifier's publication and procfs aren't
+    /// under it, and the child's own record is, so the record can
+    /// only land after the reconciliation returns.
+    #[derive(Default)]
+    struct FakeWorld {
+        terminals: Vec<(i32, ChildDeath)>,
+        present: Vec<i32>,
+        warnings: Vec<QueueUnread>,
+        after_snapshot: Option<(i32, ChildDeath)>,
+    }
+
+    impl FakeWorld {
+        fn dies_and_is_reaped(&mut self, child: i32, death: ChildDeath) {
+            self.terminals.push((child, death));
+            self.present.retain(|pid| *pid != child);
+        }
+    }
+
+    fn child_death(parent: i32) -> ChildDeath {
+        ChildDeath {
+            parent,
+            code: libc::CLD_KILLED,
+            status: libc::SIGKILL,
+            uid: 1000,
+        }
+    }
+
+    fn drive_reconciliation(
+        state: &mut SigtrapChildExits,
+        world: &std::cell::RefCell<FakeWorld>,
+        tracer_filtered: impl FnOnce() -> bool,
+        read_queue: impl FnOnce() -> Result<QueuedNotice, String>,
+    ) {
+        reconcile_child_exits_with(
+            state,
+            100,
+            None,
+            &mut ChildExitReads {
+                terminals: &mut |_| {
+                    let mut world = world.borrow_mut();
+                    let snapshot = world.terminals.clone();
+                    if let Some((child, death)) = world.after_snapshot.take() {
+                        world.dies_and_is_reaped(child, death);
+                    }
+                    // Every child this fake publishes a terminal for
+                    // has an account id, so its deaths and published
+                    // pids agree; the no-account-id test drives the
+                    // real selection instead.
+                    TerminalChildren {
+                        published: snapshot.iter().map(|(pid, _)| *pid).collect(),
+                        deaths: snapshot,
+                    }
+                },
+                present: &|child| world.borrow().present.contains(&child),
+                warn: &mut |cause, _| world.borrow_mut().warnings.push(cause),
+            },
+            tracer_filtered,
+            read_queue,
+        );
+    }
+
+    /// A child that dies, publishes its terminal and is reaped by a
+    /// sibling between a reconciliation's reads keeps its known
+    /// entry at every prune call site: five calls, five scenarios,
+    /// one for nothing to expire, a filtered tracer, an
+    /// untranslatable queued notice, a failed queue read and a queue
+    /// read that began before the death. The terminal snapshot that
+    /// decides whether the queue is worth reading predates the queue
+    /// read, so pruning against that snapshot and a fresh procfs
+    /// check saw no death, no terminal and no process, dropped the
+    /// child, and left its late record with no parent or account id
+    /// to be written under. The genuine notice then had nothing to
+    /// match.
+    #[test]
+    fn a_child_reaped_between_the_snapshot_and_the_prune_is_kept() {
+        let mut forgotten = Vec::new();
+        for scenario in [
+            "nothing-to-expire",
+            "filtered",
+            "untranslatable",
+            "read-failed",
+            "queue-read",
+        ] {
+            let mut state = SigtrapChildExits::default();
+            state.note_child(4242, Some(100), Some(1000));
+            let world = std::cell::RefCell::new(FakeWorld {
+                present: vec![4242],
+                ..FakeWorld::default()
+            });
+            if scenario == "nothing-to-expire" {
+                world.borrow_mut().after_snapshot = Some((4242, child_death(100)));
+            } else {
+                // Another child's death sends the stop to the filter
+                // check and the queue.
+                state.note_child(4243, Some(100), Some(1000));
+                state.record(4243, child_death(100));
+            }
+            drive_reconciliation(
+                &mut state,
+                &world,
+                || {
+                    if scenario == "filtered" {
+                        world
+                            .borrow_mut()
+                            .dies_and_is_reaped(4242, child_death(100));
+                        true
+                    } else {
+                        false
+                    }
+                },
+                || match scenario {
+                    "untranslatable" => {
+                        // The queue holds a child notice whose account
+                        // id can't be translated, and the sibling reaps
+                        // this child while the read runs.
+                        world
+                            .borrow_mut()
+                            .dies_and_is_reaped(4242, child_death(100));
+                        Ok(QueuedNotice::Untranslatable)
+                    }
+                    "read-failed" => {
+                        world
+                            .borrow_mut()
+                            .dies_and_is_reaped(4242, child_death(100));
+                        Err("forced".to_owned())
+                    }
+                    "queue-read" => {
+                        // The read began before the death, so it shows
+                        // an empty queue; the sibling reaps the child
+                        // while it runs.
+                        world
+                            .borrow_mut()
+                            .dies_and_is_reaped(4242, child_death(100));
+                        Ok(QueuedNotice::None)
+                    }
+                    _ => Ok(QueuedNotice::None),
+                },
+            );
+            let Some(known) = state.children.get(&4242).copied() else {
+                forgotten.push(format!(
+                    "{scenario}: children={:?} deaths={:?} spent={:?}",
+                    state.children.keys().collect::<Vec<_>>(),
+                    state.deaths.keys().collect::<Vec<_>>(),
+                    state.spent.keys().collect::<Vec<_>>()
+                ));
+                continue;
+            };
+            assert_eq!(
+                (known.parent, known.uid),
+                (Some(100), Some(1000)),
+                "{scenario}"
+            );
+            if scenario == "untranslatable" {
+                // That arm expires nothing, so the older death that
+                // sent the stop to the queue is still there and still
+                // unspent, and the run said so once.
+                assert_eq!(
+                    state.deaths.get(&4243),
+                    Some(&child_death(100)),
+                    "{scenario}"
+                );
+                assert!(state.spent.is_empty(), "{scenario}");
+                assert_eq!(
+                    world.borrow().warnings,
+                    [QueueUnread::AccountMapUnusable],
+                    "{scenario}"
+                );
+            }
+            // The late record the child's task writes once the lock
+            // is free therefore lands, and it admits the notice.
+            state.record(4242, child_death(100));
+            assert!(
+                state.admit(
+                    100,
+                    ChildNotice {
+                        child: 4242,
+                        code: libc::CLD_KILLED,
+                        status: libc::SIGKILL,
+                        uid: 1000,
+                    },
+                    &[child_death(100)],
+                ),
+                "{scenario}: the genuine notice"
+            );
+        }
+        assert!(
+            forgotten.is_empty(),
+            "the reaped child was forgotten at {forgotten:?}"
+        );
+    }
+
+    /// A published terminal keeps a child procfs no longer shows,
+    /// whether or not any read ever supplied its account id. Nothing
+    /// makes that id present: `note_child` keeps whichever value a
+    /// procfs read supplied, and a failed read supplies none. A
+    /// spent child can lack one too, since a notice admitted on its
+    /// zombie spends the child on the zombie's fields while the
+    /// known entry still has no id, and `admit` inserts the spent
+    /// entry without a known one, so a traced child whose known
+    /// entry was forgotten can be spent alone. Expiry and notice
+    /// matching still need the id, so the deaths a terminals read
+    /// reports don't change; pruning keeps children by the published
+    /// pids instead, and only while the terminal task exists, so
+    /// nothing accumulates once it's retired. This drives the real
+    /// selection behind its observed-status lookup, because a fake
+    /// terminals closure never reaches the account-id and
+    /// known-child filters.
+    #[test]
+    fn a_published_terminal_keeps_a_child_with_no_account_id() {
+        fn check<T: std::fmt::Debug + PartialEq>(
+            problems: &mut Vec<String>,
+            name: &str,
+            got: T,
+            want: T,
+        ) {
+            if got != want {
+                problems.push(format!("{name}: got {got:?}, want {want:?}"));
+            }
+        }
+        let mut state = SigtrapChildExits::default();
+        state.note_child(4242, Some(100), None);
+        state.note_child(4243, Some(100), None);
+        state.spent.insert(4243, 100);
+        state.spent.insert(4244, 100);
+        state.note_child(4245, Some(100), Some(1000));
+        state.note_child(4246, Some(101), None);
+        state.spent.insert(4247, 101);
+        state.note_child(4248, Some(100), None);
+        // Spent for this receiver, but its known entry names another
+        // parent: a candidate for pruning, never a death of this
+        // receiver's.
+        state.note_child(4249, Some(101), Some(1000));
+        state.spent.insert(4249, 100);
+        // Every child but 4248 has a published terminal, and procfs
+        // shows none of them.
+        let published = |pid: i32| (pid != 4248).then_some(ExitStatus::Exited(7));
+        let death = ChildDeath {
+            parent: 100,
+            code: libc::CLD_EXITED,
+            status: 7,
+            uid: 1000,
+        };
+        let mut problems = Vec::new();
+        let selection = select_terminal_children(&state, 100, None, published);
+        check(
+            &mut problems,
+            "published pids, another receiver's excluded",
+            selection.published,
+            vec![4242, 4243, 4244, 4245, 4249],
+        );
+        check(
+            &mut problems,
+            "deaths still need a known child of the receiver with an account id",
+            selection.deaths,
+            vec![(4245, death)],
+        );
+        // The notice caller's seam, one child named: a no-id child's
+        // terminal corroborates nothing, and the control's death is
+        // the one it always was.
+        let named = select_terminal_children(&state, 100, Some(4242), published);
+        check(
+            &mut problems,
+            "named no-id published",
+            named.published,
+            vec![4242],
+        );
+        check(
+            &mut problems,
+            "named no-id deaths",
+            named.deaths,
+            Vec::new(),
+        );
+        let named = select_terminal_children(&state, 100, Some(4245), published);
+        check(
+            &mut problems,
+            "named control deaths",
+            named.deaths,
+            vec![(4245, death)],
+        );
+
+        state.prune(
+            100,
+            |_| false,
+            |state| select_terminal_children(state, 100, None, published),
+        );
+        check(
+            &mut problems,
+            "children while the terminals exist",
+            state.children.keys().copied().collect::<Vec<_>>(),
+            vec![4242, 4243, 4245, 4246, 4249],
+        );
+        check(
+            &mut problems,
+            "spent while the terminals exist",
+            state.spent.keys().copied().collect::<Vec<_>>(),
+            vec![4243, 4244, 4247, 4249],
+        );
+        check(
+            &mut problems,
+            "the no-id child keeps its parent and gains no id",
+            state
+                .children
+                .get(&4242)
+                .map(|known| (known.parent, known.uid)),
+            Some((Some(100), None)),
+        );
+
+        // The terminal tasks are retired, so no observed status
+        // remains and procfs still shows nothing: a later prune
+        // drops everything of this receiver's, which is the bound.
+        // Another receiver's entries aren't this prune's to drop.
+        state.prune(
+            100,
+            |_| false,
+            |state| select_terminal_children(state, 100, None, |_| None),
+        );
+        check(
+            &mut problems,
+            "children once the terminals are retired",
+            state.children.keys().copied().collect::<Vec<_>>(),
+            vec![4246, 4249],
+        );
+        check(
+            &mut problems,
+            "spent once the terminals are retired",
+            state.spent.keys().copied().collect::<Vec<_>>(),
+            vec![4247],
+        );
+        assert!(
+            problems.is_empty(),
+            "a published terminal didn't keep every child it should: {problems:?}"
+        );
+    }
+
+    /// Each queue-unread warning fires at its own call site in the
+    /// reconciliation, once, and nothing expires under either cause.
+    /// A filtered tracer isn't asked for the queue at all.
+    #[test]
+    fn queue_unread_warnings_fire_once_at_their_call_sites() {
+        for cause in [QueueUnread::TracerFiltered, QueueUnread::ReadFailed] {
+            let mut state = SigtrapChildExits::default();
+            state.note_child(4242, Some(100), Some(1000));
+            state.record(4242, child_death(100));
+            let world = std::cell::RefCell::new(FakeWorld::default());
+            for _ in 0..2 {
+                drive_reconciliation(
+                    &mut state,
+                    &world,
+                    || cause == QueueUnread::TracerFiltered,
+                    || {
+                        assert_ne!(
+                            cause,
+                            QueueUnread::TracerFiltered,
+                            "the queue was read under a filter"
+                        );
+                        Err("forced".to_owned())
+                    },
+                );
+            }
+            assert_eq!(world.borrow().warnings, [cause], "{cause:?}");
+            assert_eq!(
+                state.deaths.get(&4242),
+                Some(&child_death(100)),
+                "{cause:?}"
+            );
+            assert!(state.spent.is_empty(), "{cause:?}");
+        }
+    }
+
+    /// A queued notice whose account id can't be translated expires
+    /// nothing. It isn't an empty queue, so the death it belongs to
+    /// stays, the run says so once, and the classifier still refuses
+    /// the notice itself when the guest takes it.
+    #[test]
+    fn an_untranslatable_queued_notice_expires_no_death() {
+        let mut state = SigtrapChildExits::default();
+        state.note_child(4242, Some(100), Some(1000));
+        state.record(4242, child_death(100));
+        let world = std::cell::RefCell::new(FakeWorld::default());
+        for _ in 0..2 {
+            drive_reconciliation(
+                &mut state,
+                &world,
+                || false,
+                || Ok(QueuedNotice::Untranslatable),
+            );
+        }
+        assert_eq!(state.deaths.get(&4242), Some(&child_death(100)));
+        assert!(state.spent.is_empty());
+        assert!(state.children.contains_key(&4242));
+        assert_eq!(world.borrow().warnings, [QueueUnread::AccountMapUnusable]);
+    }
+
+    /// The refusals and diagnostics around the classifier: an
+    /// account id the user-namespace map does not cover is refused
+    /// rather than left to match by number, a pid namespace that
+    /// cannot be established counts as the guest's own, and a queue
+    /// this run cannot read is said out loud once for each cause.
+    #[test]
+    fn unmapped_ids_and_unknown_namespaces_refuse_and_queue_failures_speak_once() {
+        let notice = ChildNotice {
+            child: 4242,
+            code: libc::CLD_KILLED,
+            status: libc::SIGKILL,
+            uid: 1000,
+        };
+        assert_eq!(
+            translate_notice(notice, "0 0 4294967295\n").map(|n| n.uid),
+            Some(1000),
+            "the initial namespace maps the id to itself"
+        );
+        assert_eq!(
+            translate_notice(ChildNotice { uid: 0, ..notice }, "0 100000 1\n").map(|n| n.uid),
+            Some(100000)
+        );
+        // The recorded id by number, and nothing else: this is the
+        // fallback the review rejected.
+        assert_eq!(translate_notice(notice, "0 100000 1\n"), None);
+        assert_eq!(translate_notice(notice, ""), None);
+
+        assert!(!pid_namespace_differs(
+            Some("pid:[4026531836]"),
+            Some("pid:[4026531836]")
+        ));
+        assert!(pid_namespace_differs(
+            Some("pid:[4026532000]"),
+            Some("pid:[4026531836]")
+        ));
+        assert!(pid_namespace_differs(None, Some("pid:[4026531836]")));
+        assert!(pid_namespace_differs(Some("pid:[4026531836]"), None));
+
+        let mut state = SigtrapChildExits::default();
+        assert!(state.note_queue_unread(QueueUnread::TracerFiltered));
+        assert!(!state.note_queue_unread(QueueUnread::TracerFiltered));
+        assert!(state.note_queue_unread(QueueUnread::ReadFailed));
+        assert!(!state.note_queue_unread(QueueUnread::ReadFailed));
     }
 }
 
@@ -21595,6 +24206,9 @@ mod exec_owner_tests;
 #[cfg(test)]
 #[path = "task_set_blocked_signals_tests.rs"]
 mod set_blocked_signals_tests;
+#[cfg(test)]
+#[path = "task_write_proc_mem_tests.rs"]
+mod write_proc_mem_tests;
 
 #[cfg(test)]
 mod tests {
@@ -21624,6 +24238,89 @@ mod tests {
         assert_eq!(mask_keeping_never_shielded(!0, 0) & unblockable, 0);
     }
 
+    /// Only a verified native page size may authorize page arithmetic:
+    /// a failed or implausible `sysconf` is a refusal, never a 4 KiB
+    /// guess that would understate the protected span on a
+    /// larger-page host.
+    #[test]
+    fn verified_native_page_size_refuses_unverified_values() {
+        use super::verified_native_page_size_from;
+        assert_eq!(verified_native_page_size_from(-1), None);
+        assert_eq!(verified_native_page_size_from(0), None);
+        assert_eq!(verified_native_page_size_from(2048), None);
+        assert_eq!(verified_native_page_size_from(4097), None);
+        assert_eq!(verified_native_page_size_from(4096), Some(4096));
+        assert_eq!(verified_native_page_size_from(16384), Some(16384));
+        assert_eq!(verified_native_page_size_from(65536), Some(65536));
+    }
+
+    /// Owned ranges cover whole native pages: an unaligned backend
+    /// base protects from its page start, and overflow refuses.
+    #[test]
+    fn native_page_span_covers_whole_effective_pages() {
+        use super::native_page_span;
+        assert_eq!(
+            native_page_span(0x1_1000, 0x1000, 0x1_0000),
+            Some((0x1_0000, 0x1_0000))
+        );
+        assert_eq!(
+            native_page_span(0x1_f000, 0x2000, 0x1_0000),
+            Some((0x1_0000, 0x2_0000))
+        );
+        assert_eq!(native_page_span(usize::MAX - 7, 16, 4096), None);
+    }
+
+    /// A failed scratch observation is unknown, never unowned, and
+    /// repairs-off proves nothing about whether the page is mapped:
+    /// both clip like owned. Only two successful not-backend
+    /// observations prove the page unowned in an unsealed space.
+    #[test]
+    fn scratch_ownership_never_reads_unknown_as_unowned() {
+        use super::SCRATCH_PENDING;
+        use super::SCRATCH_SEALED;
+        use super::SCRATCH_UNAVAILABLE;
+        use super::SCRATCH_UNSEALED;
+        use super::ScratchObservation;
+        use super::ScratchOwnership;
+        use super::scratch_ownership_from;
+        let owned = ScratchObservation::Owned;
+        let not_owned = ScratchObservation::NotOwned;
+        let failed = ScratchObservation::Failed;
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_SEALED, failed, failed),
+            ScratchOwnership::Owned
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_PENDING, failed, failed),
+            ScratchOwnership::Unowned
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_UNAVAILABLE, failed, failed),
+            ScratchOwnership::Unknown
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_UNSEALED, owned, owned),
+            ScratchOwnership::Owned
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_UNSEALED, not_owned, not_owned),
+            ScratchOwnership::Unowned
+        );
+        for (canary, mapping) in [
+            (failed, owned),
+            (owned, failed),
+            (not_owned, owned),
+            (owned, not_owned),
+            (failed, failed),
+        ] {
+            assert_eq!(
+                scratch_ownership_from(SCRATCH_UNSEALED, canary, mapping),
+                ScratchOwnership::Unknown,
+                "canary {canary:?}, mapping {mapping:?}"
+            );
+        }
+    }
+
     /// The mask changes only in a syscall callback, outside a frame-mode event
     /// and a signal callback, on a tracer thread no seccomp filter restricts.
     #[test]
@@ -21634,6 +24331,163 @@ mod tests {
         assert!(!may_set_blocked_signals(true, true, false, false));
         assert!(!may_set_blocked_signals(true, false, true, false));
         assert!(!may_set_blocked_signals(true, false, false, true));
+    }
+
+    #[test]
+    fn proc_mem_prefix_stops_at_owned_runtime_private_pages() {
+        use reverie::reserved_input::InputAbi;
+        use reverie::reserved_input::RESERVED_INPUT_BASE;
+        use reverie::reserved_input::ReservedInputLayout;
+
+        use super::proc_mem_prefix_len_before_owned_pages;
+        use crate::cp;
+
+        let trampoline = cp::TRAMPOLINE_BASE as u64;
+        let scratch = cp::SCRATCH_BASE as u64;
+        let input = RESERVED_INPUT_BASE;
+        let reserved = ReservedInputLayout {
+            base: RESERVED_INPUT_BASE,
+            page_bytes: 0x4000,
+            abi: InputAbi::Aarch64,
+        };
+        let prefix = |address, length, native_page, scratch_owned, reserved_input| {
+            proc_mem_prefix_len_before_owned_pages(
+                address,
+                length,
+                native_page,
+                scratch_owned,
+                reserved_input,
+                InputAbi::Aarch64,
+            )
+        };
+
+        // The trampoline is always owned, for its whole native page.
+        for native_page in [0x1000, 0x4000, 0x1_0000] {
+            assert_eq!(prefix(trampoline - 8, 8, native_page, false, None), Some(8));
+            assert_eq!(prefix(trampoline - 3, 8, native_page, false, None), Some(3));
+            assert_eq!(prefix(trampoline, 8, native_page, false, None), Some(0));
+            assert_eq!(
+                prefix(
+                    trampoline + cp::TRAMPOLINE_SIZE as u64,
+                    8,
+                    native_page,
+                    false,
+                    None
+                ),
+                if native_page > cp::TRAMPOLINE_SIZE {
+                    Some(0)
+                } else {
+                    Some(8)
+                }
+            );
+            assert_eq!(
+                prefix(trampoline + native_page as u64, 8, native_page, false, None),
+                Some(8)
+            );
+            // A range spanning the whole trampoline into scratch still stops
+            // at the trampoline's first byte.
+            assert_eq!(
+                prefix(trampoline - 3, native_page + 8, native_page, true, None),
+                Some(3)
+            );
+        }
+
+        // Scratch is clipped only while owned, for its whole native page.
+        assert_eq!(prefix(scratch, 8, 0x1000, false, None), Some(8));
+        assert_eq!(prefix(scratch + 1, 8, 0x1000, false, None), Some(8));
+        assert_eq!(
+            prefix(scratch + cp::SCRATCH_SIZE as u64, 8, 0x4000, true, None),
+            Some(0)
+        );
+        assert_eq!(prefix(scratch + 0x4000, 8, 0x4000, true, None), Some(8));
+
+        // The reserved input page is clipped only while its layout is set,
+        // for the layout's own native-page extent.
+        assert_eq!(prefix(input - 3, 8, 0x4000, false, None), Some(8));
+        assert_eq!(prefix(input, 8, 0x4000, false, None), Some(8));
+        assert_eq!(prefix(input - 3, 8, 0x4000, false, Some(reserved)), Some(3));
+        assert_eq!(prefix(input, 8, 0x4000, false, Some(reserved)), Some(0));
+        assert_eq!(
+            prefix(
+                input + reserved.page_bytes as u64 - 1,
+                8,
+                0x4000,
+                false,
+                Some(reserved)
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            prefix(
+                input + reserved.page_bytes as u64,
+                8,
+                0x4000,
+                false,
+                Some(reserved)
+            ),
+            Some(8)
+        );
+
+        assert_eq!(prefix(trampoline, 0, 0x1000, false, None), Some(0));
+        // Whole effective pages: with a 64 KiB native page, a store in
+        // the same native page below an unaligned reserved base stops
+        // at that page, not at the layout's first byte.
+        let unaligned = ReservedInputLayout {
+            base: RESERVED_INPUT_BASE + 0x1000,
+            page_bytes: 0x4000,
+            abi: InputAbi::Aarch64,
+        };
+        assert_eq!(
+            prefix(input + 0x800, 8, 0x1_0000, false, Some(unaligned)),
+            Some(0)
+        );
+        // An overflowing candidate is uncertainty, never disjoint: it
+        // refuses rather than wrapping past the owned pages.
+        assert_eq!(prefix(u64::MAX - 3, 8, 0x1000, false, None), None);
+
+        // Effective-address admission: a tagged spelling that the
+        // kernel resolves onto an owned page is clipped exactly as
+        // the raw address is, on each ABI, and only the proven-safe
+        // prefix is preserved. Bit 63 is not LAM metadata, so that
+        // spelling stays disjoint.
+        let prefix_x86 = |address, length, native_page, scratch_owned, reserved_input| {
+            proc_mem_prefix_len_before_owned_pages(
+                address,
+                length,
+                native_page,
+                scratch_owned,
+                reserved_input,
+                InputAbi::X86_64,
+            )
+        };
+        assert_eq!(
+            prefix_x86(trampoline | (1 << 57), 8, 0x1000, false, None),
+            Some(0)
+        );
+        assert_eq!(
+            prefix_x86((trampoline - 3) | (1 << 57), 8, 0x1000, false, None),
+            Some(3)
+        );
+        assert_eq!(
+            prefix_x86(trampoline | (1 << 63), 8, 0x1000, false, None),
+            Some(8)
+        );
+        assert_eq!(
+            prefix(scratch | (0xab << 56), 8, 0x1000, true, None),
+            Some(0)
+        );
+        // The remaining spellings: an x86 U48 tag against scratch, a
+        // tagged spelling against the reserved input page, and an
+        // arm64 bit-55-set (kernel-half) address staying disjoint.
+        assert_eq!(
+            prefix_x86(scratch | (1 << 48), 8, 0x1000, true, None),
+            Some(0)
+        );
+        assert_eq!(
+            prefix_x86(input | (1 << 57), 8, 0x4000, false, Some(reserved)),
+            Some(0)
+        );
+        assert_eq!(prefix(scratch | (1 << 55), 8, 0x1000, true, None), Some(8));
     }
 
     /// The seccomp decision's caching, with planted status reads: under the
@@ -23455,5 +26309,45 @@ mod restart_decision_tests {
             !carrier_instance_is_the_tracers(libc::SI_USER, 0, cookie),
             "a kill of the same number"
         );
+    }
+}
+
+/// The stops the step of an injected clone's parent owns
+/// (`injected_clone_step_end`), which read no tracee and so run on every
+/// architecture.
+#[cfg(test)]
+mod injected_clone_step_end_tests {
+    use super::*;
+
+    #[test]
+    fn an_injected_clone_parent_step_refuses_an_event_stop_it_does_not_own_by_name() {
+        let exec = Event::Exec(Pid::from_raw(4321));
+        assert_eq!(injected_clone_step_end(Some(&exec)), Err("an exec stop"));
+        assert_eq!(
+            injected_clone_step_end(Some(&Event::Seccomp)),
+            Err("a seccomp stop")
+        );
+        assert_eq!(
+            injected_clone_step_end(Some(&Event::Stop)),
+            Err("a group or interrupt stop")
+        );
+        assert_eq!(
+            injected_clone_step_end(Some(&Event::Syscall)),
+            Err("a syscall stop")
+        );
+    }
+
+    #[test]
+    fn an_injected_clone_parent_step_keeps_the_stops_it_owns() {
+        for owned in [
+            Event::Signal(Signal::SIGTRAP),
+            Event::Signal(Signal::SIGUSR1),
+            Event::RawSignal(40),
+            Event::VforkDone,
+            Event::Exit,
+        ] {
+            assert_eq!(injected_clone_step_end(Some(&owned)), Ok(()), "{owned:?}");
+        }
+        assert_eq!(injected_clone_step_end(None), Ok(()), "an exited task");
     }
 }

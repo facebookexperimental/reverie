@@ -14,12 +14,9 @@ mod entry_public_tests {
 
     use reverie::GlobalRPC;
     use reverie::Guest;
-    use reverie::syscalls::Addr;
-    use reverie::syscalls::AddrMut;
-    use reverie::syscalls::AddrSlice;
-    use reverie::syscalls::AddrSliceMut;
     use reverie::syscalls::Errno;
     use reverie::syscalls::MemoryAccess;
+    use reverie::syscalls::RemoteIoVec;
 
     use super::*;
     use crate::entry::owner::OperationOrigin;
@@ -247,43 +244,23 @@ mod entry_public_tests {
             let mut read_right = [0xa5; 2];
             let actual = if observed.case.write {
                 let from = [IoSlice::new(b"WX"), IoSlice::new(b"YZ")];
-                // AddrSliceMut creates remote-vector metadata; the adapter
-                // translates these guest addresses before touching bytes.
-                let mut left = unsafe {
-                    AddrSliceMut::from_raw_parts(
-                        AddrMut::<u8>::from_raw(observed.case.address as usize).unwrap(),
-                        2,
-                    )
-                };
-                let mut right = unsafe {
-                    AddrSliceMut::from_raw_parts(
-                        AddrMut::<u8>::from_raw(observed.case.address as usize + 2).unwrap(),
-                        2,
-                    )
-                };
-                let mut to = [unsafe { left.as_ioslice_mut() }, unsafe {
-                    right.as_ioslice_mut()
-                }];
-                memory.write_vectored(&from, &mut to)
+                // Numeric remote ranges; the adapter translates these guest
+                // addresses before touching bytes.
+                let to = [
+                    RemoteIoVec::from_raw(observed.case.address as usize, 2).unwrap(),
+                    RemoteIoVec::from_raw(observed.case.address as usize + 2, 2).unwrap(),
+                ];
+                memory.write_remote_vectored(&from, &to)
             } else {
-                let left = unsafe {
-                    AddrSlice::from_raw_parts(
-                        Addr::<u8>::from_raw(observed.case.address as usize).unwrap(),
-                        2,
-                    )
-                };
-                let right = unsafe {
-                    AddrSlice::from_raw_parts(
-                        Addr::<u8>::from_raw(observed.case.address as usize + 2).unwrap(),
-                        2,
-                    )
-                };
-                let from = [unsafe { left.as_ioslice() }, unsafe { right.as_ioslice() }];
+                let from = [
+                    RemoteIoVec::from_raw(observed.case.address as usize, 2).unwrap(),
+                    RemoteIoVec::from_raw(observed.case.address as usize + 2, 2).unwrap(),
+                ];
                 let mut to = [
                     IoSliceMut::new(&mut read_left),
                     IoSliceMut::new(&mut read_right),
                 ];
-                memory.read_vectored(&from, &mut to)
+                memory.read_remote_vectored(&from, &mut to)
             };
             observed.copy_armed.store(false, Ordering::SeqCst);
             assert_eq!(

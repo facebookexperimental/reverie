@@ -21,6 +21,7 @@
 //! [dependencies]
 //! serde = { version = "1", features = ["derive"] }
 //! serde_json = "1"
+//! toml = "0.8"
 //! ```
 
 use std::env;
@@ -1708,23 +1709,12 @@ fn run_nextest(path: PathBuf, args: Vec<String>) -> Result<i32, String> {
     // drop REVERIE_SKIP / REVERIE_FLAKY lines on the floor). validate.sh
     // ingests them into the validation log and refuses a counted node
     // whose side files are missing.
-    let write_side = |extension: &str, lines: &[String]| -> Result<(), String> {
-        let side = path.with_extension(extension);
-        let mut text = lines.join("\n");
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        fs::write(&side, text).map_err(|error| format!("cannot write {}: {error}", side.display()))
-    };
-    write_side("skips.txt", &skips)?;
     let flaky_lines: Vec<String> = run
         .flaky
         .iter()
         .map(|(name, attempt)| format!("REVERIE_FLAKY: {name} passed on retry attempt {attempt}"))
         .collect();
-    write_side("flaky.txt", &flaky_lines)?;
-    write_side("universe", &[discovered_total.to_string()])?;
-    write_side("universe-names.txt", &discovered_names)?;
+    write_side_files(&path, &skips, &flaky_lines, &discovered_names)?;
     // CPU attribution on this path is the dagrun node's cgroup account
     // (per-node user/sys in the perf CSV), not per test: under parallel
     // nextest a process-group delta cannot be attributed to one test.
@@ -1740,6 +1730,519 @@ fn run_nextest(path: PathBuf, args: Vec<String>) -> Result<i32, String> {
     let counts = TestCounts::from_channels(run.execution, run.selected, run.unfiltered)?;
     write_counts(&path, counts)?;
     Ok(code)
+}
+
+/// One harness-free oracle's actual outcome: Cargo launched exactly the
+/// named `harness = false` binary, and its exit status is the verdict.
+/// There are no retries, so there is no flaky outcome to record.
+fn harness_free_outcome(name: &str, declared: &str, output: &str, code: i32) -> Result<bool, String> {
+    let running: Vec<&str> = output
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("Running "))
+        .collect();
+    let marker = format!("{declared} (");
+    if running.len() != 1 || !running[0].contains(&marker) {
+        return Err(format!(
+            "harness-free oracle {name} left no evidence it ran: expected exactly \
+             one Cargo `Running {marker}...` line, found {running:?}"
+        ));
+    }
+    if code == 0
+        && output
+            .lines()
+            .any(|line| line.contains("panicked at") || line.starts_with("error: test failed"))
+    {
+        return Err(format!(
+            "harness-free oracle {name} exited successfully after reporting a failure"
+        ));
+    }
+    Ok(code == 0)
+}
+
+/// One `[[test]]` declaration, read through a real TOML parser.
+/// Cargo metadata doesn't expose `harness`, so the manifest is the
+/// authority for that half; a manifest the parser can't read, or a
+/// field of the wrong type, is refused rather than guessed at.
+#[derive(Debug, PartialEq)]
+struct TestDeclaration {
+    name: String,
+    harness: Option<bool>,
+    test: Option<bool>,
+}
+
+fn manifest_test_declarations(manifest: &str) -> Result<Vec<TestDeclaration>, String> {
+    let table: toml::Table = manifest
+        .parse()
+        .map_err(|error| format!("unreadable manifest TOML: {error}"))?;
+    let Some(tests) = table.get("test") else {
+        return Ok(Vec::new());
+    };
+    let tests = tests
+        .as_array()
+        .ok_or_else(|| "manifest test key is not an array of tables".to_string())?;
+    let mut declarations = Vec::new();
+    for entry in tests {
+        let entry = entry
+            .as_table()
+            .ok_or_else(|| "a [[test]] entry is not a table".to_string())?;
+        let flag = |key: &str| -> Result<Option<bool>, String> {
+            match entry.get(key) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_bool()
+                    .map(Some)
+                    .ok_or_else(|| format!("[[test]] {key} is not a boolean: {value}")),
+            }
+        };
+        declarations.push(TestDeclaration {
+            name: entry
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| "a [[test]] entry has no string name".to_string())?
+                .to_string(),
+            harness: flag("harness")?,
+            test: flag("test")?,
+        });
+    }
+    Ok(declarations)
+}
+
+/// One package's own harness-free oracles, checked against that
+/// package's Cargo targets alone.
+fn package_harness_free(
+    manifest: &str,
+    text: &str,
+    targets: &[serde_json::Value],
+) -> Result<Vec<(String, String)>, String> {
+    // This package's own oracles, kept apart from every earlier
+    // package: a later test = false target can't borrow a name an
+    // earlier package already accounted for.
+    let mut own: Vec<(String, String)> = Vec::new();
+    for declaration in manifest_test_declarations(&text)? {
+        if declaration.harness != Some(false) {
+            continue;
+        }
+        if declaration.test != Some(false) {
+            return Err(format!(
+                "harness-free target {} in {manifest} doesn't also declare test = false",
+                declaration.name
+            ));
+        }
+        let matching: Vec<&serde_json::Value> = targets
+            .iter()
+            .filter(|target| {
+                target["name"].as_str() == Some(&declaration.name)
+                    && target["kind"].as_array().is_some_and(|kinds| {
+                        kinds.iter().any(|kind| kind.as_str() == Some("test"))
+                    })
+            })
+            .collect();
+        let [target] = matching.as_slice() else {
+            return Err(format!(
+                "harness-free target {} in {manifest} matches {} Cargo test targets",
+                declaration.name,
+                matching.len()
+            ));
+        };
+        if target["test"].as_bool() != Some(false) {
+            return Err(format!(
+                "Cargo metadata and {manifest} disagree about {}",
+                declaration.name
+            ));
+        }
+        let src = target["src_path"].as_str().ok_or_else(|| {
+            format!("harness-free target {} has no declared source path", declaration.name)
+        })?;
+        let package_dir = Path::new(manifest).parent().unwrap_or(Path::new(""));
+        let declared = Path::new(src)
+            .strip_prefix(package_dir)
+            .map_err(|_| format!("declared source {src} escapes its package"))?
+            .display()
+            .to_string();
+        own.push((declaration.name, declared));
+    }
+    // Metadata mustn't hide a test = false target the manifest
+    // scan didn't account for.
+    for target in targets {
+        let is_test = target["kind"].as_array().is_some_and(|kinds| {
+            kinds.iter().any(|kind| kind.as_str() == Some("test"))
+        });
+        if is_test && target["test"].as_bool() == Some(false) {
+            let name = target["name"].as_str().unwrap_or_default();
+            if !own.iter().any(|(found, _)| found == name) {
+                return Err(format!(
+                    "test = false target {name} in {manifest} isn't a declared harness-free oracle"
+                ));
+            }
+        }
+    }
+    Ok(own)
+}
+
+/// The exact harness-free universe: every workspace test target whose
+/// manifest declares `harness = false` and `test = false`,
+/// cross-checked against Cargo metadata. Identity has to be
+/// unambiguous, because the command names oracles by target name alone.
+fn harness_free_universe(manifest_path: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let mut command = Command::new("cargo");
+    command.args(["metadata", "--no-deps", "--offline", "--format-version", "1"]);
+    if let Some(path) = manifest_path {
+        command.arg("--manifest-path").arg(path);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run cargo metadata: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("malformed cargo metadata: {error}"))?;
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or_else(|| "cargo metadata has no packages".to_string())?;
+    let workspace: Vec<&str> = metadata["workspace_members"]
+        .as_array()
+        .map(|members| members.iter().filter_map(|member| member.as_str()).collect())
+        .unwrap_or_default();
+    let mut universe: Vec<(String, String)> = Vec::new();
+    for package in packages {
+        if !workspace.is_empty() && !workspace.contains(&package["id"].as_str().unwrap_or_default()) {
+            continue;
+        }
+        let manifest = package["manifest_path"]
+            .as_str()
+            .ok_or_else(|| "a workspace package has no manifest path".to_string())?;
+        let text = fs::read_to_string(manifest)
+            .map_err(|error| format!("cannot read {manifest}: {error}"))?;
+        let targets = package["targets"].as_array().cloned().unwrap_or_default();
+        universe.extend(package_harness_free(manifest, &text, &targets)?);
+    }
+    universe.sort_unstable();
+    if universe.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(format!(
+            "harness-free target names are ambiguous across packages: {universe:?}"
+        ));
+    }
+    if universe.is_empty() {
+        return Err("the workspace declares no harness-free test targets".to_string());
+    }
+    Ok(universe)
+}
+
+/// The command must name the whole universe, exactly. Dropping an
+/// oracle, inventing one or repeating one each fail here, on both the
+/// producing and the verifying side.
+fn require_harness_free_targets(
+    names: &[String],
+    manifest_path: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let derived = harness_free_universe(manifest_path)?;
+    let universe: Vec<String> = derived.iter().map(|(name, _)| name.clone()).collect();
+    let mut named = names.to_vec();
+    named.sort_unstable();
+    if named != universe {
+        return Err(format!(
+            "harness-free command names {names:?}, but the workspace declares exactly {universe:?}"
+        ));
+    }
+    Ok(derived)
+}
+
+/// Split `cargo test ... --test A --test B` into the shared command and
+/// the named oracles, in command order. Harness arguments are refused:
+/// these binaries take none, which is why no counted libtest or nextest
+/// node can list them.
+fn harness_free_command(args: Vec<String>) -> Result<(Vec<String>, Vec<String>, Option<String>), String> {
+    if args.first().map(String::as_str) != Some("cargo")
+        || args.get(1).map(String::as_str) != Some("test")
+    {
+        return Err("run-harness-free requires a cargo test command".to_string());
+    }
+    if args.iter().any(|arg| arg == "--" || arg == "--no-run") {
+        return Err(
+            "run-harness-free refuses `--` and --no-run: oracles take no harness \
+             arguments and every named oracle must execute"
+                .to_string(),
+        );
+    }
+    let mut shared = Vec::new();
+    let mut names = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--test" {
+            names.push(
+                args.get(index + 1)
+                    .ok_or_else(|| "cargo test option --test lacks its value".to_string())?
+                    .clone(),
+            );
+            index += 2;
+        } else if let Some(name) = arg.strip_prefix("--test=") {
+            names.push(name.to_string());
+            index += 1;
+        } else {
+            shared.push(arg.clone());
+            index += 1;
+        }
+    }
+    if !shared.iter().any(|arg| arg == "--workspace")
+        || shared.iter().any(|arg| ["-p", "--package", "--exclude"].contains(&arg.as_str())
+            || arg.starts_with("--package=") || arg.starts_with("--exclude="))
+    {
+        return Err(
+            "run-harness-free requires --workspace with no package narrowing:              its universe is every harness-free target in the workspace"
+                .to_string(),
+        );
+    }
+    if names.is_empty() || names.iter().any(|name| name.is_empty()) {
+        return Err("run-harness-free requires at least one --test NAME".to_string());
+    }
+    // Nothing may narrow, widen or truncate the named selection: no
+    // positional filter and no other target selector.
+    // An exact option allowlist: --config or -Z could point Cargo at a
+    // different command, and neither they nor anything unnamed passes.
+    const VALUE_OPTIONS: &[&str] = &[
+        "-F", "--features", "-j", "--jobs", "--profile", "--target",
+        "--target-dir", "-m", "--manifest-path", "--color",
+    ];
+    const FLAG_OPTIONS: &[&str] = &[
+        "--workspace", "--locked", "--offline", "--frozen", "--release",
+        "--all-features", "--no-default-features", "-v", "-vv", "-q",
+    ];
+    let mut manifest_path = None;
+    let mut index = 2;
+    while index < shared.len() {
+        let arg = &shared[index];
+        if VALUE_OPTIONS.contains(&arg.as_str()) {
+            let value = shared.get(index + 1).ok_or_else(|| {
+                format!("cargo test option {arg} lacks its value")
+            })?;
+            if arg == "--manifest-path" || arg == "-m" {
+                manifest_path = Some(value.clone());
+            }
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--manifest-path=") {
+            manifest_path = Some(value.to_string());
+            index += 1;
+        } else if FLAG_OPTIONS.contains(&arg.as_str())
+            || VALUE_OPTIONS.iter().any(|option| {
+                arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+            })
+            || arg.strip_prefix("-j").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        {
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "run-harness-free refuses Cargo option {arg}: only the exact counted shape passes"
+            ));
+        } else {
+            return Err(format!(
+                "run-harness-free refuses positional filter {arg:?}: it could truncate the named oracles"
+            ));
+        }
+    }
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(format!("run-harness-free names an oracle twice: {names:?}"));
+    }
+    Ok((shared, names, manifest_path))
+}
+
+fn write_side_files(
+    path: &Path,
+    skips: &[String],
+    flaky: &[String],
+    universe_names: &[String],
+) -> Result<(), String> {
+    let write_side = |extension: &str, lines: &[String]| -> Result<(), String> {
+        let side = path.with_extension(extension);
+        let mut text = lines.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        fs::write(&side, text).map_err(|error| format!("cannot write {}: {error}", side.display()))
+    };
+    write_side("skips.txt", skips)?;
+    write_side("flaky.txt", flaky)?;
+    write_side("universe", &[universe_names.len().to_string()])?;
+    write_side("universe-names.txt", universe_names)
+}
+
+/// Run each named harness-free oracle on its own Cargo invocation and
+/// record what actually happened. The universe is the named oracles
+/// themselves, in command order: they are `test = false`, so nextest
+/// never lists them and they belong to no nextest partition. Counts
+/// publish only when Cargo's output proves every named binary ran; a
+/// compile failure or a missing binary leaves no counts behind.
+fn run_harness_free(path: PathBuf, args: Vec<String>) -> Result<i32, String> {
+    let path = absolutize(path)?;
+    // Stale evidence must never lend this run its counts or side files.
+    for stale in [
+        path.clone(),
+        path.with_extension("skips.txt"),
+        path.with_extension("flaky.txt"),
+        path.with_extension("universe"),
+        path.with_extension("universe-names.txt"),
+    ] {
+        if stale.exists() {
+            fs::remove_file(&stale)
+                .map_err(|error| format!("cannot remove stale {}: {error}", stale.display()))?;
+        }
+    }
+    let (shared, names, manifest_path) = harness_free_command(args)?;
+    // Derived once: the names this validates are the paths it runs.
+    let universe = require_harness_free_targets(&names, manifest_path.as_deref())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let mut passed = 0_u64;
+    let mut first_failure = 0;
+    for name in &names {
+        let output = Command::new(&shared[0])
+            .args(&shared[1..])
+            .arg("--test")
+            .arg(name)
+            .output()
+            .map_err(|error| format!("cannot start cargo test for {name}: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        print!("{stderr}{stdout}");
+        let _ = io::stdout().flush();
+        let code = status_code(output.status);
+        let combined = format!("{stderr}{stdout}");
+        let declared = universe
+            .iter()
+            .find(|(found, _)| found == name)
+            .map(|(_, path)| path.as_str())
+            .ok_or_else(|| format!("validated oracle {name} left the universe"))?;
+        if harness_free_outcome(name, declared, &combined, code)? {
+            passed += 1;
+        } else if first_failure == 0 {
+            first_failure = if code == 0 { 1 } else { code };
+        }
+        if combined.lines().any(|line| {
+            line.starts_with("REVERIE_SKIP:") || line.starts_with("REVERIE_FLAKY:")
+        }) {
+            return Err(format!(
+                "harness-free oracle {name} reported a skip or retry; these oracles either run or fail"
+            ));
+        }
+    }
+    // No retries run here, so no oracle can pass only on retry.
+    write_side_files(&path, &[], &[], &names)?;
+    write_counts(
+        &path,
+        TestCounts {
+            schema_version: SCHEMA_VERSION,
+            executed_tests: names.len() as u64,
+            passed_tests: passed,
+            filtered_tests: 0,
+        },
+    )?;
+    Ok(first_failure)
+}
+
+/// Check one counted node's side files against its counts, and return
+/// its universe size. `kind` names which producer ran: a nextest
+/// universe is that node's slice of the workspace listing, while a
+/// harness-free universe is exactly the oracles it executed. Missing,
+/// malformed, duplicated or inconsistent evidence is refused by name.
+fn verify_side_files(
+    kind: &str,
+    path: &Path,
+    expected: &[String],
+) -> Result<(u64, TestCounts, Vec<String>, Vec<String>), String> {
+    let counts = read_counts(path)?;
+    let read_side = |extension: &str| -> Result<Vec<String>, String> {
+        let side = path.with_extension(extension);
+        let text = fs::read_to_string(&side).map_err(|error| {
+            format!(
+                "count evidence refused: missing or unreadable {extension} side file {}: {error}",
+                side.display()
+            )
+        })?;
+        Ok(text.lines().map(str::to_string).collect())
+    };
+    let skips = read_side("skips.txt")?;
+    let flaky = read_side("flaky.txt")?;
+    let universe_lines = read_side("universe")?;
+    let names = read_side("universe-names.txt")?;
+    for (label, lines, prefix) in [
+        ("skips.txt", &skips, "REVERIE_SKIP:"),
+        ("flaky.txt", &flaky, "REVERIE_FLAKY:"),
+    ] {
+        if let Some(line) = lines.iter().find(|line| !line.starts_with(prefix)) {
+            return Err(format!(
+                "count evidence refused: {label} holds a line that is no {prefix} record: {line:?}"
+            ));
+        }
+    }
+    let universe: u64 = match universe_lines.as_slice() {
+        [only] => only.parse().map_err(|_| {
+            format!("count evidence refused: malformed universe {only:?}")
+        })?,
+        _ => {
+            return Err(format!(
+                "count evidence refused: universe holds {} lines, not one count",
+                universe_lines.len()
+            ));
+        }
+    };
+    if names.iter().any(|name| name.trim().is_empty() || name != name.trim()) {
+        return Err("count evidence refused: universe-names.txt holds a blank or padded name".to_string());
+    }
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("count evidence refused: universe-names.txt names a test twice".to_string());
+    }
+    if names.len() as u64 != universe {
+        return Err(format!(
+            "count evidence refused: universe is {universe} but universe-names.txt names {} tests",
+            names.len()
+        ));
+    }
+    match kind {
+        "nextest" => {
+            let accounted = counts
+                .executed_tests
+                .checked_add(counts.filtered_tests)
+                .ok_or_else(|| "count evidence refused: counts overflow".to_string())?;
+            if universe < accounted {
+                return Err(format!(
+                    "count evidence refused: nextest universe {universe} is smaller than {} executed plus {} filtered",
+                    counts.executed_tests, counts.filtered_tests
+                ));
+            }
+        }
+        "harness-free" => {
+            if counts.filtered_tests != 0 || universe != counts.executed_tests || universe == 0 {
+                return Err(format!(
+                    "count evidence refused: harness-free universe {universe} must be exactly its {} executed oracles with none filtered, got {} filtered",
+                    counts.executed_tests, counts.filtered_tests
+                ));
+            }
+            if !flaky.is_empty() || !skips.is_empty() {
+                return Err("count evidence refused: harness-free oracles either run or fail, so skips.txt and flaky.txt cannot hold a record".to_string());
+            }
+            if expected.is_empty() || names != expected {
+                return Err(format!(
+                    "count evidence refused: harness-free universe {names:?} is not exactly the oracles the command executed {expected:?}"
+                ));
+            }
+        }
+        other => return Err(format!("unknown counted evidence kind {other:?}")),
+    }
+    let mut records = skips;
+    records.extend(flaky);
+    Ok((universe, counts, records, names))
 }
 
 fn self_test() -> Result<(), String> {
@@ -2154,6 +2657,188 @@ fn self_test_nextest() -> Result<(), String> {
             "nextest self-test universe mismatch: {universe_names:?}"
         ));
     }
+    // Harness-free evidence: counts come from Cargo proving each named
+    // binary ran, and the side-file check refuses planted violations.
+    if !harness_free_outcome("oracle", "tests/oracle.rs", "     Running tests/oracle.rs (x)\nPASS\n", 0)? {
+        return Err("harness-free self-test refused a passing oracle".to_string());
+    }
+    if harness_free_outcome("oracle", "tests/oracle.rs", "     Running tests/oracle.rs (x)\n", 101)? {
+        return Err("harness-free self-test passed a failing oracle".to_string());
+    }
+    for fabricated in [
+        "PASS\n",
+        "     Running tests/other.rs (x)\n",
+        "     Running tests/oracle.rs (x)\n     Running tests/oracle.rs (x)\n",
+        "error: no test target named `oracle`\n",
+    ] {
+        if harness_free_outcome("oracle", "tests/oracle.rs", fabricated, 0).is_ok() {
+            return Err(format!(
+                "harness-free self-test accepted unproven output {fabricated:?}"
+            ));
+        }
+    }
+    for bad in [
+        vec!["cargo", "test"],
+        vec!["cargo", "test", "--workspace", "--test", "a", "--test", "a"],
+        vec!["cargo", "test", "--workspace", "--test", "a", "--", "--list"],
+        vec!["cargo", "test", "--workspace", "--no-run", "--test", "a"],
+        vec!["cargo", "test", "--workspace", "--test", "a", "filter"],
+        vec!["cargo", "test", "--workspace", "--tests", "--test", "a"],
+        vec!["cargo", "test", "--workspace", "--lib", "--test", "a"],
+        vec!["cargo", "test", "--test", "a"],
+        vec!["cargo", "test", "--workspace", "--config", "build.rustc=evil", "--test", "a"],
+        vec!["cargo", "test", "--workspace", "-Z", "unstable-options", "--test", "a"],
+        vec!["cargo", "test", "--workspace", "--future-incompat", "--test", "a"],
+    ] {
+        let bad: Vec<String> = bad.into_iter().map(str::to_string).collect();
+        if harness_free_command(bad.clone()).is_ok() {
+            return Err(format!("harness-free self-test accepted {bad:?}"));
+        }
+    }
+    let evidence_dir = env::temp_dir().join(format!(
+        "reverie-harness-free-self-test.{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&evidence_dir);
+    fs::create_dir_all(&evidence_dir)
+        .map_err(|error| format!("cannot create self-test evidence dir: {error}"))?;
+    let evidence = evidence_dir.join("counts-test-oracles.json");
+    let names = vec!["a".to_string(), "b".to_string()];
+    let plant = |counts: TestCounts,
+                 skips: &[String],
+                 flaky: &[String],
+                 universe: &[String]|
+     -> Result<(), String> {
+        write_counts(&evidence, counts)?;
+        write_side_files(&evidence, skips, flaky, universe)
+    };
+    let honest = TestCounts {
+        schema_version: SCHEMA_VERSION,
+        executed_tests: 2,
+        passed_tests: 2,
+        filtered_tests: 0,
+    };
+    plant(honest, &[], &[], &names)?;
+    if verify_side_files("harness-free", &evidence, &names)?.0 != 2 {
+        return Err("harness-free self-test universe mismatch".to_string());
+    }
+    // Missing evidence, a spurious name, a duplicated name, an invented
+    // flaky record, a forged skip and a filtered count are each refused.
+    fs::remove_file(evidence.with_extension("universe-names.txt"))
+        .map_err(|error| format!("self-test cannot remove side file: {error}"))?;
+    if verify_side_files("harness-free", &evidence, &names).is_ok() {
+        return Err("harness-free self-test accepted missing universe names".to_string());
+    }
+    for (counts, skips, flaky, universe) in [
+        (honest, vec![], vec![], vec!["a".into(), "b".into(), "c".into()]),
+        (honest, vec![], vec![], vec!["a".into(), "a".into()]),
+        (honest, vec![], vec!["REVERIE_FLAKY: a".into()], names.clone()),
+        (honest, vec!["skipped, trust me".into()], vec![], names.clone()),
+        (
+            TestCounts { filtered_tests: 1, ..honest },
+            vec![],
+            vec![],
+            names.clone(),
+        ),
+        (
+            TestCounts { executed_tests: 3, passed_tests: 3, ..honest },
+            vec![],
+            vec![],
+            names.clone(),
+        ),
+    ] {
+        plant(counts, &skips, &flaky, &universe)?;
+        if verify_side_files("harness-free", &evidence, &names).is_ok() {
+            return Err(format!(
+                "harness-free self-test accepted planted evidence {counts:?} {universe:?}"
+            ));
+        }
+    }
+    // A same-size substitution and a well-formed skip record are refused:
+    // the names must be the executed oracles, and these oracles cannot skip.
+    for (skips, universe) in [
+        (vec![], vec!["a".into(), "invented".into()]),
+        (vec!["REVERIE_SKIP: a: absent".into()], names.clone()),
+        (vec![], vec!["b".into(), "a".into()]),
+    ] {
+        plant(honest, &skips, &[], &universe)?;
+        if verify_side_files("harness-free", &evidence, &names).is_ok() {
+            return Err(format!(
+                "harness-free self-test accepted substituted evidence {universe:?}"
+            ));
+        }
+    }
+    if verify_side_files("harness-free", &evidence, &[]).is_ok() {
+        return Err("harness-free self-test accepted evidence with no expected names".to_string());
+    }
+    let manifest = "[[test]]\nname = \"a\"\npath = \"oracles/custom.rs\"\nrequired-features = [\n    \"x\",\n    \"y\",\n]\nharness = false\ntest = false\n\n[[test]]\nname = \"b\"\n\n[dependencies]\n";
+    let declarations = manifest_test_declarations(manifest)?;
+    if declarations.len() != 2
+        || declarations[0].harness != Some(false)
+        || declarations[0].test != Some(false)
+        || declarations[1].harness.is_some()
+    {
+        return Err("harness-free self-test manifest binding mismatch".to_string());
+    }
+    for unreadable in [
+        "[[test]]
+name = \"a\"
+harness = false
+harness = true
+",
+        "[[test]]
+harness = false
+",
+        "[[test]]
+name = \"a\"
+harness = \"false\"
+",
+        "[test.a]
+harness = false
+",
+    ] {
+        if manifest_test_declarations(unreadable).is_ok() {
+            return Err("harness-free self-test accepted an unreadable manifest".to_string());
+        }
+    }
+    if !harness_free_outcome("a", "oracles/custom.rs", "     Running oracles/custom.rs (x)\n", 0)?
+        || harness_free_outcome("a", "oracles/custom.rs", "     Running tests/a.rs (x)\n", 0).is_ok()
+    {
+        return Err("harness-free self-test didn't bind the declared custom path".to_string());
+    }
+    // A second package's test = false target can't borrow the first
+    // package's oracle name, in either order: its own manifest has to
+    // declare it, and two declarations of one name stay ambiguous.
+    let declared = "[[test]]\nname = \"oracle\"\nharness = false\ntest = false\n";
+    let target = |dir: &str| {
+        vec![serde_json::json!({"name":"oracle","kind":["test"],"test":false,
+            "src_path":format!("{dir}/tests/oracle.rs")})]
+    };
+    let first = package_harness_free("/w/a/Cargo.toml", declared, &target("/w/a"))?;
+    if first != [("oracle".to_string(), "tests/oracle.rs".to_string())]
+        || package_harness_free("/w/b/Cargo.toml", "", &target("/w/b")).is_ok()
+        || package_harness_free("/w/a/Cargo.toml", "", &target("/w/a")).is_ok()
+    {
+        return Err("harness-free self-test let a package borrow another's oracle".to_string());
+    }
+    let mut both = first;
+    both.extend(package_harness_free("/w/b/Cargo.toml", declared, &target("/w/b"))?);
+    both.sort_unstable();
+    if !both.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err("harness-free self-test missed ambiguous identity".to_string());
+    }
+    // The nextest kind refuses a universe smaller than its own counts.
+    plant(
+        TestCounts { filtered_tests: 5, ..honest },
+        &[],
+        &[],
+        &names,
+    )?;
+    if verify_side_files("nextest", &evidence, &[]).is_ok() {
+        return Err("nextest self-test accepted an undersized universe".to_string());
+    }
+    let _ = fs::remove_dir_all(&evidence_dir);
+    println!("PASS: harness-free counts follow actual oracle runs and refuse planted evidence");
     println!("PASS: nextest event counts are typed, cross-checked, and flaky-aware");
     Ok(())
 }
@@ -2166,6 +2851,9 @@ Commands:\n\
   run OUTPUT -- cargo test [ARGS...]         Run tests and write schema-2 counts\n\
   run-nextest OUTPUT -- cargo nextest run [ARGS...]\n\
                                              Same contract over nextest events\n\
+  run-harness-free OUTPUT -- cargo test [ARGS...] --test NAME...\n\
+                                             Same contract over harness-free oracles\n\
+  verify KIND OUTPUT                         Check side files; print the universe\n\
   read OUTPUT                                Print: executed passed filtered\n\
 \n\
 Options:\n\
@@ -2204,6 +2892,17 @@ Environment:\n\
   REVERIE_TEST_RETRIES       Counted retries 0..=2 (default 2)\n\
   REVERIE_NEXTEST_TEST_THREADS  Test-process width (default: nextest profile)\n\
   REVERIE_TEST_CPU_REPORT    Per-test report JSONL (default OUTPUT.cpu.jsonl)\n\
+\n\
+Options:\n\
+  -h, --help  Show this help";
+
+const RUN_HARNESS_FREE_HELP: &str = "Usage: libtest-counts.rs run-harness-free OUTPUT -- cargo test [ARGS...] --test NAME...\n\
+\n\
+Run each named harness = false oracle on its own Cargo invocation and record\n\
+what actually happened: schema-2 counts, plus skips, flaky, universe and\n\
+universe-names side files. The universe is the named oracles themselves,\n\
+since nextest never lists them. Counts publish only when Cargo's output\n\
+proves every named binary ran.\n\
 \n\
 Options:\n\
   -h, --help  Show this help";
@@ -2286,6 +2985,76 @@ fn main() -> ExitCode {
                 ),
             }
         }
+        Some("run-harness-free") => {
+            let path = args.next().map(PathBuf::from);
+            if path.as_deref() == Some(Path::new("-h"))
+                || path.as_deref() == Some(Path::new("--help"))
+            {
+                if args.next().is_none() {
+                    print_help(RUN_HARNESS_FREE_HELP);
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("libtest-counts: run-harness-free help accepts no additional arguments");
+                eprintln!("{RUN_HARNESS_FREE_HELP}");
+                return ExitCode::from(2);
+            }
+            let separator = args.next();
+            match (path, separator.as_deref()) {
+                (Some(path), Some("--")) => run_harness_free(path, args.collect()).map(|code| {
+                    if code == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(u8::try_from(code).unwrap_or(1))
+                    }
+                }),
+                _ => Err("run-harness-free requires OUTPUT -- cargo test [ARGS...]".to_string()),
+            }
+        }
+        Some("verify") => match (args.next(), args.next()) {
+            (Some(kind), Some(path)) => {
+                let expected: Vec<String> = args
+                    .next()
+                    .filter(|names| !names.is_empty())
+                    .map(|names| names.split(',').map(str::to_string).collect())
+                    .unwrap_or_default();
+                if args.next().is_some() {
+                    eprintln!("libtest-counts: verify requires KIND, OUTPUT and at most one name list");
+                    return ExitCode::from(2);
+                }
+                if kind == "harness-free" {
+                    if let Err(error) = require_harness_free_targets(&expected, None).map(|_| ()) {
+                        eprintln!("libtest-counts: {error}");
+                        return ExitCode::from(2);
+                    }
+                } else if !expected.is_empty() {
+                    eprintln!("libtest-counts: verify names belong only to harness-free evidence");
+                    return ExitCode::from(2);
+                }
+                verify_side_files(&kind, Path::new(&path), &expected).map(
+                    |(universe, counts, records, names)| {
+                        // The exact data this check verified, once: counts,
+                        // then the counted skip/flaky records, then the
+                        // universe names. Callers ingest this, never the
+                        // files again.
+                        println!(
+                            "{universe} {} {} {} {}",
+                            counts.executed_tests,
+                            counts.passed_tests,
+                            counts.filtered_tests,
+                            records.len()
+                        );
+                        for record in records {
+                            println!("{record}");
+                        }
+                        for name in names {
+                            println!("{name}");
+                        }
+                        ExitCode::SUCCESS
+                    },
+                )
+            }
+            _ => Err("verify requires KIND and OUTPUT".to_string()),
+        },
         Some("read") => {
             let path = args.next();
             if matches!(path.as_deref(), Some("-h" | "--help")) {

@@ -1317,10 +1317,13 @@ fn core_selected_destination_refuses_a_saved_call_return_while_still_nx() {
 fn core_bundle_budget_is_checked_before_planning_site_sixty_five() {
     let directory = FixtureDirectory::new();
     let mut builder = ElfBuilder::new(2, PAGE, false);
-    for _ in 0..64 {
+    for site in 1..=64u8 {
         assert_eq!(builder.cursor % 8, 0);
         builder.push_instruction(CPUID);
-        builder.push_instruction(&[0xbf, 1, 0, 0, 0]);
+        // Each MOV immediate moves that site's pun window 64 KiB past the
+        // previous one, so all 64 allocations are genuinely disjoint and
+        // the bundle budget is the first limit this image reaches.
+        builder.push_instruction(&[0xbf, site, 0, 0, 0]);
         builder.push_instruction(&[0x90]);
     }
     // The first 64 sites admit the core's static pun constraints. The next

@@ -15,6 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use syscalls::Errno;
 
 use crate::Command;
+use crate::Context;
 use crate::ExitStatus;
 use crate::Stdio;
 
@@ -353,4 +354,61 @@ fn a_sibling_child_held_before_exec_does_not_hold_a_spawns_status_pipe() {
          child, cloned during X's spawn, was held before exec: that child holds X's \
          exec-status pipe open"
     );
+}
+
+/// A child whose setup fails before it publishes its seccomp listener must
+/// not leave the parent spinning for that descriptor. The parent observes
+/// the child's death, then reads the exact setup error from the error pipe.
+#[test]
+fn spawn_returns_when_child_fails_before_seccomp_listener() {
+    if crate::test_runs_in_own_process() {
+        return;
+    }
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use syscalls::Sysno;
+
+    use crate::seccomp::Action;
+    use crate::seccomp::FilterBuilder;
+
+    /// Hang backstop for the spawn, not a latency bound.
+    const BACKSTOP: Duration = Duration::from_secs(20);
+
+    // On success this spawn receives a seccomp listener, which the parent
+    // registers with a tokio reactor. The failure happens before that, but
+    // keep the same runtime shape as the listener test above.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .expect("a current-thread runtime with I/O");
+    let handle = runtime.handle().clone();
+
+    let (done, result) = mpsc::channel();
+    let spawn_thread = std::thread::spawn(move || {
+        let _reactor = handle.enter();
+        let filter = FilterBuilder::new()
+            .default_action(Action::Allow)
+            .syscalls([(Sysno::syslog, Action::Notify)])
+            .build();
+        let mut command = Command::new("/bin/true");
+        command.seccomp(filter).seccomp_notify();
+        // SAFETY: the callback only returns an errno; it runs after mounts
+        // and before setup_filter, so no listener is ever published.
+        unsafe { command.pre_exec(|| Err(Errno::EINVAL)) };
+        let outcome = command
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| (err.errno(), err.context()));
+        let _ = done.send(outcome);
+    });
+
+    let outcome = result.recv_timeout(BACKSTOP).unwrap_or_else(|_| {
+        panic!(
+            "spawn did not return within {BACKSTOP:?} when its child failed before \
+             publishing the seccomp listener"
+        )
+    });
+    assert_eq!(outcome, Err((Errno::EINVAL, Context::PreExec)));
+    spawn_thread.join().unwrap();
 }

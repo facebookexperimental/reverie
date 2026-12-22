@@ -569,3 +569,201 @@ async fn shutdown_records_unaccepted_reporters_as_incomplete_by_name() {
         "{issues:?}"
     );
 }
+
+/// Pending bound: queued backpressure connections are accepted and
+/// counted only up to one dispatch batch of queue (128 live tasks:
+/// 64 dispatched + 64 queued). Past that bound the accept loop pauses
+/// and reporters wait in the kernel backlog; nobody is refused, and
+/// every reporter still completes once handlers release.
+#[tokio::test]
+async fn backpressure_pending_queue_is_bounded() {
+    const REPORTERS: usize = 160;
+    const LIVE_BOUND: usize = 128;
+    let path = format!("/tmp/rli-{}-pending-bounded", std::process::id());
+    let global = Arc::new(Reporters::default());
+    let mut server = RpcServer::bind(&path, global.clone(), ()).unwrap();
+    let monitor = server.retain_connection_issues_with_backpressure();
+    let connections = server.connection_monitor();
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(server.serve_until(async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    let mut streams = Vec::with_capacity(REPORTERS);
+    for _ in 0..REPORTERS {
+        streams.push(tokio::net::UnixStream::connect(&path).await.unwrap());
+    }
+    let mut reporters = tokio::task::JoinSet::new();
+    for (index, mut stream) in streams.into_iter().enumerate() {
+        reporters.spawn(async move {
+            let reporter = 60_000 + index as i32;
+            reverie_rpc_transport::codec::read_message(&mut stream, 1024)
+                .await
+                .unwrap();
+            let request =
+                reverie_rpc_transport::codec::encode(&reverie_rpc_transport::RequestEnvelope {
+                    from: Tid::from_raw(reporter),
+                    request: (),
+                })
+                .unwrap();
+            reverie_rpc_transport::codec::write_message(&mut stream, &request)
+                .await
+                .unwrap();
+            let response = reverie_rpc_transport::codec::read_message(&mut stream, 1024)
+                .await
+                .unwrap();
+            reverie_rpc_transport::codec::decode::<()>(&response).unwrap();
+            reporter
+        });
+    }
+
+    // Fill every dispatch slot and the whole pending queue behind them.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while global.entered.load(std::sync::atomic::Ordering::Acquire) < 64
+            || connections.active_connections() < LIVE_BOUND
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pending queue did not fill to its bound");
+    // The bound holds at the plateau: no further connection task is
+    // admitted while handlers stay blocked.
+    let mut peak = connections.active_connections();
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        peak = peak.max(connections.active_connections());
+    }
+    assert!(
+        peak <= LIVE_BOUND,
+        "pending queue grew past its bound: {peak} live connection tasks"
+    );
+    assert_eq!(
+        global.entered.load(std::sync::atomic::Ordering::Acquire),
+        64
+    );
+    assert!(!server.is_finished());
+
+    global
+        .released
+        .store(true, std::sync::atomic::Ordering::Release);
+    global.release.notify_waiters();
+    let mut reported = Vec::with_capacity(REPORTERS);
+    while let Some(reporter) = tokio::time::timeout(Duration::from_secs(5), reporters.join_next())
+        .await
+        .expect("bounded-out reporters did not all complete after release")
+    {
+        reported.push(reporter.unwrap());
+    }
+    reported.sort_unstable();
+    assert_eq!(
+        reported,
+        (60_000..60_000 + REPORTERS as i32).collect::<Vec<_>>()
+    );
+    assert_eq!(global.reports.lock().unwrap().len(), REPORTERS);
+    assert!(monitor.snapshot().is_empty(), "{:?}", monitor.snapshot());
+
+    connections.wait_for_idle().await;
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(monitor.snapshot().is_empty(), "{:?}", monitor.snapshot());
+}
+
+/// Admission closes at shutdown: once shutdown begins, the listener is
+/// dropped before connection teardown, so a fresh connect during
+/// teardown is refused by the kernel instead of settling into a
+/// still-open backlog after the completeness probe has passed.
+#[tokio::test]
+async fn connecting_after_shutdown_begins_is_refused() {
+    let path = format!("/tmp/rli-{}-shutdown-admission", std::process::id());
+    let global = Arc::new(Reporters::default());
+    let mut server = RpcServer::bind(&path, global.clone(), ()).unwrap();
+    let monitor = server.retain_connection_issues_with_backpressure();
+    let connections = server.connection_monitor();
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let mut serving = std::pin::pin!(server.serve_until(async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    // One blocked reporter, dispatched by driving the serving future
+    // by hand so shutdown's first poll is observable below.
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let reporter = tokio::spawn(async move {
+        let _ = reverie_rpc_transport::codec::read_message(&mut stream, 1024).await;
+        let request =
+            reverie_rpc_transport::codec::encode(&reverie_rpc_transport::RequestEnvelope {
+                from: Tid::from_raw(50_000),
+                request: (),
+            })
+            .unwrap();
+        let _ = reverie_rpc_transport::codec::write_message(&mut stream, &request).await;
+        let _ = reverie_rpc_transport::codec::read_message(&mut stream, 1024).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(std::future::Future::poll(serving.as_mut(), context))
+            })
+            .await;
+            if global.entered.load(std::sync::atomic::Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reporter did not reach dispatch");
+    assert_eq!(connections.active_connections(), 1);
+
+    // Begin shutdown and poll once: the shutdown branch runs, live
+    // connections are aborted, and the join pends on the aborted task.
+    shutdown.send(()).unwrap();
+    let first = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(std::future::Future::poll(serving.as_mut(), context))
+    })
+    .await;
+    assert!(
+        first.is_pending(),
+        "shutdown completed in one poll; the teardown window was not observed"
+    );
+    // Admission is already closed at this point: a fresh connect is
+    // refused, not parked in a backlog nobody will accept.
+    let late = std::os::unix::net::UnixStream::connect(&path);
+    assert!(
+        late.is_err(),
+        "connect after shutdown began was admitted: {late:?}"
+    );
+
+    global
+        .released
+        .store(true, std::sync::atomic::Ordering::Release);
+    global.release.notify_waiters();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::future::poll_fn(|context| {
+                std::task::Poll::Ready(std::future::Future::poll(serving.as_mut(), context))
+            })
+            .await
+            {
+                std::task::Poll::Ready(result) => break result,
+                std::task::Poll::Pending => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await
+    .expect("shutdown did not finish after admission closed");
+    result.unwrap();
+    // The blocked reporter never completed: the named incomplete
+    // outcome is recorded, as before.
+    let issues = monitor.snapshot();
+    assert!(
+        issues.iter().any(|issue| format!("{:?}", issue.failure)
+            .contains("statistics incomplete: reporter(s) unaccepted at shutdown")),
+        "{issues:?}"
+    );
+    reporter.abort();
+}

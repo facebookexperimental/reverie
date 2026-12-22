@@ -589,7 +589,13 @@ enum Consumption {
         first_instruction: Vec<u8>,
     },
     /// Exactly one preallocated immutable record; actual authority was consumed.
-    #[cfg_attr(not(any(test, feature = "dev-exec-backing-cleanup")), expect(dead_code, reason = "built only under cfg(test) (census/ordinary.rs commit_model) or the dev-exec-backing-cleanup feature (census/history/snapshot.rs)"))]
+    #[cfg_attr(
+        not(any(test, feature = "dev-exec-backing-cleanup")),
+        expect(
+            dead_code,
+            reason = "built only under cfg(test) (census/ordinary.rs commit_model) or the dev-exec-backing-cleanup feature (census/history/snapshot.rs)"
+        )
+    )]
     OwnedOrdinary(Box<[ordinary::OrdinaryEvidence]>),
     OwnedStack(Box<[runtime_stack::StackEvidence]>),
     RuntimeKernel(Box<[runtime_kernel::KernelEvidence]>),

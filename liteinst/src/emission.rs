@@ -217,6 +217,10 @@ pub struct ArtifactRequest<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum EmissionContext<'a> {
     Live(HookCallback),
+    // The generated code will run in another process. Occupancy therefore
+    // comes from that target, never from the publisher's own maps: a non-PIE
+    // publisher loads over low target addresses that are free in the child.
+    Remote(HookCallback, &'a [AddressRange]),
     Artifact(&'a ArtifactEmission),
     CurrentPlacement(&'a ArtifactEmission),
     Fitting(&'a ArtifactEmission),
@@ -263,6 +267,13 @@ impl<'a> PlanningRequest<'a> {
             site: request.into(),
             original_code: request.code,
             emission: EmissionContext::Live(request.hook),
+        }
+    }
+    pub(crate) fn remote(request: &InstallRequest<'a>, occupied: &'a [AddressRange]) -> Self {
+        Self {
+            site: request.into(),
+            original_code: request.code,
+            emission: EmissionContext::Remote(request.hook, occupied),
         }
     }
     pub(crate) fn artifact(request: &ArtifactRequest<'a>) -> Self {
@@ -328,7 +339,7 @@ impl EmissionContext<'_> {
     }
     pub(crate) fn qualify(self) -> Result<(), Refusal> {
         match self {
-            Self::Live(_) => crate::quiescent::qualify_host(),
+            Self::Live(_) | Self::Remote(_, _) => crate::quiescent::qualify_host(),
             Self::Artifact(_) | Self::CurrentPlacement(_) | Self::Fitting(_) => Ok(()),
         }
     }
@@ -338,7 +349,7 @@ impl EmissionContext<'_> {
             Self::Artifact(input) | Self::CurrentPlacement(input) | Self::Fitting(input) => input
                 .fixed_image()
                 .map(|binding| (binding, input.profile().bias_domain())),
-            Self::Live(_) => None,
+            Self::Live(_) | Self::Remote(_, _) => None,
         };
         if let Some((binding, domain)) = fixed {
             binding.verify(identity, domain, 0)?;
@@ -348,6 +359,7 @@ impl EmissionContext<'_> {
     pub(crate) fn occupied(self) -> Result<Vec<AddressRange>, Refusal> {
         match self {
             Self::Live(_) => crate::quiescent::occupied_ranges(),
+            Self::Remote(_, occupied) => Ok(occupied.to_vec()),
             Self::Artifact(input) | Self::CurrentPlacement(input) | Self::Fitting(input) => {
                 Ok(input.occupied.clone())
             }
@@ -362,7 +374,7 @@ impl EmissionContext<'_> {
         replace: bool,
     ) -> Result<TrampolinePlan, TrampolineError> {
         match self {
-            Self::Live(hook) => {
+            Self::Live(hook) | Self::Remote(hook, _) => {
                 TrampolinePlan::from_window(scan, physical, logical, end, hook, replace)
             }
             Self::Artifact(_) | Self::CurrentPlacement(_) | Self::Fitting(_) => {
@@ -377,7 +389,7 @@ impl EmissionContext<'_> {
         replace: bool,
     ) -> Result<TrampolinePlan, TrampolineError> {
         match self {
-            Self::Live(hook) => {
+            Self::Live(hook) | Self::Remote(hook, _) => {
                 TrampolinePlan::from_short_instruction(scan, physical, hook, replace)
             }
             Self::Artifact(_) | Self::CurrentPlacement(_) | Self::Fitting(_) => {
@@ -391,7 +403,7 @@ impl EmissionContext<'_> {
         address: u64,
     ) -> Result<TrampolineImage, TrampolineError> {
         match self {
-            Self::Live(_) => plan.emit_at(address),
+            Self::Live(_) | Self::Remote(_, _) => plan.emit_at(address),
             Self::Artifact(input) | Self::CurrentPlacement(input) => {
                 plan.emit_artifact_at(address, input)
             }

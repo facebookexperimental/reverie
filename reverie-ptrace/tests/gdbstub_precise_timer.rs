@@ -70,6 +70,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
+#[path = "support/gdb_socket.rs"]
+mod gdb_socket;
+
 /// Closer to the request than any processor's skid margin, so the event is
 /// driven by single steps from its request on.
 const STEPPED_RCBS: u64 = 50;
@@ -473,14 +476,13 @@ where
     if let Some(arg) = mode.arg() {
         command.arg(arg);
     }
-    let socket = std::env::temp_dir().join(format!(
-        "reverie-gdbstub-timer-{rcbs}-{iterations}-{mode:?}-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket);
+    // Only a run with a client needs a socket, and so a writable TMPDIR.
+    let socket = client
+        .is_some()
+        .then(|| gdb_socket::GdbSocket::new(&format!("timer-{rcbs}-{iterations}-{mode:?}")));
     let builder = TracerBuilder::<PreciseTimerTool>::new(command).config(pair);
-    let builder = if client.is_some() {
-        builder.gdbserver(socket.clone())
+    let builder = if let Some(socket) = &socket {
+        builder.gdbserver(socket.path().to_path_buf())
     } else {
         builder
     };
@@ -503,8 +505,8 @@ where
             .expect("wait for the guest")
     };
     let gdb = async {
-        if let Some(client) = client {
-            client(Remote::connect(&socket).await).await;
+        if let (Some(client), Some(socket)) = (client, &socket) {
+            client(Remote::connect(socket.path()).await).await;
         }
     };
     let ((status, log), ()) = tokio::time::timeout(Duration::from_secs(120), async {
@@ -512,7 +514,6 @@ where
     })
     .await
     .expect("the guest and the GDB session finish");
-    let _ = std::fs::remove_file(&socket);
     assert_eq!(status, ExitStatus::Exited(0));
     log
 }

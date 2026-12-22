@@ -185,6 +185,13 @@ fn hold_exit_in_child(socket: i32) -> ! {
 
 #[test]
 fn external_listener_holds_native_exit_until_explicit_kill_and_reap() {
+    crate::run_isolated(
+        crate::isolated_name!(external_listener_holds_native_exit_until_explicit_kill_and_reap),
+        external_listener_holds_native_exit_until_explicit_kill_and_reap_isolated,
+    );
+}
+
+fn external_listener_holds_native_exit_until_explicit_kill_and_reap_isolated() {
     isolated(
         "external::external_listener_holds_native_exit_until_explicit_kill_and_reap",
         || {

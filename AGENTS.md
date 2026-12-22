@@ -41,19 +41,28 @@ the raw size and sha256 of every source file listed in
   and sha256), must update its pinned tuple in the same change and run
   `cargo test -p reverie-liteinst-artifact` at the exact head before
   submitting.
-- A catalog rebind is append-only history. Two enforcers divide it:
-  `scripts/check-catalog-bindings-append-only.rs` checks the three history
-  tables across revisions (every BASE row of
-  `CONTENT_REVERIE_CATALOG_BINDINGS`, `CONTENT_REVERIE_CATALOG_BINDING_SEALS`
-  and `rejected_prior` must survive unchanged at HEAD; a missing or emptied
-  table is refused), and the crate test in
+- A catalog rebind is append-only history, kept in tables that are strictly
+  sorted by (path, size, digest) so disjoint rebinds commute. Two enforcers
+  divide it: `scripts/check-catalog-bindings-append-only.rs` checks the
+  history tables across revisions (every BASE row of
+  `CONTENT_REVERIE_CATALOG_BINDINGS`, `CONTENT_REVERIE_CATALOG_ROW_SEALS`,
+  `POST_MIGRATION_BINDINGS` and `rejected_prior` must survive unchanged
+  at HEAD; a missing or emptied
+  table is refused, and the retired prefix-seals table is accepted as absent
+  only while the row seals cover every BASE binding), and the crate test in
   `reverie-liteinst-artifact/src/lib.rs` (`binding_seals_hold` and
-  `catalogue_rebinds_recorded`) checks the seal and the rejected record
+  `catalogue_rebinds_recorded`) checks the seals and the rejected record
   within one revision. When a pinned source changes: update its
-  `CONTENT_REVERIE_CATALOG` row; APPEND the new binding tuple to
-  `CONTENT_REVERIE_CATALOG_BINDINGS`, keeping the old tuple; append ONE
-  seal covering every binding to `CONTENT_REVERIE_CATALOG_BINDING_SEALS`;
-  and add the old tuple to the test module's `rejected_prior` list. Never
+  `CONTENT_REVERIE_CATALOG` row, keeping that table sorted; insert the new
+  binding tuple into `CONTENT_REVERIE_CATALOG_BINDINGS` at its sorted
+  position, keeping the old tuple; insert that binding's own row seal
+  (path, size, digest, SHA-256 of its `path\tsize\tdigest\n` line) into
+  `CONTENT_REVERIE_CATALOG_ROW_SEALS` at the same position; insert the new
+  tuple into `POST_MIGRATION_BINDINGS` at its sorted position, since the
+  crate test keeps the bindings exactly the pre-migration history plus
+  that table; and add the old tuple to the test module's `rejected_prior`
+  list at its sorted position.
+  Never
   remove or modify an existing history row. Run
   `scripts/check-catalog-bindings-append-only.rs` against the merge-base
   before submitting: its default BASE is the merge-base with

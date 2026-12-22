@@ -502,7 +502,17 @@ fn prepare_admission_geometry(
                         "core publication bundle budget exceeded",
                     ));
                 }
-                let plan = prepare_cpuid(image, *site)?;
+                let installed: Vec<&core::PatchPlan> = publisher
+                    .installed()
+                    .iter()
+                    .map(|item| item.plan())
+                    .collect();
+                let planned: Vec<&core::PatchPlan> = prepared
+                    .values()
+                    .map(|item: &PreparedCpuid| item.plan())
+                    .collect();
+                let occupied = known_occupied(image, &installed, &planned)?;
+                let plan = prepare_cpuid(image, *site, &occupied)?;
                 remaining(deadline)?;
                 let consumed = plan.consumed();
                 bundle.insert(consumed.start() & !(PAGE - 1));
@@ -545,7 +555,36 @@ pub(crate) fn new_core_identity() -> Result<core::CodeIdentity, GateError> {
     })
 }
 
-fn prepare_cpuid(image: &Image, site: Candidate) -> Result<PreparedCpuid, GateError> {
+/// Everything this owner already knows the child holds: the censused
+/// image, the allocations it has installed, and the ones earlier sites
+/// in this bundle have planned. Both gate owners reach planning through
+/// `prepare_admission`, so neither can plan over its own code. The
+/// adapter adds the callback, and publication still refreshes the
+/// child's actual mappings, refuses any overlap, and allocates with
+/// MAP_FIXED_NOREPLACE for whatever this owner could not know.
+fn known_occupied(
+    image: &Image,
+    installed: &[&core::PatchPlan],
+    planned: &[&core::PatchPlan],
+) -> Result<Vec<core::AddressRange>, GateError> {
+    let mut occupied = vec![
+        core::AddressRange::new(image.mapping.start, image.snapshot.bytes().len())
+            .map_err(GateError::Core)?,
+    ];
+    occupied.extend(
+        installed
+            .iter()
+            .chain(planned)
+            .flat_map(|plan| plan.parts().allocations.iter().map(|item| item.range)),
+    );
+    Ok(occupied)
+}
+
+fn prepare_cpuid(
+    image: &Image,
+    site: Candidate,
+    occupied: &[core::AddressRange],
+) -> Result<PreparedCpuid, GateError> {
     let offset = (site.address - image.mapping.start) as usize;
     let mut decoder = Decoder::with_ip(
         64,
@@ -597,6 +636,7 @@ fn prepare_cpuid(image: &Image, site: Candidate) -> Result<PreparedCpuid, GateEr
         code: &image.snapshot.bytes()[offset..offset + size],
         entries: &entries,
         allocation: &allocation,
+        occupied,
     })
     .map_err(GateError::Core)
 }

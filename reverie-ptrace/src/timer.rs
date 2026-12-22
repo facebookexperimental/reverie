@@ -6719,7 +6719,9 @@ mod tests {
                 programming_overflowed: false,
                 unnotified_overflows: 0,
                 overflow_point: None,
-                event_margin: get_pmu_config().skid_margin(),
+                // This fixture only cancels and releases resources; neither
+                // path uses a programming margin or requires a PMU profile.
+                event_margin: 0,
                 first_stage: None,
                 halved: None,
                 #[cfg(target_arch = "x86_64")]
@@ -6870,6 +6872,129 @@ mod tests {
         }
         let signo = unsafe { libc::sigtimedwait(&set, &mut info, &timeout) };
         (signo == super::MARKER_SIGNAL as i32).then_some(info)
+    }
+
+    /// Drive the calling thread's enabled timer counter until the kernel
+    /// has recorded at least `min_records` overflows of its current
+    /// programming and its notification is pending.
+    ///
+    /// The caller must prepare the programming first, block the timer
+    /// signal with none pending, and leave the counter enabled. This helper
+    /// doesn't assume that a fixed number of branches produces an overflow the kernel has
+    /// already handled: a lost or wrapped period just takes more branches,
+    /// and disabling only after the notification is pending means later
+    /// overflows coalesce into that one standard signal. Branches run
+    /// while the counter is off the PMU don't spend the branch budget,
+    /// which counts running work and thread CPU time, not wall time, so
+    /// a loaded host doesn't change what the test can observe.
+    fn settle_overflow(timer: &mut super::TimerImpl, period: u64, min_records: u64) {
+        fn thread_cpu_ns() -> u64 {
+            let mut time: libc::timespec = unsafe { core::mem::zeroed() };
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            assert_eq!(rc, 0, "CLOCK_THREAD_CPUTIME_ID");
+            (time.tv_sec as u64) * 1_000_000_000 + time.tv_nsec as u64
+        }
+        fn pending() -> bool {
+            let mut set: libc::sigset_t = unsafe { core::mem::zeroed() };
+            unsafe { libc::sigpending(&mut set) };
+            (unsafe { libc::sigismember(&set, super::MARKER_SIGNAL as i32) }) == 1
+        }
+
+        const CPU_BUDGET_NS: u64 = 2_000_000_000;
+        let start = thread_cpu_ns();
+        let branch_budget = period.saturating_mul(1_000);
+        let mut generated = 0u64;
+        let fail = |timer: &super::TimerImpl, generated: u64, what: &str| -> ! {
+            panic!(
+                "overflow didn't settle ({what}): period {period}, wanted \
+                 {min_records} records, generated {generated} branches, \
+                 counter {:?}, time_enabled/time_running {:?}, records \
+                 collected {}, notification pending {}, throttle records {:?}",
+                timer.timer.ctr_value(),
+                timer.timer.scheduling_times(),
+                timer.unnotified_overflows,
+                pending(),
+                timer.timer.throttle_records(),
+            )
+        };
+        let mut last_count = timer.timer.ctr_value().unwrap_or(0);
+        let mut stalls = 0u64;
+        let drive = |timer: &mut super::TimerImpl,
+                     generated: &mut u64,
+                     last_count: &mut u64,
+                     stalls: &mut u64| {
+            if *generated >= branch_budget {
+                fail(timer, *generated, "branch budget spent");
+            }
+            if thread_cpu_ns() - start > CPU_BUDGET_NS {
+                fail(timer, *generated, "thread CPU budget spent");
+            }
+            let before = timer.timer.scheduling_times();
+            crate::perf::do_branches(period);
+            // Let the kernel run the overflow interrupt's deferred work;
+            // the branches above are what makes progress either way.
+            unsafe { libc::sched_yield() };
+            // Branches run while the counter wasn't on the PMU can't
+            // overflow it, so they don't spend the branch budget. On a
+            // busy host the pinned counter can sit descheduled or
+            // throttled through a million branches and barely count; the
+            // thread CPU budget above is the backstop for that case. A
+            // counter that is running and still doesn't overflow spends
+            // the budget and fails by name, as it should. Without a
+            // mapped page there's no scheduling evidence, so every chunk
+            // counts, as before.
+            let after = timer.timer.scheduling_times();
+            let scheduled = match (before, after) {
+                (Some((enabled0, running0)), Some((enabled1, running1))) => {
+                    let enabled = enabled1.saturating_sub(enabled0);
+                    let running = running1.saturating_sub(running0);
+                    enabled == 0 || running.saturating_mul(2) >= enabled
+                }
+                _ => true,
+            };
+            // The metadata times can also sit unchanged while the kernel
+            // hasn't refreshed the page, and sample throttling stops a
+            // counter that's still scheduled: a period of a thousand
+            // overflows far above the kernel's sample-rate limit, so the
+            // first record can be followed by a counter that barely moves.
+            // The count itself is the ground truth. A chunk the counter
+            // mostly didn't see doesn't spend the branch budget, and the
+            // loop sleeps briefly, since unthrottling happens on the
+            // kernel's tick rather than after more branches. The sleep
+            // count and thread CPU time bound the wait.
+            let counted = timer.timer.ctr_value().unwrap_or(0);
+            if scheduled && counted.saturating_sub(*last_count) >= period / 2 {
+                *generated += period;
+            } else {
+                *stalls += 1;
+                if *stalls > 5_000 {
+                    fail(timer, *generated, "counter stopped advancing");
+                }
+                let pause = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 1_000_000,
+                };
+                unsafe { libc::nanosleep(&pause, core::ptr::null_mut()) };
+            }
+            *last_count = timer.timer.ctr_value().unwrap_or(counted);
+        };
+        // The kernel writes an overflow's record before it queues the
+        // notification, so a pending notification proves a record exists
+        // without collecting it. Collecting here would change the state
+        // under test: the unrecorded case unmaps the records and expects
+        // the timer not to know about them.
+        while !pending() {
+            drive(timer, &mut generated, &mut last_count, &mut stalls);
+        }
+        if min_records > 1 {
+            loop {
+                timer.collect_overflow_records();
+                if timer.unnotified_overflows >= min_records {
+                    break;
+                }
+                drive(timer, &mut generated, &mut last_count, &mut stalls);
+            }
+        }
     }
 
     /// Turns halved notifications on or off on this thread until dropped
@@ -7165,6 +7290,38 @@ mod tests {
         assert!(before < time && time < after, "{before} < {time} < {after}");
     }
 
+    /// The branch generator is assembly, so an optimizing build can't
+    /// elide it. A counter with a period far past the work should see
+    /// nearly every branch, in either profile.
+    #[test]
+    fn the_branch_generator_advances_the_counter() {
+        use reverie::Pid;
+
+        use super::TimerImpl;
+        use crate::perf::do_branches;
+
+        block_timer_signal();
+        let pid = Pid::from_raw(unsafe { libc::getpid() });
+        let tid = Pid::from_raw(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+        let mut timer = TimerImpl::new(pid, tid, false).expect("control requires a working PMU");
+        const BRANCHES: u64 = 1_000_000;
+        timer.prepare_notification(BRANCHES * 100).unwrap();
+        let before = timer.timer.ctr_value().unwrap();
+        do_branches(BRANCHES);
+        let after = timer.timer.ctr_value().unwrap();
+        timer.timer.disable().unwrap();
+        eprintln!(
+            "do_branches({BRANCHES}) advanced the counter by {}",
+            after - before
+        );
+        assert!(
+            after - before >= BRANCHES * 9 / 10,
+            "counter advanced {} for {BRANCHES} branches, times {:?}",
+            after - before,
+            timer.timer.scheduling_times()
+        );
+    }
+
     #[test]
     fn overflow_signal_provenance_requires_a_recorded_overflow() {
         use reverie::Pid;
@@ -7190,7 +7347,7 @@ mod tests {
         const PERIOD: u64 = 10_000;
 
         timer.prepare_notification(PERIOD).unwrap();
-        do_branches(PERIOD * 3);
+        settle_overflow(&mut timer, PERIOD, 1);
         timer.timer.disable().unwrap();
         let notification = take_timer_signal().expect("the counter overflowed");
         assert!(timer.owns_overflow_signal(&notification));
@@ -7200,17 +7357,23 @@ mod tests {
         assert!(timer.owns_overflow_signal(&notification));
         assert_eq!(timer.consume_overflow_signal(&notification), Ok(false));
 
-        // A new programming that has not overflowed owns nothing.
+        // A new programming that has not overflowed owns nothing. Disable
+        // it straight after programming: synthetic branches would make the
+        // ambient branches of the surrounding code spend part of the period.
         timer.prepare_notification(PERIOD).unwrap();
-        do_branches(PERIOD / 2);
         timer.timer.disable().unwrap();
-        assert_eq!(timer.consume_overflow_signal(&notification), Ok(false));
+        assert_eq!(
+            timer.consume_overflow_signal(&notification),
+            Ok(false),
+            "counter {:?}",
+            timer.timer.ctr_value()
+        );
         assert!(take_timer_signal_now().is_none());
 
         // An overflow whose notification is still pending survives both kinds
         // of reprogramming, and consuming it leaves the new programming armed.
         timer.prepare_notification(PERIOD).unwrap();
-        do_branches(PERIOD * 3);
+        settle_overflow(&mut timer, PERIOD, 1);
         timer.timer.disable().unwrap();
         timer
             .prepare_notification(super::SINGLESTEP_TIMEOUT_RCBS)
@@ -7220,13 +7383,13 @@ mod tests {
         assert!(take_timer_signal().is_some());
 
         timer.prepare_notification(PERIOD).unwrap();
-        do_branches(PERIOD * 3);
+        settle_overflow(&mut timer, PERIOD, 1);
         timer.timer.disable().unwrap();
         timer.prepare_notification(PERIOD).unwrap();
         assert_eq!(timer.consume_overflow_signal(&notification), Ok(true));
         assert_eq!(timer.consume_overflow_signal(&notification), Ok(false));
         assert!(take_timer_signal().is_some());
-        do_branches(PERIOD * 3);
+        settle_overflow(&mut timer, PERIOD, 1);
         timer.timer.disable().unwrap();
         assert!(take_timer_signal().is_some());
         assert_eq!(timer.consume_overflow_signal(&notification), Ok(true));
@@ -7237,11 +7400,11 @@ mod tests {
         // kernel may restart.
         for period in [PERIOD, PERIOD / 10] {
             timer.prepare_notification(period).unwrap();
-            do_branches(period * 7 / 2);
             // The counter keeps running, so unlike a stopped tracee's, its
-            // overflow interrupt can still be in flight. The kernel writes the
-            // record before it queues the notification.
-            assert!(wait_for_timer_signal_pending());
+            // overflow interrupt can still be in flight. Settle on several
+            // real records and the pending notification instead of assuming
+            // a fixed number of branches produced them.
+            settle_overflow(&mut timer, period, 2);
             assert_eq!(timer.consume_overflow_signal(&notification), Ok(true));
             let stopped_at = timer.timer.ctr_value().unwrap();
             do_branches(PERIOD * 3);
@@ -7282,7 +7445,7 @@ mod tests {
         let others = [other_signo, other_code, other_fd];
         for pending in [&[other_signo][..], &[other_code], &[other_fd], &others, &[]] {
             timer.prepare_notification(PERIOD).unwrap();
-            do_branches(PERIOD * 3);
+            settle_overflow(&mut timer, PERIOD, 1);
             timer.timer.disable().unwrap();
             assert!(timer.has_overflow_records());
             timer.expire_overflow_records(&[other_signo, other_code, other_fd, notification]);
@@ -7295,7 +7458,7 @@ mod tests {
 
         // Without records, even a real notification is not consumed.
         timer.prepare_notification(PERIOD).unwrap();
-        do_branches(PERIOD * 3);
+        settle_overflow(&mut timer, PERIOD, 1);
         timer.timer.disable().unwrap();
         let unrecorded = take_timer_signal().expect("the counter overflowed");
         timer.timer.unmap_sample_records();
@@ -8931,21 +9094,6 @@ mod tests {
         let short = format!("#{} SMP PREEMPT_DYNAMIC", "1".repeat(42));
         assert_eq!(short.len(), 63);
         assert!(!version_is_preempt_rt(&short));
-    }
-
-    /// Wait up to five seconds for a timer notification to be pending,
-    /// without taking it.
-    fn wait_for_timer_signal_pending() -> bool {
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(5) {
-            let mut pending: libc::sigset_t = unsafe { core::mem::zeroed() };
-            unsafe { libc::sigpending(&mut pending) };
-            if unsafe { libc::sigismember(&pending, super::MARKER_SIGNAL as i32) } == 1 {
-                return true;
-            }
-            std::hint::spin_loop();
-        }
-        false
     }
 
     fn take_timer_signal_now() -> Option<libc::siginfo_t> {

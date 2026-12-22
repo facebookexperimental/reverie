@@ -75,6 +75,10 @@ fn a_script_line_resolves_as_the_host_kernel_resolves_it() {
 /// file (ENOENT) natively and here.
 #[test]
 fn a_script_line_linux_refuses_is_refused_with_the_same_errno() {
+    const TEST: &str = "a_script_line_linux_refuses_is_refused_with_the_same_errno";
+    if !host_resources_is_child(TEST) {
+        return host_resources_run_isolated(TEST);
+    }
     let root = TestDir::new();
     for (name, line, errno) in [
         (
@@ -90,10 +94,11 @@ fn a_script_line_linux_refuses_is_refused_with_the_same_errno() {
     ] {
         let script = root.0.join(name);
         script_line_write_executable(&script, line.as_bytes());
-        let native = std::process::Command::new(&script)
-            .output()
-            .expect_err("Linux refuses the exec");
-        assert_eq!(native.raw_os_error(), Some(errno), "{name}: {native}");
+        assert_eq!(
+            host_resources_linux_execve_errno(&script),
+            errno,
+            "{name} natively"
+        );
         assert_eq!(
             script_line_resolve(&script).unwrap_err(),
             negative_errno(errno),

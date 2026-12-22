@@ -549,17 +549,18 @@ fn worker_finish_control(discard: bool, cleanup_panics: bool) {
     // No silent /dev/kvm skip: these backends own real resources, but no guest
     // instruction or vCPU run is needed to test the terminal owner protocol.
     let mut backend = KvmBackend::new(0x10000).expect("worker finish control requires /dev/kvm");
-    let mut child_backend =
-        KvmBackend::new(0x10000).expect("unstarted child control requires /dev/kvm");
+    let mut child_backend = KvmBackend::new_with_memory(backend.memory.clone(), None)
+        .expect("unstarted child control requires /dev/kvm");
     let group = backend.thread_group.clone();
     backend.is_guest_thread = true;
     backend.thread_ownership = ThreadOwnership::Tool;
-    let parent_slot = group.reserve_transport_slot(PARENT_TID).unwrap();
-    backend.thread_slot = Some(parent_slot);
+    let memory = backend.memory.clone();
+    let parent_slot = backend.vcpu.test_reserve_thread_slot(PARENT_TID);
     child_backend.thread_group = group.clone();
     child_backend.is_guest_thread = true;
     child_backend.thread_ownership = ThreadOwnership::Tool;
-    child_backend.thread_slot = Some(group.reserve_transport_slot(CHILD_TID).unwrap());
+    let child_slot = child_backend.vcpu.test_reserve_thread_slot(CHILD_TID);
+    assert_ne!(child_slot, parent_slot);
 
     let state = crate::executor::native_loaded_state(Path::new("/"));
     let lifecycle = state.task_lifecycle.clone();
@@ -705,7 +706,7 @@ fn worker_finish_control(discard: bool, cleanup_panics: bool) {
     assert_eq!(hook.entered.load(Ordering::SeqCst), 1);
     assert_eq!(hook.consumed.load(Ordering::SeqCst), 0);
     assert!(lifecycle.lock().unwrap().get(PARENT_TID).is_some());
-    assert!(group.transport_slots.lock().unwrap()[parent_slot]);
+    assert!(memory.test_transport_slots()[parent_slot]);
     assert!(group.reported_worker_panics.lock().unwrap().is_empty());
     for count in &counts {
         assert_eq!(count.polls.load(Ordering::SeqCst), 0);
@@ -763,7 +764,7 @@ fn worker_finish_control(discard: bool, cleanup_panics: bool) {
     assert_eq!(cleanup_panic_count(&diagnostic), secondary_addresses.len());
     assert_eq!(hook.consumed.load(Ordering::SeqCst), 1);
     assert!(lifecycle.lock().unwrap().get(PARENT_TID).is_none());
-    assert!(!group.transport_slots.lock().unwrap()[parent_slot]);
+    assert!(!memory.test_transport_slots()[parent_slot]);
     assert!(group.worker_handles.lock().unwrap().is_empty());
     assert!(group.worker_start_gates.lock().unwrap().is_empty());
     assert!(group.reported_worker_panics.lock().unwrap().is_empty());
@@ -829,8 +830,8 @@ fn unexpected_worker_preserves_prior_and_cross_consumer_payload_order() {
         backend.is_guest_thread = true;
         backend.thread_ownership = ThreadOwnership::Tool;
         let group = backend.thread_group.clone();
-        let slot = group.reserve_transport_slot(PARENT_TID).unwrap();
-        backend.thread_slot = Some(slot);
+        let memory = backend.memory.clone();
+        let slot = backend.vcpu.test_reserve_thread_slot(PARENT_TID);
         let state = crate::executor::native_loaded_state(Path::new("/"));
         let lifecycle = state.task_lifecycle.clone();
         let leader = ElfExecutor::new(state, false);
@@ -932,7 +933,7 @@ fn unexpected_worker_preserves_prior_and_cross_consumer_payload_order() {
         assert_eq!(callback_drops.load(Ordering::SeqCst), 1);
         assert!(owner.take().is_empty());
         assert!(lifecycle.lock().unwrap().get(PARENT_TID).is_none());
-        assert!(!group.transport_slots.lock().unwrap()[slot]);
+        assert!(!memory.test_transport_slots()[slot]);
         for count in &counts {
             assert_eq!(count.polls.load(Ordering::SeqCst), 1);
             assert_eq!(count.drops.load(Ordering::SeqCst), 1);

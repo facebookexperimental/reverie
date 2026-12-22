@@ -259,6 +259,43 @@ impl PartialEq for SignalFdCarrier {
 }
 impl Eq for SignalFdCarrier {}
 
+/// The mutable mask of one signalfd open file description, shared by
+/// every descriptor alias and by an in-flight duplicate capture.
+/// Linux mutates this mask in the shared `signalfd_ctx`, so an update
+/// after a duplicate has been captured but before it is installed
+/// still applies to that duplicate.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedSignalFdMask(Arc<Mutex<KernelSigset>>);
+
+impl SharedSignalFdMask {
+    pub(crate) fn new(mask: KernelSigset) -> Self {
+        Self(Arc::new(Mutex::new(mask)))
+    }
+
+    pub(crate) fn snapshot(&self) -> KernelSigset {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn contains(&self, signal: i32) -> bool {
+        self.snapshot().contains(signal)
+    }
+
+    pub(crate) fn replace(&self, mask: KernelSigset) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = mask;
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl PartialEq for SharedSignalFdMask {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+impl Eq for SharedSignalFdMask {}
+
 /// A thread waiting in a host poll that includes signalfds. Their eventfd
 /// keepers show only the process's shared queue, so a covered signal queued
 /// for this thread alone wakes the wait through `wake` instead.
@@ -312,7 +349,7 @@ impl Eq for SignalFdWaiter {}
 pub struct ProcessSignalState {
     pub(crate) dispositions: BTreeMap<i32, KernelSigaction>,
     pub(crate) shared_pending: StandardPendingSignals,
-    pub(crate) signalfd_masks: BTreeMap<i32, Arc<KernelSigset>>,
+    pub(crate) signalfd_masks: BTreeMap<i32, SharedSignalFdMask>,
     pub(crate) signalfd_carriers: BTreeMap<i32, SignalFdCarrier>,
     pub(crate) pending_generations: PendingSignalGenerations,
     pub(crate) dequeue_enabled: bool,
@@ -419,14 +456,39 @@ impl ProcessSignalState {
     }
 }
 
+/// The alternate stack a task starts with: no address, no flags and no size.
+/// `sigaltstack` still reports SS_DISABLE for it, since `sas_ss_flags`
+/// (include/linux/sched/signal.h:605-611 at v7.1.3) answers SS_DISABLE for a
+/// stack with no size, but a request for `{0, 0, 0}` itself succeeds by
+/// `do_sigaltstack`'s no-change return (kernel/signal.c:4423-4426 at v7.1.3).
+pub(crate) const INITIAL_ALTSTACK: GuestStack = GuestStack {
+    sp: 0,
+    flags: 0,
+    size: 0,
+};
+
+/// The stack `sas_ss_reset` leaves, and an explicit SS_DISABLE stores: no
+/// address or size, with SS_DISABLE in the flags as given.
+pub(crate) const DISABLED_ALTSTACK: GuestStack = GuestStack {
+    sp: 0,
+    flags: libc::SS_DISABLE,
+    size: 0,
+};
+
 /// Signal state private to one guest thread.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Eq, PartialEq))]
 pub(crate) struct ThreadSignalState {
     pub(crate) blocked: KernelSigset,
     /// The alternate stack as Linux's task holds it (`sas_ss_sp`,
-    /// `sas_ss_flags` and `sas_ss_size`), with `None` for the disabled stack
-    /// Linux starts with and resets to: no address or size and SS_DISABLE.
+    /// `sas_ss_flags` and `sas_ss_size`). `None` is only the raw state a task
+    /// starts with, `{0, 0, 0}` (`INITIAL_ALTSTACK`): the init task is zeroed,
+    /// fork copies it, and exec clears the address and size while keeping the
+    /// flags, so it reaches a guest that never touched the stack. It is not
+    /// the disabled stack. `sas_ss_reset` (include/linux/sched/signal.h:613-618
+    /// at v7.1.3) and an explicit SS_DISABLE both store `{0, SS_DISABLE, 0}`
+    /// (`DISABLED_ALTSTACK`, as `Some`), and `do_sigaltstack` distinguishes
+    /// the two, because its no-change return compares the raw fields.
     pub(crate) altstack: Option<GuestStack>,
     pub(crate) pending: StandardPendingSignals,
     /// A Tool observes eligible ignored signals before the final disposition,
@@ -467,7 +529,18 @@ impl ThreadSignalState {
     pub(crate) fn for_clone_thread(&self) -> Self {
         Self {
             blocked: self.blocked,
-            altstack: None,
+            // A new thread gets sas_ss_reset, not the task's initial state:
+            // the parent's stack does not carry over, and the flags a fresh
+            // thread holds are SS_DISABLE (a {0, 0, 0} request there is
+            // ENOMEM natively, where the initial thread's succeeds). Linux's
+            // fork reset is narrower than "cloned": it fires only for
+            // CLONE_VM without CLONE_VFORK (kernel/fork.c:2323-2325 at
+            // v7.1.3), so a vfork child inherits the stack. That child goes
+            // through for_fork above, which copies it, and a CLONE_VM
+            // process without vfork is refused outright, so no admitted
+            // shape resets the wrong one. SS_AUTODISARM also resets, on
+            // delivery (kernel/signal.c:3075-3076).
+            altstack: Some(DISABLED_ALTSTACK),
             pending: StandardPendingSignals::default(),
             observe_ignored: self.observe_ignored,
             saved_sigmask: None,
@@ -867,7 +940,7 @@ mod tests {
         );
         let cloned = thread.for_clone_thread();
         assert_eq!(cloned.blocked, thread.blocked);
-        assert_eq!(cloned.altstack, None);
+        assert_eq!(cloned.altstack, Some(DISABLED_ALTSTACK));
         assert!(
             !cloned
                 .pending
@@ -900,8 +973,13 @@ mod tests {
             })
         );
         let mut disabled = thread.clone();
-        disabled.altstack = None;
-        assert_eq!(disabled.after_exec().altstack, None);
+        disabled.altstack = Some(DISABLED_ALTSTACK);
+        assert_eq!(disabled.after_exec().altstack, Some(DISABLED_ALTSTACK));
+        // The initial state survives exec as itself: exec clears an address
+        // and size that are already zero and keeps the zero flags.
+        let mut initial = thread.clone();
+        initial.altstack = None;
+        assert_eq!(initial.after_exec().altstack, None);
         assert!(
             executed
                 .pending

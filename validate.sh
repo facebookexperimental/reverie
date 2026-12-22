@@ -467,6 +467,14 @@ run_test_check() {
         "$LIBTEST_COUNTS_TOOL" run "$counts_file" -- "$@"
 }
 
+run_harness_free_check() {
+    local name=$1
+    shift
+    local counts_file="$VALIDATION_TEST_COUNTS_DIR/${#ledger_gate_names[@]}.json"
+    run_check_impl "$name" "$counts_file" \
+        "$LIBTEST_COUNTS_TOOL" run-harness-free "$counts_file" -- "$@"
+}
+
 if ((SELF_TEST_GATE_COUNTS == 1)); then
     set -e
     reset_self_test_gates() {
@@ -883,46 +891,62 @@ derive_nextest_skip_filter() {
 }
 
 DAG_UNIVERSE_TOTAL=0
+DAG_NEXTEST_NAMES=()
 
 # Record one DAG node as a ledger gate, with the same counts refusals as
 # run_check_impl: a passing counted node whose counts are missing,
 # malformed, or internally inconsistent is refused (status 2).
 ingest_dag_gate() {
-    local name=$1 status=$2 seconds=$3 counts_file=$4
+    local name=$1 status=$2 seconds=$3 counts_file=$4 kind=${5:--} expected=${6:--}
     local counts counts_extra gate_executed=null gate_passed=null gate_filtered=null
     checks=$((checks + 1))
     printf '== %s ==\nDAG node status: %s (%ss)\n' "$name" "$status" "$seconds" >>"$LOG_FILE"
     if [[ $counts_file != - ]]; then
         local counts_path="$ROOT_DIR/$counts_file"
-        if [[ $counts_file == *counts-test-* ]]; then
-            # Counted nextest node: side files are part of its evidence.
-            local side
-            for side in skips.txt flaky.txt universe universe-names.txt; do
-                if [[ ! -f ${counts_path%.json}.$side ]]; then
-                    printf 'count evidence refused: missing %s side file for %s\n' \
-                        "$side" "$name" >>"$LOG_FILE"
+        if [[ $kind == nextest || $kind == harness-free ]]; then
+            # One verified read carries the whole evidence: counts, the
+            # skip/flaky records and the universe names. Nothing below
+            # re-reads the files, and a refusal leaves the counts null.
+            # Only a nextest universe joins the workspace partition: the
+            # harness-free oracles are test = false, so nextest never
+            # lists them and their universe is the oracles themselves.
+            local evidence universe record_count
+            local -a verify_args=("$kind" "$counts_path")
+            [[ $expected == - ]] || verify_args+=("$expected")
+            if evidence=$("$LIBTEST_COUNTS_TOOL" verify "${verify_args[@]}" 2>>"$LOG_FILE"); then
+                local -a evidence_lines=()
+                mapfile -t evidence_lines <<<"$evidence"
+                read -r universe gate_executed gate_passed gate_filtered record_count counts_extra \
+                    <<<"${evidence_lines[0]:-}"
+                if [[ -n $counts_extra || ! $universe =~ ^[0-9]+$ ||
+                    ! $record_count =~ ^[0-9]+$ ||
+                    ${#evidence_lines[@]} -ne $((1 + record_count + universe)) ]] ||
+                    ! is_supported_test_count "$gate_executed" ||
+                    ! is_supported_test_count "$gate_passed" ||
+                    ! is_supported_test_count "$gate_filtered"; then
+                    printf 'count evidence refused: malformed verified evidence for %s\n' "$name" >>"$LOG_FILE"
+                    gate_executed=null; gate_passed=null; gate_filtered=null
                     if ((status == 0)); then status=2; fi
-                fi
-            done
-            if [[ -f ${counts_path%.json}.skips.txt ]]; then
-                cat "${counts_path%.json}.skips.txt" >>"$LOG_FILE"
-            fi
-            if [[ -f ${counts_path%.json}.flaky.txt ]]; then
-                cat "${counts_path%.json}.flaky.txt" >>"$LOG_FILE"
-            fi
-            if [[ -f ${counts_path%.json}.universe ]]; then
-                local universe
-                universe=$(cat "${counts_path%.json}.universe")
-                if [[ $universe =~ ^[0-9]+$ ]]; then
-                    DAG_UNIVERSE_TOTAL=$((DAG_UNIVERSE_TOTAL + universe))
                 else
-                    printf 'count evidence refused: malformed universe for %s\n' \
-                        "$name" >>"$LOG_FILE"
-                    if ((status == 0)); then status=2; fi
+                    local i
+                    for ((i = 1; i <= record_count; i++)); do
+                        printf '%s\n' "${evidence_lines[i]}" >>"$LOG_FILE"
+                    done
+                    if [[ $kind == nextest ]]; then
+                        DAG_UNIVERSE_TOTAL=$((DAG_UNIVERSE_TOTAL + universe))
+                        DAG_NEXTEST_NAMES+=("${evidence_lines[@]:1+record_count}")
+                    fi
+                    if ((status == 0 && gate_passed != gate_executed)); then
+                        printf 'count evidence refused: passing gate recorded %s passed of %s executed tests; rerun the counted test command\n' \
+                            "$gate_passed" "$gate_executed" >>"$LOG_FILE"
+                        status=2
+                    fi
                 fi
+            else
+                printf 'count evidence refused: %s side files for %s\n' "$kind" "$name" >>"$LOG_FILE"
+                if ((status == 0)); then status=2; fi
             fi
-        fi
-        if counts=$("$LIBTEST_COUNTS_TOOL" read "$counts_path" 2>>"$LOG_FILE") &&
+        elif counts=$("$LIBTEST_COUNTS_TOOL" read "$counts_path" 2>>"$LOG_FILE") &&
             read -r gate_executed gate_passed gate_filtered counts_extra <<<"$counts" &&
             [[ -z $counts_extra ]] &&
             is_supported_test_count "$gate_executed" &&
@@ -983,10 +1007,10 @@ run_validation_dag() {
         record_ledger_gate "Validation DAG evidence" 2 0 null null null
         return 0
     fi
-    local g_name g_status g_seconds g_counts
-    while IFS=$'\t' read -r g_name g_status g_seconds g_counts; do
+    local g_name g_status g_seconds g_counts g_kind g_expected
+    while IFS=$'\t' read -r g_name g_status g_seconds g_counts g_kind g_expected; do
         [[ -n $g_name ]] || continue
-        ingest_dag_gate "$g_name" "$g_status" "$g_seconds" "$g_counts"
+        ingest_dag_gate "$g_name" "$g_status" "$g_seconds" "$g_counts" "$g_kind" "$g_expected"
     done <<<"$gates_tsv"
     # Partition invariant: the test nodes' discovery universes must sum
     # to the workspace test list produced by build.test_binaries, so a
@@ -997,38 +1021,45 @@ run_validation_dag() {
             "$ROOT_DIR/target/validate/list-full.json" 2>>"$LOG_FILE") || listed=
     fi
     checks=$((checks + 1))
-    if [[ -n $listed && $listed == "$DAG_UNIVERSE_TOTAL" ]]; then
-        printf "PASS: Test partition coverage (%s tests)\n" "$listed"
-        record_ledger_gate "Test partition coverage" 0 0 null null null
-    else
-        failures=$((failures + 1))
-        printf 'FAIL: Test partition coverage (nodes cover %s, workspace lists %s; log: %s)\n' \
-            "$DAG_UNIVERSE_TOTAL" "${listed:-unknown}" "$LOG_FILE" >&2
-        # Name the tests behind the counts: workspace tests in no
-        # node's universe-names side file, and covered names the
-        # workspace no longer lists.
-        local partition_diff=
-        if [[ -f $ROOT_DIR/target/validate/list-full.json ]]; then
-            partition_diff=$(python3 -c '
-import glob, json, os, sys
+    # Exact sets, not just counts: a same-size substitution, a name two
+    # nodes both claim, or a stale name each fail here by name. Names
+    # keep their full qualifying identity (binary id plus test), and
+    # host refusals stay accounted through the skip records above.
+    local partition_diff=
+    local partition_status=0
+    if [[ -f $ROOT_DIR/target/validate/list-full.json ]]; then
+        partition_diff=$(printf '%s
+' "${DAG_NEXTEST_NAMES[@]}" | python3 -c '
+import json, sys
 data = json.load(open(sys.argv[1]))
 workspace = set()
 for binary_id, suite in data["rust-suites"].items():
     for test in suite["testcases"]:
         workspace.add(binary_id + " " + test)
-covered = set()
-for path in glob.glob(os.path.join(sys.argv[2], "counts-test-*.universe-names.txt")):
-    for line in open(path):
-        line = line.strip()
-        if line:
-            covered.add(line)
-for name in sorted(workspace - covered):
+if data["test-count"] != len(workspace):
+    print("LIST-COUNT-MISMATCH %s %s" % (data["test-count"], len(workspace)))
+covered = [line for line in sys.stdin.read().splitlines() if line]
+seen = set()
+for name in covered:
+    if name in seen:
+        print("DUPLICATED " + name)
+    seen.add(name)
+for name in sorted(workspace - seen):
     print("UNCOVERED " + name)
-for name in sorted(covered - workspace):
+for name in sorted(seen - workspace):
     print("NOT-LISTED " + name)
-' "$ROOT_DIR/target/validate/list-full.json" \
-                "$ROOT_DIR/target/validate" 2>>"$LOG_FILE") || partition_diff=
-        fi
+' "$ROOT_DIR/target/validate/list-full.json" 2>>"$LOG_FILE") || partition_status=2
+    else
+        partition_status=2
+    fi
+    if [[ -n $listed && $listed == "$DAG_UNIVERSE_TOTAL" && -z $partition_diff && $partition_status == 0 ]]; then
+        printf "PASS: Test partition coverage (%s tests)
+" "$listed"
+        record_ledger_gate "Test partition coverage" 0 0 null null null
+    else
+        failures=$((failures + 1))
+        printf 'FAIL: Test partition coverage (nodes cover %s, workspace lists %s; log: %s)\n' \
+            "$DAG_UNIVERSE_TOTAL" "${listed:-unknown}" "$LOG_FILE" >&2
         if [[ -n $partition_diff ]]; then
             printf '%s\n' "$partition_diff" >&2
             printf '%s\n' "$partition_diff" >>"$LOG_FILE"
@@ -1074,7 +1105,7 @@ export -n REVERIE_LITEINST_PRELOAD REVERIE_LITEINST_TEST_RUNTIME_MANIFEST \
 run_test_check "Documentation tests" cargo test --workspace --doc --features "$STABLE_FEATURES"
 # LiteInst's two `harness = false` oracles are `test = false` (they refuse
 # libtest arguments), so "Test regular workspace cases" does not run them.
-run_check "LiteInst harness-free oracles" cargo test --workspace --features "$STABLE_FEATURES" \
+run_harness_free_check "Tests: LiteInst harness-free oracles" cargo test --workspace --features "$STABLE_FEATURES" \
     --test precontext_native --test exec_backing_cleanup
 # Every backend this host has, against the ledger for its environment; a
 # backend whose inputs are missing is refused by name, and a host with no

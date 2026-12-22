@@ -261,6 +261,60 @@ pub fn plan_install(request: &InstallRequest<'_>) -> Result<PlannedInstall, Refu
     plan_install_detailed(request).map_err(|failure| failure.reason)
 }
 
+/// Plans code that will run in another process, against that target's
+/// occupancy rather than this process's maps.
+///
+/// `occupied` holds the target ranges the caller certifies, including any
+/// prior planned or installed allocations and the callback's full extent.
+/// Their union must cover the source function; this entry refuses otherwise,
+/// since an empty or source-free list almost always means the caller passed
+/// the wrong census. Ranges may overlap or arrive in any order. This entry
+/// also holds back everything it knows itself, whatever the caller passed:
+/// the complete source snapshot, which the plan reads in full, and the
+/// callback entry the generated code calls. Every tactic then places its
+/// candidates against that whole set, so a blocked first candidate gives
+/// way to a later one and an exhausted schedule refuses by name.
+/// Publication must still refuse any overlap with the target's actual
+/// mappings and allocate without replacing them. Reading the publisher's
+/// maps here made placement depend on the publisher's own layout, so a
+/// non-PIE publisher holding the low address space refused low target sites.
+pub fn plan_install_remote(
+    request: &InstallRequest<'_>,
+    occupied: &[AddressRange],
+) -> Result<PlannedInstall, Refusal> {
+    if !union_covers(occupied, request.function) {
+        return Err(Refusal::InvalidPlan);
+    }
+    let mut known = occupied.to_vec();
+    known.push(AddressRange::new(request.base_address, request.code.len())?);
+    known.push(AddressRange::new(request.hook as usize as u64, 1)?);
+    plan_install_core(&PlanningRequest::remote(request, &known)).map_err(|failure| failure.reason)
+}
+
+/// Whether the union of `ranges` covers every byte of `target`. Adjacent
+/// and overlapping ranges count, in any order, and one missing byte fails.
+fn union_covers(ranges: &[AddressRange], target: AddressRange) -> bool {
+    let mut held: Vec<_> = ranges
+        .iter()
+        .map(|range| (range.start(), range.end()))
+        .collect();
+    held.sort_unstable();
+    let mut cursor = target.start();
+    for (start, end) in held {
+        if end <= cursor {
+            continue;
+        }
+        if start > cursor {
+            return false;
+        }
+        cursor = end;
+        if cursor >= target.end() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Planning entrypoint retaining all bounded candidate refusal evidence.
 pub fn plan_install_detailed(
     request: &InstallRequest<'_>,
@@ -3111,6 +3165,293 @@ mod tests {
             plan_install(&request),
             Err(Refusal::AllocationUnavailable)
         ));
+    }
+
+    #[test]
+    fn remote_planning_uses_target_occupancy_for_a_low_layout() {
+        // A non-PIE target image at 0x400000, as the launch gate censuses.
+        // The publisher's own layout must not enter into it: with only the
+        // target image occupied the pun plans, while target occupancy that
+        // covers the whole near window still refuses by name.
+        let pc = 0x401000;
+        let code = [0x0f, 0xa2, 0xbf, 1, 0, 0, 0, 0x90];
+        let scope = AddressRange::new(0x400000, 8192).unwrap();
+        let identity = CodeIdentity {
+            source: SourceIdentity([2; 32]),
+            mapping: 2,
+            generation: 1,
+        };
+        let entries = LegalEntrySet {
+            identity,
+            scope,
+            provenance: EntryProvenance::Declared("low remote target regression".into()),
+            completeness: EntryCompleteness::AllInstructionHeads,
+            entries: [pc, pc + 2, pc + 7]
+                .into_iter()
+                .map(|address| LegalEntry {
+                    address,
+                    requires_endbr: false,
+                })
+                .collect(),
+            resumes: ResumeObligation::Enumerated(vec![pc, pc + 2, pc + 7]),
+        };
+        let allocation = AllocationPolicy::near(pc).unwrap();
+        let request = InstallRequest {
+            identity,
+            code: &code,
+            base_address: pc,
+            function: AddressRange::new(pc, code.len()).unwrap(),
+            block: AddressRange::new(pc, 2).unwrap(),
+            logical_pc: pc,
+            entries: &entries,
+            hook: noop,
+            semantics: HookSemantics::ReplaceFirst,
+            allocation: &allocation,
+            search: SearchPolicy {
+                tactics: TacticPolicy::GeneralizedPunOnly,
+                max_upstream_bytes: 0,
+                max_displaced_bytes: 2,
+                max_sites: 1,
+            },
+        };
+        let plan = plan_install_remote(&request, &[scope]).expect("low target plans");
+        assert_eq!(plan.plan().parts().logical_pc, pc);
+        assert!(!plan.plan().parts().allocations.is_empty());
+        assert!(
+            plan.plan()
+                .parts()
+                .allocations
+                .iter()
+                .all(|allocation| !allocation.range.overlaps(scope)),
+            "chosen allocation must be disjoint from the target scope"
+        );
+        assert!(matches!(
+            plan_install_remote(&request, &[]),
+            Err(Refusal::InvalidPlan)
+        ));
+        let elsewhere = AddressRange::new(0x10000000, 4096).unwrap();
+        assert!(matches!(
+            plan_install_remote(&request, &[elsewhere]),
+            Err(Refusal::InvalidPlan)
+        ));
+        // Overlapping ranges in no particular order still plan disjointly.
+        let unordered = [
+            AddressRange::new(0x402000, 8192).unwrap(),
+            scope,
+            AddressRange::new(0x3ff000, 8192).unwrap(),
+            scope,
+        ];
+        let plan = plan_install_remote(&request, &unordered).expect("unordered target plans");
+        assert!(!plan.plan().parts().allocations.is_empty());
+        assert!(plan.plan().parts().allocations.iter().all(|allocation| {
+            unordered
+                .iter()
+                .all(|range| !allocation.range.overlaps(*range))
+        }));
+        let everything = AddressRange::new(0x10000, 1usize << 31).unwrap();
+        assert!(matches!(
+            plan_install_remote(&request, &[everything]),
+            Err(Refusal::AllocationUnavailable)
+        ));
+    }
+
+    struct RemotePun {
+        pc: u64,
+        code: Vec<u8>,
+        entries: LegalEntrySet,
+        allocation: AllocationPolicy,
+        identity: CodeIdentity,
+    }
+
+    impl RemotePun {
+        fn new(pc: u64, snapshot_len: usize) -> Self {
+            let mut code = vec![0x90; snapshot_len];
+            // CPUID; mov edi, 1; nop. The pun window starts at
+            // pc + 5 + 0x1_bf00 and spans 256 bytes.
+            code[..8].copy_from_slice(&[0x0f, 0xa2, 0xbf, 1, 0, 0, 0, 0x90]);
+            let identity = CodeIdentity {
+                source: SourceIdentity([3; 32]),
+                mapping: 3,
+                generation: 1,
+            };
+            let entries = LegalEntrySet {
+                identity,
+                scope: AddressRange::new(pc, snapshot_len).unwrap(),
+                provenance: EntryProvenance::Declared("remote occupancy regression".into()),
+                completeness: EntryCompleteness::AllInstructionHeads,
+                entries: [pc, pc + 2, pc + 7]
+                    .into_iter()
+                    .map(|address| LegalEntry {
+                        address,
+                        requires_endbr: false,
+                    })
+                    .collect(),
+                resumes: ResumeObligation::Enumerated(vec![pc, pc + 2, pc + 7]),
+            };
+            Self {
+                pc,
+                code,
+                entries,
+                allocation: AllocationPolicy::near(pc).unwrap(),
+                identity,
+            }
+        }
+
+        fn request(&self) -> InstallRequest<'_> {
+            InstallRequest {
+                identity: self.identity,
+                code: &self.code,
+                base_address: self.pc,
+                function: AddressRange::new(self.pc, 8).unwrap(),
+                block: AddressRange::new(self.pc, 2).unwrap(),
+                logical_pc: self.pc,
+                entries: &self.entries,
+                hook: noop,
+                semantics: HookSemantics::ReplaceFirst,
+                allocation: &self.allocation,
+                search: SearchPolicy {
+                    tactics: TacticPolicy::GeneralizedPunOnly,
+                    max_upstream_bytes: 0,
+                    max_displaced_bytes: 2,
+                    max_sites: 1,
+                },
+            }
+        }
+    }
+
+    fn remote_allocations(plan: &PlannedInstall) -> Vec<AddressRange> {
+        plan.plan()
+            .parts()
+            .allocations
+            .iter()
+            .map(|allocation| allocation.range)
+            .collect()
+    }
+
+    #[test]
+    fn remote_planning_protects_the_entire_snapshot_for_both_tactics() {
+        let pc = 0x401000;
+        let function = AddressRange::new(pc, 8).unwrap();
+        // Caller occupancy covers only the function. The pun window
+        // 0x41_cf05..0x41_d005 crosses into the page after this snapshot,
+        // so placement must take that page rather than the snapshot's.
+        let crossing = RemotePun::new(pc, 0x1_c000);
+        let snapshot = AddressRange::new(pc, 0x1_c000).unwrap();
+        let plan = plan_install_remote(&crossing.request(), &[function]).unwrap();
+        assert!(
+            remote_allocations(&plan)
+                .iter()
+                .all(|range| !range.overlaps(snapshot)),
+            "pun allocation {:?} lies in snapshot {snapshot:?}",
+            remote_allocations(&plan)
+        );
+        // The reviewed probe exactly: eight function bytes, a snapshot
+        // through 0x421000, and no pun candidate outside it.
+        let reviewed = RemotePun::new(pc, 0x2_0000);
+        assert!(matches!(
+            plan_install_remote(&reviewed.request(), &[function]),
+            Err(Refusal::AllocationUnavailable)
+        ));
+
+        // Relocation reads the same known occupancy: its first candidate
+        // sits inside this snapshot, and a later one does not.
+        let mut code = vec![0x90; 0x1_2000];
+        code[..6].copy_from_slice(&[0x48, 0x89, 0xd8, 0x48, 0x89, 0xc1]);
+        let identity = crossing.identity;
+        let entries = LegalEntrySet {
+            identity,
+            scope: AddressRange::new(pc, code.len()).unwrap(),
+            provenance: EntryProvenance::Declared("remote relocation regression".into()),
+            completeness: EntryCompleteness::Complete,
+            entries: vec![LegalEntry {
+                address: pc,
+                requires_endbr: false,
+            }],
+            resumes: ResumeObligation::NoneExist,
+        };
+        let function = AddressRange::new(pc, 16).unwrap();
+        let snapshot = AddressRange::new(pc, code.len()).unwrap();
+        let request = InstallRequest {
+            identity,
+            code: &code,
+            base_address: pc,
+            function,
+            block: function,
+            logical_pc: pc,
+            entries: &entries,
+            hook: noop,
+            semantics: HookSemantics::Observe,
+            allocation: &crossing.allocation,
+            search: SearchPolicy {
+                tactics: TacticPolicy::RelocationOnly,
+                ..SearchPolicy::default()
+            },
+        };
+        let plan = plan_install_remote(&request, &[function]).unwrap();
+        assert!(
+            remote_allocations(&plan)
+                .iter()
+                .all(|range| !range.overlaps(snapshot)),
+            "relocation allocation {:?} lies in snapshot {snapshot:?}",
+            remote_allocations(&plan)
+        );
+    }
+
+    #[test]
+    fn remote_function_coverage_uses_the_union_in_either_order() {
+        let pc = 0x401000;
+        let fixture = RemotePun::new(pc, 8);
+        let range = |start: u64, len: usize| AddressRange::new(start, len).unwrap();
+        for covered in [
+            [range(pc, 4), range(pc + 4, 4)], // adjacent
+            [range(pc + 4, 4), range(pc, 4)],
+            [range(pc, 6), range(pc + 2, 6)], // overlapping
+            [range(pc + 2, 6), range(pc, 6)],
+        ] {
+            let plan = plan_install_remote(&fixture.request(), &covered)
+                .unwrap_or_else(|error| panic!("{covered:?} covers the function: {error:?}"));
+            assert!(
+                remote_allocations(&plan)
+                    .iter()
+                    .all(|allocation| covered.iter().all(|held| !allocation.overlaps(*held)))
+            );
+        }
+        // One uncovered byte anywhere still refuses, in either order.
+        for hole in [
+            [range(pc, 3), range(pc + 4, 4)],
+            [range(pc + 4, 4), range(pc, 3)],
+            [range(pc + 1, 4), range(pc + 4, 4)],
+            [range(pc, 4), range(pc + 4, 3)],
+        ] {
+            assert!(
+                matches!(
+                    plan_install_remote(&fixture.request(), &hole),
+                    Err(Refusal::InvalidPlan)
+                ),
+                "{hole:?} leaves a hole"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_planning_does_not_allocate_over_its_callback() {
+        // Aim the pun window across the end of the callback's own page.
+        // The first candidate would take that page; the next page is free.
+        let callback = noop as HookCallback as usize as u64;
+        let callback_page = AddressRange::new(callback & !4095, 4096).unwrap();
+        let window = callback_page.end() - 0x80;
+        let pc = window - 5 - 0x1_bf00;
+        let fixture = RemotePun::new(pc, 8);
+        let function = AddressRange::new(pc, 8).unwrap();
+        let plan = plan_install_remote(&fixture.request(), &[function]).unwrap();
+        assert!(
+            remote_allocations(&plan)
+                .iter()
+                .all(|range| !range.overlaps(callback_page)),
+            "allocation {:?} lies over callback page {callback_page:?}",
+            remote_allocations(&plan)
+        );
+        assert_eq!(remote_allocations(&plan)[0].start(), callback_page.end());
     }
 }
 

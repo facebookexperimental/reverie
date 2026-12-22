@@ -63,6 +63,22 @@ buck_filegroup(
     visibility = ["//hermetic_infra/hermit:"],
 )
 
+# The Reverie sources Hermit's crates include by #[path]
+# (hermit-cli/tests/liteinst_allocator.rs and liteinst_stacks.rs), at their
+# repository paths, for Hermit's pinned-rustfmt contract test
+# (//hermetic_infra/hermit/fb-only/contract_checks:check-rustfmt-roots-gate):
+# rustfmt follows those modules from their crate roots, as cargo fmt does,
+# so they must be in its tree. A new #[path] into Reverie that this list
+# lacks fails that test, naming the module it cannot resolve.
+buck_filegroup(
+    name = "hermit-path-modules",
+    srcs = [
+        "reverie-liteinst/tests/support/stack_observation.rs",
+        "scripts/m1_contract.rs",
+    ],
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)
+
 # Some tests don't work when a sanitizer is in use (i.e., with @mode/dev). This
 # makes it easy to conditionally compile them with `#[cfg(not(sanitized))]`.
 sanitized_feature = selects.apply(
@@ -144,6 +160,7 @@ rust_library(
         "fbsource//third-party/rust:typed-arena",
         ":reverie-process",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal",
     ],
 )
 
@@ -228,6 +245,7 @@ rust_library(
         "fbsource//third-party/rust:typed-arena",
         ":reverie-process",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal",
     ],
 )
 
@@ -476,6 +494,7 @@ rust_library(
         "fbsource//third-party/rust:tracing",
         "fbsource//third-party/rust:tracing-subscriber",
         "fbsource//third-party/rust:unwind",
+        "fbsource//third-party/rust:zerocopy",
         ":safeptrace",
     ],
 )
@@ -545,6 +564,7 @@ rust_unittest(
         "fbsource//third-party/rust:tracing",
         "fbsource//third-party/rust:tracing-subscriber",
         "fbsource//third-party/rust:unwind",
+        "fbsource//third-party/rust:zerocopy",
         ":safeptrace",
     ],
 )
@@ -683,6 +703,7 @@ rust_library(
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
     })
     + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    test_deps = ["fbsource//third-party/rust:memmap2"],
     deps = [
         "fbsource//third-party/rust:bitflags",
         "fbsource//third-party/rust:derive_more",
@@ -692,6 +713,7 @@ rust_library(
         "fbsource//third-party/rust:paste",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:zerocopy",
         ":reverie-memory",
     ],
 )
@@ -713,6 +735,11 @@ rust_library(
     })
     + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_deps = ["fbsource//third-party/rust:libc"],
+    # Also run the unit tests under Miri, as `reverie-memory-unittest-miri`:
+    # a typed copy that hands uninitialized bytes to a `MemoryAccess`
+    # implementation, or builds an invalid value, passes a native run and
+    # fails only under Miri.
+    unittests_miri = True,
     deps = [
         "fbsource//third-party/rust:syscalls",
         "fbsource//third-party/rust:zerocopy",
@@ -1172,6 +1199,7 @@ rust_library(
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:goblin",
         "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:nix",
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tracing",
         ":reverie-kvm-core",
@@ -1302,6 +1330,7 @@ rust_library(
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:goblin",
         "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:nix",
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tracing",
         ":reverie-kvm-core-test-support",  # @manual name:reverie_kvm_core
@@ -1407,6 +1436,7 @@ rust_unittest(
         "fbsource//third-party/rust:goblin",
         "fbsource//third-party/rust:kvm-bindings",
         "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:nix",
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tracing",
         ":reverie-kvm-core-test-support",  # @manual name:reverie_kvm_core
@@ -1562,49 +1592,17 @@ gated_test(
         "REVERIE_KVM_TEST_BROKER_LAUNCHER": "$(location :reverie-kvm-broker-test-launcher)",
         "REVERIE_REQUIRE_KVM": "1",
     },
-    test = "//hermetic_infra/reverie:reverie-kvm-static-elf-test",
-)
-
-# The four static_elf cases #[ignore]d under fbcode_build because the
-# pool they were written against lacked /dev/kvm and exact PMU branch
-# counts (the commit that added the ignores records exactly that want),
-# run here and only here: each is gated on writable /dev/kvm plus the
-# PMU probe, and require_gates makes a host without them FAIL these
-# cases by name, never a green run with zero executed. On a host the
-# probes misread, REVERIE_REQUIRE_KVM=1 makes the case itself fail by
-# name. Their capable home is this target on a KVM+PMU host.
-_KVM_STATIC_ELF_IGNORED_CASES = [
-    "cpuid_dispatch::cpuid_and_both_timestamp_forms_share_one_real_dispatcher_without_cross_charges",
-    "cpuid_dispatch::cpuid_tool_returns_exact_full_registers_flags_stack_and_one_rpc_per_instruction",
-    "storage_fd_syscalls_consume_low_words_on_kvm",
-    "timestamp_callbacks_observe_retired_branches_without_counting_rpc_work",
-]
-
-gated_test(
-    name = "reverie-kvm-static-elf-ignored-test-gated",
-    env = {
-        "CARGO_BIN_EXE_reverie-kvm-broker-test-launcher": "$(location :reverie-kvm-broker-test-launcher)",
-        "CARGO_MANIFEST_DIR": "$(location :kvm-signal-abi-fixtures)",
-        "MALLOC_CONF": "background_thread:false",
-        "REVERIE_KVM_TEST_BROKER_LAUNCHER": "$(location :reverie-kvm-broker-test-launcher)",
-        "REVERIE_REQUIRE_KVM": "1",
-    },
-    gates = {
-        case: (
-            "writable:/dev/kvm+pmu+guestclock",
-            {
-                "guestclock": "SKIP-ISSUE: minibeads dh-zvhlfe: needs a guest-only counter that stays at zero outside KVM_RUN (the GuestClock exclusion), which nested-KVM hosts' PMU virtualization does not provide. It runs wherever the guest-clock probe measures the exclusion holding; the upstream cases carry this same want in their #[ignore] reason under fbcode_build",
-                "pmu": "needs exact PMU branch counts: the case observes retired-branch time; it fails by name anywhere the PMU probe does not measure an exact counter, under require_gates",
-                "writable:/dev/kvm": "needs writable /dev/kvm: the case drives the KVM backend, and this target requires KVM (REVERIE_REQUIRE_KVM=1); it fails by name anywhere else under require_gates",
-            },
-        )
-        for case in _KVM_STATIC_ELF_IGNORED_CASES
-    },
+    # The four cases that GATES gates on writable:/dev/kvm+pmu+guestclock
+    # (gated_tests gates.bzl) were #[ignore]d under fbcode_build while their
+    # first pool lacked /dev/kvm and exact PMU branch counts. require_gates
+    # makes a host without writable /dev/kvm or an exact PMU counter FAIL
+    # those cases by name, never a green run with them unexecuted; a host
+    # whose guest-clock probe measures the exclusion absent reports them as
+    # counted skips for the open issue their guestclock reason names.
+    # Ungated cases are unaffected.
     guest_clock_probe = True,
-    only_cases = _KVM_STATIC_ELF_IGNORED_CASES,
     pmu_probe = True,
     require_gates = True,
-    run_ignored_cases = _KVM_STATIC_ELF_IGNORED_CASES,
     test = "//hermetic_infra/reverie:reverie-kvm-static-elf-test",
 )
 
@@ -1668,6 +1666,7 @@ rust_library(
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:goblin",
         "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:nix",
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tracing",
         ":reverie-kvm-core-native-test-support",  # @manual name:reverie_kvm_core
@@ -3114,9 +3113,10 @@ _LITEINST_TESTS = [
         ["reverie-liteinst/tests/*.rs"],
         exclude = ["reverie-liteinst/tests/{}.rs".format(test) for test in _LITEINST_ALLOCATOR_FIXTURE_TESTS]
         + [
-            # Its one case is aarch64-only (#[cfg(target_arch = "aarch64")]): it
-            # defines no case on x86_64, where these targets build and run.
+            # Each has one aarch64-only case (#[cfg(target_arch = "aarch64")]):
+            # neither defines a case on x86_64, where these targets build and run.
             "reverie-liteinst/tests/aarch64_trap_install.rs",
+            "reverie-liteinst/tests/aarch64_trap_serve.rs",
         ],
     )
 ]

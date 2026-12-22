@@ -542,6 +542,13 @@ mod tests {
 
     #[test]
     fn generic_driver_installs_as_trait_object() {
+        crate::run_isolated(
+            crate::isolated_name!(generic_driver_installs_as_trait_object),
+            generic_driver_installs_as_trait_object_isolated,
+        );
+    }
+
+    fn generic_driver_installs_as_trait_object_isolated() {
         // Compile-time witness: the generic driver installs as a
         // NativeExecDriver trait object for a concrete Tool. A live
         // ToolHost dispatch witness needs native_exec_tests callback
@@ -566,6 +573,13 @@ mod tests {
 
     #[test]
     fn generic_driver_host_dispatch_witness() {
+        crate::run_isolated(
+            crate::isolated_name!(generic_driver_host_dispatch_witness),
+            generic_driver_host_dispatch_witness_isolated,
+        );
+    }
+
+    fn generic_driver_host_dispatch_witness_isolated() {
         // Fork-isolate: callback control pointer is process-global.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
@@ -586,6 +600,13 @@ mod tests {
 
     #[test]
     fn generic_driver_armed_leaf_witness() {
+        crate::run_isolated(
+            crate::isolated_name!(generic_driver_armed_leaf_witness),
+            generic_driver_armed_leaf_witness_isolated,
+        );
+    }
+
+    fn generic_driver_armed_leaf_witness_isolated() {
         // Armed counterpart of the dispatch witness: with the test-only
         // issue latch armed in the forked child, the attempt reaches
         // this driver's leaf, which must refuse by its N2b name and
@@ -852,6 +873,13 @@ mod tests {
 
     #[test]
     fn no_provision_means_no_mark_no_issue() {
+        crate::run_isolated(
+            crate::isolated_name!(no_provision_means_no_mark_no_issue),
+            no_provision_means_no_mark_no_issue_isolated,
+        );
+    }
+
+    fn no_provision_means_no_mark_no_issue_isolated() {
         // Negative control (Astra P2): prepare+seal succeed, but with
         // RefusingProvisioner the flow must refuse BEFORE any delivery
         // mark or issuance, and cancel the ticket.
@@ -887,6 +915,13 @@ mod tests {
 
     #[test]
     fn cancel_uncertainty_is_terminal() {
+        crate::run_isolated(
+            crate::isolated_name!(cancel_uncertainty_is_terminal),
+            cancel_uncertainty_is_terminal_isolated,
+        );
+    }
+
+    fn cancel_uncertainty_is_terminal_isolated() {
         struct FailCancel;
         impl reverie_rpc_transport::exec_control::ExecIssuer<TestBinding> for FailCancel {
             fn prepare(
@@ -930,6 +965,13 @@ mod tests {
 
     #[test]
     fn no_provision_dispatch_records_zero_marks_and_issues() {
+        crate::run_isolated(
+            crate::isolated_name!(no_provision_dispatch_records_zero_marks_and_issues),
+            no_provision_dispatch_records_zero_marks_and_issues_isolated,
+        );
+    }
+
+    fn no_provision_dispatch_records_zero_marks_and_issues_isolated() {
         // Causal driver-level control (Astra P2): real host dispatch
         // with RefusingProvisioner; recording issuer must observe
         // prepare,seal,deliver,cancel and ZERO mark/issue, and the

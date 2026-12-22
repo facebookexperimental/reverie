@@ -61,13 +61,19 @@ impl FionbioFixture {
             [fd as u64, libc::F_GETFL as u64, 0, 0, 0, 0],
         );
         assert!(guest >= 0, "F_GETFL({fd}): {guest}");
-        let physical = fd_status_flags(host_fd(&self.executor.state, fd as i32).unwrap()).unwrap();
-        assert_eq!(
-            guest,
-            i64::from(physical),
-            "dispatcher/physical flags for {fd}"
-        );
-        physical
+        // A capture pipe keeps its own flags, so the carrier file behind an
+        // alias (append, O_LARGEFILE) isn't what the guest sees. Every other
+        // description still has to agree with its physical descriptor.
+        if output_alias(&self.executor.state, fd as i32).is_none() {
+            let physical =
+                fd_status_flags(host_fd(&self.executor.state, fd as i32).unwrap()).unwrap();
+            assert_eq!(
+                guest,
+                i64::from(physical),
+                "dispatcher/physical flags for {fd}"
+            );
+        }
+        guest as i32
     }
 
     fn fd_flags(&mut self, fd: i64) -> i64 {
@@ -110,6 +116,14 @@ fn ioctl_fionbio_reads_one_int_and_changes_only_nonblocking() {
     let mut f = FionbioFixture::new();
     assert!(f.root.0.starts_with(std::env::temp_dir()));
     assert!(f.executor.state.files[&1].metadata().unwrap().is_file());
+    assert_eq!(f.flags(1), libc::O_WRONLY, "the capture pipe, not its carrier");
+    assert_eq!(
+        f.call(
+            libc::SYS_fcntl,
+            [1, libc::F_SETFL as u64, libc::O_APPEND as u64, 0, 0, 0]
+        ),
+        0
+    );
     let before = f.flags(1);
     assert_ne!(before & libc::O_APPEND, 0);
     assert_eq!(before & libc::O_NONBLOCK, 0);

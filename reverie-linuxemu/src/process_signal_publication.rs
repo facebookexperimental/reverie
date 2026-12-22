@@ -67,6 +67,7 @@ pub use child_wait::ChildWaitSelection;
 pub(crate) use child_wait::TestChildCompletion;
 use child_wait::WaitPhase;
 use child_wait::WaitPublication;
+pub(crate) use child_wait::ZombieCredentialState;
 pub(crate) use pidfd_shadow::PidfdTargetState;
 
 /// A test hook: a closure a test installs on one thread.

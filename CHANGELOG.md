@@ -6,6 +6,65 @@ of those execution paths.
 
 ## Unreleased
 
+- Tool API: four optional descriptor-table lifecycle hooks join `Tool`
+  (`on_descriptor_table_init`, `on_descriptor_table_exec_prepare`,
+  `on_descriptor_table_exec_abandon` and `on_descriptor_table_exec`), beside
+  the `DescriptorProvider` handle a run can answer descriptor facts through.
+  These hooks are callbacks for the layer embedding Reverie to deliver; no
+  Reverie runtime delivers them on its own yet, so a Tool that implements
+  them observes nothing until its embedding layer calls them at the points
+  their contracts name. Their defaults do nothing, and an ordinary run pays
+  no probe, lock or allocation for them.
+  - No backend installs a concrete `DescriptorProvider` yet, native or
+    otherwise, and `Guest::descriptor_provider` answers `None` everywhere.
+    That `None` states nothing: it isn't an empty answer from a real
+    provider, and nothing here claims descriptor facts for a backend that
+    emulates the guest's syscalls itself.
+  - `MemoryAccess` now requires its numeric pair, `read_remote_vectored` and
+    `write_remote_vectored`, which name the remote side of a copy as
+    `RemoteIoVec` ranges. An implementation without them doesn't compile.
+    The legacy slice-taking pair remains with defaults that pass each range
+    by number, so existing overrides still build, but `read`, `write` and
+    the provided copies always go through the numeric pair. An implementor
+    mustn't form a Rust reference to a remote range unless it knows that
+    range is mapped memory of its own process.
+  - The capability methods around them refuse rather than fall back.
+    `write_forced`, `write_with_user_access` and `compare_exchange_u32`
+    answer `ENOSYS` where a backend lacks the capability, empty writes
+    included, and only the ptrace backend implements the forced store.
+    That `ENOSYS` names a missing capability: the caller reports a backend
+    or Tool failure instead of forwarding it as a guest errno, and it
+    mustn't substitute ordinary debugger writes or a separate read and
+    write. Callers also own what the interfaces can't prove, such as task
+    generation and lifetime around a native write, and keeping other
+    writers out of a word a forced store reads back.
+
+- reverie-signal: the crate now carries Linux's caught-signal restart table
+  as `restart`, and the core crate re-exports it as `signal_restart`. The
+  mapping is architecture-independent, so `reverie-signal` builds on every
+  Linux target; frame construction stays Linux x86-64 only, and only that
+  target still depends on `kvm-bindings`. The core crate gains
+  `reverie-signal` as a dependency, which on Linux x86-64 brings
+  `kvm-bindings` into its transitive set at the version the workspace already
+  pins.
+
+- reverie-ptrace: a child cloned with SIGTRAP as its exit signal now delivers
+  its exit notice to the guest, as Linux does. The backend corroborates the
+  notice against the zombie, the published terminal status and the child's
+  own record, so a forged copy, and a copy of a coalesced or discarded death,
+  stay refused. A notice inside a guest pid namespace can't be corroborated,
+  and the run ends with the new `ChildSigtrapInPidNamespace` error rather than
+  a guessed translation.
+
+- reverie-ptrace: a launch through `TracerBuilder::spawn` no longer waits for
+  ever when the launcher holds 256 or more descriptors. The launch's child
+  now closes every descriptor from 3 up with `close_range(2)` before it stops
+  for the tracer, so the guest inherits none of them; before, descriptors 256
+  and up reached it. Such a launch now needs `close_range` (Linux 5.9 or
+  later, and no seccomp policy that refuses it). Where it fails, the launch
+  fails with that errno in the `pre_exec` context instead of running. Guests
+  forked by `spawn_fn_with_config` are unchanged.
+
 ## 0.5.8
 
 Released 2026-12-04. It summarizes the commits since the 0.5.7 cut

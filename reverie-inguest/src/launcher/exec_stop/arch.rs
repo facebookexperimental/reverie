@@ -11,8 +11,9 @@
 //!
 //! x86-64 facts: the register image is `user_regs_struct` including
 //! segment and FS/GS base state; the extended state is the opaque
-//! NT_X86_XSTATE image; the syscall number at an exec-event stop is
-//! `orig_rax`; the audit architecture word is AUDIT_ARCH_X86_64.
+//! NT_X86_XSTATE image; `orig_rax` at an exec-event stop describes
+//! the successor personality, not the entering syscall; the audit
+//! architecture word is AUDIT_ARCH_X86_64.
 //!
 //! aarch64 facts: the register image is `user_pt_regs` (x0-x30, sp,
 //! pc, pstate) via NT_PRSTATUS; the extended state is the NT_PRFPREG
@@ -42,12 +43,48 @@ pub const AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 pub const AUDIT_ARCH: u32 = 0xc000_00b7;
 
+#[cfg(any(test, target_arch = "aarch64"))]
+const AARCH64_EXECVE_SYSCALL: u64 = 221;
+#[cfg(any(test, target_arch = "aarch64"))]
+const AARCH64_EXECVEAT_SYSCALL: u64 = 281;
+
 /// The execve syscall number for this architecture.
 #[cfg(target_arch = "x86_64")]
 pub const EXECVE_SYSCALL: u64 = libc::SYS_execve as u64;
 /// The execve syscall number for this architecture.
 #[cfg(target_arch = "aarch64")]
-pub const EXECVE_SYSCALL: u64 = 221;
+pub const EXECVE_SYSCALL: u64 = AARCH64_EXECVE_SYSCALL;
+
+/// Whether the kernel's post-exec observation describes a supported native image.
+pub fn is_native_exec_event_number(event_number: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // 59 means the successor has the native x86-64 personality:
+        // set_personality_64bit rewrites orig_ax even after execveat.
+        // Linux v7.1.3 arch/x86/kernel/process_64.c:722-723:
+        // https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux/+/v7.1.3/arch/x86/kernel/process_64.c#722
+        // Our 64-bit entry-stack and syscall recipes cannot reconstruct
+        // x32/ia32 successor ABIs. The audit arch also excludes ia32;
+        // x32 retains AUDIT_ARCH_X86_64 but has a different orig_ax marker.
+        event_number == EXECVE_SYSCALL
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        is_aarch64_exec_event_number(event_number)
+    }
+}
+
+#[cfg(any(test, target_arch = "aarch64"))]
+const fn is_aarch64_exec_event_number(event_number: u64) -> bool {
+    // AArch64 preserves syscallno while rebuilding user_regs; ptrace reads
+    // it through NT_ARM_SYSTEM_CALL, not the zeroed x8. Linux v7.1.3:
+    // arch/arm64/include/asm/processor.h:309-318 and
+    // arch/arm64/kernel/ptrace.c:736-741,1662-1668.
+    matches!(
+        event_number,
+        AARCH64_EXECVE_SYSCALL | AARCH64_EXECVEAT_SYSCALL
+    )
+}
 
 /// The extended processor state saved with an entry context.
 /// x86-64: the opaque NT_X86_XSTATE bytes (FS/GS base ride inside
@@ -187,11 +224,11 @@ pub fn live_matches_captured(live: &Regs, captured: &Regs) -> bool {
 
 /// The drain predicate, pure so both architectures' refusals are
 /// unit-testable: the syscall-info architecture must be this
-/// target's, the event must have originated in execve, and the
-/// exit-stop image must show no instruction or stack progress.
-pub fn drain_accepts(architecture: u32, syscall_number: u64, event: &Regs, exit: &Regs) -> bool {
+/// target's, the post-exec observation must describe a supported native
+/// image, and the exit-stop image must show no instruction or stack progress.
+pub fn drain_accepts(architecture: u32, event_number: u64, event: &Regs, exit: &Regs) -> bool {
     architecture == AUDIT_ARCH
-        && syscall_number == EXECVE_SYSCALL
+        && is_native_exec_event_number(event_number)
         && instruction_pointer(exit) == instruction_pointer(event)
         && stack_pointer(exit) == stack_pointer(event)
 }
@@ -244,9 +281,9 @@ pub fn stack_pointer(regs: &Regs) -> u64 {
     }
 }
 
-/// The syscall number an exec-event stop originated in. On x86-64
-/// this is `orig_rax`. On aarch64 the GPRs are zeroed at the stop,
-/// so the number comes from the NT_ARM_SYSTEM_CALL regset, and a
+/// The architecture's post-exec number observation. On x86-64
+/// `orig_rax` is the successor personality marker. On aarch64 the GPRs are
+/// zeroed at the stop, so the number comes from NT_ARM_SYSTEM_CALL, and a
 /// read of -1 (NO_SYSCALL: a pre-v6.0 kernel forgot the number in
 /// `start_thread`) is refused by name rather than guessed.
 pub fn event_syscall_number(task: &Stopped, regs: &Regs) -> Result<u64> {
@@ -262,7 +299,7 @@ pub fn event_syscall_number(task: &Stopped, regs: &Regs) -> Result<u64> {
     }
 }
 
-/// Refuse a forgotten or foreign syscall number at an exec stop.
+/// Check the native AArch64 post-exec number observation.
 ///
 /// On aarch64 kernels before v6.0, `start_thread_common` calls
 /// `forget_syscall()` and NT_ARM_SYSTEM_CALL reads NO_SYSCALL (-1)
@@ -271,16 +308,16 @@ pub fn event_syscall_number(task: &Stopped, regs: &Regs) -> Result<u64> {
 /// a new thread.", first tag v6.0) preserves the number, and v6.16
 /// keeps it for the sys_exit_execve tracepoint. x8 reads 0 at the
 /// stop on every kernel, so -1 must refuse, never fall back.
-#[cfg(target_arch = "aarch64")]
-pub fn check_event_syscall_number(syscallno: i32) -> Result<u64> {
+#[cfg(any(test, target_arch = "aarch64"))]
+fn check_event_syscall_number(syscallno: i32) -> Result<u64> {
     if syscallno == -1 {
         return Err("exec-stop refused: syscall number unavailable at exec stop \
                     (NT_ARM_SYSTEM_CALL read NO_SYSCALL; kernels before v6.0 forget it in start_thread)"
             .into());
     }
-    if syscallno < 0 || syscallno as u64 != EXECVE_SYSCALL {
+    if syscallno < 0 || !is_aarch64_exec_event_number(syscallno as u64) {
         return Err(format!(
-            "exec-stop refused: exec event did not originate in execve (syscall {syscallno})"
+            "exec-stop refused: unsupported AArch64 post-exec syscall number {syscallno}"
         )
         .into());
     }
@@ -352,25 +389,81 @@ mod confinement_tests {
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
-mod tests {
+#[cfg(test)]
+mod aarch64_exec_event_tests {
     #[test]
-    fn a_forgotten_syscall_number_refuses_by_name() {
+    fn execve_221_is_accepted_after_exec() {
+        assert_eq!(super::AARCH64_EXECVE_SYSCALL, 221);
+        assert_eq!(super::check_event_syscall_number(221).unwrap(), 221);
+        assert!(super::is_aarch64_exec_event_number(221));
+    }
+
+    #[test]
+    fn execveat_281_is_accepted_after_exec() {
+        assert_eq!(super::AARCH64_EXECVEAT_SYSCALL, 281);
+        assert_eq!(super::check_event_syscall_number(281).unwrap(), 281);
+        assert!(super::is_aarch64_exec_event_number(281));
+    }
+
+    #[test]
+    fn no_syscall_minus_one_is_refused_as_unavailable() {
         // Pre-v6.0 kernels forget the number in start_thread; the
         // drain must refuse, not guess from x8 (which reads 0).
         let err = super::check_event_syscall_number(-1).unwrap_err();
         assert!(err.to_string().contains("NO_SYSCALL"), "{err}");
         assert!(err.to_string().contains("exec-stop refused"), "{err}");
+        assert!(!err.to_string().contains("unsupported AArch64"), "{err}");
+    }
+
+    fn assert_unsupported(number: i32) {
+        let err = super::check_event_syscall_number(number).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("exec-stop refused: unsupported AArch64 post-exec syscall number {number}")
+        );
+        assert!(!super::is_aarch64_exec_event_number(number as u64));
     }
 
     #[test]
-    fn only_execve_is_accepted_at_the_exec_stop() {
-        assert_eq!(super::check_event_syscall_number(221).unwrap(), 221);
-        assert!(super::check_event_syscall_number(0).is_err());
-        assert!(super::check_event_syscall_number(220).is_err());
-        assert!(super::check_event_syscall_number(-2).is_err());
+    fn x86_exec_numbers_are_refused_with_arm_reason() {
+        for number in [59, 322] {
+            assert_unsupported(number);
+        }
     }
 
+    #[test]
+    fn other_numbers_are_refused_with_arm_reason() {
+        for number in [
+            i32::MIN,
+            -2,
+            0,
+            1,
+            11,
+            220,
+            222,
+            280,
+            282,
+            358,
+            520,
+            545,
+            0x4000_0000 | 520,
+            0x4000_0000 | 545,
+            i32::MAX,
+        ] {
+            assert_unsupported(number);
+        }
+    }
+
+    #[test]
+    fn unsigned_extremes_are_not_arm_exec_events() {
+        for number in [0, 59, 322, (i32::MAX as u64) + 1, 1u64 << 32, u64::MAX] {
+            assert!(!super::is_aarch64_exec_event_number(number), "{number}");
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn syscall6_returns_the_result_register_not_the_number() {
@@ -430,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_predicate_refuses_foreign_arch_and_number() {
+    fn execveat_drain_preserves_arch_number_and_progress_checks() {
         let image = safeptrace::Regs {
             regs: [0; 31],
             sp: 0x5000,
@@ -458,6 +551,26 @@ mod tests {
         assert!(!super::drain_accepts(
             super::AUDIT_ARCH,
             221,
+            &image,
+            &moved
+        ));
+        assert!(super::drain_accepts(super::AUDIT_ARCH, 281, &image, &image));
+        assert!(!super::drain_accepts(0xc000_003e, 281, &image, &image));
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            u64::MAX,
+            &image,
+            &image
+        ));
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            281,
+            &image,
+            &progressed
+        ));
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            281,
             &image,
             &moved
         ));
@@ -531,7 +644,7 @@ mod x86_tests {
     }
 
     #[test]
-    fn drain_predicate_refuses_foreign_arch_and_number() {
+    fn native_x86_64_personality_drain_preserves_arch_and_progress_checks() {
         let image = safeptrace::Regs {
             r15: 0,
             r14: 0,
@@ -586,6 +699,43 @@ mod x86_tests {
             super::EXECVE_SYSCALL,
             &image,
             &progressed
+        ));
+        let mut moved = image;
+        moved.rsp += 8;
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            super::EXECVE_SYSCALL,
+            &image,
+            &moved
+        ));
+        // The native post-exec personality marker is independent of libc.
+        assert!(super::drain_accepts(super::AUDIT_ARCH, 59, &image, &image));
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            322,
+            &image,
+            &image
+        ));
+        for compat_number in [0x4000_0000 | 545, 0x4000_0000 | 520, 358, 11] {
+            assert!(!super::drain_accepts(
+                super::AUDIT_ARCH,
+                compat_number,
+                &image,
+                &image
+            ));
+        }
+        let execveat = libc::SYS_execveat as u64;
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            execveat,
+            &image,
+            &image
+        ));
+        assert!(!super::drain_accepts(
+            super::AUDIT_ARCH,
+            u64::MAX,
+            &image,
+            &image
         ));
     }
 }

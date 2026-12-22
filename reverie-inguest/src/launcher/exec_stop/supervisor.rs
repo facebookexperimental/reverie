@@ -610,9 +610,16 @@ struct ChildWait {
     /// to its exit future, never to an ordinary wait, so each child is
     /// polled here too, to be detached at that stop. `None` once the
     /// epoch ended without a stop (for example after `SIGKILL`), and
-    /// for a child that is only being settled.
+    /// for a child that is only being settled. A refused poll keeps it.
     exit: Option<safeptrace::PtracerExitDriver>,
+    /// How many consecutive polls of this child's exit claim have been
+    /// refused, while they are.
+    exit_refused_polls: u32,
     initialized: bool,
+    /// An exit-stop settle a non-blocking pass could not decide yet:
+    /// the held main thread and its drain state, resumed by later
+    /// passes. Teardown finishes it synchronously.
+    settle: Option<PendingSettle>,
 }
 
 impl ChildWait {
@@ -622,7 +629,9 @@ impl ChildWait {
         Self {
             driver: leader_wait(running),
             exit,
+            exit_refused_polls: 0,
             initialized: false,
+            settle: None,
         }
     }
 
@@ -631,22 +640,77 @@ impl ChildWait {
         Self {
             driver,
             exit: None,
+            exit_refused_polls: 0,
             initialized,
+            settle: None,
         }
     }
 
     /// Poll this child's exit-stop claim once. `Some(task)` is the
-    /// child stopped at its exit stop; the claim is spent either way
-    /// once it resolves.
+    /// child stopped at its exit stop; the claim is spent once it
+    /// settles, and a refused poll keeps it for the next turn (see
+    /// [`Self::poll_exit_stop_in`]). A settle a non-blocking pass left
+    /// undecided is handed back first, so teardown settles it
+    /// synchronously.
     fn poll_exit_stop(&mut self) -> Option<Stopped> {
-        let exit = self.exit.as_mut()?;
+        if let Some(pending) = self.settle.take() {
+            return Some(pending.task);
+        }
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        match exit.poll_on_ptracer_thread(&mut cx) {
-            Poll::Pending => None,
+        // Teardown polls again on its next turn, within its own deadline.
+        self.poll_exit_stop_in(&mut cx).ok().flatten()
+    }
+
+    /// [`Self::poll_exit_stop`] without the pending settle, registering
+    /// `cx`'s waker on the claim while it is pending. The claim is spent
+    /// only when it settles: with the exit stop, or with an epoch that
+    /// ended without one (`EALREADY`: claimed or expired; `ECHILD` or a
+    /// death: the child is gone). Any other error is a refusal, which
+    /// keeps the epoch for a retry (safeptrace registers the waker before
+    /// it refuses, and wakes it at once if the epoch is already ready):
+    /// the claim is kept and the refusal returned, for the caller to poll
+    /// again. A dropped claim would strand the child at an exit stop that
+    /// is published to that claim alone.
+    fn poll_exit_stop_in(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> std::result::Result<Option<Stopped>, safeptrace::Error> {
+        let Some(exit) = self.exit.as_mut() else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        note_poll(PollSite::ChildExit, cx.waker());
+        #[cfg(test)]
+        let polled = match exit.poll_on_ptracer_thread(cx) {
+            // An injected refusal follows a real poll, which registered the
+            // waker, and replaces only a Pending result.
+            Poll::Pending => match take_injected_exit_refusal() {
+                Some(refusal) => Poll::Ready(Err(refusal)),
+                None => Poll::Pending,
+            },
+            ready => ready,
+        };
+        #[cfg(not(test))]
+        let polled = exit.poll_on_ptracer_thread(cx);
+        match polled {
+            Poll::Pending => Ok(None),
+            Poll::Ready(Err(safeptrace::Error::Errno(errno)))
+                if !matches!(errno, reverie::Errno::EALREADY | reverie::Errno::ECHILD) =>
+            {
+                // Test-only witness: a refusal, which keeps the claim.
+                #[cfg(test)]
+                eprintln!("exec-supervisor test: exit claim refused by {errno:?}");
+                Err(safeptrace::Error::Errno(errno))
+            }
             Poll::Ready(claimed) => {
+                // Test-only witness: the error, if any, that spent the claim.
+                #[cfg(test)]
+                if let Err(error) = &claimed {
+                    eprintln!("exec-supervisor test: exit claim spent by {error:?}");
+                }
                 self.exit = None;
-                claimed.ok()
+                Ok(claimed.ok())
             }
         }
     }
@@ -1005,27 +1069,109 @@ fn threads_pass(pid: safeptrace::Pid, main_killed: bool) -> ThreadsPass {
     pass
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only controlled clock for the exit-stop drain: when set,
+    /// the drain reads `(now, tick)`'s `now` instead of the host clock,
+    /// and every read advances it by `tick`. Time then depends only on
+    /// how many times the drain looked, never on host scheduling.
+    static DRAIN_CLOCK: std::cell::Cell<Option<(Instant, Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The instant the exit-stop drain reads: the host clock, or the
+/// test-only controlled clock when a test set one.
+fn drain_now() -> Instant {
+    #[cfg(test)]
+    if let Some((now, tick)) = DRAIN_CLOCK.with(std::cell::Cell::get) {
+        DRAIN_CLOCK.with(|clock| clock.set(Some((now + tick, tick))));
+        return now;
+    }
+    Instant::now()
+}
+
 /// The refusal reason for releasing fork child `pid`'s main thread from
-/// its exit stop, or `None` to release it (see [`pass_verdict`]).
-fn exit_stop_refusal(pid: safeptrace::Pid) -> Option<String> {
-    let main_killed = main_thread_killed(std::path::Path::new(&format!(
-        "/proc/{0}/task/{0}",
-        pid.as_raw()
-    )));
-    let deadline = Instant::now() + EXIT_STOP_DRAIN_BOUND;
-    loop {
-        let pass = threads_pass(pid, main_killed);
-        match pass_verdict(main_killed, &pass) {
-            PassVerdict::Release => return None,
-            PassVerdict::RefuseExec => return Some("exec from a non-leader thread".to_owned()),
-            PassVerdict::Undecided if Instant::now() >= deadline => {
-                return Some(format!(
-                    "a live non-leader thread that could not be ruled out of exec after its main thread was killed ({} after {EXIT_STOP_DRAIN_BOUND:?})",
-                    pass.describe()
-                ));
-            }
-            PassVerdict::Undecided => std::thread::sleep(Duration::from_millis(1)),
+/// its exit stop, or a release (see [`pass_verdict`]), taken one
+/// `/proc` pass at a time: the main-thread fact and the drain bound
+/// are fixed when the exit stop is first claimed. Undecided passes
+/// repeat until the bound, which then refuses.
+///
+/// The bound is host time from that first claim. A non-blocking caller
+/// that polls rarely, or a held successor stop between polls, therefore
+/// gets fewer passes before the bound; the outcome then fails closed (the
+/// group is killed and the refusal named). A settle that teardown takes
+/// back is finished synchronously with a fresh drain.
+struct RefusalDrain {
+    pid: safeptrace::Pid,
+    main_killed: bool,
+    deadline: Instant,
+}
+
+impl RefusalDrain {
+    fn new(pid: safeptrace::Pid) -> Self {
+        let main_killed = main_thread_killed(std::path::Path::new(&format!(
+            "/proc/{0}/task/{0}",
+            pid.as_raw()
+        )));
+        Self {
+            pid,
+            main_killed,
+            deadline: drain_now() + EXIT_STOP_DRAIN_BOUND,
         }
+    }
+
+    /// One pass. `Some(decision)` once decided (`Some(None)` releases,
+    /// `Some(Some(seen))` refuses); `None` while undecided and still
+    /// inside the drain bound.
+    fn step(&self) -> Option<Option<String>> {
+        let pass = threads_pass(self.pid, self.main_killed);
+        match pass_verdict(self.main_killed, &pass) {
+            PassVerdict::Release => Some(None),
+            PassVerdict::RefuseExec => Some(Some("exec from a non-leader thread".to_owned())),
+            PassVerdict::Undecided if drain_now() >= self.deadline => Some(Some(format!(
+                "a live non-leader thread that could not be ruled out of exec after its main thread was killed ({} after {EXIT_STOP_DRAIN_BOUND:?})",
+                pass.describe()
+            ))),
+            PassVerdict::Undecided => None,
+        }
+    }
+}
+
+/// A fork child held at its exit stop whose release a non-blocking
+/// pass could not decide yet: the held main thread and its drain.
+struct PendingSettle {
+    task: Stopped,
+    drain: RefusalDrain,
+}
+
+impl PendingSettle {
+    fn new(task: Stopped) -> Self {
+        let drain = RefusalDrain::new(task.pid());
+        Self { task, drain }
+    }
+}
+
+/// One step of an exit-stop settle.
+enum SettleStep {
+    /// Decided and finished, exactly as [`settle_exit_stop`].
+    Done(ExitStopOutcome),
+    /// Still undecided inside the drain bound; resume it later.
+    Undecided(PendingSettle),
+}
+
+/// Start or resume a fork child's exit-stop settle. With `block`, drain
+/// to a decision exactly as [`settle_exit_stop`] does (1 ms between
+/// passes). Without it, take ONE pass and hand an undecided settle
+/// back, so the caller never sleeps here.
+fn settle_exit_stop_step(pending: PendingSettle, block: bool) -> Result<SettleStep> {
+    loop {
+        if let Some(seen) = pending.drain.step() {
+            return finish_exit_stop(pending.task, seen).map(SettleStep::Done);
+        }
+        if !block {
+            return Ok(SettleStep::Undecided(pending));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1048,7 +1194,7 @@ fn kill_child_group(task: &Stopped) -> std::result::Result<(), String> {
 ///
 /// A non-leader exec's de_thread kills the old main thread and then
 /// waits for it, so while this held main thread stays at its exit stop
-/// the new image cannot run. [`exit_stop_refusal`] decides whether the
+/// the new image cannot run. [`RefusalDrain`] decides whether the
 /// release is refused (see [`pass_verdict`]); if so, the whole group is
 /// killed first and the refusal is named, and if that kill cannot be
 /// sent, the main thread is not released at all and the error says so.
@@ -1072,8 +1218,21 @@ fn kill_child_group(task: &Stopped) -> std::result::Result<(), String> {
 /// unsupervised. Conversely, a sibling seen inside an execve that will
 /// fail gets a healthy group killed.
 fn settle_exit_stop(task: Stopped) -> Result<ExitStopOutcome> {
+    match settle_exit_stop_step(PendingSettle::new(task), true)? {
+        SettleStep::Done(outcome) => Ok(outcome),
+        // A blocking step never returns undecided; keep the type honest
+        // without a panic path.
+        SettleStep::Undecided(_) => {
+            Err("exec supervisor blocking settle returned undecided".into())
+        }
+    }
+}
+
+/// The rest of [`settle_exit_stop`] once its release is decided: kill
+/// the group first when refused, then detach the main thread.
+fn finish_exit_stop(task: Stopped, seen: Option<String>) -> Result<ExitStopOutcome> {
     let pid = task.pid();
-    let refusal = if let Some(seen) = exit_stop_refusal(pid) {
+    let refusal = if let Some(seen) = seen {
         if let Err(error) = kill_child_group(&task) {
             // Keep the main thread held: releasing it would let a
             // waiting exec run.
@@ -1140,6 +1299,57 @@ fn after_exit_stop_detach() {
 #[cfg(not(test))]
 fn after_exit_stop_detach() {}
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many of the next fork-child exit-claim polls are
+    /// refused after a real, registering poll that was Pending, as a
+    /// safeptrace refusal follows its waker registration.
+    static INJECTED_EXIT_REFUSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: a smaller consecutive-refusal bound for the boundary
+    /// tests, used in place of EXIT_CLAIM_REFUSAL_POLLS.
+    static TEST_REFUSAL_BOUND: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: refusals the reset test queues to start after one accepted
+    /// poll, once INJECTED_EXIT_REFUSALS is spent.
+    static REFUSALS_AFTER_ACCEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test-only: signalled once, when every injected refusal is spent, so a
+    /// test releases its child on that event rather than on a timer.
+    static INJECTION_SPENT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: take one injected exit-claim refusal, if any is left. When none
+/// is left, this poll is accepted, and any second run of refusals the reset
+/// test queued (REFUSALS_AFTER_ACCEPT) starts with the next poll. Once both
+/// are spent, INJECTION_SPENT is signalled.
+#[cfg(test)]
+fn take_injected_exit_refusal() -> Option<safeptrace::Error> {
+    INJECTED_EXIT_REFUSALS.with(|left| {
+        let count = left.get();
+        if count > 0 {
+            left.set(count - 1);
+            return Some(safeptrace::Error::Errno(reverie::Errno::ENODATA));
+        }
+        let next = REFUSALS_AFTER_ACCEPT.with(|after| after.replace(0));
+        left.set(next);
+        if next == 0 {
+            INJECTION_SPENT.with(|spent| {
+                if let Some(spent) = spent.borrow_mut().take() {
+                    let _ = spent.send(());
+                }
+            });
+        }
+        None
+    })
+}
+
 /// Detach a fork child at its exit stop. Returns the wait to settle
 /// instead when the child was killed out of that stop and is still
 /// attached.
@@ -1166,10 +1376,58 @@ fn poll_driver(
 ) -> Option<std::result::Result<Wait, safeptrace::OwnedWaitError>> {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    match driver.poll_on_ptracer_thread(&mut cx) {
+    poll_driver_in(driver, &mut cx)
+}
+
+/// [`poll_driver`], registering `cx`'s waker on the wait while it is
+/// pending.
+fn poll_driver_in(
+    driver: &mut safeptrace::PtracerWaitDriver,
+    cx: &mut Context<'_>,
+) -> Option<std::result::Result<Wait, safeptrace::OwnedWaitError>> {
+    #[cfg(test)]
+    note_poll(PollSite::Driver, cx.waker());
+    match driver.poll_on_ptracer_thread(cx) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
     }
+}
+
+/// Test-only: which kind of wait a poll reached.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollSite {
+    /// A fork child's exit-stop claim.
+    ChildExit,
+    /// A leader's or fork child's ordinary wait driver.
+    Driver,
+    /// The start of one pass of `wait_watched_inner`.
+    PassStart,
+    /// A non-blocking pass waking its own caller before Pending.
+    SelfWake,
+    /// A pass finishing an exit-stop settle it took from a child's
+    /// retained `settle` (no fresh wait is polled on that path).
+    RetainedSettleDone,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only record of the waker each wait was actually polled
+    /// with, so a test observes waker registration directly instead of
+    /// inferring it from timing.
+    static POLLS: std::cell::RefCell<Vec<(PollSite, Waker)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_poll(site: PollSite, waker: &Waker) {
+    POLLS.with(|polls| polls.borrow_mut().push((site, waker.clone())));
+}
+
+/// Test-only: take (and clear) the polls recorded on this thread.
+#[cfg(test)]
+fn take_polls() -> Vec<(PollSite, Waker)> {
+    POLLS.with(|polls| std::mem::take(&mut *polls.borrow_mut()))
 }
 
 /// What a watched run's teardown observed.
@@ -1265,6 +1523,31 @@ impl Drop for ChildSet {
 /// leader's quiesce may take before it is reported instead of waited
 /// on forever.
 const CHILD_DETACH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The count of CONSECUTIVE refused polls of a fork child's exit claim at
+/// which the wait fails by name. It counts supervisor turns, not host wall
+/// time: each refused poll costs one turn, which is a 1 ms idle sleep
+/// (blocking), or one guest ptrace event or exit-stop publication (both
+/// modes), so host load only slows the count. (With an idle guest and the
+/// blocking wait, whose waker is a no-op, reaching it takes 100 s or more of
+/// 1 ms sleeps.) In the poll path, a refusal on an epoch that is not yet
+/// ready does not wake itself: safeptrace registers the waker before it
+/// refuses, so the next poll comes from a guest event or the exit stop's
+/// publication. A refusal on an epoch that is already ready wakes the task
+/// at once, so one that persists there reaches the count quickly and fails
+/// by name. A refusal that never ends while events arrive (a livelock)
+/// reaches the count and fails by name.
+const EXIT_CLAIM_REFUSAL_POLLS: u32 = 100_000;
+
+/// The consecutive-refusal bound in force: EXIT_CLAIM_REFUSAL_POLLS, or a
+/// boundary test's smaller override.
+fn exit_claim_refusal_polls() -> u32 {
+    #[cfg(test)]
+    if let Some(bound) = TEST_REFUSAL_BOUND.with(std::cell::Cell::get) {
+        return bound;
+    }
+    EXIT_CLAIM_REFUSAL_POLLS
+}
 
 /// `PTRACE_INTERRUPT` one seized tracee. A task that is already gone
 /// needs no interrupt.
@@ -1764,6 +2047,7 @@ impl Supervisor {
             seize_child(request, receipt, true, before_seize)?;
         match consume_handshake(&mut owner, running, pid, before_initial_resume) {
             Ok((running, group_stop_clear_pending)) => Ok(WatchedSupervisor {
+                staged: None,
                 pid,
                 started,
                 children: ChildSet::new(Some(leader_wait(running)), receipt.clone()),
@@ -1960,35 +2244,121 @@ fn wait_watched(
     group_stop_clear_pending: &mut bool,
     children: &mut ChildSet,
 ) -> std::result::Result<NextExec, (Box<dyn std::error::Error>, Option<ExitStatus>)> {
-    match wait_watched_inner(pid, pre_first_exec, group_stop_clear_pending, children) {
-        Ok(next) => Ok(next),
-        Err(error) => {
-            let teardown = children.teardown();
-            let error = match teardown.error {
-                None => error,
-                Some(detach) => {
-                    format!("{error}; exec supervisor fork-child detach also failed: {detach}")
-                        .into()
-                }
-            };
-            Err((error, teardown.leader_status))
-        }
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let polled = wait_watched_inner(
+        pid,
+        pre_first_exec,
+        group_stop_clear_pending,
+        children,
+        &mut cx,
+        true,
+    );
+    match polled {
+        Ok(Some(next)) => Ok(next),
+        // A blocking pass never returns idle; keep the type honest
+        // without a panic path.
+        Ok(None) => Err(watched_failure(
+            children,
+            "exec supervisor blocking wait returned idle".into(),
+        )),
+        Err(error) => Err(watched_failure(children, error)),
     }
 }
 
+/// Tear the watched run's children down after `error`, appending any
+/// detach failure, and return the error with the leader's status if
+/// teardown consumed it.
+fn watched_failure(
+    children: &mut ChildSet,
+    error: Box<dyn std::error::Error>,
+) -> (Box<dyn std::error::Error>, Option<ExitStatus>) {
+    let teardown = children.teardown();
+    let error = match teardown.error {
+        None => error,
+        Some(detach) => {
+            format!("{error}; exec supervisor fork-child detach also failed: {detach}").into()
+        }
+    };
+    (error, teardown.leader_status)
+}
+
+/// Drive the watched leader and its fork children until the leader's
+/// next exec or terminal exit. With `block`, an idle pass sleeps 1 ms
+/// and repeats, so this returns only `Some`. Without it, an idle pass
+/// returns `Ok(None)` after every wait was polled with `cx`, so each
+/// pending wait has `cx`'s waker registered for the next change.
 fn wait_watched_inner(
     pid: safeptrace::Pid,
     pre_first_exec: bool,
     group_stop_clear_pending: &mut bool,
     children: &mut ChildSet,
-) -> Result<NextExec> {
+    cx: &mut Context<'_>,
+    block: bool,
+) -> Result<Option<NextExec>> {
     loop {
+        #[cfg(test)]
+        note_poll(PollSite::PassStart, cx.waker());
         let mut progressed = false;
+        // An exit-stop settle this non-blocking pass left undecided.
+        let mut settling = false;
         let mut index = 0;
         while index < children.children.len() {
-            if let Some(task) = children.children[index].poll_exit_stop() {
+            #[cfg(test)]
+            let retained = children.children[index].settle.is_some();
+            let held = match children.children[index].settle.take() {
+                Some(pending) => Some(pending),
+                None => match children.children[index].poll_exit_stop_in(cx) {
+                    Ok(stopped) => {
+                        // Test-only witness: how many polls the refusal run took.
+                        #[cfg(test)]
+                        if children.children[index].exit_refused_polls > 0 {
+                            eprintln!(
+                                "exec-supervisor test: exit claim refusal run ended after {} polls",
+                                children.children[index].exit_refused_polls
+                            );
+                        }
+                        children.children[index].exit_refused_polls = 0;
+                        stopped.map(PendingSettle::new)
+                    }
+                    // A refused claim is kept. The pass does not wake itself:
+                    // safeptrace registered the waker before it refused, and
+                    // wakes it at once if the epoch is already ready; else
+                    // the next poll comes from a guest event or the exit
+                    // stop's publication. A refusal that persists for the
+                    // bound's count of consecutive polls fails closed by name.
+                    Err(refusal) => {
+                        let polls = &mut children.children[index].exit_refused_polls;
+                        *polls += 1;
+                        if *polls >= exit_claim_refusal_polls() {
+                            return Err(format!(
+                                "exec_supervisor_fork_child_exit_claim_refused: a fork child's exit claim was refused for {polls} consecutive polls: {refusal}"
+                            )
+                            .into());
+                        }
+                        None
+                    }
+                },
+            };
+            if let Some(pending) = held {
+                let step = settle_exit_stop_step(pending, block);
+                #[cfg(test)]
+                if retained && !matches!(step, Ok(SettleStep::Undecided(_))) {
+                    note_poll(PollSite::RetainedSettleDone, cx.waker());
+                }
+                let outcome = match step? {
+                    SettleStep::Done(outcome) => outcome,
+                    SettleStep::Undecided(pending) => {
+                        // Non-blocking only: keep the held main thread
+                        // and its drain for the next pass. Its ordinary
+                        // wait is not polled while the stop is held.
+                        children.children[index].settle = Some(pending);
+                        settling = true;
+                        index += 1;
+                        continue;
+                    }
+                };
                 progressed = true;
-                let outcome = settle_exit_stop(task)?;
                 let detached = match outcome.dying {
                     None => {
                         children.children.remove(index);
@@ -2006,7 +2376,7 @@ fn wait_watched_inner(
                     continue;
                 }
             }
-            match poll_driver(&mut children.children[index].driver) {
+            match poll_driver_in(&mut children.children[index].driver, cx) {
                 Some(Ok(Wait::Exited(_, _))) => {
                     children.children.remove(index);
                     progressed = true;
@@ -2072,7 +2442,7 @@ fn wait_watched_inner(
             .leader
             .as_mut()
             .ok_or("exec supervisor watched leader has no running wait")?;
-        if let Some(waited) = poll_driver(leader) {
+        if let Some(waited) = poll_driver_in(leader, cx) {
             progressed = true;
             // A refused poll keeps the driver for teardown's quiesce;
             // a completed one transfers the leader's state to `waited`.
@@ -2084,8 +2454,13 @@ fn wait_watched_inner(
                     // child cannot be detached: that failure is
                     // recorded in the cleanup receipt the outcome
                     // carries (`CleanupState::child_detach_error`).
-                    children.teardown();
-                    return Ok(NextExec::Finished(status));
+                    // A non-blocking pass leaves the teardown (bounded
+                    // waits) to `wait_next`, which runs it before it
+                    // returns the outcome.
+                    if block {
+                        children.teardown();
+                    }
+                    return Ok(Some(NextExec::Finished(status)));
                 }
                 Wait::Stopped(task, Event::Exec(former)) => {
                     if former != pid {
@@ -2094,7 +2469,7 @@ fn wait_watched_inner(
                         )
                         .into());
                     }
-                    return Ok(NextExec::Exec(task));
+                    return Ok(Some(NextExec::Exec(task)));
                 }
                 Wait::Stopped(task, Event::NewChild(_op, child)) => {
                     children.children.push(ChildWait::new(child));
@@ -2139,21 +2514,25 @@ fn wait_watched_inner(
                         // interrupts the running leader: only teardown
                         // does (`quiesce_leader`), and it consumes its
                         // own trap and never resumes the leader.
+                        // It ends the pass like every other progress
+                        // (no `continue`), so a non-blocking pass still
+                        // yields at the loop's tail.
                         children.leader = Some(leader_wait(task.resume(None)?));
-                        continue;
+                    } else {
+                        if pre_first_exec {
+                            return Err(
+                                "exec supervisor encountered unexpected group stop before exec"
+                                    .into(),
+                            );
+                        }
+                        // A signal injected on the group-stop resume would
+                        // be ignored and leave the natural-parent stop
+                        // report for after detach. Generate a real SIGCONT
+                        // instead; its notify trap is consumed above and
+                        // its delivery reaches the general signal arm.
+                        send_own_sigcont(pid)?;
+                        children.leader = Some(leader_wait(task.resume(None)?));
                     }
-                    if pre_first_exec {
-                        return Err(
-                            "exec supervisor encountered unexpected group stop before exec".into(),
-                        );
-                    }
-                    // A signal injected on the group-stop resume would be
-                    // ignored and leave the natural-parent stop report
-                    // for after detach. Generate a real SIGCONT instead;
-                    // its notify trap is consumed above and its delivery
-                    // reaches the general signal arm.
-                    send_own_sigcont(pid)?;
-                    children.leader = Some(leader_wait(task.resume(None)?));
                 }
                 Wait::Stopped(_task, other_event) => {
                     return Err(format!(
@@ -2162,6 +2541,19 @@ fn wait_watched_inner(
                     .into());
                 }
             }
+        }
+        if !block {
+            // Bounded work per poll: ONE pass. Progress, or a settle
+            // still undecided, asks the executor to poll again (a
+            // self-wake) instead of looping here, so other work on this
+            // thread runs in between. An idle pass returns with `cx`'s
+            // waker registered on every wait it polled.
+            if progressed || settling {
+                #[cfg(test)]
+                note_poll(PollSite::SelfWake, cx.waker());
+                cx.waker().wake_by_ref();
+            }
+            return Ok(None);
         }
         if !progressed {
             std::thread::sleep(Duration::from_millis(1));
@@ -2176,6 +2568,12 @@ fn wait_watched_inner(
 /// best-effort cleanup; `EXITKILL` covers supervisor death).
 #[must_use = "retain the watched supervisor through its terminal outcome or cancellation"]
 pub struct WatchedSupervisor<'fd> {
+    // The next event or failure a [`WatchedSupervisor::poll_ready`]
+    // pass already took from the waits; `wait_next` consumes it before
+    // waiting. A staged failure carries no leader status: the teardown
+    // that could consume one has not run yet. A staged terminal status
+    // or failure is already in the receipt, so dropping it loses neither.
+    staged: Option<Result<NextExec>>,
     pid: safeptrace::Pid,
     started: Instant,
     // Declared before `owner`: fields drop in order, so the leader's
@@ -2219,12 +2617,72 @@ impl<'fd> WatchedSupervisor<'fd> {
         self.owner._request.take_parent_stdio()
     }
 
+    /// Poll for the guest's next exec event or terminal exit, on the
+    /// original ptracer thread, doing BOUNDED work: one pass over the
+    /// leader and every driven fork child, the same transitions as
+    /// [`Self::wait_next`], with no sleep and no wait of its own.
+    /// - Nothing ready: `Pending`, with `cx`'s waker registered on the
+    ///   leader's and each child's wait.
+    /// - Progress without an outcome, or a fork child's exit-stop
+    ///   settle still undecided (resumed by later polls, one `/proc`
+    ///   pass each): `Pending` after waking `cx` itself, so the caller
+    ///   polls again after its other work.
+    /// - `Ready`: the next event or failure is staged and
+    ///   [`Self::wait_next`] returns it without waiting for the guest.
+    ///   The teardown a terminal exit or failure needs (bounded child
+    ///   detaches) runs in that `wait_next`, not here. A staged terminal
+    ///   exit is also recorded at once as the leader's terminal status
+    ///   (a normal wait), and a staged failure as
+    ///   [`CleanupState::staged_failure`], so a cancel or drop instead
+    ///   of `wait_next` still reports either.
+    ///
+    /// This lets an embedder serve its other work (for example the
+    /// guest's RPC) on the same OS thread while the guest runs. The run
+    /// stays owned by `self` across every poll.
+    pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.staged.is_some() {
+            return Poll::Ready(());
+        }
+        let polled = wait_watched_inner(
+            self.pid,
+            self.pre_first_exec,
+            &mut self.group_stop_clear_pending,
+            &mut self.children,
+            cx,
+            false,
+        );
+        let next = match polled {
+            Ok(None) => return Poll::Pending,
+            // The leader's actual exit, recorded at once as a normal wait:
+            // `wait_next` records it again (idempotent), and a cancel or
+            // drop instead never retires a leader this poll already reaped.
+            Ok(Some(NextExec::Finished(status))) => {
+                self.owner.record_detached_terminal(status);
+                Ok(NextExec::Finished(status))
+            }
+            Ok(Some(next)) => Ok(next),
+            // Staged raw: wait_next runs the teardown. Recorded now, so
+            // no exit path that does not return it loses it.
+            Err(error) => {
+                self.receipt
+                    .borrow_mut()
+                    .staged_failure
+                    .get_or_insert_with(|| error.to_string());
+                Err(error)
+            }
+        };
+        self.staged = Some(next);
+        Poll::Ready(())
+    }
+
     /// Run the guest until its next exec event or terminal exit, on
     /// the original ptracer thread. A caught exec is drained and
     /// captured before this returns, so the successor stop sits at
-    /// the new image's kernel entry with no guest progress.
+    /// the new image's kernel entry with no guest progress. An event
+    /// already taken by [`Self::poll_ready`] is returned at once.
     pub fn wait_next(self) -> std::result::Result<WatchedStep<'fd>, LaunchFailure<'fd>> {
         let Self {
+            staged,
             pid,
             started,
             mut owner,
@@ -2234,14 +2692,23 @@ impl<'fd> WatchedSupervisor<'fd> {
             execs_seen,
             mut children,
         } = self;
-        let next = wait_watched(
-            pid,
-            pre_first_exec,
-            &mut group_stop_clear_pending,
-            &mut children,
-        );
+        let next = match staged {
+            Some(Ok(next)) => Ok(next),
+            // A poll pass staged the failure raw; tear down here, as
+            // wait_watched does for a blocking wait.
+            Some(Err(error)) => Err(watched_failure(&mut children, error)),
+            None => wait_watched(
+                pid,
+                pre_first_exec,
+                &mut group_stop_clear_pending,
+                &mut children,
+            ),
+        };
         match next {
             Ok(NextExec::Finished(status)) => {
+                // Idempotent: a blocking wait already tore down; a
+                // staged exit from poll_ready did not.
+                children.teardown();
                 owner.record_detached_terminal(status);
                 Ok(WatchedStep::Finished(WatchedOutcome {
                     pid,
@@ -2283,8 +2750,12 @@ impl<'fd> WatchedSupervisor<'fd> {
     /// (killed and reaped only if a detach fails); the leader is then
     /// cancelled. A teardown failure is reported in the returned (or
     /// retained) cleanup state as
-    /// [`CleanupState::child_detach_error`].
+    /// [`CleanupState::child_detach_error`], and a failure a poll pass
+    /// had already staged as [`CleanupState::staged_failure`].
     pub fn cancel(mut self) -> std::result::Result<CleanupState, Box<ChildOwner<'fd>>> {
+        // A terminal status or failure a poll pass staged is already in
+        // the receipt (poll_ready), so the owner does not wait for a
+        // leader already gone.
         if let Some(status) = self.children.teardown().leader_status {
             self.owner.record_detached_terminal(status);
         }
@@ -2361,6 +2832,35 @@ impl<'fd> SuccessorStop<'fd> {
         self.owner.duplicate_birth_pidfd(&self.task)
     }
 
+    /// Duplicate this held birth only for a descriptor borrowed by the
+    /// retained launch request, exactly as
+    /// [`super::InitialExecStop::duplicate_birth_pidfd_for_inherited`]
+    /// does, and only for the watched run's FIRST image: the retained
+    /// request governs what that image inherited at the initial exec.
+    /// A later successor's descriptor table is not governed by it (a
+    /// runtime may have moved its descriptors or marked them
+    /// close-on-exec in the predecessor), so a later successor refuses
+    /// by name, `mapped_successor_leases_unwired`, until a successor
+    /// lease proof exists.
+    #[cfg(feature = "loader-private-runtime")]
+    pub fn duplicate_birth_pidfd_for_inherited(
+        &self,
+        fd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<std::os::fd::OwnedFd> {
+        if self.execs_seen != 1 {
+            return Err(successor_leases_unwired(self.execs_seen).into());
+        }
+        self.owner
+            .duplicate_birth_pidfd_for_inherited(&self.task, fd)
+    }
+
+    /// Whether this stop is the watched run's first image (its initial
+    /// exec), whose inherited descriptors the retained launch request
+    /// governs.
+    pub fn is_first_image(&self) -> bool {
+        self.execs_seen == 1
+    }
+
     /// Take the original child's parent pipe endpoints once, before
     /// releasing guest execution.
     pub fn take_parent_stdio(&mut self) -> Option<reverie::process::ParentStdio> {
@@ -2401,6 +2901,7 @@ impl<'fd> SuccessorStop<'fd> {
             Ok(running) => {
                 children.leader = Some(leader_wait(running));
                 Ok(WatchedSupervisor {
+                    staged: None,
                     pid,
                     started,
                     children,
@@ -2530,6 +3031,132 @@ impl<'fd> SuccessorStop<'fd> {
         };
         (self.task, self.context, self.boundary, self.owner, detach)
     }
+
+    /// Crate-private decomposition for a watched re-arm. Like
+    /// [`Self::into_parts`], but the watched run is RETAINED instead
+    /// of torn down: the driven fork children stay seized and the
+    /// run's receipt and counters are kept in a [`WatchRetention`],
+    /// so a prepared mapping can resume this leader still seized
+    /// and the supervisor catches its next exec. The parts are
+    /// rechecked against each other, and against the retention's
+    /// leader identity, by the physical-preparation entry.
+    #[cfg(feature = "loader-private-runtime")]
+    pub(crate) fn into_watched_parts(
+        self,
+    ) -> (
+        Stopped,
+        EntryContext,
+        ExecBoundary,
+        ChildOwner<'fd>,
+        WatchRetention,
+    ) {
+        let Self {
+            task,
+            context,
+            boundary,
+            children,
+            owner,
+            receipt,
+            pid,
+            started,
+            execs_seen,
+        } = self;
+        (
+            task,
+            context,
+            boundary,
+            owner,
+            WatchRetention {
+                children,
+                receipt,
+                pid,
+                started,
+                execs_seen,
+            },
+        )
+    }
+}
+
+/// The watched run a successor's prepared mapping retains in place
+/// of the [`SuccessorStop`] it was prepared from: the driven fork
+/// children, the shared cleanup receipt and the run's counters. It
+/// holds no stop, wait or resume authority of its own. Only
+/// [`WatchRetention::resume`], given the same run's owner and the
+/// leader's own resumed task, turns it back into a
+/// [`WatchedSupervisor`]. Dropping it tears the children down, as
+/// dropping the successor stop would; a holder that retires the
+/// leader calls [`WatchRetention::teardown`] first, so no child stays
+/// seized with nobody left to wait it.
+#[cfg(feature = "loader-private-runtime")]
+pub(crate) struct WatchRetention {
+    children: ChildSet,
+    receipt: CleanupReceipt,
+    pid: safeptrace::Pid,
+    started: Instant,
+    execs_seen: u64,
+}
+
+/// The named refusal for vouching for, or preparing, a watched run's
+/// successor image after its first: nothing yet proves that image's
+/// per-birth descriptors are the ones the route supplies.
+#[cfg(feature = "loader-private-runtime")]
+pub(crate) fn successor_leases_unwired(execs_seen: u64) -> String {
+    format!("mapped_successor_leases_unwired: exec {execs_seen} has no successor lease proof")
+}
+
+#[cfg(feature = "loader-private-runtime")]
+impl WatchRetention {
+    /// The watched leader this retention belongs to.
+    pub(crate) fn pid(&self) -> safeptrace::Pid {
+        self.pid
+    }
+
+    /// Exec events caught in this watched run, the retained stop's own
+    /// included (1 for the run's first image).
+    pub(crate) fn execs_seen(&self) -> u64 {
+        self.execs_seen
+    }
+
+    /// Detach every driven fork child (killing and reaping any that
+    /// cannot be detached). Idempotent. The first failure is recorded
+    /// in the cleanup receipt as
+    /// [`CleanupState::child_detach_error`] and also returned.
+    pub(crate) fn teardown(&mut self) -> Option<String> {
+        self.children.teardown().error
+    }
+
+    /// Rebuild the watched supervisor around the leader's resumed
+    /// task, exactly as [`SuccessorStop::rearm_and_resume`] does after
+    /// its hook: the leader's wait is owned again on this ptracer
+    /// thread and the next [`WatchedSupervisor::wait_next`] catches
+    /// the leader's next exec. The caller must pass the owner this
+    /// retention was split from and the `running` value its own
+    /// restored leader stop was resumed into.
+    pub(crate) fn resume<'fd>(
+        self,
+        owner: ChildOwner<'fd>,
+        running: Running,
+    ) -> WatchedSupervisor<'fd> {
+        let Self {
+            mut children,
+            receipt,
+            pid,
+            started,
+            execs_seen,
+        } = self;
+        children.leader = Some(leader_wait(running));
+        WatchedSupervisor {
+            staged: None,
+            pid,
+            started,
+            children,
+            owner,
+            receipt,
+            pre_first_exec: false,
+            group_stop_clear_pending: false,
+            execs_seen,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2579,6 +3206,171 @@ mod tests {
             );
             program
         })
+    }
+
+    fn execveat_guest() -> &'static Path {
+        static GUEST: OnceLock<PathBuf> = OnceLock::new();
+        GUEST.get_or_init(|| {
+            let directory = std::env::temp_dir().join(format!(
+                "reverie-supervisor-execveat-guest-{}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&directory).unwrap();
+            let source = directory.join("guest.c");
+            let program = directory.join("guest");
+            fs::write(&source, EXECVEAT_GUEST_C).unwrap();
+            let output = std::process::Command::new("cc")
+                .args(["-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror"])
+                .arg(&source)
+                .arg("-o")
+                .arg(&program)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "execveat guest cc failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            program
+        })
+    }
+
+    // Every successor uses the raw syscall: no shell or execve fallback can
+    // turn an execveat refusal into a passing chain. Each image records progress
+    // only after its held exec boundary has been released.
+    const EXECVEAT_GUEST_C: &str = r#"
+#define _GNU_SOURCE 1
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void mark(int fd, const char *text) {
+    size_t length = strlen(text);
+    if (write(fd, text, length) != (ssize_t)length)
+        _exit(90);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 8 || (strcmp(argv[1], "empty") && strcmp(argv[1], "relative")) ||
+        (strcmp(argv[2], "2") && strcmp(argv[2], "3")) ||
+        strlen(argv[3]) != 1 || argv[3][0] < '0' || argv[3][0] >= argv[2][0] ||
+        (strcmp(argv[5], "0") && strcmp(argv[5], "1")))
+        return 91;
+    int marker_fd = argv[3][0] == '0'
+        ? open(argv[4], O_WRONLY | O_APPEND) : atoi(argv[7]);
+    if (marker_fd < 0)
+        return 96;
+    char marker_fd_text[32];
+    if (snprintf(marker_fd_text, sizeof(marker_fd_text), "%d", marker_fd) <= 0)
+        return 97;
+    char marker[] = "image-0\n";
+    marker[6] = argv[3][0];
+    mark(marker_fd, marker);
+    if (argv[3][0] + 1 == argv[2][0])
+        return close(marker_fd) == 0 ? 0 : 98;
+    char next_image[] = { argv[3][0] + 1, '\0' };
+    char *next_argv[] = {
+        argv[0], argv[1], argv[2], next_image, argv[4], argv[5], argv[6],
+        marker_fd_text, NULL
+    };
+    char *empty_env[] = { NULL };
+    int dirfd = open(argv[6], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0)
+        return 92;
+    if (argv[3][0] == '0' && !strcmp(argv[5], "1")) {
+        // Empty path without AT_EMPTY_PATH must fail before any exec event.
+        long result = syscall(SYS_execveat, dirfd, "", next_argv, empty_env, 0);
+        if (result != -1 || errno != ENOENT)
+            return 93;
+        mark(marker_fd, "failed-ENOENT\n");
+    }
+    if (!strcmp(argv[1], "empty")) {
+        int execfd = open(argv[0], O_RDONLY | O_CLOEXEC);
+        if (execfd < 0)
+            return 94;
+        syscall(SYS_execveat, execfd, "", next_argv, empty_env, AT_EMPTY_PATH);
+    } else {
+        syscall(SYS_execveat, dirfd, "guest", next_argv, empty_env, 0);
+    }
+    return 95;
+}
+"#;
+
+    fn assert_execveat_chain(mode: &str, images: u64, fail_first: bool) {
+        let program = execveat_guest().to_owned();
+        let marker = supervisor_test_file("execveat.marker");
+        fs::write(&marker, b"").unwrap();
+        let arguments = vec![
+            program.as_os_str().to_owned(),
+            OsString::from(mode),
+            OsString::from(images.to_string()),
+            OsString::from("0"),
+            marker.as_os_str().to_owned(),
+            OsString::from(if fail_first { "1" } else { "0" }),
+            program.parent().unwrap().as_os_str().to_owned(),
+            OsString::from("-1"),
+        ];
+        run_bounded(Duration::from_secs(120), move || {
+            let request = PreparedExec::new(&program, &arguments, &[], None, Vec::new()).unwrap();
+            let mut watched =
+                Supervisor::spawn_watched(request, CleanupReceipt::default()).unwrap();
+            let pid = watched.pid();
+            let mut execs = 0;
+            let mut expected = String::new();
+            let outcome = loop {
+                match watched.wait_next().unwrap() {
+                    WatchedStep::Exec(stop) => {
+                        execs += 1;
+                        assert!(execs <= images, "unexpected extra exec event");
+                        assert_eq!(stop.pid(), pid);
+                        assert_eq!(stop.former_tid(), pid);
+                        assert_eq!(fs::read_to_string(&marker).unwrap(), expected);
+                        let boundary = stop.boundary();
+                        #[cfg(target_arch = "x86_64")]
+                        if execs > 1 {
+                            assert_eq!(boundary.event_regs.orig_rax, 59);
+                        }
+                        assert_eq!(
+                            super::super::arch::instruction_pointer(stop.entry().regs()),
+                            super::super::arch::instruction_pointer(&boundary.exit_regs)
+                        );
+                        assert_eq!(
+                            super::super::arch::instruction_pointer(&boundary.event_regs),
+                            super::super::arch::instruction_pointer(&boundary.exit_regs)
+                        );
+                        assert_eq!(
+                            super::super::arch::stack_pointer(&boundary.event_regs),
+                            super::super::arch::stack_pointer(&boundary.exit_regs)
+                        );
+                        assert_eq!(
+                            boundary.exit_info.operation,
+                            safeptrace::SyscallInfoOp::Exit {
+                                return_value: 0,
+                                is_error: false,
+                            }
+                        );
+                        watched = stop
+                            .rearm_and_resume(|task, _entry, _boundary| Ok(task))
+                            .unwrap();
+                        expected.push_str(&format!("image-{}\n", execs - 1));
+                        if fail_first && execs == 1 {
+                            expected.push_str("failed-ENOENT\n");
+                        }
+                    }
+                    WatchedStep::Finished(outcome) => break outcome,
+                }
+            };
+            assert_eq!(execs, images);
+            assert_eq!(outcome.execs_seen, images);
+            assert_eq!(outcome.status, ExitStatus::Exited(0));
+            assert!(outcome.cleanup.confirmed);
+            assert_eq!(outcome.cleanup.child_detach_error, None);
+            assert_eq!(fs::read_to_string(&marker).unwrap(), expected);
+        });
     }
 
     fn fork_request(mode: &str, extra: &[&Path]) -> PreparedExec<'static> {
@@ -2669,6 +3461,846 @@ mod tests {
     fn rearm_ok(stop: Box<SuccessorStop<'_>>) -> WatchedSupervisor<'_> {
         stop.rearm_and_resume(|task, _entry, _boundary| Ok(task))
             .unwrap()
+    }
+
+    /// A STOP bound only: it ends a test that would otherwise hang and
+    /// marks it incomplete. No functional verdict depends on it.
+    const HELD_STOP: Duration = Duration::from_secs(30);
+
+    /// A waker that counts its wakes and unparks the test thread.
+    struct CountingWake {
+        wakes: std::sync::atomic::AtomicUsize,
+        thread: std::thread::Thread,
+    }
+
+    impl CountingWake {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                wakes: std::sync::atomic::AtomicUsize::new(0),
+                thread: std::thread::current(),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.wakes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Park until the count exceeds `seen`; false only at the STOP.
+        fn wait_beyond(&self, seen: usize) -> bool {
+            let stop = Instant::now() + HELD_STOP;
+            while self.count() <= seen {
+                let now = Instant::now();
+                if now >= stop {
+                    return false;
+                }
+                std::thread::park_timeout(stop - now);
+            }
+            true
+        }
+    }
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.thread.unpark();
+        }
+    }
+
+    /// `/bin/sh -c script`, inheriting `fds` at their own numbers.
+    fn held_request<'fd>(
+        script: &str,
+        fds: Vec<std::os::fd::BorrowedFd<'fd>>,
+    ) -> PreparedExec<'fd> {
+        let arguments: Vec<OsString> = ["sh", "-c", script].iter().map(OsString::from).collect();
+        PreparedExec::new(Path::new("/bin/sh"), &arguments, &[], None, fds).unwrap()
+    }
+
+    /// Every entry the last call recorded used `waker` (each wait was
+    /// polled with the caller's waker). Returns all recorded sites; the
+    /// caller decides which sites must be present.
+    fn polled_only_with(waker: &Waker, step: &str) -> Vec<PollSite> {
+        let polls = take_polls();
+        let sites: Vec<PollSite> = polls.iter().map(|(site, _)| *site).collect();
+        assert!(
+            polls.iter().all(|(_, polled)| polled.will_wake(waker)),
+            "{step}: a wait was polled without the caller's waker: {sites:?}"
+        );
+        sites
+    }
+
+    /// A real wait (a Driver or ChildExit site), not a pass or
+    /// self-wake marker.
+    fn polled_a_real_wait(sites: &[PollSite]) -> bool {
+        sites
+            .iter()
+            .any(|site| matches!(site, PollSite::Driver | PollSite::ChildExit))
+    }
+
+    /// Every attached fork child has had its initial stop consumed and been
+    /// resumed, so no stop that the next poll must act on can still be pending.
+    fn children_initialized(watched: &WatchedSupervisor<'_>) -> bool {
+        let children = &watched.children.children;
+        children.iter().all(|child| child.initialized)
+    }
+
+    /// The guest `pid` sleeps (procfs `State:` S): it is blocked, not held
+    /// in a ptrace stop (`t`), so no stop of it is pending.
+    fn guest_sleeps(pid: &str) -> bool {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("State:"))
+            .is_some_and(|state| state.trim_start().starts_with('S'))
+    }
+
+    /// Park until the count exceeds `seen` or the guest `pid` sleeps,
+    /// reading its state each millisecond; false only at the STOP. A guest
+    /// held in a stop whose wake never comes never sleeps, so this STOPs.
+    fn wait_beyond_or_sleeping(wake: &CountingWake, seen: usize, pid: &str) -> bool {
+        let stop = Instant::now() + HELD_STOP;
+        while wake.count() <= seen && !guest_sleeps(pid) {
+            let now = Instant::now();
+            if now >= stop {
+                return false;
+            }
+            std::thread::park_timeout((stop - now).min(Duration::from_millis(1)));
+        }
+        true
+    }
+
+    /// A STOP bound on the polls one drive loop may take: a livelock in
+    /// which every pass self-wakes ends there instead of spinning.
+    const DRIVE_CALL_STOP: usize = 10_000;
+
+    /// From the recorder: how many passes one `poll_ready` call ran,
+    /// and whether it recorded a self-wake.
+    fn pass_profile(sites: &[PollSite]) -> (usize, bool) {
+        let passes = sites
+            .iter()
+            .filter(|site| **site == PollSite::PassStart)
+            .count();
+        (passes, sites.contains(&PollSite::SelfWake))
+    }
+
+    /// One `poll_ready` call, checked by the recorder: every wait it
+    /// polled used the caller's waker, it ran exactly ONE pass, and a
+    /// recorded self-wake really woke the caller (the count rose during
+    /// the call: `wake_by_ref` increments it synchronously). Returns the
+    /// result, the recorded sites and whether it self-woke.
+    fn poll_once(
+        watched: &mut WatchedSupervisor<'_>,
+        wake: &std::sync::Arc<CountingWake>,
+        step: &str,
+    ) -> (Poll<()>, Vec<PollSite>, bool) {
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        take_polls();
+        let before = wake.count();
+        let polled = watched.poll_ready(&mut cx);
+        let after = wake.count();
+        let sites = polled_only_with(&waker, step);
+        let (passes, woke) = pass_profile(&sites);
+        assert_eq!(
+            passes, 1,
+            "{step}: one poll_ready call ran {passes} passes (the per-poll work budget is one pass)"
+        );
+        assert!(
+            !woke || after > before,
+            "{step}: a pass recorded its self-wake but did not wake the caller"
+        );
+        if polled.is_pending() {
+            // A Pending call must have registered the caller on some
+            // real wait; pass and self-wake markers do not count.
+            assert!(
+                polled_a_real_wait(&sites),
+                "{step}: a Pending call polled no wait: {sites:?}"
+            );
+        } else {
+            // A Ready call either polled a real wait, or legitimately
+            // finished a settle it had ALREADY retained (that path polls
+            // no fresh wait, by design). Nothing else may end without a
+            // wait.
+            assert!(
+                polled_a_real_wait(&sites) || sites.contains(&PollSite::RetainedSettleDone),
+                "{step}: a Ready call polled no wait and finished no retained settle: {sites:?}"
+            );
+        }
+        (polled, sites, woke)
+    }
+
+    /// Drive `watched` like an executor until `poll_ready` is Ready:
+    /// poll (one pass each), and after each Pending wait for a wake (a
+    /// self-wake or a registered one) before polling again.
+    fn drive_until_staged(
+        watched: &mut WatchedSupervisor<'_>,
+        wake: &std::sync::Arc<CountingWake>,
+        step: &str,
+    ) {
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(
+                calls <= DRIVE_CALL_STOP,
+                "STOP (incomplete): {step}: not staged within {DRIVE_CALL_STOP} calls"
+            );
+            let before = wake.count();
+            let (polled, _, _) = poll_once(watched, wake, step);
+            if polled.is_ready() {
+                break;
+            }
+            assert!(
+                wake.wait_beyond(before),
+                "STOP (incomplete): {step}: no wake within {HELD_STOP:?} after a Pending poll"
+            );
+        }
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            watched.poll_ready(&mut cx).is_ready(),
+            "{step}: the staged event was not kept for wait_next"
+        );
+    }
+
+    /// After a held, idle Pending call whose waker count was `held`,
+    /// releasing the guest must WAKE that waker (a wake beyond `held`)
+    /// before the event is driven to staging.
+    fn require_release_wake(wake: &CountingWake, held: usize, step: &str) {
+        assert!(
+            wake.wait_beyond(held),
+            "STOP (incomplete): {step}: the release did not wake the caller's waker within \
+             {HELD_STOP:?}"
+        );
+    }
+
+    /// One pipe-held event: an idle pass is Pending, ran one pass, did
+    /// not wake itself, and polled every wait with the caller's waker;
+    /// releasing the guest then WAKES that waker (the held-phase wake
+    /// baseline); only then is the event driven to staging.
+    fn release_and_stage(
+        watched: &mut WatchedSupervisor<'_>,
+        wake: &std::sync::Arc<CountingWake>,
+        writer: &mut std::io::PipeWriter,
+        step: &str,
+    ) {
+        // No stop can be pending here: until the release the guest only
+        // blocks in its read (no fork, signal or exec before it; seized
+        // with exec and fork events only, resumed with PTRACE_CONT), so its
+        // next stop is the exec or exit the release causes. A wake during
+        // the idle poll therefore only makes it poll again: stricter, and
+        // never a pass on its own.
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(
+                calls <= DRIVE_CALL_STOP,
+                "STOP (incomplete): {step}: no wake-free idle poll within {DRIVE_CALL_STOP} calls"
+            );
+            let before = wake.count();
+            let (polled, _, woke) = poll_once(watched, wake, step);
+            assert!(
+                polled.is_pending(),
+                "{step}: poll_ready returned Ready while the guest was held on its pipe"
+            );
+            assert!(
+                !woke,
+                "{step}: an idle pass woke itself (it recorded progress while the guest was held)"
+            );
+            if wake.count() == before {
+                break;
+            }
+        }
+        // The held-phase baseline: the idle call has registered the
+        // waker, did not wake itself and saw no wake, so a wake beyond
+        // this count is the release's.
+        let held = wake.count();
+        std::io::Write::write_all(writer, b"x\n").unwrap();
+        require_release_wake(wake, held, step);
+        drive_until_staged(watched, wake, step);
+    }
+
+    #[test]
+    fn poll_ready_registers_waker_and_stages_pipe_held_events() {
+        // The guest blocks reading its inherited pipe before each event,
+        // so no event can occur until the test writes: Pending, the
+        // registration and the wake are properties, not timing.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        let script =
+            format!("read a < /proc/self/fd/{fd}; exec /bin/sh -c 'read b < /proc/self/fd/{fd}'");
+        let mut watched = Supervisor::spawn_watched(
+            held_request(&script, vec![std::os::fd::AsFd::as_fd(&reader)]),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let wake = CountingWake::new();
+        // The initial exec is polled too (pre-first-exec), not waited.
+        drive_until_staged(&mut watched, &wake, "initial exec");
+        let first = match watched.wait_next().unwrap() {
+            WatchedStep::Exec(stop) => stop,
+            WatchedStep::Finished(outcome) => {
+                panic!("expected the staged initial exec, got terminal {outcome:?}")
+            }
+        };
+        let mut watched = rearm_ok(first);
+        release_and_stage(&mut watched, &wake, &mut writer, "inner exec");
+        let stop = match watched.wait_next().unwrap() {
+            WatchedStep::Exec(stop) => stop,
+            WatchedStep::Finished(outcome) => {
+                panic!("expected the staged inner exec, got terminal {outcome:?}")
+            }
+        };
+        let mut watched = rearm_ok(stop);
+        release_and_stage(&mut watched, &wake, &mut writer, "exit");
+        let outcome = match watched.wait_next().unwrap() {
+            WatchedStep::Finished(outcome) => outcome,
+            WatchedStep::Exec(_) => panic!("expected the staged exit, got another exec"),
+        };
+        assert_eq!(outcome.execs_seen, 2);
+        assert_eq!(outcome.status, ExitStatus::Exited(0));
+        assert!(outcome.cleanup.confirmed);
+    }
+
+    #[test]
+    fn poll_ready_registers_and_wakes_through_a_held_fork_child() {
+        // The guest forks a subshell (no exec) that blocks on the pipe;
+        // the leader then waits for it. After the release, only the
+        // child's exit stop can wake the poll: the leader stays in its
+        // wait until the child is settled.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        let script = format!("(read c < /proc/self/fd/{fd}) & wait");
+        let watched = Supervisor::spawn_watched(
+            held_request(&script, vec![std::os::fd::AsFd::as_fd(&reader)]),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let wake = CountingWake::new();
+        // Drive until an idle pass has the child attached: it polled the
+        // child's exit claim, and every poll used the caller's waker.
+        // The leader's fork event and the child's initial stop are
+        // progress without an outcome: each call must run ONE pass and
+        // record its own self-wake (the recorder, not a wake count,
+        // which safeptrace's notifier can also raise).
+        let mut self_woke = false;
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(
+                calls <= DRIVE_CALL_STOP,
+                "STOP (incomplete): held child: not idle within {DRIVE_CALL_STOP} calls"
+            );
+            let before = wake.count();
+            let (polled, sites, woke) = poll_once(&mut watched, &wake, "held child");
+            assert!(
+                polled.is_pending(),
+                "the guest finished while its child was held on the pipe"
+            );
+            if woke {
+                self_woke = true;
+            } else if sites.contains(&PollSite::ChildExit)
+                && children_initialized(&watched)
+                && wake.count() == before
+            {
+                break;
+            }
+            assert!(
+                wake.wait_beyond(before),
+                "STOP (incomplete): the fork child was not attached within {HELD_STOP:?}"
+            );
+        }
+        assert!(
+            self_woke,
+            "no pass recorded a self-wake after progress (the per-poll work budget)"
+        );
+        // The held-phase baseline: the last call was idle (no self-wake)
+        // with the child's exit claim registered, so a wake beyond this
+        // count is the child's release.
+        let held = wake.count();
+        std::io::Write::write_all(&mut writer, b"x\n").unwrap();
+        require_release_wake(&wake, held, "child release");
+        drive_until_staged(&mut watched, &wake, "child release");
+        let outcome = match watched.wait_next().unwrap() {
+            WatchedStep::Finished(outcome) => outcome,
+            WatchedStep::Exec(_) => panic!("expected the staged exit, got an exec"),
+        };
+        assert_eq!(outcome.status, ExitStatus::Exited(0));
+        assert!(outcome.cleanup.confirmed);
+        assert_eq!(outcome.cleanup.child_detach_error, None);
+    }
+
+    #[test]
+    fn poll_ready_keeps_a_refused_exit_claim() {
+        // The held fork child of
+        // poll_ready_registers_and_wakes_through_a_held_fork_child, with the
+        // child's first exit-claim poll refused after a real, registering
+        // poll, as safeptrace refuses a claim once it has registered the
+        // waker. The claim must survive the refusal: the
+        // child's exit stop is published to that claim alone, so a dropped
+        // claim strands the child at its exit stop and no wake ever comes.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        let script = format!("(read c < /proc/self/fd/{fd}) & wait");
+        let watched = Supervisor::spawn_watched(
+            held_request(&script, vec![std::os::fd::AsFd::as_fd(&reader)]),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let _refuse = HookScope::refuse_next_exit_claim();
+        let wake = CountingWake::new();
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(
+                calls <= DRIVE_CALL_STOP,
+                "STOP (incomplete): refused claim: not idle within {DRIVE_CALL_STOP} calls"
+            );
+            let before = wake.count();
+            let (polled, sites, woke) = poll_once(&mut watched, &wake, "refused claim");
+            assert!(
+                polled.is_pending(),
+                "the guest finished while its child was held on the pipe"
+            );
+            let taken = super::INJECTED_EXIT_REFUSALS.with(std::cell::Cell::get) == 0;
+            if taken && !watched.children.children.is_empty() {
+                assert!(
+                    watched
+                        .children
+                        .children
+                        .iter()
+                        .all(|child| child.exit.is_some()),
+                    "a refused exit claim was dropped: the child's exit stop has no claimant"
+                );
+                if !woke
+                    && sites.contains(&PollSite::ChildExit)
+                    && children_initialized(&watched)
+                    && wake.count() == before
+                {
+                    break;
+                }
+            }
+            assert!(
+                wake.wait_beyond(before),
+                "STOP (incomplete): the fork child was not attached within {HELD_STOP:?}"
+            );
+        }
+        let held = wake.count();
+        std::io::Write::write_all(&mut writer, b"x\n").unwrap();
+        require_release_wake(&wake, held, "child release after a refused claim");
+        drive_until_staged(&mut watched, &wake, "child release after a refused claim");
+        let outcome = match watched.wait_next().unwrap() {
+            WatchedStep::Finished(outcome) => outcome,
+            WatchedStep::Exec(_) => panic!("expected the staged exit, got an exec"),
+        };
+        assert_eq!(outcome.status, ExitStatus::Exited(0));
+        assert!(outcome.cleanup.confirmed);
+        assert_eq!(outcome.cleanup.child_detach_error, None);
+    }
+
+    #[test]
+    fn poll_ready_leaves_terminal_teardown_to_wait_next() {
+        // The leader exits while its fork child is still held on the
+        // pipe: the staged exit must leave the child attached (teardown
+        // and its bounded detach waits belong to wait_next), and
+        // wait_next must then detach it cleanly.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        let script = format!("(read c < /proc/self/fd/{fd}) & exit 0");
+        let watched = Supervisor::spawn_watched(
+            held_request(&script, vec![std::os::fd::AsFd::as_fd(&reader)]),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let wake = CountingWake::new();
+        // The leader's fork and exit wake the poll; no write is needed.
+        drive_until_staged(&mut watched, &wake, "leader exit");
+        assert!(
+            !watched.children.children.is_empty(),
+            "poll_ready tore down the fork children before wait_next"
+        );
+        std::io::Write::write_all(&mut writer, b"x\n").unwrap();
+        let outcome = match watched.wait_next().unwrap() {
+            WatchedStep::Finished(outcome) => outcome,
+            WatchedStep::Exec(_) => panic!("expected the leader's exit, got an exec"),
+        };
+        assert_eq!(outcome.status, ExitStatus::Exited(0));
+        assert!(outcome.cleanup.confirmed);
+        assert_eq!(outcome.cleanup.child_detach_error, None);
+    }
+
+    #[test]
+    fn poll_ready_yields_while_an_exit_stop_settle_is_undecided() {
+        // The short-listing hook keeps the fork child's exit-stop check
+        // undecided, exactly as in
+        // watched_nonleader_exec_is_refused_when_listing_is_short. The
+        // drain reads a CONTROLLED clock that advances one tick per read,
+        // so the bound passes after a fixed number of drain looks, never
+        // because of host scheduling. One pass per call takes one look,
+        // so the settle is handed back across several calls (each with a
+        // recorded self-wake) before it refuses by name; a settle that
+        // drained inside one call would cross the bound there and be
+        // handed back zero times. The refused image must never run and
+        // nothing may stay traced.
+        let marker = supervisor_test_file("thread-exec-poll.marker");
+        let args: Vec<&Path> = vec![&marker];
+        let _delay = HookScope::delay_after_exit_stop_detach();
+        let _hooks = HookScope::drop_last_listed_task();
+        let _clock = DrainClockScope::set(Instant::now(), Duration::from_millis(100));
+        let watched = Supervisor::spawn_watched(
+            fork_request("thread-exec-child-marker", &args),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let wake = CountingWake::new();
+        let mut handed_back = 0;
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(
+                calls <= DRIVE_CALL_STOP,
+                "STOP (incomplete): held settle: no outcome within {DRIVE_CALL_STOP} calls"
+            );
+            let before = wake.count();
+            let (polled, sites, woke) = poll_once(&mut watched, &wake, "held settle");
+            if polled.is_ready() {
+                // The refusing call is the completion of the settle this
+                // test kept retained, not a fresh wait.
+                assert!(
+                    sites.contains(&PollSite::RetainedSettleDone),
+                    "the refusing call did not finish the retained settle: {sites:?}"
+                );
+                break;
+            }
+            if watched
+                .children
+                .children
+                .iter()
+                .any(|child| child.settle.is_some())
+            {
+                assert!(
+                    woke,
+                    "a poll left the exit-stop settle undecided without recording a self-wake"
+                );
+                handed_back += 1;
+            }
+            assert!(
+                wake.wait_beyond(before),
+                "STOP (incomplete): no wake within {HELD_STOP:?} after a Pending poll"
+            );
+        }
+        assert!(
+            handed_back >= 2,
+            "the undecided exit-stop settle was handed back {handed_back} times: it drained \
+             inside one call instead of one look per call"
+        );
+        let failure = watched.wait_next().unwrap_err();
+        let report = failure.error.to_string();
+        assert!(
+            report.contains("exec_supervisor_fork_child_exec_refused")
+                && report.contains("could not be ruled out"),
+            "unexpected failure: {report}"
+        );
+        // Parity with assert_nonleader_exec_refused: confirmed cleanup,
+        // no child-detach error, nothing traced, then a margin for an
+        // image released in error to run before the marker check.
+        assert!(failure.cleanup().confirmed);
+        assert_eq!(failure.cleanup().child_detach_error, None);
+        assert_no_traced_by_current_thread("held settle refusal");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !marker.exists(),
+            "the refused image ran: its marker exists after a refusal from a held settle"
+        );
+    }
+
+    /// Test-only scope for the drain's controlled clock.
+    struct DrainClockScope;
+
+    impl DrainClockScope {
+        /// Start the controlled clock at `now`, advancing `tick` per read.
+        fn set(now: Instant, tick: Duration) -> Self {
+            super::DRAIN_CLOCK.with(|clock| clock.set(Some((now, tick))));
+            Self
+        }
+    }
+
+    impl Drop for DrainClockScope {
+        fn drop(&mut self) {
+            super::DRAIN_CLOCK.with(|clock| clock.set(None));
+        }
+    }
+
+    #[test]
+    fn poll_ready_returns_pending_while_the_guest_is_held() {
+        // The guest blocks on its pipe. The functional verdict is the
+        // recorder's pass count, which no host pause can change: a
+        // non-blocking call runs ONE pass, while a call that waits for
+        // the guest keeps passing until something releases it. The
+        // watchdog only ends such a wait (a STOP); a Ready after it
+        // fired is classified incomplete, never a verdict.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        let script = format!("read a < /proc/self/fd/{fd}");
+        let watched = Supervisor::spawn_watched(
+            held_request(&script, vec![std::os::fd::AsFd::as_fd(&reader)]),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let mut watchdog_writer = writer.try_clone().unwrap();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog_fired = fired.clone();
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if done_rx.recv_timeout(HELD_STOP).is_err() {
+                // STOP: release the guest so a waiting call returns.
+                watchdog_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = std::io::Write::write_all(&mut watchdog_writer, b"x\n");
+            }
+        });
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        take_polls();
+        let polled = watched.poll_ready(&mut cx);
+        let sites: Vec<PollSite> = take_polls().into_iter().map(|(site, _)| site).collect();
+        let _ = done.send(());
+        watchdog.join().unwrap();
+        let (passes, _) = pass_profile(&sites);
+        assert_eq!(
+            passes, 1,
+            "poll_ready ran {passes} passes in one call while the guest was held: it waited \
+             for the guest instead of returning"
+        );
+        // After the pass-count verdict, ANY watchdog firing is a STOP: a
+        // released guest makes Ready a valid observation and the running-
+        // cancel check below meaningless (it may already have exited).
+        if fired.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!(
+                "STOP (incomplete): the STOP watchdog released the guest, so the held-guest \
+                 checks no longer apply"
+            );
+        }
+        assert!(
+            polled.is_pending(),
+            "poll_ready returned Ready while the guest was held on its pipe"
+        );
+        // r7's running-cancel check, kept: cancelling the held guest
+        // after a Pending poll confirms retirement.
+        let cleanup = match watched.cancel() {
+            Ok(cleanup) => cleanup,
+            Err(owner) => panic!("cancel of the held guest is unconfirmed: {owner:?}"),
+        };
+        assert!(cleanup.confirmed);
+        drop(writer);
+    }
+
+    #[test]
+    fn poll_ready_yields_after_a_sigcont_notify_trap() {
+        // A seized guest's own SIGCONT arms a notify trap even though the
+        // guest ignores it. The trap is progress without an outcome: its
+        // pass must end like any other (ONE pass, then a recorded
+        // self-wake), never start a second pass inside the same call.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        let script = format!("trap '' CONT; kill -CONT $$; read a < /proc/self/fd/{fd}");
+        let watched = Supervisor::spawn_watched(
+            held_request(&script, vec![std::os::fd::AsFd::as_fd(&reader)]),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let pid = watched.pid().as_raw().to_string();
+        let wake = CountingWake::new();
+        let mut self_woke = false;
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            assert!(
+                calls <= DRIVE_CALL_STOP,
+                "STOP (incomplete): sigcont notify: not idle within {DRIVE_CALL_STOP} calls"
+            );
+            let before = wake.count();
+            // poll_once asserts ONE pass per call.
+            let (polled, _, woke) = poll_once(&mut watched, &wake, "sigcont notify");
+            assert!(
+                polled.is_pending(),
+                "the guest finished while it was held on its pipe"
+            );
+            if woke {
+                self_woke = true;
+            } else if self_woke && wake.count() == before && guest_sleeps(&pid) {
+                // Idle after the trap's progress, with no wake during that
+                // poll, and the guest asleep in its read. One SIGCONT stops
+                // a seized guest twice (its notify trap, then the signal's
+                // delivery stop, which tracing never ignores), so the first
+                // idle pass after progress can fall between the two: only a
+                // sleeping guest shows that no stop is pending.
+                break;
+            }
+            let woken = if self_woke {
+                wait_beyond_or_sleeping(&wake, before, &pid)
+            } else {
+                wake.wait_beyond(before)
+            };
+            assert!(
+                woken,
+                "STOP (incomplete): no wake within {HELD_STOP:?} after a Pending poll"
+            );
+        }
+        let held = wake.count();
+        std::io::Write::write_all(&mut writer, b"x\n").unwrap();
+        require_release_wake(&wake, held, "exit");
+        drive_until_staged(&mut watched, &wake, "exit");
+        let outcome = match watched.wait_next().unwrap() {
+            WatchedStep::Finished(outcome) => outcome,
+            WatchedStep::Exec(_) => panic!("expected the exit, got an exec"),
+        };
+        assert_eq!(outcome.status, ExitStatus::Exited(0));
+    }
+
+    #[test]
+    fn cancel_after_staged_terminal_confirms_retirement() {
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let watched =
+            Supervisor::spawn_watched(request("/bin/true", &["true"]), CleanupReceipt::default())
+                .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        // Stage the leader's terminal exit, then cancel instead of
+        // calling wait_next: the status the poll consumed must be
+        // recorded, or the owner would wait for a leader already gone.
+        tokio
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    std::future::poll_fn(|cx| watched.poll_ready(cx)),
+                )
+                .await
+            })
+            .expect(
+                "STOP (incomplete): poll_ready was not woken for the terminal exit within 30 s",
+            );
+        let cleanup = match watched.cancel() {
+            Ok(cleanup) => cleanup,
+            Err(owner) => panic!("cancel after a staged exit is unconfirmed: {owner:?}"),
+        };
+        assert!(cleanup.confirmed);
+        // The staged status itself is the proof: the leader's real exit
+        // is recorded as a normal wait, and retirement requests no kill.
+        // Without the staged-status record, cancel would kill and
+        // confirm through its own terminal wait instead.
+        assert_eq!(cleanup.terminal_status, Some(ExitStatus::Exited(0)));
+        assert!(
+            matches!(
+                cleanup.confirmation,
+                Some(crate::launcher::exec_stop::CleanupConfirmation::NormalWait)
+            ),
+            "cancel after a staged exit did not record the staged status as a normal wait"
+        );
+        assert!(
+            !cleanup.kill_requested,
+            "cancel after a staged exit requested a kill of a leader already gone"
+        );
+    }
+
+    #[test]
+    fn drop_after_staged_terminal_keeps_the_real_status() {
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let receipt = CleanupReceipt::default();
+        let watched =
+            Supervisor::spawn_watched(request("/bin/true", &["true"]), receipt.clone()).unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        // Stage the leader's terminal exit, then drop the supervisor (as
+        // an aborted async task does) instead of calling wait_next or
+        // cancel: the caller's receipt copy must keep the status the poll
+        // consumed, and retirement must request no kill of a leader the
+        // poll already reaped.
+        tokio
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    std::future::poll_fn(|cx| watched.poll_ready(cx)),
+                )
+                .await
+            })
+            .expect(
+                "STOP (incomplete): poll_ready was not woken for the terminal exit within 30 s",
+            );
+        drop(watched);
+        let cleanup = receipt.snapshot();
+        assert!(
+            !cleanup.kill_requested,
+            "drop after a staged exit requested a kill of a leader already reaped: {cleanup:?}"
+        );
+        assert!(cleanup.confirmed);
+        assert_eq!(cleanup.terminal_status, Some(ExitStatus::Exited(0)));
+        assert!(
+            matches!(
+                cleanup.confirmation,
+                Some(crate::launcher::exec_stop::CleanupConfirmation::NormalWait)
+            ),
+            "drop after a staged exit did not record the staged status as a normal wait"
+        );
+        assert_no_traced_by_current_thread("drop after a staged exit");
+    }
+
+    #[test]
+    fn cancel_after_staged_refusal_reports_the_refusal() {
+        // The held-settle fixture of
+        // poll_ready_yields_while_an_exit_stop_settle_is_undecided stages a
+        // named refusal raised after the fork child's group was killed. The
+        // run is then cancelled instead of waited: cancel must still retire
+        // it, and its cleanup state must carry that refusal rather than read
+        // as an ordinary cancel.
+        let marker = supervisor_test_file("cancel-staged-refusal.marker");
+        let args: Vec<&Path> = vec![&marker];
+        let _delay = HookScope::delay_after_exit_stop_detach();
+        let _hooks = HookScope::drop_last_listed_task();
+        let _clock = DrainClockScope::set(Instant::now(), Duration::from_millis(100));
+        let watched = Supervisor::spawn_watched(
+            fork_request("thread-exec-child-marker", &args),
+            CleanupReceipt::default(),
+        )
+        .unwrap();
+        let mut watched = rearm_ok(watched_next_exec(watched));
+        let wake = CountingWake::new();
+        drive_until_staged(&mut watched, &wake, "staged refusal");
+        let cleanup = match watched.cancel() {
+            Ok(cleanup) => cleanup,
+            Err(owner) => panic!("cancel after a staged refusal is unconfirmed: {owner:?}"),
+        };
+        let Some(staged) = cleanup.staged_failure.as_deref() else {
+            panic!("cancel discarded the staged refusal (an ordinary cancel): {cleanup:?}");
+        };
+        assert!(
+            staged.contains("exec_supervisor_fork_child_exec_refused")
+                && staged.contains("could not be ruled out"),
+            "unexpected staged failure: {staged}"
+        );
+        assert!(cleanup.confirmed);
+        // The refusal is its own record, never relabelled as a teardown
+        // failure.
+        assert_eq!(cleanup.child_detach_error, None);
+        assert_no_traced_by_current_thread("cancel after a staged refusal");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !marker.exists(),
+            "the refused image ran: its marker exists after a cancel of a staged refusal"
+        );
     }
 
     /// A background child's marker is written immediately before its
@@ -4340,6 +5972,22 @@ int main(int argc, char **argv) {
             set(true);
             Self(set)
         }
+
+        fn refuse_next_exit_claim() -> Self {
+            fn set(on: bool) {
+                super::INJECTED_EXIT_REFUSALS.with(|left| left.set(usize::from(on)));
+            }
+            set(true);
+            Self(set)
+        }
+
+        fn refusal_poll_bound_50() -> Self {
+            fn set(on: bool) {
+                super::TEST_REFUSAL_BOUND.with(|bound| bound.set(on.then_some(50)));
+            }
+            set(true);
+            Self(set)
+        }
     }
 
     impl Drop for HookScope {
@@ -5026,6 +6674,36 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn watched_execveat_empty_path_two_images() {
+        assert_execveat_chain("empty", 2, false);
+    }
+
+    #[test]
+    fn watched_execveat_empty_path_three_images() {
+        assert_execveat_chain("empty", 3, false);
+    }
+
+    #[test]
+    fn watched_execveat_dirfd_relative_two_images() {
+        assert_execveat_chain("relative", 2, false);
+    }
+
+    #[test]
+    fn watched_execveat_dirfd_relative_three_images() {
+        assert_execveat_chain("relative", 3, false);
+    }
+
+    #[test]
+    fn watched_execveat_empty_path_enoent_then_success() {
+        assert_execveat_chain("empty", 3, true);
+    }
+
+    #[test]
+    fn watched_execveat_dirfd_relative_enoent_then_success() {
+        assert_execveat_chain("relative", 3, true);
+    }
+
+    #[test]
     fn watched_supervisor_hook_error_fails_closed() {
         let watched =
             Supervisor::spawn_watched(request("/bin/true", &["true"]), CleanupReceipt::default())
@@ -5180,6 +6858,7 @@ int main(int argc, char **argv) {
         use super::*;
         use crate::launcher::exec_stop::CopiedInputRequest;
         use crate::launcher::exec_stop::physical::Preparation;
+        use crate::launcher::exec_stop::physical::PreparedMapping;
         use crate::launcher::exec_stop::register_words;
 
         const PAGE: u64 = 4096;
@@ -5753,10 +7432,18 @@ int main(int argc, char **argv) {
             let handoff_file = memfd(&[], false).unwrap();
             let input_file = memfd(INERT_PACKET, true).unwrap();
             let mut watched = watched_guest(&runtime_file, &handoff_file, &input_file);
-            // Release the first image UNPREPARED so it can self-exec;
-            // a prepared image has no release transition in this
-            // slice (cancel-only), which is the named residual gap
-            // for a one-lineage prepared->exec->prepared chain.
+            // Release the first image UNPREPARED so it can self-exec.
+            // A one-lineage prepared->exec->prepared chain is not
+            // exercised here, for two reasons:
+            // - a prepared image's seized release
+            //   (resume_watched_after_ready) requires a genuine
+            //   initializer observation, which this synthetic runtime
+            //   cannot produce;
+            // - a second WATCHED preparation is refused by design
+            //   (mapped_successor_leases_unwired) until a successor
+            //   lease proof exists; only this unsafe prepare_mapping
+            //   route can prepare that successor.
+            // That positive chain is the named residual gap.
             let first = next_exec(watched);
             let pid = first.pid();
             watched = first
@@ -5999,5 +7686,665 @@ int main(int argc, char **argv) {
             let cancelled = owner_b.cancel().unwrap();
             assert!(cancelled.confirmed);
         }
+
+        #[test]
+        fn preparation_parts_refuse_foreign_watch() {
+            use crate::launcher::exec_stop::physical::prepare_mapping_parts_retaining;
+
+            let runtime = synthetic_runtime();
+            let descriptor = descriptor_words(&runtime);
+            let geometry = geometry(&descriptor);
+            let runtime_file = memfd(&runtime, true).unwrap();
+            let handoff_file = memfd(&[], false).unwrap();
+            let input_file = memfd(INERT_PACKET, true).unwrap();
+            let watched_a = watched_guest(&runtime_file, &handoff_file, &input_file);
+            let stop_a = next_exec(watched_a);
+            let runtime_file_b = memfd(&runtime, true).unwrap();
+            let handoff_file_b = memfd(&[], false).unwrap();
+            let input_file_b = memfd(INERT_PACKET, true).unwrap();
+            let watched_b = watched_guest(&runtime_file_b, &handoff_file_b, &input_file_b);
+            let stop_b = next_exec(watched_b);
+            let (task_a, context_a, boundary_a, owner_a, _watch_a) = stop_a.into_watched_parts();
+            let (task_b, _context_b, _boundary_b, owner_b, watch_b) = stop_b.into_watched_parts();
+            let preparation = Preparation {
+                runtime_fd: runtime_file.as_fd(),
+                runtime_bytes: &runtime,
+                layout_address: RUNTIME_WINDOW.start + 512,
+                handoff_fd: handoff_file.as_fd(),
+                handoff_bytes: &[],
+                handoff_address: geometry.roles[3].start + PAGE,
+                input_fd: input_file.as_fd(),
+                free_band: geometry.free_band,
+                filter_scratch: geometry.filter_scratch,
+            };
+            // SAFETY: same obligations as the happy witness; A's own
+            // parts paired with B's watched run must refuse before any
+            // child mutation, which is the fence under test.
+            let failure = match unsafe {
+                prepare_mapping_parts_retaining(
+                    task_a,
+                    context_a,
+                    boundary_a,
+                    owner_a,
+                    preparation,
+                    Some(watch_b),
+                )
+            } {
+                Ok(_) => panic!("foreign watched run unexpectedly prepared"),
+                Err(failure) => failure,
+            };
+            assert!(
+                failure
+                    .error
+                    .to_string()
+                    .contains("mapped_preparation_foreign_watch"),
+                "unexpected refusal: {}",
+                failure.error
+            );
+            assert!(failure.cleanup().confirmed);
+            drop(task_b);
+            let cancelled = owner_b.cancel().unwrap();
+            assert!(cancelled.confirmed);
+        }
+
+        /// Prepare `stop` exactly as the release-token test does
+        /// (copied inputs, numeric wire, sealed handoff), retaining
+        /// the watched run when `watched`, and hand the prepared
+        /// mapping and the stop's pid to `check`.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "test helper; borrows the calling test's runtime, geometry and three memfds"
+        )]
+        fn with_release_mapping(
+            stop: SuccessorStop<'_>,
+            runtime: &[u8],
+            descriptor: &[u64; 12],
+            geometry: &Geometry,
+            runtime_file: &File,
+            handoff_file: &File,
+            input_file: &File,
+            watched: bool,
+            check: impl FnOnce(PreparedMapping<'_>, safeptrace::Pid),
+        ) {
+            let pid = stop.pid();
+            let original_regs = register_words(stop.entry().regs());
+            let original_mask = stop.entry().signal_mask();
+            let image = validated(runtime);
+            let captured = stop.capture_initial_inputs().unwrap();
+            let copied = stop
+                .prepare_copied_inputs(
+                    &captured,
+                    &image,
+                    &CopiedInputRequest {
+                        roles: geometry.roles,
+                        free_band: geometry.free_band,
+                        layout_address: RUNTIME_WINDOW.start + 512,
+                        copied_address: geometry.copied_address,
+                        copied_capacity: geometry.copied_capacity,
+                        control_address: geometry.control,
+                        relay_address: geometry.relay,
+                        filter_scratch: geometry.filter_scratch,
+                    },
+                )
+                .unwrap();
+            // SAFETY: same held-generation XSAVE read as the
+            // preparation witnesses above.
+            let pkru = unsafe { stop.entry().xstate().pkru() }.expect("stopped PKRU");
+            let wire = build_wire(
+                &image,
+                descriptor,
+                geometry,
+                &copied,
+                &WireContext {
+                    pid: pid.as_raw() as u64,
+                    regs: original_regs,
+                    mask: original_mask,
+                    input_fd: input_file.as_raw_fd() as u64,
+                    pkru,
+                },
+            )
+            .unwrap();
+            let role_bytes = geometry.roles[3].end - geometry.roles[3].start - 2 * PAGE;
+            handoff_file.write_all_at(&wire, 0).unwrap();
+            handoff_file.set_len(role_bytes).unwrap();
+            seal_file(handoff_file).unwrap();
+            let preparation = Preparation {
+                runtime_fd: runtime_file.as_fd(),
+                runtime_bytes: runtime,
+                layout_address: RUNTIME_WINDOW.start + 512,
+                handoff_fd: handoff_file.as_fd(),
+                handoff_bytes: &wire,
+                handoff_address: geometry.roles[3].start + PAGE,
+                input_fd: input_file.as_fd(),
+                free_band: geometry.free_band,
+                filter_scratch: geometry.filter_scratch,
+            };
+            // SAFETY: original ptracer thread, inherited immutable
+            // descriptors, genuine captured context, as in
+            // prepare_and_cancel. Preparation only; the releases the
+            // checks attempt refuse before any restore or entry.
+            let prepared = if watched {
+                unsafe { stop.prepare_mapping_watched(preparation) }
+            } else {
+                unsafe { stop.prepare_mapping(preparation) }
+            };
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(failure) => panic!(
+                    "preparation refused: {} cleanup={:?}",
+                    failure.error,
+                    failure.cleanup()
+                ),
+            };
+            check(prepared, pid);
+        }
+
+        /// Attempt the seized resume with `ready` and return its
+        /// refusal; a resume that succeeds fails the test.
+        fn refused_watched_resume<'fd>(
+            mapping: PreparedMapping<'fd>,
+            ready: crate::launcher::exec_stop::physical::VerifiedReady,
+        ) -> Box<crate::launcher::exec_stop::physical::ReleaseFailure<'fd>> {
+            let tokio = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            // SAFETY: every caller presents a token or mapping that
+            // must refuse at the resume's prechecks, before any
+            // physical change.
+            tokio.block_on(async {
+                match unsafe {
+                    mapping
+                        .resume_watched_after_ready(
+                            ready,
+                            std::time::Instant::now() + std::time::Duration::from_secs(30),
+                        )
+                        .await
+                } {
+                    Ok(_) => panic!("refused seized resume unexpectedly resumed"),
+                    Err(failure) => failure,
+                }
+            })
+        }
+
+        #[test]
+        fn watched_resume_refuses_unwatched_mapping_by_name() {
+            use crate::launcher::exec_stop::physical::VerifiedReady;
+
+            let runtime = synthetic_runtime();
+            let descriptor = descriptor_words(&runtime);
+            let geometry = geometry(&descriptor);
+            let runtime_file = memfd(&runtime, true).unwrap();
+            let handoff_file = memfd(&[], false).unwrap();
+            let input_file = memfd(INERT_PACKET, true).unwrap();
+            let watched = watched_guest(&runtime_file, &handoff_file, &input_file);
+            let stop = next_exec(watched);
+            with_release_mapping(
+                stop,
+                &runtime,
+                &descriptor,
+                &geometry,
+                &runtime_file,
+                &handoff_file,
+                &input_file,
+                false,
+                |mut mapping, pid| {
+                    assert!(
+                        !mapping.watch_retained_for_test(),
+                        "prepare_mapping must not retain the watched run"
+                    );
+                    // A token naming this child and its exact recorded
+                    // stop, so only the missing watched run can refuse.
+                    let terminal = RUNTIME_WINDOW.start + 8192;
+                    let reserved = 1_u64 << (libc::SIGSYS - 1);
+                    mapping.set_initialized_stop_for_test(Some((terminal, reserved)));
+                    let ready = VerifiedReady::for_test(pid, terminal, reserved);
+                    let failure = refused_watched_resume(mapping, ready);
+                    assert!(
+                        failure
+                            .error
+                            .to_string()
+                            .contains("mapped_watched_resume_not_watched"),
+                        "unexpected seized-resume refusal: {}",
+                        failure.error
+                    );
+                    let mapping = failure.into_mapping();
+                    assert_eq!(
+                        mapping.handover_flags_for_test(),
+                        (false, false),
+                        "the refusal must leave failed and handover_started unset"
+                    );
+                    let cancelled = match mapping.cancel() {
+                        Ok(cancelled) => cancelled,
+                        Err(retained) => panic!("cancel unconfirmed: {:?}", retained.cleanup()),
+                    };
+                    assert!(cancelled.cleanup.confirmed);
+                },
+            );
+        }
+
+        #[test]
+        fn watched_mapping_retains_run_through_refused_resume() {
+            use crate::launcher::exec_stop::physical::VerifiedReady;
+
+            let runtime = synthetic_runtime();
+            let descriptor = descriptor_words(&runtime);
+            let geometry = geometry(&descriptor);
+            let runtime_file = memfd(&runtime, true).unwrap();
+            let handoff_file = memfd(&[], false).unwrap();
+            let input_file = memfd(INERT_PACKET, true).unwrap();
+            let watched = watched_guest(&runtime_file, &handoff_file, &input_file);
+            let stop = next_exec(watched);
+            with_release_mapping(
+                stop,
+                &runtime,
+                &descriptor,
+                &geometry,
+                &runtime_file,
+                &handoff_file,
+                &input_file,
+                true,
+                |mut mapping, pid| {
+                    assert!(
+                        mapping.watch_retained_for_test(),
+                        "prepare_mapping_watched must retain the watched run"
+                    );
+                    // The exact recorded stop, but another child: only
+                    // the token recheck can refuse, ahead of the
+                    // watched-run check and any restore.
+                    let terminal = RUNTIME_WINDOW.start + 8192;
+                    let reserved = 1_u64 << (libc::SIGSYS - 1);
+                    mapping.set_initialized_stop_for_test(Some((terminal, reserved)));
+                    let wrong = VerifiedReady::for_test(
+                        safeptrace::Pid::from_raw(pid.as_raw() + 1),
+                        terminal,
+                        reserved,
+                    );
+                    let failure = refused_watched_resume(mapping, wrong);
+                    assert!(
+                        failure
+                            .error
+                            .to_string()
+                            .contains("mapped_ready_token_mismatch"),
+                        "unexpected seized-resume refusal: {}",
+                        failure.error
+                    );
+                    let mapping = failure.into_mapping();
+                    assert!(
+                        mapping.watch_retained_for_test(),
+                        "a refused seized resume must keep the watched run for retirement"
+                    );
+                    assert_eq!(
+                        mapping.handover_flags_for_test(),
+                        (false, false),
+                        "the refusal must leave failed and handover_started unset"
+                    );
+                    let cancelled = match mapping.cancel() {
+                        Ok(cancelled) => cancelled,
+                        Err(retained) => panic!("cancel unconfirmed: {:?}", retained.cleanup()),
+                    };
+                    assert!(cancelled.cleanup.confirmed);
+                    assert_eq!(cancelled.cleanup.child_detach_error, None);
+                },
+            );
+        }
+
+        #[test]
+        fn watched_successor_refuses_unwired_leases_by_name() {
+            let runtime = synthetic_runtime();
+            let descriptor = descriptor_words(&runtime);
+            let geometry = geometry(&descriptor);
+            let runtime_file = memfd(&runtime, true).unwrap();
+            let handoff_file = memfd(&[], false).unwrap();
+            let input_file = memfd(INERT_PACKET, true).unwrap();
+            let mut watched = watched_guest(&runtime_file, &handoff_file, &input_file);
+            let first = next_exec(watched);
+            assert!(first.is_first_image());
+            // The first image's inheritance is governed by the retained
+            // request, so it may vouch for a borrowed descriptor.
+            drop(
+                first
+                    .duplicate_birth_pidfd_for_inherited(input_file.as_fd())
+                    .expect("the first image inherited the borrowed descriptor"),
+            );
+            watched = first
+                .rearm_and_resume(|task, _entry, _boundary| Ok(task))
+                .unwrap();
+            let successor = next_exec(watched);
+            assert!(!successor.is_first_image());
+            let refused = successor
+                .duplicate_birth_pidfd_for_inherited(input_file.as_fd())
+                .expect_err("a later successor must not vouch for inheritance");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("mapped_successor_leases_unwired"),
+                "unexpected refusal: {refused}"
+            );
+            let preparation = Preparation {
+                runtime_fd: runtime_file.as_fd(),
+                runtime_bytes: &runtime,
+                layout_address: RUNTIME_WINDOW.start + 512,
+                handoff_fd: handoff_file.as_fd(),
+                handoff_bytes: &[],
+                handoff_address: geometry.roles[3].start + PAGE,
+                input_fd: input_file.as_fd(),
+                free_band: geometry.free_band,
+                filter_scratch: geometry.filter_scratch,
+            };
+            // SAFETY: same obligations as the happy witness; a later
+            // successor must refuse before any child mutation, which
+            // is the fence under test.
+            let failure = match unsafe { successor.prepare_mapping_watched(preparation) } {
+                Ok(_) => panic!("a later successor was prepared without a lease proof"),
+                Err(failure) => failure,
+            };
+            assert!(
+                failure
+                    .error
+                    .to_string()
+                    .contains("mapped_successor_leases_unwired"),
+                "unexpected refusal: {}",
+                failure.error
+            );
+            assert!(failure.cleanup().confirmed);
+        }
+    }
+
+    #[test]
+    fn wait_next_keeps_a_refused_exit_claim() {
+        // A fork child held on a pipe (sh -c "(read c < /proc/self/fd/N) &
+        // wait"), driven by the BLOCKING wait_next, with the child's first
+        // exit-claim poll refused as safeptrace's attachment check refuses a
+        // claim. The run is on a worker thread, its ptracer thread, so a
+        // dropped claim, which leaves wait_next blocked forever, ends this test
+        // at a STOP instead of hanging it. A helper writes the release byte
+        // once it sees the child traced by the worker and sleeping (attached,
+        // and resumed from its initial stop).
+        use std::sync::mpsc::RecvTimeoutError;
+        const HELD_STOP: Duration = Duration::from_secs(30);
+        fn traced_sleeping_child_of(leader: &str, tracer: &str) -> bool {
+            fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    let status =
+                        fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+                    let field = |name: &str| {
+                        status
+                            .lines()
+                            .find_map(|line| line.strip_prefix(name))
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    field("PPid:") == leader
+                        && field("TracerPid:") == tracer
+                        && field("State:").starts_with('S')
+                })
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
+            let script = format!("(read c < /proc/self/fd/{fd}) & wait");
+            let arguments: Vec<OsString> = ["sh", "-c", script.as_str()]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let request = PreparedExec::new(
+                Path::new("/bin/sh"),
+                &arguments,
+                &[],
+                None,
+                vec![std::os::fd::AsFd::as_fd(&reader)],
+            )
+            .unwrap();
+            let watched = Supervisor::spawn_watched(request, CleanupReceipt::default()).unwrap();
+            let watched = rearm_ok(watched_next_exec(watched));
+            let _refuse = HookScope::refuse_next_exit_claim();
+            let leader = watched.pid().as_raw().to_string();
+            let tracer = current_tid().to_string();
+            let release = std::thread::spawn(move || {
+                let deadline = Instant::now() + HELD_STOP;
+                let mut seen = false;
+                while !seen && Instant::now() < deadline {
+                    seen = traced_sleeping_child_of(&leader, &tracer);
+                    if !seen {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                std::io::Write::write_all(&mut writer, b"x\n").unwrap();
+                seen
+            });
+            let outcome = match watched.wait_next() {
+                Ok(WatchedStep::Finished(outcome)) => Ok((
+                    outcome.status,
+                    outcome.cleanup.confirmed,
+                    outcome.cleanup.child_detach_error,
+                )),
+                Ok(WatchedStep::Exec(_)) => {
+                    Err("expected the leader's exit, got an exec".to_owned())
+                }
+                Err(failure) => Err(format!("{failure:?}")),
+            };
+            let taken = super::INJECTED_EXIT_REFUSALS.with(std::cell::Cell::get) == 0;
+            let seen = release.join().unwrap();
+            let _ = done.send((outcome, taken, seen));
+        });
+        // Longer than the helper's own deadline, so a child never seen ends
+        // at the not-seen STOP below, not at the defect's text.
+        let patience = 2 * HELD_STOP;
+        let (outcome, taken, seen) = match result.recv_timeout(patience) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "a refused exit claim was dropped: wait_next did not return within {patience:?}"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("STOP (incomplete): the worker ended without a result")
+            }
+        };
+        assert!(
+            seen,
+            "STOP (incomplete): the fork child was not seen traced and sleeping"
+        );
+        assert!(taken, "the injected exit-claim refusal was never taken");
+        let (status, confirmed, child_detach_error) = outcome.unwrap();
+        assert_eq!(status, ExitStatus::Exited(0));
+        assert!(confirmed);
+        assert_eq!(child_detach_error, None);
+    }
+
+    /// The fixture of wait_next_keeps_a_refused_exit_claim for the bound
+    /// tests: a watched sh whose fork child blocks on the returned pipe.
+    fn held_child_supervisor(reader: &std::io::PipeReader) -> WatchedSupervisor<'_> {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(reader);
+        let script = format!("(read c < /proc/self/fd/{fd}) & wait");
+        let arguments: Vec<OsString> = ["sh", "-c", script.as_str()]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let request = PreparedExec::new(
+            Path::new("/bin/sh"),
+            &arguments,
+            &[],
+            None,
+            vec![std::os::fd::AsFd::as_fd(reader)],
+        )
+        .unwrap();
+        let watched = Supervisor::spawn_watched(request, CleanupReceipt::default()).unwrap();
+        rearm_ok(watched_next_exec(watched))
+    }
+
+    #[test]
+    fn wait_next_survives_one_refusal_fewer_than_the_bound() {
+        // Below the bound: with the bound set to 50, the child's first 49
+        // exit-claim polls are refused. The claim must survive all of them,
+        // and the run must finish normally once the child is released.
+        use std::sync::mpsc::RecvTimeoutError;
+        const HELD_STOP: Duration = Duration::from_secs(30);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let watched = held_child_supervisor(&reader);
+            let _bound = HookScope::refusal_poll_bound_50();
+            super::INJECTED_EXIT_REFUSALS.with(|left| left.set(49));
+            let (spent, spent_rx) = std::sync::mpsc::channel();
+            super::INJECTION_SPENT.with(|slot| *slot.borrow_mut() = Some(spent));
+            let release = std::thread::spawn(move || {
+                // Released on an event: once the injected refusals are spent.
+                let _ = spent_rx.recv();
+                let _ = std::io::Write::write_all(&mut writer, b"x\n");
+            });
+            let outcome = match watched.wait_next() {
+                Ok(WatchedStep::Finished(outcome)) => Ok((
+                    outcome.status,
+                    outcome.cleanup.confirmed,
+                    outcome.cleanup.child_detach_error,
+                )),
+                Ok(WatchedStep::Exec(_)) => {
+                    Err("expected the leader's exit, got an exec".to_owned())
+                }
+                Err(failure) => Err(format!("{failure:?}")),
+            };
+            let taken = super::INJECTED_EXIT_REFUSALS.with(std::cell::Cell::get) == 0;
+            // Drop the release signal's sender first, so a wait that ended
+            // before the injections were spent cannot leave the release
+            // thread blocked, and this join with it.
+            super::INJECTION_SPENT.with(|slot| drop(slot.borrow_mut().take()));
+            let _ = release.join();
+            let _ = done.send((outcome, taken));
+        });
+        let patience = 2 * HELD_STOP;
+        let (outcome, taken) = match result.recv_timeout(patience) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "a refused exit claim was dropped below the bound: no return within {patience:?}"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("STOP (incomplete): the worker ended without a result")
+            }
+        };
+        assert!(
+            taken,
+            "the 49 injected exit-claim refusals were not all taken"
+        );
+        let (status, confirmed, child_detach_error) = outcome.unwrap();
+        assert_eq!(status, ExitStatus::Exited(0));
+        assert!(confirmed);
+        assert_eq!(child_detach_error, None);
+    }
+
+    #[test]
+    fn wait_next_fails_by_name_at_the_refusal_bound() {
+        // At the bound: with the bound set to 50, the child's first 50
+        // exit-claim polls are refused. The wait must fail by the bound's
+        // name instead of waiting on. The child is never released; it
+        // reads end-of-file once the worker ends and drops the pipe.
+        use std::sync::mpsc::RecvTimeoutError;
+        const HELD_STOP: Duration = Duration::from_secs(30);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (reader, writer) = std::io::pipe().unwrap();
+            let watched = held_child_supervisor(&reader);
+            let _bound = HookScope::refusal_poll_bound_50();
+            super::INJECTED_EXIT_REFUSALS.with(|left| left.set(50));
+            let outcome = match watched.wait_next() {
+                Ok(_) => Err("the wait returned a step, not the bound's failure".to_owned()),
+                Err(failure) => Ok(format!("{failure:?}")),
+            };
+            let taken = super::INJECTED_EXIT_REFUSALS.with(std::cell::Cell::get) == 0;
+            drop(writer);
+            let _ = done.send((outcome, taken));
+        });
+        let patience = 2 * HELD_STOP;
+        let (outcome, taken) = match result.recv_timeout(patience) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("the refusal bound never failed the wait within {patience:?}")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("STOP (incomplete): the worker ended without a result")
+            }
+        };
+        assert!(
+            taken,
+            "the 50 injected exit-claim refusals were not all taken"
+        );
+        let failure = outcome.unwrap();
+        assert!(
+            failure.contains("exec_supervisor_fork_child_exit_claim_refused")
+                && failure.contains("50 consecutive polls"),
+            "the wait failed, but not by the refusal bound's name: {failure}"
+        );
+    }
+
+    #[test]
+    fn wait_next_resets_the_refusal_count_after_an_accepted_poll() {
+        // The reset: with the bound set to 50, 49 refusals, one accepted
+        // poll, then 49 more refusals. An accepted poll resets the count, so
+        // neither run reaches the bound and the run finishes normally. A
+        // count that is never reset reaches 50 within the second run.
+        use std::sync::mpsc::RecvTimeoutError;
+        const HELD_STOP: Duration = Duration::from_secs(30);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let watched = held_child_supervisor(&reader);
+            let _bound = HookScope::refusal_poll_bound_50();
+            super::INJECTED_EXIT_REFUSALS.with(|left| left.set(49));
+            super::REFUSALS_AFTER_ACCEPT.with(|after| after.set(49));
+            let (spent, spent_rx) = std::sync::mpsc::channel();
+            super::INJECTION_SPENT.with(|slot| *slot.borrow_mut() = Some(spent));
+            let release = std::thread::spawn(move || {
+                // Released on an event: once the injected refusals are spent.
+                let _ = spent_rx.recv();
+                let _ = std::io::Write::write_all(&mut writer, b"x\n");
+            });
+            let outcome = match watched.wait_next() {
+                Ok(WatchedStep::Finished(outcome)) => Ok((
+                    outcome.status,
+                    outcome.cleanup.confirmed,
+                    outcome.cleanup.child_detach_error,
+                )),
+                Ok(WatchedStep::Exec(_)) => {
+                    Err("expected the leader's exit, got an exec".to_owned())
+                }
+                Err(failure) => Err(format!("{failure:?}")),
+            };
+            let taken = super::INJECTED_EXIT_REFUSALS.with(std::cell::Cell::get) == 0
+                && super::REFUSALS_AFTER_ACCEPT.with(std::cell::Cell::get) == 0;
+            // Drop the release signal's sender first, so a wait that ended
+            // before the injections were spent cannot leave the release
+            // thread blocked, and this join with it.
+            super::INJECTION_SPENT.with(|slot| drop(slot.borrow_mut().take()));
+            let _ = release.join();
+            let _ = done.send((outcome, taken));
+        });
+        let patience = 2 * HELD_STOP;
+        let (outcome, taken) = match result.recv_timeout(patience) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "a refused exit claim was dropped in the reset test: no return within {patience:?}"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("STOP (incomplete): the worker ended without a result")
+            }
+        };
+        let (status, confirmed, child_detach_error) = match outcome {
+            Ok(outcome) => outcome,
+            Err(failure) if failure.contains("exec_supervisor_fork_child_exit_claim_refused") => {
+                panic!("the refusal count was not reset after an accepted poll: {failure}")
+            }
+            Err(failure) => panic!("the reset test's wait failed: {failure}"),
+        };
+        assert!(
+            taken,
+            "the 49 + 49 injected exit-claim refusals were not all taken"
+        );
+        assert_eq!(status, ExitStatus::Exited(0));
+        assert!(confirmed);
+        assert_eq!(child_detach_error, None);
     }
 }

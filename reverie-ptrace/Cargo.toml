@@ -52,6 +52,7 @@ tokio-stream = { version = "0.1.18", features = ["fs", "io-util", "net", "signal
 tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
 tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
 unwind = { version = "0.4.2", features = ["ptrace"] }
+zerocopy = { version = "0.8.63", features = ["derive"] }
 
 [build-dependencies]
 pkg-config = "0.3"

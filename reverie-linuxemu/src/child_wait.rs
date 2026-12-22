@@ -19,6 +19,17 @@ pub enum WaitPhase {
     Failed,
 }
 
+/// Whether an exited process generation's retained zombie
+/// credentials are still guest-visible, as the generation-bound
+/// family reap authority decides it: only a waitable zombie that
+/// no consuming wait, autoreap, orphan placement, namespace-init
+/// reap, or terminal-family transition has reaped retains them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ZombieCredentialState {
+    Retained,
+    Released,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WaitPublication {
     pub parent: SignalProcessId,
@@ -354,6 +365,58 @@ impl ProcessSignalRegistry {
                 super::super::ChildCompletion::AutoReaped(actual),
             ) if *status == actual => Ok(WaitPhase::Retired),
             _ => Err(Self::wait_error(publication.parent, child.tgid.as_raw())),
+        }
+    }
+
+    /// The reap state of one exact exited generation's retained
+    /// zombie credentials. No family terminal record yet means the
+    /// lifecycle exit is still in its recording window, so the
+    /// zombie record a caller already found stays visible until
+    /// this authority freezes its classification.
+    pub(crate) fn zombie_credential_state(
+        &self,
+        process: SignalProcessId,
+    ) -> ZombieCredentialState {
+        let family = self.family.lock().unwrap_or_else(|p| p.into_inner());
+        let key = process_key(process);
+        let Some(exit) = family.terminal.get(&key).copied() else {
+            return ZombieCredentialState::Retained;
+        };
+        let ProcessFamilyExit::Child(snapshot) = exit else {
+            return ZombieCredentialState::Released;
+        };
+        if !snapshot.completion.waitable {
+            return ZombieCredentialState::Released;
+        }
+        if matches!(
+            family
+                .wait_publications
+                .get(&key)
+                .map(|publication| publication.phase),
+            Some(WaitPhase::Consumed | WaitPhase::Retired | WaitPhase::Failed)
+        ) {
+            return ZombieCredentialState::Released;
+        }
+        let parent_key = process_key(snapshot.completion.parent);
+        if family.namespace_ended.contains(&parent_key) {
+            return ZombieCredentialState::Released;
+        }
+        if family
+            .awaiting_placement
+            .values()
+            .any(|awaiting| awaiting.get(&key) == Some(&DirectChildState::WaitableZombie))
+        {
+            return ZombieCredentialState::Retained;
+        }
+        if family
+            .direct_children
+            .get(&parent_key)
+            .and_then(|children| children.get(&key))
+            == Some(&DirectChildState::WaitableZombie)
+        {
+            ZombieCredentialState::Retained
+        } else {
+            ZombieCredentialState::Released
         }
     }
 

@@ -405,17 +405,13 @@ async fn interrupt_and_trap_resumes_publish_before_a_shared_mm_survivor_stages()
             let case = (route << 3) | action as u8;
             let evidence = Arc::new(Evidence::default());
             *CURRENT.lock().unwrap() = Some(evidence.clone());
-            let socket = std::env::temp_dir().join(format!(
-                "reverie-gdb-input-interrupt-{case}-{}.sock",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_file(&socket);
+            let socket = super::gdb_socket::GdbSocket::new(&format!("input-interrupt-{case}"));
             let mut command = Command::new(&GUEST.0);
             command.arg(case.to_string());
             let tracer = async {
                 let builder = TracerBuilder::<InterruptTool>::new(command)
                     .config(case)
-                    .gdbserver(socket.clone());
+                    .gdbserver(socket.path().to_path_buf());
                 let builder = if route == 1 {
                     builder.sequentialized_guest()
                 } else {
@@ -430,7 +426,7 @@ async fn interrupt_and_trap_resumes_publish_before_a_shared_mm_survivor_stages()
                     .expect("wait for both native groups")
             };
             let gdb = async {
-                let mut remote = Remote::connect(&socket).await;
+                let mut remote = Remote::connect(socket.path()).await;
                 let features = if route == 5 {
                     format!("{NO_EVENTS};vfork-events+")
                 } else {
@@ -522,7 +518,6 @@ async fn interrupt_and_trap_resumes_publish_before_a_shared_mm_survivor_stages()
                 tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(tracer, gdb) })
                     .await
                     .expect("the exact case finishes");
-            let _ = std::fs::remove_file(&socket);
             // wait() above returned after native task-tree completion. Move the
             // snapshots out of the lock before any assertion can unwind.
             let mut staged = std::mem::take(&mut *evidence.staged.lock().unwrap()).into_iter();
@@ -593,17 +588,13 @@ async fn interrupt_publication_conflict_fails_before_send_or_callback_continuati
             let case = 128 | (route << 3) | action;
             let evidence = Arc::new(Evidence::default());
             *CURRENT.lock().unwrap() = Some(evidence.clone());
-            let socket = std::env::temp_dir().join(format!(
-                "reverie-gdb-input-conflict-{case}-{}.sock",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_file(&socket);
+            let socket = super::gdb_socket::GdbSocket::new(&format!("input-conflict-{case}"));
             let mut command = Command::new(&*GUEST);
             command.arg(case.to_string());
             let tracer = async {
                 let builder = TracerBuilder::<InterruptTool>::new(command)
                     .config(case)
-                    .gdbserver(socket.clone());
+                    .gdbserver(socket.path().to_path_buf());
                 let builder = if route == 1 {
                     builder.sequentialized_guest()
                 } else {
@@ -617,7 +608,7 @@ async fn interrupt_publication_conflict_fails_before_send_or_callback_continuati
                     .await
             };
             let gdb = async {
-                let mut remote = Remote::connect(&socket).await;
+                let mut remote = Remote::connect(socket.path()).await;
                 remote.supported(NO_EVENTS).await;
                 let parent = remote.thread.clone();
                 remote.resume_in_background().await;
@@ -639,7 +630,6 @@ async fn interrupt_publication_conflict_fails_before_send_or_callback_continuati
                 tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(tracer, gdb) })
                     .await
                     .expect("fatal cleanup accounts for the real process tree");
-            let _ = std::fs::remove_file(&socket);
             let error = match result {
                 Err(error) => error,
                 Ok(_) => panic!("a conflicting publication must fail the run"),

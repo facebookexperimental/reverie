@@ -161,6 +161,9 @@ impl Fixture {
         fs::create_dir_all(directory.parent().unwrap()).unwrap();
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        // Buck makes CARGO_MANIFEST_DIR relative while /proc maps are
+        // absolute, so canonicalize before deriving any fixture path.
+        let directory = fs::canonicalize(&directory).unwrap();
         let old_path = directory.join("old.elf");
         let new_path = directory.join("new.elf");
         let mut inputs = vec![0xa5; PAGE];

@@ -338,6 +338,13 @@ mod tests {
 
     #[test]
     fn native_frame_chunked_reply_requires_validation_before_reuse() {
+        crate::run_isolated(
+            crate::isolated_name!(native_frame_chunked_reply_requires_validation_before_reuse),
+            native_frame_chunked_reply_requires_validation_before_reuse_isolated,
+        );
+    }
+
+    fn native_frame_chunked_reply_requires_validation_before_reuse_isolated() {
         fixture(
             true,
             |rpc| {
@@ -369,6 +376,13 @@ mod tests {
 
     #[test]
     fn native_frame_bad_reply_poison_survives_ordinary_rpc_attempt() {
+        crate::run_isolated(
+            crate::isolated_name!(native_frame_bad_reply_poison_survives_ordinary_rpc_attempt),
+            native_frame_bad_reply_poison_survives_ordinary_rpc_attempt_isolated,
+        );
+    }
+
+    fn native_frame_bad_reply_poison_survives_ordinary_rpc_attempt_isolated() {
         for (wire, expected) in [
             (&[][..], NativeFrameError::Truncated),
             (&[0, 0][..], NativeFrameError::Truncated),
@@ -404,6 +418,13 @@ mod tests {
 
     #[test]
     fn native_frame_unvalidated_complete_reply_is_terminal() {
+        crate::run_isolated(
+            crate::isolated_name!(native_frame_unvalidated_complete_reply_is_terminal),
+            native_frame_unvalidated_complete_reply_is_terminal_isolated,
+        );
+    }
+
+    fn native_frame_unvalidated_complete_reply_is_terminal_isolated() {
         fixture(
             true,
             |rpc| {
@@ -429,6 +450,13 @@ mod tests {
 
     #[test]
     fn native_frame_pre_wire_refusals_do_not_send_or_reconnect() {
+        crate::run_isolated(
+            crate::isolated_name!(native_frame_pre_wire_refusals_do_not_send_or_reconnect),
+            native_frame_pre_wire_refusals_do_not_send_or_reconnect_isolated,
+        );
+    }
+
+    fn native_frame_pre_wire_refusals_do_not_send_or_reconnect_isolated() {
         fixture(
             true,
             |rpc| {
@@ -473,6 +501,13 @@ mod tests {
 
     #[test]
     fn native_frame_requires_published_fixed_gates() {
+        crate::run_isolated(
+            crate::isolated_name!(native_frame_requires_published_fixed_gates),
+            native_frame_requires_published_fixed_gates_isolated,
+        );
+    }
+
+    fn native_frame_requires_published_fixed_gates_isolated() {
         fixture(
             false,
             |rpc| {
@@ -490,6 +525,13 @@ mod tests {
 
     #[test]
     fn native_frame_closed_peer_does_not_raise_sigpipe_or_allow_retry() {
+        crate::run_isolated(
+            crate::isolated_name!(native_frame_closed_peer_does_not_raise_sigpipe_or_allow_retry),
+            native_frame_closed_peer_does_not_raise_sigpipe_or_allow_retry_isolated,
+        );
+    }
+
+    fn native_frame_closed_peer_does_not_raise_sigpipe_or_allow_retry_isolated() {
         fixture(
             true,
             |rpc| {

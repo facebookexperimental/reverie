@@ -607,6 +607,30 @@ pub(super) fn madvise_refusal_diagnostic(advice: libc::c_int) -> &'static str {
 pub(crate) const PIDFD_RIGHTS_REFUSAL: &str =
     "KVM does not send a pidfd for a guest process in an SCM_RIGHTS message";
 
+/// Diagnostic for this backend's refusal to duplicate a virtual signalfd
+/// from another process in `pidfd_getfd`: the signalfd's description is
+/// the private eventfd that backs it plus its mask in the owner's own
+/// process state, and the duplicate would be a writable plain eventfd in
+/// the caller. Fork refuses to cross a process with one for the same
+/// reason.
+pub(crate) const GETFD_SIGNALFD_REFUSAL: &str = "KVM does not duplicate a virtual signalfd \
+     from another process in pidfd_getfd";
+
+/// Diagnostic for this backend's refusal to duplicate a descriptor with
+/// a native poll binding (an epoll) from another process in
+/// `pidfd_getfd`: the binding's registrations live in the owner's epoll
+/// domain, which the caller's table cannot join here.
+pub(crate) const GETFD_EPOLL_REFUSAL: &str = "KVM does not duplicate an epoll from another \
+     process in pidfd_getfd";
+
+/// Diagnostic for this backend's refusal of `pidfd_getfd` on a pidfd
+/// whose descriptor has no guest-process record (a stand-in opened for
+/// the caller's own process outside any process family): the descriptor
+/// is a pidfd, so `EBADF` would misname it, and no record names a target
+/// table to duplicate from.
+pub(crate) const GETFD_WITHOUT_RECORD_REFUSAL: &str = "KVM does not duplicate through a \
+     pidfd with no guest-process record in pidfd_getfd";
+
 /// Diagnostic for this backend's refusal to send an epoll set in an
 /// `SCM_RIGHTS` message that may leave the run (`sends_into_the_run`): a
 /// receiver outside the run would hold the epoll where this backend cannot
@@ -745,6 +769,71 @@ pub(super) fn pidfd_refusal_record(
         .map(|reason| {
             reverie::UnsupportedRefusal::new(
                 reverie::UnsupportedOperation::Pidfd,
+                reverie::Errno::ENOSYS,
+                reason,
+            )
+        })
+}
+
+/// Diagnostic of this backend's refusal of an access check for a guest that
+/// holds a capability this process does not: no thread of this process can
+/// take the guest's capability sets to check with, so the host is asked
+/// nothing, its path walk included
+/// (`crate::credentials::GuestCapabilitiesError::Unheld`).
+pub(crate) const UNHELD_CAPABILITY_REFUSAL: &str = "KVM does not check access for a guest that \
+     holds a capability this process does not hold";
+
+/// Diagnostic of this backend's refusal of an access check whose plan it could
+/// not make: the host refused the calling thread's capget of its own sets
+/// (`crate::credentials::GuestCapabilitiesError::Capget`).
+pub(crate) const CAPGET_CAPABILITY_REFUSAL: &str = "KVM could not check access with the guest's \
+     capability sets: the host refused this thread's capget of its own sets";
+
+/// Diagnostic of this backend's refusal of an access check whose helper thread,
+/// which takes the guest's capability sets, could not start
+/// (`crate::credentials::GuestCapabilitiesError::HelperThread`): a thread or
+/// memory limit of this process.
+pub(crate) const HELPER_CAPABILITY_REFUSAL: &str = "KVM could not check access with the guest's \
+     capability sets: the helper thread that takes them could not start (a thread or memory \
+     limit of this process)";
+
+/// Diagnostic of this backend's refusal of an access check whose helper thread
+/// the host refused the capset to the guest's capability sets
+/// (`crate::credentials::GuestCapabilitiesError::Capset`): a security policy.
+pub(crate) const CAPSET_CAPABILITY_REFUSAL: &str = "KVM could not check access with the guest's \
+     capability sets: the host refused the helper thread's capset to them (a security policy)";
+
+/// Records why an access check was refused for the guest's capability sets,
+/// as `state.capability_refusal` (the syscall boundary turns it into the typed
+/// refusal `UnsupportedOperation::CapabilitySets`), and returns the call's
+/// answer, ENOSYS: one diagnostic for each `GuestCapabilitiesError`.
+pub(super) fn refuse_capability_check(
+    state: &mut LoadedStaticElf,
+    error: crate::credentials::GuestCapabilitiesError,
+) -> i64 {
+    use crate::credentials::GuestCapabilitiesError;
+    state.capability_refusal = Some(match error {
+        GuestCapabilitiesError::Unheld => UNHELD_CAPABILITY_REFUSAL,
+        GuestCapabilitiesError::Capget => CAPGET_CAPABILITY_REFUSAL,
+        GuestCapabilitiesError::HelperThread => HELPER_CAPABILITY_REFUSAL,
+        GuestCapabilitiesError::Capset => CAPSET_CAPABILITY_REFUSAL,
+    });
+    negative_errno(libc::ENOSYS)
+}
+
+/// The typed refusal, if any, that an access check refused for the guest's
+/// capability sets carries: `reason` is the one the check recorded, and the
+/// call answered ENOSYS, which Linux's access, faccessat and faccessat2 never
+/// answer where they exist.
+pub(super) fn capability_refusal_record(
+    reason: Option<&'static str>,
+    result: i64,
+) -> Option<reverie::UnsupportedRefusal> {
+    reason
+        .filter(|_| result == negative_errno(libc::ENOSYS))
+        .map(|reason| {
+            reverie::UnsupportedRefusal::new(
+                reverie::UnsupportedOperation::CapabilitySets,
                 reverie::Errno::ENOSYS,
                 reason,
             )

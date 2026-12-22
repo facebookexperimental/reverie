@@ -26,6 +26,12 @@ enum Slot<S> {
     Available(S),
     /// Checked out by the dispatch currently running on that thread.
     Leased,
+    /// Published by a parent for its newborn thread and not yet leased by
+    /// that newborn. Only [`ThreadStates::checkout_born`] takes it: every
+    /// other checkout refuses it, so a dispatch on the newborn's tid before
+    /// the newborn's own lease is refused rather than run ahead of the
+    /// newborn's thread-start.
+    Born(S),
 }
 
 /// Registry of per-thread state, keyed by guest tid (raw).
@@ -90,7 +96,8 @@ impl<S> ThreadStates<S> {
     /// Check out `tid`'s state, creating it with `init` on first sight.
     /// Returns `None` when the state is already leased (a re-entrant
     /// dispatch for the same thread, which the caller treats as the
-    /// invariant break it is today).
+    /// invariant break it is today) or is a newborn's not yet leased by
+    /// that newborn ([`Slot::Born`]), the same invariant break.
     ///
     /// `init` runs Tool code (`init_thread_state`), so it runs *outside*
     /// the registry lock: the slot is reserved as `Leased` first, the lock
@@ -109,7 +116,7 @@ impl<S> ThreadStates<S> {
                     is_new: true,
                 })
             }
-            Some(Slot::Leased) => None,
+            Some(Slot::Leased | Slot::Born(_)) => None,
             Some(slot) => {
                 let Slot::Available(state) = core::mem::replace(slot, Slot::Leased) else {
                     unreachable!("slot phase checked above")
@@ -124,7 +131,8 @@ impl<S> ThreadStates<S> {
         }
     }
 
-    /// Check out `tid`'s existing state. `None` when absent or leased.
+    /// Check out `tid`'s existing state. `None` when absent, leased, or a
+    /// newborn's not yet leased by that newborn ([`Slot::Born`]).
     pub(super) fn checkout_existing(&self, tid: i32) -> Option<Lease<'_, S>> {
         let mut slots = self.slots.lock();
         match slots.get_mut(&tid) {
@@ -155,6 +163,41 @@ impl<S> ThreadStates<S> {
         Ok(())
     }
 
+    /// Publish a newborn thread's `state`, derived by its parent, for
+    /// that newborn alone to lease ([`Self::checkout_born`]). Refuses,
+    /// returning the state back, when a slot for `tid` already exists in
+    /// any phase.
+    pub(super) fn try_publish_born(&self, tid: i32, state: S) -> Result<(), S> {
+        let mut slots = self.slots.lock();
+        if slots.contains_key(&tid) {
+            return Err(state);
+        }
+        slots.insert(tid, Slot::Born(state));
+        Ok(())
+    }
+
+    /// The newborn's own checkout of the state its parent published for
+    /// it ([`Self::try_publish_born`]). `None` unless `tid`'s slot is
+    /// [`Slot::Born`]; once taken, the slot is an ordinary lease, and the
+    /// state is available to later dispatches when the lease drops.
+    pub(super) fn checkout_born(&self, tid: i32) -> Option<Lease<'_, S>> {
+        let mut slots = self.slots.lock();
+        match slots.get_mut(&tid) {
+            Some(slot @ Slot::Born(_)) => {
+                let Slot::Born(state) = core::mem::replace(slot, Slot::Leased) else {
+                    unreachable!("slot phase checked above")
+                };
+                Some(Lease {
+                    states: self,
+                    tid,
+                    state: Some(state),
+                    is_new: false,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Publish `state` for `tid`, replacing any available slot. The
     /// caller has already established that no lease is outstanding (the
     /// initial-image flows check emptiness first); a leased slot keeps
@@ -164,7 +207,7 @@ impl<S> ThreadStates<S> {
     pub(super) fn publish(&self, tid: i32, state: S) -> Result<(), S> {
         let mut slots = self.slots.lock();
         match slots.get_mut(&tid) {
-            Some(Slot::Leased) => Err(state),
+            Some(Slot::Leased | Slot::Born(_)) => Err(state),
             Some(slot) => {
                 *slot = Slot::Available(state);
                 Ok(())
@@ -302,6 +345,31 @@ mod tests {
         let lease = states.checkout(7, || 0).unwrap();
         assert!(!lease.is_new());
         assert_eq!(*lease.state.as_ref().unwrap(), 42);
+    }
+
+    #[test]
+    fn born_slot_is_taken_only_by_its_birth_checkout() {
+        let states = ThreadStates::<u32>::new();
+        assert!(states.try_publish_born(7, 70).is_ok());
+        // Every other checkout refuses the newborn's slot, and nothing
+        // publishes over it.
+        assert!(states.checkout(7, || 0).is_none());
+        assert!(states.checkout_existing(7).is_none());
+        assert_eq!(states.try_publish(7, 71), Err(71));
+        assert_eq!(states.try_publish_born(7, 72), Err(72));
+        // Only the birth checkout takes it, once; afterwards it is an
+        // ordinary state.
+        let mut born = states.checkout_born(7).expect("born slot");
+        assert_eq!(*born.state_mut(), 70);
+        assert!(states.checkout_born(7).is_none());
+        drop(born);
+        let mut later = states.checkout(7, || 0).expect("ordinary state");
+        assert!(!later.is_new());
+        assert_eq!(*later.state_mut(), 70);
+        // The birth checkout takes nothing but a born slot.
+        assert!(states.checkout_born(8).is_none());
+        assert!(states.try_publish(9, 90).is_ok());
+        assert!(states.checkout_born(9).is_none());
     }
 
     #[test]

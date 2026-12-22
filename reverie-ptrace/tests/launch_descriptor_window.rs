@@ -72,13 +72,37 @@
 //! lock: across libc's `fork`, as its `pthread_atfork` prepare and parent
 //! handlers see on the launching thread, and no longer once the launch has
 //! returned. Its guest checks that its own copy of the lock holds no launch.
+//!
+//! A seventh test launches through `TracerBuilder::spawn` while descriptors
+//! 3 to 255 are all open, so the spawn's execve-error pipe is numbered 256 or
+//! above. The spawn reads that pipe until every copy of its write end closes,
+//! and the child stops for its tracer before its exec, so the child must close
+//! its copy before it stops, whatever its number. A spawn still waiting after
+//! `SPAWN_BOUND` would wait for ever: the test kills the process it traces,
+//! so nothing is left waiting, and fails. The eighth test is its control,
+//! with the low descriptors free.
+//!
+//! A ninth test plants a descriptor without close-on-exec above 255 and
+//! requires that a `TracerBuilder::spawn` guest not inherit it: that launch's
+//! child closes every descriptor from 3 up before it stops. A guest forked by
+//! `spawn_fn_with_config` keeps such a descriptor, as
+//! `an_exec_guest_sees_a_planted_non_cloexec_descriptor` requires.
+//!
+//! A tenth test makes `close_range(2)` fail in a `TracerBuilder::spawn`
+//! launch's child, with a seccomp filter its `pre_exec` callback installs,
+//! while descriptors 3 to 255 are all open. The launch must fail by name
+//! within `SPAWN_BOUND`: EPERM in the `pre_exec` context, and the child's
+//! named line on its stderr.
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 use std::ffi::CStr;
 use std::ffi::CString;
+use std::ffi::OsStr;
+use std::os::fd::AsRawFd;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::Once;
@@ -1289,4 +1313,347 @@ fn a_forked_launch_holds_the_lock_across_fork() {
         Ok(ExitStatus::Exited(0)),
         "the guest exited {LAUNCH_HELD_IN_CHILD} if its copy of the lock held a launch"
     );
+}
+
+/// What the launching thread of `launch_command` reports, in this order.
+enum CommandLaunchReport {
+    /// `TracerBuilder::spawn` returned, with the errno and context of the
+    /// launch's own error if it failed with one.
+    Spawned(Option<(Errno, reverie::process::Context)>),
+    /// The guest's exit status, or the error that ended the launch.
+    Ended(Result<ExitStatus, String>),
+}
+
+/// The outcome of `launch_command`.
+struct CommandLaunch {
+    /// Whether `TracerBuilder::spawn` returned within `SPAWN_BOUND`.
+    spawned_in_time: bool,
+    /// The errno and context of the launch's own error (`reverie::process`)
+    /// if the spawn returned in time and failed with one.
+    spawn_error: Option<(Errno, reverie::process::Context)>,
+    /// How many processes this test process traced were killed to end a
+    /// spawn that had not returned.
+    killed: usize,
+    /// The guest's exit status or the launch's error, or `None` if neither
+    /// came within a further `SPAWN_BOUND`.
+    ended: Option<Result<ExitStatus, String>>,
+}
+
+/// Launches the command `make` builds through `TracerBuilder::spawn`, on a
+/// thread of its own (a `Command` is not `Send`, so it is built there), and
+/// waits up to `SPAWN_BOUND` for the spawn to return. A spawn that has not
+/// returned by then is ended by killing every process this test process
+/// traces (under `SERIAL`, only this launch's child), so the test fails
+/// instead of waiting for ever. The thread is joined only if it ends within a
+/// further `SPAWN_BOUND`.
+fn launch_command(
+    make: impl FnOnce() -> reverie::process::Command + Send + 'static,
+) -> CommandLaunch {
+    let (report, reports) = std::sync::mpsc::channel();
+    let launcher = std::thread::spawn(move || {
+        let command = make();
+        let ended = run_tokio_test(async {
+            let spawned = TracerBuilder::<()>::new(command).spawn().await;
+            let spawn_error = match &spawned {
+                Err(reverie::Error::Tool(error)) => error
+                    .downcast_ref::<reverie::process::Error>()
+                    .map(|error| (error.errno(), error.context())),
+                _ => None,
+            };
+            let _ = report.send(CommandLaunchReport::Spawned(spawn_error));
+            match spawned {
+                Ok(tracer) => tracer
+                    .wait()
+                    .await
+                    .map(|(status, ())| status)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        });
+        let _ = report.send(CommandLaunchReport::Ended(ended));
+    });
+    let started = Instant::now();
+    let (spawned_in_time, spawn_error) = match reports.recv_timeout(SPAWN_BOUND) {
+        Ok(CommandLaunchReport::Spawned(error)) => (true, error),
+        _ => (false, None),
+    };
+    eprintln!(
+        "launch_descriptor_window: the Command launch's spawn {} after {:?}",
+        if spawned_in_time {
+            "returned"
+        } else {
+            "had not returned"
+        },
+        started.elapsed()
+    );
+    let killed = if spawned_in_time { 0 } else { kill_tracees() };
+    let deadline = Instant::now() + SPAWN_BOUND;
+    let ended = loop {
+        match reports.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(CommandLaunchReport::Ended(ended)) => break Some(ended),
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    if ended.is_some() {
+        let _ = launcher.join();
+    }
+    CommandLaunch {
+        spawned_in_time,
+        spawn_error,
+        killed,
+        ended,
+    }
+}
+
+/// Kills every process that a thread of this test process traces, as the
+/// `TracerPid:` line of its `/proc/<pid>/status` names it, and returns how
+/// many it killed.
+fn kill_tracees() -> usize {
+    let threads: Vec<libc::pid_t> = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect();
+    let traced_by = |pid: libc::pid_t| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("TracerPid:"))?
+            .trim()
+            .parse::<libc::pid_t>()
+            .ok()
+    };
+    let mut killed = 0;
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if !traced_by(pid).is_some_and(|tracer| threads.contains(&tracer)) {
+            continue;
+        }
+        // SAFETY: signals a process a thread of this test process traces.
+        if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+            killed += 1;
+        }
+    }
+    killed
+}
+
+/// The lowest free descriptor number from 3 up.
+fn lowest_free_descriptor() -> c_int {
+    (3..).find(|&fd| fd_free(fd)).unwrap()
+}
+
+/// A `TracerBuilder::spawn` launch returns while descriptors 3 to 255 are all
+/// open. Its spawn's execve-error pipe is then numbered 256 or above, and the
+/// spawn reads that pipe until every copy of its write end closes; the child,
+/// which stops for its tracer before its exec, must close its copy first.
+#[test]
+fn a_command_launch_returns_when_its_spawn_pipe_is_numbered_256_or_above() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let filled = LowDescriptorsFilled::new();
+    let lowest_free = lowest_free_descriptor();
+    assert!(
+        lowest_free >= 256,
+        "descriptor {lowest_free} is free, so the spawn's pipe need not be numbered 256 or above"
+    );
+    let launch = launch_command(|| reverie::process::Command::new("/bin/true"));
+    drop(filled);
+    assert!(
+        launch.spawned_in_time,
+        "the spawn did not return within {SPAWN_BOUND:?}: its child stopped for its tracer \
+         still holding the execve-error pipe's write end, numbered 256 or above ({} traced \
+         process(es) killed to end it)",
+        launch.killed
+    );
+    assert_eq!(launch.ended, Some(Ok(ExitStatus::Exited(0))));
+}
+
+/// The control for the test above: the same launch with descriptors below
+/// 256 free, so its spawn's pipe is numbered below 256. Where the child closes
+/// only descriptors 3 to 255 before it stops, this launch returning shows that
+/// its pipe's write end was among them.
+#[test]
+fn a_command_launch_returns_when_its_spawn_pipe_is_numbered_below_256() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lowest_free = lowest_free_descriptor();
+    assert!(
+        lowest_free < 256,
+        "descriptors 3 to 255 are all open, so the spawn's pipe cannot be numbered below 256"
+    );
+    let launch = launch_command(|| reverie::process::Command::new("/bin/true"));
+    assert!(
+        launch.spawned_in_time,
+        "the spawn did not return within {SPAWN_BOUND:?} ({} traced process(es) killed to end it)",
+        launch.killed
+    );
+    assert_eq!(launch.ended, Some(Ok(ExitStatus::Exited(0))));
+}
+
+/// Where the ninth test plants a descriptor without close-on-exec: above 255,
+/// and clear of the numbers the other tests use.
+const PLANTED_HIGH: c_int = 310;
+
+/// The ninth test's guest: a shell that exits `INHERITED` if its descriptor
+/// `fd` is open and links to `target`, `EXEC_SETUP_FAILED` if it cannot read
+/// the link of its own descriptor 2 (so its check could not see one), and 0
+/// otherwise.
+fn inherited_descriptor_probe(fd: c_int, target: &CStr) -> reverie::process::Command {
+    let mut command = reverie::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!(
+            "[ -n \"$(readlink /proc/self/fd/2)\" ] || exit {EXEC_SETUP_FAILED}; \
+             t=$(readlink /proc/self/fd/\"$1\" 2>&-); \
+             [ -n \"$t\" ] && [ \"$t\" = \"$2\" ] && exit {INHERITED}; exit 0"
+        ))
+        .arg("sh")
+        .arg(fd.to_string())
+        .arg(OsStr::from_bytes(target.to_bytes()));
+    command
+}
+
+/// A `TracerBuilder::spawn` guest does not inherit a descriptor above 255
+/// that the launcher holds without close-on-exec: the launch's child closes
+/// every descriptor from 3 up before it stops for its tracer. A guest forked
+/// by `spawn_fn_with_config` keeps one
+/// (`an_exec_guest_sees_a_planted_non_cloexec_descriptor`).
+#[test]
+fn a_command_launched_guest_does_not_inherit_a_descriptor_above_255() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fds = [0; 2];
+    // SAFETY: `fds` is writable for two descriptors.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    assert!(fd_free(PLANTED_HIGH), "descriptor {PLANTED_HIGH} is in use");
+    // SAFETY: `fds[0]` is ours and `PLANTED_HIGH` is free; the copy is made
+    // without close-on-exec.
+    assert_eq!(unsafe { libc::dup3(fds[0], PLANTED_HIGH, 0) }, PLANTED_HIGH);
+    for fd in fds {
+        // SAFETY: our own descriptors.
+        unsafe { libc::close(fd) };
+    }
+    let target = fd_target(PLANTED_HIGH).expect("the planted descriptor has no target");
+    let launch = launch_command(move || inherited_descriptor_probe(PLANTED_HIGH, &target));
+    // SAFETY: planted above and still open.
+    unsafe { libc::close(PLANTED_HIGH) };
+    assert!(
+        launch.spawned_in_time,
+        "the spawn did not return within {SPAWN_BOUND:?} ({} traced process(es) killed to end it)",
+        launch.killed
+    );
+    assert_eq!(
+        launch.ended,
+        Some(Ok(ExitStatus::Exited(0))),
+        "the guest exits {INHERITED} if it inherited the descriptor planted at {PLANTED_HIGH} \
+         without close-on-exec, {EXEC_SETUP_FAILED} if its check could not run"
+    );
+}
+
+/// The line a `TracerBuilder::spawn` launch's child writes on its stderr when
+/// it cannot close its inherited descriptors.
+const CLOSE_REFUSAL_LINE: &str =
+    "ERROR: Reverie could not close the launch's inherited descriptors with close_range(2)\n";
+
+/// A `pre_exec` callback that installs a seccomp filter under which
+/// `close_range(2)` fails with EPERM and every other system call is allowed.
+/// The filter checks only the system call number: it refuses one call and
+/// allows the rest, so a number shared with another ABI changes nothing here.
+fn refuse_close_range() -> Result<(), Errno> {
+    /// BPF_LD | BPF_W | BPF_ABS: load `seccomp_data.nr`, at offset 0.
+    const LOAD_NR: u16 = 0x20;
+    /// BPF_JMP | BPF_JEQ | BPF_K.
+    const JUMP_IF_EQUAL: u16 = 0x15;
+    /// BPF_RET | BPF_K.
+    const RETURN: u16 = 0x06;
+    let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let filter = [
+        instruction(LOAD_NR, 0, 0, 0),
+        instruction(JUMP_IF_EQUAL, 0, 1, libc::SYS_close_range as u32),
+        instruction(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        instruction(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    // SAFETY: prctl with integer arguments, then with a pointer to a filter
+    // program that outlives the call.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &program as *const libc::sock_fprog,
+            ) != 0
+        {
+            return Err(Errno::last());
+        }
+    }
+    Ok(())
+}
+
+/// A `TracerBuilder::spawn` launch whose child cannot use `close_range(2)`
+/// fails by name and does not wait for ever. A caller's `pre_exec` callback,
+/// which runs before Reverie's, points the child's stderr at a capture file
+/// and installs a seccomp filter that refuses `close_range` with EPERM, while
+/// descriptors 3 to 255 are all open, so the spawn's pipe is numbered 256 or
+/// above. The spawn must return within `SPAWN_BOUND`, failing with EPERM in
+/// the `pre_exec` context, and the child's stderr must hold exactly
+/// `CLOSE_REFUSAL_LINE`.
+#[test]
+fn a_command_launch_fails_by_name_when_close_range_is_refused() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let capture_path = std::env::temp_dir().join(format!(
+        "launch_descriptor_window-close-refusal-stderr-{}",
+        std::process::id()
+    ));
+    let capture = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&capture_path)
+        .expect("the stderr capture file");
+    let capture_fd = capture.as_raw_fd();
+    let filled = LowDescriptorsFilled::new();
+    let lowest_free = lowest_free_descriptor();
+    assert!(
+        lowest_free >= 256,
+        "descriptor {lowest_free} is free, so the spawn's pipe need not be numbered 256 or above"
+    );
+    let launch = launch_command(move || {
+        let mut command = reverie::process::Command::new("/bin/true");
+        // SAFETY: the callback makes only system calls (dup2, prctl).
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(capture_fd, libc::STDERR_FILENO) != libc::STDERR_FILENO {
+                    return Err(Errno::last());
+                }
+                refuse_close_range()
+            });
+        }
+        command
+    });
+    drop(filled);
+    let stderr = std::fs::read_to_string(&capture_path).expect("the captured stderr");
+    drop(capture);
+    std::fs::remove_file(&capture_path).expect("removing the stderr capture file");
+    assert!(
+        launch.spawned_in_time,
+        "the spawn did not return within {SPAWN_BOUND:?}: its child stopped for its tracer \
+         still holding the execve-error pipe's write end, numbered 256 or above ({} traced \
+         process(es) killed to end it)",
+        launch.killed
+    );
+    assert_eq!(
+        launch.spawn_error,
+        Some((Errno::EPERM, reverie::process::Context::PreExec)),
+        "the spawn did not fail with the child's close_range refusal; it ended {:?}",
+        launch.ended
+    );
+    assert_eq!(stderr, CLOSE_REFUSAL_LINE);
 }

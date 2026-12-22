@@ -1,22 +1,32 @@
 use std::ffi::CString;
 use std::io;
+#[cfg(not(miri))]
 use std::process::Command;
+#[cfg(not(miri))]
 use std::process::Stdio;
+#[cfg(not(miri))]
 use std::time::Duration;
+#[cfg(not(miri))]
 use std::time::Instant;
 
 use super::Addr;
+#[cfg(not(miri))]
 use super::AddrMut;
 use super::Errno;
+#[cfg(not(miri))]
 use super::LocalMemory;
 use super::MemoryAccess;
+use super::RemoteIoVec;
 
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
 struct Mapping {
     base: *mut u8,
     page: usize,
     owned: [bool; 3],
 }
 
+#[cfg(not(miri))]
 impl Mapping {
     fn new() -> Self {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
@@ -70,6 +80,7 @@ impl Mapping {
     }
 }
 
+#[cfg(not(miri))]
 impl Drop for Mapping {
     fn drop(&mut self) {
         for (index, owned) in self.owned.iter().enumerate() {
@@ -87,6 +98,8 @@ impl Drop for Mapping {
 // so another parallel test cannot put a mapping into a hole being probed. Each
 // parent test waits for its exact discovered test to finish successfully; the
 // rest of the suite retains libtest's ordinary parallel execution.
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
 fn in_isolated_process(test_name: &str) -> bool {
     const CHILD_TEST: &str = "REVERIE_MEMORY_UNMAPPED_CHILD_TEST";
     if std::env::var(CHILD_TEST).as_deref() == Ok(test_name) {
@@ -123,6 +136,8 @@ fn in_isolated_process(test_name: &str) -> bool {
     false
 }
 
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
 fn iovec(address: usize, length: usize) -> libc::iovec {
     libc::iovec {
         iov_base: address as *mut libc::c_void,
@@ -130,6 +145,8 @@ fn iovec(address: usize, length: usize) -> libc::iovec {
     }
 }
 
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
 fn native(write: bool, local: &[libc::iovec], remote: &[libc::iovec]) -> Result<usize, Errno> {
     let result = unsafe {
         if write {
@@ -159,15 +176,29 @@ fn native(write: bool, local: &[libc::iovec], remote: &[libc::iovec]) -> Result<
 // descriptors without constructing Rust slices over invalid guest pointees.
 // Only the descriptor arrays are borrowed; neither helper dereferences a
 // remote buffer, and the methods under test must not do so either.
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
 unsafe fn read_descriptors(vectors: &[libc::iovec]) -> &[io::IoSlice<'_>] {
     unsafe { std::slice::from_raw_parts(vectors.as_ptr().cast(), vectors.len()) }
 }
 
+#[cfg(not(miri))]
 unsafe fn write_descriptors(vectors: &mut [libc::iovec]) -> &mut [io::IoSliceMut<'_>] {
     unsafe { std::slice::from_raw_parts_mut(vectors.as_mut_ptr().cast(), vectors.len()) }
 }
 
+// `RemoteIoVec` has iovec's layout (asserted beside `Iovec` in local.rs), so
+// these tests pass remote ranges exactly as the kernel sees them, including
+// wrapping ranges that `RemoteIoVec`'s constructors refuse.
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
+unsafe fn remote_descriptors(vectors: &[libc::iovec]) -> &[RemoteIoVec] {
+    unsafe { std::slice::from_raw_parts(vectors.as_ptr().cast(), vectors.len()) }
+}
+
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn scalar_transfers_match_native_counts_and_all_destination_bytes() {
     let page = Mapping::new().page;
     for write in [false, true] {
@@ -214,6 +245,8 @@ fn scalar_transfers_match_native_counts_and_all_destination_bytes() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn exact_copies_report_fault_after_retaining_the_transferred_prefix() {
     let mapping = Mapping::new();
     let start = mapping.page - 3;
@@ -243,6 +276,8 @@ fn exact_copies_report_fault_after_retaining_the_transferred_prefix() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn scalar_faults_and_zero_length_preserve_the_existing_error_contract() {
     if !in_isolated_process(
         "local::transfer_tests::scalar_faults_and_zero_length_preserve_the_existing_error_contract",
@@ -280,6 +315,8 @@ fn scalar_faults_and_zero_length_preserve_the_existing_error_contract() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn vectored_transfers_match_native_order_partial_counts_and_side_effects() {
     let page = Mapping::new().page;
     let cases = [
@@ -313,16 +350,22 @@ fn vectored_transfers_match_native_order_partial_counts_and_side_effects() {
             };
             let mut local = local_offsets
                 .map(|(offset, length)| iovec(observed.as_mut_ptr() as usize + offset, length));
-            let mut remote = offsets
+            let remote = offsets
                 .iter()
                 .map(|&(offset, length)| iovec(candidate.address(offset), length))
                 .collect::<Vec<_>>();
             let mut memory = LocalMemory::new();
             let result = unsafe {
                 if write {
-                    memory.write_vectored(read_descriptors(&local), write_descriptors(&mut remote))
+                    memory.write_remote_vectored(
+                        read_descriptors(&local),
+                        remote_descriptors(&remote),
+                    )
                 } else {
-                    memory.read_vectored(read_descriptors(&remote), write_descriptors(&mut local))
+                    memory.read_remote_vectored(
+                        remote_descriptors(&remote),
+                        write_descriptors(&mut local),
+                    )
                 }
             };
             assert_eq!(
@@ -336,10 +379,12 @@ fn vectored_transfers_match_native_order_partial_counts_and_side_effects() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn vectored_limits_and_invalid_addresses_keep_native_errors_distinct() {
     let mut memory = LocalMemory::new();
     for write in [false, true] {
-        for mut remote in [
+        for remote in [
             vec![iovec(1, 1)],
             vec![iovec(usize::MAX - 3, 8)],
             vec![iovec(1, isize::MAX as usize + 1)],
@@ -354,9 +399,15 @@ fn vectored_limits_and_invalid_addresses_keep_native_errors_distinct() {
             };
             let result = unsafe {
                 if write {
-                    memory.write_vectored(read_descriptors(&local), write_descriptors(&mut remote))
+                    memory.write_remote_vectored(
+                        read_descriptors(&local),
+                        remote_descriptors(&remote),
+                    )
                 } else {
-                    memory.read_vectored(read_descriptors(&remote), write_descriptors(&mut local))
+                    memory.read_remote_vectored(
+                        remote_descriptors(&remote),
+                        write_descriptors(&mut local),
+                    )
                 }
             };
             assert_eq!(
@@ -372,6 +423,8 @@ fn vectored_limits_and_invalid_addresses_keep_native_errors_distinct() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn vectored_copies_stop_at_an_unmapped_middle_vector() {
     if !in_isolated_process(
         "local::transfer_tests::vectored_copies_stop_at_an_unmapped_middle_vector",
@@ -400,13 +453,16 @@ fn vectored_copies_stop_at_an_unmapped_middle_vector() {
         );
         assert_eq!(result, Ok(3));
         let mut local = [iovec(observed.as_mut_ptr() as usize, 16)];
-        let mut remote = remote(&candidate);
+        let remote = remote(&candidate);
         let mut memory = LocalMemory::new();
         let actual = unsafe {
             if write {
-                memory.write_vectored(read_descriptors(&local), write_descriptors(&mut remote))
+                memory.write_remote_vectored(read_descriptors(&local), remote_descriptors(&remote))
             } else {
-                memory.read_vectored(read_descriptors(&remote), write_descriptors(&mut local))
+                memory.read_remote_vectored(
+                    remote_descriptors(&remote),
+                    write_descriptors(&mut local),
+                )
             }
         };
         assert_eq!(actual, result);
@@ -421,6 +477,8 @@ fn vectored_copies_stop_at_an_unmapped_middle_vector() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn cstrings_stop_at_nul_and_fault_only_when_more_bytes_are_required() {
     if !in_isolated_process(
         "local::transfer_tests::cstrings_stop_at_nul_and_fault_only_when_more_bytes_are_required",
@@ -466,6 +524,8 @@ fn cstrings_stop_at_nul_and_fault_only_when_more_bytes_are_required() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn mapping_drop_preserves_a_replacement_in_its_released_hole() {
     if !in_isolated_process(
         "local::transfer_tests::mapping_drop_preserves_a_replacement_in_its_released_hole",
@@ -528,17 +588,17 @@ fn mapping_drop_preserves_a_replacement_in_its_released_hole() {
 fn cstring_address_advancement_is_checked_after_examining_the_chunk() {
     struct LastByte(u8);
     impl MemoryAccess for LastByte {
-        fn read_vectored(
+        fn read_remote_vectored(
             &self,
-            _: &[io::IoSlice],
+            _: &[RemoteIoVec],
             _: &mut [io::IoSliceMut],
         ) -> Result<usize, Errno> {
             unreachable!()
         }
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _: &[io::IoSlice],
-            _: &mut [io::IoSliceMut],
+            _: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             unreachable!()
         }
@@ -566,6 +626,8 @@ fn cstring_address_advancement_is_checked_after_examining_the_chunk() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn user_access_writes_match_native_counts_and_every_destination_byte() {
     let page = Mapping::new().page;
     for protection in [libc::PROT_NONE, libc::PROT_READ] {
@@ -628,6 +690,8 @@ fn user_access_writes_match_native_counts_and_every_destination_byte() {
     }
 }
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn user_access_empty_invalid_and_wrapping_addresses_are_bounded() {
     for address in [1, usize::MAX - 3, usize::MAX, 0x0100_0000_0000_0000] {
         let address = AddrMut::from_raw(address).unwrap();
@@ -643,6 +707,8 @@ fn user_access_empty_invalid_and_wrapping_addresses_are_bounded() {
 }
 
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn exact_copies_round_trip_and_invalid_writes_leave_memory_unchanged() {
     let mut memory = LocalMemory::new();
     let source = *b"sabre";
@@ -680,6 +746,8 @@ fn exact_copies_round_trip_and_invalid_writes_leave_memory_unchanged() {
 /// kernel fails every `process_vm_writev` with `errno`, so a test can observe
 /// a genuine non-fault kernel error through an unmodified `LocalMemory`.
 #[cfg(target_arch = "x86_64")]
+// Used only by the tests that issue real syscalls, which the Miri build leaves out.
+#[cfg(not(miri))]
 fn fail_process_vm_writev_with(errno: libc::c_int) {
     const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
     const ARCH_OFFSET: u32 = 4;
@@ -728,6 +796,8 @@ fn fail_process_vm_writev_with(errno: libc::c_int) {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+// Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 fn user_access_writes_preserve_a_non_fault_errno() {
     // The filter cannot be removed, so it is installed in an isolated child.
     if !in_isolated_process("local::transfer_tests::user_access_writes_preserve_a_non_fault_errno")
@@ -750,4 +820,7 @@ fn user_access_writes_preserve_a_non_fault_errno() {
 }
 
 #[path = "executor_tests.rs"]
+// Every test in this module issues real syscalls (the executor's process_vm
+// calls, and fork), which Miri cannot run, so the Miri build leaves it out.
+#[cfg(not(miri))]
 mod executor_tests;

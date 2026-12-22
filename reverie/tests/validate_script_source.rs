@@ -96,8 +96,11 @@ fn validation_dag_builds_once_and_counts_every_test_node() {
     // Twelve counted nextest test nodes (the launch_descriptor_window
     // binary runs at low width in its own node; three cover the LiteInst
     // packages), each over one shared skip list derived in validate.sh from
-    // REGULAR_TEST_SKIP_ARGS.
-    assert_eq!(VALIDATE_DAG.matches("counts-test-").count(), 12);
+    // REGULAR_TEST_SKIP_ARGS, plus the harness-free oracle node, whose
+    // binaries nextest never lists and which has its own counted producer.
+    assert_eq!(VALIDATE_DAG.matches("counts-test-").count(), 13);
+    assert_eq!(VALIDATE_DAG.matches("run-nextest ").count(), 12);
+    assert_eq!(VALIDATE_DAG.matches("run-harness-free ").count(), 1);
     assert_eq!(
         VALIDATE_DAG.matches("REVERIE_NEXTEST_SKIP_FILTER").count(),
         12

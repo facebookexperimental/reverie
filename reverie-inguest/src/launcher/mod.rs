@@ -1798,8 +1798,26 @@ mod initial_stats_tests {
         drop(server);
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn initial_stats_connection_must_finish_before_clean_source_teardown() {
+    #[test]
+    fn initial_stats_connection_must_finish_before_clean_source_teardown() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_stats_connection_must_finish_before_clean_source_teardown
+            ),
+            initial_stats_connection_must_finish_before_clean_source_teardown_isolated,
+        );
+    }
+
+    fn initial_stats_connection_must_finish_before_clean_source_teardown_isolated() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(initial_stats_connection_must_finish_before_clean_source_teardown_body());
+    }
+
+    async fn initial_stats_connection_must_finish_before_clean_source_teardown_body() {
         let directory = directory();
         let tool_rpc = directory.path().join("rpc.sock");
         let endpoint = crate::initial_image_stats::initial_image_stats_endpoint(&tool_rpc).unwrap();

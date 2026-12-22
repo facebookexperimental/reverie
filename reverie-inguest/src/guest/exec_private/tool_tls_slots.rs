@@ -845,6 +845,13 @@ mod tests {
 
     #[test]
     fn layout_gate_requires_published_base_word() {
+        crate::run_isolated(
+            crate::isolated_name!(layout_gate_requires_published_base_word),
+            layout_gate_requires_published_base_word_isolated,
+        );
+    }
+
+    fn layout_gate_requires_published_base_word_isolated() {
         // Run in a forked child (the isolated pattern from
         // exec_private::tests): installing into the process-global
         // OnceLock in the parent would leak a set layout into every

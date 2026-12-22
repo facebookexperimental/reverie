@@ -321,18 +321,14 @@ async fn debugger_signal_choices_retain_only_unclassified_forwarding_for_a_share
         STEP_REPLACEMENT,
         TOOL_REPLACEMENT,
     ] {
-        let socket = std::env::temp_dir().join(format!(
-            "reverie-gdbstub-input-signal-{case}-{}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&socket);
+        let socket = super::gdb_socket::GdbSocket::new(&format!("input-signal-{case}"));
         let mut command = Command::new(&*GUEST);
         command.arg(case.to_string());
         let tracer = async {
             TracerBuilder::<SignalInputTool>::new(command)
                 .config(case)
                 .sequentialized_guest()
-                .gdbserver(socket.clone())
+                .gdbserver(socket.path().to_path_buf())
                 .spawn()
                 .await
                 .expect("spawn the signal guest")
@@ -341,7 +337,7 @@ async fn debugger_signal_choices_retain_only_unclassified_forwarding_for_a_share
                 .expect("wait for both real native processes")
         };
         let gdb = async {
-            let mut remote = Remote::connect(&socket).await;
+            let mut remote = Remote::connect(socket.path()).await;
             // Keep the shared-MM child detached from GDB, but fully traced by
             // Reverie. SIGCHLD passes unchanged, without a new debugger choice.
             remote.supported(NO_EVENTS).await;
@@ -380,7 +376,6 @@ async fn debugger_signal_choices_retain_only_unclassified_forwarding_for_a_share
             tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(tracer, gdb) })
                 .await
                 .expect("the debugger and shared-MM survivor finish");
-        let _ = std::fs::remove_file(&socket);
         if case == FATAL_REPLACEMENT {
             assert!(
                 matches!(status, ExitStatus::Signaled(Signal::SIGTERM, _)),

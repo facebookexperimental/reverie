@@ -28,6 +28,7 @@
 //! the field; there is no partial or lossy parse.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

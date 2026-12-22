@@ -39,6 +39,8 @@ fn paused_fixture() -> (
         programmings: std::sync::atomic::AtomicU64::new(0),
         sample_time: false,
         last_sample_time: None,
+        throttles: 0,
+        unthrottles: 0,
     });
     (page, counter)
 }
@@ -190,6 +192,8 @@ fn newest_sample_time_is_that_of_the_last_sample() {
         SampleScan {
             samples: 2,
             newest_time: Some(times[&second]),
+            throttles: 1,
+            unthrottles: 0,
         }
     );
     // A record the kernel has not finished publishing is not read.
@@ -198,6 +202,8 @@ fn newest_sample_time_is_that_of_the_last_sample() {
         SampleScan {
             samples: 1,
             newest_time: Some(times[&first]),
+            throttles: 1,
+            unthrottles: 0,
         }
     );
     // Without times, none is read.
@@ -206,6 +212,8 @@ fn newest_sample_time_is_that_of_the_last_sample() {
         SampleScan {
             samples: 2,
             newest_time: None,
+            throttles: 1,
+            unthrottles: 0,
         }
     );
 }
@@ -223,6 +231,8 @@ fn sample_without_room_for_a_time_has_none() {
         SampleScan {
             samples: 1,
             newest_time: None,
+            throttles: 0,
+            unthrottles: 0,
         }
     );
 }

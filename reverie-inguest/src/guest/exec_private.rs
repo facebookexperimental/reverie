@@ -3384,6 +3384,15 @@ mod successor_tests {
     }
     #[test]
     fn successor_vdso_context_checks_actual_owner_and_refuses_started_stages() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_vdso_context_checks_actual_owner_and_refuses_started_stages
+            ),
+            successor_vdso_context_checks_actual_owner_and_refuses_started_stages_isolated,
+        );
+    }
+
+    fn successor_vdso_context_checks_actual_owner_and_refuses_started_stages_isolated() {
         // Actual fixed gate, PID=TID and FS queries; admission/loader/restore
         // stage authority remains a component fixture, never kernel-exec proof.
         for mode in 0..10 {
@@ -3430,6 +3439,15 @@ mod successor_tests {
 
     #[test]
     fn successor_phase6_injection_captures_actual_fs_errno_mask_and_restores_tool_tls() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_phase6_injection_captures_actual_fs_errno_mask_and_restores_tool_tls
+            ),
+            successor_phase6_injection_captures_actual_fs_errno_mask_and_restores_tool_tls_isolated,
+        );
+    }
+
+    fn successor_phase6_injection_captures_actual_fs_errno_mask_and_restores_tool_tls_isolated() {
         isolated(
             || {
                 let (native, owner, entry) = successor_test_owner();
@@ -3506,6 +3524,15 @@ mod successor_tests {
     }
     #[test]
     fn successor_leaf_phase_is_selected_by_entry_label_and_cannot_borrow_callback() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_leaf_phase_is_selected_by_entry_label_and_cannot_borrow_callback
+            ),
+            successor_leaf_phase_is_selected_by_entry_label_and_cannot_borrow_callback_isolated,
+        );
+    }
+
+    fn successor_leaf_phase_is_selected_by_entry_label_and_cannot_borrow_callback_isolated() {
         for phase in [2, 4] {
             isolated(
                 move || {
@@ -3541,6 +3568,15 @@ mod successor_tests {
     }
     #[test]
     fn successor_permit_refuses_changed_phase_control_tid_fs_readiness_and_abi() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_permit_refuses_changed_phase_control_tid_fs_readiness_and_abi
+            ),
+            successor_permit_refuses_changed_phase_control_tid_fs_readiness_and_abi_isolated,
+        );
+    }
+
+    fn successor_permit_refuses_changed_phase_control_tid_fs_readiness_and_abi_isolated() {
         for mutation in 0..7 {
             isolated(
                 move || {
@@ -3580,6 +3616,15 @@ mod successor_tests {
     }
     #[test]
     fn successor_entry_restore_host_and_duplicate_attempts_poison_before_hook() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_entry_restore_host_and_duplicate_attempts_poison_before_hook
+            ),
+            successor_entry_restore_host_and_duplicate_attempts_poison_before_hook_isolated,
+        );
+    }
+
+    fn successor_entry_restore_host_and_duplicate_attempts_poison_before_hook_isolated() {
         for mutation in 0..6 {
             isolated(
                 move || {
@@ -3630,6 +3675,10 @@ mod successor_tests {
     }
     #[test]
     fn successor_finish_requires_lifecycle_and_real_frontend_before_completion_callback() {
+        crate::run_isolated(crate::isolated_name!(successor_finish_requires_lifecycle_and_real_frontend_before_completion_callback), successor_finish_requires_lifecycle_and_real_frontend_before_completion_callback_isolated);
+    }
+
+    fn successor_finish_requires_lifecycle_and_real_frontend_before_completion_callback_isolated() {
         for complete_lifecycle in [false, true] {
             isolated(
                 move || {
@@ -3670,6 +3719,15 @@ mod successor_tests {
     }
     #[test]
     fn successor_private_classifier_accepts_phase6_and_callback_entry_stays_exact3() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_private_classifier_accepts_phase6_and_callback_entry_stays_exact3
+            ),
+            successor_private_classifier_accepts_phase6_and_callback_entry_stays_exact3_isolated,
+        );
+    }
+
+    fn successor_private_classifier_accepts_phase6_and_callback_entry_stays_exact3_isolated() {
         isolated(
             || {
                 let (mut native, owner, entry) = successor_test_owner();
@@ -3702,6 +3760,13 @@ mod successor_tests {
     }
     #[test]
     fn isolated_successor_assertion_panic_is_a_nonzero_child_failure() {
+        crate::run_isolated(
+            crate::isolated_name!(isolated_successor_assertion_panic_is_a_nonzero_child_failure),
+            isolated_successor_assertion_panic_is_a_nonzero_child_failure_isolated,
+        );
+    }
+
+    fn isolated_successor_assertion_panic_is_a_nonzero_child_failure_isolated() {
         isolated(
             || panic!("fixture confirms catch_unwind cannot hide failure"),
             125,
@@ -3709,6 +3774,15 @@ mod successor_tests {
     }
     #[test]
     fn successor_borrowed_injection_capability_checks_actual_calling_thread() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                successor_borrowed_injection_capability_checks_actual_calling_thread
+            ),
+            successor_borrowed_injection_capability_checks_actual_calling_thread_isolated,
+        );
+    }
+
+    fn successor_borrowed_injection_capability_checks_actual_calling_thread_isolated() {
         isolated(
             || {
                 let (_native, owner, entry) = successor_test_owner();
@@ -3741,6 +3815,11 @@ mod successor_tests {
     }
     #[test]
     fn successor_lifecycle_registration_tracks_kernel_success_and_private_setters_stay_refused() {
+        crate::run_isolated(crate::isolated_name!(successor_lifecycle_registration_tracks_kernel_success_and_private_setters_stay_refused), successor_lifecycle_registration_tracks_kernel_success_and_private_setters_stay_refused_isolated);
+    }
+
+    fn successor_lifecycle_registration_tracks_kernel_success_and_private_setters_stay_refused_isolated()
+     {
         isolated(
             || {
                 let (native, owner, entry) = successor_test_owner();
@@ -3874,6 +3953,11 @@ mod successor_tests {
     }
     #[test]
     fn successor_finish_poison_during_in_progress_attempt_cannot_be_hidden_by_matching_bytes() {
+        crate::run_isolated(crate::isolated_name!(successor_finish_poison_during_in_progress_attempt_cannot_be_hidden_by_matching_bytes), successor_finish_poison_during_in_progress_attempt_cannot_be_hidden_by_matching_bytes_isolated);
+    }
+
+    fn successor_finish_poison_during_in_progress_attempt_cannot_be_hidden_by_matching_bytes_isolated()
+     {
         isolated(
             || {
                 let (_native, owner, entry) = successor_test_owner();
@@ -3978,6 +4062,15 @@ mod tests {
 
     #[test]
     fn initial_refusal_reporter_retains_actual_stage_and_errno_on_real_seqpacket() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_refusal_reporter_retains_actual_stage_and_errno_on_real_seqpacket
+            ),
+            initial_refusal_reporter_retains_actual_stage_and_errno_on_real_seqpacket_isolated,
+        );
+    }
+
+    fn initial_refusal_reporter_retains_actual_stage_and_errno_on_real_seqpacket_isolated() {
         isolated(
             || {
                 let (_output, peer) = refusal_socket();
@@ -4009,6 +4102,15 @@ mod tests {
 
     #[test]
     fn initial_refusal_reporter_omits_full_socket_without_changing_ofd_flags() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_refusal_reporter_omits_full_socket_without_changing_ofd_flags
+            ),
+            initial_refusal_reporter_omits_full_socket_without_changing_ofd_flags_isolated,
+        );
+    }
+
+    fn initial_refusal_reporter_omits_full_socket_without_changing_ofd_flags_isolated() {
         isolated(
             || {
                 let (output, peer) = refusal_socket();
@@ -4090,6 +4192,15 @@ mod tests {
 
     #[test]
     fn initial_refusal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_refusal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement
+            ),
+            initial_refusal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement_isolated,
+        );
+    }
+
+    fn initial_refusal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement_isolated() {
         isolated(
             || {
                 let (output, peer) = refusal_socket();
@@ -4115,6 +4226,11 @@ mod tests {
 
     #[test]
     fn native_terminal_reporter_retains_exact_reason_and_marks_overflow_on_real_seqpacket() {
+        crate::run_isolated(crate::isolated_name!(native_terminal_reporter_retains_exact_reason_and_marks_overflow_on_real_seqpacket), native_terminal_reporter_retains_exact_reason_and_marks_overflow_on_real_seqpacket_isolated);
+    }
+
+    fn native_terminal_reporter_retains_exact_reason_and_marks_overflow_on_real_seqpacket_isolated()
+    {
         isolated(
             || {
                 let (_output, peer) = refusal_socket();
@@ -4158,6 +4274,15 @@ mod tests {
 
     #[test]
     fn native_terminal_reporter_omits_full_socket_without_changing_ofd_flags() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_terminal_reporter_omits_full_socket_without_changing_ofd_flags
+            ),
+            native_terminal_reporter_omits_full_socket_without_changing_ofd_flags_isolated,
+        );
+    }
+
+    fn native_terminal_reporter_omits_full_socket_without_changing_ofd_flags_isolated() {
         isolated(
             || {
                 let (output, peer) = refusal_socket();
@@ -4239,6 +4364,15 @@ mod tests {
 
     #[test]
     fn native_terminal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_terminal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement
+            ),
+            native_terminal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement_isolated,
+        );
+    }
+
+    fn native_terminal_reporter_omits_closed_peer_without_sigpipe_or_fd_retirement_isolated() {
         isolated(
             || {
                 let (output, peer) = refusal_socket();
@@ -4371,6 +4505,14 @@ mod tests {
     #[cfg(feature = "exec-native-injection")]
     #[test]
     fn native_rpc_stream_preserves_socket_across_restored_kernel_state() {
+        crate::run_isolated(
+            crate::isolated_name!(native_rpc_stream_preserves_socket_across_restored_kernel_state),
+            native_rpc_stream_preserves_socket_across_restored_kernel_state_isolated,
+        );
+    }
+
+    #[cfg(feature = "exec-native-injection")]
+    fn native_rpc_stream_preserves_socket_across_restored_kernel_state_isolated() {
         isolated(
             || {
                 use std::os::fd::AsRawFd;
@@ -4414,6 +4556,14 @@ mod tests {
     #[cfg(feature = "exec-native-injection")]
     #[test]
     fn native_rpc_stream_refuses_wrong_kernel_state_triples() {
+        crate::run_isolated(
+            crate::isolated_name!(native_rpc_stream_refuses_wrong_kernel_state_triples),
+            native_rpc_stream_refuses_wrong_kernel_state_triples_isolated,
+        );
+    }
+
+    #[cfg(feature = "exec-native-injection")]
+    fn native_rpc_stream_refuses_wrong_kernel_state_triples_isolated() {
         isolated(|| refuse_native_rpc_state(2, 0, 3, false), 127);
         isolated(|| refuse_native_rpc_state(2, 0, 3, true), 127);
         isolated(|| refuse_native_rpc_state(6, 0, 3, true), 127);
@@ -4429,6 +4579,14 @@ mod tests {
     #[cfg(feature = "exec-native-injection")]
     #[test]
     fn native_exec_callback_facts_requires_restored_kernel_state() {
+        crate::run_isolated(
+            crate::isolated_name!(native_exec_callback_facts_requires_restored_kernel_state),
+            native_exec_callback_facts_requires_restored_kernel_state_isolated,
+        );
+    }
+
+    #[cfg(feature = "exec-native-injection")]
+    fn native_exec_callback_facts_requires_restored_kernel_state_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -4514,6 +4672,15 @@ mod tests {
     }
     #[test]
     fn physical_guest_set_fs_preserves_tool_tls_and_keeps_actual_success_or_error() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                physical_guest_set_fs_preserves_tool_tls_and_keeps_actual_success_or_error
+            ),
+            physical_guest_set_fs_preserves_tool_tls_and_keeps_actual_success_or_error_isolated,
+        );
+    }
+
+    fn physical_guest_set_fs_preserves_tool_tls_and_keeps_actual_success_or_error_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -4569,6 +4736,13 @@ mod tests {
     }
     #[test]
     fn birth_block_mask_excludes_reserved_unblockable_and_faults() {
+        crate::run_isolated(
+            crate::isolated_name!(birth_block_mask_excludes_reserved_unblockable_and_faults),
+            birth_block_mask_excludes_reserved_unblockable_and_faults_isolated,
+        );
+    }
+
+    fn birth_block_mask_excludes_reserved_unblockable_and_faults_isolated() {
         let bit = |signal: i32| 1_u64 << (signal - 1);
         // SIGALRM is in neither the fault nor the unblockable set, so
         // only the reserved argument can keep it unblocked.
@@ -4626,6 +4800,13 @@ mod tests {
 
     #[test]
     fn birth_signal_guard_round_trips_the_exact_mask() {
+        crate::run_isolated(
+            crate::isolated_name!(birth_signal_guard_round_trips_the_exact_mask),
+            birth_signal_guard_round_trips_the_exact_mask_isolated,
+        );
+    }
+
+    fn birth_signal_guard_round_trips_the_exact_mask_isolated() {
         isolated(
             || {
                 fn query_mask() -> u64 {
@@ -4670,6 +4851,13 @@ mod tests {
 
     #[test]
     fn physical_call_on_slot_record_writes_slot_ledger() {
+        crate::run_isolated(
+            crate::isolated_name!(physical_call_on_slot_record_writes_slot_ledger),
+            physical_call_on_slot_record_writes_slot_ledger_isolated,
+        );
+    }
+
+    fn physical_call_on_slot_record_writes_slot_ledger_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -4865,6 +5053,13 @@ mod tests {
 
     #[test]
     fn slot_phase_helpers_overlap_on_slot_altstacks() {
+        crate::run_isolated(
+            crate::isolated_name!(slot_phase_helpers_overlap_on_slot_altstacks),
+            slot_phase_helpers_overlap_on_slot_altstacks_isolated,
+        );
+    }
+
+    fn slot_phase_helpers_overlap_on_slot_altstacks_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5085,6 +5280,13 @@ mod tests {
 
     #[test]
     fn signal_entry_record_derivation_arms() {
+        crate::run_isolated(
+            crate::isolated_name!(signal_entry_record_derivation_arms),
+            signal_entry_record_derivation_arms_isolated,
+        );
+    }
+
+    fn signal_entry_record_derivation_arms_isolated() {
         // A non-seccomp SIGSYS reaches the handler and exits 126; a
         // terminal in the entry derivation exits 127. The pair pins
         // which record the assembly selected.
@@ -5155,6 +5357,13 @@ mod tests {
 
     #[test]
     fn call_leaf_refusal_arms_are_terminal() {
+        crate::run_isolated(
+            crate::isolated_name!(call_leaf_refusal_arms_are_terminal),
+            call_leaf_refusal_arms_are_terminal_isolated,
+        );
+    }
+
+    fn call_leaf_refusal_arms_are_terminal_isolated() {
         isolated(|| leaf_refusal_arm(0), 127); // [record+32] != FS base
         isolated(|| leaf_refusal_arm(1), 127); // TP below the block
         isolated(|| leaf_refusal_arm(2), 127); // slot-0 TP
@@ -5236,12 +5445,26 @@ mod tests {
 
     #[test]
     fn call_leaf_derives_record_from_fs_base_not_tcb_self_word() {
+        crate::run_isolated(
+            crate::isolated_name!(call_leaf_derives_record_from_fs_base_not_tcb_self_word),
+            call_leaf_derives_record_from_fs_base_not_tcb_self_word_isolated,
+        );
+    }
+
+    fn call_leaf_derives_record_from_fs_base_not_tcb_self_word_isolated() {
         isolated(|| leaf_decoy_self_word_arm(false), 0);
         isolated(|| leaf_decoy_self_word_arm(true), 0);
     }
 
     #[test]
     fn call_leaf_leader_path_positive_with_layout_published() {
+        crate::run_isolated(
+            crate::isolated_name!(call_leaf_leader_path_positive_with_layout_published),
+            call_leaf_leader_path_positive_with_layout_published_isolated,
+        );
+    }
+
+    fn call_leaf_leader_path_positive_with_layout_published_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5291,6 +5514,13 @@ mod tests {
 
     #[test]
     fn slot_phase_helper_from_unknown_stack_is_terminal_with_layout() {
+        crate::run_isolated(
+            crate::isolated_name!(slot_phase_helper_from_unknown_stack_is_terminal_with_layout),
+            slot_phase_helper_from_unknown_stack_is_terminal_with_layout_isolated,
+        );
+    }
+
+    fn slot_phase_helper_from_unknown_stack_is_terminal_with_layout_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5310,6 +5540,13 @@ mod tests {
 
     #[test]
     fn ledger_lookup_refuses_when_record_tool_fs_differs() {
+        crate::run_isolated(
+            crate::isolated_name!(ledger_lookup_refuses_when_record_tool_fs_differs),
+            ledger_lookup_refuses_when_record_tool_fs_differs_isolated,
+        );
+    }
+
+    fn ledger_lookup_refuses_when_record_tool_fs_differs_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5343,6 +5580,13 @@ mod tests {
 
     #[test]
     fn guest_injection_outside_its_callback_ends_before_the_syscall() {
+        crate::run_isolated(
+            crate::isolated_name!(guest_injection_outside_its_callback_ends_before_the_syscall),
+            guest_injection_outside_its_callback_ends_before_the_syscall_isolated,
+        );
+    }
+
+    fn guest_injection_outside_its_callback_ends_before_the_syscall_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5357,6 +5601,15 @@ mod tests {
     }
     #[test]
     fn physical_guest_registration_keeps_the_current_successful_kernel_values() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                physical_guest_registration_keeps_the_current_successful_kernel_values
+            ),
+            physical_guest_registration_keeps_the_current_successful_kernel_values_isolated,
+        );
+    }
+
+    fn physical_guest_registration_keeps_the_current_successful_kernel_values_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5454,6 +5707,15 @@ mod tests {
 
     #[test]
     fn native_nested_tool_registration_setters_are_refused_before_forwarding() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_nested_tool_registration_setters_are_refused_before_forwarding
+            ),
+            native_nested_tool_registration_setters_are_refused_before_forwarding_isolated,
+        );
+    }
+
+    fn native_nested_tool_registration_setters_are_refused_before_forwarding_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5506,6 +5768,15 @@ mod tests {
 
     #[test]
     fn callback_kernel_registrations_requires_actual_owner_and_current_robust_list() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                callback_kernel_registrations_requires_actual_owner_and_current_robust_list
+            ),
+            callback_kernel_registrations_requires_actual_owner_and_current_robust_list_isolated,
+        );
+    }
+
+    fn callback_kernel_registrations_requires_actual_owner_and_current_robust_list_isolated() {
         isolated(
             || {
                 assert_eq!(callback_kernel_registrations(), None);
@@ -5585,6 +5856,15 @@ mod tests {
 
     #[test]
     fn ordinary_nested_registration_setters_keep_their_existing_forwarding() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                ordinary_nested_registration_setters_keep_their_existing_forwarding
+            ),
+            ordinary_nested_registration_setters_keep_their_existing_forwarding_isolated,
+        );
+    }
+
+    fn ordinary_nested_registration_setters_keep_their_existing_forwarding_isolated() {
         isolated(
             || {
                 assert!(!active());
@@ -5664,6 +5944,15 @@ mod tests {
     }
     #[test]
     fn finish_refuses_software_flags_without_a_completed_native_frontend() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                finish_refuses_software_flags_without_a_completed_native_frontend
+            ),
+            finish_refuses_software_flags_without_a_completed_native_frontend_isolated,
+        );
+    }
+
+    fn finish_refuses_software_flags_without_a_completed_native_frontend_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -5683,11 +5972,25 @@ mod tests {
     }
     #[test]
     fn isolated_assertion_failure_is_a_nonzero_child_exit() {
+        crate::run_isolated(
+            crate::isolated_name!(isolated_assertion_failure_is_a_nonzero_child_exit),
+            isolated_assertion_failure_is_a_nonzero_child_exit_isolated,
+        );
+    }
+
+    fn isolated_assertion_failure_is_a_nonzero_child_exit_isolated() {
         isolated(|| panic!("deliberate child assertion failure"), 125);
     }
 
     #[test]
     fn initial_abort_owner_drop_never_returns_or_writes_to_full_stderr() {
+        crate::run_isolated(
+            crate::isolated_name!(initial_abort_owner_drop_never_returns_or_writes_to_full_stderr),
+            initial_abort_owner_drop_never_returns_or_writes_to_full_stderr_isolated,
+        );
+    }
+
+    fn initial_abort_owner_drop_never_returns_or_writes_to_full_stderr_isolated() {
         isolated(
             || {
                 // Component fixture owns a real fixed terminal gate. It does
@@ -5722,6 +6025,15 @@ mod tests {
 
     #[test]
     fn initial_abort_owner_refuses_invalid_publication_and_failed_finish() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_abort_owner_refuses_invalid_publication_and_failed_finish
+            ),
+            initial_abort_owner_refuses_invalid_publication_and_failed_finish_isolated,
+        );
+    }
+
+    fn initial_abort_owner_refuses_invalid_publication_and_failed_finish_isolated() {
         isolated(
             || {
                 unsafe { crate::trap::prepare_fixed_gates() }.unwrap();
@@ -5749,6 +6061,13 @@ mod tests {
 
     #[test]
     fn control_slot_publication_registers_leader_slot() {
+        crate::run_isolated(
+            crate::isolated_name!(control_slot_publication_registers_leader_slot),
+            control_slot_publication_registers_leader_slot_isolated,
+        );
+    }
+
+    fn control_slot_publication_registers_leader_slot_isolated() {
         isolated(
             || {
                 // publish_control_slot is the one physical publication both
@@ -5816,6 +6135,13 @@ mod tests {
 
     #[test]
     fn slot_claim_admission_off_on_and_forced_failure() {
+        crate::run_isolated(
+            crate::isolated_name!(slot_claim_admission_off_on_and_forced_failure),
+            slot_claim_admission_off_on_and_forced_failure_isolated,
+        );
+    }
+
+    fn slot_claim_admission_off_on_and_forced_failure_isolated() {
         // Admission off: finish-time claim must not claim anything.
         isolated(
             || {
@@ -5945,6 +6271,13 @@ mod tests {
 
     #[test]
     fn initial_vdso_context_requires_same_fresh_native_owner() {
+        crate::run_isolated(
+            crate::isolated_name!(initial_vdso_context_requires_same_fresh_native_owner),
+            initial_vdso_context_requires_same_fresh_native_owner_isolated,
+        );
+    }
+
+    fn initial_vdso_context_requires_same_fresh_native_owner_isolated() {
         isolated(
             || {
                 for mutation in 0..9 {
@@ -5976,6 +6309,13 @@ mod tests {
 
     #[test]
     fn initial_lifecycle_is_affine_and_abandonment_prevents_finish() {
+        crate::run_isolated(
+            crate::isolated_name!(initial_lifecycle_is_affine_and_abandonment_prevents_finish),
+            initial_lifecycle_is_affine_and_abandonment_prevents_finish_isolated,
+        );
+    }
+
+    fn initial_lifecycle_is_affine_and_abandonment_prevents_finish_isolated() {
         isolated(
             || {
                 let (native, owner) = lifecycle_test_owner();
@@ -5995,6 +6335,13 @@ mod tests {
 
     #[test]
     fn initial_lifecycle_requires_completed_frontend_and_same_host() {
+        crate::run_isolated(
+            crate::isolated_name!(initial_lifecycle_requires_completed_frontend_and_same_host),
+            initial_lifecycle_requires_completed_frontend_and_same_host_isolated,
+        );
+    }
+
+    fn initial_lifecycle_requires_completed_frontend_and_same_host_isolated() {
         isolated(
             || {
                 let (native, owner) = lifecycle_test_owner();
@@ -6021,6 +6368,13 @@ mod tests {
 
     #[test]
     fn initial_lifecycle_revalidates_tid_fs_phase_and_never_reopens() {
+        crate::run_isolated(
+            crate::isolated_name!(initial_lifecycle_revalidates_tid_fs_phase_and_never_reopens),
+            initial_lifecycle_revalidates_tid_fs_phase_and_never_reopens_isolated,
+        );
+    }
+
+    fn initial_lifecycle_revalidates_tid_fs_phase_and_never_reopens_isolated() {
         for mutation in 0..4 {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
@@ -6059,6 +6413,15 @@ mod tests {
 
     #[test]
     fn duplicate_initial_lifecycle_attempt_poison_is_not_a_completion_flag() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                duplicate_initial_lifecycle_attempt_poison_is_not_a_completion_flag
+            ),
+            duplicate_initial_lifecycle_attempt_poison_is_not_a_completion_flag_isolated,
+        );
+    }
+
+    fn duplicate_initial_lifecycle_attempt_poison_is_not_a_completion_flag_isolated() {
         isolated(
             || {
                 let (native, owner) = lifecycle_test_owner();
@@ -6077,6 +6440,14 @@ mod tests {
     #[cfg(feature = "coordinator-rpc")]
     #[test]
     fn mapped_injection_permit_revalidates_every_issuance_field() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_injection_permit_revalidates_every_issuance_field),
+            mapped_injection_permit_revalidates_every_issuance_field_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn mapped_injection_permit_revalidates_every_issuance_field_isolated() {
         for mutation in 0..6 {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
@@ -6121,6 +6492,14 @@ mod tests {
     #[cfg(feature = "coordinator-rpc")]
     #[test]
     fn mapped_regs_reverify_entry_after_control_mutation() {
+        crate::run_isolated(
+            crate::isolated_name!(mapped_regs_reverify_entry_after_control_mutation),
+            mapped_regs_reverify_entry_after_control_mutation_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn mapped_regs_reverify_entry_after_control_mutation_isolated() {
         for mutation in 0..4 {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
@@ -6160,6 +6539,13 @@ mod tests {
 
     #[test]
     fn callback_native_tid_requires_actual_ready_callback_identity() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_native_tid_requires_actual_ready_callback_identity),
+            callback_native_tid_requires_actual_ready_callback_identity_isolated,
+        );
+    }
+
+    fn callback_native_tid_requires_actual_ready_callback_identity_isolated() {
         isolated(
             || {
                 assert_eq!(callback_native_tid(), None);
@@ -6192,6 +6578,13 @@ mod tests {
 
     #[test]
     fn callback_tool_tid_leader_requires_registered_ready_slot_zero() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_tool_tid_leader_requires_registered_ready_slot_zero),
+            callback_tool_tid_leader_requires_registered_ready_slot_zero_isolated,
+        );
+    }
+
+    fn callback_tool_tid_leader_requires_registered_ready_slot_zero_isolated() {
         isolated(
             || {
                 assert_eq!(callback_tool_tid(), None);
@@ -6217,6 +6610,13 @@ mod tests {
 
     #[test]
     fn callback_tool_tid_slot_requires_bound_ready_and_phase_four() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_tool_tid_slot_requires_bound_ready_and_phase_four),
+            callback_tool_tid_slot_requires_bound_ready_and_phase_four_isolated,
+        );
+    }
+
+    fn callback_tool_tid_slot_requires_bound_ready_and_phase_four_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -6375,6 +6775,13 @@ mod tests {
 
     #[test]
     fn callback_tool_tid_refuses_ready_tid_on_other_slot_thread_pointer() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_tool_tid_refuses_ready_tid_on_other_slot_thread_pointer),
+            callback_tool_tid_refuses_ready_tid_on_other_slot_thread_pointer_isolated,
+        );
+    }
+
+    fn callback_tool_tid_refuses_ready_tid_on_other_slot_thread_pointer_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -6404,6 +6811,13 @@ mod tests {
 
     #[test]
     fn callback_tool_tid_refuses_slot_one_tp_when_tid_ready_in_slot_two() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_tool_tid_refuses_slot_one_tp_when_tid_ready_in_slot_two),
+            callback_tool_tid_refuses_slot_one_tp_when_tid_ready_in_slot_two_isolated,
+        );
+    }
+
+    fn callback_tool_tid_refuses_slot_one_tp_when_tid_ready_in_slot_two_isolated() {
         isolated(
             || {
                 let mut control = unsafe { scalar_control() };
@@ -6433,6 +6847,13 @@ mod tests {
 
     #[test]
     fn callback_slot_registrations_agree_with_slot_ledger() {
+        crate::run_isolated(
+            crate::isolated_name!(callback_slot_registrations_agree_with_slot_ledger),
+            callback_slot_registrations_agree_with_slot_ledger_isolated,
+        );
+    }
+
+    fn callback_slot_registrations_agree_with_slot_ledger_isolated() {
         isolated(
             || {
                 let page = unsafe {
@@ -6491,6 +6912,13 @@ mod tests {
 
     #[test]
     fn non_leader_mapping_class_refusal_pins_errno_and_break_shape() {
+        crate::run_isolated(
+            crate::isolated_name!(non_leader_mapping_class_refusal_pins_errno_and_break_shape),
+            non_leader_mapping_class_refusal_pins_errno_and_break_shape_isolated,
+        );
+    }
+
+    fn non_leader_mapping_class_refusal_pins_errno_and_break_shape_isolated() {
         // Classifier-level pin only: every errno-shaped member of the
         // set resolves through the shared outcome seam to the raw
         // -EPERM result (in the kernel error range an mmap caller
@@ -6637,6 +7065,14 @@ mod tests {
     #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
     #[test]
     fn non_leader_mapping_outcome_lets_worker_malloc_fail_not_crash() {
+        crate::run_isolated(
+            crate::isolated_name!(non_leader_mapping_outcome_lets_worker_malloc_fail_not_crash),
+            non_leader_mapping_outcome_lets_worker_malloc_fail_not_crash_isolated,
+        );
+    }
+
+    #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
+    fn non_leader_mapping_outcome_lets_worker_malloc_fail_not_crash_isolated() {
         isolated(
             || {
                 unsafe extern "C" {
@@ -6905,6 +7341,15 @@ mod tsc_tests {
     }
     #[test]
     fn initial_and_successor_tsc_policy_preserves_inheritance_and_subscription() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_and_successor_tsc_policy_preserves_inheritance_and_subscription
+            ),
+            initial_and_successor_tsc_policy_preserves_inheritance_and_subscription_isolated,
+        );
+    }
+
+    fn initial_and_successor_tsc_policy_preserves_inheritance_and_subscription_isolated() {
         for successor in [false, true] {
             for captured in [1, 2] {
                 for subscribed in [false, true] {
@@ -6946,6 +7391,15 @@ mod tsc_tests {
     }
     #[test]
     fn initial_and_successor_tsc_policy_refuses_wrong_owner_phase_layout_and_state() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_and_successor_tsc_policy_refuses_wrong_owner_phase_layout_and_state
+            ),
+            initial_and_successor_tsc_policy_refuses_wrong_owner_phase_layout_and_state_isolated,
+        );
+    }
+
+    fn initial_and_successor_tsc_policy_refuses_wrong_owner_phase_layout_and_state_isolated() {
         for successor in [false, true] {
             for mutation in 0..14 {
                 isolated(move || {
@@ -6987,6 +7441,13 @@ mod tsc_tests {
     }
     #[test]
     fn tsc_policy_refuses_old_layout_before_reading_appended_fields() {
+        crate::run_isolated(
+            crate::isolated_name!(tsc_policy_refuses_old_layout_before_reading_appended_fields),
+            tsc_policy_refuses_old_layout_before_reading_appended_fields_isolated,
+        );
+    }
+
+    fn tsc_policy_refuses_old_layout_before_reading_appended_fields_isolated() {
         isolated(|| {
             let pages = unsafe {
                 libc::mmap(

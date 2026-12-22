@@ -43,6 +43,31 @@ struct Prepared {
     gid_map: Vec<u8>,
 }
 
+/// The marker `spawn_launched` returns when the child it just cloned died
+/// before publishing its seccomp listener. `Command::spawn` recognizes it
+/// so it can still read the child's exact setup error from the error pipe.
+fn child_died_before_seccomp_listener(err: &Error) -> bool {
+    err.errno() == Errno::ECHILD && err.context() == Context::Seccomp
+}
+
+/// Whether `pid` has already exited, reaping it if it has. The listener
+/// wait polls this so a setup failure before `setup_filter` cannot leave
+/// the parent spinning on a descriptor that will never be published.
+fn seccomp_listener_child_exited(pid: libc::pid_t) -> Result<bool, Error> {
+    let mut status = 0;
+    loop {
+        // SAFETY: `status` is writable, and `pid` names the child this
+        // launch just cloned and has not handed out yet.
+        match Errno::result(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }) {
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            Err(Errno::EINTR) => continue,
+            Err(Errno::ECHILD) => return Ok(true),
+            Err(errno) => return Err(Error::new(errno, Context::Seccomp)),
+        }
+    }
+}
+
 impl Command {
     /// Executes the command as a child process, returning a handle to it.
     ///
@@ -81,13 +106,24 @@ impl Command {
         // inherits it; that child holds it until its own exec or exit, and
         // the read below waits for every copy to close.
         let writer_fd = writer.as_raw_fd();
-        let child = self.spawn_launched(prepared, launch, Some(writer), move |err| {
+        let child = match self.spawn_launched(prepared, launch, Some(writer), move |err| {
             // SAFETY: the child's copy of the writer is open at `writer_fd`;
             // it is not closed here, as the child exits next.
             let mut fd = std::mem::ManuallyDrop::new(unsafe { Fd::from_raw_fd(writer_fd) });
             send_error(&mut fd, err);
             1
-        })?;
+        }) {
+            Ok(child) => child,
+            Err(err) if child_died_before_seccomp_listener(&err) => {
+                // The child has been reaped, so every copy of the error
+                // pipe's writer is closed: this read returns the child's
+                // exact setup error instead of blocking for a listener
+                // that will never be published.
+                recv_error(reader)?;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
         recv_error(reader)?;
 
@@ -212,10 +248,15 @@ impl Command {
             Some(shared_fd) => {
                 use core::sync::atomic::Ordering;
 
-                // Spin until the value changes in the child.
+                // Spin until the value changes in the child, but do not
+                // wait forever if setup fails first: that child exits
+                // without ever publishing a listener descriptor.
                 let mut targetfd = 0;
                 while targetfd == 0 {
                     targetfd = shared_fd.as_ref().load(Ordering::Relaxed);
+                    if targetfd == 0 && seccomp_listener_child_exited(pid.as_raw())? {
+                        return Err(Error::new(Errno::ECHILD, Context::Seccomp));
+                    }
                     std::thread::yield_now();
                 }
 

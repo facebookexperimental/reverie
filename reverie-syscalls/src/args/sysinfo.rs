@@ -15,7 +15,8 @@ use serde::Serialize;
 ///
 /// This mirrors the ABI fields of `libc::sysinfo` but deliberately does *not*
 /// mirror its padding, so the two types must be converted field by field
-/// rather than transmuted. See the `From` impls below.
+/// rather than transmuted. See the `From` impls below and, for the two that
+/// build a zeroed value, in the crate's `unsafe` module.
 #[derive(Serialize, Deserialize, Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(C)]
 pub struct SysInfo {
@@ -92,60 +93,38 @@ const _: () = {
     use crate::linux_abi::KernelSysinfo;
     assert!(core::mem::size_of::<KernelSysinfo>() == 112);
     assert!(core::mem::align_of::<KernelSysinfo>() == 8);
-    // SAFETY: integer fields and a zero-sized marker. Used for compile-time
-    // field type checking only; no padding bytes are read or serialized.
-    let layout: KernelSysinfo = unsafe { core::mem::zeroed() };
-    let _: i64 = layout.uptime;
     assert!(core::mem::offset_of!(KernelSysinfo, uptime) == 0);
-    let _: [u64; 3] = layout.loads;
     assert!(core::mem::offset_of!(KernelSysinfo, loads) == 8);
-    let _: u64 = layout.totalram;
     assert!(core::mem::offset_of!(KernelSysinfo, totalram) == 32);
-    let _: u64 = layout.freeram;
     assert!(core::mem::offset_of!(KernelSysinfo, freeram) == 40);
-    let _: u64 = layout.sharedram;
     assert!(core::mem::offset_of!(KernelSysinfo, sharedram) == 48);
-    let _: u64 = layout.bufferram;
     assert!(core::mem::offset_of!(KernelSysinfo, bufferram) == 56);
-    let _: u64 = layout.totalswap;
     assert!(core::mem::offset_of!(KernelSysinfo, totalswap) == 64);
-    let _: u64 = layout.freeswap;
     assert!(core::mem::offset_of!(KernelSysinfo, freeswap) == 72);
-    let _: u16 = layout.procs;
     assert!(core::mem::offset_of!(KernelSysinfo, procs) == 80);
-    let _: u16 = layout.pad;
     assert!(core::mem::offset_of!(KernelSysinfo, pad) == 82);
-    let _: u64 = layout.totalhigh;
     assert!(core::mem::offset_of!(KernelSysinfo, totalhigh) == 88);
-    let _: u64 = layout.freehigh;
     assert!(core::mem::offset_of!(KernelSysinfo, freehigh) == 96);
-    let _: u32 = layout.mem_unit;
     assert!(core::mem::offset_of!(KernelSysinfo, mem_unit) == 104);
 };
 
-impl From<SysInfo> for libc::sysinfo {
-    /// Convert named fields into a host-libc value, not a guest byte image.
-    /// Rust typed moves need not preserve implicit padding initialization.
-    /// Use SysInfo::to_kernel_bytes for syscall output serialization.
-    fn from(sys_info: SysInfo) -> libc::sysinfo {
-        // SAFETY: `libc::sysinfo` is a plain-old-data C struct of integers; the
-        // all-zero bit pattern is a valid value for every field.
-        let mut out: libc::sysinfo = unsafe { std::mem::zeroed() };
-        out.uptime = sys_info.uptime as _;
-        out.loads = [sys_info.loads_1, sys_info.loads_5, sys_info.loads_15];
-        out.totalram = sys_info.total_ram;
-        out.freeram = sys_info.free_ram;
-        out.sharedram = sys_info.shared_ram;
-        out.bufferram = sys_info.buffer_ram;
-        out.totalswap = sys_info.total_swap;
-        out.freeswap = sys_info.free_swap;
-        out.procs = sys_info.procs;
-        out.totalhigh = sys_info.total_high;
-        out.freehigh = sys_info.free_high;
-        out.mem_unit = sys_info.mem_unit;
-        out
-    }
-}
+// The field types, checked without building a value: this function pointer is
+// type-checked like any code but never called.
+const _: fn(&crate::linux_abi::KernelSysinfo) = |layout| {
+    let _: i64 = layout.uptime;
+    let _: [u64; 3] = layout.loads;
+    let _: u64 = layout.totalram;
+    let _: u64 = layout.freeram;
+    let _: u64 = layout.sharedram;
+    let _: u64 = layout.bufferram;
+    let _: u64 = layout.totalswap;
+    let _: u64 = layout.freeswap;
+    let _: u16 = layout.procs;
+    let _: u16 = layout.pad;
+    let _: u64 = layout.totalhigh;
+    let _: u64 = layout.freehigh;
+    let _: u32 = layout.mem_unit;
+};
 
 impl From<libc::sysinfo> for SysInfo {
     /// Convert named host-libc fields without interpreting padding.
@@ -181,27 +160,6 @@ impl From<libc::sysinfo> for SysInfo {
 
 // On musl, typed syscall buffers use generated Linux UAPI, not libc.
 // Value adapters preserve fields, not implicit padding bytes.
-#[cfg(target_env = "musl")]
-impl From<SysInfo> for crate::linux_abi::KernelSysinfo {
-    fn from(sys_info: SysInfo) -> crate::linux_abi::KernelSysinfo {
-        // SAFETY: generated Linux sysinfo consists entirely of integer fields.
-        let mut out: crate::linux_abi::KernelSysinfo = unsafe { std::mem::zeroed() };
-        out.uptime = sys_info.uptime as _;
-        out.loads = [sys_info.loads_1, sys_info.loads_5, sys_info.loads_15];
-        out.totalram = sys_info.total_ram;
-        out.freeram = sys_info.free_ram;
-        out.sharedram = sys_info.shared_ram;
-        out.bufferram = sys_info.buffer_ram;
-        out.totalswap = sys_info.total_swap;
-        out.freeswap = sys_info.free_swap;
-        out.procs = sys_info.procs;
-        out.totalhigh = sys_info.total_high;
-        out.freehigh = sys_info.free_high;
-        out.mem_unit = sys_info.mem_unit;
-        out
-    }
-}
-
 #[cfg(target_env = "musl")]
 impl From<crate::linux_abi::KernelSysinfo> for SysInfo {
     fn from(sys_info: crate::linux_abi::KernelSysinfo) -> SysInfo {
@@ -310,6 +268,10 @@ mod tests {
 }
 
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[expect(
+    unsafe_code,
+    reason = "the tests run the sysinfo system call into a guarded buffer and read it with assume_init, to check the kernel wire layout"
+)]
 mod kernel_wire_tests {
     use super::*;
     use crate::AddrMut;

@@ -3842,8 +3842,9 @@ fn report_pre_exec_capability_error(message: &'static [u8]) -> Errno {
 /// The tracer sets `PTRACE_O_EXITKILL` only at that stop, so a tracer that
 /// exits before it does not take the child with it. Linux then detaches the
 /// child, which never reaches `execve`: its pending SIGSTOP takes effect and
-/// it stays in group-stop for good, holding every descriptor it inherited
-/// from 256 up (ptrace(2);
+/// it stays in group-stop for good, holding every inherited descriptor that
+/// [`init_tracee`] did not close (for a guest forked by
+/// [`spawn_fn_with_config`], those from 256 up) (ptrace(2);
 /// <https://github.com/facebookexperimental/reverie/issues/200>).
 ///
 /// Linux sends the signal when the parent *thread* exits, the one that
@@ -3950,10 +3951,48 @@ fn disarm_launch_parent_death(prior: libc::c_int) -> Result<(), Errno> {
     Ok(())
 }
 
+/// The inherited descriptors a launch's child closes just before it stops for
+/// its tracer ([`init_tracee`]).
+#[derive(Clone, Copy)]
+enum CloseBeforeStop {
+    /// Every descriptor from 3 up, for a launch through `Command::spawn`,
+    /// whose parent reads the spawn's execve-error pipe until every copy of
+    /// the pipe's write end closes ([`close_descriptors_from_three`]).
+    FromThree,
+    /// Descriptors 3 to 255 only, for a guest forked by
+    /// [`spawn_fn_with_config`]. That launch reads no pipe its child holds,
+    /// and the guest keeps any descriptor above 255, as it always has.
+    ThreeTo255,
+}
+
+/// Closes every descriptor from 3 up, in a launch's child before `execve`,
+/// with `close_range(2)`. Where that fails (Linux before 5.9, or a seccomp
+/// policy that refuses it), returns its error, named on stderr, and the
+/// launch fails. No other way reaches every descriptor from here: a loop up
+/// to `RLIMIT_NOFILE` misses one opened before that limit was lowered (and
+/// the limit can exceed any fixed cap where `fs.nr_open` was raised), and
+/// `/proc/self/fd` may be absent after the container's chroot. A write end
+/// of the execve-error pipe left open would make the launch wait for ever.
+/// Only system calls; no allocation.
+fn close_descriptors_from_three() -> Result<(), Errno> {
+    // SAFETY: a system call with integer arguments.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } == 0 {
+        return Ok(());
+    }
+    Err(report_pre_exec_capability_error(
+        b"ERROR: Reverie could not close the launch's inherited descriptors with close_range(2)\n",
+    ))
+}
+
 /// Sets up the child process for ptracing right before execve is called.
 /// `tracer` is the tracer's process ID, read before the fork
-/// ([`arm_launch_parent_death`]).
-fn init_tracee(intercept_rdtsc: bool, tracer: libc::pid_t) -> Result<(), Errno> {
+/// ([`arm_launch_parent_death`]). `close` names the inherited descriptors
+/// the child closes before it stops for the tracer.
+fn init_tracee(
+    intercept_rdtsc: bool,
+    tracer: libc::pid_t,
+    close: CloseBeforeStop,
+) -> Result<(), Errno> {
     // NOTE: There should be *NO* allocations along the happy path here.
     // Allocating between a fork() and execve() can cause deadlocks in glibc
     // when using jemalloc.
@@ -3995,24 +4034,31 @@ fn init_tracee(intercept_rdtsc: bool, tracer: libc::pid_t) -> Result<(), Errno> 
         }
     }
 
-    // FIXME: This is a hacky workaround for `std::process::Command::spawn`
-    // getting stuck in a deadlock because of the SIGSTOP below.
-    // `Command::spawn` uses a pipe to communicate the error code to the parent
-    // process if the `execve` fails. The idea is that the write end of the pipe
-    // will be closed upon a successful call to `execve` and the parent will
-    // abort the blocking read on the read end of the pipe. We don't know
-    // exactly which file descriptor the pipe uses, so we attempt to close the
-    // first N file descriptors hoping it is among those. Unfortunately, in
-    // doing so, we lose the ability to capture `execve` failures.
+    // FIXME: closing descriptors here works around a deadlock with the SIGSTOP
+    // below. `Command::spawn` gives the child an execve-error pipe: the child
+    // reports an `execve` failure on the write end, and the parent reads the
+    // read end until every copy of the write end closes, normally at the
+    // child's `execve` (close-on-exec). This child stops for its tracer before
+    // its `execve`, and the tracer, which is that parent, resumes it only after
+    // the read returns. A copy of the write end still open in the stop would
+    // make the two wait on each other for ever. The child does not know the
+    // pipe's number, so a `Command` launch closes every descriptor from 3 up,
+    // or fails by name if it cannot; its guest then inherits none of them,
+    // and an `execve` failure is not reported through the pipe (the launch
+    // checks the program first, in `resolve_program`). A guest forked by
+    // `spawn_fn_with_config` has no such pipe and keeps today's closing of
+    // descriptors 3 to 255 only.
     //
-    // There are a couple options for a better implementation:
-    //  1. Recreate the entire `std::process` module to provide better ptrace
-    //     support. (A lot of work!)
-    //  2. Don't raise a SIGSTOP, but instead let the ptracer stop on the call to
-    //     `execve` and have the parent set the ptrace options at that point.
-    for i in 3..256 {
-        unsafe {
-            libc::close(i);
+    // A better implementation would not raise a SIGSTOP, but would let the
+    // ptracer stop the child at its `execve` and set the ptrace options there.
+    match close {
+        CloseBeforeStop::FromThree => close_descriptors_from_three()?,
+        CloseBeforeStop::ThreeTo255 => {
+            for i in 3..256 {
+                unsafe {
+                    libc::close(i);
+                }
+            }
         }
     }
 
@@ -4567,6 +4613,13 @@ impl<T: Tool + 'static> TracerBuilder<T> {
 
     /// Spawns the tracer.
     ///
+    /// The guest inherits none of the launcher's descriptors from 3 up: before
+    /// it stops for the tracer, the launch's child closes all of them with
+    /// `close_range(2)`. That needs `close_range` (Linux 5.9 or later, and no
+    /// seccomp policy that refuses it). Where it fails, the child writes a line
+    /// naming the failure on its stderr and the launch fails with that errno in
+    /// the `pre_exec` context.
+    ///
     /// Fails without starting the guest if an injected-syscall trap is
     /// configured on an architecture other than x86_64: the trap's ABI is
     /// x86_64's (`injected_syscall_trap`), nothing else handles it, and the
@@ -4623,7 +4676,7 @@ impl<T: Tool + 'static> TracerBuilder<T> {
         let clock_test_launcher_branches = self.clock_test_launcher_branches;
         unsafe {
             command.pre_exec(move || {
-                init_tracee(intercept_rdtsc, tracer)?;
+                init_tracee(intercept_rdtsc, tracer, CloseBeforeStop::FromThree)?;
                 // A caller's earlier pre_exec callback runs before init_tracee
                 // stops. This private test seam instead runs after the parent
                 // has constructed the stopped child's clock and resumed it.
@@ -4824,7 +4877,8 @@ fn set_up_forked_guest(
         std::mem::forget(write1);
         std::mem::forget(write2);
     }
-    init_tracee(intercept_rdtsc, tracer).map_err(|errno| ("prepare itself for tracing", errno))?;
+    init_tracee(intercept_rdtsc, tracer, CloseBeforeStop::ThreeTo255)
+        .map_err(|errno| ("prepare itself for tracing", errno))?;
     seccomp_filter
         .load()
         .map_err(|errno| ("install its seccomp filter", errno))

@@ -1833,10 +1833,8 @@ mod tests {
     use std::task::Wake;
     use std::task::Waker;
 
-    use reverie::syscalls::Addr;
     use reverie::syscalls::AddrMut;
-    use reverie::syscalls::AddrSlice;
-    use reverie::syscalls::AddrSliceMut;
+    use reverie::syscalls::RemoteIoVec;
 
     use super::*;
     use crate::error_ext::ErrorExt;
@@ -2560,31 +2558,14 @@ mod tests {
         write: bool,
         output: &mut [u8],
     ) -> std::result::Result<usize, Errno> {
+        let remote = [
+            RemoteIoVec::from_raw(BASE as usize, 4)?,
+            RemoteIoVec::from_raw((BASE + P) as usize, 4)?,
+        ];
         if write {
-            let mut first = unsafe {
-                AddrSliceMut::from_raw_parts(AddrMut::from_raw(BASE as usize).unwrap(), 4)
-            };
-            let mut second = unsafe {
-                AddrSliceMut::from_raw_parts(AddrMut::from_raw((BASE + P) as usize).unwrap(), 4)
-            };
-            adapter.write_vectored(
-                &[IoSlice::new(b"donefail")],
-                &mut [unsafe { first.as_ioslice_mut() }, unsafe {
-                    second.as_ioslice_mut()
-                }],
-            )
+            adapter.write_remote_vectored(&[IoSlice::new(b"donefail")], &remote)
         } else {
-            let first =
-                unsafe { AddrSlice::from_raw_parts(Addr::from_raw(BASE as usize).unwrap(), 4) };
-            let second = unsafe {
-                AddrSlice::from_raw_parts(Addr::from_raw((BASE + P) as usize).unwrap(), 4)
-            };
-            adapter.read_vectored(
-                &[unsafe { first.as_ioslice() }, unsafe {
-                    second.as_ioslice()
-                }],
-                &mut [IoSliceMut::new(output)],
-            )
+            adapter.read_remote_vectored(&remote, &mut [IoSliceMut::new(output)])
         }
     }
 
@@ -3542,33 +3523,23 @@ mod tests {
                     );
                 }
                 5 | 6 => {
-                    let source = unsafe {
-                        AddrSlice::from_raw_parts(Addr::from_raw((BASE - 1) as usize).unwrap(), 1)
-                    };
+                    let source = [RemoteIoVec::from_raw((BASE - 1) as usize, 1).unwrap()];
                     let mut target = [0];
                     let mut output = [IoSliceMut::new(&mut target)];
                     let result = if path == 5 {
-                        memory.read_vectored(&[unsafe { source.as_ioslice() }], &mut output)
+                        memory.read_remote_vectored(&source, &mut output)
                     } else {
-                        memory
-                            .user()
-                            .read_vectored(&[unsafe { source.as_ioslice() }], &mut output)
+                        memory.user().read_remote_vectored(&source, &mut output)
                     };
                     assert_eq!(result, Err(Errno::EFAULT));
                 }
                 7 | 8 => {
-                    let mut destination = unsafe {
-                        AddrSliceMut::from_raw_parts(
-                            AddrMut::from_raw((BASE - 1) as usize).unwrap(),
-                            1,
-                        )
-                    };
-                    let mut output = [unsafe { destination.as_ioslice_mut() }];
+                    let output = [RemoteIoVec::from_raw((BASE - 1) as usize, 1).unwrap()];
                     let source = [IoSlice::new(b"x")];
                     let result = if path == 7 {
-                        memory.clone().write_vectored(&source, &mut output)
+                        memory.clone().write_remote_vectored(&source, &output)
                     } else {
-                        memory.user().write_vectored(&source, &mut output)
+                        memory.user().write_remote_vectored(&source, &output)
                     };
                     assert_eq!(result, Err(Errno::EFAULT));
                 }

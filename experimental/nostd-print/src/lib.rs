@@ -9,21 +9,47 @@
 //! Provides helpers for printing formatted messages to stdout/stderr without
 //! relying on std.
 
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[expect(
+    unsafe_code,
+    reason = "the crate's one unsafe operation lives only in this module, behind a safe API whose soundness the module argues"
+)]
+mod r#unsafe;
+
 use core::fmt;
 use core::fmt::Write;
 
 use syscalls::Errno;
-use syscalls::Sysno;
-use syscalls::syscall3;
 
-#[inline(always)]
-fn sys_write(fd: i32, buf: &[u8]) -> Result<usize, Errno> {
-    unsafe { syscall3(Sysno::write, fd as usize, buf.as_ptr() as usize, buf.len()) }
+use crate::r#unsafe::sys_write;
+
+/// A standard stream: the only file descriptors this crate writes to. std
+/// treats descriptors 1 and 2 as the process's own for its whole life, so a
+/// write needs no ownership proof for them, as it would for an arbitrary
+/// descriptor number.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdStream {
+    /// File descriptor 1.
+    Stdout,
+    /// File descriptor 2.
+    Stderr,
 }
 
-fn sys_write_all(fd: i32, mut buf: &[u8]) -> Result<(), Errno> {
+impl StdStream {
+    pub(crate) fn fd(self) -> i32 {
+        match self {
+            Self::Stdout => 1,
+            Self::Stderr => 2,
+        }
+    }
+}
+
+fn sys_write_all(stream: StdStream, mut buf: &[u8]) -> Result<(), Errno> {
     while !buf.is_empty() {
-        match sys_write(fd, buf) {
+        match sys_write(stream, buf) {
             Ok(n) => buf = &buf[n..],
             Err(Errno::EINTR) => continue,
             Err(errno) => return Err(errno),
@@ -33,15 +59,15 @@ fn sys_write_all(fd: i32, mut buf: &[u8]) -> Result<(), Errno> {
 }
 
 struct Stdio<const N: usize = 4096> {
-    fd: i32,
+    stream: StdStream,
     buf: [u8; N],
     len: usize,
 }
 
 impl<const N: usize> Stdio<N> {
-    pub fn new(fd: i32) -> Self {
+    pub fn new(stream: StdStream) -> Self {
         Self {
-            fd,
+            stream,
             buf: [0; N],
             len: 0,
         }
@@ -64,7 +90,7 @@ impl<const N: usize> Stdio<N> {
 
     /// Flushes the buffered writes to the file descriptor.
     pub fn flush(&mut self) -> Result<(), Errno> {
-        sys_write_all(self.fd, &self.buf[0..self.len])?;
+        sys_write_all(self.stream, &self.buf[0..self.len])?;
         self.len = 0;
         Ok(())
     }
@@ -82,8 +108,8 @@ impl fmt::Write for Stdio {
     }
 }
 
-fn _inner_print(fd: i32, args: fmt::Arguments<'_>, newline: bool) -> fmt::Result {
-    let mut f = Stdio::new(fd);
+fn _inner_print(stream: StdStream, args: fmt::Arguments<'_>, newline: bool) -> fmt::Result {
+    let mut f = Stdio::new(stream);
     f.write_fmt(args)?;
 
     if newline {
@@ -94,19 +120,19 @@ fn _inner_print(fd: i32, args: fmt::Arguments<'_>, newline: bool) -> fmt::Result
 }
 
 #[doc(hidden)]
-pub fn _print(fd: i32, args: fmt::Arguments<'_>, newline: bool) {
+pub fn _print(stream: StdStream, args: fmt::Arguments<'_>, newline: bool) {
     // Ignore the error.
-    let _ = _inner_print(fd, args, newline);
+    let _ = _inner_print(stream, args, newline);
 }
 
 #[macro_export]
 macro_rules! print {
-    ($($arg:tt)*) => ($crate::_print(1, ::core::format_args!($($arg)*), false));
+    ($($arg:tt)*) => ($crate::_print($crate::StdStream::Stdout, ::core::format_args!($($arg)*), false));
 }
 
 #[macro_export]
 macro_rules! eprint {
-    ($($arg:tt)*) => ($crate::_print(2, ::core::format_args!($($arg)*), false));
+    ($($arg:tt)*) => ($crate::_print($crate::StdStream::Stderr, ::core::format_args!($($arg)*), false));
 }
 
 #[macro_export]
@@ -115,7 +141,7 @@ macro_rules! println {
     ($($arg:tt)*) => ({
         // Purposefully avoiding format_args_nl because it requires a nightly
         // feature.
-        $crate::_print(1, ::core::format_args!($($arg)*), true);
+        $crate::_print($crate::StdStream::Stdout, ::core::format_args!($($arg)*), true);
     })
 }
 
@@ -125,6 +151,6 @@ macro_rules! eprintln {
     ($($arg:tt)*) => ({
         // Purposefully avoiding format_args_nl because it requires a nightly
         // feature.
-        $crate::_print(2, ::core::format_args!($($arg)*), true);
+        $crate::_print($crate::StdStream::Stderr, ::core::format_args!($($arg)*), true);
     })
 }

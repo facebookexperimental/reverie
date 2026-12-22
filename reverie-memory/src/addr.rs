@@ -9,9 +9,6 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
-// Only used for `IoSlice`. To be fully no_std, this should get replaced with a
-// custom `IoSlice` type.
-use std::io;
 
 /// An address to some immutable memory. We don't know where the memory lives;
 /// it can be either in the current process or a another process.
@@ -127,27 +124,29 @@ impl<'a, T> Addr<'a, T> {
     }
 
     /// Returns a new address relative to the current address + `count *
-    /// size_of::<T>()`.
+    /// size_of::<T>()`, computed with wrapping arithmetic: the address need
+    /// not lie in any allocation of this process.
     ///
     /// # Safety
     ///
-    /// This method is unsafe because the new address may not point to valid
-    /// memory.
+    /// The new address must not be zero.
     pub unsafe fn offset(self, count: isize) -> Self {
+        // SAFETY: the caller guarantees the wrapped address is nonzero.
+        // `wrapping_offset` itself is safe for any address.
         unsafe {
             Self {
-                inner: NonNull::new_unchecked(self.inner.as_ptr().offset(count)),
+                inner: NonNull::new_unchecked(self.inner.as_ptr().wrapping_offset(count)),
                 _p: PhantomData,
             }
         }
     }
 
-    /// Returns a new address plus `count * size_of::<T>()`.
+    /// Returns a new address plus `count * size_of::<T>()`, as for
+    /// [`Self::offset`].
     ///
     /// # Safety
     ///
-    /// This method is unsafe because the new address may not point to valid
-    /// memory.
+    /// The new address must not be zero.
     #[allow(clippy::should_implement_trait)]
     pub unsafe fn add(self, count: usize) -> Self {
         unsafe { self.offset(count as isize) }
@@ -277,27 +276,29 @@ impl<'a, T> AddrMut<'a, T> {
     }
 
     /// Returns a new address relative to the current address + `count *
-    /// size_of::<T>()`.
+    /// size_of::<T>()`, computed with wrapping arithmetic: the address need
+    /// not lie in any allocation of this process.
     ///
     /// # Safety
     ///
-    /// This method is unsafe because the new address may not point to valid
-    /// memory.
+    /// The new address must not be zero.
     pub unsafe fn offset(self, count: isize) -> Self {
+        // SAFETY: the caller guarantees the wrapped address is nonzero.
+        // `wrapping_offset` itself is safe for any address.
         unsafe {
             Self {
-                inner: NonNull::new_unchecked(self.inner.as_ptr().offset(count)),
+                inner: NonNull::new_unchecked(self.inner.as_ptr().wrapping_offset(count)),
                 _p: PhantomData,
             }
         }
     }
 
-    /// Returns a new address plus `count * size_of::<T>()`.
+    /// Returns a new address plus `count * size_of::<T>()`, as for
+    /// [`Self::offset`].
     ///
     /// # Safety
     ///
-    /// This method is unsafe because the new address may not point to valid
-    /// memory.
+    /// The new address must not be zero.
     #[allow(clippy::should_implement_trait)]
     pub unsafe fn add(self, count: usize) -> Self {
         unsafe { self.offset(count as isize) }
@@ -343,144 +344,152 @@ impl<'a, T> fmt::Pointer for AddrMut<'a, T> {
 unsafe impl<'a, T> Send for Addr<'a, T> where T: Send {}
 unsafe impl<'a, T> Send for AddrMut<'a, T> where T: Send {}
 
-/// A slice of some read-only memory. The memory can be in this process or in
-/// another process.
+/// A slice of some read-only memory, by its start address and length. The
+/// memory can be in this process or in another process; this forms no Rust
+/// reference to it.
 #[derive(Copy, Clone)]
 pub struct AddrSlice<'a, T> {
-    inner: &'a [T],
+    addr: Addr<'a, T>,
+    len: usize,
 }
 
 impl<'a, T> AddrSlice<'a, T> {
-    /// Creates the slice from its raw parts.
-    ///
-    /// # Safety
-    ///
-    /// This method is unsafe for the same reasons that
-    /// [`std::slice::from_raw_parts`] is unsafe.
-    pub unsafe fn from_raw_parts(addr: Addr<'a, T>, len: usize) -> Self {
-        unsafe {
-            Self {
-                inner: ::core::slice::from_raw_parts(addr.as_ptr(), len),
-            }
-        }
+    /// Creates the slice from its start address and its length in elements.
+    /// Nothing is read: the slice is only a numeric range.
+    pub fn new(addr: Addr<'a, T>, len: usize) -> Self {
+        Self { addr, len }
     }
 
-    /// Divides one slice into two at an index. Panics if `mid > len`.
+    /// The slice's start address.
+    pub fn addr(&self) -> Addr<'a, T> {
+        self.addr
+    }
+
+    /// Divides one slice into two at an index. Panics if `mid > len`, or if
+    /// the second half would start at address zero.
     pub fn split_at(&self, mid: usize) -> (Self, Self) {
-        let (a, b) = self.inner.split_at(mid);
-        (Self { inner: a }, Self { inner: b })
+        assert!(mid <= self.len, "mid > len");
+        let rest = Addr::from_raw(element_address::<T>(self.addr.as_raw(), mid))
+            .expect("the second half of an address slice starts at a nonzero address");
+        (
+            Self {
+                addr: self.addr,
+                len: mid,
+            },
+            Self {
+                addr: rest,
+                len: self.len - mid,
+            },
+        )
     }
 
     /// Returns the number of elements in the slice.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.len
     }
 
     /// Returns true if the slice is empty.
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Splits the slice at the next page boundary if the slice spans two pages.
-    /// Returns `None` if the slice does not span two pages. Thus, both slices
-    /// are guaranteed to be non-empty.
-    pub fn split_at_page_boundary(&self) -> Option<(Self, Self)> {
-        let addr = self.inner.as_ptr() as usize;
-
-        // Get the offset to the next page. If this is larger than (or equal to)
-        // the length of the slice, then it's not possible to split the slice.
-        let offset = next_page(addr) - addr;
-
-        if offset < self.len() {
-            Some(self.split_at(offset))
-        } else {
-            None
-        }
+        self.len == 0
     }
 }
 
 impl<'a> AddrSlice<'a, u8> {
-    /// Returns an `IoSlice` representing this `AddrSlice`.
-    ///
-    /// # Safety
-    /// This function is unsafe because it gives access to raw pointers, which
-    /// may not be valid for the current address space.
-    pub unsafe fn as_ioslice(&self) -> io::IoSlice<'_> {
-        io::IoSlice::new(self.inner)
+    /// The slice as a numeric range for [`crate::MemoryAccess::read_remote_vectored`].
+    /// `EFAULT` if it wraps around the address space.
+    pub fn remote_iovec(&self) -> Result<crate::RemoteIoVec, syscalls::Errno> {
+        crate::RemoteIoVec::from_addr(self.addr, self.len)
+    }
+
+    /// Splits the slice at the next page boundary if the slice spans two pages.
+    /// Returns `None` if the slice does not span two pages, including when it
+    /// starts in the last page of the address space, where no boundary
+    /// follows. Thus, both slices are guaranteed to be non-empty. Never
+    /// panics; a slice that wraps around the address space can still split,
+    /// and the half that wraps is refused by [`Self::remote_iovec`].
+    pub fn split_at_page_boundary(&self) -> Option<(Self, Self)> {
+        let offset = bytes_to_next_page(self.addr.as_raw())?;
+        (offset < self.len).then(|| self.split_at(offset))
     }
 }
 
-/// A slice of some writable memory. The memory can be in this process or in
-/// another process.
+/// A slice of some writable memory, by its start address and length. The
+/// memory can be in this process or in another process; this forms no Rust
+/// reference to it.
 pub struct AddrSliceMut<'a, T> {
-    inner: &'a mut [T],
+    addr: AddrMut<'a, T>,
+    len: usize,
 }
 
 impl<'a, T> AddrSliceMut<'a, T> {
-    /// Creates the slice from its raw parts.
-    ///
-    /// # Safety
-    ///
-    /// This method is unsafe for the same reasons that
-    /// [`std::slice::from_raw_parts`] is unsafe.
-    pub unsafe fn from_raw_parts(addr: AddrMut<'a, T>, len: usize) -> Self {
-        unsafe {
-            Self {
-                inner: ::core::slice::from_raw_parts_mut(addr.as_mut_ptr(), len),
-            }
-        }
+    /// Creates the slice from its start address and its length in elements.
+    /// Nothing is accessed: the slice is only a numeric range.
+    pub fn new(addr: AddrMut<'a, T>, len: usize) -> Self {
+        Self { addr, len }
     }
 
-    /// Divides one slice into two at an index.
+    /// The slice's start address.
+    pub fn addr(&self) -> AddrMut<'a, T> {
+        self.addr
+    }
+
+    /// Divides one slice into two at an index. Panics if `mid > len`, or if
+    /// the second half would start at address zero.
     pub fn split_at(&'a mut self, mid: usize) -> (Self, Self) {
-        let (a, b) = self.inner.split_at_mut(mid);
-        (Self { inner: a }, Self { inner: b })
+        assert!(mid <= self.len, "mid > len");
+        let rest = AddrMut::from_raw(element_address::<T>(self.addr.as_raw(), mid))
+            .expect("the second half of an address slice starts at a nonzero address");
+        (
+            Self {
+                addr: self.addr,
+                len: mid,
+            },
+            Self {
+                addr: rest,
+                len: self.len - mid,
+            },
+        )
     }
 
     /// Returns the number of elements in the slice.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.len
     }
 
     /// Returns true if the slice is empty.
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Splits the slice at the next page boundary if the slice spans two pages.
-    /// Returns `None` if the slice does not span two pages. Thus, both slices
-    /// are guaranteed to be non-empty.
-    pub fn split_at_page_boundary(&'a mut self) -> Option<(Self, Self)> {
-        let addr = self.inner.as_ptr() as usize;
-
-        // Get the offset to the next page. If this is larger than (or equal to)
-        // the length of the slice, then it's not possible to split the slice.
-        let offset = next_page(addr) - addr;
-
-        if offset < self.len() {
-            Some(self.split_at(offset))
-        } else {
-            None
-        }
+        self.len == 0
     }
 }
 
 impl<'a> AddrSliceMut<'a, u8> {
-    /// Returns an `IoSliceMut` representing this `AddrSliceMut`.
-    ///
-    /// # Safety
-    /// This function is unsafe because it gives access to raw pointers, which
-    /// may not be valid for the current address space.
-    pub unsafe fn as_ioslice_mut(&mut self) -> io::IoSliceMut<'_> {
-        io::IoSliceMut::new(self.inner)
+    /// The slice as a numeric range for [`crate::MemoryAccess::write_remote_vectored`].
+    /// `EFAULT` if it wraps around the address space.
+    pub fn remote_iovec(&self) -> Result<crate::RemoteIoVec, syscalls::Errno> {
+        crate::RemoteIoVec::new(self.addr, self.len)
+    }
+
+    /// Splits the slice at the next page boundary if the slice spans two pages,
+    /// as for [`AddrSlice::split_at_page_boundary`].
+    pub fn split_at_page_boundary(&'a mut self) -> Option<(Self, Self)> {
+        let offset = bytes_to_next_page(self.addr.as_raw())?;
+        (offset < self.len).then(|| self.split_at(offset))
     }
 }
 
-/// Finds the boundary for the next page. Note that this is different than simply
-/// aligning an address on a page boundary.
-fn next_page(addr: usize) -> usize {
+/// The address of element `index` of an array of `T` starting at `start`,
+/// wrapping on overflow; no pointer is formed.
+fn element_address<T>(start: usize, index: usize) -> usize {
+    start.wrapping_add(index.wrapping_mul(core::mem::size_of::<T>()))
+}
+
+/// The number of bytes from `addr` to the next page boundary above it: from 1
+/// to the page size, which is the result when `addr` is itself on a boundary.
+/// `None` in the last page of the address space, where no boundary follows.
+fn bytes_to_next_page(addr: usize) -> Option<usize> {
     const PAGE_SIZE: usize = 0x1000;
-    (addr + PAGE_SIZE) & (!PAGE_SIZE + 1)
+    let next_page = (addr | (PAGE_SIZE - 1)).checked_add(1)?;
+    Some(next_page - addr)
 }
 
 #[cfg(test)]
@@ -491,11 +500,96 @@ mod test {
     use super::*;
 
     #[test]
-    fn test_next_page() {
-        assert_eq!(next_page(0x1000), 0x2000);
-        assert_eq!(next_page(0x1), 0x1000);
-        assert_eq!(next_page(0x0), 0x1000);
-        assert_eq!(next_page(0x1234), 0x2000);
+    fn test_bytes_to_next_page() {
+        // An address on a boundary is a whole page from the next one.
+        assert_eq!(bytes_to_next_page(0x1000), Some(0x1000));
+        assert_eq!(bytes_to_next_page(0x0), Some(0x1000));
+        assert_eq!(bytes_to_next_page(0x1), Some(0xfff));
+        assert_eq!(bytes_to_next_page(0x1234), Some(0xdcc));
+        // The last byte below the last page is one byte from its boundary.
+        assert_eq!(bytes_to_next_page(usize::MAX - 0x1000), Some(1));
+        // No boundary follows any address in the last page.
+        assert_eq!(bytes_to_next_page(usize::MAX - 0xfff), None);
+        assert_eq!(bytes_to_next_page(usize::MAX - 3), None);
+        assert_eq!(bytes_to_next_page(usize::MAX), None);
+    }
+
+    fn byte_range(slice: &AddrSlice<u8>) -> (usize, usize) {
+        (slice.addr().as_raw(), slice.len())
+    }
+
+    fn byte_range_mut(slice: &AddrSliceMut<u8>) -> (usize, usize) {
+        (slice.addr().as_raw(), slice.len())
+    }
+
+    #[test]
+    fn page_splitting_near_the_top_of_the_address_space_never_panics() {
+        let last_page = usize::MAX - 0xfff;
+        // (start, length, the expected split as two (start, length) ranges).
+        let cases = [
+            // Wholly inside the last page: no boundary follows, no split.
+            (usize::MAX - 31, 16, None),
+            // Empty slices never split, even at the top.
+            (usize::MAX, 0, None),
+            (last_page, 0, None),
+            // Wraps around inside the last page: no split; the wrap is
+            // refused by `remote_iovec` below.
+            (usize::MAX - 3, 16, None),
+            // Crosses into the last page: splits at its first byte.
+            (
+                last_page - 8,
+                16,
+                Some(((last_page - 8, 8), (last_page, 8))),
+            ),
+            // Crosses into the last page and wraps around: splits, and only
+            // the second half wraps.
+            (
+                last_page - 4,
+                0x2000,
+                Some(((last_page - 4, 4), (last_page, 0x1ffc))),
+            ),
+        ];
+        for (start, len, expected) in cases {
+            let slice = AddrSlice::new(Addr::<u8>::from_raw(start).unwrap(), len);
+            let split = slice.split_at_page_boundary();
+            assert_eq!(
+                split.map(|(a, b)| (byte_range(&a), byte_range(&b))),
+                expected,
+                "AddrSlice at {start:#x}, length {len}"
+            );
+
+            let mut slice = AddrSliceMut::new(AddrMut::<u8>::from_raw(start).unwrap(), len);
+            let split = slice.split_at_page_boundary();
+            assert_eq!(
+                split.map(|(a, b)| (byte_range_mut(&a), byte_range_mut(&b))),
+                expected,
+                "AddrSliceMut at {start:#x}, length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_wrapping_part_of_a_range_is_refused() {
+        let wraps = AddrSlice::new(Addr::<u8>::from_raw(usize::MAX - 3).unwrap(), 16);
+        assert_eq!(wraps.remote_iovec(), Err(syscalls::Errno::EFAULT));
+        let wraps = AddrSliceMut::new(AddrMut::<u8>::from_raw(usize::MAX - 3).unwrap(), 16);
+        assert_eq!(wraps.remote_iovec(), Err(syscalls::Errno::EFAULT));
+
+        let last_page = usize::MAX - 0xfff;
+        let slice = AddrSlice::new(Addr::<u8>::from_raw(last_page - 4).unwrap(), 0x2000);
+        let (first, second) = slice.split_at_page_boundary().unwrap();
+        assert_eq!(
+            first.remote_iovec(),
+            crate::RemoteIoVec::from_raw(last_page - 4, 4)
+        );
+        assert_eq!(second.remote_iovec(), Err(syscalls::Errno::EFAULT));
+
+        // A range in the last page that does not wrap is a valid number.
+        let top = AddrSlice::new(Addr::<u8>::from_raw(usize::MAX - 31).unwrap(), 16);
+        assert_eq!(
+            top.remote_iovec(),
+            crate::RemoteIoVec::from_raw(usize::MAX - 31, 16)
+        );
     }
 
     #[test]

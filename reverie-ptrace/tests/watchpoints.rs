@@ -114,6 +114,67 @@ fn a_real_single_step_that_fires_a_watch_is_not_claimed_as_a_hit() {
     assert!(unclaimed >= 1, "{unclaimed}");
 }
 
+static STEP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STEP_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static STEP_RIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn on_step_trap(_sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    use std::sync::atomic::Ordering::SeqCst;
+    STEP_COUNT.fetch_add(1, SeqCst);
+    // SAFETY: kernel siginfo and ucontext; clear TF before return.
+    unsafe {
+        STEP_CODE.store((*info).si_code, SeqCst);
+        let uctx = ctx as *mut libc::ucontext_t;
+        STEP_RIP.store(
+            (*uctx).uc_mcontext.gregs[libc::REG_RIP as usize] as u64,
+            SeqCst,
+        );
+        (*uctx).uc_mcontext.gregs[libc::REG_EFL as usize] &= !0x100;
+    }
+}
+
+/// A pending Tool step whose store fires a watch gives one hit and
+/// the step report at the next instruction, before another runs.
+#[test]
+fn a_pending_tool_step_that_fires_a_watch_still_reports() {
+    let _turn = turn();
+    let watched = run(
+        Config {
+            sets: vec![vec![watch(0, WatchKind::Write)]],
+            ..Config::default()
+        },
+        || {
+            use std::sync::atomic::Ordering::SeqCst;
+            // SAFETY: installs the handler above.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_step_trap as *const () as usize;
+                action.sa_flags = libc::SA_SIGINFO;
+                if libc::sigaction(libc::SIGTRAP, &action, std::ptr::null_mut()) != 0 {
+                    std::process::exit(60);
+                }
+            }
+            arm(0);
+            step_store(0, 7);
+            if load(0) != 7 {
+                std::process::exit(61);
+            }
+            if STEP_COUNT.load(SeqCst) != 1 {
+                std::process::exit(62);
+            }
+            if STEP_CODE.load(SeqCst) != libc::TRAP_TRACE {
+                std::process::exit(63);
+            }
+            if STEP_RIP.load(SeqCst) != after_step_store() {
+                std::process::exit(64);
+            }
+        },
+    );
+    let hits = watched.hits();
+    assert_eq!(hits.len(), 1, "{hits:#?}");
+    assert_eq!(hits[0].ip, after_step_store());
+}
+
 /// A failed write, here the kernel refusing a kernel address for the second
 /// watch (`hw_breakpoint_parse`), disarms every slot, the first watch's
 /// too, and says so; the thread then arms as usual.

@@ -189,7 +189,7 @@ fn install_counted_program(backend: &mut crate::KvmBackend, code: &[u8]) -> u64 
 }
 
 fn reaches_getpid(vcpu: &mut CountedVcpu) {
-    let memory = vcpu.memory.clone();
+    let memory = vcpu.owner.memory().clone();
     match vcpu.run().unwrap() {
         Some(VcpuExit::Hypercall(exit)) => {
             assert_eq!(exit.nr, crate::vm::VMCALL_SYSCALL_TRANSPORT);

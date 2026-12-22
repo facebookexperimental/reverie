@@ -35,7 +35,8 @@ use liteinst::contracts::{
 };
 use liteinst::planner::HookSemantics;
 use liteinst::quiescent::{
-    AllocationPolicy, InstallRequest, PlannedInstall, SearchPolicy, TacticPolicy, plan_install,
+    AllocationPolicy, InstallRequest, PlannedInstall, SearchPolicy, TacticPolicy,
+    plan_install_remote,
 };
 use liteinst::trampoline::{
     HookCallback, HookContext, SavedExtendedStateDescriptor, SavedExtendedStateFormat,
@@ -64,6 +65,11 @@ pub struct CpuidPlanRequest<'a> {
     pub entries: &'a LegalEntrySet,
     /// Bounded candidate placement; child availability is checked at publication.
     pub allocation: &'a AllocationPolicy,
+    /// Target ranges the caller certifies as occupied, including the source
+    /// image and every prior planned or installed allocation. This adapter
+    /// adds the callback's own allocation. The publisher's own maps never
+    /// stand in for the child's.
+    pub occupied: &'a [AddressRange],
 }
 
 /// Pure core plan and exact emitted image; constructing it changes no mappings.
@@ -105,38 +111,48 @@ impl PreparedCpuid {
             return Err(Refusal::NotInstructionHead);
         }
         let block = AddressRange::new(request.address, 2)?;
-        let prepared = plan_install(&InstallRequest {
-            identity: request.identity,
-            code: request.code,
-            base_address: request.address,
-            function: source,
-            block,
-            logical_pc: request.address,
-            entries: request.entries,
-            hook: callback_marker as HookCallback,
-            semantics: HookSemantics::ReplaceFirst,
-            allocation: request.allocation,
-            search: SearchPolicy {
-                tactics: TacticPolicy::GeneralizedPunOnly,
-                max_upstream_bytes: 0,
-                max_displaced_bytes: 2,
-                max_sites: 1,
+        // The callback will occupy its padded allocation in the child
+        // whether or not it has been published yet, so candidates must
+        // avoid it now rather than fail when publication maps it first.
+        let callback = padded_image(marker_address(), &callback_bytes(), None)
+            .map_err(|_| Refusal::InvalidPlan)?;
+        let mut occupied = request.occupied.to_vec();
+        occupied.push(core_range(callback.range).map_err(|_| Refusal::InvalidPlan)?);
+        let prepared = plan_install_remote(
+            &InstallRequest {
+                identity: request.identity,
+                code: request.code,
+                base_address: request.address,
+                function: source,
+                block,
+                logical_pc: request.address,
+                entries: request.entries,
+                hook: callback_marker as HookCallback,
+                semantics: HookSemantics::ReplaceFirst,
+                allocation: request.allocation,
+                search: SearchPolicy {
+                    tactics: TacticPolicy::GeneralizedPunOnly,
+                    max_upstream_bytes: 0,
+                    max_displaced_bytes: 2,
+                    max_sites: 1,
+                },
             },
-        })?;
+            &occupied,
+        )?;
         let parts = prepared.plan().parts();
-        if !matches!(&parts.kind, PlanKind::GeneralizedPun(pun) if pun.instruction_len == 2)
-            || parts.logical_pc != request.address
-            || parts.physical_pc != request.address
-            || parts.requirements.sigill_router
-            || parts
+        check_prepared_plan(PlanFacts {
+            pun_ok: matches!(&parts.kind, PlanKind::GeneralizedPun(pun) if pun.instruction_len == 2),
+            logical_pc: parts.logical_pc,
+            physical_pc: parts.physical_pc,
+            address: request.address,
+            sigill_router: parts.requirements.sigill_router,
+            obligations_preserved: parts
                 .obligations
                 .iter()
-                .any(|entry| !matches!(entry, EntryObligation::Preserved(_)))
-            || parts.allocations.len() != 1
-            || parts.generated.len() != 1
-        {
-            return Err(Refusal::InvalidPlan);
-        }
+                .all(|entry| matches!(entry, EntryObligation::Preserved(_))),
+            allocations: parts.allocations.len(),
+            generated: parts.generated.len(),
+        })?;
         Ok(Self { prepared })
     }
 
@@ -614,6 +630,19 @@ fn check_disjoint(left: &PatchPlan, right: &PatchPlan) -> Result<(), LaunchError
     if left.parts().logical_pc == right.parts().logical_pc {
         return invalid("CPUID source site is already owned");
     }
+    // Planning against known occupancy should keep these apart. Plans a
+    // caller prepared independently can still collide, and the bundle
+    // refuses them here by name, before any lease or mapping; the
+    // no-replace mapping check at publication remains behind this.
+    if left.parts().allocations.iter().any(|allocation| {
+        right
+            .parts()
+            .allocations
+            .iter()
+            .any(|other| allocation.range.overlaps(other.range))
+    }) {
+        return invalid("CPUID plans have overlapping allocations");
+    }
     for (writer, reader) in [(left, right), (right, left)] {
         let store = pun_store(writer)?;
         let write = AddressRange::new(store.address, store.bytes.len())
@@ -886,4 +915,142 @@ fn remaining(deadline: Instant) -> Result<Duration, LaunchError> {
 
 fn invalid<T>(message: &'static str) -> Result<T, LaunchError> {
     Err(LaunchError::Invalid(message))
+}
+
+/// Publication maps generated[0] into allocations[0], so the constructor
+/// refuses every plan that doesn't hold exactly one of each.
+fn has_exactly_one_allocation(allocations: usize, generated: usize) -> bool {
+    allocations == 1 && generated == 1
+}
+
+struct PlanFacts {
+    pun_ok: bool,
+    logical_pc: u64,
+    physical_pc: u64,
+    address: u64,
+    sigill_router: bool,
+    obligations_preserved: bool,
+    allocations: usize,
+    generated: usize,
+}
+
+/// The constructor's plan check. Prepare plans internally, so no caller can
+/// hand it a multi-allocation plan; this is the seam that refuses one.
+fn check_prepared_plan(facts: PlanFacts) -> Result<(), Refusal> {
+    if !facts.pun_ok
+        || facts.logical_pc != facts.address
+        || facts.physical_pc != facts.address
+        || facts.sigill_router
+        || !facts.obligations_preserved
+        || !has_exactly_one_allocation(facts.allocations, facts.generated)
+    {
+        return Err(Refusal::InvalidPlan);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod allocation_bound_tests {
+    use super::*;
+    use liteinst::contracts::{EntryProvenance, LegalEntry, SourceIdentity};
+
+    fn facts(allocations: usize, generated: usize) -> PlanFacts {
+        PlanFacts {
+            pun_ok: true,
+            logical_pc: 0x401000,
+            physical_pc: 0x401000,
+            address: 0x401000,
+            sigill_router: false,
+            obligations_preserved: true,
+            allocations,
+            generated,
+        }
+    }
+
+    #[test]
+    fn constructor_check_refuses_a_two_allocation_plan_by_name() {
+        assert_eq!(check_prepared_plan(facts(2, 1)), Err(Refusal::InvalidPlan));
+        assert_eq!(check_prepared_plan(facts(1, 2)), Err(Refusal::InvalidPlan));
+        assert_eq!(check_prepared_plan(facts(1, 1)), Ok(()));
+    }
+
+    #[test]
+    fn only_one_allocation_and_one_generated_image_pass() {
+        assert!(has_exactly_one_allocation(1, 1));
+        for (allocations, generated) in [(0, 1), (2, 1), (1, 0), (1, 2), (2, 2), (0, 0)] {
+            assert!(
+                !has_exactly_one_allocation(allocations, generated),
+                "{allocations} allocations, {generated} generated"
+            );
+        }
+    }
+
+    fn prepare_at(pc: u64, code: &[u8]) -> PreparedCpuid {
+        let identity = CodeIdentity {
+            source: SourceIdentity([4; 32]),
+            mapping: 4,
+            generation: 1,
+        };
+        let entries = LegalEntrySet {
+            identity,
+            scope: AddressRange::new(pc, code.len()).unwrap(),
+            provenance: EntryProvenance::Declared("callback occupancy regression".into()),
+            completeness: EntryCompleteness::AllInstructionHeads,
+            entries: [pc, pc + 2]
+                .into_iter()
+                .map(|address| LegalEntry {
+                    address,
+                    requires_endbr: false,
+                })
+                .collect(),
+            resumes: ResumeObligation::Enumerated(vec![pc, pc + 2]),
+        };
+        let allocation = AllocationPolicy::near(pc).unwrap();
+        let occupied = [AddressRange::new(pc, code.len()).unwrap()];
+        PreparedCpuid::prepare(CpuidPlanRequest {
+            identity,
+            address: pc,
+            code,
+            entries: &entries,
+            allocation: &allocation,
+            occupied: &occupied,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_does_not_allocate_over_the_callback_image() {
+        // Aim the pun window across the end of the callback's padded
+        // allocation. The callback isn't in the caller's occupancy here,
+        // because this adapter is the layer that knows its exact extent.
+        let callback = padded_image(marker_address(), &callback_bytes(), None).unwrap();
+        let held = core_range(callback.range.clone()).unwrap();
+        let pc = held.end() - 0x80 - 5 - 0x1_bf00;
+        let prepared = prepare_at(pc, &[0x0f, 0xa2, 0xbf, 1, 0, 0, 0]);
+        let chosen = prepared.plan().parts().allocations[0].range;
+        assert!(
+            !chosen.overlaps(held),
+            "allocation {chosen:?} lies over callback {held:?}"
+        );
+        assert_eq!(chosen.start(), held.end());
+    }
+
+    #[test]
+    fn bundle_check_refuses_independently_prepared_overlapping_allocations() {
+        // The gate plans against prior allocations, but a caller can still
+        // hand publish_bundle two plans it prepared on their own. The
+        // bundle check names that collision before any lease or mapping.
+        let code = [0x0f, 0xa2, 0x0d, 0, 0, 0, 0];
+        let first = prepare_at(0x40300, &code);
+        let second = prepare_at(0x40400, &code);
+        assert_eq!(
+            first.plan().parts().allocations[0].range,
+            second.plan().parts().allocations[0].range
+        );
+        let error = check_disjoint(first.plan(), second.plan()).unwrap_err();
+        assert!(
+            error.to_string().contains("overlapping allocations"),
+            "{error}"
+        );
+    }
 }

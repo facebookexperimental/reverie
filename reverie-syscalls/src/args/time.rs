@@ -10,9 +10,13 @@
 
 use serde::Deserialize;
 use serde::Serialize;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 
 /// A serializable version of `libc::timespec`.
 #[derive(Serialize, Deserialize, Copy, Clone, Eq, PartialEq, Debug, Hash)]
+#[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 pub struct Timespec {
     /// Seconds; `i64` because libc deprecates `time_t` on musl (time64).
@@ -48,17 +52,6 @@ impl From<crate::linux_abi::StatxTimestamp> for Timespec {
     }
 }
 
-impl From<Timespec> for crate::linux_abi::StatxTimestamp {
-    fn from(tp: Timespec) -> Self {
-        let ts = core::mem::MaybeUninit::zeroed();
-        // SAFETY: All zeroes is a valid representation of statx_timestamp.
-        let mut ts: crate::linux_abi::StatxTimestamp = unsafe { ts.assume_init() };
-        ts.tv_sec = tp.tv_sec as _;
-        ts.tv_nsec = tp.tv_nsec as _;
-        ts
-    }
-}
-
 impl From<libc::timeval> for Timespec {
     fn from(tv: libc::timeval) -> Self {
         Timespec {
@@ -90,6 +83,7 @@ impl std::fmt::Display for Timespec {
 /// A serializable version of `libc::timeval`.
 #[derive(Serialize, Deserialize)]
 #[derive(Default, Copy, Clone, Eq, PartialEq, Debug, Hash)]
+#[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 #[allow(missing_docs)]
 pub struct Timeval {

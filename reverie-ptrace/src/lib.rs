@@ -88,6 +88,7 @@ mod watch;
 pub use backend::PtraceBackend;
 pub use failure::BrokenSignalApproval;
 pub use failure::CapturedPrefix;
+pub use failure::ChildSigtrapInPidNamespace;
 pub use failure::LegacyCleanupDiagnostics;
 pub use failure::LegacyFailureProjection;
 pub use failure::PendingSigtrapAtStep;

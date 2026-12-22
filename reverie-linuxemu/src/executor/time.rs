@@ -122,15 +122,11 @@ pub(super) fn clock_gettime<M: GuestMemoryAccess<Error = crate::Error>>(
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+    let time = match nix::time::clock_gettime(nix::time::ClockId::from_raw(clock_id)) {
+        Ok(time) => time,
+        Err(error) => return io_error(error.into()),
     };
-    // SAFETY: the pointer names a live host timespec.
-    if unsafe { libc::clock_gettime(clock_id, &mut time) } != 0 {
-        return io_error(std::io::Error::last_os_error());
-    }
-    write_struct(memory, args[1], &time)
+    write_struct(memory, args[1], time.as_ref())
 }
 
 /// A CPU-time clock id's fields (include/linux/posix-timers_types.h in

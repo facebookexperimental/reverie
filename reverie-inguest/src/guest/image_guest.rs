@@ -556,6 +556,15 @@ mod tests {
 
     #[test]
     fn attached_image_hook_precedes_registration_callbacks_and_is_single_use() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                attached_image_hook_precedes_registration_callbacks_and_is_single_use
+            ),
+            attached_image_hook_precedes_registration_callbacks_and_is_single_use_isolated,
+        );
+    }
+
+    fn attached_image_hook_precedes_registration_callbacks_and_is_single_use_isolated() {
         isolated(
             || {
                 let (_native, owner) = lifecycle_test_owner();
@@ -589,6 +598,13 @@ mod tests {
 
     #[test]
     fn attached_hook_error_or_missing_permit_cannot_register_or_publish() {
+        crate::run_isolated(
+            crate::isolated_name!(attached_hook_error_or_missing_permit_cannot_register_or_publish),
+            attached_hook_error_or_missing_permit_cannot_register_or_publish_isolated,
+        );
+    }
+
+    fn attached_hook_error_or_missing_permit_cannot_register_or_publish_isolated() {
         for installed in [false, true] {
             isolated(
                 move || {
@@ -621,6 +637,13 @@ mod tests {
 
     #[test]
     fn eager_callbacks_write_memory_before_dispatch_and_do_not_repeat() {
+        crate::run_isolated(
+            crate::isolated_name!(eager_callbacks_write_memory_before_dispatch_and_do_not_repeat),
+            eager_callbacks_write_memory_before_dispatch_and_do_not_repeat_isolated,
+        );
+    }
+
+    fn eager_callbacks_write_memory_before_dispatch_and_do_not_repeat_isolated() {
         isolated(
             || {
                 let (_native, owner) = lifecycle_test_owner();
@@ -670,6 +693,13 @@ mod tests {
 
     #[test]
     fn ignored_initial_lifecycle_errors_cannot_publish_thread_state() {
+        crate::run_isolated(
+            crate::isolated_name!(ignored_initial_lifecycle_errors_cannot_publish_thread_state),
+            ignored_initial_lifecycle_errors_cannot_publish_thread_state_isolated,
+        );
+    }
+
+    fn ignored_initial_lifecycle_errors_cannot_publish_thread_state_isolated() {
         for mode in [1, 2, 3, 4, 5, 9] {
             isolated(
                 move || {
@@ -711,6 +741,15 @@ mod tests {
 
     #[test]
     fn initial_lifecycle_nonresult_requests_terminate_without_fabricated_values() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_lifecycle_nonresult_requests_terminate_without_fabricated_values
+            ),
+            initial_lifecycle_nonresult_requests_terminate_without_fabricated_values_isolated,
+        );
+    }
+
+    fn initial_lifecycle_nonresult_requests_terminate_without_fabricated_values_isolated() {
         for mode in [6, 7, 8, 12, 13] {
             isolated(
                 move || {
@@ -728,6 +767,13 @@ mod tests {
 
     #[test]
     fn failed_initial_hooks_never_publish_partial_thread_state() {
+        crate::run_isolated(
+            crate::isolated_name!(failed_initial_hooks_never_publish_partial_thread_state),
+            failed_initial_hooks_never_publish_partial_thread_state_isolated,
+        );
+    }
+
+    fn failed_initial_hooks_never_publish_partial_thread_state_isolated() {
         for mode in [10, 11] {
             isolated(
                 move || {
@@ -759,6 +805,15 @@ mod tests {
 
     #[test]
     fn initial_lifecycle_refuses_duplicate_existing_state_and_other_host() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                initial_lifecycle_refuses_duplicate_existing_state_and_other_host
+            ),
+            initial_lifecycle_refuses_duplicate_existing_state_and_other_host_isolated,
+        );
+    }
+
+    fn initial_lifecycle_refuses_duplicate_existing_state_and_other_host_isolated() {
         isolated(
             || {
                 let (_native, owner) = lifecycle_test_owner();

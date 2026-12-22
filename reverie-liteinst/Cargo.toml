@@ -154,6 +154,10 @@ path = "src/bin/spoof_guest.rs"
 name = "rpc_tool"
 path = "tests/rpc_tool.rs"
 
+[[bin]]
+name = "reverie-liteinst-trap-serve-guest"
+path = "src/bin/aarch64_trap_serve_guest.rs"
+
 [[test]]
 name = "lifecycle"
 path = "tests/lifecycle.rs"

@@ -4462,8 +4462,13 @@ fn run_explicit_wait_role_outer(name: &str, marker: &str, cell_prefix: &str) -> 
     );
     let stdout = String::from_utf8_lossy(&result.output.stdout);
     assert_eq!(stdout.lines().filter(|line| *line == marker).count(), 1);
+    // At one test thread (a one-CPU quota, affinity or RUST_TEST_THREADS=1)
+    // libtest prints "test <path> ... " before the inner test runs, so the
+    // first cell shares that line. Strip exactly that prefix, nothing else.
+    let started = format!("test notifier::test::{name} ... ");
     let cells: Vec<_> = stdout
         .lines()
+        .map(|line| line.strip_prefix(started.as_str()).unwrap_or(line))
         .filter(|line| line.starts_with(cell_prefix))
         .collect();
     assert_eq!(
@@ -4527,4 +4532,1091 @@ where
         );
         proof()
     })
+}
+
+/// Runs the exit-refusal wake test `name` alone in a bounded child process and
+/// asserts that it passed and printed `marker`, as
+/// run_legacy_test_outer_with_outcome does, but under the backstop bound
+/// EXACT_TEST_SUBPROCESS_TIMEOUT instead of that runner's 5 s: these tests'
+/// bounded set-up waits, STOP bounds and clean-up reaps can exceed 5 s. Every
+/// test this diff adds runs through it, so that one matching procedure scores
+/// all of their cells. In that child process, returns false.
+#[cfg(not(sanitized))]
+fn run_exit_refusal_wake_outer(name: &str, marker: &str) -> bool {
+    const INNER: &str = "SAFEPTRACE_LEGACY_THREAD_INNER";
+    if env::var(INNER).as_deref() == Ok(name) {
+        return false;
+    }
+    let result = run_exact_test_bounded(
+        &format!("notifier::test::{name}"),
+        &[(INNER, name)],
+        false,
+        EXACT_TEST_SUBPROCESS_TIMEOUT,
+    )
+    .expect("start bounded exit-refusal wake test");
+    assert!(
+        !result.timed_out,
+        "exit-refusal wake test timed out: {result:?}"
+    );
+    assert!(
+        result.output.status.success(),
+        "exit-refusal wake test failed: {result:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.output.stdout)
+            .lines()
+            .any(|line| line == marker),
+        "exit-refusal wake test omitted actual outcome marker {marker}: {result:?}"
+    );
+    emit_completion_marker(marker);
+    true
+}
+
+/// A control exit waiter on `event`, to register right after the waiter under
+/// test. ExitWaiters wakes in registration order, so once the control is
+/// woken, a registered waiter under test has been woken by the same pass: a
+/// test waits for the control (bounded, a STOP; `await_control_wake`), then
+/// reads the waiter under test with no clock.
+#[cfg(not(sanitized))]
+fn control_exit_waiter(event: &Event) -> (Arc<ExitWaiter>, Arc<WakeCounter>) {
+    let waiter = Arc::new(ExitWaiter::default());
+    let counter = Arc::new(WakeCounter::default());
+    event
+        .exit_waiters
+        .register(&waiter, &Waker::from(Arc::clone(&counter)));
+    (waiter, counter)
+}
+
+/// Waits for the control waiter's wake. Only a run in which the exit stop's
+/// wake never comes ends here, at a STOP; no kill rests on this bound.
+#[cfg(not(sanitized))]
+fn await_control_wake(control: &WakeCounter) {
+    const CONTROL_STOP: Duration = Duration::from_secs(20);
+    let deadline = Instant::now() + CONTROL_STOP;
+    while control.0.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        control.0.load(Ordering::SeqCst) > 0,
+        "STOP (incomplete): the exit stop's wake never reached the control waiter"
+    );
+}
+
+/// Whether `lock` could be taken here within 100 tries, yielding in between.
+/// A lock this thread already holds is never free, so a wake run under it is
+/// always seen. Another thread that holds the lock through all 100 tries also
+/// reads as taken; that can only fail a PASS cell visibly, never make a kill.
+/// No clock is involved, but this is not an ownership test.
+#[cfg(not(sanitized))]
+fn lock_is_free<T>(lock: &parking_lot::Mutex<T>) -> bool {
+    (0..100).any(|_| {
+        let free = lock.try_lock().is_some();
+        if !free {
+            thread::yield_now();
+        }
+        free
+    })
+}
+
+/// Counts wakes, and how many ran while the registry lock was held, by the
+/// probe `lock_is_free`: a wake callback that would take the registry lock
+/// again, on the thread that holds it, finds it taken.
+#[cfg(not(sanitized))]
+#[derive(Default)]
+struct LockProbe {
+    wakes: AtomicUsize,
+    under_registry: AtomicUsize,
+}
+
+#[cfg(not(sanitized))]
+impl Wake for LockProbe {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !lock_is_free(&NOTIFIER.pids) {
+            self.under_registry.fetch_add(1, Ordering::SeqCst);
+        }
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A waker whose first wake after `armed` forks. The copy returns through that
+/// wake into the poll that ran it, and reports one byte (`report_and_exit`).
+/// The original closes its own write end, then waits for the report and reaps
+/// the copy. The verdict is the byte, never a clock: a copy that dies without
+/// a report reads as end of file, and one that reports nothing within
+/// REPORT_STOP is killed; both leave no byte, which the test reads as a STOP.
+#[cfg(not(sanitized))]
+struct ForkingWake {
+    origin: libc::pid_t,
+    armed: AtomicBool,
+    fired: AtomicBool,
+    report: std::sync::atomic::AtomicU8,
+    read: OwnedFd,
+    write: std::sync::Mutex<Option<OwnedFd>>,
+}
+
+#[cfg(not(sanitized))]
+impl ForkingWake {
+    fn new() -> Arc<Self> {
+        let mut pipe = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        Arc::new(Self {
+            origin: unsafe { libc::getpid() },
+            armed: AtomicBool::new(false),
+            fired: AtomicBool::new(false),
+            report: std::sync::atomic::AtomicU8::new(0),
+            read: unsafe { OwnedFd::from_raw_fd(pipe[0]) },
+            write: std::sync::Mutex::new(Some(unsafe { OwnedFd::from_raw_fd(pipe[1]) })),
+        })
+    }
+
+    fn is_copy(&self) -> bool {
+        (unsafe { libc::getpid() }) != self.origin
+    }
+
+    fn report_and_exit(&self, byte: u8) -> ! {
+        let write = self.write.lock().unwrap();
+        let fd = write.as_ref().unwrap().as_raw_fd();
+        unsafe {
+            libc::write(fd, (&byte as *const u8).cast(), 1);
+            libc::_exit(0)
+        }
+    }
+}
+
+#[cfg(not(sanitized))]
+impl Wake for ForkingWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.armed.load(Ordering::Acquire) || self.fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let child = unsafe { crate::test_fork::libc_fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            return;
+        }
+        // Only ends a copy that never reports, as a STOP.
+        const REPORT_STOP: libc::c_int = 20_000;
+        drop(self.write.lock().unwrap().take());
+        let mut ready = libc::pollfd {
+            fd: self.read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let polled = loop {
+            let polled = unsafe { libc::poll(&mut ready, 1, REPORT_STOP) };
+            if polled >= 0 || Errno::last() != Errno::EINTR {
+                break polled;
+            }
+        };
+        let mut byte = 0_u8;
+        let read = if polled > 0 {
+            loop {
+                let read =
+                    unsafe { libc::read(self.read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
+                if read >= 0 || Errno::last() != Errno::EINTR {
+                    break read;
+                }
+            }
+        } else {
+            unsafe { libc::kill(child, libc::SIGKILL) };
+            0
+        };
+        self.report
+            .store(if read == 1 { byte } else { 0 }, Ordering::SeqCst);
+        let mut status = 0;
+        while unsafe { libc::waitpid(child, &mut status, 0) } == -1 && Errno::last() == Errno::EINTR
+        {
+        }
+    }
+}
+
+/// One leg of the exit-refusal wake check. A refused exit-claim poll keeps its
+/// epoch for a retry, so it must still be woken when that epoch's exit stop
+/// arrives: on a native thread pidfd by the exit stop's publication, and on a
+/// forced Procfs generation by the legacy worker's observation hint. The
+/// refusal is a foreign thread's poll (check_host: EPERM), made before the
+/// release, with no owner poll until the wake has been seen. A control waiter
+/// registered after it marks the exit stop's wake (`control_exit_waiter`), so
+/// the refused poll's wake is read with no clock.
+#[cfg(not(sanitized))]
+async fn exit_refusal_wake_leg(forced: bool) {
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (root, tid, release, mut root_cleanup) = legacy_owner_guest();
+    let _force = forced.then(|| LegacyThreadGroup::new(root));
+    let running = Running::seize_on_ptracer_thread(tid.into(), legacy_thread_options()).unwrap();
+    let terminal = running.terminal_cleanup();
+    let native = terminal.has_thread_pidfd().unwrap();
+    if forced {
+        assert!(!native);
+    } else {
+        // The native leg counts only where the thread pidfd exists: its
+        // marker cannot print on the Procfs path.
+        assert!(
+            native,
+            "STOP (incomplete): the native leg found no thread pidfd on this host"
+        );
+    }
+    running.interrupt().unwrap();
+    let mut driver = running.wait_owned_on_ptracer_thread().into_driver();
+    let (stopped, event) = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| driver.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .assume_stopped();
+    assert_eq!(event, crate::Event::Stop);
+    let mut exit = stopped.exit_event_on_ptracer_thread().into_driver();
+    let running = stopped.resume(None).unwrap();
+    let woken = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+    let foreign = woken.clone();
+    exit = thread::spawn(move || {
+        let waker = std::task::Waker::from(foreign);
+        assert!(matches!(
+            exit.poll_on_ptracer_thread(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(Error::Errno(Errno::EPERM)))
+        ));
+        exit
+    })
+    .join()
+    .unwrap();
+    // No wake before the release, so the wake counted below follows the exit
+    // stop.
+    assert_eq!(
+        woken.0.load(Ordering::SeqCst),
+        0,
+        "a refused exit-claim poll was woken before the release"
+    );
+    let (_control, control) = control_exit_waiter(exit.inner.event.event());
+    assert_eq!(
+        unsafe { libc::write(release.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+        1
+    );
+    await_control_wake(&control);
+    assert!(
+        woken.0.load(Ordering::SeqCst) > 0,
+        "a refused exit-claim poll was not woken by the exit stop (forced={forced})"
+    );
+    let stopped = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| exit.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stopped.getevent().unwrap(), 23 << 8);
+    drop(running);
+    let mut final_wait = stopped
+        .resume(None)
+        .unwrap()
+        .wait_owned_on_ptracer_thread()
+        .into_driver();
+    assert!(matches!(
+        tokio::time::timeout(
+            TRACEE_WAIT_TIMEOUT,
+            futures::future::poll_fn(|cx| final_wait.poll_on_ptracer_thread(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        Wait::Exited(pid, crate::ExitStatus::Exited(23)) if pid == tid.into()
+    ));
+    assert!(terminal.wait(TRACEE_WAIT_TIMEOUT));
+    legacy_owner_reap_root(root, &mut root_cleanup);
+    assert!(!std::path::Path::new(&format!("/proc/{tid}")).exists());
+    println!(
+        "EXPLICIT_PTRACER_EXIT_REFUSAL_WAKE native={native} forced={forced} woken=true actual_exit=23 root_reaped=true"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[cfg(not(sanitized))]
+async fn explicit_ptracer_exit_refusal_is_woken_by_the_exit_stop_native() {
+    const MARKER: &str = "ACTUAL_EXPLICIT_PTRACER_EXIT_REFUSAL_WAKE_NATIVE_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "explicit_ptracer_exit_refusal_is_woken_by_the_exit_stop_native",
+        MARKER,
+    ) {
+        return;
+    }
+    exit_refusal_wake_leg(false).await;
+    emit_completion_marker(MARKER);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[cfg(not(sanitized))]
+async fn explicit_ptracer_exit_refusal_is_woken_by_the_exit_stop_forced_procfs() {
+    const MARKER: &str = "ACTUAL_EXPLICIT_PTRACER_EXIT_REFUSAL_WAKE_PROCFS_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "explicit_ptracer_exit_refusal_is_woken_by_the_exit_stop_forced_procfs",
+        MARKER,
+    ) {
+        return;
+    }
+    exit_refusal_wake_leg(true).await;
+    emit_completion_marker(MARKER);
+}
+
+/// Counts wakes, and how many of them ran before `generation` was redirected:
+/// a waiter woken before the redirect would poll again, and register again,
+/// on the generation it is about to leave.
+#[cfg(not(sanitized))]
+struct RedirectWitness {
+    generation: Weak<EventGeneration>,
+    wakes: AtomicUsize,
+    early: AtomicUsize,
+}
+
+#[cfg(not(sanitized))]
+impl RedirectWitness {
+    fn new(handle: &EventHandle) -> Arc<Self> {
+        Arc::new(Self {
+            generation: Arc::downgrade(&handle.0),
+            wakes: AtomicUsize::new(0),
+            early: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[cfg(not(sanitized))]
+impl Wake for RedirectWitness {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let redirected = self
+            .generation
+            .upgrade()
+            .is_some_and(|generation| generation.authoritative.get().is_some());
+        if !redirected {
+            self.early.fetch_add(1, Ordering::SeqCst);
+        }
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A refused exit-claim poll on a handle that then adopts another generation
+/// of the same task must still be woken. The refused poll registers on its
+/// own generation, not yet redirected; here it is refused because that handle
+/// is unbound (check_handle: ENODATA). The adoption redirects the handle to
+/// the registered generation, which the exit stop reaches, so the adoption
+/// itself must wake that registration, and a status waiter registered beside
+/// it, to poll again on the generation the handle now names. Those wakes run
+/// on this thread before adopt_authoritative returns, so they are asserted at
+/// once, with no wait, and before the release: no exit stop has happened yet.
+/// Each wake must also come after the redirect, and the woken driver's next
+/// poll must register on the generation the handle now names.
+#[tokio::test(flavor = "current_thread")]
+#[cfg(not(sanitized))]
+async fn explicit_ptracer_exit_refusal_is_woken_across_an_adoption() {
+    const MARKER: &str = "ACTUAL_EXPLICIT_PTRACER_EXIT_REFUSAL_ADOPTION_WAKE_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "explicit_ptracer_exit_refusal_is_woken_across_an_adoption",
+        MARKER,
+    ) {
+        return;
+    }
+    let (root, tid, release, mut root_cleanup) = legacy_owner_guest();
+    let running = Running::seize_on_ptracer_thread(tid.into(), legacy_thread_options()).unwrap();
+    let terminal = running.terminal_cleanup();
+    running.interrupt().unwrap();
+    let mut driver = running.wait_owned_on_ptracer_thread().into_driver();
+    let (stopped, event) = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| driver.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .assume_stopped();
+    assert_eq!(event, crate::Event::Stop);
+    let mut exit = stopped.exit_event_on_ptracer_thread().into_driver();
+    // G, the generation the exit stop reaches, and H, a second handle for the
+    // same task: unbound and not yet redirected, with the host of G's driver.
+    assert!(exit.affinity.owner.is_some() && exit.affinity.wait_role);
+    let authoritative = stopped.1.event().clone();
+    let requested = EventHandle::new();
+    let mut token = stopped.1.clone();
+    token.event = requested.clone();
+    token.ptracer_owner = exit.affinity.owner.clone();
+    token.ptracer_wait_role = true;
+    let mut refused = PtracerExitDriver::new(stopped.0, &token);
+    let exit_woken = RedirectWitness::new(&requested);
+    let status_woken = RedirectWitness::new(&requested);
+    let exit_waker = Waker::from(Arc::clone(&exit_woken));
+    let status_waker = Waker::from(Arc::clone(&status_woken));
+    assert!(matches!(
+        refused.poll_on_ptracer_thread(&mut Context::from_waker(&exit_waker)),
+        Poll::Ready(Err(Error::Errno(Errno::ENODATA)))
+    ));
+    assert_eq!(requested.event().poll_status(&status_waker), Poll::Pending);
+    assert_eq!(exit_woken.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(status_woken.wakes.load(Ordering::SeqCst), 0);
+    requested
+        .adopt_authoritative(&authoritative)
+        .expect("adopt the registered generation");
+    assert!(
+        exit_woken.wakes.load(Ordering::SeqCst) > 0,
+        "a refused exit-claim poll was not woken across the adoption"
+    );
+    assert!(
+        status_woken.wakes.load(Ordering::SeqCst) > 0,
+        "a status waiter was not woken across the adoption"
+    );
+    assert_eq!(
+        exit_woken.early.load(Ordering::SeqCst) + status_woken.early.load(Ordering::SeqCst),
+        0,
+        "a waiter was woken before the redirect it must follow"
+    );
+    // Resumed before the re-poll registers, so that a wake the resume itself
+    // makes (a Procfs deferral) cannot be counted below.
+    let running = stopped.resume(None).unwrap();
+    // The woken driver polls again, from another thread, so that check_host
+    // refuses it after its own registration and nothing else: that
+    // registration must be on G, the generation H now names, for G's exit stop
+    // to wake it.
+    let repolled = Arc::new(WakeCounter::default());
+    let foreign = Arc::clone(&repolled);
+    refused = thread::spawn(move || {
+        let waker = Waker::from(foreign);
+        assert!(matches!(
+            refused.poll_on_ptracer_thread(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(Error::Errno(Errno::EPERM)))
+        ));
+        refused
+    })
+    .join()
+    .unwrap();
+    assert_eq!(repolled.0.load(Ordering::SeqCst), 0);
+    let (_control, control) = control_exit_waiter(authoritative.event());
+    assert_eq!(
+        unsafe { libc::write(release.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+        1
+    );
+    await_control_wake(&control);
+    assert!(
+        repolled.0.load(Ordering::SeqCst) > 0,
+        "a re-poll after the adoption was not woken by the exit stop of the generation it names"
+    );
+    drop(refused);
+    let stopped = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| exit.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stopped.getevent().unwrap(), 23 << 8);
+    drop(running);
+    let mut final_wait = stopped
+        .resume(None)
+        .unwrap()
+        .wait_owned_on_ptracer_thread()
+        .into_driver();
+    assert!(matches!(
+        tokio::time::timeout(
+            TRACEE_WAIT_TIMEOUT,
+            futures::future::poll_fn(|cx| final_wait.poll_on_ptracer_thread(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        Wait::Exited(pid, crate::ExitStatus::Exited(23)) if pid == tid.into()
+    ));
+    assert!(terminal.wait(TRACEE_WAIT_TIMEOUT));
+    legacy_owner_reap_root(root, &mut root_cleanup);
+    assert!(!std::path::Path::new(&format!("/proc/{tid}")).exists());
+    println!(
+        "EXPLICIT_PTRACER_EXIT_REFUSAL_ADOPTION_WAKE woken=true actual_exit=23 root_reaped=true"
+    );
+    emit_completion_marker(MARKER);
+}
+
+/// A waker whose first clone after `arm` (a clone only: never a wake or a
+/// drop) runs `hold` once. A registration clones the waker it stores, so the
+/// hold marks a real registration. A refused poll that never registers only
+/// drops its waker, which runs nothing, so its test STOPs at the registration
+/// it never reached instead of mistaking the drop for one. `counts` is
+/// (holds, wakes).
+#[cfg(not(sanitized))]
+struct CloneHoldWaker {
+    hold: Box<dyn Fn() + Send + Sync>,
+    armed: std::sync::atomic::AtomicBool,
+    holds: std::sync::atomic::AtomicUsize,
+    wakes: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(not(sanitized))]
+static CLONE_HOLD_WAKER_VTABLE: std::task::RawWakerVTable = std::task::RawWakerVTable::new(
+    clone_hold_waker_clone,
+    clone_hold_waker_wake,
+    clone_hold_waker_wake,
+    clone_hold_waker_drop,
+);
+
+#[cfg(not(sanitized))]
+fn clone_hold_waker(data: *const ()) -> &'static CloneHoldWaker {
+    // SAFETY: every waker of this vtable is made by `CloneHoldWaker::waker`
+    // from a leaked, never freed `CloneHoldWaker`.
+    unsafe { &*data.cast::<CloneHoldWaker>() }
+}
+
+#[cfg(not(sanitized))]
+fn clone_hold_waker_clone(data: *const ()) -> std::task::RawWaker {
+    let state = clone_hold_waker(data);
+    if state.armed.swap(false, Ordering::SeqCst) {
+        state.holds.fetch_add(1, Ordering::SeqCst);
+        (state.hold)();
+    }
+    std::task::RawWaker::new(data, &CLONE_HOLD_WAKER_VTABLE)
+}
+
+#[cfg(not(sanitized))]
+fn clone_hold_waker_wake(data: *const ()) {
+    clone_hold_waker(data).wakes.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(not(sanitized))]
+fn clone_hold_waker_drop(_data: *const ()) {}
+
+#[cfg(not(sanitized))]
+impl CloneHoldWaker {
+    /// Leaks a new disarmed state, so that its wakers need no reference
+    /// count.
+    fn leak(hold: impl Fn() + Send + Sync + 'static) -> &'static Self {
+        Box::leak(Box::new(Self {
+            hold: Box::new(hold),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            holds: std::sync::atomic::AtomicUsize::new(0),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+
+    fn waker(&'static self) -> Waker {
+        let data = std::ptr::from_ref(self).cast::<()>();
+        // SAFETY: the vtable's functions only read the leaked state behind
+        // `data`, which lives for the rest of the process and is `Sync`.
+        unsafe { Waker::from_raw(std::task::RawWaker::new(data, &CLONE_HOLD_WAKER_VTABLE)) }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.holds.load(Ordering::SeqCst),
+            self.wakes.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// A redirect that lands after a refused poll looked up its handle's
+/// generation, and before it inserted its waiter there, has already run its
+/// wakes: the poll must register again on the generation the handle now
+/// names, so that generation's exit-stop wake reaches it. The waker's clone,
+/// which the registration runs just before the insertion, holds the poll at
+/// that point while the adoption lands.
+#[test]
+#[cfg(not(sanitized))]
+fn exit_refusal_registration_follows_an_adoption_that_lands_mid_registration() {
+    const MARKER: &str = "ACTUAL_EXIT_REFUSAL_MID_REGISTRATION_ADOPTION_EXERCISED";
+    const SETUP_STOP: Duration = Duration::from_secs(20);
+    if run_exit_refusal_wake_outer(
+        "exit_refusal_registration_follows_an_adoption_that_lands_mid_registration",
+        MARKER,
+    ) {
+        return;
+    }
+    let requested = EventHandle::new();
+    let authoritative = EventHandle::new();
+    let token = crate::TraceeToken {
+        event: requested.clone(),
+        policy: WaitPolicy::PtracerThread,
+        ptracer_owner: None,
+        ptracer_wait_role: false,
+    };
+    // The PID is never used: check_host refuses every poll here first.
+    let mut refused = PtracerExitDriver::new(super::Pid::from_raw(4242), &token);
+    let (captured, at_registration) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel::<()>(1);
+    let resumed = std::sync::Mutex::new(resumed);
+    // The hold has no clock: it ends when this test resumes it.
+    let pausing = CloneHoldWaker::leak(move || {
+        let _ = captured.send(());
+        let _ = resumed.lock().unwrap().recv();
+    });
+    pausing.arm();
+    let polling = thread::spawn(move || {
+        let waker = pausing.waker();
+        let refusal = matches!(
+            refused.poll_on_ptracer_thread(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(Error::Errno(Errno::ENODATA)))
+        );
+        (refused, refusal)
+    });
+    at_registration
+        .recv_timeout(SETUP_STOP)
+        .expect("STOP (incomplete): the poll never reached its registration");
+    requested
+        .adopt_authoritative(&authoritative)
+        .expect("adopt while the poll is held");
+    resume.send(()).unwrap();
+    let (refused, refusal) = polling.join().unwrap();
+    assert!(refusal, "the held poll was not refused by check_host");
+    assert_eq!(pausing.counts(), (1, 0));
+    authoritative.event().exit_waiters.wake_all();
+    assert_eq!(
+        pausing.counts(),
+        (1, 1),
+        "an adoption that landed mid-registration stranded a refused poll's waiter"
+    );
+    drop(refused);
+    emit_completion_marker(MARKER);
+}
+
+/// As the test above, but the generation the handle now names also publishes
+/// its exit stop while the poll is held: that publication's wake runs before
+/// the waiter is on its list. The refused poll must still wake its caller,
+/// from the epoch's readiness after the registration, with no further wake
+/// and no owner poll.
+#[test]
+#[cfg(not(sanitized))]
+fn exit_refusal_registration_sees_a_publication_that_lands_mid_registration() {
+    const MARKER: &str = "ACTUAL_EXIT_REFUSAL_MID_REGISTRATION_PUBLICATION_EXERCISED";
+    const SETUP_STOP: Duration = Duration::from_secs(20);
+    if run_exit_refusal_wake_outer(
+        "exit_refusal_registration_sees_a_publication_that_lands_mid_registration",
+        MARKER,
+    ) {
+        return;
+    }
+    let requested = EventHandle::new();
+    let authoritative = EventHandle::new();
+    let token = crate::TraceeToken {
+        event: requested.clone(),
+        policy: WaitPolicy::PtracerThread,
+        ptracer_owner: None,
+        ptracer_wait_role: false,
+    };
+    // The PID is never used: check_host refuses every poll here first.
+    let mut refused = PtracerExitDriver::new(super::Pid::from_raw(4242), &token);
+    let (captured, at_registration) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel::<()>(1);
+    let resumed = std::sync::Mutex::new(resumed);
+    // The hold has no clock: it ends when this test resumes it.
+    let pausing = CloneHoldWaker::leak(move || {
+        let _ = captured.send(());
+        let _ = resumed.lock().unwrap().recv();
+    });
+    pausing.arm();
+    let polling = thread::spawn(move || {
+        let waker = pausing.waker();
+        let refusal = matches!(
+            refused.poll_on_ptracer_thread(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(Error::Errno(Errno::ENODATA)))
+        );
+        (refused, refusal)
+    });
+    at_registration
+        .recv_timeout(SETUP_STOP)
+        .expect("STOP (incomplete): the poll never reached its registration");
+    requested
+        .adopt_authoritative(&authoritative)
+        .expect("adopt while the poll is held");
+    assert_eq!(authoritative.event().update(PTRACE_EVENT_EXIT_STOP), None);
+    assert_eq!(pausing.counts(), (1, 0));
+    resume.send(()).unwrap();
+    let (refused, refusal) = polling.join().unwrap();
+    assert!(refusal, "the held poll was not refused by check_host");
+    assert_eq!(
+        pausing.counts(),
+        (1, 1),
+        "a refused poll registered after its generation's exit stop was published was not woken"
+    );
+    drop(refused);
+    emit_completion_marker(MARKER);
+}
+
+/// An adoption wakes its generation's status waiter even where the generation
+/// has no exit waiter: the status wake does not depend on the exit wake.
+#[test]
+#[cfg(not(sanitized))]
+fn adoption_wakes_a_status_waiter_without_an_exit_waiter() {
+    const MARKER: &str = "ACTUAL_ADOPTION_STATUS_ONLY_WAKE_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "adoption_wakes_a_status_waiter_without_an_exit_waiter",
+        MARKER,
+    ) {
+        return;
+    }
+    let requested = EventHandle::new();
+    let woken = Arc::new(WakeCounter::default());
+    assert_eq!(
+        requested
+            .event()
+            .poll_status(&Waker::from(Arc::clone(&woken))),
+        Poll::Pending
+    );
+    requested
+        .adopt_authoritative(&EventHandle::new())
+        .expect("adopt a fresh generation");
+    assert!(
+        woken.0.load(Ordering::SeqCst) > 0,
+        "an adoption did not wake its generation's status waiter"
+    );
+    emit_completion_marker(MARKER);
+}
+
+/// An adoption made inside a registry transaction, here `sync_handle`'s under
+/// `pids`, delivers its wakes only after that transaction has released its
+/// locks. The wake callback tries the registry lock, as one that entered the
+/// registry again would take it (`LockProbe`): a wake run under it finds it
+/// taken, with no clock and no deadlock.
+#[test]
+#[cfg(not(sanitized))]
+fn adoption_wakes_run_after_the_registry_lock_is_released() {
+    const MARKER: &str = "ACTUAL_ADOPTION_WAKE_AFTER_REGISTRY_LOCK_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "adoption_wakes_run_after_the_registry_lock_is_released",
+        MARKER,
+    ) {
+        return;
+    }
+    let (pid, registered, mut cleanup) = spawn_traced_process(None).unwrap();
+    cleanup
+        .bind_notifier(&registered)
+        .expect("register the first capability");
+    let requested = Stopped::from_token(pid.into(), crate::TraceeToken::new());
+    let probe = Arc::new(LockProbe::default());
+    assert_eq!(
+        requested
+            .1
+            .event()
+            .event()
+            .poll_status(&Waker::from(Arc::clone(&probe))),
+        Poll::Pending
+    );
+    NOTIFIER
+        .sync_handle(pid.into(), requested.1.event())
+        .expect("resolve the second capability through the registry");
+    assert!(Arc::ptr_eq(
+        requested.1.event().event(),
+        registered.1.event().event()
+    ));
+    assert!(
+        probe.wakes.load(Ordering::SeqCst) > 0,
+        "the registry's adoption did not wake the redirected generation's status waiter"
+    );
+    assert_eq!(
+        probe.under_registry.load(Ordering::SeqCst),
+        0,
+        "an adoption's wake ran under the registry lock"
+    );
+    drop((requested, registered));
+    drop(cleanup);
+    emit_completion_marker(MARKER);
+}
+
+/// The second registry entry point: an adoption made by an asynchronous
+/// registration (`ensure_registered`, through event_with_owner_for_policy and
+/// register_with_owner's occupied arm) also delivers its wakes, and not under
+/// the registry lock.
+#[test]
+#[cfg(not(sanitized))]
+fn registration_adoption_wakes_its_status_waiter_outside_the_registry_lock() {
+    const MARKER: &str = "ACTUAL_REGISTRATION_ADOPTION_WAKE_OUTSIDE_REGISTRY_LOCK_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "registration_adoption_wakes_its_status_waiter_outside_the_registry_lock",
+        MARKER,
+    ) {
+        return;
+    }
+    let (pid, registered, mut cleanup) = spawn_traced_process(None).unwrap();
+    cleanup
+        .bind_notifier(&registered)
+        .expect("register the first capability");
+    let requested = Stopped::from_token(pid.into(), crate::TraceeToken::new());
+    let probe = Arc::new(LockProbe::default());
+    assert_eq!(
+        requested
+            .1
+            .event()
+            .event()
+            .poll_status(&Waker::from(Arc::clone(&probe))),
+        Poll::Pending
+    );
+    TerminalCleanup::new_unregistered(pid.into(), &requested.1)
+        .ensure_registered()
+        .expect("register the second capability through the registry");
+    assert!(Arc::ptr_eq(
+        requested.1.event().event(),
+        registered.1.event().event()
+    ));
+    assert!(
+        probe.wakes.load(Ordering::SeqCst) > 0,
+        "the registration's adoption did not wake the redirected generation's status waiter"
+    );
+    assert_eq!(
+        probe.under_registry.load(Ordering::SeqCst),
+        0,
+        "an adoption's wake ran under the registry lock"
+    );
+    drop((requested, registered));
+    drop(cleanup);
+    emit_completion_marker(MARKER);
+}
+
+/// The explicit exit driver checks its host again after the claim, before it
+/// delivers: a wake callback that the claim runs may fork, and the copy must
+/// get a refusal with the claimed stop kept, never the stop, while the
+/// original host gets the stop.
+#[tokio::test(flavor = "current_thread")]
+#[cfg(not(sanitized))]
+async fn explicit_ptracer_exit_rechecks_the_host_after_the_claim() {
+    const MARKER: &str = "ACTUAL_EXPLICIT_PTRACER_EXIT_HOST_RECHECK_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "explicit_ptracer_exit_rechecks_the_host_after_the_claim",
+        MARKER,
+    ) {
+        return;
+    }
+    let (root, tid, release, mut root_cleanup) = legacy_owner_guest();
+    let running = Running::seize_on_ptracer_thread(tid.into(), legacy_thread_options()).unwrap();
+    let terminal = running.terminal_cleanup();
+    // The claim follows the exit stop's publication at once only on a native
+    // thread pidfd, so the test counts only there.
+    assert!(
+        terminal.has_thread_pidfd().unwrap(),
+        "STOP (incomplete): the host-recheck test found no thread pidfd on this host"
+    );
+    running.interrupt().unwrap();
+    let mut driver = running.wait_owned_on_ptracer_thread().into_driver();
+    let (stopped, event) = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| driver.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .assume_stopped();
+    assert_eq!(event, crate::Event::Stop);
+    let mut exit = stopped.exit_event_on_ptracer_thread().into_driver();
+    let running = stopped.resume(None).unwrap();
+    // See the exit stop published before the forking waker is armed, so that
+    // no publication wake runs it.
+    let (_control, control) = control_exit_waiter(exit.inner.event.event());
+    assert_eq!(
+        unsafe { libc::write(release.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+        1
+    );
+    await_control_wake(&control);
+    let epoch = exit.inner.waiter.epoch;
+    let state = ForkingWake::new();
+    let waker = Waker::from(Arc::clone(&state));
+    state.armed.store(true, Ordering::Release);
+    let result = exit.poll_on_ptracer_thread(&mut Context::from_waker(&waker));
+    if state.is_copy() {
+        // The copy reports K only for a refusal that kept the claimed stop,
+        // followed by a second refusal that neither delivers it nor claims
+        // again; anything else reports D.
+        let kept = matches!(result, Poll::Ready(Err(Error::Errno(Errno::EPERM))))
+            && exit
+                .inner
+                .managed_delivery
+                .as_ref()
+                .is_some_and(|stopped| stopped.2.0 == Some(epoch))
+            && matches!(
+                exit.poll_on_ptracer_thread(&mut Context::from_waker(&waker)),
+                Poll::Ready(Err(Error::Errno(Errno::EPERM)))
+            );
+        state.report_and_exit(if kept { b'K' } else { b'D' });
+    }
+    assert!(
+        state.fired.load(Ordering::Acquire),
+        "STOP (incomplete): the claim's wake never ran the forking waker"
+    );
+    match state.report.load(Ordering::SeqCst) {
+        b'K' => {}
+        b'D' => panic!("a forked copy was given the claimed exit stop, or claimed it again"),
+        _ => panic!("STOP (incomplete): the forked copy gave no report"),
+    }
+    let stopped = match result {
+        Poll::Ready(Ok(stopped)) => stopped,
+        other => panic!("the original host did not get the claimed exit stop: {other:?}"),
+    };
+    assert_eq!(stopped.2.0, Some(epoch));
+    assert!(exit.inner.managed_delivery.is_none());
+    assert_eq!(stopped.getevent().unwrap(), 23 << 8);
+    drop(running);
+    let mut final_wait = stopped
+        .resume(None)
+        .unwrap()
+        .wait_owned_on_ptracer_thread()
+        .into_driver();
+    assert!(matches!(
+        tokio::time::timeout(
+            TRACEE_WAIT_TIMEOUT,
+            futures::future::poll_fn(|cx| final_wait.poll_on_ptracer_thread(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        Wait::Exited(pid, crate::ExitStatus::Exited(23)) if pid == tid.into()
+    ));
+    assert!(terminal.wait(TRACEE_WAIT_TIMEOUT));
+    legacy_owner_reap_root(root, &mut root_cleanup);
+    emit_completion_marker(MARKER);
+}
+
+/// A poll refused by the attachment check also registers first, so the exit
+/// stop still wakes it. Its host is a second thread that holds the wait role
+/// for this generation but is not the tracee's tracer: check_host passes, and
+/// check_attachment refuses.
+#[tokio::test(flavor = "current_thread")]
+#[cfg(not(sanitized))]
+async fn explicit_ptracer_exit_attachment_refusal_is_woken_by_the_exit_stop() {
+    const MARKER: &str = "ACTUAL_EXPLICIT_PTRACER_EXIT_ATTACHMENT_REFUSAL_WAKE_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "explicit_ptracer_exit_attachment_refusal_is_woken_by_the_exit_stop",
+        MARKER,
+    ) {
+        return;
+    }
+    let (root, tid, release, mut root_cleanup) = legacy_owner_guest();
+    let running = Running::seize_on_ptracer_thread(tid.into(), legacy_thread_options()).unwrap();
+    let terminal = running.terminal_cleanup();
+    running.interrupt().unwrap();
+    let mut driver = running.wait_owned_on_ptracer_thread().into_driver();
+    let (stopped, event) = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| driver.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .assume_stopped();
+    assert_eq!(event, crate::Event::Stop);
+    let mut exit = stopped.exit_event_on_ptracer_thread().into_driver();
+    let token = stopped.1.clone();
+    let pid = stopped.0;
+    let running = stopped.resume(None).unwrap();
+    let woken = Arc::new(WakeCounter::default());
+    let counted = Arc::clone(&woken);
+    let (other, refusal, attachment_reads) = thread::spawn(move || {
+        let mut token = token;
+        // The second host's own owner, captured without the tracer check
+        // that capture_current_constructor_owner applies (it refuses EPERM
+        // on any thread that is not the tracee's current tracer): this thread
+        // is the host, the test thread stays the tracer.
+        token.ptracer_owner = Some(token.event().capture_host_thread_guard().unwrap().owner);
+        token.ptracer_wait_role = true;
+        let mut other = PtracerExitDriver::new(pid, &token);
+        let reads = PTRACER_ATTACHMENT_STATUS_READS.with(Cell::get);
+        let waker = Waker::from(counted);
+        let refusal = matches!(
+            other.poll_on_ptracer_thread(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(Error::Errno(Errno::EPERM)))
+        );
+        (
+            other,
+            refusal,
+            PTRACER_ATTACHMENT_STATUS_READS.with(Cell::get) - reads,
+        )
+    })
+    .join()
+    .unwrap();
+    assert!(refusal, "the second host's poll was not refused");
+    assert_eq!(
+        attachment_reads, 1,
+        "STOP (incomplete): the refusal did not come from the attachment check"
+    );
+    assert_eq!(woken.0.load(Ordering::SeqCst), 0);
+    let (_control, control) = control_exit_waiter(exit.inner.event.event());
+    assert_eq!(
+        unsafe { libc::write(release.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+        1
+    );
+    await_control_wake(&control);
+    assert!(
+        woken.0.load(Ordering::SeqCst) > 0,
+        "a poll refused by the attachment check was not woken by the exit stop"
+    );
+    drop(other);
+    let stopped = tokio::time::timeout(
+        TRACEE_WAIT_TIMEOUT,
+        futures::future::poll_fn(|cx| exit.poll_on_ptracer_thread(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stopped.getevent().unwrap(), 23 << 8);
+    drop(running);
+    let mut final_wait = stopped
+        .resume(None)
+        .unwrap()
+        .wait_owned_on_ptracer_thread()
+        .into_driver();
+    assert!(matches!(
+        tokio::time::timeout(
+            TRACEE_WAIT_TIMEOUT,
+            futures::future::poll_fn(|cx| final_wait.poll_on_ptracer_thread(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        Wait::Exited(pid, crate::ExitStatus::Exited(23)) if pid == tid.into()
+    ));
+    assert!(terminal.wait(TRACEE_WAIT_TIMEOUT));
+    legacy_owner_reap_root(root, &mut root_cleanup);
+    emit_completion_marker(MARKER);
+}
+
+/// The status slot holds one task (the rule documented on Event's
+/// `status_waker`): a poll with a second waker replaces the first without
+/// waking it, and a status then wakes only the second.
+#[test]
+#[cfg(not(sanitized))]
+fn status_slot_replaces_an_earlier_waiter_without_waking_it() {
+    const MARKER: &str = "ACTUAL_STATUS_SLOT_DISPLACEMENT_EXERCISED";
+    if run_exit_refusal_wake_outer(
+        "status_slot_replaces_an_earlier_waiter_without_waking_it",
+        MARKER,
+    ) {
+        return;
+    }
+    let event = Event::new();
+    let first = Arc::new(WakeCounter::default());
+    let second = Arc::new(WakeCounter::default());
+    assert_eq!(
+        event.poll_status(&Waker::from(Arc::clone(&first))),
+        Poll::Pending
+    );
+    assert_eq!(
+        event.poll_status(&Waker::from(Arc::clone(&second))),
+        Poll::Pending
+    );
+    let stopped = (libc::SIGSTOP << 8) | 0x7f;
+    assert_eq!(event.update(stopped), None);
+    assert_eq!(first.0.load(Ordering::SeqCst), 0);
+    assert_eq!(second.0.load(Ordering::SeqCst), 1);
+    emit_completion_marker(MARKER);
 }

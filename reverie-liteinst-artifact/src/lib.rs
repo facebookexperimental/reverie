@@ -1982,17 +1982,47 @@ const COMPILED_RV_LOCATION_FILES: [&str; 7] = [
 ];
 // Reviewed literal expectations, not hashes generated from the current checkout
 // or bytes embedded after a runtime edit. The qualifier self-hash is separate.
-const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
+const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     (
-        "reverie-liteinst-artifact/src/preparation_identity.rs",
-        54917,
-        "64cc4dd0049d6c50a9c216371592c0590a3577063c2874e42125488c4fb7aa35",
+        "Cargo.toml",
+        1230,
+        "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
+    ),
+    (
+        "reverie-inguest/Cargo.toml",
+        6710,
+        "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
+    ),
+    (
+        "reverie-inguest/src/guest/alloc.rs",
+        48718,
+        "adf163e2d1d4d83c7f4a5518c16e676ff60f770f802126f51151d0dd04f23041",
+    ),
+    (
+        "reverie-inguest/src/guest/clock.rs",
+        26432,
+        "a58f4388809fc4998398b77ac4952cd31a1ab67c1e134dfc6fef253fa630925d",
     ),
     // Bind the signal-mask gate and every changed native-source premise of it.
     (
         "reverie-inguest/src/guest/continuation.rs",
         49884,
         "34d5e28175933fae1b77205ef0ba1e10648d92377eac7f2d445b79ae12208c81",
+    ),
+    (
+        "reverie-inguest/src/guest/host.rs",
+        765993,
+        "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
+    ),
+    (
+        "reverie-inguest/src/guest/host_linux.rs",
+        25125,
+        "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
+    ),
+    (
+        "reverie-inguest/src/guest/installed_tool.rs",
+        36668,
+        "6202160ffd24f3db7443098ffddfc2f6e12435b4767b957c04521532ae11dd13",
     ),
     (
         "reverie-inguest/src/guest/instruction.rs",
@@ -2015,6 +2045,21 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "eb8cff672a8a84060132a67070a9d4a16e323e8725ca2977c63035fb228521cf",
     ),
     (
+        "reverie-inguest/src/guest/mod.rs",
+        2422,
+        "c92177576ab8dda0aa36876075877e35ff98e5acae1b0c1b67539e28317aab49",
+    ),
+    (
+        "reverie-inguest/src/guest/pidfd_self.rs",
+        4857,
+        "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
+    ),
+    (
+        "reverie-inguest/src/guest/rpc.rs",
+        54818,
+        "efeb70d95dfdad205ff00a0d885741d28917efbb7b6908750c51d275454af2de",
+    ),
+    (
         "reverie-inguest/src/guest/runtime_mask.rs",
         31555,
         "a02f801df3187185afb7d05357f753f26e7309462be7d3be67856500e9d45ecb",
@@ -2035,19 +2080,83 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "528db8efdb6a6b4d4196439f35de53dd4fcc60714befaa11805724320aa8a065",
     ),
     (
+        "reverie-inguest/src/guest/tool_region.rs",
+        67501,
+        "0fddd8bf75adcddbfd178a85b4bc0fea45bd6c16a791d9a4b3603ce952216bc8",
+    ),
+    (
+        "reverie-inguest/src/guest/tool_region_arena.rs",
+        16617,
+        "f20a635748faaad7e568cb3786d6c91576b25a03fb9185f70ade34e9f3eb4daa",
+    ),
+    (
+        "reverie-inguest/src/guest/tool_region_constructor.rs",
+        47324,
+        "7d62d70deb74244b71b4e00c0325afd73667babe7018ccf38829e5bee534460f",
+    ),
+    (
+        "reverie-inguest/src/guest/tool_region_keyed.rs",
+        24969,
+        "272e5e3bf719e317f54551fbf174ba8a1d5020373356102d9003fbe77a512be1",
+    ),
+    // Bind the added input-ownership and facility-admission source premises,
+    // and the A6 static-executable floor (literoot sprint rebase, M1): a
+    // static program, ld.so target or `#!` interpreter is refused before
+    // spawn, and only regular files the exec loads are inspected.
+    (
+        "reverie-inguest/src/launcher/mod.rs",
+        163201,
+        "bdd2003362c78505a7d1ff89a7698e63346a0f38c35051ecd2542c2e25efcf59",
+    ),
+    (
+        "reverie-inguest/src/lib.rs",
+        25470,
+        "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
+    ),
+    (
+        "reverie-inguest/src/lifecycle.rs",
+        10589,
+        "aca81cb3a1067d6f1ac4b4717f18c4637a8850470086c7e1c23b225959fc708b",
+    ),
+    (
         "reverie-inguest/src/signal.rs",
         13338,
         "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
     ),
     (
-        "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
-        20764,
-        "1ad5f851da20ba46764d13b5733fbfbda9bd291f1c794382b8cba6c6d3884d04",
+        "reverie-inguest/src/tool_host.rs",
+        29756,
+        "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
+    ),
+    (
+        "reverie-liteinst-artifact/Cargo.toml",
+        514,
+        "33c210408b65cfeb7577fa2ad201f7bc8eacd3e44295cefb315e10cf3e2f1d09",
+    ),
+    (
+        "reverie-liteinst-artifact/src/preparation_identity.rs",
+        54917,
+        "64cc4dd0049d6c50a9c216371592c0590a3577063c2874e42125488c4fb7aa35",
+    ),
+    (
+        "reverie-liteinst-artifact/src/private_static/optional-zero-a03.json",
+        130343,
+        "4463a36c54c10c986a68be0c3656ea21329de269bfe4a82488c89b4b1ef705a8",
+    ),
+    (
+        "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+        294744,
+        "df5c995ba799d63ed5828626a52e3a1f9ceca4655da2c8f41f5aa72abc7a2372",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
         34281,
         "9103057bf0e1fa576f53879c2bd024edbea79b20d08e4d5857facc367ac7326a",
+    ),
+    (
+        "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+        20764,
+        "1ad5f851da20ba46764d13b5733fbfbda9bd291f1c794382b8cba6c6d3884d04",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
@@ -2060,24 +2169,24 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "b92b6ed72253894cf5537da2ab38ebd0e7dbe5654ebdd47752728b0530f1e9dc",
     ),
     (
-        "reverie-loader/src/mapped_inputs.rs",
-        17803,
-        "81cd7474215ff617fb1bc16b236461d4deb33697c7d559130f4bdb98b0f0e2c2",
+        "reverie-liteinst-artifact/src/private_static/selected_initializers/native_leaves.rs",
+        30116,
+        "d0416981ed42c74e04a19f02fd39f043599ecd871777b1d02b26a6e91b2c660c",
     ),
     (
-        "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-        54161,
-        "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
+        "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+        95051,
+        "7a6d9adbdab1f17c2c458986cff499e61fe8c0a38b3a58885054d98b7fdc60b9",
     ),
     (
-        "Cargo.toml",
-        1230,
-        "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
+        "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+        94265,
+        "f611b85197795bc53fcd6524b26b819446ff6c3f3136e927bca38c6fb97eb43c",
     ),
     (
-        "reverie-liteinst-artifact/Cargo.toml",
-        514,
-        "33c210408b65cfeb7577fa2ad201f7bc8eacd3e44295cefb315e10cf3e2f1d09",
+        "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+        42075,
+        "bc1bedad0df1d0091cf9c8348f11f7696568b59202eac56201703ef38384d17d",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
@@ -2095,44 +2204,19 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "2d6abfd4f6e25175547230fe814d2b867d6f1f053fd28e6d2bbadf08ba2847bd",
     ),
     (
-        "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-        294744,
-        "df5c995ba799d63ed5828626a52e3a1f9ceca4655da2c8f41f5aa72abc7a2372",
+        "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+        57467,
+        "d10f9cff1d91ef2574991d46ceb3651d7ff51446ef9c5a07483265ab5aab4c98",
     ),
     (
-        "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
-        94265,
-        "f611b85197795bc53fcd6524b26b819446ff6c3f3136e927bca38c6fb97eb43c",
+        "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
+        323,
+        "dceebb278ea1d8eac22e4586cccb514515a0975094bdcf2a59cf7b6ce6832d07",
     ),
     (
-        "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_member.rs",
-        807404,
-        "04ff07ffea256146614bdc1a91b6b0bbadadaf2ad907416173d38095393de724",
-    ),
-    (
-        "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_owner_member.rs",
-        1191856,
-        "b918c5dd74976dc593edf27c5b0f7cba9f34f3100c57a7963bf42e3d731bffc5",
-    ),
-    (
-        "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
-        772556,
-        "6aeac2a90bc79dd3cdbeafffb0c8081e67a17cdd34dec1bc85f379dc57887540",
-    ),
-    (
-        "reverie-liteinst-artifact/tests/fixtures/package_roles_libc_member.rs",
-        55656,
-        "3bab7521b595ec2000429a78f28f9aa068d1e99e39d89c0f2723474accd79c92",
-    ),
-    (
-        "reverie-liteinst-artifact/tests/fixtures/package_roles_tp_member.rs",
-        45656,
-        "947830c8caee21ca600939d2c13c719eda58f88175fff1c64e89eb7b6cddf3b0",
-    ),
-    (
-        "reverie-liteinst-artifact/src/private_static/selected_initializers/native_leaves.rs",
-        30116,
-        "d0416981ed42c74e04a19f02fd39f043599ecd871777b1d02b26a6e91b2c660c",
+        "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_member.rs",
+        12456,
+        "a09edf665fdef9480e559d6d88302c6055067df809494e89a4ab0c7dea40f5d5",
     ),
     (
         "reverie-liteinst-artifact/tests/fixtures/musl_memset_member.rs",
@@ -2155,84 +2239,39 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "9a6299228be5f8f467652263e8f98c1f9ab2e0937243589b8c5642f0ebe3236d",
     ),
     (
-        "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
-        323,
-        "dceebb278ea1d8eac22e4586cccb514515a0975094bdcf2a59cf7b6ce6832d07",
-    ),
-    (
-        "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_member.rs",
-        12456,
-        "a09edf665fdef9480e559d6d88302c6055067df809494e89a4ab0c7dea40f5d5",
-    ),
-    (
-        "reverie-liteinst-artifact/src/private_static/optional-zero-a03.json",
-        130343,
-        "4463a36c54c10c986a68be0c3656ea21329de269bfe4a82488c89b4b1ef705a8",
-    ),
-    (
-        "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
-        95051,
-        "7a6d9adbdab1f17c2c458986cff499e61fe8c0a38b3a58885054d98b7fdc60b9",
-    ),
-    (
-        "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-        41630,
-        "ec2fc219c5b436da53637a6ac49d8ec5d36eb537e41f213ba1db07037c4ccdf7",
-    ),
-    (
         "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
         21838,
         "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
     ),
     (
+        "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
+        772556,
+        "6aeac2a90bc79dd3cdbeafffb0c8081e67a17cdd34dec1bc85f379dc57887540",
+    ),
+    (
+        "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_member.rs",
+        807404,
+        "04ff07ffea256146614bdc1a91b6b0bbadadaf2ad907416173d38095393de724",
+    ),
+    (
+        "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_owner_member.rs",
+        1191856,
+        "b918c5dd74976dc593edf27c5b0f7cba9f34f3100c57a7963bf42e3d731bffc5",
+    ),
+    (
+        "reverie-liteinst-artifact/tests/fixtures/package_roles_libc_member.rs",
+        55656,
+        "3bab7521b595ec2000429a78f28f9aa068d1e99e39d89c0f2723474accd79c92",
+    ),
+    (
+        "reverie-liteinst-artifact/tests/fixtures/package_roles_tp_member.rs",
+        45656,
+        "947830c8caee21ca600939d2c13c719eda58f88175fff1c64e89eb7b6cddf3b0",
+    ),
+    (
         "reverie-liteinst-artifact/tests/fixtures/selected_init_v12.json",
         14075,
         "1813a5af6b45159a6dbb822aead73abe97c23f8049d57fec073098d89e599764",
-    ),
-    (
-        "reverie-inguest/Cargo.toml",
-        6710,
-        "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
-    ),
-    (
-        "reverie-inguest/src/lib.rs",
-        13478,
-        "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
-    ),
-    (
-        "reverie-syscalls/Cargo.toml",
-        1218,
-        "8f3141b6c76d332ee341eac20561b1884704eb5d41d9bdf4d28377381269a6eb",
-    ),
-    (
-        "reverie-syscalls/src/lib.rs",
-        1194,
-        "b24191133b84f9d7e2c76a1ce59b289c3735d9cf40590571a070481ca53d654f",
-    ),
-    (
-        "reverie-syscalls/src/linux_abi.rs",
-        8696,
-        "ff08eaa565df48839bb298d7ee3eb72deca2cfd870a7453e05efd821b0b29dc6",
-    ),
-    (
-        "reverie-syscalls/src/linux_abi/socket.rs",
-        10201,
-        "80277acf8b49f71d8162518730cc3085bb6373b9a2889df08cab3126b1c538eb",
-    ),
-    (
-        "reverie-syscalls/src/reserved_fds.rs",
-        40274,
-        "d4c6079f30dc733e19f7e6ef2ed8fd961ac368aabf84b14e759b86821e5b994a",
-    ),
-    (
-        "reverie-liteinst/Cargo.toml",
-        7026,
-        "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
-    ),
-    (
-        "reverie-liteinst/src/lib.rs",
-        40911,
-        "e1c1997e7408bdf2cc29c9fe6a932f1ce6853a8a217a2b90fd8db480d17767ef",
     ),
     (
         "reverie-liteinst-preload/Cargo.toml",
@@ -2245,59 +2284,19 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "5d8059e7b6924429422672eda8f96c11e1163d684232a5d856f7ab4deaefea28",
     ),
     (
+        "reverie-liteinst/Cargo.toml",
+        7123,
+        "4cfe9b1111ce2ae88a34dc0d3e142004eb440741a6e51d46ea8c704359ea51a3",
+    ),
+    (
+        "reverie-liteinst/src/lib.rs",
+        40911,
+        "e1c1997e7408bdf2cc29c9fe6a932f1ce6853a8a217a2b90fd8db480d17767ef",
+    ),
+    (
         "reverie-liteinst/src/patch_alloc.rs",
         26591,
         "62646a8519771eabf5a43c6dcb351d49d0ba6b8c8bde2e5d6defeda7fd79bbd0",
-    ),
-    (
-        "reverie-inguest/src/guest/alloc.rs",
-        46692,
-        "05d881f55c0c89e41c86b8ff5521b13430bbbf7d2bd72a6cf430b9e2d7be118a",
-    ),
-    (
-        "reverie-inguest/src/guest/tool_region_constructor.rs",
-        47324,
-        "7d62d70deb74244b71b4e00c0325afd73667babe7018ccf38829e5bee534460f",
-    ),
-    (
-        "reverie-inguest/src/guest/tool_region_arena.rs",
-        16617,
-        "f20a635748faaad7e568cb3786d6c91576b25a03fb9185f70ade34e9f3eb4daa",
-    ),
-    (
-        "reverie-inguest/src/guest/tool_region.rs",
-        67501,
-        "0fddd8bf75adcddbfd178a85b4bc0fea45bd6c16a791d9a4b3603ce952216bc8",
-    ),
-    (
-        "reverie-inguest/src/guest/tool_region_keyed.rs",
-        24969,
-        "272e5e3bf719e317f54551fbf174ba8a1d5020373356102d9003fbe77a512be1",
-    ),
-    (
-        "reverie-inguest/src/guest/installed_tool.rs",
-        35986,
-        "cc560e970e06233c2edb8e54595ddae617ca857d0969d714151134e8c86c09da",
-    ),
-    (
-        "reverie-inguest/src/guest/mod.rs",
-        2422,
-        "c92177576ab8dda0aa36876075877e35ff98e5acae1b0c1b67539e28317aab49",
-    ),
-    (
-        "reverie-inguest/src/guest/rpc.rs",
-        54818,
-        "efeb70d95dfdad205ff00a0d885741d28917efbb7b6908750c51d275454af2de",
-    ),
-    (
-        "reverie-inguest/src/guest/host.rs",
-        685921,
-        "3e3b6d7662f07b286014429f0c6a04c4954bb1f081345a43be1454ed4e57d310",
-    ),
-    (
-        "reverie-inguest/src/guest/host_linux.rs",
-        25125,
-        "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
     ),
     (
         "reverie-liteinst/src/tool_host.rs",
@@ -2305,24 +2304,99 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "3c0edf0e8e0717124d34160c9f4e0bad268430c23dfafbfe1945352504aecdd3",
     ),
     (
-        "reverie/Cargo.toml",
-        2307,
-        "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
+        "reverie-loader/src/mapped_inputs.rs",
+        17803,
+        "81cd7474215ff617fb1bc16b236461d4deb33697c7d559130f4bdb98b0f0e2c2",
     ),
     (
-        "reverie/src/tool_configuration.rs",
-        12136,
-        "4ff810b6d3dc814e937deab612495ae0b19351dd584cdccef87004aa81ef6e07",
+        "reverie-rpc-transport/src/blocking_client.rs",
+        41752,
+        "231274923759cb4351f265409b9c23370fe5b7ee8cc88b8b324bfd07b5e8b456",
+    ),
+    (
+        "reverie-rpc-transport/src/lib.rs",
+        5043,
+        "5bfc05680ef93b8ae846a4cafa96c16c4b6e3db0582064289644b20496ac800c",
+    ),
+    (
+        "reverie-rpc-transport/src/server.rs",
+        144917,
+        "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
+    ),
+    (
+        "reverie-rpc-transport/src/tool_activation.rs",
+        17031,
+        "3195980ecdb940374c21fe38ccb98839798d078aed929b69edb179283b87536c",
+    ),
+    (
+        "reverie-syscalls/Cargo.toml",
+        1314,
+        "991dd38fa7b1bf4b064c0131717156bb2e4eaa0e1fe5c9209d008ba2aaef5134",
+    ),
+    (
+        "reverie-syscalls/src/lib.rs",
+        1504,
+        "c59a078f2edac85a279d6ed02dc319d34f25c638a96319e5f569b827150f2fe5",
+    ),
+    (
+        "reverie-syscalls/src/linux_abi.rs",
+        8010,
+        "b53401a44f221eed48d02d30221ff7463e2b1c4ff5f09b083ba80d0902282110",
+    ),
+    (
+        "reverie-syscalls/src/linux_abi/socket.rs",
+        11485,
+        "512741c86e0350c19351b19c3f125aa14314d1c8e8f599cb05112d3dbe154cb1",
+    ),
+    (
+        "reverie-syscalls/src/reserved_fds.rs",
+        38530,
+        "9d058f84cd60f73eb58432e347deaabf8edb56f53c67df0d74c9b3ab29a57590",
+    ),
+    (
+        "reverie-syscalls/src/unsafe.rs",
+        11859,
+        "a73eba7cee6d83492cd8bfb7f4e0fcc3c5bd663f4c8ab34fb1ecdb7d0bbc0bae",
+    ),
+    (
+        "reverie/Cargo.toml",
+        2374,
+        "44d6cb89476ce1330a972f4541c8c29d54b89c2b88c7a741ce6dbfa320bd75c1",
+    ),
+    (
+        "reverie/src/guest.rs",
+        119998,
+        "74edef8efc12e9cd8a617b928ada037a3039fcf1d545f3ec70386f2958340f18",
+    ),
+    (
+        "reverie/src/in_guest_rcb.rs",
+        8240,
+        "62eac925b053b3c21e3292e0ae7c4bd469b4259e9cdec87b2b1f019d7b2a4837",
     ),
     (
         "reverie/src/lib.rs",
-        7201,
-        "1c657bd9280262618b1ce11e0bc7a7aec2af748c409fb9de3b118657cd390cb5",
+        7313,
+        "1f59bde4c90231b1ed12b23e8544fa47007d7e2e8758c8d86d246bb38bf15718",
+    ),
+    (
+        "reverie/src/native_syscall.rs",
+        18119,
+        "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
     ),
     (
         "reverie/src/perf.rs",
-        83433,
-        "20f3002e6864a55cb759e95be7b82bdaaf0680bf238487f6f16c5302eceeb40a",
+        85947,
+        "abe08b9c49893d9df3252caf60cea7e9364d3280d4e9c848cee816f5696871d9",
+    ),
+    (
+        "reverie/src/pidfd_self.rs",
+        23483,
+        "55a70b78d3aaf14ac8b330b0a9b5e2109b5a1b96818967cf13ed1cbfbc5fc129",
+    ),
+    (
+        "reverie/src/pmu.rs",
+        8655,
+        "3f64b1db169aba5aacbea920f43b625ff1f8c464d0b8591848c8ef985494ae22",
     ),
     // Reviewed for rrnewton/reverie#1284 and its measured-read follow-up:
     // SpecLockMap is decided by direct exact branch counting, and every
@@ -2340,91 +2414,6 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
         "bcbe9c0182cec89f26761b4aaa261b1463335cc1179ccd5a83acab72316bdec6",
     ),
     (
-        "reverie/src/in_guest_rcb.rs",
-        8240,
-        "62eac925b053b3c21e3292e0ae7c4bd469b4259e9cdec87b2b1f019d7b2a4837",
-    ),
-    (
-        "reverie/src/pmu.rs",
-        8655,
-        "3f64b1db169aba5aacbea920f43b625ff1f8c464d0b8591848c8ef985494ae22",
-    ),
-    (
-        "reverie-inguest/src/guest/clock.rs",
-        26432,
-        "a58f4388809fc4998398b77ac4952cd31a1ab67c1e134dfc6fef253fa630925d",
-    ),
-    (
-        "reverie-inguest/src/lifecycle.rs",
-        10589,
-        "aca81cb3a1067d6f1ac4b4717f18c4637a8850470086c7e1c23b225959fc708b",
-    ),
-    (
-        "reverie-inguest/src/guest/pidfd_self.rs",
-        4857,
-        "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
-    ),
-    (
-        "reverie/src/guest.rs",
-        113811,
-        "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
-    ),
-    (
-        "reverie/src/pidfd_self.rs",
-        23483,
-        "55a70b78d3aaf14ac8b330b0a9b5e2109b5a1b96818967cf13ed1cbfbc5fc129",
-    ),
-    // Shared process ownership, callback outcomes and the reserved RPC protocol.
-    (
-        "reverie/src/tool_process.rs",
-        12833,
-        "2c45ce4db577d912a668c883bd0a2c6fa5b6a369a2a8b0460c643cfdbd1eb525",
-    ),
-    (
-        "reverie/src/tool_outcome.rs",
-        13455,
-        "09904e7dcaf30866b7a4b64871a18efbaa586cf2fe43c5601e068c5c1a3778b3",
-    ),
-    (
-        "reverie-inguest/src/tool_host.rs",
-        29756,
-        "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
-    ),
-    (
-        "reverie-rpc-transport/src/lib.rs",
-        5043,
-        "5bfc05680ef93b8ae846a4cafa96c16c4b6e3db0582064289644b20496ac800c",
-    ),
-    (
-        "reverie-rpc-transport/src/server.rs",
-        138996,
-        "5a19e54f85a22776cd18772d3023a2827bd95f42242407fc517044e014cccbfe",
-    ),
-    (
-        "reverie-rpc-transport/src/blocking_client.rs",
-        41752,
-        "231274923759cb4351f265409b9c23370fe5b7ee8cc88b8b324bfd07b5e8b456",
-    ),
-    (
-        "reverie-rpc-transport/src/tool_activation.rs",
-        17031,
-        "3195980ecdb940374c21fe38ccb98839798d078aed929b69edb179283b87536c",
-    ),
-    // Bind the added input-ownership and facility-admission source premises,
-    // and the A6 static-executable floor (literoot sprint rebase, M1): a
-    // static program, ld.so target or `#!` interpreter is refused before
-    // spawn, and only regular files the exec loads are inspected.
-    (
-        "reverie-inguest/src/launcher/mod.rs",
-        162562,
-        "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
-    ),
-    (
-        "reverie/src/native_syscall.rs",
-        18119,
-        "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
-    ),
-    (
         "reverie/src/reserved_input/mod.rs",
         17622,
         "bc5ccc57598ce3fb9ed9752433960f68c120f36c70c8e449659c2421a7849476",
@@ -2436,8 +2425,24 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie/src/tool.rs",
-        90821,
-        "a01f3361fecbb93e230709842872250f4f998876c779a217e9b39d4083159a88",
+        96122,
+        "99ee11a39403b715271e10340476f90e6b866c2d98601163939f64711f0c2838",
+    ),
+    (
+        "reverie/src/tool_configuration.rs",
+        12136,
+        "4ff810b6d3dc814e937deab612495ae0b19351dd584cdccef87004aa81ef6e07",
+    ),
+    (
+        "reverie/src/tool_outcome.rs",
+        13455,
+        "09904e7dcaf30866b7a4b64871a18efbaa586cf2fe43c5601e068c5c1a3778b3",
+    ),
+    // Shared process ownership, callback outcomes and the reserved RPC protocol.
+    (
+        "reverie/src/tool_process.rs",
+        12833,
+        "2c45ce4db577d912a668c883bd0a2c6fa5b6a369a2a8b0460c643cfdbd1eb525",
     ),
 ];
 // Native Detcore's fixed-gate publication ordering is a separately declared
@@ -33414,6 +33419,34 @@ const DETCORE_VALIDATE_TEMPLATES: &[DetcoreValidateTemplate] = &[
         ],
         transfers: &[(29, 0), (128, 1), (157, 2), (179, 3), (206, 4)],
     },
+    // Generated by scripts/detcore-alloc-recipe.py from a real ELF; compare, never hand-edit.
+    // Toolchain: rustc 1.97.1 (8bab26f4f 2026-07-14); ELF .comment: rustc version 1.97.1 (8bab26f4f 2026-07-14).
+    // Profile liteinst-runtime; features ordinary pinned-root e2e/allocator fixtures.
+    // ELF SHA256 d6dc9573a9d048aea30e9460efcf55807e0f41b84589257363fbad606f821c51; build-id: none (no NT_GNU_BUILD_ID note).
+    // fixed_tls_fn_once _RNvYNCNKNvNtCs5ESfq2jAR2_16reverie_liteinst11patch_alloc18INSTALLATION_DEPTH0s_0INtNtNtCs4NRVxsYgnAr_4core3ops8function6FnOnceTINtNtB1n_6option6OptionQIB22_INtNtB1n_4cell4CelljEEEEE9call_onceBa_.llvm.13005022051577746541 at VA 0x1458470, 22 bytes; INSTALLATION_DEPTH LOCAL8 cell 0x100 (PT_TLS filesz 0x100, memsz 0x228).
+    // Operands and transfers: those of the masked-equal row with body SHA256 babf65d30be4438d443c1b05efdeedaa7829f4bf13bc735f8f1d40d8e11d4bbf.
+    // Command: central full-run ordinary producer at 8a2d37a29631/7163b1d5bad0
+    // Generator: scripts/detcore-alloc-recipe.py libdetcore_liteinst.so --role fixed_tls_fn_once --lib reverie-liteinst-artifact/src/lib.rs --toolchain <Toolchain above> --profile liteinst-runtime --features ordinary pinned-root e2e/allocator fixtures --command <Command above>
+    // Complete 22-byte body SHA256: 780f7b13ddff1a2c2d47259fbcbdfeac0dabe2d8e7de554534881de99eb14040.
+    DetcoreValidateTemplate {
+        role: "fixed_tls_fn_once",
+        hex: "50488d3d68da2d00e873f92200488d800001000059c3",
+        operands: &[
+            DetcoreValidateOperand {
+                displacement: 4,
+                next: 8,
+                key: "fixed_publication_tls_descriptor",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 9,
+                next: 13,
+                key: "fixed_tls_get_addr_plt",
+                got: false,
+            },
+        ],
+        transfers: &[(8, 1)],
+    },
 ];
 
 // Distinct from every historical TLS-bearing241B recipe. Measured in the true
@@ -36405,11 +36438,23 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
     },
     // The stable ordinary gettid-tail twin: the ordinary-transport Detcore
     // image with the tail-jump gettid body, bitmap 105. Appended so that no
-    // existing entry is renumbered. Its native-syscall form has not been
-    // observed, so it has no row.
+    // existing entry is renumbered.
     FixedNakedComposition {
         image_kind: FixedImageKind::Detcore,
         native_syscalls: false,
+        cohort: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_COHORT,
+        incoming: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_INCOMING,
+        setup_bitmap_template: Some(105),
+    },
+    // The same stable tail tuple under native syscall transport, measured
+    // on the retained native producer image: every cohort body matched its
+    // exact template once, gettid tail-jumps at +11 to the native raw
+    // wrapper with its GOT calls at +30/+52, the mprotect bridge is 83,
+    // and the bitmap's panic operand resolves to the 105 target. Incoming
+    // edges are the ordinary tail row's, decoded from that image.
+    FixedNakedComposition {
+        image_kind: FixedImageKind::Detcore,
+        native_syscalls: true,
         cohort: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_COHORT,
         incoming: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_INCOMING,
         setup_bitmap_template: Some(105),
@@ -36468,8 +36513,9 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
 // template at 143 (164-byte body), and the reviewed Buck
 // fixed_setup_bitmap_range template at 144 (220-byte body), and
 // the reviewed Buck fixed_tool_realloc template at 145 (211-byte
-// body).
-const FIXED_SOURCE_OWNED_TEMPLATE_END: usize = 146;
+// body), and the generated ordinary fixed_tls_fn_once template at 146
+// (22-byte body reading the 0x100 cell).
+const FIXED_SOURCE_OWNED_TEMPLATE_END: usize = 147;
 
 fn fixed_naked_publication_present(
     witnesses: &BTreeMap<String, AuthenticatedDetcoreOperation>,
@@ -44342,14 +44388,2601 @@ mod tests {
     }
 
     /// Every (path, size, digest) binding `CONTENT_REVERIE_CATALOG` has held since
-    /// this list was added, in the order each was bound. It is append-only: a
+    /// this list was added, sorted by (path, size, digest); the order each was
+    /// bound lives in source-control history, not here. It is append-only: a
     /// re-bind adds the new tuple here and puts the old one in the rejected-prior
     /// list of `content_source_identity_controls`; no tuple is removed. Bindings
-    /// from before this list existed are not reconstructed. The seals below make
-    /// a removal visible in this file, and
+    /// from before this list existed are not reconstructed. The row seals below
+    /// make a removal visible in this file, and
     /// scripts/check-catalog-bindings-append-only.rs refuses one against the
     /// change's merge-base.
     const CONTENT_REVERIE_CATALOG_BINDINGS: &[(&str, u64, &str)] = &[
+        (
+            "Cargo.toml",
+            706,
+            "c16e991c5e8ba091ada2475358a4f5e4fc17c5b8aa9f82d7877ec3a7cac3d50b",
+        ),
+        (
+            "Cargo.toml",
+            734,
+            "01cf75ae8eaebafe2458537472a03959efe3b136684207b106a9c027d7472b5c",
+        ),
+        (
+            "Cargo.toml",
+            747,
+            "1e5c2f2b861c13ab08a1ef5f64827eedfdfa7929b3075711bbb01622aa56d986",
+        ),
+        (
+            "Cargo.toml",
+            769,
+            "e81be8f287b2e40d783525204fbca6c4dec2c8cb9f6817ff7dbed2ba53c6fd11",
+        ),
+        (
+            "Cargo.toml",
+            791,
+            "f4c2f3f57486b4e023b61bf1a695a16677e7144d8da7d8ff2ccbff8967ab87f8",
+        ),
+        (
+            "Cargo.toml",
+            1230,
+            "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6494,
+            "ca20b0547879c0d9cd83916f89783efcd2890983e0eabdd8e0932a9b4f13b232",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6495,
+            "2ee5115d633d33984ebfae0d5debd0278596536e8866587a25b68f26940b63e0",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6700,
+            "963157dfe127c39634f3047e3e21cd7ae6e5e37814be5bc3a763057f6a9f330e",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6710,
+            "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6710,
+            "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
+        ),
+        (
+            "reverie-inguest/src/guest/alloc.rs",
+            46692,
+            "05d881f55c0c89e41c86b8ff5521b13430bbbf7d2bd72a6cf430b9e2d7be118a",
+        ),
+        (
+            "reverie-inguest/src/guest/alloc.rs",
+            48718,
+            "adf163e2d1d4d83c7f4a5518c16e676ff60f770f802126f51151d0dd04f23041",
+        ),
+        (
+            "reverie-inguest/src/guest/clock.rs",
+            25951,
+            "34d773ff0b576151381353320eedc4a082ebabd081a1c6d59871470c91a5a503",
+        ),
+        (
+            "reverie-inguest/src/guest/clock.rs",
+            26432,
+            "a58f4388809fc4998398b77ac4952cd31a1ab67c1e134dfc6fef253fa630925d",
+        ),
+        (
+            "reverie-inguest/src/guest/continuation.rs",
+            46450,
+            "a25e871591adb957ed150a3b2007b31bc671f9d330e6a861fdab391b3df5ed25",
+        ),
+        (
+            "reverie-inguest/src/guest/continuation.rs",
+            46459,
+            "96f958b6b9f785c24fcfa06a825a2778988c207b8312b7c1440b0856fe2314a2",
+        ),
+        (
+            "reverie-inguest/src/guest/continuation.rs",
+            49884,
+            "34d5e28175933fae1b77205ef0ba1e10648d92377eac7f2d445b79ae12208c81",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            406223,
+            "f31ba739d85a7671bb57d1c7f494bd6d751c296431bd5bd47a8e9d39966f32a6",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            424647,
+            "e2704b332e4106751c232cf59ca0bffe59463c4a54fda100c6ae46516736b927",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            426999,
+            "b70381d892784ffe85fa93652b9e46620170bc0cb2f433bd4f2bf77cdcaaa402",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            433056,
+            "80d6e9d1fdac196a7d745d567a6437e154bf05fae64e29b0ee7094fc9eb1c083",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            442120,
+            "e1a22c7e739eaf5005295b0f859692c98b9f6e113695b2677cc37868edc10bc9",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            454643,
+            "5cc00875e963e66f5f9c0fa0a8db5b31b78f11f64848b0425c641a604e3f90a3",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            685921,
+            "3e3b6d7662f07b286014429f0c6a04c4954bb1f081345a43be1454ed4e57d310",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            686002,
+            "9640baa3d0b23ffd4abc7c266a5b1390b52fb6360138ff2bffba0f127373b435",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            686691,
+            "f668697d1127cfc7dd4ba80f5b28b478a47e7b177573fb6c25b43df2cde72909",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            700370,
+            "be33c3646c8d6c77a9793a6657d13611bf5f088c7778f6dde4baf90b0e4978d3",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            765912,
+            "201861f94496acbee46a45e82754f8c7ecde584e46bc191e5fa29548b9587e7a",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            765993,
+            "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
+        ),
+        (
+            "reverie-inguest/src/guest/host_linux.rs",
+            25125,
+            "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
+        ),
+        (
+            "reverie-inguest/src/guest/installed_tool.rs",
+            35986,
+            "cc560e970e06233c2edb8e54595ddae617ca857d0969d714151134e8c86c09da",
+        ),
+        (
+            "reverie-inguest/src/guest/installed_tool.rs",
+            36668,
+            "6202160ffd24f3db7443098ffddfc2f6e12435b4767b957c04521532ae11dd13",
+        ),
+        (
+            "reverie-inguest/src/guest/instruction.rs",
+            25458,
+            "98417972e3a1db14435f9e235b841b838b32a201c278780fbb0bd6a9d79169d5",
+        ),
+        (
+            "reverie-inguest/src/guest/instruction.rs",
+            26491,
+            "4c1dcc8b83d6ab9088774ca75761a63e0e24cc0ac7dc1578d60d85c4c6258fe1",
+        ),
+        (
+            "reverie-inguest/src/guest/isa.rs",
+            15627,
+            "f7c8ae886b4b8450ce4ca7867bdcbfa7890a7d89b679e7e6a421a56fc7497724",
+        ),
+        (
+            "reverie-inguest/src/guest/isa/aarch64.rs",
+            17629,
+            "735c5827a1ed85f6808733887dfe2ce568fd777b46d1851685ce58e6a06470bf",
+        ),
+        (
+            "reverie-inguest/src/guest/isa/x86_64.rs",
+            31237,
+            "eb8cff672a8a84060132a67070a9d4a16e323e8725ca2977c63035fb228521cf",
+        ),
+        (
+            "reverie-inguest/src/guest/mod.rs",
+            2422,
+            "c92177576ab8dda0aa36876075877e35ff98e5acae1b0c1b67539e28317aab49",
+        ),
+        (
+            "reverie-inguest/src/guest/pidfd_self.rs",
+            4857,
+            "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
+        ),
+        (
+            "reverie-inguest/src/guest/rpc.rs",
+            54818,
+            "efeb70d95dfdad205ff00a0d885741d28917efbb7b6908750c51d275454af2de",
+        ),
+        (
+            "reverie-inguest/src/guest/runtime_mask.rs",
+            31555,
+            "a02f801df3187185afb7d05357f753f26e7309462be7d3be67856500e9d45ecb",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            55729,
+            "85ca6bb23aca2309a91524aea5e7dab733ab0be384ed155fcc4f822d92eb1cd4",
+        ),
+        (
+            "reverie-inguest/src/guest/signal.rs",
+            40726,
+            "be85ab5df679525272409d50ec20c90a6fbf474621e8b7e79a9a8fee66b41353",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            28887,
+            "fccf7936590e1458419a344c44e0986b390bdeb4a9b0b9c32fb386721bfe3ab5",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            29482,
+            "17686c4cf863478c8bb2d11c06f40cb61bea8394e34aec34ddfbf59d2274f639",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            30962,
+            "de5d4a80d7a7f5d60328d84f82dd8033ad13b72697d071a5dfe783bc202923a6",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            32284,
+            "528db8efdb6a6b4d4196439f35de53dd4fcc60714befaa11805724320aa8a065",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region.rs",
+            52895,
+            "ca12300ee6d5ccffb72cbf7d095abf73b0b37dc510957d026f2c246d810c913a",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region.rs",
+            61922,
+            "8a0580d8f15bc3c783ef783cfe246f586050049c94d2669ac786b9f5049bb1ee",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region.rs",
+            67501,
+            "0fddd8bf75adcddbfd178a85b4bc0fea45bd6c16a791d9a4b3603ce952216bc8",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region_arena.rs",
+            16617,
+            "f20a635748faaad7e568cb3786d6c91576b25a03fb9185f70ade34e9f3eb4daa",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region_constructor.rs",
+            47324,
+            "7d62d70deb74244b71b4e00c0325afd73667babe7018ccf38829e5bee534460f",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region_keyed.rs",
+            24969,
+            "272e5e3bf719e317f54551fbf174ba8a1d5020373356102d9003fbe77a512be1",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            144269,
+            "def24cd44c55b43e78759a1f87aac9eb227bb98b1f178b5aaa700a10249ed646",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            158662,
+            "9ee9484eb9755746b296073d8ac5858f904c6b90d2b3a4fe468c00411ad45a55",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            162562,
+            "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            162574,
+            "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            163201,
+            "bdd2003362c78505a7d1ff89a7698e63346a0f38c35051ecd2542c2e25efcf59",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            13478,
+            "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            25470,
+            "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
+        ),
+        (
+            "reverie-inguest/src/lifecycle.rs",
+            10589,
+            "aca81cb3a1067d6f1ac4b4717f18c4637a8850470086c7e1c23b225959fc708b",
+        ),
+        (
+            "reverie-inguest/src/signal.rs",
+            13338,
+            "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
+        ),
+        (
+            "reverie-inguest/src/tool_host.rs",
+            29756,
+            "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            502,
+            "fad4de089d2d6c7ec95a425a37277bd5e0d93f0ec874ddbee9f8fa45d78f752e",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            514,
+            "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            514,
+            "33c210408b65cfeb7577fa2ad201f7bc8eacd3e44295cefb315e10cf3e2f1d09",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            518,
+            "e9cd4eac53fb454640e75e640e93957298db66ecdbba7302c0ed79ef71a3e9fb",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            49430,
+            "4a2c6fafef085ed18cb87c66f048c15b5825f9eb6d3c068a6da90dcb14981829",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            51471,
+            "d208d83f330b3b10348fbe9811c952eae5c6399f9f210a1bc219f8f519bcba64",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            54917,
+            "64cc4dd0049d6c50a9c216371592c0590a3577063c2874e42125488c4fb7aa35",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            54917,
+            "93a27a389f3995ce27daae2fdd812c95e2eef77d343e9f8b511d92be1b901988",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            55140,
+            "763695e713873b605ca8cf20c1f44377b8ac8eb4de5d04982047d14585d074fa",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            55154,
+            "ba2d1a6486e17762199053fa44e5f51ddd4b8da1a9c13e957ab331cca3234006",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            55168,
+            "a49de665049d98780ed59832387cb8017687527f961c822105fd0e47aa11f822",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/optional-zero-a03.json",
+            130343,
+            "4463a36c54c10c986a68be0c3656ea21329de269bfe4a82488c89b4b1ef705a8",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            284108,
+            "e681ba4a4d55fc841dc4107b1665d3c03edde4f5ff2daf4b4f0ac51885bed582",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            291996,
+            "69d477708a5132b937a26aa6952584e6c94cdd4ab9d2a5e29aa2b2f1f22d5ff5",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            293891,
+            "6c6b1aeef3813be229e541f4aba807c9f6e27f799c2d02067c8ef26760cfe89b",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            294744,
+            "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            294744,
+            "df5c995ba799d63ed5828626a52e3a1f9ceca4655da2c8f41f5aa72abc7a2372",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+            34149,
+            "74c4491bab5e935d555d9306718dfbb01597c4771d9ba7454b813232570f3a89",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+            34281,
+            "9103057bf0e1fa576f53879c2bd024edbea79b20d08e4d5857facc367ac7326a",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+            20712,
+            "f29f4ce995093779f8af596e9dd0fba76f60f73da9e46230a4f2c38fef40b9a1",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+            20764,
+            "1ad5f851da20ba46764d13b5733fbfbda9bd291f1c794382b8cba6c6d3884d04",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+            9427,
+            "c9203a45dde54743969d6ff79ef5d53138738e894cf613ae650e3f4f6339099e",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+            9479,
+            "5c4f70a869780640de8d9433b689acc68ba67e27acb4e7ead48bd3645c85cf7b",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+            18097,
+            "32d4f8bc715befaeea69c124f54b14f5e396e9eac6188fce0a04c88d3c8d80bc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+            18149,
+            "b92b6ed72253894cf5537da2ab38ebd0e7dbe5654ebdd47752728b0530f1e9dc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/native_leaves.rs",
+            30116,
+            "d0416981ed42c74e04a19f02fd39f043599ecd871777b1d02b26a6e91b2c660c",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "7a6d9adbdab1f17c2c458986cff499e61fe8c0a38b3a58885054d98b7fdc60b9",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+            83186,
+            "b568a674b69e960aa26a3287bbd0803518aeb9d6fd529f4f8095ed1a2cea2fde",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+            94265,
+            "f611b85197795bc53fcd6524b26b819446ff6c3f3136e927bca38c6fb97eb43c",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            35240,
+            "3bcced9c84ed853d04ed5d99931a74a983a9597c1555ad66cea91dbcf9889090",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41035,
+            "ba95d4b7c18bb76f86943fb5499019bb07696fc7fbbdefa03f9c3903856507dc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41076,
+            "21839c56aaee95a3c2c83dfaa22ae579265fd0a35624863b0b04e8e1ac34dbbc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41630,
+            "7b657b568e71103fa60d6a27ba26017de172f3bb8bd94f699ca5f48f98d43f3a",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41630,
+            "e1dc0867246d0a206adb942b8ddd166367d9eed73bb2f3437ee6707ab780ef8a",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41630,
+            "ec2fc219c5b436da53637a6ac49d8ec5d36eb537e41f213ba1db07037c4ccdf7",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            42075,
+            "bc1bedad0df1d0091cf9c8348f11f7696568b59202eac56201703ef38384d17d",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+            53114,
+            "7a7ed42c8051003e24f342c8e47ccc328cafb91f43e833c20b7edc8d4949ea23",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+            53218,
+            "c55131224befed91a87aa8967b5d02955a8a53e9db9827a2e5ae30650a3e063a",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site/caller.rs",
+            53493,
+            "51e9bda17ab26329e7ae0a18e1382261c084b24a65995c19e9cbbd98656a803c",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+            41738,
+            "58a79bacbba2daa0f7a26bc147555e4cb95a24fd7c69d7ae62e67905387e5c44",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+            41842,
+            "2d6abfd4f6e25175547230fe814d2b867d6f1f053fd28e6d2bbadf08ba2847bd",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            44390,
+            "bb1e19542aa5db52a9d7338892dc7b122a9d6a136ff594c3018041077f563e95",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            48972,
+            "dbff8fe036562ceae35eb3d7c5c39f83d679698a3ce4c368a55a0c60cb49dc54",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            49362,
+            "acaa0ea0162f9a603aef16a0d769a2d78dd979cf32d87dc36afe237f2ff20bde",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            51563,
+            "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            54161,
+            "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            57467,
+            "d10f9cff1d91ef2574991d46ceb3651d7ff51446ef9c5a07483265ab5aab4c98",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
+            323,
+            "dceebb278ea1d8eac22e4586cccb514515a0975094bdcf2a59cf7b6ce6832d07",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_member.rs",
+            12456,
+            "a09edf665fdef9480e559d6d88302c6055067df809494e89a4ab0c7dea40f5d5",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_memset_member.rs",
+            16456,
+            "ad476420b823fefdaa7c6d1d781af44b19a8e2ba93b2cdb7c475c27486defa20",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_memset_source.txt",
+            1128,
+            "aa843bcfb5b75e232df8d26dab6e5cec4f7123b33bebe655ce957f95f839f2e1",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_set_thread_area_member.rs",
+            15104,
+            "55a308d6862950454c4f2014473f33478dc220bca60e6427f21648ecf23a62b3",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_set_thread_area_source.txt",
+            395,
+            "9a6299228be5f8f467652263e8f98c1f9ab2e0937243589b8c5642f0ebe3236d",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
+            21838,
+            "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
+            772556,
+            "6aeac2a90bc79dd3cdbeafffb0c8081e67a17cdd34dec1bc85f379dc57887540",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_member.rs",
+            807404,
+            "04ff07ffea256146614bdc1a91b6b0bbadadaf2ad907416173d38095393de724",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_owner_member.rs",
+            1191856,
+            "b918c5dd74976dc593edf27c5b0f7cba9f34f3100c57a7963bf42e3d731bffc5",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_libc_member.rs",
+            55656,
+            "3bab7521b595ec2000429a78f28f9aa068d1e99e39d89c0f2723474accd79c92",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_tp_member.rs",
+            45656,
+            "947830c8caee21ca600939d2c13c719eda58f88175fff1c64e89eb7b6cddf3b0",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/selected_init_v12.json",
+            14075,
+            "1813a5af6b45159a6dbb822aead73abe97c23f8049d57fec073098d89e599764",
+        ),
+        (
+            "reverie-liteinst-preload/Cargo.toml",
+            980,
+            "361ea95977cc0a6c9dfc06142603692ba5d3f5f9c0c767da32584ce1fad561fb",
+        ),
+        (
+            "reverie-liteinst-preload/Cargo.toml",
+            980,
+            "4853e2f273fa7a60306bc5aea84987325778b923d64219c7bbf8b57098b62f1d",
+        ),
+        (
+            "reverie-liteinst-preload/src/lib.rs",
+            1301,
+            "5d8059e7b6924429422672eda8f96c11e1163d684232a5d856f7ab4deaefea28",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            6685,
+            "74ccbbbf72f7921dfad0e0adafddf414be8ab5d5f6ea2a8a2f15d842d65db9f6",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7026,
+            "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7123,
+            "4cfe9b1111ce2ae88a34dc0d3e142004eb440741a6e51d46ea8c704359ea51a3",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7150,
+            "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7150,
+            "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7152,
+            "8a15a457251b10933a8d76b55b6582359058e8be301037098bff77789f227656",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            35079,
+            "c9cc60ee4f7f4aacaa762b7eee27e5263e3269e558d2fa08af5a91f43627ac94",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            35663,
+            "f90201e80854dda44cc9d76fdbf3fa45a01970baf6ff0b211a2f667c2401b50f",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40823,
+            "4017332b6de2a6e32bb31b816dfc2b72f16b69200916cdfedde3ed978d17cf0e",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40843,
+            "27053ebd4996230b8fb19bfb21e0a56c431e73317efea7dae7591e84443d774b",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40911,
+            "e1c1997e7408bdf2cc29c9fe6a932f1ce6853a8a217a2b90fd8db480d17767ef",
+        ),
+        (
+            "reverie-liteinst/src/patch_alloc.rs",
+            26591,
+            "62646a8519771eabf5a43c6dcb351d49d0ba6b8c8bde2e5d6defeda7fd79bbd0",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            85905,
+            "ea92693acc4953306e7a19579f9965eaa3f2cfd36d963b372b66d53bd4b08141",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            85990,
+            "a6115c160ec28cd2959509c96ab2e64606c8ab26317066d0afbdb5cdd96999d9",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            86819,
+            "3c0edf0e8e0717124d34160c9f4e0bad268430c23dfafbfe1945352504aecdd3",
+        ),
+        (
+            "reverie-loader/src/mapped_inputs.rs",
+            17803,
+            "81cd7474215ff617fb1bc16b236461d4deb33697c7d559130f4bdb98b0f0e2c2",
+        ),
+        (
+            "reverie-rpc-transport/src/blocking_client.rs",
+            41752,
+            "231274923759cb4351f265409b9c23370fe5b7ee8cc88b8b324bfd07b5e8b456",
+        ),
+        (
+            "reverie-rpc-transport/src/lib.rs",
+            5043,
+            "5bfc05680ef93b8ae846a4cafa96c16c4b6e3db0582064289644b20496ac800c",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            129298,
+            "8aca80d978e602a386f46c0331b31653b7adb7bbe0a83b097670168686754f34",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            129308,
+            "bb28ab47adcb8b52ec950dac8b0de058b88b7d3228758e678d2ae9a0a57d9acd",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            138996,
+            "5a19e54f85a22776cd18772d3023a2827bd95f42242407fc517044e014cccbfe",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            138998,
+            "1cee90c1842b26182d6b79c42dcb0b34d6eca7eb59f53ec5f00ee0d5d74ce4a3",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            144917,
+            "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
+        ),
+        (
+            "reverie-rpc-transport/src/tool_activation.rs",
+            17031,
+            "3195980ecdb940374c21fe38ccb98839798d078aed929b69edb179283b87536c",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1218,
+            "586434630c0c530dad5e0c8e7703e5569018315d09a64927eaf87a42c91a5a99",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1218,
+            "8f3141b6c76d332ee341eac20561b1884704eb5d41d9bdf4d28377381269a6eb",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1275,
+            "30c62a28c06a928255988eb70148ed121a93705b646e8f050b7b78bfb4ecfb6f",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1292,
+            "e67f31883496075dcb2ef3b1183d09cb1d3140e024d0c64f866f12332d4c61b9",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1293,
+            "f1ce8b0305c6a6f488a7f4dbebc1360f06274faf6d2825a7bdb854dc717dc71d",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1314,
+            "991dd38fa7b1bf4b064c0131717156bb2e4eaa0e1fe5c9209d008ba2aaef5134",
+        ),
+        (
+            "reverie-syscalls/src/lib.rs",
+            1194,
+            "b24191133b84f9d7e2c76a1ce59b289c3735d9cf40590571a070481ca53d654f",
+        ),
+        (
+            "reverie-syscalls/src/lib.rs",
+            1504,
+            "c59a078f2edac85a279d6ed02dc319d34f25c638a96319e5f569b827150f2fe5",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi.rs",
+            8010,
+            "b53401a44f221eed48d02d30221ff7463e2b1c4ff5f09b083ba80d0902282110",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi.rs",
+            8696,
+            "ff08eaa565df48839bb298d7ee3eb72deca2cfd870a7453e05efd821b0b29dc6",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi/socket.rs",
+            10201,
+            "80277acf8b49f71d8162518730cc3085bb6373b9a2889df08cab3126b1c538eb",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi/socket.rs",
+            11485,
+            "512741c86e0350c19351b19c3f125aa14314d1c8e8f599cb05112d3dbe154cb1",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            19493,
+            "7292ea41830525c114eae8d2acf394dee1accd7a48804412c446c6737a181f23",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            26923,
+            "4de43d7e4b4883226c02ade760f43d29cbb155f5b7d5dd076845f6b6a16cc7cf",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            38530,
+            "9d058f84cd60f73eb58432e347deaabf8edb56f53c67df0d74c9b3ab29a57590",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            40274,
+            "d4c6079f30dc733e19f7e6ef2ed8fd961ac368aabf84b14e759b86821e5b994a",
+        ),
+        (
+            "reverie-syscalls/src/unsafe.rs",
+            11859,
+            "a73eba7cee6d83492cd8bfb7f4e0fcc3c5bd663f4c8ab34fb1ecdb7d0bbc0bae",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2307,
+            "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2307,
+            "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2372,
+            "d6b88aa1724c0a7da989fcbc2eafb22e68d5643b93c48ecaee6e8dc531280d36",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2373,
+            "632b995fb8060c8cd780b0a819440cbb9a94cb124125d6d3c08b7d67d646805e",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2374,
+            "44d6cb89476ce1330a972f4541c8c29d54b89c2b88c7a741ce6dbfa320bd75c1",
+        ),
+        (
+            "reverie/src/guest.rs",
+            110256,
+            "bc36728d33e68881868a2a450e3317d6a29bb838180287894dcfe6bcc0084bac",
+        ),
+        (
+            "reverie/src/guest.rs",
+            111782,
+            "917155dfdb48fbf274034279acae8b46d9bd17c65a59bce3e95f7850cf6a31bf",
+        ),
+        (
+            "reverie/src/guest.rs",
+            113811,
+            "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
+        ),
+        (
+            "reverie/src/guest.rs",
+            115027,
+            "99fc363ab312a205f6724c640358392749b8ce791c802bf83f829d195a30d8e6",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116067,
+            "8ee1d69318b5dd0eaf78b865cd0a0a5c73bde190c82c33cd363043c703771fe7",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116526,
+            "bf4dfc466c6b9836b6941d3a549bfc5e21c4aee1a084bacb76fd7bf1dfc93b88",
+        ),
+        (
+            "reverie/src/guest.rs",
+            118782,
+            "1b54cfa3a132c22983d46bf482ae4ed1cea86fc9c592ecf13ea9553fb724dfd9",
+        ),
+        (
+            "reverie/src/guest.rs",
+            119998,
+            "74edef8efc12e9cd8a617b928ada037a3039fcf1d545f3ec70386f2958340f18",
+        ),
+        (
+            "reverie/src/in_guest_rcb.rs",
+            8240,
+            "62eac925b053b3c21e3292e0ae7c4bd469b4259e9cdec87b2b1f019d7b2a4837",
+        ),
+        (
+            "reverie/src/lib.rs",
+            7201,
+            "1c657bd9280262618b1ce11e0bc7a7aec2af748c409fb9de3b118657cd390cb5",
+        ),
+        (
+            "reverie/src/lib.rs",
+            7313,
+            "1f59bde4c90231b1ed12b23e8544fa47007d7e2e8758c8d86d246bb38bf15718",
+        ),
+        (
+            "reverie/src/native_syscall.rs",
+            18119,
+            "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
+        ),
+        (
+            "reverie/src/perf.rs",
+            83433,
+            "20f3002e6864a55cb759e95be7b82bdaaf0680bf238487f6f16c5302eceeb40a",
+        ),
+        (
+            "reverie/src/perf.rs",
+            85947,
+            "abe08b9c49893d9df3252caf60cea7e9364d3280d4e9c848cee816f5696871d9",
+        ),
+        (
+            "reverie/src/pidfd_self.rs",
+            21903,
+            "dd5e46c1ae38714c99dc146a95099787b6f9b92f1dfeac0d5f1c8e385a76b764",
+        ),
+        (
+            "reverie/src/pidfd_self.rs",
+            23483,
+            "55a70b78d3aaf14ac8b330b0a9b5e2109b5a1b96818967cf13ed1cbfbc5fc129",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8175,
+            "9ca37a8ef80bc02e2282f8f823fba954ad9d86a7be26aa5968347cd44305cba6",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8462,
+            "88754c17f24ed582aa24bbc485c8eca5ee0b5a25ad191b2811107c918eecee39",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8462,
+            "de1fc186e000181ab776086b8266a4c668f626cc1d63dc5c9c1c5066d6d062d8",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8655,
+            "3f64b1db169aba5aacbea920f43b625ff1f8c464d0b8591848c8ef985494ae22",
+        ),
+        (
+            "reverie/src/pmu_config.rs",
+            79136,
+            "58f6a6e0fdaa52173cbd4e252574e5868e8e2973712621f93b98e36eec1a7649",
+        ),
+        (
+            "reverie/src/pmu_config.rs",
+            80031,
+            "bcbe9c0182cec89f26761b4aaa261b1463335cc1179ccd5a83acab72316bdec6",
+        ),
+        (
+            "reverie/src/reserved_input/mod.rs",
+            17622,
+            "bc5ccc57598ce3fb9ed9752433960f68c120f36c70c8e449659c2421a7849476",
+        ),
+        (
+            "reverie/src/reserved_input/registry.rs",
+            112423,
+            "a345a0f79ff904aa032b16753ec7260b5448e92ca53f1b0af7e572ef70db10b3",
+        ),
+        (
+            "reverie/src/tool.rs",
+            80301,
+            "89ae1888619a96b89c1adbcd6703b55c78af093de55f6a2e362af152c4fff321",
+        ),
+        (
+            "reverie/src/tool.rs",
+            81727,
+            "247f65ad00154dcaa21be8324e2315f30658df52c51c9db91717aab6e5bc64c1",
+        ),
+        (
+            "reverie/src/tool.rs",
+            90715,
+            "ad286d81cf90fac13b4b377741f5e3fdc6e28c577a34ff4eea24480dab86fdc3",
+        ),
+        (
+            "reverie/src/tool.rs",
+            90821,
+            "a01f3361fecbb93e230709842872250f4f998876c779a217e9b39d4083159a88",
+        ),
+        (
+            "reverie/src/tool.rs",
+            96122,
+            "99ee11a39403b715271e10340476f90e6b866c2d98601163939f64711f0c2838",
+        ),
+        (
+            "reverie/src/tool_configuration.rs",
+            12136,
+            "4ff810b6d3dc814e937deab612495ae0b19351dd584cdccef87004aa81ef6e07",
+        ),
+        (
+            "reverie/src/tool_outcome.rs",
+            13455,
+            "09904e7dcaf30866b7a4b64871a18efbaa586cf2fe43c5601e068c5c1a3778b3",
+        ),
+        (
+            "reverie/src/tool_process.rs",
+            12833,
+            "2c45ce4db577d912a668c883bd0a2c6fa5b6a369a2a8b0460c643cfdbd1eb525",
+        ),
+    ];
+
+    /// One seal per recorded binding: (path, size, digest, SHA-256 of
+    /// `binding_history_encoding` of that one binding). The table is in
+    /// bijection with `CONTENT_REVERIE_CATALOG_BINDINGS`: both strictly sorted
+    /// by (path, size, digest) with no duplicates, equal lengths, and row i
+    /// here seals row i there. Removing or replacing a recorded binding
+    /// without its seal (or a seal without its binding) fails
+    /// `binding_seals_hold` in this file, and
+    /// scripts/check-catalog-bindings-append-only.rs refuses one against the
+    /// change's merge-base. Because each seal is a function of its own row
+    /// alone, changes appending disjoint bindings commute.
+    const CONTENT_REVERIE_CATALOG_ROW_SEALS: &[(&str, u64, &str, &str)] = &[
+        (
+            "Cargo.toml",
+            706,
+            "c16e991c5e8ba091ada2475358a4f5e4fc17c5b8aa9f82d7877ec3a7cac3d50b",
+            "24563339c7431dd9912666c03f3610d6d180623357c13059a4b257a4df03926c",
+        ),
+        (
+            "Cargo.toml",
+            734,
+            "01cf75ae8eaebafe2458537472a03959efe3b136684207b106a9c027d7472b5c",
+            "373c87a1eb053d394e173bb96167c2dbb904521a42153fd4274b29bcfdbfd648",
+        ),
+        (
+            "Cargo.toml",
+            747,
+            "1e5c2f2b861c13ab08a1ef5f64827eedfdfa7929b3075711bbb01622aa56d986",
+            "e65e1bb3297397cf2792ccef702888eb23119eef7b294af652e76f9620fd58fc",
+        ),
+        (
+            "Cargo.toml",
+            769,
+            "e81be8f287b2e40d783525204fbca6c4dec2c8cb9f6817ff7dbed2ba53c6fd11",
+            "76710b6664f8bf22505a05603dfb18e6c7cdb1b1e62349aa270c4787232b6306",
+        ),
+        (
+            "Cargo.toml",
+            791,
+            "f4c2f3f57486b4e023b61bf1a695a16677e7144d8da7d8ff2ccbff8967ab87f8",
+            "f814cfed09bc8f3fc049a609a7b89953ee21a33fcc795ab82cb5fe14797711f5",
+        ),
+        (
+            "Cargo.toml",
+            1230,
+            "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
+            "27af93b99661b60171dd44143bd5b795b297b8f1bd3e2b527a6a57bdf3594973",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6494,
+            "ca20b0547879c0d9cd83916f89783efcd2890983e0eabdd8e0932a9b4f13b232",
+            "c6e3a871d51adbb3681349111e3c185144c249a2cb2bad12ffa1e349eebb638b",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6495,
+            "2ee5115d633d33984ebfae0d5debd0278596536e8866587a25b68f26940b63e0",
+            "ad055ccdf22efbcd382498a3902699d29aa68cfe76839f7d955d71b6c370fe64",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6700,
+            "963157dfe127c39634f3047e3e21cd7ae6e5e37814be5bc3a763057f6a9f330e",
+            "fc07bad0bee21cba05d093bf30a3c52a3d36330acc3ec8a165c9f8a8f1c658d3",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6710,
+            "63401a36f335dc256c19189990bb43e1abe473534c00ef02dccf2cab250d6222",
+            "1ae098dcb7a032c3ad811ff4939285209de7056191cf08f5d82c162176513063",
+        ),
+        (
+            "reverie-inguest/Cargo.toml",
+            6710,
+            "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
+            "4aa7a17922443e31b31012420eec34b5cbeae511af21a74614ea4e9d35e1df36",
+        ),
+        (
+            "reverie-inguest/src/guest/alloc.rs",
+            46692,
+            "05d881f55c0c89e41c86b8ff5521b13430bbbf7d2bd72a6cf430b9e2d7be118a",
+            "e6ad9ee3ef5700a7368f284cd7c2394412b45cf672889e6020fb706b52bd6be2",
+        ),
+        (
+            "reverie-inguest/src/guest/alloc.rs",
+            48718,
+            "adf163e2d1d4d83c7f4a5518c16e676ff60f770f802126f51151d0dd04f23041",
+            "8e1944ac5f7b64f7f9470ea9f0e90f2aa5dec0ee1449bd371981c40b99a97dfb",
+        ),
+        (
+            "reverie-inguest/src/guest/clock.rs",
+            25951,
+            "34d773ff0b576151381353320eedc4a082ebabd081a1c6d59871470c91a5a503",
+            "71e7105041745bd4420565f2d3c5a6c2299d070cdd5df0a9424eaf746d791296",
+        ),
+        (
+            "reverie-inguest/src/guest/clock.rs",
+            26432,
+            "a58f4388809fc4998398b77ac4952cd31a1ab67c1e134dfc6fef253fa630925d",
+            "fbafad9514627cad8a0ccb49989f3f4ece2a919f9be6fb3982b5e53fe2c82183",
+        ),
+        (
+            "reverie-inguest/src/guest/continuation.rs",
+            46450,
+            "a25e871591adb957ed150a3b2007b31bc671f9d330e6a861fdab391b3df5ed25",
+            "7a985f920c76970fce98aeac2d88c6a73912e56a19cc467b3bd1bdf68703c50e",
+        ),
+        (
+            "reverie-inguest/src/guest/continuation.rs",
+            46459,
+            "96f958b6b9f785c24fcfa06a825a2778988c207b8312b7c1440b0856fe2314a2",
+            "e57bf4dfe4da437bec32f6211bc1e2534183930e2dd945f8f92be0a40f6645dc",
+        ),
+        (
+            "reverie-inguest/src/guest/continuation.rs",
+            49884,
+            "34d5e28175933fae1b77205ef0ba1e10648d92377eac7f2d445b79ae12208c81",
+            "82ec039ef092c39f33256d9a9aa1e9a53c1fa9017e7cc9dd99b16f3f3df82d87",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            406223,
+            "f31ba739d85a7671bb57d1c7f494bd6d751c296431bd5bd47a8e9d39966f32a6",
+            "dbcb39ad4bed409b1c0f9464c2451d149065ecccd96746b12e0a8faf918e95e4",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            424647,
+            "e2704b332e4106751c232cf59ca0bffe59463c4a54fda100c6ae46516736b927",
+            "01beb49c7f3da30563af79a3d5a884f85709fb5cf9bdb4747d91b7d17f3efbb2",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            426999,
+            "b70381d892784ffe85fa93652b9e46620170bc0cb2f433bd4f2bf77cdcaaa402",
+            "2d82082299892800981c511394b12c5918a4d26aba122b9e5904ddad7b1d7fc5",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            433056,
+            "80d6e9d1fdac196a7d745d567a6437e154bf05fae64e29b0ee7094fc9eb1c083",
+            "ae4c76c0503bb88821571f86e0a2a7e9367792f38d057b43771162123210bc0b",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            442120,
+            "e1a22c7e739eaf5005295b0f859692c98b9f6e113695b2677cc37868edc10bc9",
+            "28f77a712a1cdd85775adea3c5caa2af919b11f33b7400d4b2e9f74a0ad0f891",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            454643,
+            "5cc00875e963e66f5f9c0fa0a8db5b31b78f11f64848b0425c641a604e3f90a3",
+            "0173f4a2ec62918fb79f5cb23b2ff897ef8f4333d42afb9cc101189c38a81ccc",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            685921,
+            "3e3b6d7662f07b286014429f0c6a04c4954bb1f081345a43be1454ed4e57d310",
+            "1fd2ae2eb54fc6f447d6e4de371f6010a89e163ffa7966c26647d00d9de560b9",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            686002,
+            "9640baa3d0b23ffd4abc7c266a5b1390b52fb6360138ff2bffba0f127373b435",
+            "ada760aeaabd13fc458743ca29ba40c21ce72790bb61fe5d86913bdfd6f36fb7",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            686691,
+            "f668697d1127cfc7dd4ba80f5b28b478a47e7b177573fb6c25b43df2cde72909",
+            "78fb41ec0918dd496c95b1648318e4d47566fc4a81f7681ded1259b8ee9301f7",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            700370,
+            "be33c3646c8d6c77a9793a6657d13611bf5f088c7778f6dde4baf90b0e4978d3",
+            "2ab1b0f563419bb09d6df1fed553ce00d8c7f0b74a4c8b637cab3b879a9587af",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            765912,
+            "201861f94496acbee46a45e82754f8c7ecde584e46bc191e5fa29548b9587e7a",
+            "43acb717c0e16b56d7766e907230b929c2d43be363a109fa7a5da0c592be78be",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            765993,
+            "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
+            "f971cdc3065b4ae89135cb92df20aafd5c18bc1cf67b568138a68b4d97658847",
+        ),
+        (
+            "reverie-inguest/src/guest/host_linux.rs",
+            25125,
+            "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
+            "e4f96959611e1df0476bd3f8e3a30a709815316567b8b1945aad8fb3d872c7bd",
+        ),
+        (
+            "reverie-inguest/src/guest/installed_tool.rs",
+            35986,
+            "cc560e970e06233c2edb8e54595ddae617ca857d0969d714151134e8c86c09da",
+            "0e34f3d4bd7a0646aa8347ddc474d099c36e05cbdd8d18417e729d520a806744",
+        ),
+        (
+            "reverie-inguest/src/guest/installed_tool.rs",
+            36668,
+            "6202160ffd24f3db7443098ffddfc2f6e12435b4767b957c04521532ae11dd13",
+            "bf4b46ed907de494646dc5f7dc2cbe356e1624cfd15a27a715dca7a30e7ac4d9",
+        ),
+        (
+            "reverie-inguest/src/guest/instruction.rs",
+            25458,
+            "98417972e3a1db14435f9e235b841b838b32a201c278780fbb0bd6a9d79169d5",
+            "94e2b6b607cb9c4a46ac4e8eeab649e36e5892809d983c391d335091e47df617",
+        ),
+        (
+            "reverie-inguest/src/guest/instruction.rs",
+            26491,
+            "4c1dcc8b83d6ab9088774ca75761a63e0e24cc0ac7dc1578d60d85c4c6258fe1",
+            "781c0df8619841719a8f7bf20510dc28c54a6e4b7fb11092dd10a4b1f473f4ac",
+        ),
+        (
+            "reverie-inguest/src/guest/isa.rs",
+            15627,
+            "f7c8ae886b4b8450ce4ca7867bdcbfa7890a7d89b679e7e6a421a56fc7497724",
+            "4633db86a08c623927f4d322cd06825064af99ff18296697257422db211b924b",
+        ),
+        (
+            "reverie-inguest/src/guest/isa/aarch64.rs",
+            17629,
+            "735c5827a1ed85f6808733887dfe2ce568fd777b46d1851685ce58e6a06470bf",
+            "b44cfd0d7254333eb6438f1b38bde6cf80dd46420ffda3003a89fea4d4da39ea",
+        ),
+        (
+            "reverie-inguest/src/guest/isa/x86_64.rs",
+            31237,
+            "eb8cff672a8a84060132a67070a9d4a16e323e8725ca2977c63035fb228521cf",
+            "95c920792f0d47435162d0e757ac43f3dd3fa22fbdbc9d29383af02204821e20",
+        ),
+        (
+            "reverie-inguest/src/guest/mod.rs",
+            2422,
+            "c92177576ab8dda0aa36876075877e35ff98e5acae1b0c1b67539e28317aab49",
+            "2c7202b481e6d33609e51ee81e3f84c4b302b0832ae8be20817a68ffd20fcfee",
+        ),
+        (
+            "reverie-inguest/src/guest/pidfd_self.rs",
+            4857,
+            "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
+            "1addaf442dc89ec6ef4d704868f0cde6dd43977c17194e6915418817f2762a62",
+        ),
+        (
+            "reverie-inguest/src/guest/rpc.rs",
+            54818,
+            "efeb70d95dfdad205ff00a0d885741d28917efbb7b6908750c51d275454af2de",
+            "15facaad215b80a0442e6e04d07255c2ad3be55746d90b2227986ad666e3637e",
+        ),
+        (
+            "reverie-inguest/src/guest/runtime_mask.rs",
+            31555,
+            "a02f801df3187185afb7d05357f753f26e7309462be7d3be67856500e9d45ecb",
+            "0c9e0c8c2624d5c7d9cc1e51f19fc6433e550e11a74507540daccf0c4e0dead2",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            55729,
+            "85ca6bb23aca2309a91524aea5e7dab733ab0be384ed155fcc4f822d92eb1cd4",
+            "4473b6a48a9e733e37ce4a934b94047a47f122ce9509823d283a57646edb6515",
+        ),
+        (
+            "reverie-inguest/src/guest/signal.rs",
+            40726,
+            "be85ab5df679525272409d50ec20c90a6fbf474621e8b7e79a9a8fee66b41353",
+            "7243bef1d252f798fd1e4748512fdc554723349fd8595aa53be3031014eeff1b",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            28887,
+            "fccf7936590e1458419a344c44e0986b390bdeb4a9b0b9c32fb386721bfe3ab5",
+            "c516cf89ba1b0a2c115c29e8860976e267f2e3fcc2e0d02deb0b494693dd9332",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            29482,
+            "17686c4cf863478c8bb2d11c06f40cb61bea8394e34aec34ddfbf59d2274f639",
+            "0e6cae6bbf5932645ba51483b5e36f10b6edd5e197ddb6aadb6457156c25ee92",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            30962,
+            "de5d4a80d7a7f5d60328d84f82dd8033ad13b72697d071a5dfe783bc202923a6",
+            "13e32942bd7eaa4bd7b138f0d36cbe9e5b7b8773c4ece8046f869e3e9e25c566",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            32284,
+            "528db8efdb6a6b4d4196439f35de53dd4fcc60714befaa11805724320aa8a065",
+            "7aaeb521b00a2f18be0c9349e59653bdb4d8b475e5a3f97e200d0f938a7f8b5a",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region.rs",
+            52895,
+            "ca12300ee6d5ccffb72cbf7d095abf73b0b37dc510957d026f2c246d810c913a",
+            "c2dc11c0dac232e3c3569884b7d4787852648dee6a5e473421e1a63048a55291",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region.rs",
+            61922,
+            "8a0580d8f15bc3c783ef783cfe246f586050049c94d2669ac786b9f5049bb1ee",
+            "5a0a692fb19a7db0d29c05174efa207842c95d2edd546167ceb9d6f4747add56",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region.rs",
+            67501,
+            "0fddd8bf75adcddbfd178a85b4bc0fea45bd6c16a791d9a4b3603ce952216bc8",
+            "49808e47fb5a9290800efe6970c5ca3bb933fdf2219b699c96b8bdbe0fc8324b",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region_arena.rs",
+            16617,
+            "f20a635748faaad7e568cb3786d6c91576b25a03fb9185f70ade34e9f3eb4daa",
+            "9d830ccc5e3544f97a354c40baee8acd9f7117d3bc500dd5ad48a8f1a696b01a",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region_constructor.rs",
+            47324,
+            "7d62d70deb74244b71b4e00c0325afd73667babe7018ccf38829e5bee534460f",
+            "043103e561cd131d6451ad6fd09407605ae31c8d2b596fa5ca06515a6ff97aee",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_region_keyed.rs",
+            24969,
+            "272e5e3bf719e317f54551fbf174ba8a1d5020373356102d9003fbe77a512be1",
+            "77daa2f6bb449a14562aa64fd8e4baa459e70b804b4730dd2d9980aa11d25184",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            144269,
+            "def24cd44c55b43e78759a1f87aac9eb227bb98b1f178b5aaa700a10249ed646",
+            "9f9751390ce17d5187db17fba475729ed3766b1fa740662634d164db402236ff",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            158662,
+            "9ee9484eb9755746b296073d8ac5858f904c6b90d2b3a4fe468c00411ad45a55",
+            "8efb9039c5dbb134cb67027ff0148673ec255ae9c86ff9e3425efd7f2a2e1c15",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            162562,
+            "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
+            "5e8934e0f6de59801a2f6d2c7928b700ce4c02c313ebf2bfc4d5948df8828fee",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            162574,
+            "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
+            "85bc8d022ec2acaa1ae55405b72ffd457f6aa23450a9d49633d8c4e296dc62cd",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            163201,
+            "bdd2003362c78505a7d1ff89a7698e63346a0f38c35051ecd2542c2e25efcf59",
+            "a123d266f81b5a4fecdc464abcd3f1218d98bba14dadd2324c901e6050c69c10",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            13478,
+            "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
+            "7e4ebad5407f5eccc169bab7cebcedce53b9276c41fa6779ab185e043e681e65",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            25470,
+            "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
+            "da05fd5691fa02cefb132fc5bc3e6631d068754e1f00e168e920e41a240b4482",
+        ),
+        (
+            "reverie-inguest/src/lifecycle.rs",
+            10589,
+            "aca81cb3a1067d6f1ac4b4717f18c4637a8850470086c7e1c23b225959fc708b",
+            "d762fcf9d6fe74c2409c7497069f6676e942b76348575de0c0fd25270b225ed1",
+        ),
+        (
+            "reverie-inguest/src/signal.rs",
+            13338,
+            "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
+            "d50c121b6def23413ead6e1e0ad0aa4d87b0a0195f0b26c4c78069e485614244",
+        ),
+        (
+            "reverie-inguest/src/tool_host.rs",
+            29756,
+            "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
+            "19b1c867bf2db41e07c1a80013ca2072b2026b2d4b0838524be5ce4361d07713",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            502,
+            "fad4de089d2d6c7ec95a425a37277bd5e0d93f0ec874ddbee9f8fa45d78f752e",
+            "ff2cf5c1723a789a5fd20630b5322d84dc057de4b38ba3ca967dd5f21dc3926f",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            514,
+            "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
+            "7ac5587bed62a4b55767dcae9507e128610c3d68e57ad6600db07978e09f0971",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            514,
+            "33c210408b65cfeb7577fa2ad201f7bc8eacd3e44295cefb315e10cf3e2f1d09",
+            "75b34b68933202af9cd6b32e05bb30d0b80de9a74a223ddb31930fe7f155aa21",
+        ),
+        (
+            "reverie-liteinst-artifact/Cargo.toml",
+            518,
+            "e9cd4eac53fb454640e75e640e93957298db66ecdbba7302c0ed79ef71a3e9fb",
+            "31bf8993609ac99b90d1fc628e2efc5e69fd15b8716a402e709b3162d24ea9fc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            49430,
+            "4a2c6fafef085ed18cb87c66f048c15b5825f9eb6d3c068a6da90dcb14981829",
+            "399e4d43bc2cccdeb3c93c58551f358afffc4f737ac0ee3bd2ecfebe0150555b",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            51471,
+            "d208d83f330b3b10348fbe9811c952eae5c6399f9f210a1bc219f8f519bcba64",
+            "3e213f4ac639826723aed143dff457b03b979e56750db153d2344e3b4ed33b79",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            54917,
+            "64cc4dd0049d6c50a9c216371592c0590a3577063c2874e42125488c4fb7aa35",
+            "b113a7b3f26d57f0bd9faafdc8041538f0575d89e75261921e43f7002541e1c3",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            54917,
+            "93a27a389f3995ce27daae2fdd812c95e2eef77d343e9f8b511d92be1b901988",
+            "589d5d40c170513b417e12c90306e4b18e740f827d253b2ea0f08808d0b32ac0",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            55140,
+            "763695e713873b605ca8cf20c1f44377b8ac8eb4de5d04982047d14585d074fa",
+            "cd8e35f28b009c9376d208adf9813b38bab6931768fdc244cb28e35b6e0133f8",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            55154,
+            "ba2d1a6486e17762199053fa44e5f51ddd4b8da1a9c13e957ab331cca3234006",
+            "3d3daeb4d8e9bcec5c4b1283c440a14d8b7fd31930be4e12ad84109caeda32c4",
+        ),
+        (
+            "reverie-liteinst-artifact/src/preparation_identity.rs",
+            55168,
+            "a49de665049d98780ed59832387cb8017687527f961c822105fd0e47aa11f822",
+            "eae38acef5e4c35917bd489d1ed32acb1ad6cd81a8a190cf089a1d38536219c3",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/optional-zero-a03.json",
+            130343,
+            "4463a36c54c10c986a68be0c3656ea21329de269bfe4a82488c89b4b1ef705a8",
+            "929c133470bd153746152d36149b60c9b0efdb7845785e860839356c71038360",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            284108,
+            "e681ba4a4d55fc841dc4107b1665d3c03edde4f5ff2daf4b4f0ac51885bed582",
+            "28c2c7f3c1e2c5290ad747b08c6f5fd05a40ff79a4fd90f1764ab8c17b17a0c9",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            291996,
+            "69d477708a5132b937a26aa6952584e6c94cdd4ab9d2a5e29aa2b2f1f22d5ff5",
+            "d78b6736c9e96fa24324acb2640f8a334e47a2b9b46ec84c4e6692f2ef50e0ae",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            293891,
+            "6c6b1aeef3813be229e541f4aba807c9f6e27f799c2d02067c8ef26760cfe89b",
+            "898de2e1d43dd64d556bff7a959f96edcc9f4812b80247f78ddd6effef7cd6ae",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            294744,
+            "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
+            "001e185575b3d2a2a1393555d2540ffa6487e3b29f8cfb767a6cbee422e7c504",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+            294744,
+            "df5c995ba799d63ed5828626a52e3a1f9ceca4655da2c8f41f5aa72abc7a2372",
+            "9cf3b705098f5a22666fc4071a849855f3e4fed1497ed16928cb16e1cc9b9dcc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+            34149,
+            "74c4491bab5e935d555d9306718dfbb01597c4771d9ba7454b813232570f3a89",
+            "f01b8e79769ac0fddf81a1a0a71dc03a088efb8d6ede5067a9c8f0af2c2a8d6d",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+            34281,
+            "9103057bf0e1fa576f53879c2bd024edbea79b20d08e4d5857facc367ac7326a",
+            "c2a62cab8bc6b2cf674fb224f913efe437364ae2fde136a55372fa6b00358b80",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+            20712,
+            "f29f4ce995093779f8af596e9dd0fba76f60f73da9e46230a4f2c38fef40b9a1",
+            "534957153e1ae3527f1be78350b054b953584c5c847466d170aca0a7c51f6123",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+            20764,
+            "1ad5f851da20ba46764d13b5733fbfbda9bd291f1c794382b8cba6c6d3884d04",
+            "f3ef9934c76c7487e89f95ac9c3194993fa3447881c4c0c9c169cf406d3ad7f2",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+            9427,
+            "c9203a45dde54743969d6ff79ef5d53138738e894cf613ae650e3f4f6339099e",
+            "caabf7145f262a8d617be0eebdfffd4edfe81dc18cb0b2f71af798d573138a44",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+            9479,
+            "5c4f70a869780640de8d9433b689acc68ba67e27acb4e7ead48bd3645c85cf7b",
+            "6f811182b46aabb9f701bfa3da9893b52e63bbb02bb6d270e4a7ae149c2c751f",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+            18097,
+            "32d4f8bc715befaeea69c124f54b14f5e396e9eac6188fce0a04c88d3c8d80bc",
+            "3302ad34745370f50724f1aabd38248d149c02dd031fe64b50f85668e24c6695",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+            18149,
+            "b92b6ed72253894cf5537da2ab38ebd0e7dbe5654ebdd47752728b0530f1e9dc",
+            "699fbacacb1e5a3106dbabc0b84452fbfba47720f6004ee18b60d3ca6038ca75",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/native_leaves.rs",
+            30116,
+            "d0416981ed42c74e04a19f02fd39f043599ecd871777b1d02b26a6e91b2c660c",
+            "509585d2ceeb1f0ee834f161b2adfd38fa8f4be98670c6ced769c7359f7951b3",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "7a6d9adbdab1f17c2c458986cff499e61fe8c0a38b3a58885054d98b7fdc60b9",
+            "9fcb615465bb0971a67a2205dfb1b9e717e1896e7aa3d3eaf2f1f849616f1d62",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+            83186,
+            "b568a674b69e960aa26a3287bbd0803518aeb9d6fd529f4f8095ed1a2cea2fde",
+            "0c4dd0ff2d3adea882123470186d724234894038db27c24ffe85633f9f863400",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+            94265,
+            "f611b85197795bc53fcd6524b26b819446ff6c3f3136e927bca38c6fb97eb43c",
+            "640c215df81d20231c45b17e59fc1ded193d5dc149c32f25534bee1789fe4171",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            35240,
+            "3bcced9c84ed853d04ed5d99931a74a983a9597c1555ad66cea91dbcf9889090",
+            "058ca888beac016b8ff161e82f586e610def0d90e5a14fb3e12520830f2c35d4",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41035,
+            "ba95d4b7c18bb76f86943fb5499019bb07696fc7fbbdefa03f9c3903856507dc",
+            "3ccfc99e8fb287893182756f5f1c46c97f3d790835272559b436c2a24a7c0490",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41076,
+            "21839c56aaee95a3c2c83dfaa22ae579265fd0a35624863b0b04e8e1ac34dbbc",
+            "ae0fc5feabb33a9aa757e201b6307e50715ef1b375565a220219db33a999324f",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41630,
+            "7b657b568e71103fa60d6a27ba26017de172f3bb8bd94f699ca5f48f98d43f3a",
+            "1470242b39f827162f9ceef8e0006ded4ac70606a43b016ca4f12f32bd817cf9",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41630,
+            "e1dc0867246d0a206adb942b8ddd166367d9eed73bb2f3437ee6707ab780ef8a",
+            "4a1474187e9f58afe4035ba3b6dd118111172fdf355a23374b20f695b2ef3b74",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            41630,
+            "ec2fc219c5b436da53637a6ac49d8ec5d36eb537e41f213ba1db07037c4ccdf7",
+            "386c0ab2faffcc1184a02cc7dac418746675ce97533ba9a2222bb9a11f398d72",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            42075,
+            "bc1bedad0df1d0091cf9c8348f11f7696568b59202eac56201703ef38384d17d",
+            "63c38465fa804d8e827f28ff2a27ec1a35c2d7ebec8846ec13ee36c70f63f802",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+            53114,
+            "7a7ed42c8051003e24f342c8e47ccc328cafb91f43e833c20b7edc8d4949ea23",
+            "cff15c91c08b08cb974a28f7179f04e8010009e5f869146942f8bd6519f185dc",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+            53218,
+            "c55131224befed91a87aa8967b5d02955a8a53e9db9827a2e5ae30650a3e063a",
+            "a1670cbb00ce7fa2408a2c5e0fdc284dc9e2aff6f9ddf9e098ce5f359fefe2a8",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site/caller.rs",
+            53493,
+            "51e9bda17ab26329e7ae0a18e1382261c084b24a65995c19e9cbbd98656a803c",
+            "82829b61f14328ef79d8303f30508fe1ce99b754464d890e4899aab12839fcde",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+            41738,
+            "58a79bacbba2daa0f7a26bc147555e4cb95a24fd7c69d7ae62e67905387e5c44",
+            "5c2f6635c010a4d55ed47ef41cbac4b5172b8e4254c7ab00bb4f3e1bfae606c0",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+            41842,
+            "2d6abfd4f6e25175547230fe814d2b867d6f1f053fd28e6d2bbadf08ba2847bd",
+            "deba400c838c5a0a1fc5db48cd5710a9716ad2e896bc1caf4a0cc2a704e064de",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            44390,
+            "bb1e19542aa5db52a9d7338892dc7b122a9d6a136ff594c3018041077f563e95",
+            "b22e0b16b085aed9b497139c796d38a86e38350e13178525f464ae9f61f813a0",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            48972,
+            "dbff8fe036562ceae35eb3d7c5c39f83d679698a3ce4c368a55a0c60cb49dc54",
+            "eb27a61c4bc43cdd1b6239cfba4484c2acf40ec7ce71ed399316d4496b50e5a5",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            49362,
+            "acaa0ea0162f9a603aef16a0d769a2d78dd979cf32d87dc36afe237f2ff20bde",
+            "67c9e4006b94f18c13cd2225b6c5b763f55cc588c925ec90a4a14bdf24426a09",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            51563,
+            "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
+            "2507d907eff25c2b4241390748c2034d045fdc0a596e6977564c264585229f4d",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            54161,
+            "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
+            "2bf9600c6fbe089046950f5fa4513f8a4e1a1a59df9540b66c0e9bda51c7e96f",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            57467,
+            "d10f9cff1d91ef2574991d46ceb3651d7ff51446ef9c5a07483265ab5aab4c98",
+            "33b9be943d9effd86062a52a9b67c87cc5c9e5ff736476c9c93dbcd475dbff3d",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
+            323,
+            "dceebb278ea1d8eac22e4586cccb514515a0975094bdcf2a59cf7b6ce6832d07",
+            "dffe8884be205e0e1a676da70729603f0d4dd93dd859ad1effd9c6e7980b00df",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_member.rs",
+            12456,
+            "a09edf665fdef9480e559d6d88302c6055067df809494e89a4ab0c7dea40f5d5",
+            "5eceb230e1676ce3c68c51b3ba8e6b8257199e77f5b3799b6618443185172157",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_memset_member.rs",
+            16456,
+            "ad476420b823fefdaa7c6d1d781af44b19a8e2ba93b2cdb7c475c27486defa20",
+            "e27786c9f7196982c06bb035100ab2ce086bb98e28dd56166c2a1e86596951e5",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_memset_source.txt",
+            1128,
+            "aa843bcfb5b75e232df8d26dab6e5cec4f7123b33bebe655ce957f95f839f2e1",
+            "c0be6825432e31b242eab3355d9d80866ca2b735d7097e4f08b83977bb095d0e",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_set_thread_area_member.rs",
+            15104,
+            "55a308d6862950454c4f2014473f33478dc220bca60e6427f21648ecf23a62b3",
+            "e330d7c555612403512b9a5fbc3f40d402f4f6d29300b687efd570d376268dc8",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/musl_set_thread_area_source.txt",
+            395,
+            "9a6299228be5f8f467652263e8f98c1f9ab2e0937243589b8c5642f0ebe3236d",
+            "08b113e55802532eb709c9d4f05e78a02173c4c27c0f2f8d0ab3df2ff7ed0a09",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
+            21838,
+            "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
+            "d518adf92e6c1d1074916c66ca69395cac539c03331ea70cd4fb231c7fbafb0a",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
+            772556,
+            "6aeac2a90bc79dd3cdbeafffb0c8081e67a17cdd34dec1bc85f379dc57887540",
+            "d260bf27f2965d36c706f12e28e2fe4f1a3ce1b3503bbaf6886dda7b018ac3f5",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_member.rs",
+            807404,
+            "04ff07ffea256146614bdc1a91b6b0bbadadaf2ad907416173d38095393de724",
+            "796d6732ba83fa95acbef79f44dec02d75a0820a3949f69e882fe35eab53f493",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_owner_member.rs",
+            1191856,
+            "b918c5dd74976dc593edf27c5b0f7cba9f34f3100c57a7963bf42e3d731bffc5",
+            "702d0a9c5c2a3bb043e83a510f6f338f474775da85062961ae34fd887745423a",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_libc_member.rs",
+            55656,
+            "3bab7521b595ec2000429a78f28f9aa068d1e99e39d89c0f2723474accd79c92",
+            "f952c5b3afe9c3acb386fd8a6a8e8d8ef6b235e95f586a3a6d5ec5f2703b362b",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/package_roles_tp_member.rs",
+            45656,
+            "947830c8caee21ca600939d2c13c719eda58f88175fff1c64e89eb7b6cddf3b0",
+            "74fcbf90fdadece8388189beefb3487eeec33da1697cb4175632f6da16dc81ea",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/selected_init_v12.json",
+            14075,
+            "1813a5af6b45159a6dbb822aead73abe97c23f8049d57fec073098d89e599764",
+            "91252014d1d3bbc2cd4466de78cf6f6f433269041e41ed6191475ca7bc4c84cd",
+        ),
+        (
+            "reverie-liteinst-preload/Cargo.toml",
+            980,
+            "361ea95977cc0a6c9dfc06142603692ba5d3f5f9c0c767da32584ce1fad561fb",
+            "1125a0cece4a0f485db57d0e5ee5f8ea3e692757ebf68c3815653c385df1d609",
+        ),
+        (
+            "reverie-liteinst-preload/Cargo.toml",
+            980,
+            "4853e2f273fa7a60306bc5aea84987325778b923d64219c7bbf8b57098b62f1d",
+            "8845cbbecc554eb3c9e3772f2aa64fbf78f8c8404020bdd1f158f557fc7d4a1d",
+        ),
+        (
+            "reverie-liteinst-preload/src/lib.rs",
+            1301,
+            "5d8059e7b6924429422672eda8f96c11e1163d684232a5d856f7ab4deaefea28",
+            "e4034fc62c1e418c20ec86168dbc13a2836fbd12972e9203ef7fc133d33d096a",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            6685,
+            "74ccbbbf72f7921dfad0e0adafddf414be8ab5d5f6ea2a8a2f15d842d65db9f6",
+            "66403a3f1f371f52bfcc27cbbcf72393e589512db93e653dd745ec172c0df411",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7026,
+            "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
+            "2c89fdd7e2fceb86c0de181bce1227449eb17510c18c9ea036d24f47538a5edf",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7123,
+            "4cfe9b1111ce2ae88a34dc0d3e142004eb440741a6e51d46ea8c704359ea51a3",
+            "5df7dcd7cdedf3ffe84f4a8383047d38966bd046021adef619171f65c9da489d",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7150,
+            "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
+            "a09100a88c55c245d575d167723bfb55db966a0428574583d25b205da270cb18",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7150,
+            "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+            "bd06e6a323980483eacb32bcec2bc8bead1bc546a3af0de5dbdbbe117f0afa20",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7152,
+            "8a15a457251b10933a8d76b55b6582359058e8be301037098bff77789f227656",
+            "ca8246ae10d1a4fd18471ad61779bdc5ed1925922df95fed8597a39dfbee9996",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            35079,
+            "c9cc60ee4f7f4aacaa762b7eee27e5263e3269e558d2fa08af5a91f43627ac94",
+            "996028dfc84e812a4e3139e8ae800c90c8bd5c3f6bcd0388aef8b41fc4d53bbb",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            35663,
+            "f90201e80854dda44cc9d76fdbf3fa45a01970baf6ff0b211a2f667c2401b50f",
+            "390b967a1247be0e475877cf49b13a0a801a7ac5b2add68e211c3e75595bcad3",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40823,
+            "4017332b6de2a6e32bb31b816dfc2b72f16b69200916cdfedde3ed978d17cf0e",
+            "ae4c4f4c2a572210b982fa302ec4188cda2a8177ef84316fde142ea5e104c0bf",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40843,
+            "27053ebd4996230b8fb19bfb21e0a56c431e73317efea7dae7591e84443d774b",
+            "7b496c30431dd6ddc2ae5f8746bf8b545c34789389df7701de43b5f56aefb77b",
+        ),
+        (
+            "reverie-liteinst/src/lib.rs",
+            40911,
+            "e1c1997e7408bdf2cc29c9fe6a932f1ce6853a8a217a2b90fd8db480d17767ef",
+            "1e30f651b977458d173220c49d88e85c0a697e14eed50daa8213297eb5a5f233",
+        ),
+        (
+            "reverie-liteinst/src/patch_alloc.rs",
+            26591,
+            "62646a8519771eabf5a43c6dcb351d49d0ba6b8c8bde2e5d6defeda7fd79bbd0",
+            "ac067534958faafa11e7a75b45ca16bf9756bc349e22ad3174a21898e6feba29",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            85905,
+            "ea92693acc4953306e7a19579f9965eaa3f2cfd36d963b372b66d53bd4b08141",
+            "82bc72c404c7b14ff9a7c7454fd64f617ca24b1db20afafcf4bec9739651f930",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            85990,
+            "a6115c160ec28cd2959509c96ab2e64606c8ab26317066d0afbdb5cdd96999d9",
+            "a3da6384f4e4f24bf83690175f582d231fa9039371c200c496012416b059e3c6",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            86819,
+            "3c0edf0e8e0717124d34160c9f4e0bad268430c23dfafbfe1945352504aecdd3",
+            "cac37fc0c6656c238d6734e0b5b4b459365510b7e79839b717b31e3bf3ce6d79",
+        ),
+        (
+            "reverie-loader/src/mapped_inputs.rs",
+            17803,
+            "81cd7474215ff617fb1bc16b236461d4deb33697c7d559130f4bdb98b0f0e2c2",
+            "2e6971d87b1b8f60a9638072e727adf8501d09f90b0d1d426d949ba01683f5e1",
+        ),
+        (
+            "reverie-rpc-transport/src/blocking_client.rs",
+            41752,
+            "231274923759cb4351f265409b9c23370fe5b7ee8cc88b8b324bfd07b5e8b456",
+            "b193dd14cbfec8964db359d301830b28e1ffeb80ebe2780502ede76393a8eee1",
+        ),
+        (
+            "reverie-rpc-transport/src/lib.rs",
+            5043,
+            "5bfc05680ef93b8ae846a4cafa96c16c4b6e3db0582064289644b20496ac800c",
+            "7fd46c924d69642b62435e9a053deb464fb28522a7157cfa0c32bca576c0ab8e",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            129298,
+            "8aca80d978e602a386f46c0331b31653b7adb7bbe0a83b097670168686754f34",
+            "a37f69750c1eeb1363e0e8e6fc9d8b59e6cec327a7e4d80ef5c4677174f03e9f",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            129308,
+            "bb28ab47adcb8b52ec950dac8b0de058b88b7d3228758e678d2ae9a0a57d9acd",
+            "a15bd236f5a3cda8752566a57884c03e93f0dd158c2f3f432f027eb3ad55c2be",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            138996,
+            "5a19e54f85a22776cd18772d3023a2827bd95f42242407fc517044e014cccbfe",
+            "e338c2ed6f06644cff0678ca666dc141e6c9a32566b12a77e3d24878c3a29c51",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            138998,
+            "1cee90c1842b26182d6b79c42dcb0b34d6eca7eb59f53ec5f00ee0d5d74ce4a3",
+            "e9c682f31f0fb2cbd3c635f6e9630584cedab58f35e7aba5d9a64d983c8a5a19",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            144917,
+            "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
+            "680574cff5f2aa938c52dfd2121373821ffb20a5e33bed6e3b9c206687ea7731",
+        ),
+        (
+            "reverie-rpc-transport/src/tool_activation.rs",
+            17031,
+            "3195980ecdb940374c21fe38ccb98839798d078aed929b69edb179283b87536c",
+            "4c2b5f8cc649dccc103b435d7032f3c441f03d1903b22df28268c868c8205cdd",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1218,
+            "586434630c0c530dad5e0c8e7703e5569018315d09a64927eaf87a42c91a5a99",
+            "9a41b2a22d5fe26ff3446a7007047cf3a3ad73c532bc0d49b4723ae853116c27",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1218,
+            "8f3141b6c76d332ee341eac20561b1884704eb5d41d9bdf4d28377381269a6eb",
+            "2b3119b1d5527d8f004e9fad297a7a39dcf7f9cc701147a54bd6581582befe88",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1275,
+            "30c62a28c06a928255988eb70148ed121a93705b646e8f050b7b78bfb4ecfb6f",
+            "003ed4febfe07bb07219ab73a1ef6da237a67e4cddda2f369b7457c2770983b1",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1292,
+            "e67f31883496075dcb2ef3b1183d09cb1d3140e024d0c64f866f12332d4c61b9",
+            "ab4ef706836c2cd5009be5aab599990d87acf2a685ac9a376b2f2a019cf413f7",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1293,
+            "f1ce8b0305c6a6f488a7f4dbebc1360f06274faf6d2825a7bdb854dc717dc71d",
+            "b4b74347a1299ececb0d5d3f897fc915dfb888c08ff66297b967200a011de938",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1314,
+            "991dd38fa7b1bf4b064c0131717156bb2e4eaa0e1fe5c9209d008ba2aaef5134",
+            "891630e08cd04f5b8b61dbe4471271a55a32a400d7abbb739f6a6c182c1ee512",
+        ),
+        (
+            "reverie-syscalls/src/lib.rs",
+            1194,
+            "b24191133b84f9d7e2c76a1ce59b289c3735d9cf40590571a070481ca53d654f",
+            "3cc0a2c8c3b0c483bca6e9ccf77a4ca95fbbf2ed34f1c9590fd49b24282f4906",
+        ),
+        (
+            "reverie-syscalls/src/lib.rs",
+            1504,
+            "c59a078f2edac85a279d6ed02dc319d34f25c638a96319e5f569b827150f2fe5",
+            "58ba11bb2f2e6cccea1c0807d27af2422172a7a500015ac033e53151d13d2a6d",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi.rs",
+            8010,
+            "b53401a44f221eed48d02d30221ff7463e2b1c4ff5f09b083ba80d0902282110",
+            "92d3ce4ff4c247f6c67d53b01163200aa9a2884e5c71c6ec325884913024fe86",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi.rs",
+            8696,
+            "ff08eaa565df48839bb298d7ee3eb72deca2cfd870a7453e05efd821b0b29dc6",
+            "2515955816d961e301c0462000769345505f4d9af16bb286629ca28ec24125cd",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi/socket.rs",
+            10201,
+            "80277acf8b49f71d8162518730cc3085bb6373b9a2889df08cab3126b1c538eb",
+            "7c826db7b49210ef14de6325774b108606e9139737f0487f044d3bec7cf8e628",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi/socket.rs",
+            11485,
+            "512741c86e0350c19351b19c3f125aa14314d1c8e8f599cb05112d3dbe154cb1",
+            "b5924ca7d83e6d0de6861bd6e7293dcd55c07cc848f9aea33071e6550b7e242c",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            19493,
+            "7292ea41830525c114eae8d2acf394dee1accd7a48804412c446c6737a181f23",
+            "6024713be51d921f54df493280d009dde7ee292c6a230011ac0ca320f3b93f1f",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            26923,
+            "4de43d7e4b4883226c02ade760f43d29cbb155f5b7d5dd076845f6b6a16cc7cf",
+            "79bbdeb271afc01be11d3a01d99c5ed714444515c635118da55ca326ad863cb2",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            38530,
+            "9d058f84cd60f73eb58432e347deaabf8edb56f53c67df0d74c9b3ab29a57590",
+            "2d7a076d9ce2c3b231b49eceb3e980eb21ebfe8bf237358ff17ef38588ccab49",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            40274,
+            "d4c6079f30dc733e19f7e6ef2ed8fd961ac368aabf84b14e759b86821e5b994a",
+            "b7bd0bcf8a984d8ae196cb810b64463863464492ed9c5034618abc6bb9d18fea",
+        ),
+        (
+            "reverie-syscalls/src/unsafe.rs",
+            11859,
+            "a73eba7cee6d83492cd8bfb7f4e0fcc3c5bd663f4c8ab34fb1ecdb7d0bbc0bae",
+            "9779b1e7c9b3b817ce35e2424a26bbcd73887118d38ebf6fb541f983999705ed",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2307,
+            "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
+            "8658d19e61bb219f92ea8709a44b33fdceb0812b1bd8d52b6af7661db42a32aa",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2307,
+            "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+            "839e80a01fa0275ae4ee5256e4d33d41366e64a90d29d96be8eaf63babcb5644",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2372,
+            "d6b88aa1724c0a7da989fcbc2eafb22e68d5643b93c48ecaee6e8dc531280d36",
+            "bf12badfc5441c812bc95a8c6c1e6e1fd71148df9337304dd7587f4d90987f29",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2373,
+            "632b995fb8060c8cd780b0a819440cbb9a94cb124125d6d3c08b7d67d646805e",
+            "c96f723caaa185cfa2b6f8c34a259910bc085b64f0f17cb0579282f085943401",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2374,
+            "44d6cb89476ce1330a972f4541c8c29d54b89c2b88c7a741ce6dbfa320bd75c1",
+            "72e375a23ff8cc9a8f99db39df793061ee2032d3d777ef0548b6836901dc4655",
+        ),
+        (
+            "reverie/src/guest.rs",
+            110256,
+            "bc36728d33e68881868a2a450e3317d6a29bb838180287894dcfe6bcc0084bac",
+            "09ee7f81cc330346117a88ce0930cb02f30a8e983a627b0b6de4000d45f605fd",
+        ),
+        (
+            "reverie/src/guest.rs",
+            111782,
+            "917155dfdb48fbf274034279acae8b46d9bd17c65a59bce3e95f7850cf6a31bf",
+            "67f2cb4802643805c206587ce4ae9888fb869d140c5950d9fd0792705cb9d838",
+        ),
+        (
+            "reverie/src/guest.rs",
+            113811,
+            "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
+            "8e83428b2a40fdd471f7d75da1b809a836b2139f2c272f17d8033429b8ea0fc3",
+        ),
+        (
+            "reverie/src/guest.rs",
+            115027,
+            "99fc363ab312a205f6724c640358392749b8ce791c802bf83f829d195a30d8e6",
+            "8089b50220343afb8d7df0f0355c0d0067478393f318304ba9179690eac8172d",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116067,
+            "8ee1d69318b5dd0eaf78b865cd0a0a5c73bde190c82c33cd363043c703771fe7",
+            "b08666a1111bec29f75c96dc906a64071235264fa76e3761986383707e062b90",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116526,
+            "bf4dfc466c6b9836b6941d3a549bfc5e21c4aee1a084bacb76fd7bf1dfc93b88",
+            "adaec2e11f7040c6fa426a21496d1e653be0b64fa267b5b5864edbeb89d00b0d",
+        ),
+        (
+            "reverie/src/guest.rs",
+            118782,
+            "1b54cfa3a132c22983d46bf482ae4ed1cea86fc9c592ecf13ea9553fb724dfd9",
+            "9b3e088838e21a333792108b2484b48fc14ee3c59e68df1b9f51e376852b98f6",
+        ),
+        (
+            "reverie/src/guest.rs",
+            119998,
+            "74edef8efc12e9cd8a617b928ada037a3039fcf1d545f3ec70386f2958340f18",
+            "e90e488a6b3ed45bfefa442159a8a9071b95e46ae9925db6c2c2b69b27656569",
+        ),
+        (
+            "reverie/src/in_guest_rcb.rs",
+            8240,
+            "62eac925b053b3c21e3292e0ae7c4bd469b4259e9cdec87b2b1f019d7b2a4837",
+            "51a04ab9be51b325d1a2dce4230aed4ee84f0f4be3780581711db317c697d060",
+        ),
+        (
+            "reverie/src/lib.rs",
+            7201,
+            "1c657bd9280262618b1ce11e0bc7a7aec2af748c409fb9de3b118657cd390cb5",
+            "df6b73ca99615fd72c55107fe631973e6ca6c11a4d660cf1216e3ab6268c27d2",
+        ),
+        (
+            "reverie/src/lib.rs",
+            7313,
+            "1f59bde4c90231b1ed12b23e8544fa47007d7e2e8758c8d86d246bb38bf15718",
+            "027f1d71d31fc78708831096b215d3c2f92ce19a0bd39aeaba3ff07b3919e57b",
+        ),
+        (
+            "reverie/src/native_syscall.rs",
+            18119,
+            "8fa204c9dae0c51519dba7d5fcf21f680fb358e04624d97e572f84f3afb5ad0e",
+            "566a86d00153242f41a97add250b4dc55cc1a2cae8f2823c67f6d38ade83dcf4",
+        ),
+        (
+            "reverie/src/perf.rs",
+            83433,
+            "20f3002e6864a55cb759e95be7b82bdaaf0680bf238487f6f16c5302eceeb40a",
+            "c475d225a93b46b5760727576ba547b3b2c25c7bdf5c00c8e1e5f7e16bde3ed9",
+        ),
+        (
+            "reverie/src/perf.rs",
+            85947,
+            "abe08b9c49893d9df3252caf60cea7e9364d3280d4e9c848cee816f5696871d9",
+            "82eeaffc4ff2630d9f8c161bda7b0481bbc6d85b9ef13b5b71d1583a34f73a3f",
+        ),
+        (
+            "reverie/src/pidfd_self.rs",
+            21903,
+            "dd5e46c1ae38714c99dc146a95099787b6f9b92f1dfeac0d5f1c8e385a76b764",
+            "f50dad0e567960fcbaa7ef0cc98a31e415bfcfff12e5badd829d917c81da32b2",
+        ),
+        (
+            "reverie/src/pidfd_self.rs",
+            23483,
+            "55a70b78d3aaf14ac8b330b0a9b5e2109b5a1b96818967cf13ed1cbfbc5fc129",
+            "0440235bb59840d390a3bd1dcbc293c907f51a6433f8fb3f770905036790effb",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8175,
+            "9ca37a8ef80bc02e2282f8f823fba954ad9d86a7be26aa5968347cd44305cba6",
+            "f0e1587e43a0687c9d223e3c48160c4b51c2c3eb4041f18a158abe7a92942ba1",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8462,
+            "88754c17f24ed582aa24bbc485c8eca5ee0b5a25ad191b2811107c918eecee39",
+            "cb1a08c39fe14afb126455653862c54bf1a8f87cf83cf26c2889c33d1a714bb9",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8462,
+            "de1fc186e000181ab776086b8266a4c668f626cc1d63dc5c9c1c5066d6d062d8",
+            "0c00e247ea5eb01a12430474b9953f9b41879497810beef1b8f16c2bde381186",
+        ),
+        (
+            "reverie/src/pmu.rs",
+            8655,
+            "3f64b1db169aba5aacbea920f43b625ff1f8c464d0b8591848c8ef985494ae22",
+            "c1fde6383180f6721e2ad559f533836ef33fa18e4000b3839db728f1bd2a5801",
+        ),
+        (
+            "reverie/src/pmu_config.rs",
+            79136,
+            "58f6a6e0fdaa52173cbd4e252574e5868e8e2973712621f93b98e36eec1a7649",
+            "39a4f3f5c5bed3602f60e278835cd224838bddc51f8dc7cb98894dece69448fd",
+        ),
+        (
+            "reverie/src/pmu_config.rs",
+            80031,
+            "bcbe9c0182cec89f26761b4aaa261b1463335cc1179ccd5a83acab72316bdec6",
+            "eb9879192fbf02f61235afec8fdf6c8dde4490e1973c1bec7ae6cc9a9895f241",
+        ),
+        (
+            "reverie/src/reserved_input/mod.rs",
+            17622,
+            "bc5ccc57598ce3fb9ed9752433960f68c120f36c70c8e449659c2421a7849476",
+            "4b5299711c88a303cf5b36f689afcc4e3a618447eda3a0ee0d1fe1e6e698c037",
+        ),
+        (
+            "reverie/src/reserved_input/registry.rs",
+            112423,
+            "a345a0f79ff904aa032b16753ec7260b5448e92ca53f1b0af7e572ef70db10b3",
+            "3bb52f27d71ffd1e43c6873dd235b036fdc1080de2596fad2c0d6a51e9a1d49b",
+        ),
+        (
+            "reverie/src/tool.rs",
+            80301,
+            "89ae1888619a96b89c1adbcd6703b55c78af093de55f6a2e362af152c4fff321",
+            "9afb897ad9a41e4471f2599e41eb908ba653404dfbfecc1994832e2bc01903a4",
+        ),
+        (
+            "reverie/src/tool.rs",
+            81727,
+            "247f65ad00154dcaa21be8324e2315f30658df52c51c9db91717aab6e5bc64c1",
+            "ea543528ccb75f6fdb417aea673481daa4892bdcdc9d660d5e3b87cc2d408339",
+        ),
+        (
+            "reverie/src/tool.rs",
+            90715,
+            "ad286d81cf90fac13b4b377741f5e3fdc6e28c577a34ff4eea24480dab86fdc3",
+            "a3a6a4bddb2310f50bfa2befd3ce3a7ae7a7c00156aefbb4b97e531c8bc2badc",
+        ),
+        (
+            "reverie/src/tool.rs",
+            90821,
+            "a01f3361fecbb93e230709842872250f4f998876c779a217e9b39d4083159a88",
+            "4713ad1cd8e2de635b171c13045ad84d71dd155f495283a2582c1fc433419dc6",
+        ),
+        (
+            "reverie/src/tool.rs",
+            96122,
+            "99ee11a39403b715271e10340476f90e6b866c2d98601163939f64711f0c2838",
+            "de1f5bc1a3e4cc19c9ba36da167f10cd02560367df4ee5d26008583effb71a89",
+        ),
+        (
+            "reverie/src/tool_configuration.rs",
+            12136,
+            "4ff810b6d3dc814e937deab612495ae0b19351dd584cdccef87004aa81ef6e07",
+            "45c446f739f8dd17a3b66f9fb17c4790d721128ad49a46d7d7b7cadb2c52818b",
+        ),
+        (
+            "reverie/src/tool_outcome.rs",
+            13455,
+            "09904e7dcaf30866b7a4b64871a18efbaa586cf2fe43c5601e068c5c1a3778b3",
+            "5e0ebdc5ad570b2459f237b11030612b0bef4b7a902b5189c75aa68aa1a983a3",
+        ),
+        (
+            "reverie/src/tool_process.rs",
+            12833,
+            "2c45ce4db577d912a668c883bd0a2c6fa5b6a369a2a8b0460c643cfdbd1eb525",
+            "9c83797f264816c325e140de3e0330adc88868d97878fd0d68294f54d523a6d5",
+        ),
+    ];
+
+    /// The canonical bytes a binding seal covers: one `path\tsize\tdigest\n` line
+    /// per binding, in order.
+    fn binding_history_encoding(bindings: &[(&str, u64, &str)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (path, size, digest) in bindings {
+            bytes.extend_from_slice(format!("{path}\t{size}\t{digest}\n").as_bytes());
+        }
+        bytes
+    }
+
+    /// Bindings and row seals must form a bijection: both strictly sorted by
+    /// (path, size, digest) with no duplicates, equal lengths, and every row
+    /// seal recomputing over its binding. Returns every violation.
+    fn binding_seals_hold(
+        bindings: &[(&str, u64, &str)],
+        row_seals: &[(&str, u64, &str, &str)],
+    ) -> std::result::Result<(), String> {
+        let mut problems = Vec::new();
+        for (label, keys) in [
+            ("bindings", bindings.to_vec()),
+            (
+                "row seals",
+                row_seals
+                    .iter()
+                    .map(|&(path, size, digest, _)| (path, size, digest))
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            for pair in keys.windows(2) {
+                if pair[0] >= pair[1] {
+                    problems.push(format!(
+                        "{label} must be strictly sorted by (path, size, digest) with no \
+                         duplicates: {:?} does not precede {:?}",
+                        pair[0], pair[1]
+                    ));
+                }
+            }
+        }
+        if bindings.len() != row_seals.len() {
+            problems.push(format!(
+                "{} bindings but {} row seals: exactly one seal per binding",
+                bindings.len(),
+                row_seals.len()
+            ));
+        }
+        for (binding, sealed) in bindings.iter().zip(row_seals) {
+            if &(sealed.0, sealed.1, sealed.2) != binding {
+                problems.push(format!(
+                    "row seal {sealed:?} does not name the binding in its sorted \
+                     position, {binding:?}: a recorded binding was removed or replaced"
+                ));
+            } else if sha256(&binding_history_encoding(&[*binding])) != sealed.3 {
+                problems.push(format!(
+                    "binding {binding:?} no longer matches its seal ({}): a recorded \
+                     binding was removed or replaced",
+                    sealed.3
+                ));
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("\n"))
+        }
+    }
+
+    #[test]
+    fn the_catalogue_binding_history_matches_its_row_seals() {
+        // The remaining sorted tables: nothing else refuses an unsorted
+        // catalogue insertion, which would silently void the textual
+        // commutation the canonical sort exists for.
+        for pair in CONTENT_REVERIE_CATALOG.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "CONTENT_REVERIE_CATALOG must be strictly sorted by \
+                 (path, size, digest) with no duplicates: {:?} does not \
+                 precede {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        binding_seals_hold(
+            CONTENT_REVERIE_CATALOG_BINDINGS,
+            CONTENT_REVERIE_CATALOG_ROW_SEALS,
+        )
+        .unwrap_or_else(|problems| panic!("{problems}"));
+    }
+
+    #[test]
+    fn a_binding_seal_refuses_a_removed_or_replaced_binding() {
+        let old = ("a.rs", 1, "11");
+        let new = ("a.rs", 2, "22");
+        let other = ("b.rs", 3, "33");
+        let seal = |row: (&str, u64, &str)| sha256(&binding_history_encoding(&[row]));
+        let sealed = |row: (&'static str, u64, &'static str)| {
+            let digest: &'static str = seal(row).leak();
+            (row.0, row.1, row.2, digest)
+        };
+        // Two independent appends from one base, merged: accepted, and the
+        // sorted unions are identical in both merge orders. (Under prefix
+        // seals this merge was refused: duplicate coverage and a wrong
+        // prefix digest for whichever diff landed second.)
+        let append_a = [old, other];
+        let append_b = [other, new];
+        let mut merged: Vec<_> = append_a.to_vec();
+        merged.push(new);
+        merged.sort_unstable();
+        let seals_of = |rows: &[(&'static str, u64, &'static str)]| {
+            rows.iter().copied().map(sealed).collect::<Vec<_>>()
+        };
+        let merged_b_then_a: Vec<_> = {
+            let mut rows = append_b.to_vec();
+            rows.push(old);
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(merged, merged_b_then_a);
+        binding_seals_hold(&merged, &seals_of(&merged)).unwrap();
+        // A binding with no seal: refused.
+        assert!(binding_seals_hold(&merged, &seals_of(&append_a)).is_err());
+        // A seal naming no binding: refused.
+        assert!(binding_seals_hold(&append_a, &seals_of(&merged)).is_err());
+        // Replacing a binding while keeping its seal: refused.
+        let error = binding_seals_hold(&[new, other], &seals_of(&[old, other])).unwrap_err();
+        assert!(error.contains("removed or replaced"), "{error}");
+        // A duplicated binding, and an unsorted table: refused.
+        assert!(binding_seals_hold(&[old, old, other], &seals_of(&[old, old, other])).is_err());
+        assert!(binding_seals_hold(&[other, old], &seals_of(&[other, old])).is_err());
+    }
+
+    /// The recorded bindings are exactly one history: the pre-migration
+    /// bindings together with every binding recorded since, with nothing
+    /// missing, nothing extraneous and no row recorded twice. Returns how
+    /// many bindings that history holds, or every violation by name.
+    ///
+    /// This is the migration equality, kept exact as later re-binds land:
+    /// a legitimate re-bind records its new tuple in `post` as well as in
+    /// the bindings and row seals, so it stays inside the expected set
+    /// rather than forcing the check down to a subset. A binding nobody
+    /// recorded as a re-bind is extraneous however well sealed it is.
+    fn catalogue_bindings_are_exactly_the_recorded_history(
+        bindings: &[(&str, u64, &str)],
+        pre_migration: &[(&str, u64, &str)],
+        post_migration: &[(&str, u64, &str)],
+    ) -> std::result::Result<usize, String> {
+        let mut problems = Vec::new();
+        for (label, rows) in [
+            ("bindings", bindings),
+            ("pre-migration bindings", pre_migration),
+            ("post-migration bindings", post_migration),
+        ] {
+            let mut sorted = rows.to_vec();
+            sorted.sort_unstable();
+            for pair in sorted.windows(2) {
+                if pair[0] == pair[1] {
+                    problems.push(format!("{label} record {:?} twice", pair[0]));
+                }
+            }
+        }
+        // Post-migration rows stay sorted, like every other history
+        // table, so disjoint re-binds still commute textually.
+        for pair in post_migration.windows(2) {
+            if pair[0] >= pair[1] {
+                problems.push(format!(
+                    "post-migration bindings must be strictly sorted by \
+                     (path, size, digest): {:?} does not precede {:?}",
+                    pair[0], pair[1]
+                ));
+            }
+        }
+        for row in post_migration {
+            if pre_migration.contains(row) {
+                problems.push(format!(
+                    "{row:?} is recorded both before and after the migration"
+                ));
+            }
+        }
+        let mut expected: Vec<_> = pre_migration
+            .iter()
+            .chain(post_migration)
+            .copied()
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        for row in &expected {
+            if !bindings.contains(row) {
+                problems.push(format!("recorded binding {row:?} is missing"));
+            }
+        }
+        for row in bindings {
+            if !expected.contains(row) {
+                problems.push(format!(
+                    "binding {row:?} is extraneous: no re-bind recorded it"
+                ));
+            }
+        }
+        if problems.is_empty() {
+            Ok(expected.len())
+        } else {
+            Err(problems.join("\n"))
+        }
+    }
+
+    /// The last prefix-sealed history, as it stood at the row-seal
+    /// migration, still verifies, and the bindings are exactly that
+    /// history plus every re-bind recorded since.
+    #[test]
+    fn pre_migration_prefix_seals_verify_and_convert() {
+        for &(covered, digest) in PRE_MIGRATION_PREFIX_SEALS {
+            assert_eq!(
+                sha256(&binding_history_encoding(
+                    &PRE_MIGRATION_BINDINGS[..covered]
+                )),
+                digest,
+                "pre-migration seal over {covered} bindings"
+            );
+        }
+        let checked = catalogue_bindings_are_exactly_the_recorded_history(
+            CONTENT_REVERIE_CATALOG_BINDINGS,
+            PRE_MIGRATION_BINDINGS,
+            POST_MIGRATION_BINDINGS,
+        )
+        .unwrap_or_else(|problems| panic!("{problems}"));
+        assert_eq!(checked, CONTENT_REVERIE_CATALOG_BINDINGS.len());
+        assert!(checked > PRE_MIGRATION_BINDINGS.len(), "no later re-bind");
+        assert_eq!(
+            checked,
+            PRE_MIGRATION_BINDINGS.len() + POST_MIGRATION_BINDINGS.len()
+        );
+    }
+
+    /// Planted violations on the real tables: deleting a binding from
+    /// either era, adding a well-sorted spurious one, duplicating a row
+    /// and recording one row in both eras are each refused by name,
+    /// while the tables as they stand are accepted.
+    #[test]
+    fn exact_catalogue_membership_refuses_planted_violations() {
+        let exact = |bindings: &[(&str, u64, &str)],
+                     pre: &[(&str, u64, &str)],
+                     post: &[(&str, u64, &str)]| {
+            catalogue_bindings_are_exactly_the_recorded_history(bindings, pre, post)
+        };
+        exact(
+            CONTENT_REVERIE_CATALOG_BINDINGS,
+            PRE_MIGRATION_BINDINGS,
+            POST_MIGRATION_BINDINGS,
+        )
+        .unwrap();
+        // Deleting a pre-migration binding, and deleting the binding a
+        // later re-bind recorded: both missing by name.
+        for victim in [PRE_MIGRATION_BINDINGS[0], POST_MIGRATION_BINDINGS[0]] {
+            let bindings: Vec<_> = CONTENT_REVERIE_CATALOG_BINDINGS
+                .iter()
+                .copied()
+                .filter(|row| *row != victim)
+                .collect();
+            assert_eq!(bindings.len(), CONTENT_REVERIE_CATALOG_BINDINGS.len() - 1);
+            let error =
+                exact(&bindings, PRE_MIGRATION_BINDINGS, POST_MIGRATION_BINDINGS).unwrap_err();
+            assert!(
+                error.contains(&format!("recorded binding {victim:?} is missing")),
+                "{error}"
+            );
+        }
+        // A spurious binding nobody recorded, inserted at its sorted
+        // position so only exact membership can refuse it.
+        let spurious = (
+            "reverie/src/tool.rs",
+            1,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert!(!CONTENT_REVERIE_CATALOG_BINDINGS.contains(&spurious));
+        let mut bindings = CONTENT_REVERIE_CATALOG_BINDINGS.to_vec();
+        bindings.push(spurious);
+        bindings.sort_unstable();
+        let error = exact(&bindings, PRE_MIGRATION_BINDINGS, POST_MIGRATION_BINDINGS).unwrap_err();
+        assert!(
+            error.contains(&format!("binding {spurious:?} is extraneous")),
+            "{error}"
+        );
+        // Recording the spurious row as a post-migration re-bind is the
+        // legitimate shape, and the check accepts exactly that.
+        let mut post = POST_MIGRATION_BINDINGS.to_vec();
+        post.push(spurious);
+        post.sort_unstable();
+        assert_eq!(
+            exact(&bindings, PRE_MIGRATION_BINDINGS, &post).unwrap(),
+            bindings.len()
+        );
+        // A duplicated binding, and one row recorded in both eras.
+        let mut duplicated = CONTENT_REVERIE_CATALOG_BINDINGS.to_vec();
+        duplicated.push(POST_MIGRATION_BINDINGS[0]);
+        duplicated.sort_unstable();
+        let error =
+            exact(&duplicated, PRE_MIGRATION_BINDINGS, POST_MIGRATION_BINDINGS).unwrap_err();
+        assert!(error.contains("twice"), "{error}");
+        let mut overlapping = POST_MIGRATION_BINDINGS.to_vec();
+        overlapping.push(PRE_MIGRATION_BINDINGS[0]);
+        overlapping.sort_unstable();
+        let error = exact(
+            CONTENT_REVERIE_CATALOG_BINDINGS,
+            PRE_MIGRATION_BINDINGS,
+            &overlapping,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("both before and after the migration"),
+            "{error}"
+        );
+        // An unsorted post-migration table would void commutation.
+        let error = exact(&bindings, PRE_MIGRATION_BINDINGS, &[post[1], post[0]]).unwrap_err();
+        assert!(error.contains("strictly sorted"), "{error}");
+    }
+
+    /// Every binding as it stood, in bound order, at the row-seal migration.
+    const PRE_MIGRATION_BINDINGS: &[(&str, u64, &str)] = &[
         (
             "reverie-liteinst-artifact/src/preparation_identity.rs",
             49430,
@@ -45230,16 +47863,20 @@ mod tests {
             7026,
             "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
         ),
+        (
+            "reverie/src/guest.rs",
+            115027,
+            "99fc363ab312a205f6724c640358392749b8ce791c802bf83f829d195a30d8e6",
+        ),
+        (
+            "reverie/src/tool.rs",
+            96122,
+            "99ee11a39403b715271e10340476f90e6b866c2d98601163939f64711f0c2838",
+        ),
     ];
 
-    /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
-    /// SHA-256 of `binding_history_encoding` of those rows). A change that appends
-    /// bindings appends one seal covering every row; existing seals never change.
-    /// Removing or replacing a recorded binding breaks every seal at or after it, so
-    /// hiding it means editing existing seal lines. This is tamper-evident within
-    /// one revision; scripts/check-catalog-bindings-append-only.rs compares a change
-    /// with its merge-base, which is the independent check.
-    const CONTENT_REVERIE_CATALOG_BINDING_SEALS: &[(usize, &str)] = &[
+    /// The prefix seals over PRE_MIGRATION_BINDINGS, retired by that migration.
+    const PRE_MIGRATION_PREFIX_SEALS: &[(usize, &str)] = &[
         (
             89,
             "2f07e10f1e2338d112d2483587cc5f4cc34a8762477765d8482f6a91c7524c63",
@@ -45400,102 +48037,161 @@ mod tests {
             176,
             "e3aa3d96a7f0f2de08b47d87325e8d27ba151b140289c3826dcb2e92908ce431",
         ),
+        (
+            177,
+            "4aa35cca8b5674229e8510339ab01a42663341ed83d188620beb7a9c7c1d75b8",
+        ),
+        (
+            178,
+            "3a0b49e5dc6152dab7168b7d8abbf7464cddc8a80de3878096bcd47d6e7ae31a",
+        ),
     ];
 
-    /// The canonical bytes a binding seal covers: one `path\tsize\tdigest\n` line
-    /// per binding, in order.
-    fn binding_history_encoding(bindings: &[(&str, u64, &str)]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for (path, size, digest) in bindings {
-            bytes.extend_from_slice(format!("{path}\t{size}\t{digest}\n").as_bytes());
-        }
-        bytes
-    }
-
-    /// Every seal must match the current prefix it covers, seal lengths must
-    /// strictly increase, and the last seal must cover every binding. Returns
-    /// every violation.
-    fn binding_seals_hold(
-        bindings: &[(&str, u64, &str)],
-        seals: &[(usize, &str)],
-    ) -> std::result::Result<(), String> {
-        let mut problems = Vec::new();
-        let mut previous = 0;
-        for &(covered, digest) in seals {
-            if covered <= previous {
-                problems.push(format!(
-                    "seal lengths must strictly increase: {covered} after {previous}"
-                ));
-            }
-            previous = covered;
-            match bindings.get(..covered) {
-                None => problems.push(format!(
-                    "a seal covers {covered} bindings but only {} are recorded",
-                    bindings.len()
-                )),
-                Some(prefix) => {
-                    let actual = sha256(&binding_history_encoding(prefix));
-                    if actual != digest {
-                        problems.push(format!(
-                            "the first {covered} recorded bindings no longer match their seal \
-                             ({digest}, now {actual}): a recorded binding was removed or replaced"
-                        ));
-                    }
-                }
-            }
-        }
-        if previous != bindings.len() {
-            problems.push(format!(
-                "the last seal covers {previous} bindings but {} are recorded: append a seal \
-                 covering every binding",
-                bindings.len()
-            ));
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems.join("\n"))
-        }
-    }
-
-    #[test]
-    fn the_catalogue_binding_history_matches_its_seals() {
-        binding_seals_hold(
-            CONTENT_REVERIE_CATALOG_BINDINGS,
-            CONTENT_REVERIE_CATALOG_BINDING_SEALS,
-        )
-        .unwrap_or_else(|problems| panic!("{problems}"));
-    }
-
-    #[test]
-    fn a_binding_seal_refuses_a_removed_or_replaced_binding() {
-        let old = ("a.rs", 1, "11");
-        let new = ("a.rs", 2, "22");
-        let other = ("b.rs", 3, "33");
-        let seal = |rows: &[(&str, u64, &str)]| sha256(&binding_history_encoding(rows));
-        let first = seal(&[old, other]);
-        let second = seal(&[old, other, new]);
-        // Appending with a seal over every row: accepted.
-        binding_seals_hold(
-            &[old, other, new],
-            &[(2, first.as_str()), (3, second.as_str())],
-        )
-        .unwrap();
-        // Appending without a new seal: refused.
-        assert!(binding_seals_hold(&[old, other, new], &[(2, first.as_str())]).is_err());
-        // Replacing the old binding in place: refused.
-        let error = binding_seals_hold(&[new, other], &[(2, first.as_str())]).unwrap_err();
-        assert!(error.contains("removed or replaced"), "{error}");
-        // Deleting it, even with the seal lengths cut to match: refused.
-        assert!(
-            binding_seals_hold(&[other, new], &[(1, first.as_str()), (2, second.as_str())])
-                .is_err()
-        );
-        // Seal lengths must strictly increase.
-        assert!(
-            binding_seals_hold(&[old, other], &[(2, first.as_str()), (2, first.as_str())]).is_err()
-        );
-    }
+    /// Every binding a re-bind has recorded since the row-seal
+    /// migration, strictly sorted by (path, size, digest) like the other
+    /// history tables. A re-bind inserts its new tuple here at its sorted
+    /// position, beside the bindings, its row seal and the rejected prior
+    /// tuple; `catalogue_bindings_are_exactly_the_recorded_history` then
+    /// keeps the bindings exactly this table plus PRE_MIGRATION_BINDINGS.
+    /// scripts/check-catalog-bindings-append-only.rs refuses a removed row
+    /// here against the change's merge-base.
+    const POST_MIGRATION_BINDINGS: &[(&str, u64, &str)] = &[
+        (
+            "reverie-inguest/src/guest/alloc.rs",
+            48718,
+            "adf163e2d1d4d83c7f4a5518c16e676ff60f770f802126f51151d0dd04f23041",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            686002,
+            "9640baa3d0b23ffd4abc7c266a5b1390b52fb6360138ff2bffba0f127373b435",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            686691,
+            "f668697d1127cfc7dd4ba80f5b28b478a47e7b177573fb6c25b43df2cde72909",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            700370,
+            "be33c3646c8d6c77a9793a6657d13611bf5f088c7778f6dde4baf90b0e4978d3",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            765912,
+            "201861f94496acbee46a45e82754f8c7ecde584e46bc191e5fa29548b9587e7a",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            765993,
+            "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
+        ),
+        (
+            "reverie-inguest/src/guest/installed_tool.rs",
+            36668,
+            "6202160ffd24f3db7443098ffddfc2f6e12435b4767b957c04521532ae11dd13",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            163201,
+            "bdd2003362c78505a7d1ff89a7698e63346a0f38c35051ecd2542c2e25efcf59",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            25470,
+            "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+            42075,
+            "bc1bedad0df1d0091cf9c8348f11f7696568b59202eac56201703ef38384d17d",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            57467,
+            "d10f9cff1d91ef2574991d46ceb3651d7ff51446ef9c5a07483265ab5aab4c98",
+        ),
+        (
+            "reverie-liteinst/Cargo.toml",
+            7123,
+            "4cfe9b1111ce2ae88a34dc0d3e142004eb440741a6e51d46ea8c704359ea51a3",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            144917,
+            "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1275,
+            "30c62a28c06a928255988eb70148ed121a93705b646e8f050b7b78bfb4ecfb6f",
+        ),
+        (
+            "reverie-syscalls/Cargo.toml",
+            1314,
+            "991dd38fa7b1bf4b064c0131717156bb2e4eaa0e1fe5c9209d008ba2aaef5134",
+        ),
+        (
+            "reverie-syscalls/src/lib.rs",
+            1504,
+            "c59a078f2edac85a279d6ed02dc319d34f25c638a96319e5f569b827150f2fe5",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi.rs",
+            8010,
+            "b53401a44f221eed48d02d30221ff7463e2b1c4ff5f09b083ba80d0902282110",
+        ),
+        (
+            "reverie-syscalls/src/linux_abi/socket.rs",
+            11485,
+            "512741c86e0350c19351b19c3f125aa14314d1c8e8f599cb05112d3dbe154cb1",
+        ),
+        (
+            "reverie-syscalls/src/reserved_fds.rs",
+            38530,
+            "9d058f84cd60f73eb58432e347deaabf8edb56f53c67df0d74c9b3ab29a57590",
+        ),
+        (
+            "reverie-syscalls/src/unsafe.rs",
+            11859,
+            "a73eba7cee6d83492cd8bfb7f4e0fcc3c5bd663f4c8ab34fb1ecdb7d0bbc0bae",
+        ),
+        (
+            "reverie/Cargo.toml",
+            2374,
+            "44d6cb89476ce1330a972f4541c8c29d54b89c2b88c7a741ce6dbfa320bd75c1",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116067,
+            "8ee1d69318b5dd0eaf78b865cd0a0a5c73bde190c82c33cd363043c703771fe7",
+        ),
+        (
+            "reverie/src/guest.rs",
+            116526,
+            "bf4dfc466c6b9836b6941d3a549bfc5e21c4aee1a084bacb76fd7bf1dfc93b88",
+        ),
+        (
+            "reverie/src/guest.rs",
+            118782,
+            "1b54cfa3a132c22983d46bf482ae4ed1cea86fc9c592ecf13ea9553fb724dfd9",
+        ),
+        (
+            "reverie/src/guest.rs",
+            119998,
+            "74edef8efc12e9cd8a617b928ada037a3039fcf1d545f3ec70386f2958340f18",
+        ),
+        (
+            "reverie/src/lib.rs",
+            7313,
+            "1f59bde4c90231b1ed12b23e8544fa47007d7e2e8758c8d86d246bb38bf15718",
+        ),
+        (
+            "reverie/src/perf.rs",
+            85947,
+            "abe08b9c49893d9df3252caf60cea7e9364d3280d4e9c848cee816f5696871d9",
+        ),
+    ];
 
     /// A catalogue re-bind must leave the binding it replaced refusable by name.
     /// Every row of `catalog` must be recorded in `bindings`, and every recorded
@@ -46491,7 +49187,7 @@ mod tests {
         let rv_two = cargo_two.join(suffix);
         // Current compiled bytes are inputs only. Each must independently match
         // the fixed reviewed length/digest catalog before any positive is earned.
-        let compiled_files: [(&str, &[u8]); 90] = [
+        let compiled_files: [(&str, &[u8]); 91] = [
             (
                 "reverie/src/tool_process.rs",
                 include_bytes!("../../reverie/src/tool_process.rs"),
@@ -46660,6 +49356,10 @@ mod tests {
             (
                 "reverie-syscalls/src/reserved_fds.rs",
                 include_bytes!("../../reverie-syscalls/src/reserved_fds.rs"),
+            ),
+            (
+                "reverie-syscalls/src/unsafe.rs",
+                include_bytes!("../../reverie-syscalls/src/unsafe.rs"),
             ),
             (
                 "reverie-liteinst/Cargo.toml",
@@ -46852,278 +49552,36 @@ mod tests {
         ];
         // These reviewed sources changed for startup or returning-injection contracts,
         // or (Cargo.toml) for workspace membership.
-        // Keep the fixed catalog authoritative and reject their prior tuples.
-        assert_eq!(CONTENT_REVERIE_CATALOG.len(), 88);
+        // Reject their prior tuples. No catalogue size is pinned (a count
+        // pin would serialize unrelated catalogue changes); the authority
+        // the removed length assert guarded is inherited in part by
+        // catalogue_rebinds_recorded below, which refuses any catalogue
+        // row that is not a recorded binding at any size.
         let rejected_prior = [
             (
-                "reverie/src/tool.rs",
-                82496,
-                "38418faf9fe81074aa6dfc0a9221f3625a445c3d479a0eb25c834c6324f57ff5",
-            ),
-            (
-                "reverie/src/tool.rs",
-                81727,
-                "247f65ad00154dcaa21be8324e2315f30658df52c51c9db91717aab6e5bc64c1",
-            ),
-            (
-                "reverie/src/tool.rs",
-                80301,
-                "89ae1888619a96b89c1adbcd6703b55c78af093de55f6a2e362af152c4fff321",
-            ),
-            (
-                "reverie-liteinst-artifact/src/preparation_identity.rs",
-                49430,
-                "4a2c6fafef085ed18cb87c66f048c15b5825f9eb6d3c068a6da90dcb14981829",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                291996,
-                "69d477708a5132b937a26aa6952584e6c94cdd4ab9d2a5e29aa2b2f1f22d5ff5",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                41035,
-                "ba95d4b7c18bb76f86943fb5499019bb07696fc7fbbdefa03f9c3903856507dc",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                284108,
-                "e681ba4a4d55fc841dc4107b1665d3c03edde4f5ff2daf4b4f0ac51885bed582",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                35240,
-                "3bcced9c84ed853d04ed5d99931a74a983a9597c1555ad66cea91dbcf9889090",
-            ),
-            (
-                "reverie-inguest/src/guest/continuation.rs",
-                46467,
-                "08309a0f057ecd3f4ce8f3c5dbf066ca6a9d5b7e66d143104df1ce014b196896",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                41407,
-                "241f357852442b9246bac9fa6a317d95044daa4cfd74700871ad3c9248384620",
-            ),
-            (
-                "reverie-inguest/src/guest/rpc.rs",
-                54589,
-                "e4cc7de2fc760fb1056fcce67b46c4751f5d96d32e4be062d04d158cd4e1d904",
-            ),
-            (
-                "reverie-inguest/src/guest/tool_install.rs",
-                28270,
-                "924a1f49294e75521f45acbc525bff24a1abdb45b0f21344d14a766a9d1986a3",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                85210,
-                "ae03d580e6e5a6b4c313afa4673f36cc3172db690e9639fac2d216064cfa751b",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                283885,
-                "18b3558ebb0f2e42beed1de31921eb471000e15f680ce2c56e9d1a2ca5f62bb3",
-            ),
-            (
-                "reverie-inguest/Cargo.toml",
-                6166,
-                "1cca57bb80f07e02e47977ea2f639475084a7e6838caa140b8445e6d358f0488",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                38792,
-                "ff08286667d4989abfeba6c8eaba336318de2f11dfa3eb789892f6499b3691fc",
-            ),
-            (
-                "reverie-inguest/src/guest/rpc.rs",
-                54138,
-                "e5e5c6592d505bda9a4c47bef7bba4ef266a09f5d833c6ae5a87e036f25a3984",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                35129,
-                "1270edf2571480add4843055dd5417b9886291c4f75d8399645f94cfc76e12ec",
-            ),
-            (
-                "reverie-inguest/src/guest/sigalrm.rs",
-                55207,
-                "d31b0451697e6d475771bb6cf20ffbc6bd2ab71aa28c941172488d7125928fbc",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
-                20532,
-                "e1962e2ece55d0ca21158333047623b966fc917326dccd9fe7f6a2b99c2d7f38",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
-                33969,
-                "287cfbb2b93878f61067af99440541909b6376626d10e32ff0113d5375f9b4d3",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
-                9258,
-                "b930c898a36d6adafc8ef3d34411561a9e04bf99504ddc37c926d6add01a34c8",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
-                17928,
-                "76249bb4eb4230a3bff4bed32586467c1c13a5ecd9be0eee0e5a7c97901c6362",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
-                52691,
-                "a2253c765e4daf6fca96879f13927213dbda4b54bb77a8600a062a57ff75864f",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
-                41315,
-                "6cfc3c67d8485dff9463cff67be604f81fce9d7f92f63f93f118fc7b4a2e7ccb",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                283885,
-                "ad6a646f91964e31d11df15ab716ef6cd542de4b0632e51098078220b3bd662a",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                241046,
-                "04bc1f83df130609b7e2db500adb3c7fd3a80a712021990782a3a6e9684acac7",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
-                73521,
-                "93482ce58a17a14e93c0adeade3502fab3bad31f849c779e1e9bbd590582a847",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                31604,
-                "1beca894cd78b0c3a877af1285bed1dfd288486d3978f6626359e1e0f8f0ae6c",
-            ),
-            (
-                "reverie-inguest/src/launcher/mod.rs",
-                143434,
-                "bc2b4bf95a77dbdb3c11b59db85a04023fb41a347060b97e24c432ae43352b48",
-            ),
-            (
-                "reverie-inguest/src/launcher/mod.rs",
-                137761,
-                "e39f4d6e7d89c7637502816d0ca4041940fc503abd56e62af0799b9a4722b0d9",
-            ),
-            (
-                "reverie-inguest/src/guest/alloc.rs",
-                37723,
-                "e1304916625b1b166ce0d32b54965c6e3623d9a004b38e77b7ed26ba653e81dc",
-            ),
-            (
-                "reverie-inguest/src/guest/rpc.rs",
-                41754,
-                "2902cd913d98db07dd8ae8c693d2d6b69e3e8f8884dcec932d9fdc3c0dd53f6e",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                278679,
-                "440db985804a4d0811e835ed3928b5c147eac709c5955542350f9e48d208a53e",
-            ),
-            (
-                "reverie-inguest/src/guest/host_linux.rs",
-                25059,
-                "9eb8620667dff02d155300bbb35415ebbefbe32c4fc0586f9527308d921dad58",
-            ),
-            (
-                "reverie/src/pmu_config.rs",
-                76782,
-                "637c6fa142ed96a215675e072f2c48152ca3fe11f18a4a0e6d8eaa4bf7124029",
-            ),
-            (
-                "reverie-inguest/src/launcher/mod.rs",
-                94802,
-                "3e2a00f582f24652e81305e659e0960bcf6b334514b58140f886aa292de278f8",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                31145,
-                "32c2926c904342ede1c0cd0cb53734ffcf41baaef388f9ea139295c711173e67",
-            ),
-            (
-                "reverie-inguest/Cargo.toml",
-                5797,
-                "b99c37792f39a34e45cb42ab531504ba09bd0175b6547d8fcc540308d704eb9a",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                25928,
-                "055b2cc3fc37fd070ebcf133dcf76c68314e80d97913870b26857cc8776b7c31",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                26762,
-                "99910d58ef33187b149d5787900b5d49d68b71a76fdb68b4519e4b17a830a2a5",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                61723,
-                "7c3d5914e7070ddc89b72afb3ee49ecddded9f105b5fb43810c2ee070dddf3ce",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                251928,
-                "16ea9adb9862d42a3cd54f08bdbd8c0cf7f59a793d0ac6fe61ff34008f102e4e",
-            ),
-            (
-                "reverie-inguest/src/guest/installed_tool.rs",
-                32266,
-                "975d69761bf762cd259cc64f2b4fcbffaea64a6df4bab8cb4513e0e27d59c6d4",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                62210,
-                "3bef11657f7403cfe7e416c89105b1bbc4616f4d0d3654bcf43a077c21cc9af1",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                264674,
-                "8fe3ae2b738182c1a48f29a2785235d6cb19a93c17c801f4bd547b11cc6ddf02",
-            ),
-            (
-                "reverie-inguest/src/guest/installed_tool.rs",
-                32348,
-                "cf446fe11975f45f4ac7c57629d99ae57e8d868eecd55da0c76207cd978462c1",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                76578,
-                "1d8fc42024677098d729cd45b27c5b434f1f8800981de130973303ae40dc1b45",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                259790,
-                "382707512c1af638201ec2c62f4d305b9b851d98dc54c0c8b7af78616ae77930",
-            ),
-            (
-                "reverie-inguest/src/guest/installed_tool.rs",
-                35633,
-                "9cdbb7f5f50751738041fffac5a5078e7ed765f24399699fa612b73e22ce7e00",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                77555,
-                "273a207b2cabdcae378909a13484738ad8b96c951d9cfed08e9ec31474177a6e",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                272536,
-                "f5a07c8b8d676461499d6a8ee5e6163f7f57033f26c11d7fcec4425f4e362649",
-            ),
-            (
-                "reverie-inguest/src/guest/installed_tool.rs",
-                35715,
-                "0119bc667ad13b526a923981f8040a356c159e681c67fae4e8030e2d90da58a9",
+                "Cargo.toml",
+                706,
+                "c16e991c5e8ba091ada2475358a4f5e4fc17c5b8aa9f82d7877ec3a7cac3d50b",
             ),
             (
                 "Cargo.toml",
-                2142,
-                "b3c19cd3f242ba6185a61c596dea3b417be61543c2c83d1d4d358ee6f7fe4930",
+                734,
+                "01cf75ae8eaebafe2458537472a03959efe3b136684207b106a9c027d7472b5c",
+            ),
+            (
+                "Cargo.toml",
+                747,
+                "1e5c2f2b861c13ab08a1ef5f64827eedfdfa7929b3075711bbb01622aa56d986",
+            ),
+            (
+                "Cargo.toml",
+                769,
+                "e81be8f287b2e40d783525204fbca6c4dec2c8cb9f6817ff7dbed2ba53c6fd11",
+            ),
+            (
+                "Cargo.toml",
+                791,
+                "f4c2f3f57486b4e023b61bf1a695a16677e7144d8da7d8ff2ccbff8967ab87f8",
             ),
             (
                 "Cargo.toml",
@@ -47131,14 +49589,89 @@ mod tests {
                 "ec6ca86a7e751e556ce92ae82ac349e56b90d509cbddb554abe8b8e7b91cf9e9",
             ),
             (
-                "reverie/src/tool_outcome.rs",
-                10307,
-                "ee28ac21532ccc32d15116a3bab71aea074e5177a8c3f630c09e74e8a16b798c",
+                "Cargo.toml",
+                2142,
+                "b3c19cd3f242ba6185a61c596dea3b417be61543c2c83d1d4d358ee6f7fe4930",
             ),
             (
-                "reverie-inguest/src/tool_host.rs",
-                24858,
-                "571d9604b2894cfb51256bc713d155b3d3ce42eb2cda54c5bc9912435ad96eb3",
+                "reverie-inguest/Cargo.toml",
+                5690,
+                "99748fa5ce04bf02949d520049f8c3f900ef9e3b611cf09a16973edf591004fe",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                5797,
+                "b99c37792f39a34e45cb42ab531504ba09bd0175b6547d8fcc540308d704eb9a",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6166,
+                "1cca57bb80f07e02e47977ea2f639475084a7e6838caa140b8445e6d358f0488",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6166,
+                "d95f244d25c20488c4def4d251c09f4433409a4ae7b6a6c19321f1491682adbc",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6166,
+                "e30d39d15eb64c0ce1adb72fb92cd7a28268a4dc448d1c38690f868e979d63fb",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6494,
+                "ca20b0547879c0d9cd83916f89783efcd2890983e0eabdd8e0932a9b4f13b232",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6495,
+                "2ee5115d633d33984ebfae0d5debd0278596536e8866587a25b68f26940b63e0",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6700,
+                "963157dfe127c39634f3047e3e21cd7ae6e5e37814be5bc3a763057f6a9f330e",
+            ),
+            (
+                "reverie-inguest/Cargo.toml",
+                6710,
+                "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
+            ),
+            (
+                "reverie-inguest/src/guest/alloc.rs",
+                37723,
+                "e1304916625b1b166ce0d32b54965c6e3623d9a004b38e77b7ed26ba653e81dc",
+            ),
+            (
+                "reverie-inguest/src/guest/alloc.rs",
+                46676,
+                "8b594686698976c7b3c88aa5bfeaa234163b3181c1e92a10977831a01bef71b2",
+            ),
+            (
+                "reverie-inguest/src/guest/alloc.rs",
+                46692,
+                "05d881f55c0c89e41c86b8ff5521b13430bbbf7d2bd72a6cf430b9e2d7be118a",
+            ),
+            (
+                "reverie-inguest/src/guest/clock.rs",
+                25951,
+                "34d773ff0b576151381353320eedc4a082ebabd081a1c6d59871470c91a5a503",
+            ),
+            (
+                "reverie-inguest/src/guest/continuation.rs",
+                46450,
+                "a25e871591adb957ed150a3b2007b31bc671f9d330e6a861fdab391b3df5ed25",
+            ),
+            (
+                "reverie-inguest/src/guest/continuation.rs",
+                46459,
+                "96f958b6b9f785c24fcfa06a825a2778988c207b8312b7c1440b0856fe2314a2",
+            ),
+            (
+                "reverie-inguest/src/guest/continuation.rs",
+                46467,
+                "08309a0f057ecd3f4ce8f3c5dbf066ca6a9d5b7e66d143104df1ce014b196896",
             ),
             (
                 "reverie-inguest/src/guest/host.rs",
@@ -47147,13 +49680,218 @@ mod tests {
             ),
             (
                 "reverie-inguest/src/guest/host.rs",
+                251928,
+                "16ea9adb9862d42a3cd54f08bdbd8c0cf7f59a793d0ac6fe61ff34008f102e4e",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                259790,
+                "382707512c1af638201ec2c62f4d305b9b851d98dc54c0c8b7af78616ae77930",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                264674,
+                "8fe3ae2b738182c1a48f29a2785235d6cb19a93c17c801f4bd547b11cc6ddf02",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                272536,
+                "f5a07c8b8d676461499d6a8ee5e6163f7f57033f26c11d7fcec4425f4e362649",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
                 276321,
                 "1558dc519963b376c7b0a9e69be6264817196cfe8ce7a945d1d5f531520b2a7c",
             ),
             (
-                "reverie/src/guest.rs",
-                81764,
-                "b8e45c8b40b0e711fdd01a4a71bbd671c4debcfd1977d44d920446067119dc3a",
+                "reverie-inguest/src/guest/host.rs",
+                278679,
+                "440db985804a4d0811e835ed3928b5c147eac709c5955542350f9e48d208a53e",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                406223,
+                "f31ba739d85a7671bb57d1c7f494bd6d751c296431bd5bd47a8e9d39966f32a6",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                424647,
+                "e2704b332e4106751c232cf59ca0bffe59463c4a54fda100c6ae46516736b927",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                426999,
+                "b70381d892784ffe85fa93652b9e46620170bc0cb2f433bd4f2bf77cdcaaa402",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                433056,
+                "80d6e9d1fdac196a7d745d567a6437e154bf05fae64e29b0ee7094fc9eb1c083",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                442120,
+                "e1a22c7e739eaf5005295b0f859692c98b9f6e113695b2677cc37868edc10bc9",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                454643,
+                "5cc00875e963e66f5f9c0fa0a8db5b31b78f11f64848b0425c641a604e3f90a3",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                685921,
+                "3e3b6d7662f07b286014429f0c6a04c4954bb1f081345a43be1454ed4e57d310",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                686002,
+                "9640baa3d0b23ffd4abc7c266a5b1390b52fb6360138ff2bffba0f127373b435",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                686691,
+                "f668697d1127cfc7dd4ba80f5b28b478a47e7b177573fb6c25b43df2cde72909",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                700370,
+                "be33c3646c8d6c77a9793a6657d13611bf5f088c7778f6dde4baf90b0e4978d3",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                765912,
+                "201861f94496acbee46a45e82754f8c7ecde584e46bc191e5fa29548b9587e7a",
+            ),
+            (
+                "reverie-inguest/src/guest/host_linux.rs",
+                24921,
+                "3236278ee1985a08a47c01658e20bf9c3e6569ce2ca3c3551cd59a41804e00f5",
+            ),
+            (
+                "reverie-inguest/src/guest/host_linux.rs",
+                25059,
+                "9eb8620667dff02d155300bbb35415ebbefbe32c4fc0586f9527308d921dad58",
+            ),
+            (
+                "reverie-inguest/src/guest/installed_tool.rs",
+                32266,
+                "975d69761bf762cd259cc64f2b4fcbffaea64a6df4bab8cb4513e0e27d59c6d4",
+            ),
+            (
+                "reverie-inguest/src/guest/installed_tool.rs",
+                32348,
+                "cf446fe11975f45f4ac7c57629d99ae57e8d868eecd55da0c76207cd978462c1",
+            ),
+            (
+                "reverie-inguest/src/guest/installed_tool.rs",
+                35633,
+                "9cdbb7f5f50751738041fffac5a5078e7ed765f24399699fa612b73e22ce7e00",
+            ),
+            (
+                "reverie-inguest/src/guest/installed_tool.rs",
+                35715,
+                "0119bc667ad13b526a923981f8040a356c159e681c67fae4e8030e2d90da58a9",
+            ),
+            (
+                "reverie-inguest/src/guest/installed_tool.rs",
+                35986,
+                "cc560e970e06233c2edb8e54595ddae617ca857d0969d714151134e8c86c09da",
+            ),
+            (
+                "reverie-inguest/src/guest/instruction.rs",
+                25458,
+                "98417972e3a1db14435f9e235b841b838b32a201c278780fbb0bd6a9d79169d5",
+            ),
+            (
+                "reverie-inguest/src/guest/rpc.rs",
+                41754,
+                "2902cd913d98db07dd8ae8c693d2d6b69e3e8f8884dcec932d9fdc3c0dd53f6e",
+            ),
+            (
+                "reverie-inguest/src/guest/rpc.rs",
+                54138,
+                "e5e5c6592d505bda9a4c47bef7bba4ef266a09f5d833c6ae5a87e036f25a3984",
+            ),
+            (
+                "reverie-inguest/src/guest/rpc.rs",
+                54589,
+                "e4cc7de2fc760fb1056fcce67b46c4751f5d96d32e4be062d04d158cd4e1d904",
+            ),
+            (
+                "reverie-inguest/src/guest/sigalrm.rs",
+                55207,
+                "d31b0451697e6d475771bb6cf20ffbc6bd2ab71aa28c941172488d7125928fbc",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                27612,
+                "02b245a3be1cde43dfd718c3c3b27b4b702d0c22d83d2090b1ad4bf1cee56f7c",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                28270,
+                "924a1f49294e75521f45acbc525bff24a1abdb45b0f21344d14a766a9d1986a3",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                28887,
+                "fccf7936590e1458419a344c44e0986b390bdeb4a9b0b9c32fb386721bfe3ab5",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                29482,
+                "17686c4cf863478c8bb2d11c06f40cb61bea8394e34aec34ddfbf59d2274f639",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                30962,
+                "de5d4a80d7a7f5d60328d84f82dd8033ad13b72697d071a5dfe783bc202923a6",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_region.rs",
+                52895,
+                "ca12300ee6d5ccffb72cbf7d095abf73b0b37dc510957d026f2c246d810c913a",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_region.rs",
+                61922,
+                "8a0580d8f15bc3c783ef783cfe246f586050049c94d2669ac786b9f5049bb1ee",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                94802,
+                "3e2a00f582f24652e81305e659e0960bcf6b334514b58140f886aa292de278f8",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                137761,
+                "e39f4d6e7d89c7637502816d0ca4041940fc503abd56e62af0799b9a4722b0d9",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                143434,
+                "bc2b4bf95a77dbdb3c11b59db85a04023fb41a347060b97e24c432ae43352b48",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                144269,
+                "def24cd44c55b43e78759a1f87aac9eb227bb98b1f178b5aaa700a10249ed646",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                158662,
+                "9ee9484eb9755746b296073d8ac5858f904c6b90d2b3a4fe468c00411ad45a55",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                162562,
+                "8bf6e83922d4fa6f3df2d88bff05c817f34e2dbfa02662219f072c5ab59c9702",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                162574,
+                "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
             ),
             (
                 "reverie-inguest/src/lib.rs",
@@ -47166,39 +49904,9 @@ mod tests {
                 "d7fe544f55cb3d3e94f4c1b571df480483a8b384a6cc0e9dfc919649fae3787c",
             ),
             (
-                "reverie-inguest/Cargo.toml",
-                5690,
-                "99748fa5ce04bf02949d520049f8c3f900ef9e3b611cf09a16973edf591004fe",
-            ),
-            (
-                "reverie-inguest/src/guest/tool_install.rs",
-                27612,
-                "02b245a3be1cde43dfd718c3c3b27b4b702d0c22d83d2090b1ad4bf1cee56f7c",
-            ),
-            (
-                "reverie-inguest/src/guest/host_linux.rs",
-                24921,
-                "3236278ee1985a08a47c01658e20bf9c3e6569ce2ca3c3551cd59a41804e00f5",
-            ),
-            (
-                "reverie-liteinst/Cargo.toml",
-                6419,
-                "f715014a652758f724583232e19fcfaa2146d574457c4272a6173c04ac28d8cd",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                26805,
-                "058da9150afc5097c8ef24039e53bf6b4e89c1fb835faa44ab3cca1d53a1896d",
-            ),
-            (
-                "reverie-liteinst/src/patch_alloc.rs",
-                26462,
-                "799b94da011fa6d9313a296a74592fd060c12dd8543176ff4d56e7f82abb02bc",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                35314,
-                "a1f8f2f5d9c2626b7e80b0e6ccfdfc6eb740d7c2092ce5583dcc66b7db245bb3",
+                "reverie-inguest/src/lib.rs",
+                12554,
+                "4654517265bc7cadceba08ed7501bc12dfdd4690370a5d3a2d4cb518a63883f5",
             ),
             (
                 "reverie-inguest/src/lib.rs",
@@ -47207,113 +49915,28 @@ mod tests {
             ),
             (
                 "reverie-inguest/src/lib.rs",
-                12554,
-                "4654517265bc7cadceba08ed7501bc12dfdd4690370a5d3a2d4cb518a63883f5",
+                13478,
+                "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
             ),
             (
-                "reverie-liteinst/src/lib.rs",
-                27188,
-                "914df22cc643e6ed968596483198833a0a0d304d0d7d0ed62ff541c74563c1b4",
+                "reverie-inguest/src/tool_host.rs",
+                24858,
+                "571d9604b2894cfb51256bc713d155b3d3ce42eb2cda54c5bc9912435ad96eb3",
             ),
             (
-                "reverie-liteinst-preload/src/lib.rs",
-                842,
-                "40587a60db06dc95538745208d23e7ec55a069c79ac86bfef87377df5a59fbe6",
+                "reverie-liteinst-artifact/Cargo.toml",
+                502,
+                "fad4de089d2d6c7ec95a425a37277bd5e0d93f0ec874ddbee9f8fa45d78f752e",
             ),
             (
-                "reverie-liteinst/src/tool_host.rs",
-                77992,
-                "eb9b9481dc8ef1c7b311d6c1fe0c75efa33924d293b189e86eb98c562e44e878",
+                "reverie-liteinst-artifact/Cargo.toml",
+                514,
+                "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
             ),
             (
-                "reverie-liteinst/src/tool_host.rs",
-                77827,
-                "8438f128924c1c4dcf19b72bcf98580458628c67f98b03383cde791b0f814966",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                79634,
-                "7ba6aa50c8f4da098795b0d1f182b9aeb8f8e82efdb4b55a240e1b9a51121ae5",
-            ),
-            (
-                "reverie-rpc-transport/src/lib.rs",
-                5018,
-                "7ac7f50a9b43af71abf678026762052267ac9c003d99a49f39257455dd41c725",
-            ),
-            (
-                "reverie-rpc-transport/src/server.rs",
-                124661,
-                "dced4ec2c6a35adf3835b8cc632d32d88bca89ffbc29d6c5073d3ec3e67815e5",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                80408,
-                "c8ea1218b4510231065591886f36d42c86035a7f9e1fd58e401e920aee535db5",
-            ),
-            (
-                "reverie-liteinst/Cargo.toml",
-                6589,
-                "c39c8a6d516187302f1e4de686c13eee2d5a4b89519af0578f7e251792113db2",
-            ),
-            (
-                "reverie-rpc-transport/src/server.rs",
-                129280,
-                "36277ed3bd85e2ee454e0a6ffebd469c9389a0a1322551dc0a3970dad1a8945d",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                19927,
-                "d7bc03dd3fa432f406977a02d5fe58628cc656aca26d2bb921d22e69094348b6",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                240984,
-                "386d565e8ef2d80ae52a9069f7a7cda61df761601907f6594cedd47301c1b6e5",
-            ),
-            (
-                "reverie-inguest/src/guest/alloc.rs",
-                46676,
-                "8b594686698976c7b3c88aa5bfeaa234163b3181c1e92a10977831a01bef71b2",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
-                20586,
-                "4afada5329dc1f87a52293642fc8b5d588161f6fa8bfd13e031f9469d36ed85a",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
-                34023,
-                "b52ccee92a5a86760b2a106c431feae29cc4d58e78e6a5f91e08e9c5bf61fa6d",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
-                9301,
-                "40ed1b5dafe32e1a52f96fb03fde75226c955d0d902a796763ad401e4b31a4d3",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
-                17971,
-                "a6a6b9818110da6d053c9aa4edd804e9e1145e436632e9b3b2acf3439474371c",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
-                52866,
-                "2c8a72323b5a8b8bc3b071e719d12d20183fad75d1b9d95597204bca7f04969e",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
-                41490,
-                "0dadc3bd659870589c6b7579e79b2832103f071b5304c647b5f03030614efc76",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                245432,
-                "9538dc41f8a93b9da2ef5b2960215eb5e8ae7a34ef429ad002962500b49af16c",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                34033,
-                "f4b84be4c107f164de6f4f3d51bdccc4d7d73d253d3bf10e8709d2c29a056ac7",
+                "reverie-liteinst-artifact/Cargo.toml",
+                518,
+                "6f08075314ed920f4afe03e87a889a1841363194b111facc09dfa974c87ae761",
             ),
             (
                 "reverie-liteinst-artifact/Cargo.toml",
@@ -47321,59 +49944,54 @@ mod tests {
                 "d0d67686684187c810b795d4da8a7a07dba1f647b5e0c6b64084f689ba55567b",
             ),
             (
-                "reverie-inguest/Cargo.toml",
-                6166,
-                "e30d39d15eb64c0ce1adb72fb92cd7a28268a4dc448d1c38690f868e979d63fb",
+                "reverie-liteinst-artifact/Cargo.toml",
+                518,
+                "e9cd4eac53fb454640e75e640e93957298db66ecdbba7302c0ed79ef71a3e9fb",
             ),
             (
-                "reverie-syscalls/Cargo.toml",
-                1293,
-                "b2a9b46980aebbf07ec3697f4c850deea72d152b077f2048cf8b155283da9722",
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                49430,
+                "4a2c6fafef085ed18cb87c66f048c15b5825f9eb6d3c068a6da90dcb14981829",
             ),
             (
-                "reverie-liteinst/Cargo.toml",
-                6685,
-                "855ce0a1b01fe45019a6dbbfa260d8c92907f935d935cd800a7873e3f0332f5c",
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                51471,
+                "d208d83f330b3b10348fbe9811c952eae5c6399f9f210a1bc219f8f519bcba64",
             ),
             (
-                "reverie-liteinst-preload/Cargo.toml",
-                980,
-                "47f5353ab04a0ac18348afb71cda8574189f8ee28239f1b54e86405042fc943d",
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                54917,
+                "93a27a389f3995ce27daae2fdd812c95e2eef77d343e9f8b511d92be1b901988",
             ),
             (
-                "reverie/Cargo.toml",
-                2373,
-                "bf1ae47ec87ec05198764c17ddd0bc5a2988ec4511b45672b748c202ace8fc24",
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                55140,
+                "763695e713873b605ca8cf20c1f44377b8ac8eb4de5d04982047d14585d074fa",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
-                20652,
-                "249b94a1689d5072659145a88b56e0a180ff6a2f7dc4f083504ac71b789d7b8c",
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                55154,
+                "ba2d1a6486e17762199053fa44e5f51ddd4b8da1a9c13e957ab331cca3234006",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
-                34089,
-                "b3ec825b4db8276d0104fd46ff837b76b4bace7a8c1bd75c0f3d80808b0e835d",
+                "reverie-liteinst-artifact/src/preparation_identity.rs",
+                55168,
+                "a49de665049d98780ed59832387cb8017687527f961c822105fd0e47aa11f822",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
-                9367,
-                "b03c9ac9c70674c94bdcd15420fcec6338d109781af39440a6b86b563633e1a5",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                240984,
+                "386d565e8ef2d80ae52a9069f7a7cda61df761601907f6594cedd47301c1b6e5",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
-                18037,
-                "51ebc548aec8eefa110d9be991f530d9235b412e659429ae4ecac76933c71337",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                241046,
+                "04bc1f83df130609b7e2db500adb3c7fd3a80a712021990782a3a6e9684acac7",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
-                52994,
-                "b831cb4c34929ef4b8929926429032441b5ae9f0ed379352ba579c79ce28cf2a",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
-                41618,
-                "ad4f59df6c0b4bc33e36fc385077ec990cecd3ea6a2616dc761d9a95e1c2c34d",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                245432,
+                "9538dc41f8a93b9da2ef5b2960215eb5e8ae7a34ef429ad002962500b49af16c",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
@@ -47381,34 +49999,9 @@ mod tests {
                 "8c51f952f7b366b34785e434d66a8b50be37a8b2b2afc0fce1ce645e80dac5a4",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
-                81170,
-                "148d46702286ef359c7613c490083877d4bbc134972b2ae509760b2bb51bb55e",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
-                94622,
-                "4116af83bbd39d7e20f42276c6fb0d6ead2a49bbb6a3af952af10f721befa47a",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                32328,
-                "e74262b7983fcbd0cf0c2b6a0a7da760a72963fdb0013ff73e212441a137b8b5",
-            ),
-            (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
                 256236,
                 "55d6b83c3677725e1eaf0d176102f0330fa21e888bc2b341931cc676c683304b",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
-                81441,
-                "7a0119b202fe9a3d3927b56b098fac9a94afc1b878306a3a1971c1bcf46d8ef0",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                34191,
-                "5f75e628016105e7b568887028a48d3207c49774597383372497761234375a9f",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
@@ -47424,11 +50017,6 @@ mod tests {
                 "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
                 258479,
                 "d1269a128256dc032c11e700161c16036b6d5efd056c31b271e9db102a3eb59f",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                34210,
-                "6aa6b7a657ee90916e83419c45fa4b0babe880d0c13e2d65156772fe0def007b",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
@@ -47451,59 +50039,144 @@ mod tests {
                 "3a836162342d56c99c0a35233e1b6af3fb9280b4683b1450b53740a7989f6a2b",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
-                73950,
-                "862a9a319a17fe3df3adbd95abd4b763ec3a8163c47903b7522a41f8431989d9",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
-                34506,
-                "596c98875c763dac3e54a00b4bf95a61a72e04333cd785814f2290c3d26690c2",
-            ),
-            (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
                 282882,
                 "98b7c1bf429b162db40d80b0ea6f165dcd4fd3d6540b3642198ee040d9a87702",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                36442,
-                "6cfb112500e9cd0ae2cd5ed4401cdf99740c36f29bba48f397a412c48b9ecb6b",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                283885,
+                "18b3558ebb0f2e42beed1de31921eb471000e15f680ce2c56e9d1a2ca5f62bb3",
             ),
             (
-                "reverie-liteinst-artifact/Cargo.toml",
-                518,
-                "6f08075314ed920f4afe03e87a889a1841363194b111facc09dfa974c87ae761",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                283885,
+                "ad6a646f91964e31d11df15ab716ef6cd542de4b0632e51098078220b3bd662a",
             ),
             (
-                "reverie-inguest/Cargo.toml",
-                6166,
-                "d95f244d25c20488c4def4d251c09f4433409a4ae7b6a6c19321f1491682adbc",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                284108,
+                "e681ba4a4d55fc841dc4107b1665d3c03edde4f5ff2daf4b4f0ac51885bed582",
             ),
             (
-                "reverie-syscalls/Cargo.toml",
-                1293,
-                "736b4181652976a1283004b80a8136153aa15aed26db1b1f5414dce68c6a3811",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                291996,
+                "69d477708a5132b937a26aa6952584e6c94cdd4ab9d2a5e29aa2b2f1f22d5ff5",
             ),
             (
-                "reverie-liteinst/Cargo.toml",
-                6685,
-                "e6300b32ee83b9aeb02cb868b8d9528459f3fc73d3bca595268534b821c2d460",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                293891,
+                "6c6b1aeef3813be229e541f4aba807c9f6e27f799c2d02067c8ef26760cfe89b",
             ),
             (
-                "reverie-liteinst-preload/Cargo.toml",
-                980,
-                "61424544ca7b38469d85ea4b3b2628fe29120996a2f5d818fef969f464d4ae49",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
+                294744,
+                "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
             ),
             (
-                "reverie/Cargo.toml",
-                2373,
-                "f07451bd4bb57c7ed5dfefadc4e84de136dce47cb0f1cd55f20b978d3df66dd1",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+                33969,
+                "287cfbb2b93878f61067af99440541909b6376626d10e32ff0113d5375f9b4d3",
             ),
             (
-                "reverie/src/pmu_config.rs",
-                78983,
-                "fa0e30d174f53dd047d94e9c55dba50fdc8d114586de4e9b4b706c6a954da5cc",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+                34023,
+                "b52ccee92a5a86760b2a106c431feae29cc4d58e78e6a5f91e08e9c5bf61fa6d",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+                34089,
+                "b3ec825b4db8276d0104fd46ff837b76b4bace7a8c1bd75c0f3d80808b0e835d",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
+                34149,
+                "74c4491bab5e935d555d9306718dfbb01597c4771d9ba7454b813232570f3a89",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+                20532,
+                "e1962e2ece55d0ca21158333047623b966fc917326dccd9fe7f6a2b99c2d7f38",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+                20586,
+                "4afada5329dc1f87a52293642fc8b5d588161f6fa8bfd13e031f9469d36ed85a",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+                20652,
+                "249b94a1689d5072659145a88b56e0a180ff6a2f7dc4f083504ac71b789d7b8c",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
+                20712,
+                "f29f4ce995093779f8af596e9dd0fba76f60f73da9e46230a4f2c38fef40b9a1",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+                9258,
+                "b930c898a36d6adafc8ef3d34411561a9e04bf99504ddc37c926d6add01a34c8",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+                9301,
+                "40ed1b5dafe32e1a52f96fb03fde75226c955d0d902a796763ad401e4b31a4d3",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+                9367,
+                "b03c9ac9c70674c94bdcd15420fcec6338d109781af39440a6b86b563633e1a5",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
+                9427,
+                "c9203a45dde54743969d6ff79ef5d53138738e894cf613ae650e3f4f6339099e",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+                17928,
+                "76249bb4eb4230a3bff4bed32586467c1c13a5ecd9be0eee0e5a7c97901c6362",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+                17971,
+                "a6a6b9818110da6d053c9aa4edd804e9e1145e436632e9b3b2acf3439474371c",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+                18037,
+                "51ebc548aec8eefa110d9be991f530d9235b412e659429ae4ecac76933c71337",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
+                18097,
+                "32d4f8bc715befaeea69c124f54b14f5e396e9eac6188fce0a04c88d3c8d80bc",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                73521,
+                "93482ce58a17a14e93c0adeade3502fab3bad31f849c779e1e9bbd590582a847",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                73950,
+                "862a9a319a17fe3df3adbd95abd4b763ec3a8163c47903b7522a41f8431989d9",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                94622,
+                "4116af83bbd39d7e20f42276c6fb0d6ead2a49bbb6a3af952af10f721befa47a",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+                81170,
+                "148d46702286ef359c7613c490083877d4bbc134972b2ae509760b2bb51bb55e",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
+                81441,
+                "7a0119b202fe9a3d3927b56b098fac9a94afc1b878306a3a1971c1bcf46d8ef0",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
@@ -47511,49 +50184,39 @@ mod tests {
                 "b568a674b69e960aa26a3287bbd0803518aeb9d6fd529f4f8095ed1a2cea2fde",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                44390,
-                "bb1e19542aa5db52a9d7338892dc7b122a9d6a136ff594c3018041077f563e95",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                31604,
+                "1beca894cd78b0c3a877af1285bed1dfd288486d3978f6626359e1e0f8f0ae6c",
             ),
             (
-                "reverie-liteinst-artifact/Cargo.toml",
-                518,
-                "e9cd4eac53fb454640e75e640e93957298db66ecdbba7302c0ed79ef71a3e9fb",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                32328,
+                "e74262b7983fcbd0cf0c2b6a0a7da760a72963fdb0013ff73e212441a137b8b5",
             ),
             (
-                "reverie-inguest/Cargo.toml",
-                6495,
-                "2ee5115d633d33984ebfae0d5debd0278596536e8866587a25b68f26940b63e0",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                34191,
+                "5f75e628016105e7b568887028a48d3207c49774597383372497761234375a9f",
             ),
             (
-                "reverie-syscalls/Cargo.toml",
-                1293,
-                "f1ce8b0305c6a6f488a7f4dbebc1360f06274faf6d2825a7bdb854dc717dc71d",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                34210,
+                "6aa6b7a657ee90916e83419c45fa4b0babe880d0c13e2d65156772fe0def007b",
             ),
             (
-                "reverie/Cargo.toml",
-                2373,
-                "632b995fb8060c8cd780b0a819440cbb9a94cb124125d6d3c08b7d67d646805e",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                34506,
+                "596c98875c763dac3e54a00b4bf95a61a72e04333cd785814f2290c3d26690c2",
             ),
             (
-                "reverie-inguest/src/guest/continuation.rs",
-                46450,
-                "a25e871591adb957ed150a3b2007b31bc671f9d330e6a861fdab391b3df5ed25",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                35240,
+                "3bcced9c84ed853d04ed5d99931a74a983a9597c1555ad66cea91dbcf9889090",
             ),
             (
-                "reverie-inguest/src/guest/tool_install.rs",
-                28887,
-                "fccf7936590e1458419a344c44e0986b390bdeb4a9b0b9c32fb386721bfe3ab5",
-            ),
-            (
-                "reverie-inguest/src/guest/tool_region.rs",
-                52895,
-                "ca12300ee6d5ccffb72cbf7d095abf73b0b37dc510957d026f2c246d810c913a",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                406223,
-                "f31ba739d85a7671bb57d1c7f494bd6d751c296431bd5bd47a8e9d39966f32a6",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                41035,
+                "ba95d4b7c18bb76f86943fb5499019bb07696fc7fbbdefa03f9c3903856507dc",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
@@ -47561,14 +50224,9 @@ mod tests {
                 "21839c56aaee95a3c2c83dfaa22ae579265fd0a35624863b0b04e8e1ac34dbbc",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                49362,
-                "acaa0ea0162f9a603aef16a0d769a2d78dd979cf32d87dc36afe237f2ff20bde",
-            ),
-            (
-                "reverie-inguest/Cargo.toml",
-                6494,
-                "ca20b0547879c0d9cd83916f89783efcd2890983e0eabdd8e0932a9b4f13b232",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
+                41630,
+                "7b657b568e71103fa60d6a27ba26017de172f3bb8bd94f699ca5f48f98d43f3a",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
@@ -47578,252 +50236,22 @@ mod tests {
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
                 41630,
-                "7b657b568e71103fa60d6a27ba26017de172f3bb8bd94f699ca5f48f98d43f3a",
+                "ec2fc219c5b436da53637a6ac49d8ec5d36eb537e41f213ba1db07037c4ccdf7",
             ),
             (
-                "reverie-syscalls/src/reserved_fds.rs",
-                19493,
-                "7292ea41830525c114eae8d2acf394dee1accd7a48804412c446c6737a181f23",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+                52691,
+                "a2253c765e4daf6fca96879f13927213dbda4b54bb77a8600a062a57ff75864f",
             ),
             (
-                "reverie-inguest/src/guest/clock.rs",
-                25951,
-                "34d773ff0b576151381353320eedc4a082ebabd081a1c6d59871470c91a5a503",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+                52866,
+                "2c8a72323b5a8b8bc3b071e719d12d20183fad75d1b9d95597204bca7f04969e",
             ),
             (
-                "reverie-inguest/src/guest/host.rs",
-                424647,
-                "e2704b332e4106751c232cf59ca0bffe59463c4a54fda100c6ae46516736b927",
-            ),
-            (
-                "reverie-inguest/src/guest/continuation.rs",
-                46459,
-                "96f958b6b9f785c24fcfa06a825a2778988c207b8312b7c1440b0856fe2314a2",
-            ),
-            (
-                "reverie-inguest/src/guest/tool_install.rs",
-                29482,
-                "17686c4cf863478c8bb2d11c06f40cb61bea8394e34aec34ddfbf59d2274f639",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                35663,
-                "f90201e80854dda44cc9d76fdbf3fa45a01970baf6ff0b211a2f667c2401b50f",
-            ),
-            (
-                "reverie-inguest/src/guest/tool_region.rs",
-                61922,
-                "8a0580d8f15bc3c783ef783cfe246f586050049c94d2669ac786b9f5049bb1ee",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                85990,
-                "a6115c160ec28cd2959509c96ab2e64606c8ab26317066d0afbdb5cdd96999d9",
-            ),
-            (
-                "reverie-liteinst/Cargo.toml",
-                6685,
-                "74ccbbbf72f7921dfad0e0adafddf414be8ab5d5f6ea2a8a2f15d842d65db9f6",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                35079,
-                "c9cc60ee4f7f4aacaa762b7eee27e5263e3269e558d2fa08af5a91f43627ac94",
-            ),
-            (
-                "Cargo.toml",
-                706,
-                "c16e991c5e8ba091ada2475358a4f5e4fc17c5b8aa9f82d7877ec3a7cac3d50b",
-            ),
-            (
-                "reverie-liteinst-artifact/src/preparation_identity.rs",
-                51471,
-                "d208d83f330b3b10348fbe9811c952eae5c6399f9f210a1bc219f8f519bcba64",
-            ),
-            (
-                "reverie-liteinst-artifact/src/preparation_identity.rs",
-                55140,
-                "763695e713873b605ca8cf20c1f44377b8ac8eb4de5d04982047d14585d074fa",
-            ),
-            (
-                "Cargo.toml",
-                734,
-                "01cf75ae8eaebafe2458537472a03959efe3b136684207b106a9c027d7472b5c",
-            ),
-            (
-                "Cargo.toml",
-                747,
-                "1e5c2f2b861c13ab08a1ef5f64827eedfdfa7929b3075711bbb01622aa56d986",
-            ),
-            (
-                "reverie/src/pmu_config.rs",
-                79136,
-                "58f6a6e0fdaa52173cbd4e252574e5868e8e2973712621f93b98e36eec1a7649",
-            ),
-            (
-                "reverie/src/pmu.rs",
-                8175,
-                "9ca37a8ef80bc02e2282f8f823fba954ad9d86a7be26aa5968347cd44305cba6",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                40823,
-                "4017332b6de2a6e32bb31b816dfc2b72f16b69200916cdfedde3ed978d17cf0e",
-            ),
-            (
-                "reverie-liteinst-artifact/src/preparation_identity.rs",
-                55168,
-                "a49de665049d98780ed59832387cb8017687527f961c822105fd0e47aa11f822",
-            ),
-            (
-                "reverie/src/pmu.rs",
-                8462,
-                "de1fc186e000181ab776086b8266a4c668f626cc1d63dc5c9c1c5066d6d062d8",
-            ),
-            (
-                "Cargo.toml",
-                769,
-                "e81be8f287b2e40d783525204fbca6c4dec2c8cb9f6817ff7dbed2ba53c6fd11",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                426999,
-                "b70381d892784ffe85fa93652b9e46620170bc0cb2f433bd4f2bf77cdcaaa402",
-            ),
-            (
-                "reverie/src/pmu.rs",
-                8462,
-                "88754c17f24ed582aa24bbc485c8eca5ee0b5a25ad191b2811107c918eecee39",
-            ),
-            (
-                "reverie-syscalls/Cargo.toml",
-                1292,
-                "e67f31883496075dcb2ef3b1183d09cb1d3140e024d0c64f866f12332d4c61b9",
-            ),
-            (
-                "reverie/Cargo.toml",
-                2372,
-                "d6b88aa1724c0a7da989fcbc2eafb22e68d5643b93c48ecaee6e8dc531280d36",
-            ),
-            (
-                "reverie-liteinst-artifact/src/preparation_identity.rs",
-                55154,
-                "ba2d1a6486e17762199053fa44e5f51ddd4b8da1a9c13e957ab331cca3234006",
-            ),
-            (
-                "reverie/src/guest.rs",
-                110256,
-                "bc36728d33e68881868a2a450e3317d6a29bb838180287894dcfe6bcc0084bac",
-            ),
-            (
-                "reverie/src/tool.rs",
-                90715,
-                "ad286d81cf90fac13b4b377741f5e3fdc6e28c577a34ff4eea24480dab86fdc3",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                433056,
-                "80d6e9d1fdac196a7d745d567a6437e154bf05fae64e29b0ee7094fc9eb1c083",
-            ),
-            (
-                "reverie/src/guest.rs",
-                111782,
-                "917155dfdb48fbf274034279acae8b46d9bd17c65a59bce3e95f7850cf6a31bf",
-            ),
-            (
-                "reverie-inguest/src/guest/host.rs",
-                442120,
-                "e1a22c7e739eaf5005295b0f859692c98b9f6e113695b2677cc37868edc10bc9",
-            ),
-            (
-                "reverie/src/pidfd_self.rs",
-                21903,
-                "dd5e46c1ae38714c99dc146a95099787b6f9b92f1dfeac0d5f1c8e385a76b764",
-            ),
-            (
-                "reverie-rpc-transport/src/server.rs",
-                129298,
-                "8aca80d978e602a386f46c0331b31653b7adb7bbe0a83b097670168686754f34",
-            ),
-            (
-                "reverie-inguest/src/launcher/mod.rs",
-                144269,
-                "def24cd44c55b43e78759a1f87aac9eb227bb98b1f178b5aaa700a10249ed646",
-            ),
-            (
-                "reverie-rpc-transport/src/server.rs",
-                129308,
-                "bb28ab47adcb8b52ec950dac8b0de058b88b7d3228758e678d2ae9a0a57d9acd",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-                48972,
-                "dbff8fe036562ceae35eb3d7c5c39f83d679698a3ce4c368a55a0c60cb49dc54",
-            ),
-            (
-                "reverie-liteinst-artifact/Cargo.toml",
-                502,
-                "fad4de089d2d6c7ec95a425a37277bd5e0d93f0ec874ddbee9f8fa45d78f752e",
-            ),
-            (
-                "reverie-inguest/Cargo.toml",
-                6700,
-                "963157dfe127c39634f3047e3e21cd7ae6e5e37814be5bc3a763057f6a9f330e",
-            ),
-            (
-                "reverie-liteinst/Cargo.toml",
-                7152,
-                "8a15a457251b10933a8d76b55b6582359058e8be301037098bff77789f227656",
-            ),
-            (
-                "reverie-inguest/src/guest/instruction.rs",
-                25458,
-                "98417972e3a1db14435f9e235b841b838b32a201c278780fbb0bd6a9d79169d5",
-            ),
-            (
-                "reverie-inguest/src/guest/tool_install.rs",
-                30962,
-                "de5d4a80d7a7f5d60328d84f82dd8033ad13b72697d071a5dfe783bc202923a6",
-            ),
-            (
-                "reverie-inguest/src/launcher/mod.rs",
-                158662,
-                "9ee9484eb9755746b296073d8ac5858f904c6b90d2b3a4fe468c00411ad45a55",
-            ),
-            (
-                "reverie-liteinst/src/lib.rs",
-                40843,
-                "27053ebd4996230b8fb19bfb21e0a56c431e73317efea7dae7591e84443d774b",
-            ),
-            (
-                "reverie-liteinst/src/tool_host.rs",
-                85905,
-                "ea92693acc4953306e7a19579f9965eaa3f2cfd36d963b372b66d53bd4b08141",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                293891,
-                "6c6b1aeef3813be229e541f4aba807c9f6e27f799c2d02067c8ef26760cfe89b",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_descriptor.rs",
-                34149,
-                "74c4491bab5e935d555d9306718dfbb01597c4771d9ba7454b813232570f3a89",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_env_aux.rs",
-                20712,
-                "f29f4ce995093779f8af596e9dd0fba76f60f73da9e46230a4f2c38fef40b9a1",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_role.rs",
-                9427,
-                "c9203a45dde54743969d6ff79ef5d53138738e894cf613ae650e3f4f6339099e",
-            ),
-            (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers/bootstrap_site.rs",
-                18097,
-                "32d4f8bc715befaeea69c124f54b14f5e396e9eac6188fce0a04c88d3c8d80bc",
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
+                52994,
+                "b831cb4c34929ef4b8929926429032441b5ae9f0ed379352ba579c79ce28cf2a",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/view_site.rs",
@@ -47832,13 +50260,68 @@ mod tests {
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+                41315,
+                "6cfc3c67d8485dff9463cff67be604f81fce9d7f92f63f93f118fc7b4a2e7ccb",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+                41490,
+                "0dadc3bd659870589c6b7579e79b2832103f071b5304c647b5f03030614efc76",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
+                41618,
+                "ad4f59df6c0b4bc33e36fc385077ec990cecd3ea6a2616dc761d9a95e1c2c34d",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/view_table.rs",
                 41738,
                 "58a79bacbba2daa0f7a26bc147555e4cb95a24fd7c69d7ae62e67905387e5c44",
             ),
             (
-                "reverie-liteinst-artifact/src/preparation_identity.rs",
-                54917,
-                "93a27a389f3995ce27daae2fdd812c95e2eef77d343e9f8b511d92be1b901988",
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                19927,
+                "d7bc03dd3fa432f406977a02d5fe58628cc656aca26d2bb921d22e69094348b6",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                31145,
+                "32c2926c904342ede1c0cd0cb53734ffcf41baaef388f9ea139295c711173e67",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                34033,
+                "f4b84be4c107f164de6f4f3d51bdccc4d7d73d253d3bf10e8709d2c29a056ac7",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                36442,
+                "6cfb112500e9cd0ae2cd5ed4401cdf99740c36f29bba48f397a412c48b9ecb6b",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                38792,
+                "ff08286667d4989abfeba6c8eaba336318de2f11dfa3eb789892f6499b3691fc",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                41407,
+                "241f357852442b9246bac9fa6a317d95044daa4cfd74700871ad3c9248384620",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                44390,
+                "bb1e19542aa5db52a9d7338892dc7b122a9d6a136ff594c3018041077f563e95",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                48972,
+                "dbff8fe036562ceae35eb3d7c5c39f83d679698a3ce4c368a55a0c60cb49dc54",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                49362,
+                "acaa0ea0162f9a603aef16a0d769a2d78dd979cf32d87dc36afe237f2ff20bde",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
@@ -47846,29 +50329,14 @@ mod tests {
                 "399f0124502efedecc49d6264887cbc06a538715b546acbc91dfc11b61f15b8f",
             ),
             (
-                "reverie-liteinst-artifact/Cargo.toml",
-                514,
-                "25aaa0d974b8e4ee2920ff72eeeba9fc68d89ff13692e658b6d71f5f174951c0",
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                54161,
+                "96367c26578fbb422b06ec150a3bdb116933405fdcbb82b08d4eb055c30c2626",
             ),
             (
-                "reverie-liteinst-artifact/src/private_static/selected_initializers.rs",
-                294744,
-                "6e2e70515b06beccc3bcef0f97373f3dd1859a472ab21672e29f675023dfbe6b",
-            ),
-            (
-                "reverie-inguest/Cargo.toml",
-                6710,
-                "db1b7734635d847228dad09474b3e73aa3637aafe5e758e59570a3e8a8ac874e",
-            ),
-            (
-                "reverie-syscalls/Cargo.toml",
-                1218,
-                "586434630c0c530dad5e0c8e7703e5569018315d09a64927eaf87a42c91a5a99",
-            ),
-            (
-                "reverie-liteinst/Cargo.toml",
-                7150,
-                "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+                "reverie-liteinst-preload/Cargo.toml",
+                980,
+                "47f5353ab04a0ac18348afb71cda8574189f8ee28239f1b54e86405042fc943d",
             ),
             (
                 "reverie-liteinst-preload/Cargo.toml",
@@ -47876,24 +50344,199 @@ mod tests {
                 "4853e2f273fa7a60306bc5aea84987325778b923d64219c7bbf8b57098b62f1d",
             ),
             (
-                "reverie/Cargo.toml",
-                2307,
-                "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+                "reverie-liteinst-preload/Cargo.toml",
+                980,
+                "61424544ca7b38469d85ea4b3b2628fe29120996a2f5d818fef969f464d4ae49",
             ),
             (
-                "reverie-inguest/src/launcher/mod.rs",
-                162574,
-                "1c9ead433ac6b6eac683ebc47c9c47e4e405fb6a0a52f78a0fdd02e68b487a28",
+                "reverie-liteinst-preload/src/lib.rs",
+                842,
+                "40587a60db06dc95538745208d23e7ec55a069c79ac86bfef87377df5a59fbe6",
             ),
             (
-                "reverie-syscalls/src/reserved_fds.rs",
-                26923,
-                "4de43d7e4b4883226c02ade760f43d29cbb155f5b7d5dd076845f6b6a16cc7cf",
+                "reverie-liteinst/Cargo.toml",
+                6419,
+                "f715014a652758f724583232e19fcfaa2146d574457c4272a6173c04ac28d8cd",
             ),
             (
-                "reverie-inguest/src/guest/host.rs",
-                454643,
-                "5cc00875e963e66f5f9c0fa0a8db5b31b78f11f64848b0425c641a604e3f90a3",
+                "reverie-liteinst/Cargo.toml",
+                6589,
+                "c39c8a6d516187302f1e4de686c13eee2d5a4b89519af0578f7e251792113db2",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                6685,
+                "74ccbbbf72f7921dfad0e0adafddf414be8ab5d5f6ea2a8a2f15d842d65db9f6",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                6685,
+                "855ce0a1b01fe45019a6dbbfa260d8c92907f935d935cd800a7873e3f0332f5c",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                6685,
+                "e6300b32ee83b9aeb02cb868b8d9528459f3fc73d3bca595268534b821c2d460",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7026,
+                "d85424929113c2fbc00d21b85f6b1e7fcd27c91285323c91ecb3eae3068e4d27",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7150,
+                "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7150,
+                "2cb3ee280353ce9e5e56546751f08886e96fd94f9ce58f27c75b9d0174f09783",
+            ),
+            (
+                "reverie-liteinst/Cargo.toml",
+                7152,
+                "8a15a457251b10933a8d76b55b6582359058e8be301037098bff77789f227656",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                25928,
+                "055b2cc3fc37fd070ebcf133dcf76c68314e80d97913870b26857cc8776b7c31",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                26762,
+                "99910d58ef33187b149d5787900b5d49d68b71a76fdb68b4519e4b17a830a2a5",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                26805,
+                "058da9150afc5097c8ef24039e53bf6b4e89c1fb835faa44ab3cca1d53a1896d",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                27188,
+                "914df22cc643e6ed968596483198833a0a0d304d0d7d0ed62ff541c74563c1b4",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                35079,
+                "c9cc60ee4f7f4aacaa762b7eee27e5263e3269e558d2fa08af5a91f43627ac94",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                35129,
+                "1270edf2571480add4843055dd5417b9886291c4f75d8399645f94cfc76e12ec",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                35314,
+                "a1f8f2f5d9c2626b7e80b0e6ccfdfc6eb740d7c2092ce5583dcc66b7db245bb3",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                35663,
+                "f90201e80854dda44cc9d76fdbf3fa45a01970baf6ff0b211a2f667c2401b50f",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                40823,
+                "4017332b6de2a6e32bb31b816dfc2b72f16b69200916cdfedde3ed978d17cf0e",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
+                40843,
+                "27053ebd4996230b8fb19bfb21e0a56c431e73317efea7dae7591e84443d774b",
+            ),
+            (
+                "reverie-liteinst/src/patch_alloc.rs",
+                26462,
+                "799b94da011fa6d9313a296a74592fd060c12dd8543176ff4d56e7f82abb02bc",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                61723,
+                "7c3d5914e7070ddc89b72afb3ee49ecddded9f105b5fb43810c2ee070dddf3ce",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                62210,
+                "3bef11657f7403cfe7e416c89105b1bbc4616f4d0d3654bcf43a077c21cc9af1",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                76578,
+                "1d8fc42024677098d729cd45b27c5b434f1f8800981de130973303ae40dc1b45",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                77555,
+                "273a207b2cabdcae378909a13484738ad8b96c951d9cfed08e9ec31474177a6e",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                77827,
+                "8438f128924c1c4dcf19b72bcf98580458628c67f98b03383cde791b0f814966",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                77992,
+                "eb9b9481dc8ef1c7b311d6c1fe0c75efa33924d293b189e86eb98c562e44e878",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                79634,
+                "7ba6aa50c8f4da098795b0d1f182b9aeb8f8e82efdb4b55a240e1b9a51121ae5",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                80408,
+                "c8ea1218b4510231065591886f36d42c86035a7f9e1fd58e401e920aee535db5",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                85210,
+                "ae03d580e6e5a6b4c313afa4673f36cc3172db690e9639fac2d216064cfa751b",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                85905,
+                "ea92693acc4953306e7a19579f9965eaa3f2cfd36d963b372b66d53bd4b08141",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                85990,
+                "a6115c160ec28cd2959509c96ab2e64606c8ab26317066d0afbdb5cdd96999d9",
+            ),
+            (
+                "reverie-rpc-transport/src/lib.rs",
+                5018,
+                "7ac7f50a9b43af71abf678026762052267ac9c003d99a49f39257455dd41c725",
+            ),
+            (
+                "reverie-rpc-transport/src/server.rs",
+                124661,
+                "dced4ec2c6a35adf3835b8cc632d32d88bca89ffbc29d6c5073d3ec3e67815e5",
+            ),
+            (
+                "reverie-rpc-transport/src/server.rs",
+                129280,
+                "36277ed3bd85e2ee454e0a6ffebd469c9389a0a1322551dc0a3970dad1a8945d",
+            ),
+            (
+                "reverie-rpc-transport/src/server.rs",
+                129298,
+                "8aca80d978e602a386f46c0331b31653b7adb7bbe0a83b097670168686754f34",
+            ),
+            (
+                "reverie-rpc-transport/src/server.rs",
+                129308,
+                "bb28ab47adcb8b52ec950dac8b0de058b88b7d3228758e678d2ae9a0a57d9acd",
+            ),
+            (
+                "reverie-rpc-transport/src/server.rs",
+                138996,
+                "5a19e54f85a22776cd18772d3023a2827bd95f42242407fc517044e014cccbfe",
             ),
             (
                 "reverie-rpc-transport/src/server.rs",
@@ -47901,21 +50544,231 @@ mod tests {
                 "1cee90c1842b26182d6b79c42dcb0b34d6eca7eb59f53ec5f00ee0d5d74ce4a3",
             ),
             (
-                "Cargo.toml",
-                791,
-                "f4c2f3f57486b4e023b61bf1a695a16677e7144d8da7d8ff2ccbff8967ab87f8",
+                "reverie-syscalls/Cargo.toml",
+                1218,
+                "586434630c0c530dad5e0c8e7703e5569018315d09a64927eaf87a42c91a5a99",
             ),
             (
-                "reverie-liteinst/Cargo.toml",
-                7150,
-                "0b4f0af474a3da63a9be847494282a74b4098535342bf222b9c76c5f5f67e180",
+                "reverie-syscalls/Cargo.toml",
+                1218,
+                "8f3141b6c76d332ee341eac20561b1884704eb5d41d9bdf4d28377381269a6eb",
+            ),
+            (
+                "reverie-syscalls/Cargo.toml",
+                1275,
+                "30c62a28c06a928255988eb70148ed121a93705b646e8f050b7b78bfb4ecfb6f",
+            ),
+            (
+                "reverie-syscalls/Cargo.toml",
+                1292,
+                "e67f31883496075dcb2ef3b1183d09cb1d3140e024d0c64f866f12332d4c61b9",
+            ),
+            (
+                "reverie-syscalls/Cargo.toml",
+                1293,
+                "736b4181652976a1283004b80a8136153aa15aed26db1b1f5414dce68c6a3811",
+            ),
+            (
+                "reverie-syscalls/Cargo.toml",
+                1293,
+                "b2a9b46980aebbf07ec3697f4c850deea72d152b077f2048cf8b155283da9722",
+            ),
+            (
+                "reverie-syscalls/Cargo.toml",
+                1293,
+                "f1ce8b0305c6a6f488a7f4dbebc1360f06274faf6d2825a7bdb854dc717dc71d",
+            ),
+            (
+                "reverie-syscalls/src/lib.rs",
+                1194,
+                "b24191133b84f9d7e2c76a1ce59b289c3735d9cf40590571a070481ca53d654f",
+            ),
+            (
+                "reverie-syscalls/src/linux_abi.rs",
+                8696,
+                "ff08eaa565df48839bb298d7ee3eb72deca2cfd870a7453e05efd821b0b29dc6",
+            ),
+            (
+                "reverie-syscalls/src/linux_abi/socket.rs",
+                10201,
+                "80277acf8b49f71d8162518730cc3085bb6373b9a2889df08cab3126b1c538eb",
+            ),
+            (
+                "reverie-syscalls/src/reserved_fds.rs",
+                19493,
+                "7292ea41830525c114eae8d2acf394dee1accd7a48804412c446c6737a181f23",
+            ),
+            (
+                "reverie-syscalls/src/reserved_fds.rs",
+                26923,
+                "4de43d7e4b4883226c02ade760f43d29cbb155f5b7d5dd076845f6b6a16cc7cf",
+            ),
+            (
+                "reverie-syscalls/src/reserved_fds.rs",
+                40274,
+                "d4c6079f30dc733e19f7e6ef2ed8fd961ac368aabf84b14e759b86821e5b994a",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2307,
+                "084da5cc54ba35f1bb55743aae8019e151a70cd56e4f9adb37e8abc66a29ad5c",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2307,
+                "a7d2730332627befd545a97571c8e7bf26d3fcccdc35a64a63fe1c2377ad7216",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2372,
+                "d6b88aa1724c0a7da989fcbc2eafb22e68d5643b93c48ecaee6e8dc531280d36",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2373,
+                "632b995fb8060c8cd780b0a819440cbb9a94cb124125d6d3c08b7d67d646805e",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2373,
+                "bf1ae47ec87ec05198764c17ddd0bc5a2988ec4511b45672b748c202ace8fc24",
+            ),
+            (
+                "reverie/Cargo.toml",
+                2373,
+                "f07451bd4bb57c7ed5dfefadc4e84de136dce47cb0f1cd55f20b978d3df66dd1",
+            ),
+            (
+                "reverie/src/guest.rs",
+                81764,
+                "b8e45c8b40b0e711fdd01a4a71bbd671c4debcfd1977d44d920446067119dc3a",
+            ),
+            (
+                "reverie/src/guest.rs",
+                110256,
+                "bc36728d33e68881868a2a450e3317d6a29bb838180287894dcfe6bcc0084bac",
+            ),
+            (
+                "reverie/src/guest.rs",
+                111782,
+                "917155dfdb48fbf274034279acae8b46d9bd17c65a59bce3e95f7850cf6a31bf",
+            ),
+            (
+                "reverie/src/guest.rs",
+                113811,
+                "d44d64e7a5470fd7bb1f87d7a95e195ba6c1cff5e96896d3211c476b292d1755",
+            ),
+            (
+                "reverie/src/guest.rs",
+                115027,
+                "99fc363ab312a205f6724c640358392749b8ce791c802bf83f829d195a30d8e6",
+            ),
+            (
+                "reverie/src/guest.rs",
+                116067,
+                "8ee1d69318b5dd0eaf78b865cd0a0a5c73bde190c82c33cd363043c703771fe7",
+            ),
+            (
+                "reverie/src/guest.rs",
+                116526,
+                "bf4dfc466c6b9836b6941d3a549bfc5e21c4aee1a084bacb76fd7bf1dfc93b88",
+            ),
+            (
+                "reverie/src/guest.rs",
+                118782,
+                "1b54cfa3a132c22983d46bf482ae4ed1cea86fc9c592ecf13ea9553fb724dfd9",
+            ),
+            (
+                "reverie/src/lib.rs",
+                7201,
+                "1c657bd9280262618b1ce11e0bc7a7aec2af748c409fb9de3b118657cd390cb5",
+            ),
+            (
+                "reverie/src/perf.rs",
+                83433,
+                "20f3002e6864a55cb759e95be7b82bdaaf0680bf238487f6f16c5302eceeb40a",
+            ),
+            (
+                "reverie/src/pidfd_self.rs",
+                21903,
+                "dd5e46c1ae38714c99dc146a95099787b6f9b92f1dfeac0d5f1c8e385a76b764",
+            ),
+            (
+                "reverie/src/pmu.rs",
+                8175,
+                "9ca37a8ef80bc02e2282f8f823fba954ad9d86a7be26aa5968347cd44305cba6",
+            ),
+            (
+                "reverie/src/pmu.rs",
+                8462,
+                "88754c17f24ed582aa24bbc485c8eca5ee0b5a25ad191b2811107c918eecee39",
+            ),
+            (
+                "reverie/src/pmu.rs",
+                8462,
+                "de1fc186e000181ab776086b8266a4c668f626cc1d63dc5c9c1c5066d6d062d8",
+            ),
+            (
+                "reverie/src/pmu_config.rs",
+                76782,
+                "637c6fa142ed96a215675e072f2c48152ca3fe11f18a4a0e6d8eaa4bf7124029",
+            ),
+            (
+                "reverie/src/pmu_config.rs",
+                78983,
+                "fa0e30d174f53dd047d94e9c55dba50fdc8d114586de4e9b4b706c6a954da5cc",
+            ),
+            (
+                "reverie/src/pmu_config.rs",
+                79136,
+                "58f6a6e0fdaa52173cbd4e252574e5868e8e2973712621f93b98e36eec1a7649",
+            ),
+            (
+                "reverie/src/tool.rs",
+                80301,
+                "89ae1888619a96b89c1adbcd6703b55c78af093de55f6a2e362af152c4fff321",
+            ),
+            (
+                "reverie/src/tool.rs",
+                81727,
+                "247f65ad00154dcaa21be8324e2315f30658df52c51c9db91717aab6e5bc64c1",
+            ),
+            (
+                "reverie/src/tool.rs",
+                82496,
+                "38418faf9fe81074aa6dfc0a9221f3625a445c3d479a0eb25c834c6324f57ff5",
+            ),
+            (
+                "reverie/src/tool.rs",
+                90715,
+                "ad286d81cf90fac13b4b377741f5e3fdc6e28c577a34ff4eea24480dab86fdc3",
+            ),
+            (
+                "reverie/src/tool.rs",
+                90821,
+                "a01f3361fecbb93e230709842872250f4f998876c779a217e9b39d4083159a88",
+            ),
+            (
+                "reverie/src/tool_outcome.rs",
+                10307,
+                "ee28ac21532ccc32d15116a3bab71aea074e5177a8c3f630c09e74e8a16b798c",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
         // Catalogue-rebind enforcement runs here, inside content_source_identity_controls,
         // via missing_build_finished_is_a_failed_current_artifact_selection.
+        for pair in rejected_prior.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "rejected_prior must be strictly sorted by \
+                 (path, size, digest) with no duplicates: {:?} does not \
+                 precede {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
         catalogue_rebinds_recorded(
-            &CONTENT_REVERIE_CATALOG,
+            CONTENT_REVERIE_CATALOG,
             CONTENT_REVERIE_CATALOG_BINDINGS,
             &rejected_prior,
         )
@@ -47955,11 +50808,11 @@ mod tests {
             }
         }
         let (rv_inventory, _) = content_reverie_inventory(&rv_one).unwrap();
-        // 88 reviewed sources plus the independently checked qualifier.
-        assert_eq!(rv_inventory.len(), 89);
+        // 89 reviewed sources plus the independently checked qualifier.
+        assert_eq!(rv_inventory.len(), 90);
         let (leaf_inventory, _) =
             content_reverie_inventory_for_image(&rv_one, FixedImageKind::Detcore).unwrap();
-        assert_eq!(leaf_inventory.len(), 90);
+        assert_eq!(leaf_inventory.len(), 91);
         for relative in [
             "reverie-inguest/src/guest/pidfd_self.rs",
             "reverie/src/pidfd_self.rs",
@@ -48024,7 +50877,7 @@ mod tests {
             rv_digest,
             declared_inventory_sha256(&copy_inventory).unwrap()
         );
-        for &(relative, size, digest) in &CONTENT_REVERIE_CATALOG {
+        for &(relative, size, digest) in CONTENT_REVERIE_CATALOG {
             content_catalog_matches(relative, size, digest).unwrap();
             assert!(content_catalog_matches(relative, size + 1, digest).is_err());
             assert!(content_catalog_matches(relative, size, &"0".repeat(64)).is_err());
@@ -73338,11 +76191,12 @@ mod tests {
         );
     }
 
-    // A cell with an allocation row but no FnOnce row refuses the thunk: the
-    // shape the stable native build met at 0xf8 before its second row. 0x100
-    // is such a cell (see FN_ONCE_ROW_PENDING below).
+    // With template 146 the 0x100 allocation and FnOnce thunk pass
+    // named-cell binding and reach the later descriptor-mapping gate,
+    // as the 0xf8 pair does. A corrupted non-relocation opcode still
+    // refuses as an unrecognized full template.
     #[test]
-    fn detcore_tls_fn_once_at_a_cell_without_its_row_refuses() {
+    fn detcore_tls_fn_once_at_0x100_binds_and_a_corrupt_opcode_refuses() {
         let allocation = fixed_patch_alloc_template_reading(0x100);
         let mut thunk =
             detcore_tls_thunk_for(&allocation, &fixed_tls_fn_once_template_reading(0xf8));
@@ -73362,16 +76216,17 @@ mod tests {
         );
         assert_eq!(
             qualify_detcore_tls_binding_with_thunk(&image, &allocation, Some(&thunk)),
+            "Fixed data has overlapping or absent actual page mappings",
+            "the generated 0x100 allocation and FnOnce thunk must pass named-cell binding and reach the later descriptor mapping gate"
+        );
+        let mut corrupt = thunk.clone();
+        corrupt[0] ^= 1;
+        assert_eq!(
+            qualify_detcore_tls_binding_with_thunk(&image, &allocation, Some(&corrupt)),
             "Detcore FnOnce unrecognized full template",
-            "a FnOnce thunk at a cell no fixed_tls_fn_once row reads must refuse"
+            "a corrupted non-relocation opcode must refuse by name"
         );
     }
-
-    /// Allow-listed cells with an allocation row but no FnOnce row: 867e1510
-    /// added 0x100 from its allocation body alone, and no 0x100 image's FnOnce
-    /// thunk has been retained to generate that row from. A 0x100 image with
-    /// that thunk refuses until one is.
-    const FN_ONCE_ROW_PENDING: &[u64] = &[0x100];
 
     // Both cell-reading roles carry every accepted cell, so a new cell cannot
     // land with only one of its rows (0xf8 did, and refused at the second).
@@ -73393,7 +76248,6 @@ mod tests {
             .filter(|cell| detcore_direct_tls_offset_accepted(*cell))
             .collect();
         assert!(accepted.contains(&0xf8) && accepted.len() >= 11);
-        let mut missing_fn_once = Vec::new();
         for &cell in &accepted {
             // Each accepted cell is carried by exactly one reviewed cohort:
             // 241-byte alloc at 66 with 22-byte FnOnce at 16, or the
@@ -73404,18 +76258,12 @@ mod tests {
                     >= 1,
                 "accepted cell {cell:#x} has no fixed_patch_alloc row"
             );
-            match reads("fixed_tls_fn_once", 22, 16, cell)
-                + reads("fixed_tls_fn_once", 25, 19, cell)
-            {
-                0 => missing_fn_once.push(cell),
-                1 => {}
-                n => panic!("accepted cell {cell:#x} has {n} fixed_tls_fn_once rows"),
-            }
+            assert_eq!(
+                reads("fixed_tls_fn_once", 22, 16, cell) + reads("fixed_tls_fn_once", 25, 19, cell),
+                1,
+                "accepted cell {cell:#x} must have exactly one fixed_tls_fn_once row"
+            );
         }
-        assert_eq!(
-            missing_fn_once, FN_ONCE_ROW_PENDING,
-            "the accepted cells without a fixed_tls_fn_once row must be exactly the pending list"
-        );
     }
 
     // Literal extents and independently retained bindings from gate40 ELF d86724af.
@@ -78341,6 +81189,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    // The ordinary pinned-root image whose INSTALLATION_DEPTH cell sits
+    // at 0x100: that offset was already accepted and its 241-byte alloc
+    // body (111) was already recorded, but no FnOnce row carried the
+    // cell, so the getter failed as unrecognized. Template 146 is the
+    // generator's exact row for that image, and only that body matches.
+    #[test]
+    fn detcore_fnonce_0x100_template_is_the_observed_body() {
+        let template = &DETCORE_VALIDATE_TEMPLATES[146];
+        assert_eq!(template.role, "fixed_tls_fn_once");
+        let body = fixed_hex(template.hex);
+        assert_eq!(body.len(), 22);
+        assert_eq!(
+            sha256(&body),
+            "780f7b13ddff1a2c2d47259fbcbdfeac0dabe2d8e7de554534881de99eb14040"
+        );
+        assert_eq!(u32::from_le_bytes(body[16..20].try_into().unwrap()), 0x100);
+        let shape = |bytes: &[u8]| {
+            fixed_template_shape(
+                bytes,
+                &body,
+                template.operands.iter().map(|op| op.displacement),
+            )
+        };
+        assert!(shape(&body));
+        // Every byte outside the two bound operands is exact, the cell
+        // displacement included, and no other FnOnce row claims it.
+        for i in (0..body.len()).filter(|i| !(4..8).contains(i) && !(9..13).contains(i)) {
+            let mut bad = body.clone();
+            bad[i] ^= 1;
+            assert!(!shape(&bad), "byte {i} was accepted");
+        }
+        let mut longer = body.clone();
+        longer.push(0x90);
+        assert!(!shape(&longer));
+        assert_eq!(
+            DETCORE_VALIDATE_TEMPLATES
+                .iter()
+                .filter(|t| {
+                    t.role == "fixed_tls_fn_once"
+                        && fixed_template_shape(
+                            &body,
+                            &fixed_hex(t.hex),
+                            t.operands.iter().map(|op| op.displacement),
+                        )
+                })
+                .count(),
+            1
+        );
+    }
+
+    // The retained native producer image, measured body by body: the
+    // stable tail cohort and bitmap 105 under native transport, whose
+    // raw wrapper calls through its GOT at +30 and +52. Both selectors
+    // must take it, and a wrong transport, body, bitmap or bridge, or a
+    // missing role, must refuse it.
+    #[test]
+    fn naked_composition_selects_the_measured_stable_native_gettid_tail() {
+        let operation = |role: &str, kind: AuthenticatedDetcoreOperationKind| {
+            (
+                role.to_owned(),
+                AuthenticatedDetcoreOperation {
+                    role: role.to_owned(),
+                    address: 0x1000,
+                    kind,
+                    edges: Vec::new(),
+                    scalar_storage: None,
+                },
+            )
+        };
+        let template = AuthenticatedDetcoreOperationKind::ValidateTemplate;
+        let build = |operation: &dyn Fn(
+            &str,
+            AuthenticatedDetcoreOperationKind,
+        ) -> (String, AuthenticatedDetcoreOperation)| {
+            let mut witnesses: BTreeMap<String, AuthenticatedDetcoreOperation> =
+                FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_COHORT
+                    .iter()
+                    .map(|&(role, index)| operation(role, template(index)))
+                    .collect();
+            for (role, kind) in [
+                (
+                    "fixed_scalar_syscall",
+                    AuthenticatedDetcoreOperationKind::NativeFixedSyscall3,
+                ),
+                ("fixed_arena_mprotect", template(83)),
+                ("fixed_setup_bitmap_range", template(105)),
+            ] {
+                let (role, witness) = operation(role, kind);
+                witnesses.insert(role, witness);
+            }
+            witnesses
+        };
+        let witnesses = build(&operation);
+        for filter in [Some(FixedImageKind::Detcore), None] {
+            let selected = fixed_naked_composition(&witnesses, filter).unwrap();
+            assert!(selected.native_syscalls && selected.setup_bitmap_template == Some(105));
+            assert!(selected.incoming.iter().any(|&(role, calls)| {
+                role == "fixed_scalar_syscall"
+                    && calls == [("fixed_native_owner_gettid", 11, false)]
+            }));
+        }
+        assert!(
+            fixed_scalar_publication_syscall_mode(&witnesses, FixedImageKind::Detcore, true)
+                .is_ok()
+        );
+        assert!(
+            fixed_scalar_publication_syscall_mode(&witnesses, FixedImageKind::Detcore, false)
+                .is_err()
+        );
+        // Wrong transport, a foreign gettid body, either other bitmap, a wrong
+        // cohort body and a wrong bridge each select nothing; so does a
+        // missing role. Edges stay bound by the cohort check's exact
+        // incoming table, whose tail edge this row shares.
+        for (role, kind) in [
+            ("fixed_scalar_syscall", template(137)),
+            ("fixed_native_owner_gettid", template(132)),
+            ("fixed_setup_bitmap_range", template(85)),
+            ("fixed_setup_bitmap_range", template(118)),
+            ("fixed_constructor_prepare", template(109)),
+            ("fixed_arena_mprotect", template(82)),
+        ] {
+            let mut bad = build(&operation);
+            bad.get_mut(role).unwrap().kind = kind;
+            assert!(
+                fixed_naked_composition(&bad, Some(FixedImageKind::Detcore)).is_err(),
+                "{role} as {kind:?} was accepted"
+            );
+        }
+        let mut missing = build(&operation);
+        missing.remove("fixed_native_owner_gettid");
+        assert!(fixed_naked_composition(&missing, None).is_err());
+        assert!(fixed_naked_composition(&witnesses, Some(FixedImageKind::Standalone)).is_err());
     }
 
     // Every composition row's own witness set selects exactly that row.
@@ -87044,7 +90026,7 @@ mod runner_cpu_budget_tests {
         )
         .unwrap();
         first.bound_shared_total_cpu(budget.clone()).unwrap();
-        let _ = first
+        let first_error = first
             .run_cpu_bounded(
                 "/bin/sh",
                 &sh("while :; do :; done"),
@@ -87052,6 +90034,15 @@ mod runner_cpu_budget_tests {
                 Duration::from_millis(250),
             )
             .unwrap_err();
+        // The first command must have run to its own 250 ms CPU budget. A
+        // command refused before it started (where CPU cannot be accounted,
+        // for one) charges nothing to share, so it fails here by its own
+        // error rather than below as a 0ns shared aggregate.
+        let first_own = first.command_cpu.last().copied().flatten();
+        assert!(
+            first_own.is_some_and(|used| used >= Duration::from_millis(250)),
+            "first Runner command CPU {first_own:?}: {first_error}"
+        );
         // The second Runner sees the first Runner's child CPU through
         // the shared budget and is capped at what remains.
         let mut second = Runner::new(

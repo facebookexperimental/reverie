@@ -49,12 +49,19 @@ const SUCCESSOR_PRIVATE_SOURCE: &str =
 // every emitted role/control check below remains required.
 const THREAD_PREP_PRIVATE_SOURCE: &str =
     "86341ba489579c43a7e4088429dc597c1db17cb662cc79bc62b59976868ec9a6";
+// Over the 86341ba4 source, only cfg(test) modules gain re-exec isolation
+// wrappers around existing test bodies. Its terminal bodies and all
+// global_asm! blocks are unchanged; every emitted role/control check below
+// remains required.
+const FD_ISOLATION_PRIVATE_SOURCE: &str =
+    "39555b453d62a5cd85d27e0e556b6af06371c766e6a670403d0f723b097c2b71";
 
 pub(super) fn accepted_private_source(digest: &str) -> bool {
     digest == PRIVATE_SOURCE
         || digest == MAPPED_CALLBACK_PRIVATE_SOURCE
         || digest == SUCCESSOR_PRIVATE_SOURCE
         || digest == THREAD_PREP_PRIVATE_SOURCE
+        || digest == FD_ISOLATION_PRIVATE_SOURCE
 }
 
 /// Callback-scoped static observations only. No execution/Ready conversion.
@@ -1011,6 +1018,7 @@ mod tests {
             MAPPED_CALLBACK_PRIVATE_SOURCE,
             SUCCESSOR_PRIVATE_SOURCE,
             THREAD_PREP_PRIVATE_SOURCE,
+            FD_ISOLATION_PRIVATE_SOURCE,
         ] {
             assert!(accepted_private_source(digest));
             for refused in [

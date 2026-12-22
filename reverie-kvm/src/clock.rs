@@ -51,6 +51,7 @@ use crate::entry::owner::OperationOrigin;
 use crate::error::ErrorExt;
 use crate::failure::FailureContext;
 use crate::memory::GuestMemory;
+use crate::memory::ThreadTransport;
 use crate::preemption_timer::FirstStage;
 use crate::preemption_timer::KernelSigset;
 use crate::preemption_timer::TimerDue;
@@ -154,6 +155,22 @@ impl HypercallProbe {
     }
 }
 
+/// A worker's lease replaces this vCPU's ordinary mapping handle. Even
+/// after early slot release the descriptor still has a live memory owner.
+pub(crate) enum VcpuMemory {
+    Plain(GuestMemory),
+    Indexed(ThreadTransport),
+}
+
+impl VcpuMemory {
+    pub(crate) fn memory(&self) -> &GuestMemory {
+        match self {
+            Self::Plain(memory) => memory,
+            Self::Indexed(lease) => lease.memory(),
+        }
+    }
+}
+
 /// Shared-fd configuration and register APIs remain available, but mutable fd
 /// access does not: VcpuFd::run can only be called inside this module.
 pub(crate) struct CountedVcpu {
@@ -173,20 +190,13 @@ pub(crate) struct CountedVcpu {
     // Keep the Mapping alive independently of the backend field's drop order.
     // Its attribution was moved to `origin_seed` at construction: this handle
     // is never used to issue an access, so nothing else reads it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Held only to keep the Mapping alive; tests read guest memory through it"
-        )
-    )]
-    memory: GuestMemory,
+    owner: VcpuMemory,
     /// The construction handle's attribution, until the first
     /// [`Self::set_failure_context`] or [`Self::set_operation_origin`]. The
     /// participant's origin is the handle's whole attribution after each
     /// set, so that first set gives it the part the call does not name from
     /// here, as it once took that part from the handle. Placed after
-    /// `memory`, it is dropped where the handle dropped it.
+    /// `owner`, it is dropped where the handle dropped it.
     origin_seed: Option<EntryOrigin>,
     clock: GuestClock,
     image_is_elf: bool,
@@ -242,9 +252,35 @@ impl Deref for CountedVcpu {
 }
 
 impl CountedVcpu {
-    pub(crate) fn new(mut fd: VcpuFd, mut memory: GuestMemory, sync_regs: bool) -> Result<Self> {
-        let origin_seed = Some(memory.take_entry_origin());
-        let participant = memory
+    pub(crate) fn transport(&self) -> Option<&ThreadTransport> {
+        match &self.owner {
+            VcpuMemory::Plain(_) => None,
+            VcpuMemory::Indexed(lease) => Some(lease),
+        }
+    }
+
+    pub(crate) fn release_thread_slot(&mut self) {
+        if let Some(lease) = self.transport() {
+            self.owner = VcpuMemory::Plain(lease.memory().clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve_thread_slot(&mut self, tid: i32) -> usize {
+        assert!(self.transport().is_none());
+        let lease = self.owner.memory().reserve_transport_slot(tid).unwrap();
+        let index = lease.index();
+        self.owner = VcpuMemory::Indexed(lease);
+        index
+    }
+
+    pub(crate) fn new(mut fd: VcpuFd, mut owner: VcpuMemory, sync_regs: bool) -> Result<Self> {
+        let origin_seed = Some(match &mut owner {
+            VcpuMemory::Plain(handle) => handle.take_entry_origin(),
+            VcpuMemory::Indexed(lease) => lease.take_entry_origin(),
+        });
+        let participant = owner
+            .memory()
             .entry_gate()
             .register()
             .map_err(|failure| failure.error())?;
@@ -262,7 +298,7 @@ impl CountedVcpu {
             synced_exit: std::sync::atomic::AtomicBool::new(false),
             immediate_exit,
             participant,
-            memory,
+            owner,
             origin_seed,
             clock,
             image_is_elf: false,
@@ -430,7 +466,7 @@ impl CountedVcpu {
     /// construction moved it aside for the participant.
     #[cfg(test)]
     pub(crate) fn handle_origin(&self) -> EntryOrigin {
-        self.memory.entry_origin()
+        self.owner.memory().entry_origin()
     }
 
     /// Only initial installation creates a new thread lifetime. Exec retains

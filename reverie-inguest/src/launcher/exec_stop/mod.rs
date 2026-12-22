@@ -177,6 +177,11 @@ pub struct CleanupState {
     /// children (detach, or the bounded kill of a child it could not
     /// detach). The leader's terminal status above is unaffected.
     pub child_detach_error: Option<String>,
+    /// A failure a watched supervisor's poll pass staged (for example a
+    /// named fork-child refusal), recorded when it was staged, so a run
+    /// cancelled or dropped instead of waited still reports it.
+    /// `WatchedSupervisor::wait_next` also returns it as its error.
+    pub staged_failure: Option<String>,
 }
 
 /// Original physical child owner, retained through detach and terminal wait.
@@ -361,7 +366,7 @@ pub struct ExecBoundary {
     pub former_tid: safeptrace::Pid,
     /// Syscall-exit register image with no guest instruction progress.
     pub exit_regs: Regs,
-    /// Typed successful x86-64 exec syscall-exit observation.
+    /// Typed successful native exec syscall-exit observation.
     pub exit_info: SyscallInfo,
 }
 
@@ -495,12 +500,12 @@ fn drain_and_capture(
 ) -> Result<(Stopped, EntryContext, ExecBoundary)> {
     let at_event = exec.getregs()?;
     let at_event_info = exec.getsyscallinfo()?;
-    // The number the event originated in, read the only place it
-    // survives at this stop (arch module). On aarch64 a forgotten
-    // number (-1) refuses by name inside this call.
+    // The kernel's post-exec number observation is architecture-specific:
+    // x86 reports the successor personality; AArch64 retains syscallno.
+    // A forgotten AArch64 number (-1) refuses by name inside this call.
     let event_number = arch::event_syscall_number(&exec, &at_event)?;
-    if event_number != arch::EXECVE_SYSCALL {
-        return Err("exec-stop refused: exec event did not originate in execve".into());
+    if !arch::is_native_exec_event_number(event_number) {
+        return Err("exec-stop refused: unsupported native exec-event observation".into());
     }
     let (task, event) = trace::stopped(exec.syscall(None)?, "exec syscall-exit drain")?;
     let info = task.getsyscallinfo()?;

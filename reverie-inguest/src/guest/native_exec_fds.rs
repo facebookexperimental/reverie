@@ -673,6 +673,15 @@ mod tests {
 
     #[test]
     fn native_socket_inheritance_restores_exact_flags_after_real_exec_failure() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_socket_inheritance_restores_exact_flags_after_real_exec_failure
+            ),
+            native_socket_inheritance_restores_exact_flags_after_real_exec_failure_isolated,
+        );
+    }
+
+    fn native_socket_inheritance_restores_exact_flags_after_real_exec_failure_isolated() {
         for original_flags in [0, libc::FD_CLOEXEC] {
             isolated(0, || {
                 let (original, peers) = socket_fixture();
@@ -760,6 +769,13 @@ mod tests {
 
     #[test]
     fn native_socket_inheritance_survives_real_exec() {
+        crate::run_isolated(
+            crate::isolated_name!(native_socket_inheritance_survives_real_exec),
+            native_socket_inheritance_survives_real_exec_isolated,
+        );
+    }
+
+    fn native_socket_inheritance_survives_real_exec_isolated() {
         const CHILD: &str = "REVERIE_NATIVE_SOCKET_INHERITANCE_TEST";
         if let Ok(value) = std::env::var(CHILD) {
             // Re-exec of this exact test, not a native admission fixture. The
@@ -847,6 +863,15 @@ mod tests {
 
     #[test]
     fn native_socket_inheritance_slot_collision_preserves_sockets_and_guest_file() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_socket_inheritance_slot_collision_preserves_sockets_and_guest_file
+            ),
+            native_socket_inheritance_slot_collision_preserves_sockets_and_guest_file_isolated,
+        );
+    }
+
+    fn native_socket_inheritance_slot_collision_preserves_sockets_and_guest_file_isolated() {
         isolated(0, || {
             let (bindings, _peers) = socket_fixture();
             let guest = memory();
@@ -893,6 +918,11 @@ mod tests {
 
     #[test]
     fn native_socket_inheritance_rejects_replacement_and_changed_flags_without_closing_them() {
+        crate::run_isolated(crate::isolated_name!(native_socket_inheritance_rejects_replacement_and_changed_flags_without_closing_them), native_socket_inheritance_rejects_replacement_and_changed_flags_without_closing_them_isolated);
+    }
+
+    fn native_socket_inheritance_rejects_replacement_and_changed_flags_without_closing_them_isolated()
+     {
         for mutation in 0..5 {
             let (witness, witness_peer) = seqpacket();
             let witness_byte = 0xf0_u8 + mutation;
@@ -961,6 +991,13 @@ mod tests {
 
     #[test]
     fn native_socket_inheritance_abandonment_remains_terminal() {
+        crate::run_isolated(
+            crate::isolated_name!(native_socket_inheritance_abandonment_remains_terminal),
+            native_socket_inheritance_abandonment_remains_terminal_isolated,
+        );
+    }
+
+    fn native_socket_inheritance_abandonment_remains_terminal_isolated() {
         let (witness, witness_peer) = seqpacket();
         isolated(122, || {
             let (bindings, _peers) = socket_fixture();
@@ -985,6 +1022,13 @@ mod tests {
 
     #[test]
     fn native_socket_capture_follows_real_protected_output_relocation() {
+        crate::run_isolated(
+            crate::isolated_name!(native_socket_capture_follows_real_protected_output_relocation),
+            native_socket_capture_follows_real_protected_output_relocation_isolated,
+        );
+    }
+
+    fn native_socket_capture_follows_real_protected_output_relocation_isolated() {
         isolated(0, || {
             let (bindings, _peers) = socket_fixture();
             assert!(
@@ -1025,6 +1069,13 @@ mod tests {
 
     #[test]
     fn native_socket_capture_rejects_current_coordinator_alias() {
+        crate::run_isolated(
+            crate::isolated_name!(native_socket_capture_rejects_current_coordinator_alias),
+            native_socket_capture_rejects_current_coordinator_alias_isolated,
+        );
+    }
+
+    fn native_socket_capture_rejects_current_coordinator_alias_isolated() {
         isolated(0, || {
             let (detlog, _detlog_peer) = seqpacket();
             let (observer, _observer_peer) = seqpacket();
@@ -1046,6 +1097,15 @@ mod tests {
 
     #[test]
     fn native_fd_socket_roles_are_distinct_protected_and_keep_inheritance_flags() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_fd_socket_roles_are_distinct_protected_and_keep_inheritance_flags
+            ),
+            native_fd_socket_roles_are_distinct_protected_and_keep_inheritance_flags_isolated,
+        );
+    }
+
+    fn native_fd_socket_roles_are_distinct_protected_and_keep_inheritance_flags_isolated() {
         isolated(0, || {
             let (observer, _observer_peer) = UnixStream::pair().unwrap();
             let (provider, _provider_peer) = UnixStream::pair().unwrap();
@@ -1094,6 +1154,15 @@ mod tests {
 
     #[test]
     fn native_fd_collision_keeps_guest_file_bytes_flags_and_slots_unchanged() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_fd_collision_keeps_guest_file_bytes_flags_and_slots_unchanged
+            ),
+            native_fd_collision_keeps_guest_file_bytes_flags_and_slots_unchanged_isolated,
+        );
+    }
+
+    fn native_fd_collision_keeps_guest_file_bytes_flags_and_slots_unchanged_isolated() {
         isolated(0, || {
             let guest = memory();
             assert_eq!(
@@ -1125,6 +1194,13 @@ mod tests {
 
     #[test]
     fn native_fd_exact_install_and_cancellation_preserve_source_ofds() {
+        crate::run_isolated(
+            crate::isolated_name!(native_fd_exact_install_and_cancellation_preserve_source_ofds),
+            native_fd_exact_install_and_cancellation_preserve_source_ofds_isolated,
+        );
+    }
+
+    fn native_fd_exact_install_and_cancellation_preserve_source_ofds_isolated() {
         isolated(0, || {
             let sources: [OwnedFd; 5] = std::array::from_fn(|_| memory());
             let fds = std::array::from_fn(|index| sources[index].as_raw_fd());
@@ -1172,6 +1248,13 @@ mod tests {
 
     #[test]
     fn native_fd_partial_install_failure_reclaims_exact_owned_entries() {
+        crate::run_isolated(
+            crate::isolated_name!(native_fd_partial_install_failure_reclaims_exact_owned_entries),
+            native_fd_partial_install_failure_reclaims_exact_owned_entries_isolated,
+        );
+    }
+
+    fn native_fd_partial_install_failure_reclaims_exact_owned_entries_isolated() {
         isolated(0, || {
             let sources: [OwnedFd; 5] = std::array::from_fn(|_| memory());
             let fds = std::array::from_fn(|index| sources[index].as_raw_fd());
@@ -1221,6 +1304,15 @@ mod tests {
 
     #[test]
     fn native_fd_install_refuses_alias_and_unprotected_source_before_replacement() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_fd_install_refuses_alias_and_unprotected_source_before_replacement
+            ),
+            native_fd_install_refuses_alias_and_unprotected_source_before_replacement_isolated,
+        );
+    }
+
+    fn native_fd_install_refuses_alias_and_unprotected_source_before_replacement_isolated() {
         isolated(0, || {
             let sources: [OwnedFd; 5] = std::array::from_fn(|_| memory());
             let fds = std::array::from_fn(|index| sources[index].as_raw_fd());
@@ -1242,6 +1334,15 @@ mod tests {
 
     #[test]
     fn native_fd_tampered_identity_is_terminal_and_never_closed_as_owned() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_fd_tampered_identity_is_terminal_and_never_closed_as_owned
+            ),
+            native_fd_tampered_identity_is_terminal_and_never_closed_as_owned_isolated,
+        );
+    }
+
+    fn native_fd_tampered_identity_is_terminal_and_never_closed_as_owned_isolated() {
         isolated(122, || {
             let mut lease = unsafe { BootstrapFdLease::reserve() }.unwrap();
             let replacement = memory();
@@ -1260,6 +1361,15 @@ mod tests {
 
     #[test]
     fn native_fd_abandoned_lease_terminates_instead_of_releasing_to_guest() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                native_fd_abandoned_lease_terminates_instead_of_releasing_to_guest
+            ),
+            native_fd_abandoned_lease_terminates_instead_of_releasing_to_guest_isolated,
+        );
+    }
+
+    fn native_fd_abandoned_lease_terminates_instead_of_releasing_to_guest_isolated() {
         isolated(122, || {
             let lease = unsafe { BootstrapFdLease::reserve() }.unwrap();
             drop(lease);

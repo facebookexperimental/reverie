@@ -39,6 +39,7 @@ use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RawSyscall;
+use reverie::syscalls::RemoteIoVec;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 
@@ -322,6 +323,102 @@ pub(crate) mod signal_return_observation {
             hook(point, executor);
             HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
         }
+    }
+}
+
+/// A test-only look at the result word of a syscall's transport frame around
+/// the block of the vCPU loop that stores the syscall's result and builds the
+/// registers the guest returns with. A [`Scope`] plants a sentinel in the
+/// frame's result word as that block begins and records the word as the block
+/// ends, with whether a handler's tail-injected exec had already replaced the
+/// image the frame belongs to. It is per host thread, like the observations
+/// above, and sees only the guest run on the thread that holds the Scope.
+#[cfg(test)]
+pub(crate) mod return_result_observation {
+    use std::cell::RefCell;
+
+    use crate::GuestMemory;
+    use crate::syscall::RESULT_WORD;
+
+    /// What the block did to the result word of one syscall's frame.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct Observation {
+        /// A handler's tail-injected exec had replaced the image before the
+        /// block began.
+        pub(crate) image_replaced: bool,
+        /// The result the loop held for the syscall when the block began.
+        pub(crate) result: i64,
+        /// The frame's result word when the block ended: the sentinel if the
+        /// block stored nothing there, the result if it stored the result.
+        pub(crate) result_word: u64,
+    }
+
+    thread_local! {
+        static SENTINEL: RefCell<Option<u64>> = const { RefCell::new(None) };
+        static OBSERVATIONS: RefCell<Vec<Observation>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Installs a sentinel on this thread until it is dropped. A new Scope
+    /// starts with no observations.
+    pub(crate) struct Scope {
+        thread: std::thread::ThreadId,
+        _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl Scope {
+        pub(crate) fn new(sentinel: u64) -> Self {
+            SENTINEL.with(|slot| *slot.borrow_mut() = Some(sentinel));
+            OBSERVATIONS.with(|slot| slot.borrow_mut().clear());
+            Self {
+                thread: std::thread::current().id(),
+                _same_thread: std::marker::PhantomData,
+            }
+        }
+
+        /// The returns observed so far, in order.
+        pub(crate) fn observations(&self) -> Vec<Observation> {
+            OBSERVATIONS.with(|slot| slot.borrow().clone())
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            assert_eq!(self.thread, std::thread::current().id());
+            SENTINEL.with(|slot| *slot.borrow_mut() = None);
+            OBSERVATIONS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    fn result_word_address(frame_address: u64) -> u64 {
+        frame_address + (RESULT_WORD * std::mem::size_of::<u64>()) as u64
+    }
+
+    /// Plants the sentinel in the frame's result word, as the block begins.
+    pub(crate) fn begin(memory: &GuestMemory, frame_address: u64) {
+        let Some(sentinel) = SENTINEL.with(|slot| *slot.borrow()) else {
+            return;
+        };
+        memory
+            .write_raw(result_word_address(frame_address), &sentinel.to_le_bytes())
+            .expect("the test sentinel is written to the syscall frame");
+    }
+
+    /// Records the frame's result word, as the block ends.
+    pub(crate) fn end(memory: &GuestMemory, frame_address: u64, image_replaced: bool, result: i64) {
+        if SENTINEL.with(|slot| slot.borrow().is_none()) {
+            return;
+        }
+        let mut word = [0; std::mem::size_of::<u64>()];
+        memory
+            .read_raw(result_word_address(frame_address), &mut word)
+            .expect("the syscall frame is read after the block");
+        OBSERVATIONS.with(|slot| {
+            slot.borrow_mut().push(Observation {
+                image_replaced,
+                result,
+                result_word: u64::from_le_bytes(word),
+            });
+        });
     }
 }
 
@@ -3260,20 +3357,20 @@ impl MemoryAccess for KvmStack {
         self.memory.write_with_user_access(addr, buf)
     }
 
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[std::io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [std::io::IoSliceMut],
     ) -> std::result::Result<usize, Errno> {
-        self.memory.read_vectored(read_from, write_to)
+        self.memory.read_remote_vectored(read_from, write_to)
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[std::io::IoSlice],
-        write_to: &mut [std::io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> std::result::Result<usize, Errno> {
-        self.memory.write_vectored(read_from, write_to)
+        self.memory.write_remote_vectored(read_from, write_to)
     }
 }
 
@@ -8574,16 +8671,23 @@ impl KvmBackend {
                 // SYSRETs, so the hypercall return slot is unused here.
                 // Both are built where they are kept rather than moved out of
                 // returned values and a tuple.
-                let mut returned_registers = registers;
+                #[cfg(test)]
+                return_result_observation::begin(&memory, frame_address);
+                let mut returned_registers = None;
                 let mut restarted_registers = None;
-                if let Some(class) = restart_requested {
+                if handler_replaced_image {
+                    // The handler's exec replaced the image this frame belongs
+                    // to, so the call returns to nothing: nothing is read from
+                    // the old frame, rewound in it or stored into it, and the
+                    // call has no return registers.
+                } else if let Some(class) = restart_requested {
                     // A rewind can fail between the read and the store, and
                     // then nothing may be stored: keep the two copies.
                     // `restarted_registers` holds the no-handler restart; a
                     // caught signal uses it only for a class that restarts
                     // after a handler, whose number is the interrupted
                     // syscall's (`RestartClass::restarts_after_handler`).
-                    returned_registers = process_syscall_return_registers(
+                    let returned = process_syscall_return_registers(
                         &memory,
                         registers,
                         frame_address,
@@ -8591,21 +8695,31 @@ impl KvmBackend {
                         None,
                     )?;
                     restarted_registers = Some(restart_syscall_registers(
-                        returned_registers,
+                        returned,
                         class.number_without_handler(request.number()),
                     )?);
                     SyscallRequest::write_result(&mut memory, frame_address, result)?;
+                    returned_registers = Some(returned);
                 } else {
                     // Nothing runs between reading the return words and
                     // storing the result, so one admission covers both.
+                    let mut returned = registers;
                     process_syscall_return_registers_storing_result(
                         &memory,
-                        &mut returned_registers,
+                        &mut returned,
                         frame_address,
                         result,
                         None,
                     )?;
+                    returned_registers = Some(returned);
                 }
+                #[cfg(test)]
+                return_result_observation::end(
+                    &memory,
+                    frame_address,
+                    handler_replaced_image,
+                    result,
+                );
                 let pending_segment = self.take_pending_segment();
                 let mut pending_exit = executor.take_exit();
                 let pending_process = executor.take_process_action();
@@ -8655,9 +8769,9 @@ impl KvmBackend {
                     if outcome.cancelled {
                         return Ok(self.cancelled_tool_thread_status(executor));
                     }
-                    if !outcome.image_replaced {
+                    if !replaced_image && !outcome.image_replaced {
                         result = outcome.syscall_result;
-                        returned_registers = process_syscall_return_registers(
+                        let returned = process_syscall_return_registers(
                             &memory,
                             registers,
                             frame_address,
@@ -8667,11 +8781,12 @@ impl KvmBackend {
                         restarted_registers = restart_requested
                             .map(|class| {
                                 restart_syscall_registers(
-                                    returned_registers,
+                                    returned,
                                     class.number_without_handler(request.number()),
                                 )
                             })
                             .transpose()?;
+                        returned_registers = Some(returned);
                     }
                     replaced_image |= outcome.image_replaced;
                     self.start_pending_tool_children(executor, &pending_child_starts)?;
@@ -8727,8 +8842,9 @@ impl KvmBackend {
                 // signal is selected there.
                 if !replaced_image
                     && pending_exit.is_none()
-                    && let Some(boundary) =
-                        self.syscall_return_timer_boundary(returned_registers)?
+                    && let Some(boundary) = self.syscall_return_timer_boundary(
+                        returned_registers.expect("return registers were constructed"),
+                    )?
                 {
                     match self
                         .run_tool_instruction_callback(
@@ -8763,6 +8879,8 @@ impl KvmBackend {
                 if !replaced_image && pending_exit.is_none() {
                     #[cfg(test)]
                     signal_return_observation::note_return_boundary();
+                    let returned_registers =
+                        returned_registers.expect("return registers were constructed");
                     // False only when an empty, skipped boundary found no
                     // saved mask; then the restore below has nothing to do.
                     let mut mask_may_be_saved = true;
@@ -10957,3 +11075,7 @@ mod segment_slot_tests;
 #[cfg(test)]
 #[path = "runtime/group_exit_call_tests.rs"]
 mod group_exit_call_tests;
+
+#[cfg(test)]
+#[path = "runtime/replaced_image_result_tests.rs"]
+mod replaced_image_result_tests;

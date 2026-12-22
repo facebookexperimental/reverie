@@ -143,7 +143,8 @@ fn a_launch_failure_is_retained_named_and_never_released_by_retirement() {
             "actual launch refused: LaunchFailure { error: \"exec-stop cleanup receipt \
              already used\", cleanup: CleanupState { child_created: true, owner: Ptracer, \
              confirmed: false, confirmation: None, kill_requested: false, kill_errno: None, \
-             wait_error: None, terminal_status: None, child_detach_error: None } }"
+             wait_error: None, terminal_status: None, child_detach_error: None, \
+             staged_failure: None } }"
                 .to_owned()
         )
     );

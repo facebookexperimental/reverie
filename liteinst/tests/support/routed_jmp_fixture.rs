@@ -554,8 +554,7 @@ mod fixture_layout_tests {
         let free = "003ff000-00401000 r-xp 0\n00402000-00480000 r-xp 0\n";
         require_fixture_pages_free_in(free);
         let occupied = "003e4000-00490000 r-xp 0\n";
-        let panic =
-            std::panic::catch_unwind(|| require_fixture_pages_free_in(occupied));
+        let panic = std::panic::catch_unwind(|| require_fixture_pages_free_in(occupied));
         let message = *panic.unwrap_err().downcast::<String>().unwrap();
         assert!(
             message.contains(&format!("fixture page {SOURCE:#x} is occupied")),

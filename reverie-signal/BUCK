@@ -37,21 +37,27 @@ rust_library(
     },
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
-        "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
     ],
     unittests = False,
     visibility = [
+        "//hermetic_infra/reverie:reverie",
         "//hermetic_infra/reverie:reverie-linuxemu",
         "//hermetic_infra/reverie:reverie-linuxemu-native-test-support",
         "//hermetic_infra/reverie:reverie-linuxemu-test-support",
         "//hermetic_infra/reverie:reverie-linuxemu-unittest",
+        "//hermetic_infra/reverie:reverie-perf-fixture",
+        "//hermetic_infra/reverie:reverie-unittest",
     ],
     deps = [
-        "fbsource//third-party/rust:kvm-bindings",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:thiserror",
-    ],
+    ] + select({
+        "DEFAULT": [],
+        "ovr_config//cpu:x86_64": [
+            "fbsource//third-party/rust:kvm-bindings",
+        ],
+    }),
 )
 
 # Sources + fixtures laid out as under CARGO_MANIFEST_DIR for the

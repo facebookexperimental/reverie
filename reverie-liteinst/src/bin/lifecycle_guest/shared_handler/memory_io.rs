@@ -11,6 +11,7 @@ use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 use reverie_inguest::guest::support::tool_callback_active;
 use reverie_inguest::stats::rpc_io_counter_test;
 use reverie_liteinst::LiteinstDispatchPath;
@@ -80,14 +81,9 @@ fn vector(address: usize, length: usize) -> libc::iovec {
     }
 }
 
-// As in reverie-memory's native differential tests, borrow only the numeric
-// Unix iovec descriptors, never Rust slices over inaccessible remote bytes.
-unsafe fn remote_reads(vectors: &[libc::iovec]) -> &[io::IoSlice<'_>] {
-    unsafe { core::slice::from_raw_parts(vectors.as_ptr().cast(), vectors.len()) }
-}
-
-unsafe fn remote_writes(vectors: &mut [libc::iovec]) -> &mut [io::IoSliceMut<'_>] {
-    unsafe { core::slice::from_raw_parts_mut(vectors.as_mut_ptr().cast(), vectors.len()) }
+/// A numeric remote range; no Rust slice is formed over the remote bytes.
+fn remote_range(address: usize, length: usize) -> RemoteIoVec {
+    RemoteIoVec::from_raw(address, length).expect("the checks' ranges do not wrap")
 }
 
 pub(super) fn check_actual_callback<G: Guest<SharedTool>>(guest: &mut G, count: u64) {
@@ -153,19 +149,17 @@ pub(super) fn check_actual_callback<G: Guest<SharedTool>>(guest: &mut G, count: 
 
     // A later fault must retain the completed first vector and stop before the
     // final accessible vector. The remote descriptors contain no Rust pointee.
-    let mut remote = [
-        vector(mapping.base + 32, 3),
-        vector(mapping.base + mapping.page, 4),
-        vector(mapping.base + 48, 3),
+    let remote = [
+        remote_range(mapping.base + 32, 3),
+        remote_range(mapping.base + mapping.page, 4),
+        remote_range(mapping.base + 48, 3),
     ];
     let mut bytes = [0xa7; 10];
     assert_eq!(
-        copy!("vector read partial", unsafe {
-            memory.read_vectored(
-                remote_reads(&remote),
-                &mut [io::IoSliceMut::new(&mut bytes)],
-            )
-        }),
+        copy!(
+            "vector read partial",
+            memory.read_remote_vectored(&remote, &mut [io::IoSliceMut::new(&mut bytes)])
+        ),
         Ok(3)
     );
     assert_eq!(
@@ -173,12 +167,10 @@ pub(super) fn check_actual_callback<G: Guest<SharedTool>>(guest: &mut G, count: 
         [0x5a, 0x5a, 0x5a, 0xa7, 0xa7, 0xa7, 0xa7, 0xa7, 0xa7, 0xa7]
     );
     assert_eq!(
-        copy!("vector write partial", unsafe {
-            memory.write_vectored(
-                &[io::IoSlice::new(b"vecFAULT!!")],
-                remote_writes(&mut remote),
-            )
-        }),
+        copy!(
+            "vector write partial",
+            memory.write_remote_vectored(&[io::IoSlice::new(b"vecFAULT!!")], &remote)
+        ),
         Ok(3)
     );
     assert_eq!(&mapping.bytes::<3>(32), b"vec");
@@ -217,29 +209,31 @@ pub(super) fn check_actual_callback<G: Guest<SharedTool>>(guest: &mut G, count: 
         ),
         Err(Errno::EFAULT)
     );
-    let mut remote = [vector(mapping.base + mapping.page, 5)];
+    let remote = [remote_range(mapping.base + mapping.page, 5)];
     assert_eq!(
-        copy!("vector read fault", unsafe {
-            memory.read_vectored(
-                remote_reads(&remote),
-                &mut [io::IoSliceMut::new(&mut bytes)],
-            )
-        }),
+        copy!(
+            "vector read fault",
+            memory.read_remote_vectored(&remote, &mut [io::IoSliceMut::new(&mut bytes)])
+        ),
         Ok(0)
     );
     assert_eq!(bytes, [0xa7; 8]);
     assert_eq!(
-        copy!("vector write fault", unsafe {
-            memory.write_vectored(&[io::IoSlice::new(b"fault")], remote_writes(&mut remote))
-        }),
+        copy!(
+            "vector write fault",
+            memory.write_remote_vectored(&[io::IoSlice::new(b"fault")], &remote)
+        ),
         Ok(0)
     );
     assert_eq!(
-        copy!("empty vector read", memory.read_vectored(&[], &mut [])),
+        copy!(
+            "empty vector read",
+            memory.read_remote_vectored(&[], &mut [])
+        ),
         Ok(0)
     );
     assert_eq!(
-        copy!("empty vector write", memory.write_vectored(&[], &mut [])),
+        copy!("empty vector write", memory.write_remote_vectored(&[], &[])),
         Ok(0)
     );
 

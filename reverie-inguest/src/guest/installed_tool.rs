@@ -689,6 +689,13 @@ mod tests {
 
     #[test]
     fn missing_instruction_owner_terminates_without_a_fabricated_frame() {
+        crate::run_isolated(
+            crate::isolated_name!(missing_instruction_owner_terminates_without_a_fabricated_frame),
+            missing_instruction_owner_terminates_without_a_fabricated_frame_isolated,
+        );
+    }
+
+    fn missing_instruction_owner_terminates_without_a_fabricated_frame_isolated() {
         assert!(HANDLER.get().is_none());
         // A missing-owner lookup component control, not native admission or
         // dispatch. The actual instruction entry calls this same private lookup.
@@ -722,6 +729,15 @@ mod tests {
 
     #[test]
     fn second_install_refuses_tool_already_installed_first_keeps_dispatching() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                second_install_refuses_tool_already_installed_first_keeps_dispatching
+            ),
+            second_install_refuses_tool_already_installed_first_keeps_dispatching_isolated,
+        );
+    }
+
+    fn second_install_refuses_tool_already_installed_first_keeps_dispatching_isolated() {
         // HANDLER is process-global and install-once, so the scenario runs
         // in a fork child that owns isolated publication state (same pattern
         // as the missing-owner test above). The child reports via exit code:

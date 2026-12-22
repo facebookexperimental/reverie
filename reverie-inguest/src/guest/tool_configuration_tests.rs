@@ -124,6 +124,13 @@ fn coordinator() -> (CoordinatorRpc<Remote>, std::thread::JoinHandle<()>) {
 
 #[test]
 fn retained_configuration_is_shared_by_rpc_host_and_fork_constructor() {
+    crate::run_isolated(
+        crate::isolated_name!(retained_configuration_is_shared_by_rpc_host_and_fork_constructor),
+        retained_configuration_is_shared_by_rpc_host_and_fork_constructor_isolated,
+    );
+}
+
+fn retained_configuration_is_shared_by_rpc_host_and_fork_constructor_isolated() {
     // These are distinct modeled application process/thread identities. The
     // live coordinator connection is stamped with this test's actual TID.
     let pid = Pid::from_raw(31);

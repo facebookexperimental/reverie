@@ -1432,6 +1432,91 @@ impl Stopped {
         Ok(())
     }
 
+    /// Reads a raw register set (`PTRACE_GETREGSET`) into `buf`.
+    ///
+    /// `nt` is the kernel regset type (`NT_PRSTATUS`, `NT_PRFPREG`,
+    /// `NT_X86_XSTATE`, ...). Returns the kernel's post-call
+    /// `iov_len`, which is the smaller of the request and the regset
+    /// maximum (`kernel/ptrace.c` `ptrace_regset` writes it back).
+    /// A variable-size regset can carry its payload size in its own
+    /// header, and bytes past it are untouched. A length that is not
+    /// a multiple of the regset element size, or an unknown type, is
+    /// the kernel's `EINVAL`. Dirty cached registers are flushed
+    /// first, so the read observes the latest `setregs`.
+    pub fn getregset_raw(&self, nt: u32, buf: &mut [u8]) -> Result<usize, Error> {
+        self.flush_regs()?;
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+
+        self.1
+            .on_held_tid(|| unsafe {
+                syscalls::syscall!(
+                    Sysno::ptrace,
+                    libc::PTRACE_GETREGSET,
+                    self.0.as_raw(),
+                    nt,
+                    &mut iov as *mut _
+                )
+            })
+            .map_err(|err| self.map_err(err))?;
+
+        Ok(iov.iov_len)
+    }
+
+    /// Writes a raw register set (`PTRACE_SETREGSET`) from `buf`.
+    ///
+    /// Returns the kernel's post-call `iov_len`, the smaller of the
+    /// request and the regset maximum. A regset's own setter may
+    /// reject a partial write with its own errno. Error mapping
+    /// matches [`Self::getregset_raw`]. Dirty cached registers are
+    /// flushed before the request and the cache is invalidated after
+    /// it, whether it succeeds or fails, because a failing setter may
+    /// have applied a prefix.
+    pub fn setregset_raw(&self, nt: u32, buf: &[u8]) -> Result<usize, Error> {
+        // These regsets write the FP or extended state that the FPU
+        // write prohibition covers (NT_PRXFPREG 0x46e62b7f;
+        // NT_ARM_SVE 0x405, NT_ARM_SSVE 0x40b, NT_ARM_ZA 0x40c,
+        // NT_ARM_ZT 0x40d and NT_ARM_FPMR 0x40e in
+        // include/uapi/linux/elf.h). Refuse before any state changes.
+        let mut fp_state = nt == libc::NT_PRFPREG as u32;
+        #[cfg(target_arch = "x86_64")]
+        {
+            fp_state |= nt == NT_X86_XSTATE as u32 || nt == 0x46e6_2b7f;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            fp_state |= matches!(nt, 0x405 | 0x40b | 0x40c | 0x40d | 0x40e);
+        }
+        if fp_state {
+            check_fpu_register_write()?;
+        }
+        self.flush_regs()?;
+        let mut iov = libc::iovec {
+            iov_base: buf.as_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+
+        let result = self
+            .1
+            .on_held_tid(|| unsafe {
+                syscalls::syscall!(
+                    Sysno::ptrace,
+                    libc::PTRACE_SETREGSET,
+                    self.0.as_raw(),
+                    nt,
+                    &mut iov as *mut _
+                )
+            })
+            .map_err(|err| self.map_err(err));
+        #[cfg(feature = "notifier")]
+        self.1.event().invalidate_regs();
+        let _ = result?;
+
+        Ok(iov.iov_len)
+    }
+
     /// Read the kernel's actual rseq registration under this stopped generation.
     /// A failed request remains an error, never an invented unregistered state.
     pub fn rseq_configuration(&self) -> Result<RseqConfiguration, Errno> {
@@ -2991,8 +3076,9 @@ pub const SIGINFO_BYTES: usize = 128;
 
 static FPU_REGISTER_WRITES_FORBIDDEN: AtomicBool = AtomicBool::new(false);
 
-/// Makes every later [`Stopped::setfpregs`] and [`Stopped::setxstate`] in this
-/// process fail with `EPERM`. It cannot be undone.
+/// Makes every later [`Stopped::setfpregs`], [`Stopped::setxstate`] and raw
+/// FP-state regset write in this process fail with `EPERM`. It cannot be
+/// undone.
 ///
 /// A tool calls this when a write to a tracee's floating-point or extended
 /// state would void a guarantee it gives. Hermit's x86-64-v3 CPU profile
@@ -3334,8 +3420,32 @@ mod test {
     #[test]
     fn fpu_register_writes_fail_once_forbidden() -> Result<(), Box<dyn std::error::Error + 'static>>
     {
-        // No other test in this binary writes FP registers, so forbidding them
-        // process-wide here does not disturb one.
+        // The prohibition is process-global and cannot be undone, so
+        // the body runs in a subprocess of this test binary. The
+        // combined binary never sets the flag itself.
+        if std::env::var_os("SAFEPTRACE_FPU_PROHIBITION_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "test::fpu_register_writes_fail_once_forbidden",
+                    "--test-threads=1",
+                ])
+                .env("SAFEPTRACE_FPU_PROHIBITION_CHILD", "1")
+                .output()?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let one_passed = |s: &str| s.contains("1 passed; 0 failed");
+            assert!(!one_passed("0 passed; 0 failed"));
+            assert!(
+                out.status.success() && one_passed(&text),
+                "isolated FPU test must pass exactly one test: {} {text}",
+                out.status
+            );
+            return Ok(());
+        }
         let (pid, tracee) = trace(|| 0, Options::PTRACE_O_EXITKILL)?;
         let fpregs = tracee.getfpregs()?;
         tracee.setfpregs(&fpregs)?;
@@ -3343,6 +3453,33 @@ mod test {
         let xstate = tracee.getxstate()?;
         #[cfg(target_arch = "x86_64")]
         tracee.setxstate(&xstate)?;
+        // The raw regset path writes the same state before the
+        // prohibition, and is refused by it afterwards (reads stand).
+        let mut fp_img = vec![0u8; 4096];
+        let fp_len = core::mem::size_of::<FpRegs>();
+        assert_eq!(
+            tracee
+                .getregset_raw(libc::NT_PRFPREG as u32, &mut fp_img)
+                .unwrap(),
+            fp_len
+        );
+        tracee
+            .setregset_raw(libc::NT_PRFPREG as u32, &fp_img[..fp_len])
+            .unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let mut x_img;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let xlen = xstate.0.len();
+            x_img = vec![0u8; xlen];
+            assert_eq!(
+                tracee
+                    .getregset_raw(NT_X86_XSTATE as u32, &mut x_img)
+                    .unwrap(),
+                xlen
+            );
+            tracee.setregset_raw(NT_X86_XSTATE as u32, &x_img).unwrap();
+        }
         forbid_fpu_register_writes();
         assert!(fpu_register_writes_forbidden());
         assert!(matches!(
@@ -3354,8 +3491,25 @@ mod test {
             tracee.setxstate(&xstate),
             Err(Error::Errno(Errno::EPERM))
         ));
+        assert!(matches!(
+            tracee.setregset_raw(libc::NT_PRFPREG as u32, &fp_img[..fp_len]),
+            Err(Error::Errno(Errno::EPERM))
+        ));
+        #[cfg(target_arch = "x86_64")]
+        assert!(matches!(
+            tracee.setregset_raw(NT_X86_XSTATE as u32, &x_img),
+            Err(Error::Errno(Errno::EPERM))
+        ));
+        #[cfg(target_arch = "x86_64")]
+        assert!(matches!(
+            tracee.setregset_raw(0x46e6_2b7f, &fp_img[..fp_len]),
+            Err(Error::Errno(Errno::EPERM))
+        ));
         // Reads are unaffected.
         tracee.getfpregs()?;
+        tracee
+            .getregset_raw(libc::NT_PRFPREG as u32, &mut fp_img)
+            .unwrap();
         assert_eq!(
             tracee.resume(None)?.wait()?,
             Wait::Exited(pid, ExitStatus::Exited(0))

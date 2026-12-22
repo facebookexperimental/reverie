@@ -797,6 +797,13 @@ fn inspect_body() {
 #[test]
 #[ignore = "requires native OSPKE and available pkeys; explicit supported-host selection"]
 fn actual_keyed_interiors_deny_read_write() {
+    crate::run_isolated(
+        crate::isolated_name!(actual_keyed_interiors_deny_read_write),
+        actual_keyed_interiors_deny_read_write_isolated,
+    );
+}
+
+fn actual_keyed_interiors_deny_read_write_isolated() {
     // Reuse the unchanged exact self-reexec supervisor: 30s process, 3s fork,
     // 64KiB per output stream, dedicated group cleanup and exact marker once.
     super::isolated(

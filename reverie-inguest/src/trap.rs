@@ -1883,10 +1883,6 @@ mod tests {
         }
     }
 
-    #[cfg_attr(
-        fbcode_build,
-        ignore = "fbsource-disabled: jemalloc background thread is killed by the SIGSYS filter (intermittent exit 31); https://github.com/rrnewton/reverie/issues/867"
-    )]
     #[test]
     fn a_panic_inside_the_handler_is_reported_and_aborts() {
         use std::os::unix::process::ExitStatusExt;
@@ -2240,7 +2236,7 @@ mod tests {
 
     #[cfg_attr(
         fbcode_build,
-        ignore = "fbsource-disabled: jemalloc background thread is killed by the SIGSYS filter; https://github.com/rrnewton/reverie/issues/867"
+        ignore = "fbsource-disabled: in ASan builds, ASan's thread-exit TSD destructor calls rt_sigprocmask(SIG_SETMASK), which the runtime's signal-mask guard refuses with EPERM, so ASan's CHECK fails and the child exits 1, not 101; https://github.com/facebookexperimental/reverie/issues/185"
     )]
     #[test]
     fn a_panic_outside_the_handler_reaches_the_previous_hook() {

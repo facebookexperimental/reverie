@@ -31,6 +31,9 @@
 //! This module holds the parts that need no tracee.
 
 use reverie::syscalls::Sysno;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 
 /// SIGTRAP's bit in a kernel signal mask (bit `n - 1` for signal `n`).
 pub(crate) const SIGTRAP_BIT: u64 = 1 << (libc::SIGTRAP as u64 - 1);
@@ -41,7 +44,9 @@ pub(crate) const BLOCKABLE_SIGNAL_BITS: u64 =
 
 /// The kernel's `struct sigaction`, as `rt_sigaction` reads and writes it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, FromBytes, IntoBytes, Immutable
+)]
 pub(crate) struct KernelSigaction {
     pub(crate) handler: u64,
     pub(crate) flags: u64,

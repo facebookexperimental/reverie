@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 pub use nix::mount::MsFlags as MountFlags;
 use syscalls::Errno;
+use syscalls::Sysno;
 
 use super::error::Error;
 use super::error::MountFailure;
@@ -444,41 +445,82 @@ impl Mount {
     /// rows came from this single mount, each one reading as a test result while
     /// measuring nothing. `nosuid` alone and `nodev` alone were each sufficient.
     ///
-    /// ⚠️ `statfs` RATHER THAN `/proc/self/mountinfo` BECAUSE THIS RUNS AFTER
-    /// FORK, where the surrounding contract forbids allocation. `statfs` is one
-    /// syscall onto a caller-owned buffer and parses nothing.
+    /// ⚠️ `statfs` FIRST, BECAUSE THIS RUNS AFTER FORK, where the surrounding
+    /// contract forbids allocation. `statfs` is one syscall onto a
+    /// caller-owned buffer and parses nothing. Only when `statfs` itself
+    /// fails -- a host seccomp filter may deny that one syscall while
+    /// allowing the mount -- are the same flags read from
+    /// `/proc/self/mountinfo`. The fallback added for that case makes no
+    /// Rust heap allocation, formatting or lock call: it streams through
+    /// fixed stack buffers, matches by mount ID, and does its descriptor
+    /// I/O (`openat`, `statx`, `read`, `close`) with direct syscalls rather
+    /// than libc wrappers. That scoped claim is about the fallback code
+    /// here, not a proof about every libc call on the wider post-clone
+    /// mount path. Assuming no locked flags when the probe is denied would
+    /// make the remount below fail with EPERM on exactly the `nosuid` /
+    /// `nodev` sources this function exists for.
     ///
-    /// ⚠️ AND ONLY THE FLAGS WHOSE `ST_` AND `MS_` VALUES COINCIDE. That is true
-    /// for `NOSUID`, `NODEV`, `NOEXEC`, `NOATIME` and `NODIRATIME`, and FALSE for
-    /// `RELATIME`: `ST_RELATIME` is 0x1000 while `MS_RELATIME` is 0x200000, so
-    /// copying the raw bits across would set `MS_SYNCHRONOUS`-adjacent garbage
-    /// rather than the flag intended. Relatime is therefore left out; the kernel
-    /// keeps the existing atime policy when a remount names none.
-    fn locked_source_flags(&self) -> MountFlags {
+    /// ⚠️ NO ATIME SELECTOR IS RESTATED. Linux reports strict atime by
+    /// absence: `show_mnt_opts` (fs/proc_namespace.c) prints no
+    /// `strictatime` token and `flags_by_mnt` (fs/statfs.c) sets no
+    /// strict-atime `ST_` bit, so a strict source can read exactly like
+    /// `nodiratime` alone. Restating only `MS_NODIRATIME` would let
+    /// `path_mount` (fs/namespace.c) default the rest of the mask to
+    /// relatime, and `can_change_locked_flags` would then refuse the
+    /// changed mask under `MNT_LOCK_ATIME`. Naming no atime selector at
+    /// all lets the kernel preserve the source's whole atime mask, so
+    /// only `NOSUID`, `NODEV` and `NOEXEC` are restated here.
+    fn locked_source_flags(&self) -> Result<MountFlags, Errno> {
+        locked_source_flags_from(self.locked_flags_via_statvfs(), || {
+            self.locked_flags_via_mountinfo()
+        })
+    }
+
+    fn locked_flags_via_statvfs(&self) -> Option<MountFlags> {
         // SAFETY: `statfs` writes only into `buffer`, and `target_ptr` is a
         // NUL-terminated C string owned by `self` for the whole call.
         let mut buffer = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         let flags = unsafe {
             if libc::statvfs(self.target_ptr(), buffer.as_mut_ptr()) != 0 {
-                // Cannot read the source, so add nothing: the remount then
-                // behaves exactly as it did before this function existed.
-                return MountFlags::empty();
+                return None;
             }
             buffer.assume_init().f_flag
         };
-        let mut preserved = MountFlags::empty();
-        for (probe, flag) in [
-            (libc::ST_NOSUID, MountFlags::MS_NOSUID),
-            (libc::ST_NODEV, MountFlags::MS_NODEV),
-            (libc::ST_NOEXEC, MountFlags::MS_NOEXEC),
-            (libc::ST_NOATIME, MountFlags::MS_NOATIME),
-            (libc::ST_NODIRATIME, MountFlags::MS_NODIRATIME),
-        ] {
-            if flags & probe != 0 {
-                preserved |= flag;
-            }
-        }
-        preserved
+        Some(locked_flags_from_statfs_flags(flags))
+    }
+
+    /// The target mount's locked flags from `/proc/self/mountinfo`, matched
+    /// only by mount ID (`statx` on the target). Where no ID is available
+    /// there is no mountpoint fallback: mountpoint spelling cannot reliably
+    /// identify the same mount through relative paths, symlinks, repeated
+    /// separators, a trailing slash, or a chroot, so this returns `None` and
+    /// the caller keeps the base behaviour.
+    ///
+    /// The scanner is field-streaming, not line-buffering: it stores only
+    /// the wanted row's options field. Once that field is delimited, the
+    /// decision is complete and is returned at once, however long the rest
+    /// of the row (optional fields, filesystem type, super options) then
+    /// runs. If the wanted options field itself exceeds the fixed buffer,
+    /// or a read error cuts the wanted row before that field completes,
+    /// this returns `Err(EINVAL)` by name rather than guessing from a
+    /// truncated prefix. Descriptor I/O here is direct `openat`/`statx`/
+    /// `read`/`close` syscalls on fixed stack buffers: no Rust heap
+    /// allocation, formatting or lock call in this fallback.
+    fn locked_flags_via_mountinfo(&self) -> Result<Option<MountFlags>, Errno> {
+        let Ok(target) = RawFd::open(self.target_ptr(), libc::O_PATH | libc::O_CLOEXEC) else {
+            return Ok(None);
+        };
+        let Some(mount_id) = raw_statx_mnt_id(target.fd()) else {
+            return Ok(None);
+        };
+        drop(target);
+        let Ok(info) = RawFd::open(
+            c"/proc/self/mountinfo".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        ) else {
+            return Ok(None);
+        };
+        locked_flags_from_mountinfo_reader(|chunk| raw_read(info.fd(), chunk), mount_id)
     }
 
     fn mount_with_flags(&self, flags: MountFlags) -> Result<(), Errno> {
@@ -558,19 +600,7 @@ impl Mount {
             // never mistaken for the mount being sealed.
             let mut path = [0; 64];
             let path = descriptor_path(b"/proc/self/fd/", destination.as_raw_fd(), &mut path)?;
-            let mut flags = MountFlags::MS_BIND | MountFlags::MS_REMOUNT | restrictions;
-            for (probe, flag) in [
-                (libc::ST_RDONLY, MountFlags::MS_RDONLY),
-                (libc::ST_NOSUID, MountFlags::MS_NOSUID),
-                (libc::ST_NODEV, MountFlags::MS_NODEV),
-                (libc::ST_NOEXEC, MountFlags::MS_NOEXEC),
-                (libc::ST_NOATIME, MountFlags::MS_NOATIME),
-                (libc::ST_NODIRATIME, MountFlags::MS_NODIRATIME),
-            ] {
-                if lease.identity().flags & probe != 0 {
-                    flags |= flag;
-                }
-            }
+            let flags = pinned_seal_flags(restrictions, lease.identity().flags);
             // SAFETY: the descriptor's magic path names the actual bound mount.
             Errno::result(unsafe {
                 libc::mount(
@@ -796,18 +826,311 @@ impl Mount {
         // Linux ignores MS_RDONLY on the initial bind mount. Apply per-mount flags with the
         // required bind remount so a read-only bind cannot mutate its source inode.
         if self.flags.contains(MountFlags::MS_BIND) && self.flags.contains(MountFlags::MS_RDONLY) {
-            Errno::result(unsafe {
-                libc::mount(
-                    ptr::null(),
-                    self.target_ptr(),
-                    ptr::null(),
-                    (self.flags | MountFlags::MS_REMOUNT | self.locked_source_flags()).bits(),
-                    ptr::null(),
-                )
-            })?;
+            remount_readonly_bind_with_locked_flags(
+                self.flags,
+                || self.locked_source_flags(),
+                |flags| {
+                    Errno::result(unsafe {
+                        libc::mount(
+                            ptr::null(),
+                            self.target_ptr(),
+                            ptr::null(),
+                            flags.bits(),
+                            ptr::null(),
+                        )
+                    })
+                    .map(|_| ())
+                },
+            )?;
         }
 
         Ok(())
+    }
+}
+
+/// Combine the statfs probe and the mountinfo fallback exactly as
+/// `Mount::locked_source_flags` does. Cannot read the source either way
+/// adds nothing, so the remount behaves as it did before this function
+/// existed; a mountinfo refusal (`Err`) propagates instead.
+fn locked_source_flags_from(
+    statvfs_flags: Option<MountFlags>,
+    mountinfo: impl FnOnce() -> Result<Option<MountFlags>, Errno>,
+) -> Result<MountFlags, Errno> {
+    if let Some(flags) = statvfs_flags {
+        return Ok(flags);
+    }
+    Ok(mountinfo()?.unwrap_or_else(MountFlags::empty))
+}
+
+/// The read-only bind remount's locked-flag step, with the remount itself
+/// as a seam: locked flags are read first, and `remount` runs only if
+/// that read succeeds. Production passes the `mount` syscall; tests pass
+/// a counter to prove no remount is attempted on a refusal.
+fn remount_readonly_bind_with_locked_flags(
+    base_flags: MountFlags,
+    locked: impl FnOnce() -> Result<MountFlags, Errno>,
+    remount: impl FnOnce(MountFlags) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    let locked = locked()?;
+    remount(base_flags | MountFlags::MS_REMOUNT | locked)
+}
+
+/// The locked flags in a `statfs` `f_flag` word. Only the flags whose
+/// `ST_` and `MS_` values coincide and that a user-namespace remount
+/// cannot drop are restated. No atime selector is restated: strict atime
+/// has no `ST_` bit or mountinfo token, so any atime bit copied from
+/// here could change the mask the kernel would otherwise preserve.
+fn locked_flags_from_statfs_flags(flags: libc::c_ulong) -> MountFlags {
+    let mut preserved = MountFlags::empty();
+    for (probe, flag) in [
+        (libc::ST_NOSUID, MountFlags::MS_NOSUID),
+        (libc::ST_NODEV, MountFlags::MS_NODEV),
+        (libc::ST_NOEXEC, MountFlags::MS_NOEXEC),
+    ] {
+        if flags & probe != 0 {
+            preserved |= flag;
+        }
+    }
+    preserved
+}
+
+/// Flags for sealing a pinned bind with a bind remount: the caller's
+/// restrictions plus the source's read-only state and locked flags. The
+/// locked part reuses `locked_flags_from_statfs_flags`, so no atime
+/// selector is named here either and the kernel preserves the source's
+/// whole atime mask (a strict source reporting only `ST_NODIRATIME`
+/// must not be restated as relatime+nodiratime).
+fn pinned_seal_flags(restrictions: MountFlags, source_flags: libc::c_ulong) -> MountFlags {
+    let mut flags = MountFlags::MS_BIND | MountFlags::MS_REMOUNT | restrictions;
+    if source_flags & libc::ST_RDONLY != 0 {
+        flags |= MountFlags::MS_RDONLY;
+    }
+    flags | locked_flags_from_statfs_flags(source_flags)
+}
+
+/// The locked flags named in one `mountinfo` line's mount-options field.
+/// Atime tokens (`noatime`, `nodiratime`, `relatime`) deliberately map
+/// to nothing, for the reason on `locked_flags_from_statfs_flags`.
+fn locked_flags_from_options(options: &[u8]) -> MountFlags {
+    let mut preserved = MountFlags::empty();
+    for token in options.split(|byte| *byte == b',') {
+        preserved |= match token {
+            b"nosuid" => MountFlags::MS_NOSUID,
+            b"nodev" => MountFlags::MS_NODEV,
+            b"noexec" => MountFlags::MS_NOEXEC,
+            _ => MountFlags::empty(),
+        };
+    }
+    preserved
+}
+
+/// Drive the mountinfo scanner from `read`, the production read loop with
+/// its reader as a seam: production passes the raw `read` syscall on the
+/// mountinfo descriptor, and tests pass scripted chunks and errors.
+/// `EINTR` is retried; any other read error goes through the scanner, so
+/// an error after the wanted row is identified keeps its EINVAL refusal.
+fn locked_flags_from_mountinfo_reader(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
+    mount_id: u64,
+) -> Result<Option<MountFlags>, Errno> {
+    let mut scanner = MountInfoScanner::new(mount_id);
+    let mut chunk = [0_u8; 1024];
+    loop {
+        match read(&mut chunk) {
+            Ok(0) => return scanner.finish(),
+            Ok(count) => {
+                if let Some(flags) = scanner.feed(&chunk[..count.min(chunk.len())])? {
+                    return Ok(Some(flags));
+                }
+            }
+            Err(Errno::EINTR) => continue,
+            Err(_) => return scanner.read_error(),
+        }
+    }
+}
+
+/// An owned descriptor closed with the raw `close` syscall, for the
+/// post-clone mountinfo fallback. It deliberately does not use `Fd`,
+/// whose open/close go through libc wrappers.
+struct RawFd(libc::c_int);
+
+impl RawFd {
+    fn open(path: *const libc::c_char, flags: libc::c_int) -> Result<Self, Errno> {
+        // SAFETY: `path` is a NUL-terminated buffer owned by the caller for
+        // the duration of the syscall; no mode is needed without O_CREAT.
+        let fd = unsafe {
+            syscalls::syscall4(
+                Sysno::openat,
+                libc::AT_FDCWD as isize as usize,
+                path as usize,
+                flags as usize,
+                0,
+            )?
+        };
+        Ok(Self(fd as libc::c_int))
+    }
+
+    fn fd(&self) -> libc::c_int {
+        self.0
+    }
+}
+
+impl Drop for RawFd {
+    fn drop(&mut self) {
+        // SAFETY: this descriptor is owned solely by this guard.
+        let _ = unsafe { syscalls::syscall1(Sysno::close, self.0 as usize) };
+    }
+}
+
+fn raw_read(fd: libc::c_int, buffer: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: `read` writes at most `buffer.len()` bytes into the live
+    // stack buffer.
+    unsafe {
+        syscalls::syscall3(
+            Sysno::read,
+            fd as usize,
+            buffer.as_mut_ptr() as usize,
+            buffer.len(),
+        )
+    }
+}
+
+fn raw_statx_mnt_id(fd: libc::c_int) -> Option<u64> {
+    let mut status = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `statx` writes only into `status`; the empty path with
+    // AT_EMPTY_PATH names `fd` itself.
+    let result = unsafe {
+        syscalls::syscall5(
+            Sysno::statx,
+            fd as usize,
+            c"".as_ptr() as usize,
+            libc::AT_EMPTY_PATH as usize,
+            libc::STATX_MNT_ID as usize,
+            status.as_mut_ptr() as usize,
+        )
+    };
+    result.ok().and_then(|_| {
+        // SAFETY: a successful statx initialized `status`.
+        let status = unsafe { status.assume_init() };
+        (status.stx_mask & libc::STATX_MNT_ID != 0).then_some(status.stx_mnt_id)
+    })
+}
+
+/// Field-streaming `mountinfo` scanner for one wanted mount ID. It stores
+/// no whole line: fields before the mount options are skipped byte by
+/// byte (the mount ID is parsed as it arrives), and only the wanted row's
+/// options field is buffered, up to the fixed stack capacity.
+struct MountInfoScanner {
+    wanted_id: u64,
+    field: usize,
+    id: Option<u64>,
+    id_invalid: bool,
+    wanted: bool,
+    options: [u8; 4096],
+    options_len: usize,
+}
+
+impl MountInfoScanner {
+    fn new(wanted_id: u64) -> Self {
+        Self {
+            wanted_id,
+            field: 0,
+            id: None,
+            id_invalid: false,
+            wanted: false,
+            options: [0; 4096],
+            options_len: 0,
+        }
+    }
+
+    fn reset_line(&mut self) {
+        self.field = 0;
+        self.id = None;
+        self.id_invalid = false;
+        self.wanted = false;
+        self.options_len = 0;
+    }
+
+    /// Feed one read chunk. `Ok(Some(flags))` is returned the moment the
+    /// wanted row's options field is delimited; the rest of that row is
+    /// never read. `Err(EINVAL)` is returned the moment the wanted
+    /// options field itself exceeds the fixed buffer.
+    fn feed(&mut self, bytes: &[u8]) -> Result<Option<MountFlags>, Errno> {
+        for byte in bytes {
+            match *byte {
+                b'\n' => {
+                    if self.wanted {
+                        if self.field == 5 {
+                            return Ok(Some(locked_flags_from_options(
+                                &self.options[..self.options_len],
+                            )));
+                        }
+                        return Err(Errno::EINVAL);
+                    }
+                    self.reset_line();
+                }
+                b' ' => {
+                    if self.field == 0 {
+                        self.wanted = !self.id_invalid && self.id == Some(self.wanted_id);
+                    } else if self.field == 5 && self.wanted {
+                        return Ok(Some(locked_flags_from_options(
+                            &self.options[..self.options_len],
+                        )));
+                    }
+                    self.field += 1;
+                }
+                byte => {
+                    if self.field == 0 {
+                        if byte.is_ascii_digit() {
+                            if !self.id_invalid {
+                                self.id = match self.id {
+                                    Some(value) => value
+                                        .checked_mul(10)
+                                        .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+                                        .or_else(|| {
+                                            self.id_invalid = true;
+                                            None
+                                        }),
+                                    None => Some(u64::from(byte - b'0')),
+                                };
+                            }
+                        } else {
+                            self.id_invalid = true;
+                        }
+                    } else if self.field == 5 && self.wanted {
+                        if self.options_len == self.options.len() {
+                            return Err(Errno::EINVAL);
+                        }
+                        self.options[self.options_len] = byte;
+                        self.options_len += 1;
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// End of file: a final unterminated wanted row is complete only if
+    /// its options field has been fully read (field 5 at EOF).
+    fn finish(self) -> Result<Option<MountFlags>, Errno> {
+        if !self.wanted {
+            return Ok(None);
+        }
+        if self.field == 5 {
+            return Ok(Some(locked_flags_from_options(
+                &self.options[..self.options_len],
+            )));
+        }
+        Err(Errno::EINVAL)
+    }
+
+    /// A read error preserves a wanted-row refusal instead of discarding
+    /// it for the empty-flags base behaviour.
+    fn read_error(self) -> Result<Option<MountFlags>, Errno> {
+        if self.wanted {
+            return Err(Errno::EINVAL);
+        }
+        Ok(None)
     }
 }
 
@@ -1065,6 +1388,274 @@ mod tests {
 
         let m = m.target("/baz");
         assert_eq!(m.get_target(), Path::new("/baz"));
+    }
+
+    fn scan_mountinfo(wanted_id: u64, chunks: &[&[u8]]) -> Result<Option<MountFlags>, Errno> {
+        let mut scanner = MountInfoScanner::new(wanted_id);
+        for chunk in chunks {
+            if let Some(flags) = scanner.feed(chunk)? {
+                return Ok(Some(flags));
+            }
+        }
+        scanner.finish()
+    }
+
+    #[test]
+    fn locked_flags_come_from_mountinfo_options() {
+        let line = b"36 25 0:32 / /etc/group rw,nosuid,nodev,relatime - tmpfs tmpfs rw\n";
+        // Split mid-token: the scanner is driven chunk by chunk, as the
+        // read loop drives it, not by whole lines.
+        assert_eq!(
+            scan_mountinfo(36, &[&line[..20], &line[20..]]),
+            Ok(Some(MountFlags::MS_NOSUID | MountFlags::MS_NODEV))
+        );
+        assert_eq!(scan_mountinfo(37, &[line]), Ok(None));
+        // No atime selector is ever restated. Kernel-shaped inputs: a
+        // strict-atime source reports no atime token and no relatime bit
+        // (for example options `rw,nodiratime`, or statfs flags with only
+        // ST_NODIRATIME), so these must not acquire a relatime selector
+        // by restating nodiratime alone.
+        assert_eq!(
+            locked_flags_from_options(b"rw,noexec,noatime,nodiratime"),
+            MountFlags::MS_NOEXEC
+        );
+        assert_eq!(
+            locked_flags_from_options(b"rw,nodiratime"),
+            MountFlags::empty()
+        );
+        assert_eq!(
+            locked_flags_from_options(b"rw,noatime"),
+            MountFlags::empty()
+        );
+        assert_eq!(
+            locked_flags_from_options(b"rw,relatime,nodiratime"),
+            MountFlags::empty()
+        );
+        assert_eq!(locked_flags_from_options(b"rw"), MountFlags::empty());
+        assert_eq!(
+            locked_flags_from_statfs_flags(libc::ST_NODIRATIME),
+            MountFlags::empty()
+        );
+        assert_eq!(
+            locked_flags_from_statfs_flags(libc::ST_NOSUID | libc::ST_NODIRATIME),
+            MountFlags::MS_NOSUID
+        );
+        assert_eq!(
+            locked_flags_from_statfs_flags(libc::ST_NOSUID | libc::ST_NOATIME | libc::ST_RELATIME),
+            MountFlags::MS_NOSUID
+        );
+        // An ID that overflows u64, or is not numeric, matches nothing.
+        assert_eq!(
+            scan_mountinfo(
+                36,
+                &[b"18446744073709551616 25 0:32 / /etc/group rw,nosuid - tmpfs tmpfs rw\n"]
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn pinned_seal_flags_name_no_atime_selector() {
+        // Kernel-shaped strict source: statfs reports only ST_NODIRATIME
+        // (strict atime has no bit and no mountinfo token). Sealing must
+        // not restate nodiratime alone, which would make the remount
+        // relatime+nodiratime instead of preserving strict+nodiratime.
+        let atime = MountFlags::MS_NOATIME
+            | MountFlags::MS_NODIRATIME
+            | MountFlags::MS_RELATIME
+            | MountFlags::MS_STRICTATIME;
+        for source_flags in [
+            libc::ST_RDONLY | libc::ST_NODIRATIME,
+            libc::ST_NOSUID | libc::ST_NODIRATIME,
+            libc::ST_NOATIME | libc::ST_NODIRATIME,
+        ] {
+            let flags = pinned_seal_flags(MountFlags::MS_RDONLY, source_flags);
+            assert!(flags.contains(MountFlags::MS_BIND));
+            assert!(flags.contains(MountFlags::MS_REMOUNT));
+            assert!(flags.contains(MountFlags::MS_RDONLY));
+            assert!(!flags.intersects(atime), "source_flags={source_flags:#x}");
+        }
+        assert!(
+            pinned_seal_flags(MountFlags::MS_RDONLY, libc::ST_NOSUID | libc::ST_NODIRATIME)
+                .contains(MountFlags::MS_NOSUID)
+        );
+        // The source's read-only state is restated on its own, even when
+        // the caller's restrictions do not already carry it.
+        assert!(
+            pinned_seal_flags(MountFlags::MS_NOSUID, libc::ST_RDONLY)
+                .contains(MountFlags::MS_RDONLY)
+        );
+    }
+
+    #[test]
+    fn mountinfo_scanner_decides_at_the_options_delimiter() {
+        // The wanted row's mount options are complete at the space after
+        // them; a filesystem-type / super-options suffix that then runs
+        // past 4096 bytes is irrelevant and is never needed to decide.
+        let mut scanner = MountInfoScanner::new(36);
+        let decided = scanner
+            .feed(b"36 25 0:32 /a/very/long/root /etc/group rw,nosuid,nodev,relatime ")
+            .unwrap();
+        assert_eq!(decided, Some(MountFlags::MS_NOSUID | MountFlags::MS_NODEV));
+
+        // The same decided row followed by a >4096-byte suffix in one feed
+        // still returns the flags (the feed returns at the delimiter).
+        let mut row = Vec::new();
+        row.extend_from_slice(b"36 25 0:32 / /etc/group rw,nosuid,nodev - tmpfs tmpfs rw,");
+        row.extend(vec![b'x'; 5000]);
+        row.push(b'\n');
+        assert_eq!(
+            scan_mountinfo(36, &[&row]),
+            Ok(Some(MountFlags::MS_NOSUID | MountFlags::MS_NODEV))
+        );
+    }
+
+    #[test]
+    fn mountinfo_scanner_refuses_incomplete_wanted_options() {
+        // The wanted row's options field itself crosses the fixed buffer
+        // with no delimiter: refuse EINVAL as soon as that is decided.
+        // `locked_source_flags` propagates this with `?` before any
+        // remount, so no remount is attempted on guessed flags.
+        let mut row = Vec::new();
+        row.extend_from_slice(b"36 25 0:32 / /etc/group rw,");
+        row.extend(vec![b'x'; 5000]);
+        assert_eq!(scan_mountinfo(36, &[&row]), Err(Errno::EINVAL));
+
+        // A read error after the wanted row is identified but before its
+        // options field completes preserves the refusal, instead of
+        // discarding it for the empty-flags base behaviour.
+        let mut scanner = MountInfoScanner::new(36);
+        assert_eq!(scanner.feed(b"36 25 0:32 / /etc/group rw,nosuid"), Ok(None));
+        assert_eq!(scanner.read_error(), Err(Errno::EINVAL));
+
+        // A read error before any wanted row is identified keeps the base
+        // behaviour (no flags), as before.
+        let mut scanner = MountInfoScanner::new(36);
+        assert_eq!(scanner.feed(b"25 1 0:50 / / rw,"), Ok(None));
+        assert_eq!(scanner.read_error(), Ok(None));
+    }
+
+    #[test]
+    fn mountinfo_scanner_skips_overlong_unwanted_rows() {
+        // Planted negative: an over-long overlay root row is not wanted
+        // for an unrelated target ID, and does not fail the scan closed;
+        // the wanted row after it is still found.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"25 1 0:50 / / rw,relatime - overlay overlay rw,lowerdir=/");
+        data.extend(vec![b'x'; 5000]);
+        data.push(b'\n');
+        data.extend_from_slice(b"36 25 0:32 / /etc/group rw,nosuid,nodev - tmpfs tmpfs rw\n");
+        assert_eq!(
+            scan_mountinfo(36, &[&data]),
+            Ok(Some(MountFlags::MS_NOSUID | MountFlags::MS_NODEV))
+        );
+        assert_eq!(scan_mountinfo(99, &[&data]), Ok(None));
+    }
+
+    /// A scripted reader for the production mountinfo read loop: each
+    /// event is either a chunk to serve (in buffer-sized pieces, as a
+    /// seq_file read may) or an error to return at that point.
+    struct ScriptedReader {
+        events: std::collections::VecDeque<Result<Vec<u8>, Errno>>,
+        current: Vec<u8>,
+        offset: usize,
+        calls: usize,
+    }
+
+    impl ScriptedReader {
+        fn new(events: Vec<Result<Vec<u8>, Errno>>) -> Self {
+            Self {
+                events: events.into(),
+                current: Vec::new(),
+                offset: 0,
+                calls: 0,
+            }
+        }
+
+        fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
+            self.calls += 1;
+            loop {
+                if self.offset < self.current.len() {
+                    let count = buffer.len().min(self.current.len() - self.offset);
+                    buffer[..count]
+                        .copy_from_slice(&self.current[self.offset..self.offset + count]);
+                    self.offset += count;
+                    if self.offset == self.current.len() {
+                        self.current = Vec::new();
+                        self.offset = 0;
+                    }
+                    return Ok(count);
+                }
+                match self.events.pop_front() {
+                    Some(Ok(bytes)) if bytes.is_empty() => return Ok(0),
+                    Some(Ok(bytes)) => {
+                        self.current = bytes;
+                        self.offset = 0;
+                    }
+                    Some(Err(errno)) => return Err(errno),
+                    None => return Ok(0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mountinfo_reader_retries_eintr_and_decides_before_suffix_error() {
+        // Short chunks split the wanted line, an EINTR is retried, and
+        // the loop returns at the options delimiter: the trailing EIO
+        // event is never consumed.
+        let mut reader = ScriptedReader::new(vec![
+            Err(Errno::EINTR),
+            Ok(b"36 25 0:32 / /etc/group rw,".to_vec()),
+            Ok(b"nosuid,nodev ".to_vec()),
+            Err(Errno::EIO),
+        ]);
+        assert_eq!(
+            locked_flags_from_mountinfo_reader(|buffer| reader.read(buffer), 36),
+            Ok(Some(MountFlags::MS_NOSUID | MountFlags::MS_NODEV))
+        );
+        assert_eq!(reader.calls, 3);
+        assert_eq!(reader.events.len(), 1);
+    }
+
+    #[test]
+    fn mountinfo_reader_read_error_after_wanted_row_refuses() {
+        // Data identifies the wanted row, then the read fails before its
+        // options field completes: EINVAL, not empty flags.
+        let mut reader = ScriptedReader::new(vec![
+            Ok(b"36 25 0:32 / /etc/group rw,nosuid".to_vec()),
+            Err(Errno::EIO),
+        ]);
+        assert_eq!(
+            locked_flags_from_mountinfo_reader(|buffer| reader.read(buffer), 36),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn mountinfo_reader_refusal_attempts_no_remount() {
+        // Drive the production loop and locked-flag combination into the
+        // remount seam with a fake remount counter: the EIO-after-wanted
+        // refusal must return before any remount call.
+        let mut reader = ScriptedReader::new(vec![
+            Ok(b"36 25 0:32 / /etc/group rw,nosuid".to_vec()),
+            Err(Errno::EIO),
+        ]);
+        let remounts = std::cell::Cell::new(0_usize);
+        let result = remount_readonly_bind_with_locked_flags(
+            MountFlags::MS_BIND | MountFlags::MS_RDONLY,
+            || {
+                locked_source_flags_from(None, || {
+                    locked_flags_from_mountinfo_reader(|buffer| reader.read(buffer), 36)
+                })
+            },
+            |_flags| {
+                remounts.set(remounts.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(Errno::EINVAL));
+        assert_eq!(remounts.get(), 0);
     }
 
     #[test]

@@ -915,10 +915,99 @@ fn descriptor_zero_byte_reads_follow_access_before_blocking_admission() {
     }
 }
 
-/// fcntl lets an O_PATH descriptor run only its descriptor-flag, status-flag
-/// and duplication commands: a lock command fails with EBADF before its flock
-/// structure is copied, so even an unreadable structure gives EBADF; a
-/// descriptor open for I/O copies the structure first (EFAULT).
+/// Linux looks up the descriptor before rejecting an unknown command, and
+/// uses only the low 32 bits of the command register.
+#[test]
+fn descriptor_fcntl_unknown_commands_follow_linux_lookup() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let path = descriptor_regular_file(&root, "regular");
+    for (flags, error) in [(libc::O_RDONLY, libc::EINVAL), (libc::O_PATH, libc::EBADF)] {
+        let fd = open_with_flags(&mut memory, &mut state, &path, flags);
+        assert!(fd >= 0, "{fd}");
+        let native = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(root.0.join(&path))
+            .unwrap();
+        for command in [99_999, 1 << 32 | 99_999, 1023, u64::MAX] {
+            // SAFETY: unknown commands take no pointer argument.
+            let result = descriptor_native_outcome(unsafe {
+                libc::syscall(libc::SYS_fcntl, native.as_raw_fd(), command, 0)
+            });
+            assert_eq!(result, negative_errno(error), "native {flags:#x} {command}");
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_fcntl,
+                    [fd as u64, command, 0, 0, 0, 0],
+                ),
+                result,
+                "{flags:#x} {command}"
+            );
+        }
+        assert_eq!(close(&mut state, fd as u64), 0);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fcntl,
+                [fd as u64, 99_999, 0, 0, 0, 0],
+            ),
+            negative_errno(libc::EBADF)
+        );
+    }
+}
+
+/// Keep unsupported operations distinct from invalid command numbers.
+/// F_DUPFD_QUERY and F_CREATED_QUERY also pass the O_PATH command filter.
+#[test]
+fn descriptor_fcntl_known_commands_keep_their_own_results() {
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let path = descriptor_regular_file(&root, "regular");
+    for (flags, error) in [(libc::O_RDONLY, libc::ENOSYS), (libc::O_PATH, libc::EBADF)] {
+        let fd = open_with_flags(&mut memory, &mut state, &path, flags);
+        assert!(fd >= 0, "{fd}");
+        for (command, expected) in [
+            (1 << 32 | libc::F_GETFD as u64, 0),
+            (1027, negative_errno(libc::ENOSYS)),
+            (1028, negative_errno(libc::ENOSYS)),
+            (libc::F_GETLEASE as u64, negative_errno(error)),
+            (libc::F_GET_SEALS as u64, negative_errno(error)),
+            (17, negative_errno(error)), // F_GETOWNER_UIDS
+            (libc::F_SETLEASE as u64, negative_errno(error)),
+            (libc::F_NOTIFY as u64, negative_errno(error)),
+            (libc::F_ADD_SEALS as u64, negative_errno(error)),
+            (1035, negative_errno(error)), // F_GET_RW_HINT
+            (1036, negative_errno(error)), // F_SET_RW_HINT
+            (1039, negative_errno(error)), // F_GETDELEG
+            (1040, negative_errno(error)), // F_SETDELEG
+        ] {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_fcntl,
+                    [fd as u64, command, 0, 0, 0, 0],
+                ),
+                expected,
+                "{flags:#x} {command}"
+            );
+        }
+        assert_eq!(close(&mut state, fd as u64), 0);
+    }
+}
+
+/// On an O_PATH descriptor a lock command fails with EBADF before copying
+/// the flock structure. A descriptor open for I/O copies the structure
+/// first and returns EFAULT for an unreadable address.
 #[test]
 fn descriptor_o_path_lock_commands_refuse_before_copying_the_lock() {
     let root = TestDir::new();

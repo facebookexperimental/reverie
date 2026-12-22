@@ -399,6 +399,42 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
     /// thread.
     fn memory(&self) -> Self::Memory;
 
+    /// Store the longest prefix of `bytes` at guest `address` with the
+    /// forced access of the guest's own `/proc/<task>/mem` write: through
+    /// page protections, breaking copy-on-write, stopping at the first
+    /// byte that forced access cannot reach. An unbacked mapping, or a
+    /// mapping even the forced access cannot write (for example a shared
+    /// mapping without write permission), stops the store there, and so
+    /// does a backend-owned page that is not guest memory, even where a
+    /// host mapping backs it.
+    /// Returns the stored length; `Err` only when no byte could be
+    /// stored, the backend itself failed, or the backend has no such
+    /// store (`ENOSYS`, the default).
+    ///
+    /// An empty `bytes` stores nothing: a backend that provides this
+    /// store returns `Ok(0)` without accessing guest memory, at any
+    /// address. The default is not such a backend and returns `ENOSYS`
+    /// even for empty input, so that answer remains its capability
+    /// refusal. A non-`ENOSYS` `Err` is backend-diagnostic, not a
+    /// guest-visible errno: the Tool normalizes it itself (Linux's
+    /// `mem_rw` answers `EIO` when its first forced access copies no
+    /// byte). The store always forces; host `/proc/<task>/mem` force
+    /// policy is deliberately not probed.
+    ///
+    /// This is a system-call service, not a memory-access operation: a
+    /// Tool calls it only for one descriptor it has already bound to the
+    /// caller's own address space, and owns every access decision and
+    /// guest-visible errno around it. Ordinary [`Self::memory`] writes,
+    /// including a backend's private-page Tool-write guard where it has
+    /// one, are unchanged and cannot reach this store.
+    fn write_proc_mem_prefix(
+        &mut self,
+        _address: u64,
+        _bytes: &[u8],
+    ) -> Result<usize, crate::Errno> {
+        Err(crate::Errno::ENOSYS)
+    }
+
     /// Execute one synchronous syscall on behalf of the Tool, on the calling
     /// operating-system thread. This is a host operation, not guest injection:
     /// the syscall number, six arguments, result and errno pass through unchanged.
@@ -444,6 +480,49 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
     /// cannot write guest registers.
     async fn set_regs(&mut self, regs: libc::user_regs_struct) -> Result<(), Error> {
         let _ = regs;
+        Err(Errno::ENOSYS.into())
+    }
+
+    /// Reads a raw register set of the guest thread into `buf`.
+    ///
+    /// `nt` is the kernel regset type (`NT_PRSTATUS`, `NT_PRFPREG`,
+    /// `NT_X86_XSTATE`, `NT_ARM_SVE`, ...); the mechanism is generic
+    /// and carries no tool policy. Returns the kernel's post-call
+    /// length, the smaller of the request and the regset maximum:
+    /// `ptrace_regset` writes it back, and rejects a length that is
+    /// not a multiple of the regset element size, or an unknown
+    /// type, with `EINVAL`. A variable-size regset can carry its
+    /// payload size in its own header, and bytes past it are
+    /// untouched. A guest that died under the request returns
+    /// `ESRCH`. Portable general-register access uses
+    /// [`Guest::regs`] and [`Guest::set_regs`].
+    ///
+    /// Preconditions: the guest is in a stopped state and Reverie is
+    /// currently running a handler on that guest thread's behalf,
+    /// as for [`Guest::regs`].
+    ///
+    /// The default implementation returns [`Errno::ENOSYS`] for
+    /// backends that cannot read guest register sets. That means
+    /// the backend lacks the mechanism; it is not a ptrace answer,
+    /// and a tool must not forward it unchanged to a guest tracer.
+    async fn get_regset(&mut self, nt: u32, buf: &mut [u8]) -> Result<usize, Error> {
+        let _ = (nt, buf);
+        Err(Errno::ENOSYS.into())
+    }
+
+    /// Writes a raw register set of the guest thread from `buf`.
+    /// The write counterpart to [`Guest::get_regset`], with the same
+    /// length and error semantics. A regset's own setter may reject
+    /// a partial write with its own errno. An injected frame returns
+    /// ENOTSUPP for a change it cannot represent; that is
+    /// kernel-internal, so a tool must translate it before answering
+    /// a guest tracer. A backend whose tool forbade FP writes returns
+    /// EPERM for FP-state regsets.
+    ///
+    /// The default implementation returns [`Errno::ENOSYS`] for
+    /// backends that cannot write guest register sets.
+    async fn set_regset(&mut self, nt: u32, buf: &[u8]) -> Result<usize, Error> {
+        let _ = (nt, buf);
         Err(Errno::ENOSYS.into())
     }
 
@@ -1426,6 +1505,23 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         crate::user_address::host_user_address_limit()
     }
 
+    /// This run's [`DescriptorProvider`](crate::DescriptorProvider):
+    /// the backend-owned handle through which the descriptor facts
+    /// and duplication of this run's tables are answered, retained
+    /// by the tool for the run at its first pre-execution boundary.
+    /// A backend that runs the guest's syscalls itself returns the
+    /// provider over the descriptor tables it keeps; the returned
+    /// handle is the run's identity for those facts, told apart from
+    /// every other run's even where task numbers coincide.
+    ///
+    /// The default states nothing (`None`): a backend whose guest
+    /// threads are host tasks needs no handle for a tool to read the
+    /// kernel's state for them itself, and an unimplemented provider
+    /// must not be mistaken for an empty answer from a real one.
+    fn descriptor_provider(&self) -> Option<std::sync::Arc<dyn crate::DescriptorProvider>> {
+        None
+    }
+
     /// Returns the state of this thread's open descriptor `fd` that no
     /// syscall reads without changing it: an eventfd's counter, a Unix domain
     /// socket's queued `SCM_RIGHTS` descriptors, and the locks held through
@@ -1752,6 +1848,10 @@ where
         self.inner.memory()
     }
 
+    fn write_proc_mem_prefix(&mut self, address: u64, bytes: &[u8]) -> Result<usize, crate::Errno> {
+        self.inner.write_proc_mem_prefix(address, bytes)
+    }
+
     unsafe fn tool_syscall(&self, number: Sysno, args: [usize; 6]) -> Result<usize, Errno> {
         // SAFETY: forwarding preserves the caller's syscall and safety obligations.
         unsafe { self.inner.tool_syscall(number, args) }
@@ -1771,6 +1871,14 @@ where
 
     async fn set_regs(&mut self, regs: libc::user_regs_struct) -> Result<(), Error> {
         self.inner.set_regs(regs).await
+    }
+
+    async fn get_regset(&mut self, nt: u32, buf: &mut [u8]) -> Result<usize, Error> {
+        self.inner.get_regset(nt, buf).await
+    }
+
+    async fn set_regset(&mut self, nt: u32, buf: &[u8]) -> Result<usize, Error> {
+        self.inner.set_regset(nt, buf).await
     }
 
     async fn stack(&mut self) -> Self::Stack {
@@ -2088,6 +2196,10 @@ where
         self.inner.link_path(tid, link)
     }
 
+    fn descriptor_provider(&self) -> Option<std::sync::Arc<dyn crate::DescriptorProvider>> {
+        self.inner.descriptor_provider()
+    }
+
     fn memory_map(&self, tid: Pid) -> Result<crate::MemoryMap, crate::FactError> {
         self.inner.memory_map(tid)
     }
@@ -2231,6 +2343,10 @@ where
         self.inner.memory()
     }
 
+    fn write_proc_mem_prefix(&mut self, address: u64, bytes: &[u8]) -> Result<usize, crate::Errno> {
+        self.inner.write_proc_mem_prefix(address, bytes)
+    }
+
     unsafe fn tool_syscall(&self, number: Sysno, args: [usize; 6]) -> Result<usize, Errno> {
         // SAFETY: forwarding preserves the caller's syscall and safety obligations.
         unsafe { self.inner.tool_syscall(number, args) }
@@ -2250,6 +2366,14 @@ where
 
     async fn set_regs(&mut self, regs: libc::user_regs_struct) -> Result<(), Error> {
         self.inner.set_regs(regs).await
+    }
+
+    async fn get_regset(&mut self, nt: u32, buf: &mut [u8]) -> Result<usize, Error> {
+        self.inner.get_regset(nt, buf).await
+    }
+
+    async fn set_regset(&mut self, nt: u32, buf: &[u8]) -> Result<usize, Error> {
+        self.inner.set_regset(nt, buf).await
     }
 
     async fn stack(&mut self) -> Self::Stack {
@@ -2610,6 +2734,10 @@ where
         link: crate::PathLink,
     ) -> Result<crate::LinkPath, crate::FactError> {
         self.inner.link_path(tid, link)
+    }
+
+    fn descriptor_provider(&self) -> Option<std::sync::Arc<dyn crate::DescriptorProvider>> {
+        self.inner.descriptor_provider()
     }
 
     fn memory_map(&self, tid: Pid) -> Result<crate::MemoryMap, crate::FactError> {

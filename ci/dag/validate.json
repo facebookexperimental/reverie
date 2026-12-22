@@ -510,11 +510,11 @@
       "group": "test",
       "job": "liteinst_harness_free",
       "desc": "Tests: LiteInst harness-free oracles",
-      "description": "Runs LiteInst's two `harness = false` oracles by name (precontext_native, exec_backing_cleanup). They are `test = false`, because they refuse libtest and nextest arguments, so no counted node lists them; each fails by its exit status. Measured: 8 s wall, 12 s CPU.",
+      "description": "Runs LiteInst's two `harness = false` oracles by name (precontext_native, exec_backing_cleanup), each on its own Cargo invocation under the counted harness-free producer. They are `test = false`, because they refuse libtest and nextest arguments, so nextest never lists them and their universe is the named oracles themselves; each fails by its exit status. Measured: 8 s wall, 12 s CPU.",
       "labels": [
         "full"
       ],
-      "cmd": "source scripts/stable-features.sh && cargo test --workspace --features \"$STABLE_FEATURES\" --test precontext_native --test exec_backing_cleanup",
+      "cmd": "source scripts/stable-features.sh && ./scripts/libtest-counts.rs run-harness-free target/validate/counts-test-liteinst_harness_free.json -- cargo test --workspace --features \"$STABLE_FEATURES\" --test precontext_native --test exec_backing_cleanup",
       "deps": [
         "build.test_binaries"
       ],

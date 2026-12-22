@@ -54,12 +54,13 @@ use crate::Result;
 use crate::Syscall;
 use crate::SyscallRequest;
 use crate::bootstrap::BOOT_RESERVED_END;
+#[cfg(test)]
 use crate::bootstrap::MAX_GUEST_THREADS;
 use crate::bootstrap::SYSCALL_FRAME_ADDRESS;
 use crate::bootstrap::SYSCALL_TRAMPOLINE_ADDRESS;
 use crate::bootstrap::SegmentBase;
+#[cfg(test)]
 use crate::bootstrap::THREAD_SYSCALL_AREA_START;
-use crate::bootstrap::THREAD_SYSCALL_AREA_STRIDE;
 use crate::bootstrap::THREAD_TOOL_STACK_AREA_START;
 use crate::bootstrap::TOOL_STACK_SIZE;
 use crate::bootstrap::TOOL_STACK_TOP;
@@ -74,9 +75,11 @@ use crate::bootstrap::set_user_segment_base;
 use crate::bootstrap::stage_process_signal_return;
 use crate::bootstrap::stage_process_syscall_return;
 use crate::bootstrap::syscall_hypercall_address;
+#[cfg(test)]
 use crate::bootstrap::thread_tool_stack_top;
 use crate::bootstrap::try_set_syscall_return_park;
 use crate::clock::StepMode;
+use crate::clock::VcpuMemory;
 use crate::elf::ExecInterpreter;
 use crate::elf::LoadedStaticElf;
 use crate::elf::TaskLifecycleTable;
@@ -101,6 +104,7 @@ use crate::executor::ProcessSignalBindingGuard;
 use crate::executor::RunAdmission;
 use crate::executor::SignalDisposition;
 use crate::executor::conventional_exit_code;
+use crate::memory::ThreadTransport;
 use crate::runtime::PendingChildCancellation;
 use crate::runtime::PendingChildKind;
 use crate::runtime::PendingChildStart;
@@ -682,7 +686,6 @@ pub(crate) struct GuestThreadGroup {
     // diagnostics remain in worker_errors for repeated teardown observations.
     completed_worker_panics: Mutex<Vec<WorkerPanicRecord>>,
     failure_state: Mutex<WorkerFailureState>,
-    transport_slots: Mutex<Vec<bool>>,
 }
 
 struct WorkerPanicRecord {
@@ -1192,34 +1195,6 @@ impl GuestThreadGroup {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = WorkerFailureState::default();
         self.cancelled.store(false, Ordering::Release);
         self.cancelled_after_failure.store(false, Ordering::Release);
-    }
-
-    // AUTONOMOUS-BOT-IMPLEMENTED: Reuse syscall transports after guest threads exit.
-    // TODO-HUMAN-REVIEW(PR-176): Review KVM transport slot lifecycle.
-    fn reserve_transport_slot(&self, child_tid: i32) -> Result<usize> {
-        let mut slots = self
-            .transport_slots
-            .lock()
-            .expect("KVM transport-slot lock poisoned");
-        if slots.is_empty() {
-            slots.resize(MAX_GUEST_THREADS as usize, false);
-        }
-        let slot = slots
-            .iter()
-            .position(|in_use| !*in_use)
-            .ok_or(Error::GuestThreadLimitExceeded(child_tid))?;
-        slots[slot] = true;
-        Ok(slot)
-    }
-
-    fn release_transport_slot(&self, slot: usize) {
-        let mut slots = self
-            .transport_slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(in_use) = slots.get_mut(slot) {
-            *in_use = false;
-        }
     }
 }
 
@@ -2145,7 +2120,6 @@ pub struct KvmBackend {
     // Public root/direct runs can resume a panic after returning their Tool
     // ownership. Keep the accompanying diagnostics on this backend.
     completed_tool_panics: Mutex<Vec<CompletedToolPanic>>,
-    thread_slot: Option<usize>,
     is_guest_thread: bool,
     // Who owns this backend's guest threads. The single value drives BOTH the
     // CLONE_THREAD worker dispatch path (`run_process_action_with_tool`) and
@@ -2552,6 +2526,11 @@ impl KvmBackend {
     }
 
     fn new_with_memory(memory: GuestMemory, stdin: Option<File>) -> Result<Self> {
+        Self::new_with_owner(VcpuMemory::Plain(memory), stdin)
+    }
+
+    fn new_with_owner(owner: VcpuMemory, stdin: Option<File>) -> Result<Self> {
+        let memory = owner.memory().clone();
         install_worker_interrupt_handler()?;
         const INITIALIZATION_ATTEMPTS: usize = 3;
         let mut attempts = 0;
@@ -2573,7 +2552,7 @@ impl KvmBackend {
             }
         };
         Ok(Self {
-            vcpu: crate::clock::CountedVcpu::new(vcpu, memory.clone(), sync_regs)?,
+            vcpu: crate::clock::CountedVcpu::new(vcpu, owner, sync_regs)?,
             vm,
             memory,
             _kvm: kvm,
@@ -2587,7 +2566,6 @@ impl KvmBackend {
             entry_driver: None,
             tool_panics: Arc::default(),
             completed_tool_panics: Mutex::new(Vec::new()),
-            thread_slot: None,
             is_guest_thread: false,
             // Effective ownership before any tool run resolves it. The direct
             // (non-tool) personality never dispatches threads through a Tool loop,
@@ -2824,8 +2802,9 @@ impl KvmBackend {
     /// the fixed root page; guest threads use the page paired with their
     /// transport slot.
     pub(crate) fn tool_stack_top(&self) -> u64 {
-        self.thread_slot
-            .map_or(TOOL_STACK_TOP, thread_tool_stack_top)
+        self.vcpu
+            .transport()
+            .map_or(TOOL_STACK_TOP, ThreadTransport::tool_stack_top)
     }
 
     /// Ends a public run that returned; see `RunAdmission::finish`.
@@ -2840,9 +2819,7 @@ impl KvmBackend {
     /// the host worker object is destroyed. `Drop` remains the error-path
     /// fallback.
     pub(crate) fn release_thread_slot(&mut self) {
-        if let Some(slot) = self.thread_slot.take() {
-            self.thread_group.release_transport_slot(slot);
-        }
+        self.vcpu.release_thread_slot();
     }
 
     /// Returns the VM's guest memory. A dropped run's guest threads may still
@@ -3294,6 +3271,7 @@ impl KvmBackend {
     }
 
     // TODO-HUMAN-REVIEW(PR-172): Review independent vCPU creation from clone3 state.
+    #[cfg(test)]
     fn from_thread_state(
         memory: GuestMemory,
         registers: kvm_regs,
@@ -3302,16 +3280,26 @@ impl KvmBackend {
         child_tid: i32,
         thread_group: Arc<GuestThreadGroup>,
     ) -> Result<Self> {
+        let transport = memory.reserve_transport_slot(child_tid)?;
+        drop(memory);
+        Self::from_reserved_thread(transport, registers, xsave, stdin, thread_group)
+    }
+
+    fn from_reserved_thread(
+        transport: ThreadTransport,
+        registers: kvm_regs,
+        xsave: kvm_xsave,
+        stdin: Option<File>,
+        thread_group: Arc<GuestThreadGroup>,
+    ) -> Result<Self> {
         #[cfg(test)]
         tests::entry_action_tests::observe("thread_backend");
-        let mut child = Self::new_with_memory(memory, stdin)?;
+        let syscall_trampoline_address = transport.trampoline();
+        let syscall_frame_address = transport.frame();
+        let mut child = Self::new_with_owner(VcpuMemory::Indexed(transport), stdin)?;
         child.thread_group = thread_group;
         child.is_guest_thread = true;
-        let slot = child.thread_group.reserve_transport_slot(child_tid)?;
-        child.thread_slot = Some(slot);
-        let syscall_trampoline_address =
-            THREAD_SYSCALL_AREA_START + slot as u64 * THREAD_SYSCALL_AREA_STRIDE;
-        let syscall_frame_address = syscall_trampoline_address + PAGE_SIZE;
+
         child.syscall_trampoline_address = syscall_trampoline_address;
         child.syscall_frame_address = syscall_frame_address;
         configure_long_mode_with_syscall_area(
@@ -4224,10 +4212,14 @@ impl KvmBackend {
                     return Ok(ProcessActionOutcome::cancelled());
                 }
                 let child_registers = self.vcpu.get_regs()?;
-
+                // The action already owns its TID. Claim the shared mapping's
+                // transport before either TID store or child construction.
+                let transport = self.memory.reserve_transport_slot(child_tid)?;
                 write_tid_best_effort(&mut self.memory, parent_tid, child_tid);
                 write_tid_best_effort(&mut self.memory, child_tid_address, child_tid);
                 let child_fs = tls.unwrap_or(parent_fs);
+                #[cfg(test)]
+                tests::entry_action_tests::observe("thread_executor");
                 let mut child_executor = executor
                     .thread_child_with_signal_observation_and_clone_flags(
                         child_tid,
@@ -4237,12 +4229,11 @@ impl KvmBackend {
                 child_executor.set_thread_context(child_tid, child_fs, parent_gs);
                 child_executor.set_clear_child_tid(clear_child_tid);
                 let child_stdin = self.clone_reserved_stdin()?;
-                let mut child = Self::from_thread_state(
-                    self.memory.clone(),
+                let mut child = Self::from_reserved_thread(
+                    transport,
                     child_registers,
                     parent_xsave,
                     child_stdin,
-                    child_tid,
                     self.thread_group.clone(),
                 )?;
                 child_executor.bind_terminal_stdin(child.stdin.clone());
@@ -5093,21 +5084,24 @@ impl KvmBackend {
                     return Ok(ProcessActionOutcome::cancelled());
                 }
                 let child_registers = self.vcpu.get_regs()?;
-
+                // The action already owns its TID. Claim the shared mapping's
+                // transport before either TID store or child construction.
+                let transport = self.memory.reserve_transport_slot(child_tid)?;
                 write_tid_best_effort(&mut self.memory, parent_tid, child_tid);
                 write_tid_best_effort(&mut self.memory, child_tid_address, child_tid);
                 let child_fs = tls.unwrap_or(parent_fs);
+                #[cfg(test)]
+                tests::entry_action_tests::observe("thread_executor");
                 let mut child_executor =
                     executor.thread_child_with_clone_flags(child_tid, clone_flags)?;
                 child_executor.set_thread_context(child_tid, child_fs, parent_gs);
                 child_executor.set_clear_child_tid(clear_child_tid);
                 let child_stdin = self.clone_reserved_stdin()?;
-                let mut child = Self::from_thread_state(
-                    self.memory.clone(),
+                let mut child = Self::from_reserved_thread(
+                    transport,
                     child_registers,
                     parent_xsave,
                     child_stdin,
-                    child_tid,
                     self.thread_group.clone(),
                 )?;
                 child_executor.bind_terminal_stdin(child.stdin.clone());
@@ -6479,7 +6473,7 @@ impl KvmBackend {
             clear_tid_diagnostic::stopped("no registered address");
             return;
         };
-        debug_assert!(self.thread_slot.is_none());
+        debug_assert!(self.vcpu.transport().is_none());
         // Whether this thread is the address space's last user. A thread that
         // dies in its group's exit takes the answer recorded when that exit
         // was first published (`publish_group_exit`): Linux runs every dying
@@ -8597,6 +8591,7 @@ mod tests {
         }
 
         struct CancellationWakeProbe {
+            memory: Option<GuestMemory>,
             group: Weak<GuestThreadGroup>,
             expected_status: Option<ExitStatus>,
             expected_failure: bool,
@@ -8623,7 +8618,9 @@ mod tests {
                 assert!(group.reported_worker_panics.try_lock().is_ok());
                 assert!(group.completed_worker_panics.try_lock().is_ok());
                 assert!(group.failure_state.try_lock().is_ok());
-                assert!(group.transport_slots.try_lock().is_ok());
+                if let Some(memory) = &probe.memory {
+                    assert!(memory.test_transport_unlocked());
+                }
                 assert!(group.cancellation_wake.try_lock().is_ok());
                 assert!(group.subscribe_cancellation().now_or_never().is_none());
                 probe.wakes.fetch_add(1, Ordering::Relaxed);
@@ -8634,33 +8631,78 @@ mod tests {
         fn wake_callbacks_observe_published_state_outside_group_locks() {
             for after_failure in [false, true] {
                 for exit_group in [false, true] {
-                    let group = Arc::new(GuestThreadGroup::default());
-                    if after_failure {
-                        group.record_worker_failure(2);
-                    }
-                    let probe = Arc::new(CancellationWakeProbe {
-                        group: Arc::downgrade(&group),
-                        expected_status: exit_group.then_some(ExitStatus::Exited(47)),
-                        expected_failure: after_failure,
-                        wakes: AtomicUsize::new(0),
-                    });
-                    let waker = futures::task::waker(probe.clone());
-                    let mut subscription = group.subscribe_cancellation();
-                    assert!(
-                        subscription
-                            .poll_unpin(&mut Context::from_waker(&waker))
-                            .is_pending()
+                    check_wake(
+                        Arc::new(GuestThreadGroup::default()),
+                        None,
+                        after_failure,
+                        exit_group,
                     );
-                    assert_eq!(probe.wakes.load(Ordering::Relaxed), 0);
-                    if exit_group {
-                        group.request_exit_group(ExitStatus::Exited(47));
-                    } else {
-                        group.cancel_workers();
-                    }
-                    assert!(probe.wakes.load(Ordering::Relaxed) > 0);
-                    assert_eq!(subscription.now_or_never(), Some(Ok(())));
                 }
             }
+        }
+
+        #[test]
+        fn wake_callbacks_can_lock_the_live_worker_mapping() {
+            for after_failure in [false, true] {
+                for exit_group in [false, true] {
+                    let mut root =
+                        KvmBackend::new(16 * 1024 * 1024).expect("transport control requires KVM");
+                    root.install_static_elf(&minimal_test_elf(&[HLT]), "/bin/wake")
+                        .unwrap();
+                    let worker = KvmBackend::from_thread_state(
+                        root.memory.clone(),
+                        root.vcpu.get_regs().unwrap(),
+                        root.vcpu.get_xsave().unwrap(),
+                        None,
+                        2,
+                        root.thread_group.clone(),
+                    )
+                    .unwrap();
+                    assert!(worker.memory.test_transport_slots()[0]);
+                    check_wake(
+                        worker.thread_group.clone(),
+                        Some(worker.memory.clone()),
+                        after_failure,
+                        exit_group,
+                    );
+                    assert!(root.memory.test_transport_slots()[0]);
+                    drop(worker);
+                    assert!(!root.memory.test_transport_slots()[0]);
+                }
+            }
+        }
+
+        fn check_wake(
+            group: Arc<GuestThreadGroup>,
+            memory: Option<GuestMemory>,
+            after_failure: bool,
+            exit_group: bool,
+        ) {
+            if after_failure {
+                group.record_worker_failure(2);
+            }
+            let probe = Arc::new(CancellationWakeProbe {
+                memory,
+                group: Arc::downgrade(&group),
+                expected_status: exit_group.then_some(ExitStatus::Exited(47)),
+                expected_failure: after_failure,
+                wakes: AtomicUsize::new(0),
+            });
+            let waker = futures::task::waker(probe.clone());
+            let mut subscription = group.subscribe_cancellation();
+            assert!(
+                subscription
+                    .poll_unpin(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert_eq!(probe.wakes.load(Ordering::Relaxed), 0);
+            if exit_group {
+                group.request_exit_group(ExitStatus::Exited(47));
+            } else {
+                group.cancel_workers();
+            }
+            assert!(probe.wakes.load(Ordering::Relaxed) > 0);
+            assert_eq!(subscription.now_or_never(), Some(Ok(())));
         }
     }
 
@@ -8844,13 +8886,11 @@ mod tests {
                             .ino(),
                         metadata.ino()
                     );
-                    assert!(backend.thread_slot.is_none());
+                    assert!(backend.vcpu.transport().is_none());
                     assert!(
                         backend
-                            .thread_group
-                            .transport_slots
-                            .lock()
-                            .unwrap()
+                            .memory
+                            .test_transport_slots()
                             .iter()
                             .all(|used| !used)
                     );
@@ -8927,12 +8967,13 @@ mod tests {
                 marker(1, 0, 0, 0);
                 assert!(matches!(&result, Err(Error::Kvm(error)) if error.errno() == libc::EINTR));
                 assert!(
-                    group
-                        .transport_slots
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(|used| !used),
+                    peer.test_transport_slots().iter().all(|used| !used)
+                        && retained_wrapper_memory
+                            .as_ref()
+                            .unwrap()
+                            .test_transport_slots()
+                            .iter()
+                            .all(|used| !used),
                     "failed setup leaked a slot"
                 );
                 assert!(group.workers.lock().unwrap().is_empty());
@@ -9437,7 +9478,7 @@ mod tests {
 
     #[derive(Default)]
     struct SlotReleaseLog {
-        group: Arc<GuestThreadGroup>,
+        memory: Option<GuestMemory>,
         reused: Mutex<Option<usize>>,
     }
 
@@ -9448,11 +9489,13 @@ mod tests {
         type Config = ();
 
         async fn receive_rpc(&self, _from: Pid, (): ()) {
-            let slot = self
-                .group
+            let memory = self.memory.as_ref().unwrap();
+            assert!(memory.test_transport_unlocked());
+            let lease = memory
                 .reserve_transport_slot(10_000)
                 .expect("exiting worker slot was not released before on_exit_thread");
-            self.group.release_transport_slot(slot);
+            let slot = lease.index();
+            drop(lease);
             *self.reused.lock().expect("slot result lock poisoned") = Some(slot);
         }
     }
@@ -11618,7 +11661,6 @@ mod tests {
     #[derive(Default)]
     struct FatalWorkerMemoryLog {
         memory: Mutex<Option<GuestMemory>>,
-        group: Mutex<Option<Arc<GuestThreadGroup>>>,
         address: Mutex<u64>,
         observations: Mutex<Vec<(i32, usize, Vec<u8>)>>,
         start_ready: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -11654,11 +11696,9 @@ mod tests {
                         .unwrap_or(None),
                 );
             }
-            let group = self.group.lock().unwrap().as_ref().unwrap().clone();
-            let slot = group.reserve_transport_slot(3).unwrap();
-            group.release_transport_slot(slot);
             let mut memory = self.memory.lock().unwrap();
             let memory = memory.as_mut().unwrap();
+            let slot = memory.reserve_transport_slot(3).unwrap().index();
             let mut bytes = vec![0; 8192];
             memory.read_raw(0x80_0000, &mut bytes).unwrap();
             self.observations
@@ -11825,7 +11865,6 @@ mod tests {
         }
         let log = Arc::new(FatalWorkerMemoryLog::default());
         *log.memory.lock().unwrap() = Some(parent.memory.clone());
-        *log.group.lock().unwrap() = Some(parent.thread_group.clone());
         *log.address.lock().unwrap() = address;
         let (started_sender, started_receiver) = std::sync::mpsc::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::channel();
@@ -11864,7 +11903,6 @@ mod tests {
         assert_eq!(outcome, ProcessActionOutcome::returned(2));
         let waiter = if mode < 2 {
             let memory = parent.memory.clone();
-            let group = parent.thread_group.clone();
             let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
             let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
             let (result_sender, result_receiver) = std::sync::mpsc::channel();
@@ -11898,8 +11936,7 @@ mod tests {
                 // before the test reaches JoinHandle::join below.
                 let _ = result_sender.send((result, error));
                 let slot = if result == 0 {
-                    let slot = group.reserve_transport_slot(4).unwrap();
-                    group.release_transport_slot(slot);
+                    let slot = memory.reserve_transport_slot(4).unwrap().index();
                     Some(slot)
                 } else {
                     None
@@ -13353,21 +13390,151 @@ mod tests {
     }
 
     #[test]
+    fn retained_memory_does_not_restart_worker_transports() {
+        let (memory, registers) = {
+            let mut root =
+                KvmBackend::new(16 * 1024 * 1024).expect("transport control requires KVM");
+            root.install_static_elf(&minimal_test_elf(&[HLT]), "/bin/retained")
+                .unwrap();
+            (root.memory.clone(), root.vcpu.get_regs().unwrap())
+        };
+        // The original group is gone. Create each new group from just
+        // a memory handle and keep the workers alive across group creation.
+        let worker = |tid| {
+            let group = KvmBackend::new_with_memory(memory.clone(), None).unwrap();
+            KvmBackend::from_thread_state(
+                group.memory.clone(),
+                registers,
+                group.vcpu.get_xsave().unwrap(),
+                None,
+                tid,
+                group.thread_group.clone(),
+            )
+            .unwrap()
+        };
+        let mut first = worker(2);
+        let second = worker(3);
+        assert!(!Arc::ptr_eq(&first.thread_group, &second.thread_group));
+        assert_eq!(first.memory.host_address(), second.memory.host_address());
+        let frame = first.syscall_frame_address;
+        assert_ne!(frame, second.syscall_frame_address);
+        assert_ne!(
+            first.syscall_trampoline_address,
+            second.syscall_trampoline_address
+        );
+        assert_ne!(first.tool_stack_top(), second.tool_stack_top());
+
+        // Host object lifetime must neither delay reuse nor release the
+        // replacement's transport when the retired object finally drops.
+        first.release_thread_slot();
+        let replacement = worker(4);
+        assert_eq!(frame, replacement.syscall_frame_address);
+        drop(first);
+        let later = worker(5);
+        assert_ne!(frame, later.syscall_frame_address);
+        assert_ne!(second.syscall_frame_address, later.syscall_frame_address);
+    }
+
+    // Set up worker vCPUs without entering the guest. The second group
+    // needs only a handle to the same mapping, never a second root frame.
+    #[test]
+    fn worker_transports_belong_to_the_mapping_across_thread_groups() {
+        let mut root = KvmBackend::new(16 * 1024 * 1024).expect("transport control requires KVM");
+        root.install_static_elf(&minimal_test_elf(&[HLT]), "/bin/transport")
+            .unwrap();
+        let peer = KvmBackend::new_with_memory(root.memory.clone(), None).unwrap();
+        assert!(!Arc::ptr_eq(&root.thread_group, &peer.thread_group));
+        assert_eq!(root.memory.host_address(), peer.memory.host_address());
+        let worker = |owner: &KvmBackend, tid| {
+            KvmBackend::from_thread_state(
+                owner.memory.clone(),
+                root.vcpu.get_regs().unwrap(),
+                root.vcpu.get_xsave().unwrap(),
+                None,
+                tid,
+                owner.thread_group.clone(),
+            )
+            .unwrap()
+        };
+        let first = worker(&root, 2);
+        let second = worker(&peer, 4);
+        assert_ne!(first.syscall_frame_address, second.syscall_frame_address);
+        assert_ne!(
+            first.syscall_trampoline_address,
+            second.syscall_trampoline_address
+        );
+        assert_ne!(first.tool_stack_top(), second.tool_stack_top());
+        let private = KvmBackend::new_with_memory(root.memory.snapshot().unwrap(), None).unwrap();
+        let independent = worker(&private, 6);
+        assert_ne!(private.memory.host_address(), root.memory.host_address());
+        assert_eq!(
+            first.syscall_frame_address,
+            independent.syscall_frame_address
+        );
+
+        let released = first.syscall_frame_address;
+        root.thread_group.request_exit_group(ExitStatus::Exited(7));
+        assert_eq!(
+            first.guest_thread_group_exit_status(),
+            Some(ExitStatus::Exited(7))
+        );
+        assert_eq!(second.guest_thread_group_exit_status(), None);
+        assert!(!second.guest_thread_is_cancelled());
+        drop(first);
+        let replacement = worker(&peer, 5);
+        assert_eq!(replacement.syscall_frame_address, released);
+        assert_ne!(
+            replacement.syscall_frame_address,
+            second.syscall_frame_address
+        );
+    }
+
+    #[test]
     fn guest_thread_transport_slots_are_bounded_and_reusable() {
-        let group = GuestThreadGroup::default();
+        let memory = GuestMemory::new(0, BOOT_RESERVED_END as usize).unwrap();
         let mut slots = Vec::new();
         for tid in 2..2 + MAX_GUEST_THREADS as i32 {
-            slots.push(group.reserve_transport_slot(tid).unwrap());
+            slots.push(memory.reserve_transport_slot(tid).unwrap());
         }
-        assert_eq!(slots, (0..MAX_GUEST_THREADS as usize).collect::<Vec<_>>());
+        assert_eq!(
+            slots.iter().map(ThreadTransport::index).collect::<Vec<_>>(),
+            (0..MAX_GUEST_THREADS as usize).collect::<Vec<_>>()
+        );
         assert!(matches!(
-            group.reserve_transport_slot(10_000),
+            memory.reserve_transport_slot(10_000),
             Err(Error::GuestThreadLimitExceeded(10_000))
         ));
+        let released = slots.len() / 2;
+        drop(slots.swap_remove(released));
+        assert_eq!(
+            memory.reserve_transport_slot(10_001).unwrap().index(),
+            released
+        );
+    }
 
-        let released = slots[slots.len() / 2];
-        group.release_transport_slot(released);
-        assert_eq!(group.reserve_transport_slot(10_001).unwrap(), released);
+    #[test]
+    fn a_delayed_release_cannot_free_a_reused_transport_even_for_the_same_tid() {
+        let memory = GuestMemory::new(0, BOOT_RESERVED_END as usize).unwrap();
+        let owners = memory.test_mapping_owners();
+        let first = memory.reserve_transport_slot(3).unwrap();
+        assert_eq!(first.index(), 0);
+        let stale = first.test_stale_release();
+        let replacement = memory.reserve_transport_slot(3).unwrap();
+        assert_eq!(replacement.index(), 0);
+        stale();
+        assert_eq!(memory.reserve_transport_slot(4).unwrap().index(), 1);
+        drop(memory);
+        assert_eq!(owners(), 1);
+        assert_eq!(
+            replacement
+                .memory()
+                .reserve_transport_slot(5)
+                .unwrap()
+                .index(),
+            1
+        );
+        drop(replacement);
+        assert_eq!(owners(), 0);
     }
 
     #[test]
@@ -13381,19 +13548,15 @@ mod tests {
             Err(error) => panic!("failed to probe /dev/kvm: {error}"),
         }
 
-        let group = Arc::new(GuestThreadGroup::default());
-        for tid in 2..MAX_GUEST_THREADS as i32 + 1 {
-            group.reserve_transport_slot(tid).unwrap();
-        }
-        let exiting_slot = group.reserve_transport_slot(10_000).unwrap();
-        assert_eq!(exiting_slot, MAX_GUEST_THREADS as usize - 1);
-
         let mut backend = KvmBackend::new(16 * 1024 * 1024).unwrap();
-        backend.thread_group = group.clone();
-        backend.thread_slot = Some(exiting_slot);
+        let held = (2..MAX_GUEST_THREADS as i32 + 1)
+            .map(|tid| backend.memory.reserve_transport_slot(tid).unwrap())
+            .collect::<Vec<_>>();
+        let exiting_slot = backend.vcpu.test_reserve_thread_slot(10_000);
+        assert_eq!(exiting_slot, MAX_GUEST_THREADS as usize - 1);
         backend.is_guest_thread = true;
         let log = SlotReleaseLog {
-            group,
+            memory: Some(backend.memory.clone()),
             reused: Mutex::new(None),
         };
 
@@ -13407,8 +13570,9 @@ mod tests {
         ))
         .unwrap();
 
-        assert_eq!(backend.thread_slot, None);
+        assert!(backend.vcpu.transport().is_none());
         assert_eq!(*log.reused.lock().unwrap(), Some(exiting_slot));
+        drop(held);
     }
 
     #[test]
@@ -13540,8 +13704,8 @@ mod tests {
         assert!(group.worker_handles.lock().unwrap().is_empty());
         group.cancelled.store(true, Ordering::Release);
         *group.exit_status.lock().unwrap() = Some(ExitStatus::Exited(127));
-        let slots = group.transport_slots.lock().unwrap().clone();
-        let thread_slot = worker.thread_slot;
+        let slots = worker.memory.test_transport_slots();
+        let thread_slot = worker.vcpu.transport().map(ThreadTransport::index);
         worker.set_backend_stats_request(BackendStatsRequest::ENABLED);
         let stats = worker.backend_stats();
         let registers = worker.vcpu.get_regs().unwrap();
@@ -13577,8 +13741,11 @@ mod tests {
         assert!(group.cancelled.load(Ordering::Acquire));
         assert_eq!(group.exit_status(), Some(ExitStatus::Exited(127)));
         assert!(Arc::ptr_eq(&worker.thread_group, &group));
-        assert_eq!(worker.thread_slot, thread_slot);
-        assert_eq!(*group.transport_slots.lock().unwrap(), slots);
+        assert_eq!(
+            worker.vcpu.transport().map(ThreadTransport::index),
+            thread_slot
+        );
+        assert_eq!(worker.memory.test_transport_slots(), slots);
         assert!(group.root.lock().unwrap().is_none());
         assert!(group.workers.lock().unwrap().is_empty());
         assert!(group.worker_handles.lock().unwrap().is_empty());

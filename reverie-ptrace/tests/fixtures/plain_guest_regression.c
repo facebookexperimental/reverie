@@ -5197,6 +5197,97 @@ static void mode_sigtrap_signal_callback(void) {
   }
 }
 
+/* The main thread of mode_signal_callback_interrupted_read, and its one-shot
+ * timer, which interrupted_read_arm arms. */
+static pid_t interrupted_read_tid;
+static timer_t interrupted_read_timer;
+
+/* Waits, for at most 10 s, until /proc shows the main thread blocked in read
+ * (syscall 0), then arms the one-shot timer, so that its single expiry finds
+ * the main thread there. Blocks SIGPROF itself. */
+static void* interrupted_read_arm(void* arg) {
+  (void)arg;
+  sigset_t prof;
+  sigemptyset(&prof);
+  sigaddset(&prof, SIGPROF);
+  if (pthread_sigmask(SIG_BLOCK, &prof, NULL) != 0)
+    die("block SIGPROF in the arming thread");
+  char path[64];
+  snprintf(
+      path,
+      sizeof path,
+      "/proc/self/task/%d/syscall",
+      (int)interrupted_read_tid);
+  for (int i = 0; i < 10000; i++) {
+    char line[32] = {0};
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      die("open the main thread's syscall file");
+    ssize_t n = read(fd, line, sizeof line - 1);
+    close(fd);
+    if (n > 2 && line[0] == '0' && line[1] == ' ') {
+      struct itimerspec once = {{0, 0}, {0, 1000000}};
+      long result = timer_settime(interrupted_read_timer, 0, &once, NULL);
+      if (result != 0)
+        die_ret("timer_settime", result);
+      return NULL;
+    }
+    struct timespec pause_for = {0, 1000000};
+    nanosleep(&pause_for, NULL);
+  }
+  die("the main thread never blocked in read");
+  return NULL;
+}
+
+/* A one-shot POSIX-timer SIGPROF (value 1234), directed at the main thread and
+ * armed only once it is blocked in a read of an empty pipe, interrupts that
+ * read. The test leaves read unsubscribed, so the guest blocks in it without a
+ * seccomp stop and the signal stops it at its own delivery stop, with
+ * -ERESTARTSYS in the return register, where the Tool's callback injects
+ * getpid before it resumes the signal (handle_signal_event). The handler has
+ * no SA_RESTART, so Linux runs it and read fails with EINTR. One expiry only:
+ * no further SIGPROF can re-enter the handler before the guest goes on. */
+static void mode_signal_callback_interrupted_read(void) {
+  warm();
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = callback_handler;
+  sa.sa_flags = SA_SIGINFO;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGPROF, &sa, NULL) != 0)
+    die("install callback handler");
+  int fds[2];
+  if (pipe(fds) != 0)
+    die("pipe");
+  callback_hits = 0;
+  callback_code = 0;
+  callback_value = 0;
+  interrupted_read_tid = (pid_t)syscall(SYS_gettid);
+  struct sigevent sev;
+  memset(&sev, 0, sizeof sev);
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = SIGPROF;
+  sev.sigev_value.sival_ptr = (void*)1234;
+  sev._sigev_un._tid = interrupted_read_tid;
+  if (timer_create(CLOCK_MONOTONIC, &sev, &interrupted_read_timer) != 0)
+    die("timer_create");
+  pthread_t armer;
+  if (pthread_create(&armer, NULL, interrupted_read_arm, NULL) != 0)
+    die("pthread_create");
+  char byte;
+  long result = syscall(SYS_read, fds[0], &byte, 1);
+  int saved = errno;
+  if (pthread_join(armer, NULL) != 0)
+    die("pthread_join");
+  timer_delete(interrupted_read_timer);
+  if (result != -1 || saved != EINTR)
+    die_ret("read", result);
+  say("interrupted read: EINTR, handler ran=%d code=%d value=%ld\n",
+      callback_hits > 0,
+      callback_code,
+      callback_value);
+}
+
 /* A caught SIGTRAP that the guest blocks, through 200 private injections,
  * as Detcore's polling loops run them under a mask that blocks every
  * signal: the handler and the mask bit are the guest's afterwards. */
@@ -6619,6 +6710,457 @@ static void mode_sigtrap_self_queued_ignored(void) {
   sigtrap_self_queued(1, 1);
 }
 
+/* A child cloned with SIGTRAP as its exit signal. Linux notifies the
+ * parent with that signal and the child fields of siginfo (CLD_KILLED,
+ * si_pid the child, si_status SIGKILL), where a trap's si_addr sits. */
+static volatile int ce_n, ce_code, ce_status, ce_sig;
+static volatile pid_t ce_pid;
+static void ce_handler(int sig, siginfo_t* si, void* uc) {
+  (void)uc;
+  ce_n++;
+  ce_sig = sig;
+  ce_code = si->si_code;
+  ce_pid = si->si_pid;
+  ce_status = si->si_status;
+}
+static void ce_install(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = ce_handler;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  if (sigaction(SIGTRAP, &sa, NULL) != 0)
+    die("sigaction SIGTRAP");
+}
+static void mode_sigtrap_child_exit(void) {
+  warm();
+  ce_install();
+  pid_t child = (pid_t)syscall(SYS_clone, (unsigned long)SIGTRAP, NULL, NULL, NULL, NULL);
+  if (child < 0)
+    die("clone SIGTRAP child");
+  if (child == 0) {
+    for (;;)
+      pause();
+  }
+  if (kill(child, SIGKILL) != 0)
+    die("kill SIGTRAP child");
+  int status = 0;
+  pid_t got;
+  do {
+    got = waitpid(child, &status, __WALL);
+  } while (got < 0 && errno == EINTR);
+  say("childexit handled=%d code=%d pid_is_child=%d siginfo_status=%d reaped=%d killed=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status, got == child,
+      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+/* A forged version of the notice above: the thread queues itself a
+ * SIGTRAP with CLD_KILLED naming its own living child, whose exit
+ * signal is SIGCHLD and who is no zombie. Natively the handler runs;
+ * nothing corroborates it as a child death. */
+/* The child-exit notice above, with the order fixed: SIGTRAP blocked,
+ * the child killed and reaped, and only then the notice unblocked. No
+ * zombie remains when the parent takes it. */
+static void mode_sigtrap_child_exit_reaped_first(void) {
+  warm();
+  ce_install();
+  sigset_t trap;
+  sigemptyset(&trap);
+  sigaddset(&trap, SIGTRAP);
+  if (sigprocmask(SIG_BLOCK, &trap, NULL) != 0)
+    die("block SIGTRAP");
+  pid_t child = (pid_t)syscall(SYS_clone, (unsigned long)SIGTRAP, NULL, NULL, NULL, NULL);
+  if (child < 0)
+    die("clone SIGTRAP child");
+  if (child == 0) {
+    for (;;)
+      pause();
+  }
+  if (kill(child, SIGKILL) != 0)
+    die("kill SIGTRAP child");
+  int status = 0;
+  pid_t got;
+  do {
+    got = waitpid(child, &status, __WALL);
+  } while (got < 0 && errno == EINTR);
+  if (sigprocmask(SIG_UNBLOCK, &trap, NULL) != 0)
+    die("unblock SIGTRAP");
+  say("reapedfirst handled=%d code=%d pid_is_child=%d siginfo_status=%d reaped=%d killed=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status, got == child,
+      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+
+static void mode_sigtrap_child_exit_forged(void) {
+  warm();
+  ce_install();
+  pid_t child = fork();
+  if (child < 0)
+    die("fork forged-notice child");
+  if (child == 0) {
+    for (;;)
+      pause();
+  }
+  sigset_t trap;
+  sigemptyset(&trap);
+  sigaddset(&trap, SIGTRAP);
+  if (sigprocmask(SIG_BLOCK, &trap, NULL) != 0)
+    die("block SIGTRAP");
+  siginfo_t si;
+  memset(&si, 0, sizeof si);
+  si.si_signo = SIGTRAP;
+  si.si_code = CLD_KILLED;
+  si.si_pid = child;
+  si.si_status = SIGKILL;
+  if (syscall(SYS_rt_tgsigqueueinfo, getpid(), syscall(SYS_gettid), SIGTRAP, &si) != 0)
+    die("queue forged child notice");
+  long r = SITEM(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)&trap, 0, 8, 0, SHAPE_INJECT);
+  if (kill(child, SIGKILL) != 0)
+    die("kill forged-notice child");
+  int status = 0;
+  pid_t got;
+  do {
+    got = waitpid(child, &status, __WALL);
+  } while (got < 0 && errno == EINTR);
+  say("forged r=%ld handled=%d code=%d pid_is_child=%d reaped=%d\n", r, ce_n,
+      ce_code, ce_pid == child, got == child);
+}
+
+/* Helpers for the child-exit cases below. A death notice goes to the
+ * thread group's queue, so a forged copy that is to coalesce with one,
+ * or to replace one that is gone, is queued there too
+ * (rt_sigqueueinfo, which checks the code only for another process). */
+static void ce_block(int block) {
+  sigset_t trap;
+  sigemptyset(&trap);
+  sigaddset(&trap, SIGTRAP);
+  if (sigprocmask(block ? SIG_BLOCK : SIG_UNBLOCK, &trap, NULL) != 0)
+    die("sigprocmask SIGTRAP");
+}
+static pid_t ce_clone(int action, int value) {
+  pid_t child = (pid_t)syscall(SYS_clone, (unsigned long)SIGTRAP, NULL, NULL, NULL, NULL);
+  if (child < 0)
+    die("clone SIGTRAP child");
+  if (child == 0) {
+    if (action == 1)
+      _exit(value);
+    if (action == 2) {
+      /* Enough core for the kernel to report a dump, and no more. */
+      struct rlimit core = {4096, 4096};
+      setrlimit(RLIMIT_CORE, &core);
+      signal(SIGABRT, SIG_DFL);
+      abort();
+    }
+    for (;;)
+      pause();
+  }
+  return child;
+}
+static int ce_reap(pid_t child) {
+  int status = 0;
+  pid_t got;
+  do {
+    got = waitpid(child, &status, __WALL);
+  } while (got < 0 && errno == EINTR);
+  if (got != child)
+    die("waitpid SIGTRAP child");
+  return status;
+}
+static void ce_zombie(pid_t child) {
+  siginfo_t wi;
+  memset(&wi, 0, sizeof wi);
+  while (waitid(P_PID, child, &wi, WEXITED | WNOWAIT | __WALL) < 0 && errno == EINTR)
+    ;
+}
+static void ce_queue_shared(pid_t child, int code, int status, int uid_delta) {
+  siginfo_t si;
+  memset(&si, 0, sizeof si);
+  si.si_signo = SIGTRAP;
+  si.si_code = code;
+  si.si_pid = child;
+  si.si_uid = getuid() + uid_delta;
+  si.si_status = status;
+  if (syscall(SYS_rt_sigqueueinfo, getpid(), SIGTRAP, &si) != 0)
+    die("queue shared child notice");
+}
+static void ce_require(int ok) {
+  if (!ok)
+    _exit(98);
+}
+
+/* A forged notice queued first, so Linux coalesces the real death
+ * behind it and the zombie is still there when the parent unblocks.
+ * With wrong_uid the code and status are the child's own and only the
+ * account id is wrong; otherwise the code and status are wrong too.
+ * Natively the handler runs once with the forged fields. */
+static void ce_forged_first(int wrong_uid) {
+  warm();
+  ce_install();
+  ce_block(1);
+  pid_t child = ce_clone(0, 0);
+  if (wrong_uid)
+    ce_queue_shared(child, CLD_KILLED, SIGKILL, 1);
+  else
+    ce_queue_shared(child, CLD_EXITED, 7, 0);
+  if (kill(child, SIGKILL) != 0)
+    die("kill SIGTRAP child");
+  ce_zombie(child);
+  ce_block(0);
+  int status = ce_reap(child);
+  say("forgedfirst handled=%d code=%d pid_is_child=%d siginfo_status=%d killed=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status,
+      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+static void mode_sigtrap_child_exit_forged_first(void) { ce_forged_first(0); }
+static void mode_sigtrap_child_exit_forged_first_uid(void) { ce_forged_first(1); }
+
+/* Two children die behind one blocked signal. Linux keeps the first
+ * notice and coalesces the second, so the parent handles the first
+ * child once; an exact copy of the second, queued afterwards, is a
+ * forgery however well its fields match the death. */
+static void mode_sigtrap_child_exit_coalesced(void) {
+  warm();
+  ce_install();
+  ce_block(1);
+  pid_t first = ce_clone(0, 0);
+  pid_t second = ce_clone(0, 0);
+  if (kill(first, SIGKILL) != 0)
+    die("kill first child");
+  ce_reap(first);
+  if (kill(second, SIGKILL) != 0)
+    die("kill second child");
+  ce_reap(second);
+  ce_block(0);
+  ce_require(ce_n == 1 && ce_code == CLD_KILLED && ce_pid == first && ce_status == SIGKILL);
+  ce_block(1);
+  ce_queue_shared(second, CLD_KILLED, SIGKILL, 0);
+  ce_block(0);
+  say("coalesced handled=%d code=%d pid_is_second=%d siginfo_status=%d\n",
+      ce_n, ce_code, ce_pid == second, ce_status);
+}
+
+/* The real notice taken by sigtimedwait, then an exact copy queued.
+ * The death happened, but its signal is gone, so the copy is a
+ * forgery. */
+static void mode_sigtrap_child_exit_discarded(void) {
+  warm();
+  ce_install();
+  ce_block(1);
+  pid_t child = ce_clone(0, 0);
+  if (kill(child, SIGKILL) != 0)
+    die("kill SIGTRAP child");
+  ce_reap(child);
+  sigset_t trap;
+  sigemptyset(&trap);
+  sigaddset(&trap, SIGTRAP);
+  struct timespec none = {0, 0};
+  siginfo_t si;
+  memset(&si, 0, sizeof si);
+  int got = sigtimedwait(&trap, &si, &none);
+  ce_require(got == SIGTRAP && si.si_code == CLD_KILLED && si.si_pid == child &&
+             si.si_status == SIGKILL);
+  ce_queue_shared(child, CLD_KILLED, SIGKILL, 0);
+  ce_block(0);
+  say("discarded handled=%d code=%d pid_is_child=%d siginfo_status=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status);
+}
+
+/* An exited child and a dumped one, each reaped before its notice is
+ * unblocked. The dumped code follows the host, so the report carries
+ * WCOREDUMP beside it and the test compares the traced run with the
+ * native one. */
+static void mode_sigtrap_child_exit_exited_dumped(void) {
+  warm();
+  ce_install();
+  ce_block(1);
+  pid_t child = ce_clone(1, 7);
+  int status = ce_reap(child);
+  ce_block(0);
+  say("exited handled=%d code=%d pid_is_child=%d siginfo_status=%d exited=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status,
+      WIFEXITED(status) && WEXITSTATUS(status) == 7);
+  ce_block(1);
+  child = ce_clone(2, 0);
+  status = ce_reap(child);
+  ce_block(0);
+  say("dumped handled=%d code=%d pid_is_child=%d siginfo_status=%d coredump=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status,
+      WIFSIGNALED(status) ? !!WCOREDUMP(status) : 0);
+}
+
+/* A genuine code 1 trap at a crafted address, end to end. The child
+ * exited 0 and is still a zombie, and the icebp sits so that its
+ * fault address has the child's pid in its low bytes and zero where
+ * si_status sits. This guest cannot isolate provenance, and no guest
+ * can: the notice is taken first here, because a queued notice the
+ * guest can take is delivered before a trap runs, a blocked one
+ * resets the disposition when the trap is forced, and a notice that
+ * is gone has already expired at the trap's stop. The address also
+ * cannot spell a large account id. Provenance on its own, with an
+ * exact unspent death beside it, is the unit test in task.rs; what
+ * this guest shows is that a real trap at such an address is not
+ * delivered as a child notice. Natively the handler runs for both;
+ * traced, only the child notice reaches it. */
+static void mode_sigtrap_child_exit_crafted_trap(void) {
+  warm();
+  ce_install();
+  ce_block(1);
+  pid_t child = ce_clone(1, 0);
+  ce_zombie(child);
+  ce_block(0);
+  ce_require(ce_n == 1 && ce_code == CLD_EXITED && ce_pid == child && ce_status == 0);
+#if defined(__x86_64__)
+  uintptr_t target = ((uintptr_t)1 << 32) | (uintptr_t)(uint32_t)child;
+  uintptr_t page = (target - 1) & ~(uintptr_t)0xfff;
+  unsigned char* map = mmap((void*)page, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (map == MAP_FAILED)
+    die("mmap crafted trap");
+  map[target - 1 - page] = 0xf1; /* icebp */
+  map[target - page] = 0xc3;     /* ret */
+  ((void (*)(void))(target - 1))();
+#endif
+  int status = ce_reap(child);
+  say("crafted handled=%d code=%d pid_is_child=%d siginfo_status=%d exited=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status, WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* A reparented child, reaped before its notice is taken. The root is
+ * a subreaper; an intermediate clones the SIGTRAP child and dies.
+ * Reparenting resets the child's exit signal to SIGCHLD, which the
+ * report reads back from procfs, so the adopter's notice is a
+ * SIGCHLD and no SIGTRAP ever carries this death. With forge, an
+ * exact SIGTRAP copy of the death is queued instead of unblocking
+ * the real notice. */
+static void ce_reparented(int forge) {
+  warm();
+  ce_install();
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = ce_handler;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  if (sigaction(SIGCHLD, &sa, NULL) != 0)
+    die("sigaction SIGCHLD");
+  if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
+    die("subreaper");
+  sigset_t both;
+  sigemptyset(&both);
+  sigaddset(&both, SIGTRAP);
+  sigaddset(&both, SIGCHLD);
+  if (sigprocmask(SIG_BLOCK, &both, NULL) != 0)
+    die("block SIGTRAP and SIGCHLD");
+  int fds[2];
+  if (pipe(fds) != 0)
+    die("pipe");
+  pid_t middle = fork();
+  if (middle < 0)
+    die("fork intermediate");
+  if (middle == 0) {
+    close(fds[0]);
+    pid_t child = ce_clone(0, 0);
+    if (write(fds[1], &child, sizeof child) != (ssize_t)sizeof child)
+      _exit(97);
+    _exit(0);
+  }
+  close(fds[1]);
+  pid_t child = 0;
+  char* out = (char*)&child;
+  size_t done = 0;
+  while (done < sizeof child) {
+    ssize_t n = read(fds[0], out + done, sizeof child - done);
+    if (n <= 0)
+      die("read child pid");
+    done += (size_t)n;
+  }
+  close(fds[0]);
+  ce_reap(middle);
+  /* The intermediate's own SIGCHLD would coalesce the child's. */
+  sigset_t chld;
+  sigemptyset(&chld);
+  sigaddset(&chld, SIGCHLD);
+  struct timespec none = {0, 0};
+  siginfo_t si;
+  memset(&si, 0, sizeof si);
+  ce_require(sigtimedwait(&chld, &si, &none) == SIGCHLD && si.si_pid == middle);
+  char path[64];
+  char buf[4096];
+  snprintf(path, sizeof path, "/proc/%d/stat", (int)child);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0 || read(fd, buf, sizeof buf - 1) <= 0)
+    die("read child stat");
+  close(fd);
+  char* fields = strrchr(buf, ')') + 2;
+  int exit_signal = -1;
+  char* save = NULL;
+  char* token = strtok_r(fields, " ", &save);
+  for (int i = 0; token; i++, token = strtok_r(NULL, " ", &save)) {
+    if (i == 35)
+      exit_signal = atoi(token);
+  }
+  if (kill(child, SIGKILL) != 0)
+    die("kill reparented child");
+  int status = ce_reap(child);
+  if (forge) {
+    ce_queue_shared(child, CLD_KILLED, SIGKILL, 0);
+    ce_block(0);
+  } else if (sigprocmask(SIG_UNBLOCK, &both, NULL) != 0) {
+    die("unblock SIGTRAP and SIGCHLD");
+  }
+  say("reparented handled=%d sig=%d code=%d pid_is_child=%d siginfo_status=%d "
+      "exit_signal=%d killed=%d\n",
+      ce_n, ce_sig, ce_code, ce_pid == child, ce_status, exit_signal,
+      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+}
+static void mode_sigtrap_child_exit_reparented(void) { ce_reparented(0); }
+static void mode_sigtrap_child_exit_reparented_forged(void) { ce_reparented(1); }
+
+/* A genuine notice in a pid namespace of the guest's own. The root
+ * unshares a user namespace (what an unprivileged pid namespace
+ * needs) and a pid namespace, and the child it forks is that
+ * namespace's init; the init clones a SIGTRAP child, kills it, reaps
+ * it and takes the notice, whose si_pid is the child's number in the
+ * guest's namespace. Natively the handler runs once. A tracer
+ * outside the namespace sees another number in procfs, so it cannot
+ * corroborate the notice and must refuse it by that name. */
+static void mode_sigtrap_child_exit_pid_namespace(void) {
+  warm();
+  uid_t real = getuid();
+  if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0)
+    die("unshare pid namespace");
+  char map[64];
+  int len = snprintf(map, sizeof map, "0 %u 1", (unsigned)real);
+  int fd = open("/proc/self/uid_map", O_WRONLY);
+  if (fd < 0 || write(fd, map, (size_t)len) != len)
+    die("write uid_map");
+  close(fd);
+  pid_t init = fork();
+  if (init < 0)
+    die("fork namespace init");
+  if (init != 0) {
+    int status = ce_reap(init);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      _exit(98);
+    return;
+  }
+  ce_install();
+  ce_block(1);
+  /* The child exits on its own and is reaped by any-child wait, so
+   * nothing here depends on which namespace's number a tracer
+   * reports clone's return in; the notice's own pid is the point. */
+  (void)ce_clone(1, 7);
+  int status = 0;
+  pid_t child;
+  do {
+    child = waitpid(-1, &status, __WALL);
+  } while (child < 0 && errno == EINTR);
+  if (child < 0)
+    die("waitpid in pid namespace");
+  ce_block(0);
+  say("pidns handled=%d code=%d pid_is_child=%d siginfo_status=%d own_pid=%d exited=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status, (int)getpid(),
+      WIFEXITED(status) && WEXITSTATUS(status) == 7);
+  _exit(0);
+}
+
+
 int main(int argc, char** argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: %s <mode> <report>\n", argv[0]);
@@ -6640,6 +7182,30 @@ int main(int argc, char** argv) {
     mode_sigtrap_self_queued_unblock();
   else if (!strcmp(m, "sigtrap_self_queued_ignored"))
     mode_sigtrap_self_queued_ignored();
+  else if (!strcmp(m, "sigtrap_child_exit"))
+    mode_sigtrap_child_exit();
+  else if (!strcmp(m, "sigtrap_child_exit_reaped_first"))
+    mode_sigtrap_child_exit_reaped_first();
+  else if (!strcmp(m, "sigtrap_child_exit_forged"))
+    mode_sigtrap_child_exit_forged();
+  else if (!strcmp(m, "sigtrap_child_exit_forged_first"))
+    mode_sigtrap_child_exit_forged_first();
+  else if (!strcmp(m, "sigtrap_child_exit_forged_first_uid"))
+    mode_sigtrap_child_exit_forged_first_uid();
+  else if (!strcmp(m, "sigtrap_child_exit_coalesced"))
+    mode_sigtrap_child_exit_coalesced();
+  else if (!strcmp(m, "sigtrap_child_exit_discarded"))
+    mode_sigtrap_child_exit_discarded();
+  else if (!strcmp(m, "sigtrap_child_exit_exited_dumped"))
+    mode_sigtrap_child_exit_exited_dumped();
+  else if (!strcmp(m, "sigtrap_child_exit_crafted_trap"))
+    mode_sigtrap_child_exit_crafted_trap();
+  else if (!strcmp(m, "sigtrap_child_exit_reparented"))
+    mode_sigtrap_child_exit_reparented();
+  else if (!strcmp(m, "sigtrap_child_exit_reparented_forged"))
+    mode_sigtrap_child_exit_reparented_forged();
+  else if (!strcmp(m, "sigtrap_child_exit_pid_namespace"))
+    mode_sigtrap_child_exit_pid_namespace();
   else if (!strcmp(m, "rt_queue"))
     mode_rt_queue();
   else if (!strcmp(m, "self_raise"))
@@ -6732,6 +7298,8 @@ int main(int argc, char** argv) {
     mode_sigtrap_tight_stack();
   else if (!strcmp(m, "sigtrap_signal_callback"))
     mode_sigtrap_signal_callback();
+  else if (!strcmp(m, "signal_callback_interrupted_read"))
+    mode_signal_callback_interrupted_read();
   else if (!strcmp(m, "sigtrap_interrupted_waits_observed"))
     mode_sigtrap_interrupted_waits_observed();
   else if (!strcmp(m, "sigtrap_caught_unblocked"))

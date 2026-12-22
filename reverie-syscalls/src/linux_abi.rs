@@ -30,32 +30,6 @@ pub type Sysinfo = libc::sysinfo;
 #[cfg(target_env = "musl")]
 pub type Sysinfo = KernelSysinfo;
 
-/// Query statx with the target-libc adapter for the kernel ABI.
-///
-/// GNU retains its existing libc wrapper semantics. Musl uses the syscall
-/// directly, without requiring a libc-version-specific statx symbol.
-///
-/// # Safety
-/// `path` must be NUL-terminated and `out` must designate a writable Statx.
-pub unsafe fn statx(
-    dirfd: libc::c_int,
-    path: *const libc::c_char,
-    flags: libc::c_int,
-    mask: libc::c_uint,
-    out: *mut Statx,
-) -> libc::c_int {
-    // SAFETY: the caller supplies the syscall's pointer validity requirements;
-    // Statx has the kernel layout, checked against generated UAPI in tests.
-    #[cfg(not(target_env = "musl"))]
-    unsafe {
-        libc::statx(dirfd, path, flags, mask, out)
-    }
-    #[cfg(target_env = "musl")]
-    unsafe {
-        libc::syscall(libc::SYS_statx, dirfd, path, flags, mask, out) as libc::c_int
-    }
-}
-
 // The existing Detcore mask/projection logic uses these same kernel values.
 /// Attribute bit marking a filesystem mount root.
 pub use linux_raw_sys::general::STATX_ATTR_MOUNT_ROOT;
@@ -65,6 +39,8 @@ pub use linux_raw_sys::general::STATX_INO;
 pub use linux_raw_sys::general::STATX_MNT_ID;
 /// statx request/result bit for the file type.
 pub use linux_raw_sys::general::STATX_TYPE;
+
+pub use crate::r#unsafe::statx;
 
 // The GNU compatibility alias must remain the same kernel wire layout.
 const _: () = {
@@ -157,6 +133,10 @@ const _: () = {
 };
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "the test views a live SchedParam as its four bytes with from_raw_parts, to check the wire layout byte for byte"
+)]
 mod non_socket_wire_tests {
     use super::*;
 

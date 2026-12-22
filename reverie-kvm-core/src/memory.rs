@@ -22,6 +22,7 @@ use kvm_ioctls::Cap;
 use kvm_ioctls::Kvm;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 
 use crate::Error;
 use crate::Result;
@@ -40,6 +41,7 @@ const PAGE_SIZE: usize = 4096;
 mod mapping_list;
 mod page_maps;
 mod shared_file;
+mod transport;
 mod vfork;
 pub use mapping_list::MappingIdentity;
 #[cfg(any(test, feature = "test-support"))]
@@ -63,6 +65,7 @@ pub use shared_file::PrivateRangePlan;
 pub use shared_file::SharedFileRangePlan;
 #[cfg(any(test, feature = "test-support"))]
 pub use shared_file::after_allocation_release_for_test;
+pub use transport::ThreadTransport;
 pub use vfork::VforkWriteBack;
 #[cfg(any(test, feature = "test-support"))]
 pub use vfork::vfork_window_steps;
@@ -312,6 +315,7 @@ impl BackingSlice {
 
 #[derive(Debug)]
 struct Mapping {
+    transport_slots: Mutex<Vec<transport::Slot>>,
     mapping: NonNull<u8>,
     /// Numeric start of the stable KVM slot. The initial mmap pointer is
     /// exposed once so address-only syscalls can keep naming this range after
@@ -1864,6 +1868,7 @@ impl GuestMemory {
         let size = slice.length;
         Ok(Self {
             mapping: Arc::new(Mapping {
+                transport_slots: Mutex::new(Vec::new()),
                 mapping,
                 base_address,
                 original_pages,
@@ -5122,9 +5127,9 @@ impl MemoryAccess for GuestMemory {
         self.user().write_with_user_access(addr, buf)
     }
 
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[std::io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [std::io::IoSliceMut],
     ) -> std::result::Result<usize, Errno> {
         let mut source_index = 0;
@@ -5134,7 +5139,7 @@ impl MemoryAccess for GuestMemory {
         let mut total = 0;
 
         while source_index < read_from.len() && destination_index < write_to.len() {
-            if source_offset == read_from[source_index].len() {
+            if source_offset == read_from[source_index].length() {
                 source_index += 1;
                 source_offset = 0;
                 continue;
@@ -5151,9 +5156,9 @@ impl MemoryAccess for GuestMemory {
             #[cfg(any(test, feature = "test-support"))]
             self.before_vector_copy(total);
             let copy = self.copy_access().map_err(|_| Errno::EIO)?;
-            let requested = (read_from[source_index].len() - source_offset)
+            let requested = (read_from[source_index].length() - source_offset)
                 .min(write_to[destination_index].len() - destination_offset);
-            let address = read_from[source_index].as_ptr() as u64 + source_offset as u64;
+            let address = read_from[source_index].address() as u64 + source_offset as u64;
             let count = self
                 .user()
                 .user_accessible_prefix_admitted(address, requested, &copy)
@@ -5200,10 +5205,10 @@ impl MemoryAccess for GuestMemory {
         Ok(total)
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[std::io::IoSlice],
-        write_to: &mut [std::io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> std::result::Result<usize, Errno> {
         let mut source_index = 0;
         let mut source_offset = 0;
@@ -5217,7 +5222,7 @@ impl MemoryAccess for GuestMemory {
                 source_offset = 0;
                 continue;
             }
-            if destination_offset == write_to[destination_index].len() {
+            if destination_offset == write_to[destination_index].length() {
                 destination_index += 1;
                 destination_offset = 0;
                 continue;
@@ -5227,9 +5232,8 @@ impl MemoryAccess for GuestMemory {
             self.before_vector_copy(total);
             let copy = self.copy_access().map_err(|_| Errno::EIO)?;
             let count = (read_from[source_index].len() - source_offset)
-                .min(write_to[destination_index].len() - destination_offset);
-            let address =
-                write_to[destination_index].as_mut_ptr() as u64 + destination_offset as u64;
+                .min(write_to[destination_index].length() - destination_offset);
+            let address = write_to[destination_index].address() as u64 + destination_offset as u64;
             let requested = count;
             let count = self
                 .user()
@@ -6280,9 +6284,9 @@ impl MemoryAccess for UserMemory {
         }
     }
 
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[std::io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [std::io::IoSliceMut],
     ) -> std::result::Result<usize, Errno> {
         let mut source_index = 0;
@@ -6292,7 +6296,7 @@ impl MemoryAccess for UserMemory {
         let mut total = 0;
 
         while source_index < read_from.len() && destination_index < write_to.len() {
-            if source_offset == read_from[source_index].len() {
+            if source_offset == read_from[source_index].length() {
                 source_index += 1;
                 source_offset = 0;
                 continue;
@@ -6307,9 +6311,9 @@ impl MemoryAccess for UserMemory {
             #[cfg(any(test, feature = "test-support"))]
             self.memory.before_vector_copy(total);
             let copy = self.memory.copy_access().map_err(|_| Errno::EIO)?;
-            let requested = (read_from[source_index].len() - source_offset)
+            let requested = (read_from[source_index].length() - source_offset)
                 .min(write_to[destination_index].len() - destination_offset);
-            let address = read_from[source_index].as_ptr() as u64 + source_offset as u64;
+            let address = read_from[source_index].address() as u64 + source_offset as u64;
             let count = self
                 .user_accessible_prefix_admitted(address, requested, &copy)
                 .unwrap_or_default();
@@ -6353,10 +6357,10 @@ impl MemoryAccess for UserMemory {
         Ok(total)
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[std::io::IoSlice],
-        write_to: &mut [std::io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> std::result::Result<usize, Errno> {
         let mut source_index = 0;
         let mut source_offset = 0;
@@ -6370,7 +6374,7 @@ impl MemoryAccess for UserMemory {
                 source_offset = 0;
                 continue;
             }
-            if destination_offset == write_to[destination_index].len() {
+            if destination_offset == write_to[destination_index].length() {
                 destination_index += 1;
                 destination_offset = 0;
                 continue;
@@ -6380,9 +6384,8 @@ impl MemoryAccess for UserMemory {
             self.memory.before_vector_copy(total);
             let copy = self.memory.copy_access().map_err(|_| Errno::EIO)?;
             let count = (read_from[source_index].len() - source_offset)
-                .min(write_to[destination_index].len() - destination_offset);
-            let address =
-                write_to[destination_index].as_mut_ptr() as u64 + destination_offset as u64;
+                .min(write_to[destination_index].length() - destination_offset);
+            let address = write_to[destination_index].address() as u64 + destination_offset as u64;
             let requested = count;
             let count = self
                 .user_accessible_prefix_admitted(address, requested, &copy)
@@ -6484,8 +6487,6 @@ mod tests {
 
         use futures::FutureExt;
         use reverie::syscalls::Addr;
-        use reverie::syscalls::AddrSlice;
-        use reverie::syscalls::AddrSliceMut;
 
         use super::*;
 
@@ -6603,20 +6604,14 @@ mod tests {
             let mut output = [0xa5; 4];
             let result = if write {
                 let source = [io::IoSlice::new(b"AB"), io::IoSlice::new(b"CD")];
-                // SAFETY: MemoryAccess treats these guest addresses only as
-                // remote operands; this caller never dereferences the slice.
-                let mut destination = unsafe {
-                    AddrSliceMut::from_raw_parts(AddrMut::from_raw(BASE as usize).unwrap(), 4)
-                };
-                adapter.write_vectored(&source, &mut [unsafe { destination.as_ioslice_mut() }])
+                // A numeric guest range: the adapter translates it.
+                let destination = [RemoteIoVec::from_raw(BASE as usize, 4).unwrap()];
+                adapter.write_remote_vectored(&source, &destination)
             } else {
-                // SAFETY: as above, this is an address descriptor for the
-                // actual adapter, not a host dereference of the guest address.
-                let source =
-                    unsafe { AddrSlice::from_raw_parts(Addr::from_raw(BASE as usize).unwrap(), 4) };
+                let source = [RemoteIoVec::from_raw(BASE as usize, 4).unwrap()];
                 let (left, right) = output.split_at_mut(2);
-                adapter.read_vectored(
-                    &[unsafe { source.as_ioslice() }],
+                adapter.read_remote_vectored(
+                    &source,
                     &mut [io::IoSliceMut::new(left), io::IoSliceMut::new(right)],
                 )
             };
@@ -6644,8 +6639,8 @@ mod tests {
                 Err(Errno::EIO)
             );
             // Empty trait transfers do not acquire admission or erase poison.
-            assert_eq!(adapter.read_vectored(&[], &mut []), Ok(0));
-            assert_eq!(adapter.write_vectored(&[], &mut []), Ok(0));
+            assert_eq!(adapter.read_remote_vectored(&[], &mut []), Ok(0));
+            assert_eq!(adapter.write_remote_vectored(&[], &[]), Ok(0));
             assert_eq!(
                 MemoryAccess::read(&adapter, Addr::from_raw(usize::MAX).unwrap(), &mut []),
                 Ok(0)
@@ -6740,8 +6735,8 @@ mod tests {
                 ),
                 Err(Errno::EFAULT)
             );
-            assert_eq!(adapter.read_vectored(&[], &mut []), Ok(0));
-            assert_eq!(adapter.write_vectored(&[], &mut []), Ok(0));
+            assert_eq!(adapter.read_remote_vectored(&[], &mut []), Ok(0));
+            assert_eq!(adapter.write_remote_vectored(&[], &[]), Ok(0));
         }
 
         #[test]

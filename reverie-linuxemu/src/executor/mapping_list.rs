@@ -64,6 +64,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use super::abi::LINUX_F_DUPFD_QUERY;
 use super::host_mount;
 use super::host_mount::MountId;
 use super::mm::FLAG_ACCOUNT_UNKNOWN;
@@ -371,10 +372,8 @@ pub(crate) fn descriptions_comparable() -> bool {
 /// `fcntl(a, F_DUPFD_QUERY, b)`: whether `b` is `a`'s open file description,
 /// or `None` if the kernel, before 6.10, does not know the command.
 fn query_duplicate(a: RawFd, b: RawFd) -> Option<bool> {
-    // F_LINUX_SPECIFIC_BASE + 3 (include/uapi/linux/fcntl.h).
-    const F_DUPFD_QUERY: libc::c_int = 1024 + 3;
     // SAFETY: F_DUPFD_QUERY reads no memory of this process.
-    let answer = unsafe { libc::fcntl(a, F_DUPFD_QUERY, b) };
+    let answer = unsafe { libc::fcntl(a, LINUX_F_DUPFD_QUERY, b) };
     (answer >= 0).then_some(answer == 1)
 }
 

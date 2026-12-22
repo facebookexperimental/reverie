@@ -96,6 +96,8 @@ pub struct PerfCounter {
     /// The time of the newest sample record taken, if any held one (see
     /// [`PerfCounter::last_sample_time`]).
     last_sample_time: Option<u64>,
+    throttles: u64,
+    unthrottles: u64,
 }
 
 /// A ring buffer mapping that receives the sample records of a counter.
@@ -376,6 +378,8 @@ impl Builder {
             programmings: std::sync::atomic::AtomicU64::new(0),
             sample_time: self.sample_time,
             last_sample_time: None,
+            throttles: 0,
+            unthrottles: 0,
         })
     }
 }
@@ -1007,6 +1011,45 @@ impl PerfCounter {
         Ok(())
     }
 
+    /// The kernel's `time_enabled` and `time_running` for this counter, in
+    /// nanoseconds, from its mapped metadata page. Their difference says
+    /// whether the counter was multiplexed off the PMU or simply didn't
+    /// count, which a stalled value alone can't show. `None` when no page
+    /// is mapped. The pair is read under the page's sequence lock, with a
+    /// bounded retry, so a torn pair isn't reported.
+    #[doc(hidden)]
+    pub fn scheduling_times(&self) -> Option<(u64, u64)> {
+        use core::ptr::addr_of;
+        use core::ptr::addr_of_mut;
+        use core::ptr::read_volatile;
+
+        let page = self
+            .records
+            .as_ref()
+            .map(|records| records.page)
+            .or(self.mmap)?;
+        let page = page.as_ptr();
+        for _ in 0..16 {
+            let seq = unsafe { read_once(addr_of_mut!((*page).lock)) };
+            if seq & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            smp_rmb();
+            let times = unsafe {
+                (
+                    read_volatile(addr_of!((*page).time_enabled)),
+                    read_volatile(addr_of!((*page).time_running)),
+                )
+            };
+            smp_rmb();
+            if seq == unsafe { read_once(addr_of_mut!((*page).lock)) } {
+                return Some(times);
+            }
+        }
+        None
+    }
+
     /// Count the sample records written since the last call and release
     /// their space. Other record types, such as throttling and loss records,
     /// are not counted. Returns `None` if no records are mapped. Records the
@@ -1065,6 +1108,8 @@ impl PerfCounter {
         if scan.newest_time.is_some() {
             self.last_sample_time = scan.newest_time;
         }
+        self.throttles = self.throttles.saturating_add(scan.throttles);
+        self.unthrottles = self.unthrottles.saturating_add(scan.unthrottles);
         Some(scan.samples)
     }
 
@@ -1085,6 +1130,16 @@ impl PerfCounter {
     #[doc(hidden)]
     pub fn last_sample_time(&self) -> Option<u64> {
         self.last_sample_time
+    }
+
+    /// The `PERF_RECORD_THROTTLE` and `PERF_RECORD_UNTHROTTLE` records
+    /// this counter has taken. The kernel throttles an event whose
+    /// overflows come faster than its sample-rate limit, and a throttled
+    /// counter stops counting until the kernel's tick unthrottles it, so
+    /// these records name a stall that the count alone can't explain.
+    #[doc(hidden)]
+    pub fn throttle_records(&self) -> (u64, u64) {
+        (self.throttles, self.unthrottles)
     }
 
     /// Whether a sample record buffer is mapped, so that
@@ -1111,6 +1166,8 @@ struct SampleScan {
     samples: u64,
     /// The time of the last sample record that holds one.
     newest_time: Option<u64>,
+    throttles: u64,
+    unthrottles: u64,
 }
 
 /// Count the `PERF_RECORD_SAMPLE` records from `tail` to `head` of a ring
@@ -1140,6 +1197,8 @@ fn scan_sample_records(
     let time_size = core::mem::size_of::<u64>() as u64;
     let mut position = tail;
     let mut samples = 0;
+    let mut throttles = 0;
+    let mut unthrottles = 0;
     let mut newest_time = None;
     while head.wrapping_sub(position) >= header_size {
         let header = read_header(position);
@@ -1150,6 +1209,11 @@ fn scan_sample_records(
                 position, head, "Malformed perf sample record; ignoring the rest"
             );
             break;
+        }
+        if header.type_ == perf::PERF_RECORD_THROTTLE {
+            throttles += 1;
+        } else if header.type_ == perf::PERF_RECORD_UNTHROTTLE {
+            unthrottles += 1;
         }
         if header.type_ == perf::PERF_RECORD_SAMPLE {
             samples += 1;
@@ -1164,6 +1228,8 @@ fn scan_sample_records(
     SampleScan {
         samples,
         newest_time,
+        throttles,
+        unthrottles,
     }
 }
 
@@ -1595,6 +1661,8 @@ pub mod terminal_close_tests {
             programmings: std::sync::atomic::AtomicU64::new(0),
             sample_time: false,
             last_sample_time: None,
+            throttles: 0,
+            unthrottles: 0,
         }
     }
 

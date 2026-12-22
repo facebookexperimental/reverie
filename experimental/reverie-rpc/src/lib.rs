@@ -14,6 +14,8 @@
 //! is, for each item in the Request enum, there is a corresponding item in the
 //! Response enum.
 
+#![forbid(unsafe_code)]
+
 mod channel;
 mod codec;
 mod service;

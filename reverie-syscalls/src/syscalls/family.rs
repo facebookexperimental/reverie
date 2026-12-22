@@ -17,6 +17,7 @@ use crate::Addr;
 use crate::AddrMut;
 use crate::MemoryAccess;
 use crate::args::ClockId;
+use crate::args::CloneArgs;
 use crate::args::CloneFlags;
 use crate::args::StatPtr;
 use crate::args::Timespec;
@@ -216,7 +217,7 @@ impl CloneFamily {
                 // sys_clone3 reads everything from a pointer.
                 clone
                     .args()
-                    .and_then(|ptr| memory.read_value(ptr).ok())
+                    .and_then(|ptr| CloneArgs::read_from(memory, ptr).ok())
                     .map_or_else(CloneFlags::empty, |args| args.flags)
             }
         }
@@ -239,7 +240,7 @@ impl CloneFamily {
                 // sys_clone3 reads everything from a pointer.
                 clone
                     .args()
-                    .and_then(|ptr| memory.read_value(ptr).ok())
+                    .and_then(|ptr| CloneArgs::read_from(memory, ptr).ok())
                     .map_or(0, |args| args.child_tid.try_into().unwrap())
             }
         }

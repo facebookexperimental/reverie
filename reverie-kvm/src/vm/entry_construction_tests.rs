@@ -136,7 +136,7 @@ mod entry_construction_tests {
         assert!(after.copy_waiters.is_empty());
         assert_eq!(after.copies, 0);
         assert!(child.is_guest_thread);
-        assert!(child.thread_slot.is_some());
+        assert!(child.vcpu.transport().is_some());
         assert!(Arc::ptr_eq(&child.memory.entry_gate(), &gate));
         assert_eq!(child.memory.host_address(), parent.memory.host_address());
         assert_eq!(owners(), 4);

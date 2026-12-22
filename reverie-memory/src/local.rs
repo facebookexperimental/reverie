@@ -13,6 +13,7 @@ use super::Addr;
 use super::AddrMut;
 use super::Errno;
 use super::MemoryAccess;
+use super::RemoteIoVec;
 
 /// A local address space.
 ///
@@ -90,6 +91,13 @@ struct Iovec {
     len: usize,
 }
 
+// The vectored methods pass a `RemoteIoVec` array where the kernel expects
+// this layout.
+const _: () = {
+    assert!(core::mem::size_of::<RemoteIoVec>() == core::mem::size_of::<Iovec>());
+    assert!(core::mem::align_of::<RemoteIoVec>() == core::mem::align_of::<Iovec>());
+};
+
 fn copy(
     memory: &LocalMemory,
     syscall: syscalls::Sysno,
@@ -143,13 +151,14 @@ impl MemoryAccess for LocalMemory {
         }
     }
 
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        read_from: &[io::IoSlice],
+        read_from: &[RemoteIoVec],
         write_to: &mut [io::IoSliceMut],
     ) -> Result<usize, Errno> {
-        // IoSlice and IoSliceMut are ABI-compatible with iovec on Unix.
-        // Pass only their descriptor arrays; never dereference remote slices.
+        // IoSliceMut is ABI-compatible with iovec on Unix, and RemoteIoVec has
+        // iovec's layout. Pass only the descriptor arrays; the remote ranges
+        // are kernel operands, never dereferenced here.
         vectored_result(copy(
             self,
             syscalls::Sysno::process_vm_readv,
@@ -160,10 +169,10 @@ impl MemoryAccess for LocalMemory {
         ))
     }
 
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         read_from: &[io::IoSlice],
-        write_to: &mut [io::IoSliceMut],
+        write_to: &[RemoteIoVec],
     ) -> Result<usize, Errno> {
         vectored_result(copy(
             self,
@@ -236,6 +245,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+    #[cfg(not(miri))]
     fn read_value() {
         let m = LocalMemory::new();
         let x = [1u32, 2, 3, 4];
@@ -245,6 +256,8 @@ mod tests {
     }
 
     #[test]
+    // Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+    #[cfg(not(miri))]
     fn read() {
         let m = LocalMemory::new();
         let x = [1u8, 2, 3, 4, 5, 6, 7, 8];
@@ -255,6 +268,8 @@ mod tests {
     }
 
     #[test]
+    // Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+    #[cfg(not(miri))]
     fn invalid_read_returns_efault() {
         let m = LocalMemory::new();
         let addr = Addr::from_raw(1).expect("non-null invalid test address");
@@ -263,6 +278,8 @@ mod tests {
     }
 
     #[test]
+    // Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+    #[cfg(not(miri))]
     fn read_exact_with_user_access_rejects_prot_none() {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         assert!(page_size > 0);
@@ -306,6 +323,8 @@ mod tests {
     }
 
     #[test]
+    // Issues real syscalls, which Miri cannot run, so the Miri build leaves it out.
+    #[cfg(not(miri))]
     fn read_cstring() {
         use std::ffi::CStr;
 

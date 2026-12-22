@@ -40,6 +40,13 @@ const FORK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[test]
 fn local_publication_scalar_get_does_not_read_uninitialized_value() {
+    crate::run_isolated(
+        crate::isolated_name!(local_publication_scalar_get_does_not_read_uninitialized_value),
+        local_publication_scalar_get_does_not_read_uninitialized_value_isolated,
+    );
+}
+
+fn local_publication_scalar_get_does_not_read_uninitialized_value_isolated() {
     let publication = RegionPublication::new();
     assert!(publication.get().is_none());
     assert!(!publication.published.load(Ordering::Acquire));
@@ -48,6 +55,15 @@ fn local_publication_scalar_get_does_not_read_uninitialized_value() {
 
 #[test]
 fn local_publication_scalar_set_moves_once_and_preserves_rejected_payload() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            local_publication_scalar_set_moves_once_and_preserves_rejected_payload
+        ),
+        local_publication_scalar_set_moves_once_and_preserves_rejected_payload_isolated,
+    );
+}
+
+fn local_publication_scalar_set_moves_once_and_preserves_rejected_payload_isolated() {
     // This local slot never supplies runtime ownership or touches fixed memory.
     // Full-width error payloads exercise transfer without fabricating a ToolRegion.
     let publication = RegionPublication::new();
@@ -79,6 +95,15 @@ fn local_publication_scalar_set_moves_once_and_preserves_rejected_payload() {
 
 #[test]
 fn duplicate_publication_returns_real_reserve_error_without_replacing_owner() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            duplicate_publication_returns_real_reserve_error_without_replacing_owner
+        ),
+        duplicate_publication_returns_real_reserve_error_without_replacing_owner_isolated,
+    );
+}
+
+fn duplicate_publication_returns_real_reserve_error_without_replacing_owner_isolated() {
     isolated(
         "duplicate_publication_returns_real_reserve_error_without_replacing_owner",
         || {
@@ -547,6 +572,13 @@ fn altstack() -> libc::stack_t {
 /// this does not claim an independently guarded loaded image or adoption.
 #[test]
 fn loader_image_windows_fit_the_reservation_layout() {
+    crate::run_isolated(
+        crate::isolated_name!(loader_image_windows_fit_the_reservation_layout),
+        loader_image_windows_fit_the_reservation_layout_isolated,
+    );
+}
+
+fn loader_image_windows_fit_the_reservation_layout_isolated() {
     use reverie_loader::artifact::LOADER_WINDOW;
     use reverie_loader::artifact::RUNTIME_WINDOW;
     use reverie_loader::artifact::TOOL_REGION;
@@ -575,6 +607,13 @@ fn loader_image_windows_fit_the_reservation_layout() {
 
 #[test]
 fn literal_reservation_control_and_boundary_guards() {
+    crate::run_isolated(
+        crate::isolated_name!(literal_reservation_control_and_boundary_guards),
+        literal_reservation_control_and_boundary_guards_isolated,
+    );
+}
+
+fn literal_reservation_control_and_boundary_guards_isolated() {
     isolated("literal_reservation_control_and_boundary_guards", || {
         assert_eq!(BASE, 0x6000_0000_0000);
         assert_eq!(BYTES, 4_usize * 1024 * 1024 * 1024);
@@ -597,6 +636,13 @@ fn literal_reservation_control_and_boundary_guards() {
 
 #[test]
 fn collision_preserves_sentinel_contents_and_permissions() {
+    crate::run_isolated(
+        crate::isolated_name!(collision_preserves_sentinel_contents_and_permissions),
+        collision_preserves_sentinel_contents_and_permissions_isolated,
+    );
+}
+
+fn collision_preserves_sentinel_contents_and_permissions_isolated() {
     isolated(
         "collision_preserves_sentinel_contents_and_permissions",
         || {
@@ -634,6 +680,13 @@ fn collision_preserves_sentinel_contents_and_permissions() {
 
 #[test]
 fn wrong_returned_mapping_is_released_without_touching_occupant() {
+    crate::run_isolated(
+        crate::isolated_name!(wrong_returned_mapping_is_released_without_touching_occupant),
+        wrong_returned_mapping_is_released_without_touching_occupant_isolated,
+    );
+}
+
+fn wrong_returned_mapping_is_released_without_touching_occupant_isolated() {
     isolated(
         "wrong_returned_mapping_is_released_without_touching_occupant",
         || {
@@ -676,6 +729,13 @@ fn wrong_returned_mapping_is_released_without_touching_occupant() {
 
 #[test]
 fn rounding_invalid_sizes_and_real_bitmap_exhaustion() {
+    crate::run_isolated(
+        crate::isolated_name!(rounding_invalid_sizes_and_real_bitmap_exhaustion),
+        rounding_invalid_sizes_and_real_bitmap_exhaustion_isolated,
+    );
+}
+
+fn rounding_invalid_sizes_and_real_bitmap_exhaustion_isolated() {
     isolated("rounding_invalid_sizes_and_real_bitmap_exhaustion", || {
         let region = ToolRegion::reserve().unwrap();
         let one = region.stack(1).unwrap();
@@ -810,6 +870,13 @@ fn assert_image_envelope_owned(region: &ToolRegion) {
 
 #[test]
 fn image_envelope_excludes_real_boundary_claims_and_stack_reuse() {
+    crate::run_isolated(
+        crate::isolated_name!(image_envelope_excludes_real_boundary_claims_and_stack_reuse),
+        image_envelope_excludes_real_boundary_claims_and_stack_reuse_isolated,
+    );
+}
+
+fn image_envelope_excludes_real_boundary_claims_and_stack_reuse_isolated() {
     isolated(
         "image_envelope_excludes_real_boundary_claims_and_stack_reuse",
         || {
@@ -968,6 +1035,13 @@ fn dirty_image_band_refuses_before_arena_side_effects(page: usize) {
 
 #[test]
 fn dirty_image_band_lower_edge_refuses_before_arena_side_effects() {
+    crate::run_isolated(
+        crate::isolated_name!(dirty_image_band_lower_edge_refuses_before_arena_side_effects),
+        dirty_image_band_lower_edge_refuses_before_arena_side_effects_isolated,
+    );
+}
+
+fn dirty_image_band_lower_edge_refuses_before_arena_side_effects_isolated() {
     isolated(
         "dirty_image_band_lower_edge_refuses_before_arena_side_effects",
         || {
@@ -978,6 +1052,15 @@ fn dirty_image_band_lower_edge_refuses_before_arena_side_effects() {
 
 #[test]
 fn dirty_image_band_full_word_interior_refuses_before_arena_side_effects() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            dirty_image_band_full_word_interior_refuses_before_arena_side_effects
+        ),
+        dirty_image_band_full_word_interior_refuses_before_arena_side_effects_isolated,
+    );
+}
+
+fn dirty_image_band_full_word_interior_refuses_before_arena_side_effects_isolated() {
     isolated(
         "dirty_image_band_full_word_interior_refuses_before_arena_side_effects",
         || {
@@ -988,6 +1071,13 @@ fn dirty_image_band_full_word_interior_refuses_before_arena_side_effects() {
 
 #[test]
 fn dirty_image_band_upper_edge_refuses_before_arena_side_effects() {
+    crate::run_isolated(
+        crate::isolated_name!(dirty_image_band_upper_edge_refuses_before_arena_side_effects),
+        dirty_image_band_upper_edge_refuses_before_arena_side_effects_isolated,
+    );
+}
+
+fn dirty_image_band_upper_edge_refuses_before_arena_side_effects_isolated() {
     isolated(
         "dirty_image_band_upper_edge_refuses_before_arena_side_effects",
         || {
@@ -998,6 +1088,13 @@ fn dirty_image_band_upper_edge_refuses_before_arena_side_effects() {
 
 #[test]
 fn distinct_and_published_live_leases_cannot_be_reused() {
+    crate::run_isolated(
+        crate::isolated_name!(distinct_and_published_live_leases_cannot_be_reused),
+        distinct_and_published_live_leases_cannot_be_reused_isolated,
+    );
+}
+
+fn distinct_and_published_live_leases_cannot_be_reused_isolated() {
     isolated(
         "distinct_and_published_live_leases_cannot_be_reused",
         || {
@@ -1039,6 +1136,13 @@ fn distinct_and_published_live_leases_cannot_be_reused() {
 
 #[test]
 fn smaller_reuse_after_drop_has_zero_contents_and_real_guards() {
+    crate::run_isolated(
+        crate::isolated_name!(smaller_reuse_after_drop_has_zero_contents_and_real_guards),
+        smaller_reuse_after_drop_has_zero_contents_and_real_guards_isolated,
+    );
+}
+
+fn smaller_reuse_after_drop_has_zero_contents_and_real_guards_isolated() {
     isolated(
         "smaller_reuse_after_drop_has_zero_contents_and_real_guards",
         || {
@@ -1065,6 +1169,13 @@ fn smaller_reuse_after_drop_has_zero_contents_and_real_guards() {
 
 #[test]
 fn actual_failed_altstack_publication_reuses_only_reset_zero_pages() {
+    crate::run_isolated(
+        crate::isolated_name!(actual_failed_altstack_publication_reuses_only_reset_zero_pages),
+        actual_failed_altstack_publication_reuses_only_reset_zero_pages_isolated,
+    );
+}
+
+fn actual_failed_altstack_publication_reuses_only_reset_zero_pages_isolated() {
     isolated(
         "actual_failed_altstack_publication_reuses_only_reset_zero_pages",
         || {
@@ -1101,6 +1212,13 @@ fn actual_failed_altstack_publication_reuses_only_reset_zero_pages() {
 
 #[test]
 fn reset_and_discard_kernel_failures_quarantine_complete_extents() {
+    crate::run_isolated(
+        crate::isolated_name!(reset_and_discard_kernel_failures_quarantine_complete_extents),
+        reset_and_discard_kernel_failures_quarantine_complete_extents_isolated,
+    );
+}
+
+fn reset_and_discard_kernel_failures_quarantine_complete_extents_isolated() {
     isolated(
         "reset_and_discard_kernel_failures_quarantine_complete_extents",
         || {
@@ -1164,6 +1282,13 @@ fn reset_and_discard_kernel_failures_quarantine_complete_extents() {
 
 #[test]
 fn contention_refuses_allocation_and_quarantines_unpublished_drop() {
+    crate::run_isolated(
+        crate::isolated_name!(contention_refuses_allocation_and_quarantines_unpublished_drop),
+        contention_refuses_allocation_and_quarantines_unpublished_drop_isolated,
+    );
+}
+
+fn contention_refuses_allocation_and_quarantines_unpublished_drop_isolated() {
     isolated(
         "contention_refuses_allocation_and_quarantines_unpublished_drop",
         || {
@@ -1195,6 +1320,13 @@ fn contention_refuses_allocation_and_quarantines_unpublished_drop() {
 
 #[test]
 fn plain_fork_preserves_private_cow_contents_and_allocator_ownership() {
+    crate::run_isolated(
+        crate::isolated_name!(plain_fork_preserves_private_cow_contents_and_allocator_ownership),
+        plain_fork_preserves_private_cow_contents_and_allocator_ownership_isolated,
+    );
+}
+
+fn plain_fork_preserves_private_cow_contents_and_allocator_ownership_isolated() {
     isolated(
         "plain_fork_preserves_private_cow_contents_and_allocator_ownership",
         || {
@@ -1269,6 +1401,13 @@ fn fixed_refusal(address: usize, realloc: bool) {
 
 #[test]
 fn fixed_allocator_readiness_and_foreign_headers_refuse() {
+    crate::run_isolated(
+        crate::isolated_name!(fixed_allocator_readiness_and_foreign_headers_refuse),
+        fixed_allocator_readiness_and_foreign_headers_refuse_isolated,
+    );
+}
+
+fn fixed_allocator_readiness_and_foreign_headers_refuse_isolated() {
     isolated(
         "fixed_allocator_readiness_and_foreign_headers_refuse",
         || {
@@ -1313,6 +1452,15 @@ fn fixed_allocator_readiness_and_foreign_headers_refuse() {
 
 #[test]
 fn fixed_reusable_allocations_preserve_alignment_reuse_and_failed_realloc() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            fixed_reusable_allocations_preserve_alignment_reuse_and_failed_realloc
+        ),
+        fixed_reusable_allocations_preserve_alignment_reuse_and_failed_realloc_isolated,
+    );
+}
+
+fn fixed_reusable_allocations_preserve_alignment_reuse_and_failed_realloc_isolated() {
     isolated(
         "fixed_reusable_allocations_preserve_alignment_reuse_and_failed_realloc",
         || {
@@ -1383,6 +1531,15 @@ fn fixed_reusable_allocations_preserve_alignment_reuse_and_failed_realloc() {
 
 #[test]
 fn fixed_payloads_and_scalar_metadata_inherit_without_reset_on_plain_fork() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            fixed_payloads_and_scalar_metadata_inherit_without_reset_on_plain_fork
+        ),
+        fixed_payloads_and_scalar_metadata_inherit_without_reset_on_plain_fork_isolated,
+    );
+}
+
+fn fixed_payloads_and_scalar_metadata_inherit_without_reset_on_plain_fork_isolated() {
     isolated(
         "fixed_payloads_and_scalar_metadata_inherit_without_reset_on_plain_fork",
         || {
@@ -1452,6 +1609,13 @@ fn fixed_payloads_and_scalar_metadata_inherit_without_reset_on_plain_fork() {
 
 #[test]
 fn ordinary_reserve_retains_collision_errno_after_owned_unmap() {
+    crate::run_isolated(
+        crate::isolated_name!(ordinary_reserve_retains_collision_errno_after_owned_unmap),
+        ordinary_reserve_retains_collision_errno_after_owned_unmap_isolated,
+    );
+}
+
+fn ordinary_reserve_retains_collision_errno_after_owned_unmap_isolated() {
     isolated(
         "ordinary_reserve_retains_collision_errno_after_owned_unmap",
         || {
@@ -1511,6 +1675,13 @@ fn ordinary_reserve_retains_collision_errno_after_owned_unmap() {
 
 #[test]
 fn raw_fork_with_unpublished_initialization_gate_refuses_nonwaiting() {
+    crate::run_isolated(
+        crate::isolated_name!(raw_fork_with_unpublished_initialization_gate_refuses_nonwaiting),
+        raw_fork_with_unpublished_initialization_gate_refuses_nonwaiting_isolated,
+    );
+}
+
+fn raw_fork_with_unpublished_initialization_gate_refuses_nonwaiting_isolated() {
     isolated(
         "raw_fork_with_unpublished_initialization_gate_refuses_nonwaiting",
         || {
@@ -1549,6 +1720,13 @@ fn raw_fork_with_unpublished_initialization_gate_refuses_nonwaiting() {
 
 #[test]
 fn published_owner_protects_reservation_without_a_signal_restorer() {
+    crate::run_isolated(
+        crate::isolated_name!(published_owner_protects_reservation_without_a_signal_restorer),
+        published_owner_protects_reservation_without_a_signal_restorer_isolated,
+    );
+}
+
+fn published_owner_protects_reservation_without_a_signal_restorer_isolated() {
     isolated(
         "published_owner_protects_reservation_without_a_signal_restorer",
         || {
@@ -1599,6 +1777,13 @@ fn published_owner_protects_reservation_without_a_signal_restorer() {
 
 #[test]
 fn absent_and_failed_owner_do_not_protect_an_unrecognized_mapping() {
+    crate::run_isolated(
+        crate::isolated_name!(absent_and_failed_owner_do_not_protect_an_unrecognized_mapping),
+        absent_and_failed_owner_do_not_protect_an_unrecognized_mapping_isolated,
+    );
+}
+
+fn absent_and_failed_owner_do_not_protect_an_unrecognized_mapping_isolated() {
     isolated(
         "absent_and_failed_owner_do_not_protect_an_unrecognized_mapping",
         || {
@@ -1630,6 +1815,13 @@ fn absent_and_failed_owner_do_not_protect_an_unrecognized_mapping() {
 
 #[test]
 fn published_owner_mapping_guard_is_inherited_by_plain_fork() {
+    crate::run_isolated(
+        crate::isolated_name!(published_owner_mapping_guard_is_inherited_by_plain_fork),
+        published_owner_mapping_guard_is_inherited_by_plain_fork_isolated,
+    );
+}
+
+fn published_owner_mapping_guard_is_inherited_by_plain_fork_isolated() {
     isolated(
         "published_owner_mapping_guard_is_inherited_by_plain_fork",
         || {
@@ -1659,6 +1851,15 @@ fn published_owner_mapping_guard_is_inherited_by_plain_fork() {
 
 #[test]
 fn invalid_kernel_break_query_refuses_without_returning_an_errno_as_a_pointer() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            invalid_kernel_break_query_refuses_without_returning_an_errno_as_a_pointer
+        ),
+        invalid_kernel_break_query_refuses_without_returning_an_errno_as_a_pointer_isolated,
+    );
+}
+
+fn invalid_kernel_break_query_refuses_without_returning_an_errno_as_a_pointer_isolated() {
     isolated(
         "invalid_kernel_break_query_refuses_without_returning_an_errno_as_a_pointer",
         || {
@@ -1742,6 +1943,13 @@ fn invalid_kernel_break_query_refuses_without_returning_an_errno_as_a_pointer() 
 
 #[test]
 fn slot_blocks_lease_and_preclaimed_view_lifetimes() {
+    crate::run_isolated(
+        crate::isolated_name!(slot_blocks_lease_and_preclaimed_view_lifetimes),
+        slot_blocks_lease_and_preclaimed_view_lifetimes_isolated,
+    );
+}
+
+fn slot_blocks_lease_and_preclaimed_view_lifetimes_isolated() {
     isolated("slot_blocks_lease_and_preclaimed_view_lifetimes", || {
         let region = ToolRegion::reserve().unwrap();
         let spans = region.free_spans().unwrap();
@@ -1796,6 +2004,13 @@ fn slot_blocks_lease_and_preclaimed_view_lifetimes() {
 
 #[test]
 fn slot_blocks_failed_callback_claim_releases_slot_bits() {
+    crate::run_isolated(
+        crate::isolated_name!(slot_blocks_failed_callback_claim_releases_slot_bits),
+        slot_blocks_failed_callback_claim_releases_slot_bits_isolated,
+    );
+}
+
+fn slot_blocks_failed_callback_claim_releases_slot_bits_isolated() {
     isolated(
         "slot_blocks_failed_callback_claim_releases_slot_bits",
         || {
@@ -1853,6 +2068,13 @@ fn slot_blocks_failed_callback_claim_releases_slot_bits() {
 
 #[test]
 fn preclaimed_stack_rejects_foreign_region_and_out_of_range() {
+    crate::run_isolated(
+        crate::isolated_name!(preclaimed_stack_rejects_foreign_region_and_out_of_range),
+        preclaimed_stack_rejects_foreign_region_and_out_of_range_isolated,
+    );
+}
+
+fn preclaimed_stack_rejects_foreign_region_and_out_of_range_isolated() {
     isolated(
         "preclaimed_stack_rejects_foreign_region_and_out_of_range",
         || {

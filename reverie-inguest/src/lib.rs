@@ -76,6 +76,19 @@ compile_error!(
     "reverie-inguest exec-private features are not supported on aarch64 (exec_private is x86-64 only)"
 );
 
+/// The invoking test's full module path plus its function name, for
+/// [`run_isolated`]: derived, never hand-typed, so a rename cannot leave a
+/// stale `--exact` literal behind. Defined before the module declarations so
+/// every test module below can name it as `crate::isolated_name!`.
+#[cfg(test)]
+macro_rules! isolated_name {
+    ($f:ident) => {
+        concat!(module_path!(), "::", stringify!($f))
+    };
+}
+#[cfg(test)]
+pub(crate) use isolated_name;
+
 pub mod arch;
 pub mod bootstrap;
 pub mod bootstrap_recipe;
@@ -339,6 +352,166 @@ pub(crate) fn forked_child_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Runs `body` alone in a re-executed test-binary child selected by `--exact
+/// name`, for tests whose assertions depend on this process's descriptor
+/// table, one-shot process globals, or last-holder socket state: under
+/// parallel libtest every other test thread shares that state, and a fork
+/// child only inherits a racy snapshot of it. The child is a fresh process
+/// (clean table, fresh statics, its own limits); a test that itself needs a
+/// fork forks inside `body`, in that single-threaded child. The parent
+/// requires the child's named-test line and 1-passed summary, so a wrong
+/// `name` running zero tests fails here instead of passing. The 60-second bound is a wall
+/// backstop against a wedged child, not a work budget; it stays above the
+/// 30-second supervisors nested tests run themselves, so their kill, reap
+/// and diagnostics run first.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn run_isolated(name: &str, body: impl FnOnce()) {
+    run_isolated_bounded(name, body, std::time::Duration::from_secs(60));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn run_isolated_bounded(name: &str, body: impl FnOnce(), backstop: std::time::Duration) {
+    const CHILD: &str = "REVERIE_INGUEST_ISOLATED_CHILD";
+    // Callers pass `isolated_name!` (crate-qualified); libtest names carry
+    // no crate segment.
+    let exact = name.strip_prefix("reverie_inguest::").unwrap_or(name);
+    if std::env::var(CHILD).ok().as_deref() == Some(exact) {
+        body();
+        return;
+    }
+    // Capture through a file, not pipes: a fork grandchild inside `body`
+    // inherits the child's descriptors, and a pipe's EOF would then wait
+    // for that grandchild too — past the backstop, with no test to blame.
+    static SPAWN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let capture = std::env::temp_dir().join(format!(
+        "reverie-isolated-{}-{}.log",
+        std::process::id(),
+        SPAWN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&capture)
+        .unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", exact, "--test-threads=1", "--include-ignored"])
+        .env(CHILD, exact)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    // Own process group so the backstop ends fork grandchildren too.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // Fresh-process isolation must include the descriptor table: the exec
+    // would inherit whatever non-CLOEXEC descriptors the parent test
+    // process holds (pidfds, sockets), which can crowd the child's table
+    // to EMFILE under full-suite load. Closing above stderr in pre_exec
+    // runs once, at this spawn only: a body that itself self-execs with
+    // deliberately inherited descriptors is unaffected.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            if libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, 0_u32) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    // Observe exit with WNOWAIT so the leader stays unreaped — and its
+    // group id reserved — until descendants are counted and killed; only
+    // then reap. (Same pattern as installed_stack_tests::isolated.)
+    let group_members = |pgid: u32| -> usize {
+        let mut count = 0;
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                let Some((_, fields)) = stat.rsplit_once(')') else {
+                    continue;
+                };
+                if fields
+                    .split_whitespace()
+                    .nth(2)
+                    .is_some_and(|group| group == pgid.to_string())
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let deadline = std::time::Instant::now() + backstop;
+    let mut exited = false;
+    loop {
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(result, 0, "waitid: {}", std::io::Error::last_os_error());
+        if unsafe { info.assume_init().si_pid() } != 0 {
+            exited = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // A descendant outliving the child (the unreaped leader is the only
+    // legitimate remaining member) is a leak this isolation exists to
+    // refuse. Kill the group in both cases, then reap the leader.
+    let leaked = exited && group_members(child.id()) > 1;
+    // SAFETY: the child leads its own group (process_group(0)), so the
+    // negated pid names exactly its group.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let status = child.wait().ok();
+    // Read and remove the capture before any failure is reported, so no
+    // panic can drop the child's output or leave the file behind for a
+    // later reused pid to collide with at create_new.
+    let output = std::fs::File::open(&capture)
+        .and_then(|mut file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        })
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&capture);
+    let output = String::from_utf8_lossy(&output);
+    // The test's own output can land on libtest's `test NAME ...` line
+    // (a print without newline pushes `ok` to the next line), so require
+    // the named-test line plus the child's 1-passed summary: a zero-test
+    // child prints neither.
+    let named = output
+        .lines()
+        .any(|line| line.starts_with(&format!("test {exact} ...")))
+        && output.contains("test result: ok. 1 passed");
+    assert!(
+        exited && status.is_some_and(|status| status.success()) && !leaked && named,
+        "{} (exited={exited} status={status:?} leaked={leaked} named={named}): {output}",
+        if exited {
+            "isolated child failed"
+        } else {
+            "isolated child exceeded its wall backstop"
+        }
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +523,111 @@ mod tests {
             assert_eq!(BuiltinTool::parse(OsStr::new(name)), Some(tool));
         }
         assert_eq!(BuiltinTool::parse(OsStr::new("nope")), None);
+    }
+
+    #[test]
+    fn isolated_backstop_kills_wedged_child_and_grandchild() {
+        const NOTE: &str = "reverie-isolated-grandchild-note";
+        let setup = std::env::var_os("REVERIE_INGUEST_ISOLATED_CHILD").is_none();
+        let note = std::env::temp_dir().join(format!("{NOTE}-{}", std::process::id()));
+        if setup {
+            let _ = std::fs::remove_file(&note);
+        }
+        let result = std::panic::catch_unwind(|| {
+            crate::run_isolated_bounded(
+                crate::isolated_name!(isolated_backstop_kills_wedged_child_and_grandchild),
+                || {
+                    let grandchild = unsafe { libc::fork() };
+                    assert!(grandchild >= 0);
+                    if grandchild == 0 {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        unsafe { libc::_exit(0) };
+                    }
+                    let note =
+                        std::env::temp_dir().join(format!("{NOTE}-{}", unsafe { libc::getppid() }));
+                    std::fs::write(note, grandchild.to_string()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                },
+                std::time::Duration::from_secs(8),
+            );
+        });
+        if !setup {
+            return;
+        }
+        let payload = result.unwrap_err();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(|text| text.as_str())
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(message.contains("wall backstop"), "{message}");
+        let grandchild: i32 = std::fs::read_to_string(&note)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&note);
+        // The group kill must have ended the grandchild too; allow its
+        // reaper a brief moment, then require it gone. A zombie counts
+        // as dead: kill(pid, 0) still succeeds on one.
+        let mut gone = false;
+        for _ in 0..200 {
+            if unsafe { libc::kill(grandchild, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                gone = true;
+                break;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+                && stat
+                    .rsplit_once(')')
+                    .and_then(|(_, fields)| fields.split_whitespace().next())
+                    == Some("Z")
+            {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(gone, "grandchild {grandchild} survived the backstop");
+    }
+
+    #[test]
+    fn isolated_child_closes_inherited_descriptors() {
+        const NOTE: &str = "reverie-isolated-fd-note";
+        // In the child, dispatch straight to the body: recreating the
+        // parent setup here would open a fresh descriptor at the very
+        // number under test.
+        let setup = std::env::var_os("REVERIE_INGUEST_ISOLATED_CHILD").is_none();
+        let note = std::env::temp_dir().join(format!("{NOTE}-{}", std::process::id()));
+        let inherited = if setup {
+            let inherited = unsafe { libc::eventfd(0, 0) };
+            assert!(inherited >= 3, "eventfd failed: {inherited}");
+            std::fs::write(&note, inherited.to_string()).unwrap();
+            inherited
+        } else {
+            -1
+        };
+        crate::run_isolated(
+            crate::isolated_name!(isolated_child_closes_inherited_descriptors),
+            || {
+                let text = std::fs::read_to_string(
+                    std::env::temp_dir().join(format!("{NOTE}-{}", unsafe { libc::getppid() })),
+                )
+                .unwrap();
+                let fd: i32 = text.trim().parse().unwrap();
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EBADF)
+                );
+            },
+        );
+        if setup {
+            assert!(unsafe { libc::fcntl(inherited, libc::F_GETFD) } >= 0);
+            unsafe { libc::close(inherited) };
+            let _ = std::fs::remove_file(&note);
+        }
     }
 
     #[test]
