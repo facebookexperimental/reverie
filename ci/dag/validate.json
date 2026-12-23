@@ -31,6 +31,54 @@
     },
     {
       "group": "check",
+      "job": "changelog",
+      "desc": "Changelog fragments",
+      "description": "Runs scripts/changelog.rs check: every unreleased entry is one well-formed file in changelog.d/ and appears nowhere else, everything in that directory is its README or such a fragment, and CHANGELOG.md carries the Unreleased pointer followed by release versions that strictly descend. Every violation is named in one run.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/changelog.rs check",
+      "deps": [],
+      "env": {},
+      "timeout": 600,
+      "cpu_timeout": 120,
+      "priority": 60,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 10,
+        "rss_baseline_bytes": 1000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 1
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "check",
+      "job": "changelog_self_test",
+      "desc": "Changelog check self-test",
+      "description": "Runs the unit tests scripts/changelog.rs carries, through rust-script at edition 2021 as the exported tree compiles it: planted duplicates, malformed and unplaced files, a hand-written Unreleased entry, and assembly's refusals and exact output.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "rust-script --test ./scripts/changelog.rs",
+      "deps": [],
+      "env": {},
+      "timeout": 600,
+      "cpu_timeout": 120,
+      "priority": 60,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 10,
+        "rss_baseline_bytes": 1000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 1
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "check",
       "job": "e2e_compare_pin",
       "desc": "E2E compare workflow pin",
       "description": "Runs scripts/check-e2e-compare.rs: .github/workflows/e2e-compare.yml must equal its pinned text and pass its structural checks, and every reverie-examples/e2e/ledgers/ubuntu-*.tsv must pass the ledger lint.",

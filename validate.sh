@@ -1086,6 +1086,8 @@ for name in sorted(seen - workspace):
 
 run_validation_serial() {
 run_check "Cross-client skill discovery" "$ROOT_DIR/scripts/check-skill-discovery.rs"
+run_check "Changelog fragments" "$ROOT_DIR/scripts/changelog.rs" check
+run_check "Changelog check self-test" rust-script --test "$ROOT_DIR/scripts/changelog.rs"
 run_check "E2E compare workflow pin" "$ROOT_DIR/scripts/check-e2e-compare.rs" "$ROOT_DIR"
 run_check "E2E compare workflow pin self-test" "$ROOT_DIR/scripts/check-e2e-compare.rs" --self-test
 run_check "Catalogue history append-only" "$ROOT_DIR/scripts/check-catalog-bindings-append-only.rs"

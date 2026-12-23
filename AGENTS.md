@@ -81,3 +81,9 @@ the raw size and sha256 of every source file listed in
   it changes, even a file in another crate whose own tests do not run it. Two
   merge-queue ejections came from missing exactly that: one for a code change
   and one for a comment-only change.
+
+**Changelog entries are files.** A change a Tool author can observe carries
+its entry as its own file in `changelog.d/`, never as an edit to
+`CHANGELOG.md`, which holds released versions only
+(`changelog.d/README.md`). LiteInst's own `liteinst/CHANGELOG.md` keeps its
+own versions and is separate.

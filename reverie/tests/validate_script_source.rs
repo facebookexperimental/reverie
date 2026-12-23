@@ -151,6 +151,108 @@ fn validation_dag_checks_the_reverie_ptrace_library_for_aarch64() {
     assert_eq!(step["hint"]["resources"]["cargo-build"], 1);
 }
 
+#[test]
+fn changelog_check_stays_scheduled_where_entries_are_written() {
+    // scripts/changelog.rs is named for what it does rather than with a
+    // `check-` prefix, so nothing discovers it: the DAG node, the serial
+    // path and the hosted lane each list it, and this test is what stops
+    // one of those lines dropping out with nothing going red. The hosted
+    // lane compiles it at edition 2021, which is what rust-script gives
+    // the file, so a construct only a newer edition accepts fails there
+    // rather than after export.
+    let dag: serde_json::Value =
+        serde_json::from_str(VALIDATE_DAG).expect("validate DAG must be valid JSON");
+    let steps = dag["steps"]
+        .as_array()
+        .expect("validate DAG must declare its steps");
+    for (job, cmd) in [
+        ("changelog", "./scripts/changelog.rs check"),
+        (
+            "changelog_self_test",
+            "rust-script --test ./scripts/changelog.rs",
+        ),
+    ] {
+        let matches: Vec<_> = steps
+            .iter()
+            .filter(|step| step["group"] == "check" && step["job"] == job)
+            .collect();
+        assert_eq!(matches.len(), 1, "expected one check.{job} node");
+        assert_eq!(matches[0]["cmd"], cmd);
+        assert_eq!(matches[0]["labels"], serde_json::json!(["full"]));
+    }
+    // A reference inside a comment isn't an invocation, and no shell or
+    // YAML parser is available to this test, so both halves below match
+    // whole live lines inside the scope that runs them. Substring checks
+    // passed with the serial line commented out and with the hosted step
+    // disabled, which is how this test first shipped.
+    let script: Vec<&str> = VALIDATE_SCRIPT.lines().collect();
+    let start = script
+        .iter()
+        .position(|line| *line == "run_validation_serial() {")
+        .expect("validate.sh must define run_validation_serial");
+    // Brace depth finds the function's own closing brace past the nested
+    // run_clippy; parameter expansions balance within their line.
+    let mut depth = 1i32;
+    let mut serial = Vec::new();
+    for line in &script[start + 1..] {
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if depth == 0 {
+            break;
+        }
+        serial.push(*line);
+    }
+    assert_eq!(depth, 0, "run_validation_serial must close");
+    for line in [
+        "run_check \"Changelog fragments\" \"$ROOT_DIR/scripts/changelog.rs\" check",
+        "run_check \"Changelog check self-test\" rust-script --test \"$ROOT_DIR/scripts/changelog.rs\"",
+    ] {
+        assert_eq!(
+            serial.iter().filter(|live| **live == line).count(),
+            1,
+            "the serial path must run, at column zero and uncommented: {line}"
+        );
+    }
+    let workflow: Vec<&str> = CI_WORKFLOW.lines().collect();
+    let start = workflow
+        .iter()
+        .position(|line| *line == "  regular:")
+        .expect("ci.yml must define the regular job");
+    let regular: Vec<&str> = workflow[start + 1..]
+        .iter()
+        .take_while(|line| {
+            line.is_empty() || line.starts_with("   ") || line.trim_start().starts_with('#')
+        })
+        .copied()
+        .collect();
+    let start = regular
+        .iter()
+        .position(|line| *line == "    - name: Changelog fragments")
+        .expect("the regular job must carry the changelog step");
+    let step: Vec<&str> = regular[start..]
+        .iter()
+        .take(1)
+        .chain(
+            regular[start + 1..]
+                .iter()
+                .take_while(|line| !line.starts_with("    - ")),
+        )
+        .copied()
+        .collect();
+    // The whole step, exactly: a commented run line, an `if:` that
+    // disables it, or a `continue-on-error:` that swallows its failure
+    // all change these lines, so none of them can pass as scheduled.
+    assert_eq!(
+        step,
+        [
+            "    - name: Changelog fragments",
+            "      run: |",
+            "        rustc --edition 2021 scripts/changelog.rs -o \"$RUNNER_TEMP/changelog\"",
+            "        \"$RUNNER_TEMP/changelog\" check",
+        ],
+        "the hosted lane must compile and run the changelog check"
+    );
+}
+
 const AARCH64_COUNTS_RUNNER: &str = include_str!("../../scripts/run-liteinst-aarch64-counts.py");
 const AARCH64_COUNTS_MANIFEST: &str = include_str!("../../scripts/liteinst-aarch64-counts.json");
 

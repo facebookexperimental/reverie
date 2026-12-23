@@ -19,9 +19,9 @@ name: Rust
 # keeps its earlier triggers and never runs for a push.
 #
 # Reduced push/PR lane: this file's hosted `regular` job runs no tests. It
-# keeps the build, the locked-dependency fetch, the skill-discovery check and
-# the LiteInst allocator fixture build, which pass reliably on hosted runners,
-# so it is named "Build (GitHub-hosted)"; merge-gate.yml selects it by that
+# keeps the build, the locked-dependency fetch, the skill-discovery and
+# changelog checks and the LiteInst allocator fixture build, which pass
+# reliably on hosted runners, so it is named "Build (GitHub-hosted)"; merge-gate.yml selects it by that
 # name and reports it as build-only. Its job id stays `regular`. The hosted
 # `liteinst` job runs LiteInst's own tests (liteinst/), as liteinst2's CI
 # ran them on its pull requests before LiteInst moved into this tree. The full
@@ -86,6 +86,10 @@ jobs:
       run: |
         rustc scripts/check-skill-discovery.rs -o "$RUNNER_TEMP/check-skill-discovery"
         "$RUNNER_TEMP/check-skill-discovery"
+    - name: Changelog fragments
+      run: |
+        rustc --edition 2021 scripts/changelog.rs -o "$RUNNER_TEMP/changelog"
+        "$RUNNER_TEMP/changelog" check
     - name: E2E compare workflow pin
       run: |
         rustc --edition 2021 scripts/check-e2e-compare.rs -o "$RUNNER_TEMP/check-e2e-compare"

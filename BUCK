@@ -79,6 +79,54 @@ buck_filegroup(
     visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )
 
+# The changelog as scripts/changelog.rs sees it: the released file and
+# every unreleased entry, at their paths, for the contract check in
+# fb-only/contract_checks. The glob is the point, since a diff that adds
+# an entry changes this target's inputs and so gets its entry checked
+# without anyone listing the file here.
+#
+# Buck's `**` won't match a path component that starts with a dot, and the
+# check's invariant covers everything in the directory, so a plain
+# `changelog.d/**` would let a hidden file land here and fail only after
+# export, where validation reads the real directory. The generated patterns
+# name the hidden components explicitly, up to eight of them in one path,
+# which is far past anything the flat directory the check reads can hold
+# honestly. A path with more than eight hidden components is one shape
+# this snapshot still won't materialize, and a symlink is the other limit
+# worth naming: the filegroup dereferences it, so this gate judges the
+# entry's content while the exported check, reading the real directory,
+# refuses the link itself.
+buck_filegroup(
+    name = "changelog-repository",
+    srcs = {
+        "CHANGELOG.md": "CHANGELOG.md",
+    }
+    | {
+        src: src
+        for src in glob(
+            ["changelog.d/**"]
+            + [
+                pattern
+                for hidden in range(1, 9)
+                for pattern in (
+                    "changelog.d/**" + "/.*/**" * hidden,
+                    "changelog.d/**" + "/.*/**" * (hidden - 1) + "/.*",
+                )
+            ],
+        )
+    },
+    visibility = ["//hermetic_infra/reverie/fb-only/contract_checks:"],
+)
+
+# The changelog check: the rust-script fb-only/contract_checks builds
+# unchanged and runs over the declared CHANGELOG.md + changelog.d/
+# snapshot.
+buck_export_file(
+    name = "changelog.rs",
+    src = "scripts/changelog.rs",
+    visibility = ["//hermetic_infra/reverie/fb-only/contract_checks:"],
+)
+
 # Some tests don't work when a sanitizer is in use (i.e., with @mode/dev). This
 # makes it easy to conditionally compile them with `#[cfg(not(sanitized))]`.
 sanitized_feature = selects.apply(
