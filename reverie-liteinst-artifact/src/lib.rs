@@ -17931,6 +17931,72 @@ const PUBLICATION_WRAPPER_RECIPES: &[FixedWrapperRecipe] = &[
         ],
         transfers: &[(96, 98, "fixed_publication_bounds_panic", true)],
     },
+    // Stable Rust 1.100.0 standalone release, measured on the
+    // retained allocator-fixture standalone ELF libreverie_liteinst.so (SHA256
+    // 5685cf6ecb27ef73a32b26e21bc59acccf14c9e37f37e1bab931bbacb0d08401,
+    // rustc 1.100.0 (0ef1bc386 2026-11-09) in the 9199f5d1 pinned
+    // root, Reverie 68465ce6c69c); not generator output. A host
+    // build of the same pinned tree gives the same body apart from
+    // the five masked GOT displacements, and Rust 1.97.1 gives the
+    // existing 303-byte recipe exactly. Same length, operands and
+    // transfers as that recipe; the allocator swapped rbx and r14
+    // for the old and new sizes, so twelve non-operand bytes differ.
+    // Every later use follows the register: the layout bound and the
+    // bump capacity read the new size, the min-size cmp at 0xe5 and
+    // cmovb at 0xe8 keep their encoding and still compute
+    // old.size().min(new_size) into rbx for the copy, and the tool
+    // realloc tail call restores rcx=old size and r8=new size. All
+    // five GOT slots were checked in the ELF (arena backing twice,
+    // require owned, copy bytes, and fixed_tool_realloc at 0x110b50).
+    // _RNvXs3_NtCscEplAWzeXPy_16reverie_liteinst11patch_allocNtB5_26FixedPrivatePatchAllocatorNtNtNtCs8uuN1nrGffB_4core5alloc6global11GlobalAlloc7realloc at VA 0xabc30, 303 bytes, sha256 d4dd7dd6ae7ec349aeeec4f19520ce1fcd914f11a8008357d2df0a57ffd2876f.
+    FixedWrapperRecipe {
+        role: "fixed_patch_realloc",
+        hex: "4157415641554154534c89c34989ce4989d44989f7ff15bd490b004885c074224883782000741b488b4010488d88000000024c39f80f96c04c39f90f97c184c875094c89ffff158d4d0b00ff1587490b004885c00f84a6000000488b50204885d20f8499000000488b7010488d86000000024c39fe0f97c14c39f80f96c008c8757e498d7c24ff4985fc0f94c048b900000000000000804c29e14839cb0f96c184c8747c488b0249f7dc31c94989c54901f5726e4901fd72694d21e54d89e84929f04901d8410f92c14981f801000002410f93c24508ca7549f04c0fb10275cc4d85ed743b4939de490f42de4c89ff4c89ee4889daff15154d0b004c89e9eb22bf010000004c89fe4c89e24c89f14989d85b415c415d415e415fff25f84c0b0031c94889c85b415c415d415e415fc3",
+        operands: &[
+            FixedWrapperOperand {
+                displacement: 23,
+                next: 27,
+                target: "fixed_arena_backing",
+                got: true,
+                target_offset: 0,
+            },
+            FixedWrapperOperand {
+                displacement: 71,
+                next: 75,
+                target: "fixed_tool_require_owned",
+                got: true,
+                target_offset: 0,
+            },
+            FixedWrapperOperand {
+                displacement: 77,
+                next: 81,
+                target: "fixed_arena_backing",
+                got: true,
+                target_offset: 0,
+            },
+            FixedWrapperOperand {
+                displacement: 247,
+                next: 251,
+                target: "fixed_copy_bytes",
+                got: true,
+                target_offset: 0,
+            },
+            FixedWrapperOperand {
+                displacement: 284,
+                next: 288,
+                target: "fixed_tool_realloc",
+                got: true,
+                target_offset: 0,
+            },
+        ],
+        transfers: &[
+            (21, 23, "fixed_arena_backing", true),
+            (69, 71, "fixed_tool_require_owned", true),
+            (75, 77, "fixed_arena_backing", true),
+            (245, 247, "fixed_copy_bytes", true),
+            (282, 284, "fixed_tool_realloc", true),
+        ],
+    },
 ];
 const PUBLICATION_ROLE_SYMBOLS: &[(&str, &str)] = &[
     (
@@ -33593,6 +33659,55 @@ const DETCORE_VALIDATE_TEMPLATES: &[DetcoreValidateTemplate] = &[
         ],
         transfers: &[(26, 0), (128, 1), (157, 2), (173, 3), (200, 4)],
     },
+    // Stable Rust 1.100.0 standalone release cohort, measured on the
+    // retained allocator-fixture standalone ELF libreverie_liteinst.so (SHA256
+    // 5685cf6ecb27ef73a32b26e21bc59acccf14c9e37f37e1bab931bbacb0d08401,
+    // 2035912 bytes, rustc 1.100.0 (0ef1bc386 2026-11-09) in the
+    // 9199f5d1 pinned root, Reverie 68465ce6c69c); not generator
+    // output. A host build of the same pinned tree under the same
+    // compiler gives the same body apart from the four masked
+    // displacements, and the same tree under Rust 1.97.1 gives
+    // template 73 exactly. Same length, operands and transfers as
+    // template 73; the allocator swapped r12 and r15 for the old and
+    // new sizes, so four non-operand bytes differ (16, 19, 115, 138),
+    // while the min-size cmp at 0x99 and cmovb at 0x9c keep their
+    // encoding with the registers exchanged and still compute
+    // old.size().min(new_size) into r15. Every operand was checked in
+    // the ELF: heap metadata and allocate direct, the copy through
+    // GOT 0x160a40 -> 0x110660 fixed_copy_bytes, and the refuse tail.
+    // _RNvXs7_NtNtCs1f2WwglHyTh_15reverie_inguest5guest5allocNtB5_18FixedToolAllocatorNtNtNtCs8uuN1nrGffB_4core5alloc6global11GlobalAlloc7realloc at VA 0x110b50, 409 bytes.
+    // Complete 409-byte body SHA256: 2fdeac604931005d76eaa6af0fb17ae8d381c7319fb9087e99ff6b081bb11385.
+    DetcoreValidateTemplate {
+        role: "fixed_tool_realloc",
+        hex: "554157415641554154534883ec184d89c74989cc4989d54989f6e8b12200004885c00f846c0100004889c348bd00000010006000004889042448896c240848c7442410000000024c89f048c1e819483d080030000f853a010000498d45ff4985c50f94c048b900000000000000804c29e94939cf0f96c120c180f9010f85c10000004889e74c89ee4c89fae8e0f2ffff4885c00f84aa0000004d39fc4d0f42fc4c89f74989c44889c64c89faff153efe0400498b4ef8b20131c0f00fb05310741a6666666666662e0f1f840000000000f39031c0f00fb0531075f5488b53084885d20f94c04839ca400f93c64008c675566666666666662e0f1f8400000000004889d6488b5415084885d274054839ca72ee4889540d0848894c3508488b7c3500488d04374839c84c89e0752648037c0d00721f48897c350048895435084889f1eb1031c0eb3e4889540d0848894b084c89e04885d27429488b740d00488d3c0e4839cf721b4839d775164803741500720f4889740d00488b5415084889540d08c64310004883c4185b415c415d415e415f5dc3e8d7faffff",
+        operands: &[
+            DetcoreValidateOperand {
+                displacement: 27,
+                next: 31,
+                key: "fixed_tool_heap_metadata",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 140,
+                next: 144,
+                key: "fixed_heap_allocate",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 174,
+                next: 178,
+                key: "fixed_copy_bytes",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 405,
+                next: 409,
+                key: "fixed_refuse_foreign",
+                got: false,
+            },
+        ],
+        transfers: &[(26, 0), (139, 1), (172, 2), (404, 3)],
+    },
 ];
 
 // Distinct from every historical TLS-bearing241B recipe. Measured in the true
@@ -36485,6 +36600,26 @@ const FIXED_NAKED_PINNED_1_100_COHORT: &[(&str, usize)] = &[
     ("fixed_arena_setup", 82),
     ("fixed_native_owner_gettid", 79),
 ];
+// Stable Rust 1.100.0 pinned-standalone tuple: the pinned
+// standalone cohort with fixed_tool_realloc at 149, the only cohort
+// body the new compiler changes (register allocation alone).
+// Incoming edges are the pinned standalone row's, since every
+// transfer offset is unchanged.
+const FIXED_NAKED_PINNED_STANDALONE_1_100_COHORT: &[(&str, usize)] = &[
+    ("fixed_region_publication_get_opaque", 67),
+    ("fixed_region_publication_set_opaque", 80),
+    ("fixed_tool_heap_metadata", 57),
+    ("fixed_arena_backing", 58),
+    ("fixed_tool_require_owned", 59),
+    ("fixed_tool_alloc", 60),
+    ("fixed_tool_dealloc", 72),
+    ("fixed_tool_realloc", 149),
+    ("fixed_native_from_native", 78),
+    ("fixed_constructor_prepare", 88),
+    ("fixed_generic_prepare", 92),
+    ("fixed_arena_setup", 82),
+    ("fixed_native_owner_gettid", 79),
+];
 const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
     FixedNakedComposition {
         image_kind: FixedImageKind::Standalone,
@@ -36642,6 +36777,18 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
         incoming: FIXED_NAKED_PINNED_ORDINARY_INCOMING,
         setup_bitmap_template: Some(118),
     },
+    // Stable Rust 1.100.0 pinned standalone, appended so no
+    // existing entry renumbers. Measured on the retained allocator-fixture
+    // standalone ELF named at template 149 and on a host build of
+    // the same pinned tree, whose cohort bodies matched the same
+    // indices.
+    FixedNakedComposition {
+        image_kind: FixedImageKind::Standalone,
+        native_syscalls: false,
+        cohort: FIXED_NAKED_PINNED_STANDALONE_1_100_COHORT,
+        incoming: FIXED_NAKED_PINNED_STANDALONE_INCOMING,
+        setup_bitmap_template: None,
+    },
 ];
 // Exclusive end of the source-owned appended template identities
 // (78..END). The contiguous range is a deliberate over-approximation:
@@ -36698,8 +36845,10 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
 // the reviewed Buck fixed_tool_realloc template at 145 (211-byte
 // body), and the generated ordinary fixed_tls_fn_once template at 146
 // (22-byte body reading the 0x100 cell), and the stable Rust 1.100.0
-// fixed_patch_realloc and fixed_tool_realloc templates at 147 and 148.
-const FIXED_SOURCE_OWNED_TEMPLATE_END: usize = 149;
+// fixed_patch_realloc and fixed_tool_realloc templates at 147 and 148,
+// and the stable Rust 1.100.0 standalone fixed_tool_realloc template
+// at 149.
+const FIXED_SOURCE_OWNED_TEMPLATE_END: usize = 150;
 
 fn fixed_naked_publication_present(
     witnesses: &BTreeMap<String, AuthenticatedDetcoreOperation>,
