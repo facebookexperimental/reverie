@@ -33447,6 +33447,152 @@ const DETCORE_VALIDATE_TEMPLATES: &[DetcoreValidateTemplate] = &[
         ],
         transfers: &[(8, 1)],
     },
+    // Stable Rust 1.100.0 Cargo validate cohort, measured on the native
+    // Detcore runtime ELF (SHA256
+    // 60e6ad2d016d05989b658432408e83f84da44d3fd6e671516fa6b56e07c65d87,
+    // rustc 1.100.0 (0ef1bc386 2026-11-09) in the 9199f5d1 pinned root);
+    // not generator output. Same length, operands and transfers as the templates at indices 9 and 100, with the null panic bound to panic_null_reference_constructed as index 9 does (GOT 0x1f35200 -> 0x1e7502e checked in the ELF); the allocator swapped rbx and r14 for the old and new sizes, so twelve non-operand bytes differ and the min-size cmp at 0x147 and cmovb at 0x14a reads the same encoding with the registers exchanged.
+    // _RNvXs3_NtCsiL1EHyK18jD_16reverie_liteinst11patch_allocNtB5_26FixedPrivatePatchAllocatorNtNtNtCs8uuN1nrGffB_4core5alloc6global11GlobalAlloc7realloc at VA 0x15d8ed0, 414 bytes.
+    // Complete 414-byte body SHA256: 2416db7a73332cb2acb8b6f5ebd725f21ba5b6a74b71de87921d91cb440c9037.
+    DetcoreValidateTemplate {
+        role: "fixed_patch_realloc",
+        hex: "4157415641554154534c89c34989ce4989d44989f7ff15a5e195004885c0743e488b702040f6c6070f85370100004885f60f8440010000488b4010483d000000fe0f833d010000488d88000000024c39f80f96c04c39f90f97c184c875094c89ffff15d1e19500ff1553e195004885c07472488b702040f6c6070f85e50000004885f60f84ee000000488b50104881fa000000fe0f83ea000000488d82000000024c39fa0f96c14c39f80f97c020c83c017531498d7c24ff4985fc0f95c048b900000000000000804c29e14839cb0f97c108c1742f31c94889c85b415c415d415e415fc3bf010000004c89fe4c89e24c89f14989d85b415c415d415e415fff2554e19500488b0649f7dc31c94989c54901d572c34901fd72be4d21e54d89e84929d0726d4901d8410f92c14981f801000002410f93c24508ca759cf04c0fb10675ca4d85ed748e4939de490f42de4c89ff4c89ee4889daff1503e195004c89e9e972ffffff488d158cf38d00bf08000000ff1589a59500488d3d7af38d00ff15acc19500488d3d3df38d00ff1587769500488d3d18f38d00ff1592769500",
+        operands: &[
+            DetcoreValidateOperand {
+                displacement: 23,
+                next: 27,
+                key: "fixed_arena_backing",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 99,
+                next: 103,
+                key: "fixed_tool_require_owned",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 105,
+                next: 109,
+                key: "fixed_arena_backing",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 256,
+                next: 260,
+                key: "fixed_tool_realloc",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 345,
+                next: 349,
+                key: "fixed_copy_bytes",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 360,
+                next: 364,
+                key: "fixed_detcore_validate_fixed_patch_realloc_357_data",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 371,
+                next: 375,
+                key: "fixed_heap_panic_misaligned",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 378,
+                next: 382,
+                key: "fixed_detcore_validate_fixed_patch_realloc_375_data",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 384,
+                next: 388,
+                key: "fixed_panic_null_reference",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 391,
+                next: 395,
+                key: "fixed_detcore_validate_fixed_patch_realloc_388_data",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 397,
+                next: 401,
+                key: "_RNvNtNtCs_4core9panicking11panic_const24panic_const_add_overflow",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 404,
+                next: 408,
+                key: "fixed_detcore_validate_fixed_patch_realloc_401_data",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 410,
+                next: 414,
+                key: "fixed_heap_panic_sub_overflow",
+                got: true,
+            },
+        ],
+        transfers: &[
+            (21, 0),
+            (97, 1),
+            (103, 2),
+            (254, 3),
+            (343, 4),
+            (369, 6),
+            (382, 8),
+            (395, 10),
+            (408, 12),
+        ],
+    },
+    // Stable Rust 1.100.0 Cargo validate cohort, measured on the native
+    // Detcore runtime ELF (SHA256
+    // 60e6ad2d016d05989b658432408e83f84da44d3fd6e671516fa6b56e07c65d87,
+    // rustc 1.100.0 (0ef1bc386 2026-11-09) in the 9199f5d1 pinned root);
+    // not generator output. Same length, operands and transfers as the template at index 62; the allocator swapped r12 and r14 for the old and new sizes, so four non-operand bytes differ.
+    // _RNvXs7_NtNtCskyaz3YyidWh_15reverie_inguest5guest5allocNtB5_18FixedToolAllocatorNtNtNtCs8uuN1nrGffB_4core5alloc6global11GlobalAlloc7realloc at VA 0x1b7de70, 205 bytes.
+    // Complete 205-byte body SHA256: 8b7460f7a27297e96030e9bb6a52a3589fa27e655ff1b2255253d1de26e2defa.
+    DetcoreValidateTemplate {
+        role: "fixed_tool_realloc",
+        hex: "554157415641554154534883ec184d89c64989cc4889d54889f3e861f100004885c00f84a00000004989c749bd0000001000600000488904244c896c240848c7442410000000024889d848c1e819483d080030007572488d45ff4885c50f95c048b900000000000000804829e94939ce0f97c108c175404889e74889ee4c89f2e8cbb9ffff4885c0742d4d39f44d0f42f44889df4889c64c89f24989c6ff151d923b00488b53f84c89ff4c89eee8beb7ffff4c89f0eb0231c04883c4185b415c415d415e415f5dc3e8c3faffff",
+        operands: &[
+            DetcoreValidateOperand {
+                displacement: 27,
+                next: 31,
+                key: "fixed_tool_heap_metadata",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 129,
+                next: 133,
+                key: "fixed_heap_allocate",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 159,
+                next: 163,
+                key: "fixed_copy_bytes",
+                got: true,
+            },
+            DetcoreValidateOperand {
+                displacement: 174,
+                next: 178,
+                key: "fixed_heap_deallocate",
+                got: false,
+            },
+            DetcoreValidateOperand {
+                displacement: 201,
+                next: 205,
+                key: "fixed_refuse_foreign",
+                got: false,
+            },
+        ],
+        transfers: &[(26, 0), (128, 1), (157, 2), (173, 3), (200, 4)],
+    },
 ];
 
 // Distinct from every historical TLS-bearing241B recipe. Measured in the true
@@ -36320,6 +36466,25 @@ const FIXED_NAKED_BUCK_ORDINARY_INCOMING: &[FixedScalarHelperIncoming] = &[
         &[("fixed_native_owner_gettid", 15, false)],
     ),
 ];
+// Stable Rust 1.100.0 pinned tuple: the pinned cohort with
+// fixed_tool_realloc at 148, the only cohort body the new compiler
+// changes (register allocation alone). Incoming edges are the pinned
+// rows', since every transfer offset is unchanged.
+const FIXED_NAKED_PINNED_1_100_COHORT: &[(&str, usize)] = &[
+    ("fixed_region_publication_get_opaque", 55),
+    ("fixed_region_publication_set_opaque", 81),
+    ("fixed_tool_heap_metadata", 57),
+    ("fixed_arena_backing", 58),
+    ("fixed_tool_require_owned", 59),
+    ("fixed_tool_alloc", 60),
+    ("fixed_tool_dealloc", 61),
+    ("fixed_tool_realloc", 148),
+    ("fixed_native_from_native", 78),
+    ("fixed_constructor_prepare", 89),
+    ("fixed_generic_prepare", 93),
+    ("fixed_arena_setup", 82),
+    ("fixed_native_owner_gettid", 79),
+];
 const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
     FixedNakedComposition {
         image_kind: FixedImageKind::Standalone,
@@ -36459,6 +36624,24 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
         incoming: FIXED_NAKED_STABLE_ORDINARY_GETTID_TAIL_INCOMING,
         setup_bitmap_template: Some(105),
     },
+    // Stable Rust 1.100.0 pinned tuples, appended so no existing entry
+    // renumbers. The native row was measured on the native producer
+    // ELF named at templates 147/148; the ordinary row is the same
+    // tuple under ordinary transport, mirroring the pinned 118 pair.
+    FixedNakedComposition {
+        image_kind: FixedImageKind::Detcore,
+        native_syscalls: true,
+        cohort: FIXED_NAKED_PINNED_1_100_COHORT,
+        incoming: FIXED_NAKED_PINNED_NATIVE_INCOMING,
+        setup_bitmap_template: Some(118),
+    },
+    FixedNakedComposition {
+        image_kind: FixedImageKind::Detcore,
+        native_syscalls: false,
+        cohort: FIXED_NAKED_PINNED_1_100_COHORT,
+        incoming: FIXED_NAKED_PINNED_ORDINARY_INCOMING,
+        setup_bitmap_template: Some(118),
+    },
 ];
 // Exclusive end of the source-owned appended template identities
 // (78..END). The contiguous range is a deliberate over-approximation:
@@ -36514,8 +36697,9 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
 // fixed_setup_bitmap_range template at 144 (220-byte body), and
 // the reviewed Buck fixed_tool_realloc template at 145 (211-byte
 // body), and the generated ordinary fixed_tls_fn_once template at 146
-// (22-byte body reading the 0x100 cell).
-const FIXED_SOURCE_OWNED_TEMPLATE_END: usize = 147;
+// (22-byte body reading the 0x100 cell), and the stable Rust 1.100.0
+// fixed_patch_realloc and fixed_tool_realloc templates at 147 and 148.
+const FIXED_SOURCE_OWNED_TEMPLATE_END: usize = 149;
 
 fn fixed_naked_publication_present(
     witnesses: &BTreeMap<String, AuthenticatedDetcoreOperation>,

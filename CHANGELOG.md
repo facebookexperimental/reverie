@@ -13,6 +13,10 @@ of those execution paths.
   timeout, and removing the last ready signal keeps the poll waiting rather
   than returning early with nothing ready.
 
+- The pinned Rust toolchain moves to stable 1.100.0, matching Hermit and
+  the internal build. The LiteInst qualifier enrolls the two Detcore
+  validate bodies the new compiler changes, both realloc functions and
+  both register allocation alone, with their composition tuple.
 - Tool API: four optional descriptor-table lifecycle hooks join `Tool`
   (`on_descriptor_table_init`, `on_descriptor_table_exec_prepare`,
   `on_descriptor_table_exec_abandon` and `on_descriptor_table_exec`), beside
