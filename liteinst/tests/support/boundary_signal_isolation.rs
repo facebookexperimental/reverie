@@ -66,6 +66,10 @@ fn record_single_main_thread(capture: &std::path::Path, phase: &str) {
 mod bounded_proc_stat;
 
 #[cfg(test)]
+#[path = "build_paths.rs"]
+mod build_paths;
+
+#[cfg(test)]
 mod launcher {
     use super::bounded_proc_stat::read_bounded_stat;
     use super::{COHORTS, CPU_SECONDS, WALL_SECONDS};
@@ -265,7 +269,14 @@ mod launcher {
         assert!(COHORTS.contains(&cohort));
         let driver = std::env::var_os("LITEINST_BOUNDARY_SIGNAL_MAIN_THREAD_DRIVER")
             .map(std::path::PathBuf::from)
-            .or_else(|| option_env!("CARGO_BIN_EXE_boundary-signal-oracle-driver").map(Into::into))
+            .or_else(|| {
+                option_env!("CARGO_BIN_EXE_boundary-signal-oracle-driver").map(|built| {
+                    super::build_paths::absolute_build_path(
+                        built.into(),
+                        "main-thread boundary-signal driver",
+                    )
+                })
+            })
             .expect(
                 "main-thread boundary-signal fixture binary must be built; never skip a cohort",
             );
