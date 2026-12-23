@@ -149,6 +149,128 @@ impl NativeOracle {
         Self::with_adjacent_code_mappings(code, &[]).0
     }
 
+    /// Place the code page so the pages at `free_offsets` from it are the
+    /// only free space in an otherwise held span, and hand the caller the
+    /// held segments to keep for as long as it keeps the oracle.
+    ///
+    /// Fixtures whose image targets come from frozen displacement bytes
+    /// can't just take whatever anonymous page the kernel offers. That page
+    /// lands in a gap between libraries, so a target a megabyte above it
+    /// may well be glibc's text -- the planner reads live maps and rightly
+    /// refuses, which looks like an allocation bug and isn't one. Reserving
+    /// the whole span first makes the kernel find room for all of it, and
+    /// the returned segments keep everything around the wanted pages held.
+    /// The data and stack pages are created before the holes are punched,
+    /// so this constructor's own allocations can't land in one.
+    ///
+    /// The holes themselves stay free address space until publication, so
+    /// this isn't an atomic handoff: a later explicit mapping in the same
+    /// process could still claim one. That collision stays a hard failure
+    /// rather than a quiet pass, since the planner refuses an occupied
+    /// range and publication maps with `MAP_FIXED_NOREPLACE`, and nothing
+    /// here retries with another span.
+    ///
+    /// Each offset is a page-aligned distance from the code page and a
+    /// page-multiple length, above the code page and disjoint from the
+    /// others, and the whole span fits one rel32 envelope. The span is
+    /// inaccessible and uncommitted, so a fixture reaching most of a
+    /// gibibyte costs address space only.
+    ///
+    /// The segments deliberately aren't a field on `NativeOracle`. The
+    /// borrowed `process_text.rs` adapter builds this struct by literal,
+    /// and it's also included against the duplicated oracle in
+    /// `native_interval_oracle.rs`, so changing the struct's shape here
+    /// breaks that target or forces the duplication deeper. Returning
+    /// the segments follows `with_adjacent_code_mappings` instead, and
+    /// both oracles and the adapter keep their exact shape.
+    // Only the successor-eviction cohort calls this so far, and the other
+    // includers compile this file as a private module under
+    // `deny(warnings)`, where an unused associated function is an error.
+    // The allowance belongs here, once, like the one on `ordered_trace`
+    // below, rather than in every target that doesn't call it.
+    #[allow(dead_code)]
+    pub fn new_with_free_pages(code: &[u8], free_offsets: &[(u64, usize)]) -> (Self, Vec<Mapping>) {
+        assert!(code.len() < PAGE / 2);
+        let mut wanted = free_offsets.to_vec();
+        wanted.sort_unstable();
+        let mut span = PAGE;
+        let mut previous_end = PAGE as u64;
+        for &(offset, len) in &wanted {
+            assert!(offset >= PAGE as u64 && offset % PAGE as u64 == 0);
+            assert!(len != 0 && len % PAGE == 0);
+            assert!(offset >= previous_end, "free pages must be disjoint");
+            // The hole-punching `munmap` below rests on this arithmetic, so
+            // it gets the sibling's treatment: a wrapping offset must never
+            // shrink the span and send that `munmap` outside the reservation.
+            previous_end = offset
+                .checked_add(u64::try_from(len).expect("unrepresentable free-page length"))
+                .expect("fixture free-page range overflow");
+            span = span.max(usize::try_from(previous_end).unwrap());
+        }
+        assert!(
+            span <= i32::MAX as usize,
+            "fixture exceeds one rel32 envelope"
+        );
+        // Reserve collection storage before acquiring the mapping, as the
+        // sibling does. Later pushes cannot allocate between holes.
+        let mut reserved = Vec::with_capacity(wanted.len() + 1);
+        // SAFETY: a fresh private anonymous reservation; the kernel picks a
+        // gap that holds the whole span, so nothing is fixed or clobbered.
+        let address = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                span,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED, "oracle reservation mmap failed");
+        let base = address as u64;
+        assert_eq!(base % PAGE as u64, 0);
+        // SAFETY: the reservation's first page is this fixture's code page.
+        assert_eq!(
+            unsafe { libc::mprotect(address, PAGE, libc::PROT_READ | libc::PROT_WRITE) },
+            0
+        );
+        let oracle = Self::from_code_mapping(
+            code,
+            Mapping {
+                address: address.cast(),
+                len: PAGE,
+            },
+        );
+        // Punch exactly the wanted pages, now that data and stack exist, and
+        // keep the rest as owned segments so the holes stay the only free
+        // space the planner and the publisher can be offered.
+        let mut cursor = PAGE as u64;
+        for &(offset, len) in &wanted {
+            if cursor < offset {
+                reserved.push(Mapping {
+                    // SAFETY: a live slice of the reservation above.
+                    address: unsafe { address.cast::<u8>().add(cursor as usize) },
+                    len: usize::try_from(offset - cursor).unwrap(),
+                });
+            }
+            // SAFETY: this range is the fixture's own reservation, checked
+            // against the span above, and no child has forked from it yet.
+            assert_eq!(
+                unsafe { libc::munmap(address.cast::<u8>().add(offset as usize).cast(), len) },
+                0
+            );
+            cursor = offset.checked_add(len as u64).unwrap();
+        }
+        if (cursor as usize) < span {
+            reserved.push(Mapping {
+                // SAFETY: the reservation's live tail.
+                address: unsafe { address.cast::<u8>().add(cursor as usize) },
+                len: span - cursor as usize,
+            });
+        }
+        (oracle, reserved)
+    }
+
     /// Reserve source and fixture images together, then transfer disjoint,
     /// page-aligned ownership without ever unmapping a hole. Every region is
     /// within one rel32 envelope; the source snapshot remains exactly one page.

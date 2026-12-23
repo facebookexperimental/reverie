@@ -23,7 +23,7 @@ use liteinst::contracts::{
     AddressRange, CodeIdentity, EntryCompleteness, EntryObligation, EntryProvenance, LegalEntry,
     LegalEntrySet, PlanKind, QuiescenceLease, Refusal, ResumeObligation, SourceIdentity,
 };
-use liteinst::eviction::{EvictionKind, plan_successor};
+use liteinst::eviction::{EvictionKind, PlannedEviction, plan_successor_detailed};
 use liteinst::planner::HookSemantics;
 use liteinst::quiescent::{
     AllocationPolicy, InstallRequest, SearchPolicy, TacticPolicy, plan_install,
@@ -73,6 +73,93 @@ fn permissions(pointer: *mut u8, protection: i32) -> Result<(), Refusal> {
             std::io::Error::last_os_error().to_string(),
         ))
     }
+}
+
+/// The two pages a generated image at `target_offset` from the code page
+/// needs, in the form `NativeOracle::new_with_free_pages` takes. The code
+/// page is page-aligned, so an offset pages the same way its address does.
+fn image_pages(target_offset: i128) -> (u64, usize) {
+    (u64::try_from(target_offset).unwrap() & !4095, 8192)
+}
+
+/// Plan a required eviction, or say exactly what stood in the way.
+///
+/// These fixtures derive their image targets from frozen offsets around an
+/// anonymous code page, and the planner checks live `/proc/self/maps`, so
+/// whether a target is free depends on how the kernel happened to lay this
+/// binary out. A bare `AllocationUnavailable` can't tell those apart: it
+/// names neither the code page nor the mapping that collided, and the
+/// capture's `before.maps` predates the fixture, so the base isn't in it
+/// either. Recording the base, both policies' ranges, the planner's first
+/// attempts and every live mapping overlapping a wanted range makes the
+/// next refusal diagnosable from its own message.
+///
+/// The first attempt carries the verdict that matters. Only the preferred
+/// candidate can lie inside ranges this narrow -- later ones step 64 KiB
+/// and fail the range check whatever happens -- so a `prefix_count` of
+/// `None` there means the victim image had nowhere to go, while `Some(_)`
+/// means the victim placed and the selected pun didn't.
+fn plan_required(
+    name: &str,
+    request: &InstallRequest<'_>,
+    victim_allocation: &AllocationPolicy,
+) -> PlannedEviction {
+    let failure = match plan_successor_detailed(request, victim_allocation, BundleBudget::default())
+    {
+        Ok(planned) => return planned,
+        Err(failure) => failure,
+    };
+    let ranges = |policy: &AllocationPolicy| {
+        policy
+            .ranges
+            .iter()
+            .map(|range| format!("{:#x}-{:#x}", range.start(), range.end()))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let wanted: Vec<AddressRange> = request
+        .allocation
+        .ranges
+        .iter()
+        .chain(&victim_allocation.ranges)
+        .copied()
+        .collect();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let colliding: Vec<&str> = maps
+        .lines()
+        .filter(|line| {
+            let Some((lo, hi)) = line
+                .split_whitespace()
+                .next()
+                .and_then(|a| a.split_once('-'))
+            else {
+                return false;
+            };
+            let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16))
+            else {
+                return false;
+            };
+            wanted
+                .iter()
+                .any(|range| lo < range.end() && range.start() < hi)
+        })
+        .collect();
+    panic!(
+        "required {name} refused: {:?}; base={:#x} logical_pc={:#x} \
+         selected_ranges=[{}] selected_preferred={:#x?} \
+         victim_ranges=[{}] victim_preferred={:#x?} \
+         attempts={} first_attempts={:x?} colliding_maps={:?}",
+        failure.reason,
+        request.base_address,
+        request.logical_pc,
+        ranges(request.allocation),
+        request.allocation.preferred_address,
+        ranges(victim_allocation),
+        victim_allocation.preferred_address,
+        failure.attempts.len(),
+        &failure.attempts[..failure.attempts.len().min(4)],
+        colliding,
+    );
 }
 
 struct Puzzle {
@@ -126,7 +213,22 @@ pub fn run_native_state_covers_successor_eviction_into_b2_and_t1_puns() {
     let mut victim_entries = 0;
     let mut retained = Vec::new();
     for (index, puzzle) in puzzles.iter().enumerate() {
-        let mut oracle = NativeOracle::new(puzzle.code);
+        let free = puzzle.selected_len - puzzle.prefixes - 1;
+        let width = 1_usize << (8 * free);
+        let (mut oracle, reserved) = NativeOracle::new_with_free_pages(
+            puzzle.code,
+            &[
+                image_pages(
+                    i128::from(5 + puzzle.prefixes as u64)
+                        + i128::from(puzzle.selected_frozen as i32)
+                        + (width / 2) as i128,
+                ),
+                image_pages(
+                    i128::from(puzzle.selected_len as u64 + 5)
+                        + i128::from(puzzle.victim_displacement),
+                ),
+            ],
+        );
         let base = oracle.code.address();
         let victim = base + puzzle.selected_len as u64;
         let heads = puzzle.heads.map(|offset| base + offset as u64);
@@ -156,8 +258,6 @@ pub fn run_native_state_covers_successor_eviction_into_b2_and_t1_puns() {
                 .collect(),
             resumes: ResumeObligation::NoneExist,
         };
-        let free = puzzle.selected_len - puzzle.prefixes - 1;
-        let width = 1_usize << (8 * free);
         let selected_next = base + (5 + puzzle.prefixes) as u64;
         let selected_low =
             u64::try_from(i128::from(selected_next) + i128::from(puzzle.selected_frozen as i32))
@@ -208,8 +308,7 @@ pub fn run_native_state_covers_successor_eviction_into_b2_and_t1_puns() {
             plan_install(&request).unwrap_err(),
             Refusal::AllocationUnavailable
         );
-        let planned = plan_successor(&request, &victim_allocation, BundleBudget::default())
-            .unwrap_or_else(|error| panic!("required {} refused: {error:?}", puzzle.name));
+        let planned = plan_required(puzzle.name, &request, &victim_allocation);
         assert_eq!(planned.kind(), EvictionKind::Successor { victim });
         let bundle = planned.bundle();
         let steps = bundle.plan().steps();
@@ -425,7 +524,8 @@ pub fn run_native_state_covers_successor_eviction_into_b2_and_t1_puns() {
             );
             retired_comparisons += 1;
         }
-        retained.push(oracle);
+        // The held segments travel with the oracle they surround.
+        retained.push((oracle, reserved));
     }
     assert_eq!(installed_comparisons, 16);
     assert_eq!(retired_comparisons, 16);
@@ -455,7 +555,15 @@ pub fn run_native_successor_eviction_preserves_seven_byte_victim_fault() {
     assert_eq!(&code[7..10], &[0x48, 0x8b, 0x88]);
     assert_eq!(i32::from_le_bytes(code[10..14].try_into().unwrap()), 0);
     assert_eq!(&code[12..14], &[0, 0]);
-    let mut oracle = NativeOracle::new(&code);
+    let victim_displacement = 0x0032_3476_i32;
+    let selected_frozen = 0x3476_e900_u32; // overlay E9 76 34 fixes high bytes
+    let (mut oracle, _reserved) = NativeOracle::new_with_free_pages(
+        &code,
+        &[
+            image_pages(10 + i128::from(selected_frozen) + 128),
+            image_pages(12 + i128::from(victim_displacement)),
+        ],
+    );
     let base = oracle.code.address();
     let selected = base + 5;
     let victim = base + 7;
@@ -478,9 +586,7 @@ pub fn run_native_successor_eviction_preserves_seven_byte_victim_fault() {
     };
     // Distinct windows from both normal cases prevent retained generated
     // mappings from colliding if a source page address is later reused.
-    let victim_displacement = 0x0032_3476_i32;
     let victim_target = victim + 5 + victim_displacement as u64;
-    let selected_frozen = 0x3476_e900_u32; // overlay E9 76 34 fixes high bytes
     let selected_low = selected + 5 + u64::from(selected_frozen);
     let selected_target = selected_low + 128;
     let selected_pages = AddressRange::new(selected_target & !4095, 8192).unwrap();
@@ -515,8 +621,11 @@ pub fn run_native_successor_eviction_preserves_seven_byte_victim_fault() {
         plan_install(&request).unwrap_err(),
         Refusal::AllocationUnavailable
     );
-    let planned = plan_successor(&request, &victim_allocation, BundleBudget::default())
-        .expect("required seven-byte faulting victim eviction refused");
+    let planned = plan_required(
+        "seven-byte faulting victim eviction",
+        &request,
+        &victim_allocation,
+    );
     assert_eq!(planned.kind(), EvictionKind::Successor { victim });
     let bundle = planned.bundle();
     let steps = bundle.plan().steps();
@@ -714,7 +823,13 @@ pub fn run_native_successor_eviction_preserves_victim_rip_relative_data() {
 }
 
 fn run_additional_puzzle(puzzle: AdditionalPuzzle) {
-    let mut oracle = NativeOracle::new(&puzzle.code);
+    let (mut oracle, _reserved) = NativeOracle::new_with_free_pages(
+        &puzzle.code,
+        &[
+            image_pages(5 + i128::from(puzzle.selected_frozen) + 128),
+            image_pages(7 + i128::from(puzzle.victim_displacement)),
+        ],
+    );
     let base = oracle.code.address();
     let victim = base + 2;
     let source_code = &puzzle.code[..puzzle.function_len];
@@ -794,8 +909,7 @@ fn run_additional_puzzle(puzzle: AdditionalPuzzle) {
         plan_install(&request).unwrap_err(),
         Refusal::AllocationUnavailable
     );
-    let planned = plan_successor(&request, &victim_allocation, BundleBudget::default())
-        .unwrap_or_else(|error| panic!("required {} refused: {error:?}", puzzle.name));
+    let planned = plan_required(puzzle.name, &request, &victim_allocation);
     assert_eq!(planned.kind(), EvictionKind::Successor { victim });
     let bundle = planned.bundle();
     let steps = bundle.plan().steps();
