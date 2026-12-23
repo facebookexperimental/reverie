@@ -1464,6 +1464,63 @@ gated_test(
     test = "//hermetic_infra/reverie:reverie-linuxemu-unittest",
 )
 
+gated_test(
+    name = "reverie-linuxemu-direct-io-required",
+    env = {
+        "REVERIE_KVM_TEST_BROKER_LAUNCHER": "$(location :reverie-kvm-broker-test-launcher)",
+    },
+    # The direct-I/O case alone, required rather than counted. In
+    # :reverie-linuxemu-unittest-gated its statx-dioalign gate carries a
+    # SKIP-ISSUE (gates.bzl, minibeads dh-rzsf1y), and require_gates
+    # deliberately exempts a counted skip on a measured capability
+    # kind, so that target stays green on every host that lacks
+    # DIOALIGN. This target names the same probe without the citation,
+    # which makes an absent measurement a failure by name. A pass here
+    # therefore means the case executed.
+    #
+    # Provisioning is the missing piece, and this target does not
+    # supply it. Nothing in CI gives the fixture a directory on kernel
+    # ext4 or xfs: the measured hosts put /tmp, the checkout and scratch
+    # on btrfs or tmpfs, none of which reports DIOALIGN, and a FUSE
+    # ext4 image does not either. Whoever runs this target points
+    # REVERIE_DIRECT_IO_TEST_DIR at a private directory they provisioned
+    # (`-- --env REVERIE_DIRECT_IO_TEST_DIR=<dir>`); the fixture fails an
+    # unusable override by name, so no path belongs in the tree.
+    #
+    # CI builds this target and does not run it, and dropping the
+    # skip_test label is not the whole remaining change once a pool
+    # exists. gated_test routes only cpuid-only gates to remote
+    # execution, so this target would still land on mixed Sandcastle
+    # hosts without routing of its own. A provisioned directory also
+    # has to reach the fixture, which only looks at
+    # REVERIE_DIRECT_IO_TEST_DIR, /tmp, the temp directory and the
+    # binary's directory, so somebody puts the path in this target's
+    # environment or makes one of those defaults kernel ext4, with the
+    # right owner and permissions for every schedule the label removal
+    # re-enables. The original target's SKIP-ISSUE goes stale in
+    # whichever way that lands, so the follow-up also decides whether
+    # the duplicate gate in gates.bzl stays.
+    #
+    # The nightly Buck sweep is a separate decision, and this target
+    # does not make it. The sweep lists every reverie target and runs a
+    # plain buck2 test, which does not read CI labels, so it will run
+    # this target red every night until somebody provisions an ext4
+    # directory on the sweep host and passes the variable through,
+    # names an exclusion, or accepts the honest red.
+    gates = {
+        "executor::tests::positioned_vectored_io_preserves_direct_io_alignment_and_shape": (
+            "statx-dioalign",
+            "required: this target exists to execute the direct-I/O case, so a host whose fixture directories report no statx STATX_DIOALIGN (mask bit 0x2000 and both alignments nonzero on a real O_DIRECT file) fails it by name. Provision a private directory on kernel ext4 or xfs and point REVERIE_DIRECT_IO_TEST_DIR at it; minibeads dh-rzsf1y tracks provisioning one in CI",
+        ),
+    },
+    labels = ci.labels(ci.map(ci.skip_test())),
+    only_cases = [
+        "executor::tests::positioned_vectored_io_preserves_direct_io_alignment_and_shape",
+    ],
+    require_gates = True,
+    test = "//hermetic_infra/reverie:reverie-linuxemu-unittest",
+)
+
 rust_library(
     name = "reverie-kvm-core",
     srcs = glob(["reverie-kvm-core/src/**/*.rs"]),
