@@ -928,6 +928,49 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 }
 
+// Mapping-rendering tables for a future reserved-input interval
+// receipt, pinned from Linux v6.17 `fs/proc/task_mmu.c`. No classifier
+// or receipt exists yet. A classifier that later decides whether an
+// address interval lies in ordinary private anonymous storage must
+// consume exactly these spellings, and it may only narrow them without
+// re-review. Classification is by VMA identity (maps dev/inode/pathname
+// + perms + `VmFlags:`), never by smaps residency (`Anonymous:`,
+// RSS/PSS describe faulted folios). `authenticate_mapping` below
+// doesn't implement this classification: it only checks the sealed
+// page this backend mapped itself (exact range, `r--p`, inode `0`, no
+// pathname, and `sl` present), and no code enforces these tables.
+//
+// Pathname (`get_vma_name`, task_mmu.c:371-430; dev/inode from
+// `vm_file`, :463-468). Accepted (with `p`, dev `00:00`, inode `0`):
+// absent, `[heap]` (:416), `[stack]` (:421). v6.17 renders no legacy
+// `[stack:<tid>]`; do not add it. Anything outside that accepted set
+// is refused: the pin is total by complement, not by enumeration, so
+// a rendering named nowhere below still refuses. Refused by name:
+// any `/…` path (incl. `/memfd:…`, `/dev/…`), any ` (deleted)`
+// suffix, `[vdso]`, `[vvar]`, `[vsyscall]`, named-anonymous
+// `[anon:<name>]` (:426; anonymous storage, still refused),
+// `[anon_shmem:<name>]` (:392), and any arbitrary `vm_ops->name` or
+// `arch_vma_name` string (:400-408); also any joined-remainder
+// pathname containing spaces (allowlisted spellings are space-free).
+// Private `/dev/zero` refuses conservatively: `vma_set_anonymous`
+// clears `vm_ops`, not `vm_file` (mm.h:778-785; mem.c:511).
+//
+// `VmFlags:` mnemonics (`show_smap_vma_flags`, task_mmu.c:1061-1141;
+// unknown bits render `??` and reject until audited): `rd wr ex sh
+// mr mw me ms gd pf lo io sr rr dc de lf ac nr ht sf ar wf dd bt sd
+// mm hg nh mg um uw mt ui ss dp sl`. Reject set for the classifier:
+// `sh` or `ms` (shared), `pf` (PFNMAP), `mm` (MIXEDMAP, pure PFN
+// pages), `io`, `sf` (`VM_SYNC`, synchronous faults), `ht` (hugetlb),
+// `ss` (shadow stack), `um`/`uw`/`ui` (userfaultfd), `dp`
+// (`VM_DROPPABLE`, :1126; pages may disappear at any time,
+// mmap.c:509-510 — named explicitly, kept out of any allowlist), and
+// any unrecognized token (incl. `??`). Pkey bits render empty and
+// surface as `ProtectionKey:` (the mapping's key, not thread rights).
+// The mnemonic list is a union across configurations and
+// architectures, not any single kernel's table (`ar` and `bt`, say,
+// are the same bit), and tokens the reject set doesn't name — `de`,
+// `ar`, `bt` and `mt` among them — still need a disposition when a
+// classifier is reviewed.
 fn authenticate_mapping(
     task: &Stopped,
     layout: ReservedInputLayout,
