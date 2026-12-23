@@ -855,6 +855,85 @@ async fn a_step_trap_past_a_breakpoint_site_does_not_rewind_into_it() {
     assert_eq!(status, ExitStatus::Exited(0));
 }
 
+/// A resume for a process the session doesn't hold. The handler used
+/// to retry the packet's first action when it matched no inferior,
+/// so the session spun at full CPU in `vcont_resume_until_stop` and
+/// the client never got a reply; stacking the hanging tracer caught
+/// it in that loop with the guest already gone. The session walks
+/// the actions now and answers an error when none match, after which
+/// the real guest still resumes and exits.
+#[tokio::test]
+async fn resuming_a_process_the_session_does_not_hold_is_an_error_not_a_spin() {
+    let Guest { path, .. } = guest();
+    let status = debug_command_to_end::<NoopTool, _, _>(
+        Command::new(path),
+        "vcont-no-such-process",
+        false,
+        |mut remote| async move {
+            assert_eq!(remote.request("vCont;c:p7fffffff.-1").await, "E01");
+            assert_exited_zero(&remote.resume().await, "after the refused resume");
+        },
+    )
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
+/// A specific thread the session doesn't hold is the same miss. GDB
+/// puts a specific thread first in a multi-action packet, with the
+/// whole process behind it, and this form used to end the session
+/// with no reply instead of moving on, so a stale client never
+/// reached the later action that would have resumed the live
+/// process.
+#[tokio::test]
+async fn a_multi_action_vcont_reaches_a_live_action_after_specific_and_process_misses() {
+    let Guest { path, .. } = guest();
+    let status = debug_command_to_end::<NoopTool, _, _>(
+        Command::new(path),
+        "vcont-misses-then-live",
+        false,
+        |mut remote| async move {
+            let pid = remote.pid;
+            let end = remote
+                .request(&format!(
+                    "vCont;c:p7fffffff.7fffffff;c:p7fffffff.-1;c:p{pid:x}.-1"
+                ))
+                .await;
+            assert_exited_zero(&end, "after both forms of miss");
+        },
+    )
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
+/// Naming the live thread under another process doesn't resume it,
+/// because matching a ptid means checking both halves of it. The
+/// specific-thread arm used to look the tid up alone, so this packet
+/// ran the guest to its exit instead of missing.
+#[tokio::test]
+async fn naming_a_live_thread_under_another_process_does_not_resume_it() {
+    let Guest { path, .. } = guest();
+    let status = debug_command_to_end::<NoopTool, _, _>(
+        Command::new(path),
+        "vcont-wrong-process",
+        false,
+        |mut remote| async move {
+            let tid = remote
+                .thread
+                .split('.')
+                .nth(1)
+                .expect("the qC thread names a tid")
+                .to_owned();
+            assert_eq!(
+                remote.request(&format!("vCont;c:p7fffffff.{tid}")).await,
+                "E01"
+            );
+            assert_exited_zero(&remote.resume().await, "after the refused resume");
+        },
+    )
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
 /// A Tool whose signal callback injects `getpid` before it delivers SIGUSR1,
 /// so that the thread's latest stop is the injection's, not the signal's.
 #[derive(Default)]

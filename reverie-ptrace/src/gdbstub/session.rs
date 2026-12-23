@@ -477,11 +477,15 @@ impl Session {
         let mut inferiors = self.inferiors.lock().await;
 
         let to_resume: Vec<Pid> = match threadid.tid {
-            // vCont a specific ptid, such as $vCont;c:p2.2#..
-            IdKind::Id(tid) => {
-                inferiors.get(&tid).ok_or(Error::UnknownThread(tid))?;
-                vec![tid]
-            }
+            // vCont a specific ptid, such as $vCont;c:p2.2#.. Matching
+            // the whole ptid keeps a thread named under another process
+            // from resuming, and a thread the session doesn't hold
+            // matches nothing, just as a process it doesn't hold does.
+            IdKind::Id(_) => inferiors
+                .values()
+                .filter(|inferior| inferior.matches(&threadid))
+                .map(Inferior::gettid)
+                .collect(),
             // Invalid vCont
             IdKind::Any => {
                 return Err(Error::ThreadIdNotSpecified);
@@ -792,8 +796,14 @@ impl Session {
                 }
                 vCont::Actions(actions) => {
                     // `vCont` can encode multiple actions, but we should
-                    // resume only one matching ptid only (left-most).
-                    while let Some((action, threadid)) = actions.first() {
+                    // resume only one matching ptid only (left-most). An
+                    // action that matches no inferior moves on to the
+                    // next one, and a packet whose actions all miss is
+                    // an error: retrying the first action spun the
+                    // session forever when a client resumed a process
+                    // whose exit it had already been told about.
+                    let mut handled = false;
+                    for (action, threadid) in &actions {
                         let resume = match action {
                             ResumeAction::Step(step) => ResumeInferior {
                                 action: ResumeAction::Step(*step),
@@ -835,9 +845,13 @@ impl Session {
                                     self.current = Some(switch_to);
                                 }
                                 reason.write_response(writer);
+                                handled = true;
                                 break;
                             }
                         }
+                    }
+                    if !handled {
+                        writer.put_str("E01");
                     }
                 }
             },
