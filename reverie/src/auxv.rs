@@ -282,6 +282,18 @@ mod tests {
         );
     }
 
+    /// The frame builder's stack budget is this advertised value, so a
+    /// reservation it admits can't outgrow a stack a guest sized from the
+    /// auxiliary vector.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_signal_frame_budget_is_the_advertised_minimum() {
+        assert_eq!(
+            canonical_auxv_value(AT_MINSIGSTKSZ),
+            Some(reverie_signal::frame::SIGNAL_FRAME_STACK_BUDGET as libc::c_ulong),
+        );
+    }
+
     #[test]
     fn smoke() {
         let map = Auxv::new(Pid::this()).unwrap();

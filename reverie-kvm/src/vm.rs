@@ -119,7 +119,9 @@ use crate::signal::SIGNAL_UCONTEXT_FLAGS;
 use crate::signal::Sigcontext;
 use crate::signal::SignalFrameLayout;
 use crate::signal::Ucontext;
+use crate::signal::XSAVE_SIGNAL_SIZE;
 use crate::signal::XsaveImage;
+use crate::signal::validate_xsave_reservation;
 use crate::stats::KvmBackendStats;
 use crate::stats::KvmExitCollector;
 use crate::step_filter::StepClass;
@@ -2144,6 +2146,13 @@ pub struct KvmBackend {
     pub(crate) root_pid: i32,
     /// Task IDs each new guest task spends (`set_ids_per_task`).
     pub(crate) ids_per_task: i32,
+    // Bytes reserved below a signal frame's ceiling for the XSAVE image
+    // (`set_signal_xsave_reservation`), fixed before an image loads and
+    // inherited by every fork, vfork and thread child. An exec keeps this
+    // backend, so it keeps the value whether it succeeds or fails. The
+    // image written inside the reservation is always the backend's own
+    // `XSAVE_SIGNAL_SIZE` bytes; only placement follows the reservation.
+    signal_xsave_reservation: usize,
     // One optional collector is shared by every fork and thread backend in the
     // guest tree. `None` is the allocation-free, update-free default.
     pub(crate) exit_collector: Option<Arc<KvmExitCollector>>,
@@ -2583,6 +2592,7 @@ impl KvmBackend {
             native_exit_broker: None,
             root_pid: 1,
             ids_per_task: reverie::task_ids::LINUX_IDS_PER_TASK,
+            signal_xsave_reservation: XSAVE_SIGNAL_SIZE,
             exit_collector: None,
             abandoned_runs: Arc::default(),
             pending_segment: None,
@@ -2755,6 +2765,33 @@ impl KvmBackend {
             loaded.ids_per_task = ids_per_task;
         }
         Ok(())
+    }
+
+    /// Reserves `bytes` below a signal frame's ceiling for the XSAVE image,
+    /// placing frames where a Linux machine whose kernel image is that wide
+    /// puts them. The backend still writes only its own fixed image (x87,
+    /// SSE and YMM; `XSAVE_SIGNAL_SIZE` bytes with its trailer) at the
+    /// reserved address and leaves the rest as ordinary guest stack, and
+    /// `rt_sigreturn` still reads only the image the handler names, so a
+    /// wider reservation never invents state the vCPU doesn't have. The
+    /// default is the image's own width. Call it before loading an image:
+    /// the value is fixed for the whole guest tree, inherited by every fork,
+    /// vfork and thread child and kept across exec, and changing it once an
+    /// image stands is refused, as is a width outside the supported stack
+    /// budget (`validate_xsave_reservation`).
+    pub fn set_signal_xsave_reservation(&mut self, bytes: usize) -> Result<()> {
+        AbandonedRuns::admit(&self.abandoned_runs)?;
+        if self.static_elf.is_some() {
+            return Err(Error::InvalidSignalXsaveReservation(bytes));
+        }
+        self.signal_xsave_reservation = validate_xsave_reservation(bytes)
+            .map_err(|_| Error::InvalidSignalXsaveReservation(bytes))?;
+        Ok(())
+    }
+
+    /// The XSAVE placement reservation in force, in bytes.
+    pub fn signal_xsave_reservation(&self) -> usize {
+        self.signal_xsave_reservation
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -3873,6 +3910,7 @@ impl KvmBackend {
             child_executor.bind_address_space(&child.memory);
         }
         child.exit_collector = self.exit_collector.clone();
+        child.signal_xsave_reservation = self.signal_xsave_reservation;
         child.teardown_sink = self.teardown_sink.clone();
         if !shared_file_snapshot {
             write_tid_best_effort(&mut child.memory, child_tid, child_pid);
@@ -4248,6 +4286,7 @@ impl KvmBackend {
                         .map(|failure| failure.for_thread(Pid::from_raw(child_tid))),
                 );
                 child.exit_collector = self.exit_collector.clone();
+                child.signal_xsave_reservation = self.signal_xsave_reservation;
                 child.teardown_sink = self.teardown_sink.clone();
                 child
                     .memory
@@ -5112,6 +5151,7 @@ impl KvmBackend {
                 child.thread_ownership = self.thread_ownership;
                 child.set_tool_failure(self.tool_failure.clone());
                 child.exit_collector = self.exit_collector.clone();
+                child.signal_xsave_reservation = self.signal_xsave_reservation;
                 child.teardown_sink = self.teardown_sink.clone();
                 child
                     .memory
@@ -6309,7 +6349,11 @@ impl KvmBackend {
                     return Ok(None);
                 }
             };
-        let layout = match SignalFrameLayout::below(stack_top, reserve_red_zone) {
+        let layout = match SignalFrameLayout::below_with_reservation(
+            stack_top,
+            reserve_red_zone,
+            self.signal_xsave_reservation,
+        ) {
             Ok(layout) => layout,
             Err(_) => {
                 executor.force_frame_failure_exit();
@@ -6359,6 +6403,20 @@ impl KvmBackend {
                 .user()
                 .copy_to_user(layout.xsave_address, xsave.bytes())
                 .is_err()
+            // The kernel whose placement the reservation follows writes
+            // that whole span, so a guard or read-only page in the part
+            // this backend leaves as guest stack still fails its copy and
+            // kills the group. Probe the reservation without writing it.
+            // The span ends with the reservation, not at the ceiling,
+            // because Linux doesn't write the alignment bytes above its
+            // image, and it doesn't write the gap below the image either;
+            // refusing those would invent failures it hasn't got.
+            || self
+                .memory
+                .user()
+                .user_writable_prefix(layout.xsave_address, self.signal_xsave_reservation)
+                .ok()
+                != Some(self.signal_xsave_reservation)
         {
             executor.force_frame_failure_exit();
             return Ok(None);

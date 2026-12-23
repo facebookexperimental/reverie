@@ -482,6 +482,12 @@ pub enum Error {
     #[error("invalid KVM task IDs per task {0}")]
     InvalidTaskIdStep(i32),
 
+    /// The signal-frame XSAVE placement reservation is outside the
+    /// supported stack budget, or it changed after an image was loaded, so
+    /// part of a guest tree would place its frames differently.
+    #[error("invalid KVM signal XSAVE placement reservation {0} bytes")]
+    InvalidSignalXsaveReservation(usize),
+
     /// A guest-memory access fell outside the registered mapping.
     #[error(
         "guest memory access is out of bounds: address={address:#x}, length={length:#x}, mapping={guest_base:#x}..{guest_end:#x}"

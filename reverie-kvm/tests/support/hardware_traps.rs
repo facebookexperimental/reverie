@@ -380,3 +380,101 @@ fn hardware_traps_settle_tool_delivery_permits() {
     expected.sort_unstable();
     assert_eq!(deaths, expected, "receipts: {receipts:?}");
 }
+
+/// A returning handler checks its own frame: where the frame and the XSAVE
+/// image stand for the reservation it's given, what the image truthfully
+/// says, and what `rt_sigreturn` restores. The guest states Linux's
+/// placement rule itself (the greatest 64-aligned image whose reservation
+/// ends at or below the ceiling, the frame 456 bytes below it), so the
+/// expected addresses don't come from the layout under test, and its entry
+/// stub records the raw stack pointer and floating-point state before any
+/// compiler prologue.
+const SIGNAL_FRAME_SOURCE: &str = include_str!("../fixtures/signal_frame_placement.c");
+
+#[test]
+fn signal_frame_placement_and_return() {
+    if !kvm_available("signal_frame_placement_and_return") {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let executable = compile_c_program(&directory.0, "signal-frame-placement", SIGNAL_FRAME_SOURCE);
+    let image = std::fs::read(&executable).unwrap();
+    // One process per variant. The default width and a wider reservation
+    // run the same checks, so losing the reservation, shifting frames by a
+    // fixed 1,600 bytes (the alt8 ceiling moves 1,664), reporting the
+    // reservation as the image's size, or discarding a handler's edit each
+    // fail the guest's own assertions. The exact-base boundary and the
+    // guarded spare span run only at the wider width, where the marginal
+    // stack is one Linux admits and the unwritten reservation exists.
+    let variants = [
+        "alt0",
+        "alt8",
+        "ordinary",
+        "nested",
+        "async",
+        "edit",
+        "redirect",
+        "nullfp",
+        "spare",
+        "autodisarm",
+        "ymm",
+        "fork",
+        "thread",
+        "vfork",
+        "failexec",
+        "exec",
+    ];
+    for reservation in [None, Some(2444usize)] {
+        let width = reservation.unwrap_or(836).to_string();
+        for variant in variants.into_iter().chain(
+            reservation
+                .map(|_| ["boundary", "guarded"])
+                .into_iter()
+                .flatten(),
+        ) {
+            let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
+            assert_eq!(backend.signal_xsave_reservation(), 836);
+            if let Some(bytes) = reservation {
+                backend.set_signal_xsave_reservation(bytes).unwrap();
+                assert_eq!(backend.signal_xsave_reservation(), bytes);
+            }
+            backend
+                .install_static_elf_with_context(
+                    &image,
+                    &[
+                        executable.to_str().unwrap(),
+                        &width,
+                        variant,
+                        executable.to_str().unwrap(),
+                    ],
+                    &["PATH=/usr/bin:/bin"],
+                    &directory.0,
+                )
+                .unwrap();
+            // The width is fixed once an image stands.
+            assert!(backend.set_signal_xsave_reservation(836).is_err());
+            let (code, stdout, stderr) = backend.run_static_elf_captured().unwrap();
+            let stdout = String::from_utf8_lossy(&stdout);
+            assert_eq!(
+                code,
+                0,
+                "{variant} at {width} bytes: {stdout} {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert!(
+                stdout.contains(&format!("reservation={width} failures=0")),
+                "{variant} at {width} bytes: {stdout}"
+            );
+            assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+        }
+    }
+    // Widths the stack budget refuses never reach a guest.
+    let mut backend = KvmBackend::new(16 * 1024 * 1024).unwrap();
+    for bytes in [0, 835, 15865, usize::MAX] {
+        assert!(
+            backend.set_signal_xsave_reservation(bytes).is_err(),
+            "{bytes}"
+        );
+        assert_eq!(backend.signal_xsave_reservation(), 836);
+    }
+}

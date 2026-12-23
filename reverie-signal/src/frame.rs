@@ -35,6 +35,11 @@ pub const RT_SIGFRAME_SIZE: usize = 8 + UCONTEXT_SIZE + SIGINFO_SIZE;
 pub const RT_SIGRETURN_SIZE: usize = 8 + UCONTEXT_SIZE;
 pub const XSAVE_SIZE: usize = 832;
 pub const XSAVE_SIGNAL_SIZE: usize = XSAVE_SIZE + 4;
+/// The stack budget one signal frame may take: the canonical 16 KiB
+/// `AT_MINSIGSTKSZ` every backend advertises (`reverie::auxv`), which has to
+/// cover the XSAVE reservation, the fixed frame below it, and the alignment
+/// rounding between the ceiling and the image.
+pub const SIGNAL_FRAME_STACK_BUDGET: usize = 16 * 1024;
 
 pub const SIGNAL_RED_ZONE: u64 = 128;
 pub const SIGNAL_STACK_ALIGNMENT: u64 = 16;
@@ -90,6 +95,8 @@ const XSTATE_RESERVED_END: usize = 576;
 pub enum SignalFrameError {
     #[error("signal stack address overflow")]
     AddressOverflow,
+    #[error("signal XSAVE placement reservation is outside the supported stack budget")]
+    InvalidXsaveReservation,
     #[error("signal frame has an invalid user code or stack selector")]
     InvalidSelectors,
     #[error("signal frame has a non-canonical address")]
@@ -490,19 +497,59 @@ pub struct SignalFrameLayout {
     pub xsave_address: u64,
 }
 
+/// Whether `reservation` can place a signal frame: at least the
+/// [`XSAVE_SIGNAL_SIZE`] bytes the image itself occupies, and small enough
+/// that the whole frame still fits a stack of [`SIGNAL_FRAME_STACK_BUDGET`]
+/// bytes at every ceiling alignment. The frame below the image takes 456
+/// bytes (the 440-byte `rt_sigframe` and its 16-byte gap), rounding the
+/// image down to 64 bytes takes at most 63 more, and Linux keeps a stack's
+/// base outside it, so the budget carries those 520 bytes beside the
+/// reservation.
+pub fn validate_xsave_reservation(reservation: usize) -> Result<usize, SignalFrameError> {
+    let total = reservation
+        .checked_add(456 + XSAVE_ALIGNMENT as usize)
+        .ok_or(SignalFrameError::InvalidXsaveReservation)?;
+    if reservation < XSAVE_SIGNAL_SIZE || total > SIGNAL_FRAME_STACK_BUDGET {
+        return Err(SignalFrameError::InvalidXsaveReservation);
+    }
+    Ok(reservation)
+}
+
 impl SignalFrameLayout {
     pub fn below(stack_top: u64, reserve_red_zone: bool) -> Result<Self, SignalFrameError> {
+        Self::below_with_reservation(stack_top, reserve_red_zone, XSAVE_SIGNAL_SIZE)
+    }
+
+    /// [`Self::below`], placing the XSAVE image as if it occupied
+    /// `reservation` bytes below the ceiling. Placement and payload stay
+    /// separate contracts: a caller whose machine should put its frames
+    /// where another Linux machine puts them, one whose kernel image is
+    /// wider than the state this backend has, reserves that width here and
+    /// still writes only the truthful [`XSAVE_SIGNAL_SIZE`]-byte image at
+    /// `xsave_address`, leaving the rest of the reservation as the guest's
+    /// ordinary stack bytes. Linux rounds the image down to 64 bytes from
+    /// the ceiling minus its own image size (`fpu__alloc_mathframe`,
+    /// arch/x86/kernel/fpu/signal.c), so the reservation enters before the
+    /// rounding; shifting a finished layout by a fixed difference would
+    /// land one alignment step out for the ceilings whose rounding the
+    /// wider image crosses.
+    pub fn below_with_reservation(
+        stack_top: u64,
+        reserve_red_zone: bool,
+        reservation: usize,
+    ) -> Result<Self, SignalFrameError> {
+        let reservation = validate_xsave_reservation(reservation)?;
         let ceiling = stack_top
             .checked_sub(if reserve_red_zone { SIGNAL_RED_ZONE } else { 0 })
             .ok_or(SignalFrameError::AddressOverflow)?;
         // Linux discards the interrupted stack's red-zone reservation when it
         // switches to a fresh alternate stack, but reserves it for an ordinary
-        // or nested signal frame. Pack the XSAVE image from the actual ceiling
+        // or nested signal frame. Pack the reservation from the actual ceiling
         // so an exactly-sized alternate stack is not rejected by padding that
         // the ABI does not require.
         let xsave_address = align_down(
             ceiling
-                .checked_sub(XSAVE_SIGNAL_SIZE as u64)
+                .checked_sub(reservation as u64)
                 .ok_or(SignalFrameError::AddressOverflow)?,
             XSAVE_ALIGNMENT,
         );
@@ -1005,6 +1052,112 @@ mod tests {
             !layout.fits_above(0x1_0000),
             "Linux placement puts this boundary frame below the alternate stack base",
         );
+    }
+
+    #[test]
+    fn a_wider_reservation_places_the_frame_where_linux_places_that_image() {
+        // Expected values come from Linux's rule stated independently: the
+        // image is the greatest 64-aligned address whose reservation ends
+        // at or below the ceiling, and the frame ends it 456 bytes lower.
+        // They aren't derived by calling the layout under test.
+        let expected = |ceiling: u64, reservation: u64| {
+            let mut image = ceiling & !63;
+            while image + reservation > ceiling {
+                image -= 64;
+            }
+            (image - 456, image)
+        };
+        // The two geometries that separate a reservation from a fixed
+        // shift: 2,444 differs from 836 by 1,608, and rounding makes the
+        // move 1,600 at one ceiling and 1,664 at the next.
+        for (ceiling, old, new) in [
+            (0x1_0000, (0xfab8, 0xfc80), (0xf478, 0xf640)),
+            (0x1_0008, (0xfaf8, 0xfcc0), (0xf478, 0xf640)),
+        ] {
+            let layout = SignalFrameLayout::below(ceiling, false).unwrap();
+            assert_eq!((layout.frame_address, layout.xsave_address), old);
+            let layout = SignalFrameLayout::below_with_reservation(ceiling, false, 2444).unwrap();
+            assert_eq!((layout.frame_address, layout.xsave_address), new);
+        }
+        // Every ceiling alignment, fresh and red-zone-adjusted, for both
+        // widths. The move is 1,664 exactly for residues 4 through 11, so a
+        // constant 1,600-byte adjustment fails eight of the 64.
+        for residue in 0..64u64 {
+            for reserve_red_zone in [false, true] {
+                let top = 0x7fff_0000_0000 + residue + if reserve_red_zone { 128 } else { 0 };
+                let ceiling = 0x7fff_0000_0000 + residue;
+                for reservation in [836usize, 2444, 15864] {
+                    let layout = SignalFrameLayout::below_with_reservation(
+                        top,
+                        reserve_red_zone,
+                        reservation,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        (layout.frame_address, layout.xsave_address),
+                        expected(ceiling, reservation as u64),
+                        "residue {residue}, red zone {reserve_red_zone}, {reservation} bytes",
+                    );
+                    assert!(layout.fits_above(layout.frame_address - 1));
+                    assert!(!layout.fits_above(layout.frame_address));
+                    assert!(!layout.fits_above(layout.frame_address + 1));
+                }
+                let old = SignalFrameLayout::below(top, reserve_red_zone).unwrap();
+                let new =
+                    SignalFrameLayout::below_with_reservation(top, reserve_red_zone, 2444).unwrap();
+                assert_eq!(
+                    old.xsave_address - new.xsave_address,
+                    if (4..=11).contains(&residue) {
+                        1664
+                    } else {
+                        1600
+                    },
+                    "residue {residue}",
+                );
+            }
+        }
+        // The widest reservation the budget admits still fits a budget-sized
+        // stack at the worst alignment, strictly above its base.
+        for residue in 0..64u64 {
+            let base = 0x1_0000 + residue;
+            let layout = SignalFrameLayout::below_with_reservation(
+                base + SIGNAL_FRAME_STACK_BUDGET as u64,
+                false,
+                15864,
+            )
+            .unwrap();
+            assert!(layout.fits_above(base), "residue {residue}");
+        }
+        for reservation in [0, 512, 835, 15865, SIGNAL_FRAME_STACK_BUDGET, usize::MAX] {
+            assert_eq!(
+                validate_xsave_reservation(reservation),
+                Err(SignalFrameError::InvalidXsaveReservation),
+                "{reservation} bytes",
+            );
+            assert_eq!(
+                SignalFrameLayout::below_with_reservation(0x1_0000, false, reservation),
+                Err(SignalFrameError::InvalidXsaveReservation),
+            );
+        }
+        assert_eq!(validate_xsave_reservation(836), Ok(836));
+        assert_eq!(validate_xsave_reservation(15864), Ok(15864));
+        // Underflow stays an address error at either width, never a shrunk
+        // reservation.
+        for reservation in [836, 2444] {
+            for top in [0, 127, 456, 2444, 2951] {
+                if top < 456 + reservation as u64 {
+                    assert_eq!(
+                        SignalFrameLayout::below_with_reservation(top, false, reservation),
+                        Err(SignalFrameError::AddressOverflow),
+                        "top {top:#x}, {reservation} bytes",
+                    );
+                }
+            }
+            assert_eq!(
+                SignalFrameLayout::below_with_reservation(127, true, reservation),
+                Err(SignalFrameError::AddressOverflow),
+            );
+        }
     }
 
     #[test]
