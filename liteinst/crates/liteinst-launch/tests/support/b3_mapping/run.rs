@@ -810,7 +810,26 @@ pub fn timeout(fixture: Arc<Fixture>, rows: Arc<Vec<raw::Observation>>) {
     // Three sequential existing bounds: constructor, mmap, then RX capture.
     let witness = match waiting.recv_timeout(3 * TIMEOUT) {
         Ok(value) => value,
-        Err(_) => std::process::abort(),
+        // The ready sender lives in the resolver, so it drops with the
+        // session when the worker ends before the resolver ever blocks --
+        // a panic in `completion`, say. That's a finished worker with a
+        // panic to report, not a wedged one, and aborting would throw the
+        // panic away: libtest captures the worker's stderr, so the run
+        // would show a bare SIGABRT after "started", with the one message
+        // that named the defect lost in the captured buffer.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            match finished.recv_timeout(TIMEOUT) {
+                Ok(Err(payload)) => {
+                    let _ = worker.join();
+                    std::panic::resume_unwind(payload)
+                }
+                Ok(Ok(())) => {
+                    panic!("mapping timeout worker finished without blocking in the resolver")
+                }
+                Err(_) => std::process::abort(),
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => std::process::abort(),
     };
     let cleanup_until = witness.until + TIMEOUT;
     while !gone(&witness.pin) {
