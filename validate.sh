@@ -177,7 +177,9 @@ if [[ $VALIDATION_COMMIT != unknown ]] && ((VALIDATION_TREE_DIRTY == 0)); then
 else
     VALIDATION_COMMIT_ANCHORED=0
 fi
-if [[ -d $ROOT_DIR/target/debug/deps ]]; then
+# Cargo 1.100 replaced the shared deps/ with a directory per unit under
+# build/, so either one's presence means an earlier build wrote here.
+if [[ -d $ROOT_DIR/target/debug/deps || -d $ROOT_DIR/target/debug/build ]]; then
     VALIDATION_CACHE_STATE=warm
 else
     VALIDATION_CACHE_STATE=cold

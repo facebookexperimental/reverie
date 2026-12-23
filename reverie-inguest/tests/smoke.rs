@@ -35,13 +35,21 @@ use reverie_inguest::configure_command;
 fn preload_path() -> PathBuf {
     let probe = PathBuf::from(env!("CARGO_BIN_EXE_reverie-inguest-probe"));
     let target = probe.parent().unwrap();
-    [
-        target.join("libreverie_inguest.so"),
-        target.join("deps/libreverie_inguest.so"),
-    ]
+    reverie_inguest::cargo_layout::cargo_sibling_artifact_candidates(
+        target,
+        "libreverie_inguest.so",
+    )
     .into_iter()
     .find(|path| path.is_file())
-    .expect("cargo did not build the preload cdylib")
+    .unwrap_or_else(|| {
+        panic!(
+            "no preload cdylib beside {}; Cargo 1.100 uplifts a cdylib to the \
+             profile root only when a selection asks for it, so build it first \
+             with `cargo build -p reverie-inguest --lib` (validate.sh builds the \
+             workspace before it tests)",
+            probe.display()
+        )
+    })
 }
 
 fn run(program: &str, args: &[&str], tool: BuiltinTool) -> Output {

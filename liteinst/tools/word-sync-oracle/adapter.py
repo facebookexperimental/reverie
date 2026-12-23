@@ -344,11 +344,25 @@ def cargo_owner(row, packages, data):
                 target_source=identity(source), owner=str(owner))
 
 
+def cargo_unit_directory(package, artifact, hash16):
+    """The one directory Cargo may have written this unit's output into.
+
+    Through 1.99 every unit shared target/debug/deps. Cargo 1.100 gives each
+    unit target/debug/build/<package>/<hash>/out, where the hash is the one
+    in the artifact's own name, so this binds the directory to the artifact
+    rather than accepting anything under build/.
+    """
+    profile = ROOT / "target/debug"
+    assert artifact.parent in (profile / "deps",
+                               profile / "build" / package / hash16 / "out"), artifact
+
+
 def cargo_dependencies(row, rlib, rmeta, dep, owner, data):
     """Bind the actual three rustc depfile targets, including Cargo's root alias."""
     target = row["target"]["name"]
-    assert rmeta.parent == ROOT / "target/debug/deps"
-    assert re.fullmatch(r"lib" + re.escape(target) + r"-[0-9a-f]{16}\.rmeta", rmeta.name)
+    match = re.fullmatch(r"lib" + re.escape(target) + r"-([0-9a-f]{16})\.rmeta", rmeta.name)
+    assert match is not None, rmeta
+    cargo_unit_directory(PACKAGE_NAMES[target], rmeta, match.group(1))
     hashed_rlib = regular(rmeta.with_suffix(".rlib"))
     assert dep == rmeta.with_name(rmeta.name.removeprefix("lib").removesuffix(".rmeta") + ".d")
     if target == "liteinst2":

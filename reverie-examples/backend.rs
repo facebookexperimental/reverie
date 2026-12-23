@@ -50,16 +50,9 @@ pub struct Preload<'a> {
 /// The example preload beside `executable`, as cargo lays out its binaries.
 pub fn default_preload_path(executable: &Path) -> Option<std::path::PathBuf> {
     let parent = executable.parent()?;
-    [
-        parent.join("libreverie_examples.so"),
-        parent.join("deps/libreverie_examples.so"),
-        parent
-            .parent()
-            .unwrap_or(parent)
-            .join("libreverie_examples.so"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    reverie::cargo_layout::cargo_sibling_artifact_candidates(parent, "libreverie_examples.so")
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 /// Run the program `args` names, with its arguments and environment, under

@@ -317,23 +317,16 @@ pub(crate) fn default_preload_path() -> io::Result<PathBuf> {
     let parent = executable.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "launcher executable has no parent")
     })?;
-    [
-        parent.join("libreverie_examples.so"),
-        parent.join("deps/libreverie_examples.so"),
-        parent
-            .parent()
-            .unwrap_or(parent)
-            .join("libreverie_examples.so"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "cannot find libreverie_examples.so beside {}",
-                executable.display()
-            ),
-        )
-    })
+    reverie::cargo_layout::cargo_sibling_artifact_candidates(parent, "libreverie_examples.so")
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "cannot find libreverie_examples.so beside {}",
+                    executable.display()
+                ),
+            )
+        })
 }

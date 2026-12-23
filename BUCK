@@ -1938,7 +1938,7 @@ rust_library(
 
 rust_library(
     name = "reverie-inguest",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     autocargo = {
         "cargo_target_config": {
             "crate_type": [
@@ -2129,7 +2129,7 @@ rust_library(
 # twice, which a static (opt) link refuses.
 rust_library(
     name = "reverie-inguest-exec-stop",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -2177,7 +2177,7 @@ rust_library(
 # `private-libc-exports` stays with the private image's own build.
 rust_library(
     name = "reverie-inguest-exec-stop-private",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -2221,7 +2221,7 @@ rust_library(
 # declares: `launcher` (which implies `coordinator-rpc`) and `rcb-clock`.
 rust_library(
     name = "reverie-inguest-liteinst",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     compatible_with = [
         "ovr_config//os:linux-arm64",
@@ -2270,7 +2270,7 @@ rust_library(
 # report it incompatible/skipped. Remove both gates there.
 rust_library(
     name = "reverie-inguest-liteinst-allocator-fixture",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -2313,7 +2313,7 @@ rust_library(
 # under test kills (https://github.com/rrnewton/reverie/issues/867).
 rust_unittest(
     name = "reverie-inguest-unittest",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
@@ -2351,7 +2351,7 @@ rust_unittest(
 # the same crate with that feature so those tests run in CI.
 rust_unittest(
     name = "reverie-inguest-unittest-launcher",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
@@ -2392,7 +2392,7 @@ rust_unittest(
 # configuration, which neither unittest above enables.
 rust_unittest(
     name = "reverie-inguest-unittest-fixed-gates",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
@@ -2462,7 +2462,10 @@ _INGUEST_EMBEDDED_SRCS = glob([
 
 rust_library(
     name = "reverie-inguest-test-features",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + _INGUEST_EMBEDDED_SRCS,
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie/src/cargo_layout.rs"]
+    + _INGUEST_EMBEDDED_SRCS,
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -3023,7 +3026,10 @@ _LITEINST_TEST_FEATURES = [
 
 rust_library(
     name = "reverie-inguest-liteinst-test-features",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + _INGUEST_EMBEDDED_SRCS,
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie/src/cargo_layout.rs"]
+    + _INGUEST_EMBEDDED_SRCS,
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -3913,8 +3919,8 @@ _EXAMPLES_TESTS = [
     for f in glob(["reverie-examples/tests/*.rs"], exclude = ["reverie-examples/tests/e2e_compare_coverage.rs", "reverie-examples/tests/e2e_run_ledger.rs"])
 ]
 
-# Tests that find libreverie_examples.so beside their own executable (Cargo's
-# target/<profile>/deps), which a Buck test executable never has: their gated
+# Tests that find libreverie_examples.so beside their own executable (the
+# Cargo profile root), which a Buck test executable never has: their gated
 # tests run a copy placed beside it (fb-only/defs.bzl).
 _EXAMPLES_COPIED_TESTS = ["liteinst"]
 
@@ -3932,6 +3938,7 @@ _EXAMPLES_TEST_DEPS = {
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:tempfile",
+        ":reverie",
         ":reverie-liteinst-sitepatch",  # @manual name:reverie_liteinst
     ],
 }

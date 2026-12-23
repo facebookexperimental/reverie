@@ -133,7 +133,11 @@ impl Elf {
             let names = &self.bytes[names_offset..names_offset.checked_add(names_len).unwrap()];
             let entries =
                 &self.bytes[section[4] as usize..(section[4] as usize).checked_add(size).unwrap()];
-            for entry in entries.chunks_exact(24) {
+            // The size check above makes this whole entries; as_chunks would
+            // otherwise hand back a remainder nobody looked at.
+            let (entries, remainder) = entries.as_chunks::<24>();
+            assert!(remainder.is_empty());
+            for entry in entries {
                 if name(names, u32_at(entry, 0) as usize) == wanted.as_bytes() {
                     assert_ne!(u16_at(entry, 6), 0);
                     found.push(u64_at(entry, 8));

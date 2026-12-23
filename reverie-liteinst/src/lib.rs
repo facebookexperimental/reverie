@@ -249,18 +249,14 @@ fn preload_library_beside(executable: &std::path::Path) -> io::Result<PathBuf> {
     let parent = executable.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "current executable has no parent")
     })?;
-    [
-        parent.join("libreverie_liteinst_preload.so"),
-        parent.join("deps/libreverie_liteinst_preload.so"),
-        parent
-            .parent()
-            .unwrap_or(parent)
-            .join("libreverie_liteinst_preload.so"),
-        // A warm pre-split Cargo tree may retain the old core cdylib under this
-        // canonical installed name. Prefer every new leaf before that fallback.
-        parent.join("libreverie_liteinst.so"),
-    ]
+    reverie::cargo_layout::cargo_sibling_artifact_candidates(
+        parent,
+        "libreverie_liteinst_preload.so",
+    )
     .into_iter()
+    // A warm pre-split Cargo tree may retain the old core cdylib under this
+    // canonical installed name. Prefer every new leaf before that fallback.
+    .chain([parent.join("libreverie_liteinst.so")])
     .find(|path| path.is_file())
     .ok_or_else(|| {
         io::Error::new(

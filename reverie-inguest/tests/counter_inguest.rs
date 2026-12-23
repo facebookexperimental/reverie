@@ -404,12 +404,14 @@ fn baseline_bin(env_name: &str, file_name: &str) -> PathBuf {
         );
         return path;
     }
-    // Beside the test binary: <target>/<profile>/deps/<test> has the
-    // example binaries in <target>/<profile>/ when they were built
-    // into the same target directory.
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent()?.parent().map(|dir| dir.join(file_name)));
+    // In the profile this test binary was built into, when the example
+    // binaries were built into the same target directory. Cargo 1.100 puts
+    // the test binary in its own unit directory four levels below that
+    // profile, where 1.99 put it one level below, in deps/.
+    let beside = std::env::current_exe().ok().and_then(|exe| {
+        reverie_inguest::cargo_layout::cargo_unit_profile_dir(exe.parent()?)
+            .map(|profile| profile.join(file_name))
+    });
     match beside {
         Some(path) if path.is_file() => path,
         other => panic!(

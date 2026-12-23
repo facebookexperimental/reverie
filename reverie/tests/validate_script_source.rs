@@ -60,7 +60,7 @@ fi"#;
 fn e2e_build_uses_an_isolated_cargo_target_dir() {
     // The DAG's shared target is also populated by build.test_binaries with
     // $STABLE_FEATURES. The e2e runner intentionally builds with defaults,
-    // so sharing target/debug/deps lets the two feature graphs replace the
+    // so sharing one profile root lets the two feature graphs replace the
     // same unhashed libreverie_examples.so. Its build must therefore use a
     // distinct Cargo target directory and look for its binaries there.
     assert!(
@@ -82,10 +82,15 @@ fn validation_dag_builds_once_and_counts_every_test_node() {
         VALIDATE_DAG.contains("cargo nextest list --workspace --features \\\"$STABLE_FEATURES\\\"")
     );
     assert!(VALIDATE_DAG.contains("--binaries-metadata target/validate/binaries-metadata.json"));
-    // The duplicate serial `cargo build` gate is gone from the DAG: its
-    // 274 artifact identities are a subset of the test build's 420
-    // (measured 2026-11-05), with clippy --all-targets covering the
-    // non-test lib profile.
+    // The test build selects --lib as well as --tests, because Cargo 1.100
+    // uplifts a cdylib to the profile root only when a selection asks for
+    // it and nextest listing never does. That isn't the serial driver's
+    // duplicate workspace gate returning: its 274 artifact identities are a
+    // subset of the test build's 420 (measured 2026-11-05), with clippy
+    // --all-targets covering the non-test lib profile.
+    assert!(VALIDATE_DAG.contains(
+        "cargo build --workspace --tests --lib --features \\\"$STABLE_FEATURES\\\" && cargo nextest list"
+    ));
     assert!(!VALIDATE_DAG.contains("\"cmd\": \"cargo build --workspace"));
     assert!(
         VALIDATE_DAG

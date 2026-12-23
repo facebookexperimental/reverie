@@ -153,15 +153,16 @@ pub(crate) fn launcher_path(executable: &std::path::Path) -> PathBuf {
         );
         path
     } else {
-        // Normal Cargo unit ELF is <target>/<profile>/deps/reverie_kvm-HASH.
-        // Derive its profile directory, never search for a newest executable.
+        // A Cargo unit ELF sits in deps/ through 1.99 and in its own
+        // build/<package>/<hash>/out under 1.100, with the launcher binary
+        // uplifted to the profile root either way. Derive that profile from
+        // the layout itself, never search for a newest executable; a
+        // directory Cargo didn't lay out (a Buck test tree, say) keeps the
+        // helper beside the executable.
         let parent = executable.parent().expect("library executable parent");
-        let profile = if parent.file_name().is_some_and(|name| name == "deps") {
-            parent.parent().expect("Cargo profile directory")
-        } else {
-            parent
-        };
-        profile.join(LAUNCHER_NAME)
+        reverie::cargo_layout::cargo_unit_profile_dir(parent)
+            .unwrap_or_else(|| parent.to_path_buf())
+            .join(LAUNCHER_NAME)
     };
     let metadata = std::fs::metadata(&path).unwrap_or_else(|error| {
         panic!("required ordinary-main broker helper {} is unavailable: {error}; build --bin {LAUNCHER_NAME} or supply {LAUNCHER_ENV}; no runtime bootstrap fallback", path.display())

@@ -32,17 +32,25 @@ const TEST_STRADDLER_STALENESS_TICKS: &str = "20000";
 
 fn preload() -> PathBuf {
     let executable = std::env::current_exe().unwrap();
-    let deps = executable.parent().unwrap();
-    let profile = deps.parent().unwrap();
-    [
-        // `cargo test` refreshes the copy in `deps`; the profile-root copy can
-        // belong to another worktree when both share one Cargo target directory.
-        deps.join("libreverie_examples.so"),
-        profile.join("libreverie_examples.so"),
-    ]
+    // Beside the test binary first: through Cargo 1.99 that's the deps/ copy
+    // `cargo test` just refreshed, while the profile-root copy can belong to
+    // another worktree when both share one target directory. Cargo 1.100 has
+    // no deps/, and the profile root it uplifted the library to is the only
+    // copy a selection named.
+    reverie::cargo_layout::cargo_sibling_artifact_candidates(
+        executable.parent().unwrap(),
+        "libreverie_examples.so",
+    )
     .into_iter()
     .find(|path| path.is_file())
-    .expect("cargo did not build libreverie_examples.so")
+    .unwrap_or_else(|| {
+        panic!(
+            "no libreverie_examples.so for {}; Cargo 1.100 uplifts a cdylib \
+             only when a selection asks for it, so build it first with \
+             `cargo build -p reverie-examples --lib`",
+            executable.display()
+        )
+    })
 }
 
 fn run(tool: &str, extra: &[&str], guest: &[&str]) -> Output {

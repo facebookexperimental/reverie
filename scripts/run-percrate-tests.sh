@@ -94,6 +94,17 @@ case $RESULTS in
     *) RESULTS="$STARTUP_PWD/$RESULTS" ;;
 esac
 
+# One budget value, checked once before anything runs. The test phase
+# spends what the selection build didn't, so the value reaches Bash
+# arithmetic, and a budget GNU timeout accepts but arithmetic doesn't
+# (1.5, 90s, 08) would otherwise print an arithmetic error and leave an
+# empty scorecard with status 0.
+PERCRATE_TIMEOUT=${PERCRATE_TIMEOUT:-2400}
+if [[ ! $PERCRATE_TIMEOUT =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "run-percrate-tests.sh: PERCRATE_TIMEOUT must be whole seconds, 0 to disable: $PERCRATE_TIMEOUT" >&2
+    exit 2
+fi
+
 # The same 17 skips as validate.sh REGULAR_TEST_SKIP_ARGS.
 SKIP_ARGS=()
 if ((SKIP_LIST)); then
@@ -147,6 +158,16 @@ for pkg in "${PACKAGE_LIST[@]}"; do
     fi
 done
 PACKAGE_LIST=("${DEDUPED_PACKAGES[@]}")
+# Which packages have a library target at all, from Cargo's own metadata:
+# --lib on a bin-only package is an error, not a no-op.
+declare -A HAS_LIBRARY=()
+# Captured rather than streamed, because Bash doesn't propagate a failure
+# out of a process substitution and an empty answer would silently drop
+# --lib from every package.
+library_packages=$(cargo metadata --no-deps --format-version 1 |
+    python3 -c 'import json,sys; kinds={"lib","rlib","dylib","cdylib","staticlib","proc-macro"}; print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"] if any(kinds & set(t["kind"]) for t in p["targets"])))') ||
+    { echo "cargo metadata failed, so no library can be selected" >&2; exit 2; }
+while read -r pkg; do [[ -n $pkg ]] && HAS_LIBRARY[$pkg]=1; done <<<"$library_packages"
 
 SCORECARD="$RESULTS/scorecard.tsv"
 printf 'package\texit\texecuted\tpassed\tfailed\tskipped\tfiltered\twall_s\tuser_s\tsys_s\n' >"$SCORECARD"
@@ -156,8 +177,8 @@ for pkg in "${PACKAGE_LIST[@]}"; do
     counts="$RESULTS/counts/$pkg.json"
     start=$SECONDS
     timeout_cmd=()
-    if [[ ${PERCRATE_TIMEOUT:-2400} != 0 ]]; then
-        timeout_cmd=(timeout --signal=TERM --kill-after=30 "${PERCRATE_TIMEOUT:-2400}")
+    if [[ $PERCRATE_TIMEOUT != 0 ]]; then
+        timeout_cmd=(timeout --signal=TERM --kill-after=30 "$PERCRATE_TIMEOUT")
     fi
     pkg_features=()
     for feature in $STABLE_FEATURES; do
@@ -165,10 +186,43 @@ for pkg in "${PACKAGE_LIST[@]}"; do
     done
     feature_args=()
     ((${#pkg_features[@]})) && feature_args=(--features "${pkg_features[*]}")
+    # Selection, in the same feature set the tests get: Cargo 1.100 uplifts
+    # a cdylib to the profile root only when a selection asks for it, and
+    # `cargo test` never does, so without this the preload tests find no
+    # library cold and a stale one warm.
+    select_args=(--tests)
+    [[ -n ${HAS_LIBRARY[$pkg]:-} ]] && select_args+=(--lib)
+    "${timeout_cmd[@]}" cargo build -p "$pkg" "${select_args[@]}" "${feature_args[@]}" >"$log" 2>&1
+    build_rc=$?
+    if ((build_rc != 0)); then
+        # A timeout keeps its own code (124, or 137 when --kill-after had
+        # to escalate), as the test phase already does; anything else is a
+        # build that didn't compile.
+        ((build_rc == 124 || build_rc == 137)) || build_rc=2
+        echo "$pkg: selecting its library and tests failed (rc $build_rc); see $log" >&2
+        failures=$((failures + 1))
+        printf '%s\t%s\t?\t?\t?\t?\t?\t%s\t?\t?\n' "$pkg" "$build_rc" "$((SECONDS - start))" >>"$SCORECARD"
+        continue
+    fi
+    # One budget per package, as the header promises: the tests get what
+    # the selection build didn't spend, and a build that spent it all is a
+    # failure rather than a fresh allowance. wall_s covers both phases
+    # while /usr/bin/time wraps only the tests, so the gap between wall and
+    # user plus sys is the build, not contention.
+    if ((${#timeout_cmd[@]})); then
+        remaining=$((PERCRATE_TIMEOUT - (SECONDS - start)))
+        if ((remaining <= 0)); then
+            echo "$pkg: selection build spent the whole ${PERCRATE_TIMEOUT}s budget" >&2
+            failures=$((failures + 1))
+            printf '%s\t%s\t?\t?\t?\t?\t?\t%s\t?\t?\n' "$pkg" 124 "$((SECONDS - start))" >>"$SCORECARD"
+            continue
+        fi
+        timeout_cmd=(timeout --signal=TERM --kill-after=30 "$remaining")
+    fi
     /usr/bin/time -v "${timeout_cmd[@]}" \
         "$ROOT_DIR/scripts/libtest-counts.rs" run "$counts" -- \
         cargo test -p "$pkg" "${feature_args[@]}" --no-fail-fast \
-        -- --test-threads=1 "${SKIP_ARGS[@]}" >"$log" 2>&1
+        -- --test-threads=1 "${SKIP_ARGS[@]}" >>"$log" 2>&1
     rc=$?
     wall=$((SECONDS - start))
     # Tests report a skipped leg with a REVERIE_SKIP line written past

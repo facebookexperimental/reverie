@@ -92,6 +92,11 @@ pub(crate) use isolated_name;
 pub mod arch;
 pub mod bootstrap;
 pub mod bootstrap_recipe;
+// The core dependency is optional here, and the preload lookup isn't, so
+// this one file comes in by path rather than through reverie-core.
+#[path = "../../reverie/src/cargo_layout.rs"]
+#[doc(hidden)]
+pub mod cargo_layout;
 pub mod dispatch;
 pub mod fmt;
 pub mod fork;
@@ -269,25 +274,18 @@ pub fn preload_library_path() -> io::Result<PathBuf> {
     let parent = executable.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "current executable has no parent")
     })?;
-    [
-        parent.join("libreverie_inguest.so"),
-        parent.join("deps/libreverie_inguest.so"),
-        parent
-            .parent()
-            .unwrap_or(parent)
-            .join("libreverie_inguest.so"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "cannot find libreverie_inguest.so beside {}",
-                executable.display()
-            ),
-        )
-    })
+    cargo_layout::cargo_sibling_artifact_candidates(parent, "libreverie_inguest.so")
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "cannot find libreverie_inguest.so beside {}",
+                    executable.display()
+                ),
+            )
+        })
 }
 
 /// Configure `command` to load the runtime and select a built-in `tool`.

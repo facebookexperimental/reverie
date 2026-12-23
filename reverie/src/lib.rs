@@ -65,6 +65,9 @@ mod backend;
 pub mod backend_stats;
 mod backtrace;
 mod capabilities;
+/// Where Cargo puts a unit's output, in both build-directory layouts.
+#[doc(hidden)]
+pub mod cargo_layout;
 mod connection_identity;
 mod dispatch_stats;
 mod error;
