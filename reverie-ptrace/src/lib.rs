@@ -92,6 +92,7 @@ pub use failure::ChildSigtrapInPidNamespace;
 pub use failure::LegacyCleanupDiagnostics;
 pub use failure::LegacyFailureProjection;
 pub use failure::PendingSigtrapAtStep;
+pub use failure::PerfTimerRefused;
 pub use failure::PtraceCallbackDecision;
 pub use failure::PtraceCallbackDiagnostic;
 pub use failure::PtraceCallbackOutcome;

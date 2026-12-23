@@ -47,6 +47,7 @@ use nix::sys::signal;
 use nix::sys::signal::Signal;
 use nix::unistd;
 use nix::unistd::ForkResult;
+use reverie::BackendFailure;
 use reverie::BackendStatsRequest;
 use reverie::Errno;
 use reverie::Error;
@@ -4287,7 +4288,24 @@ async fn postspawn<L: Tool + 'static>(
     tests::retain_fatal_root_observer_for_test(&child);
     tracer.arm_liteinst_root_stop(&child, &Event::Signal(Signal::SIGSTOP));
     ordinary_session.capture_root(&child);
-    tracer.initialize_reserved_input_root(&child)?;
+    // The task exists, so no initialization error may return past the
+    // ordinary driver: a bare spawn error here would leak the stopped root
+    // and, where the session had already failed, replace its typed primary
+    // with a generic errno. `input_failure` publishes what it returns as
+    // `ECANCELED`; the reads that don't publish their own are published
+    // here, as a secondary where a primary already stands.
+    if let Err(error) = tracer.initialize_reserved_input_root(&child)
+        && error != TraceError::Errno(Errno::ECANCELED)
+    {
+        ordinary_session.fail_at(
+            BackendFailure {
+                pid,
+                tid: pid,
+                phase: "ptrace reserved input root initialization",
+            },
+            anyhow::Error::new(error).into(),
+        );
+    }
     if !ordinary_session.is_failed() {
         child = match tracer.postspawn_preinit(child).await? {
             PostspawnPreinit::Outcome(PreinitOutcome::Ready(child)) => child,
@@ -9623,6 +9641,142 @@ mod tests {
             .expect("function control hung")
             .expect("function tracing failed");
         assert_eq!(status, ExitStatus::Exited(0));
+    }
+
+    /// Runs a function guest whose timer construction after `after` others
+    /// meets `ENOSPC`, and returns the root and the refusal the run ended
+    /// with. The errno is planted at the timer seam rather than taken from
+    /// counter pressure: per-task pinned counters aren't a host-wide pool
+    /// a test could hold, and what returns `ENOSPC` on a loaded host isn't
+    /// something this crate can name or bound.
+    async fn perf_timer_refusal<T: Tool + 'static>(
+        after: u64,
+        guest: impl FnOnce(),
+    ) -> (Pid, crate::PerfTimerRefused) {
+        crate::timer::fail_timer_construction_for_test(after, Errno::ENOSPC);
+        let tracer = spawn_fn::<T, _>(guest)
+            .await
+            .expect("a refused timer ends the run, not the spawn");
+        let root = tracer.guest_pid();
+        let error = match tokio::time::timeout(Duration::from_secs(60), tracer.wait())
+            .await
+            .expect("a refused timer left the run hanging")
+        {
+            Err(error) => error,
+            Ok((status, _)) => {
+                panic!("a refused timer read as a guest exit: {status:?}")
+            }
+        };
+        let Error::Tool(error) = error else {
+            panic!("expected PerfTimerRefused, got {error:?}")
+        };
+        let refused = error
+            .downcast_ref::<crate::PerfTimerRefused>()
+            .unwrap_or_else(|| panic!("expected PerfTimerRefused, got {error:?}"))
+            .clone();
+        assert_eq!(refused.errno, Errno::ENOSPC);
+        assert_eventually_reaped("refused-timer root", root);
+        (root, refused)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_root_perf_timer_ends_the_run_by_name() {
+        let (root, refused) = perf_timer_refusal::<()>(0, || {
+            panic!("the guest ran without its clock and timer")
+        })
+        .await;
+        assert_eq!((refused.pid, refused.tid), (root.as_raw(), root.as_raw()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_newborn_perf_timer_ends_the_run_by_name() {
+        // The root keeps its timer and runs; its thread's counters are the
+        // ones the host refuses, which is the shape a sweep met in
+        // `handle_new_task` for every cloned tracee.
+        let (root, refused) = perf_timer_refusal::<()>(1, || {
+            std::thread::spawn(|| {}).join().unwrap();
+        })
+        .await;
+        assert_eq!(refused.pid, root.as_raw());
+        assert_ne!(refused.tid, root.as_raw(), "the refusal names the newborn");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_forked_perf_timer_reaps_the_child_by_pid() {
+        // A thread can't outlive its process, so only a forked child shows
+        // that the newborn's own owner reaps it rather than the group kill.
+        let (root, refused) = perf_timer_refusal::<()>(1, || {
+            // SAFETY: the guest is single-threaded here, and the child only
+            // pauses, so neither side needs anything a fork wouldn't give it.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "guest fork");
+            if child == 0 {
+                loop {
+                    unsafe { libc::pause() };
+                }
+            }
+            let mut status = 0;
+            unsafe { libc::waitpid(child, &raw mut status, 0) };
+        })
+        .await;
+        assert_eq!(refused.pid, refused.tid, "a forked process, not a thread");
+        assert_ne!(refused.pid, root.as_raw(), "the refusal names the child");
+        assert_eventually_reaped("refused-timer child", Pid::from_raw(refused.pid));
+    }
+
+    #[derive(Default)]
+    struct RefusedReservedInputGlobal;
+
+    #[reverie::global_tool]
+    impl GlobalTool for RefusedReservedInputGlobal {
+        type Config = ();
+        type Request = ();
+        type Response = ();
+
+        async fn receive_rpc(&self, _: Pid, _: ()) {}
+
+        fn on_reserved_input_task(
+            &self,
+            _: reverie::reserved_input::InputTaskRegistration,
+        ) -> Result<(), Error> {
+            Err(anyhow::anyhow!("planted reserved-input registration failure").into())
+        }
+    }
+
+    #[derive(Default)]
+    struct RefusedReservedInputTool;
+
+    #[reverie::tool]
+    impl Tool for RefusedReservedInputTool {
+        type GlobalState = RefusedReservedInputGlobal;
+        type ThreadState = ();
+
+        fn enforces_serialized_execution(_: &()) -> bool {
+            true
+        }
+
+        fn reserved_input_requirement(
+            _: &(),
+        ) -> Option<reverie::reserved_input::ReservedInputRequirement> {
+            Some(reverie::reserved_input::ReservedInputRequirement::sealed_page())
+        }
+
+        fn subscriptions(_: &()) -> Subscription {
+            [Sysno::getpid].into_iter().collect()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reserved_input_failure_keeps_a_refused_timer_primary() {
+        // Detcore's chosen-guest-ids path has this shape: reserved-input
+        // root initialization runs Tool callbacks after the timer, and an
+        // error there must not return past the driver with the stopped root
+        // leaked and the typed refusal replaced by a generic errno.
+        let (root, refused) = perf_timer_refusal::<RefusedReservedInputTool>(0, || {
+            panic!("the guest ran without its clock and timer")
+        })
+        .await;
+        assert_eq!((refused.pid, refused.tid), (root.as_raw(), root.as_raw()));
     }
 
     #[derive(Default)]

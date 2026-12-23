@@ -7296,6 +7296,31 @@ impl<L: Tool> fmt::Debug for TracedTask<L> {
     }
 }
 
+/// The timer a task carries, and whether the host refused it. A refusal
+/// fails the session by name (`PerfTimerRefused`) and leaves no timer: the
+/// task still exists, so the ordinary driver owns the thread and cleanup
+/// kills and reaps it, but nothing resumes it and nothing reads a clock it
+/// doesn't have.
+fn timer_or_refusal(
+    session: &FatalSession,
+    timer: Result<Timer, crate::PerfTimerRefused>,
+) -> (Timer, bool) {
+    match timer {
+        Ok(timer) => (timer, false),
+        Err(refused) => {
+            session.fail_at(
+                BackendFailure {
+                    pid: Pid::from_raw(refused.pid),
+                    tid: Tid::from_raw(refused.tid),
+                    phase: "ptrace perf timer initialization",
+                },
+                anyhow::Error::new(refused).into(),
+            );
+            (Timer::none(), true)
+        }
+    }
+}
+
 impl<L: Tool> TracedTask<L> {
     /// Create a new TracedTask.
     pub(crate) fn new(
@@ -7310,12 +7335,25 @@ impl<L: Tool> TracedTask<L> {
     where
         L::GlobalState: 'static,
     {
-        let process_state = Arc::new(L::new(tid, &cfg));
         let fatal_session = Arc::new(FatalSession::new(
             &gs_ref,
             tid,
             options.reserved_input.clone(),
         ));
+        // The timer comes before the Tool's state and every other side
+        // effect of construction: a refused timer fails the session here,
+        // and what follows only builds the task cleanup needs to own the
+        // stopped root. The root is stopped either way, so building its
+        // clock earlier counts nothing it wouldn't have counted.
+        let (timer, _) = timer_or_refusal(
+            &fatal_session,
+            if options.command_bootstrap {
+                Timer::try_for_initial_command(tid, tid)
+            } else {
+                Timer::try_new(tid, tid)
+            },
+        );
+        let process_state = Arc::new(L::new(tid, &cfg));
         // The report reads an x86-64 or aarch64 signal frame
         // (`report_sigreturn`). A gdbserver takes the stops, and traces the
         // signal state, on x86-64 only (`gdb_traces_signal_state`).
@@ -7457,11 +7495,7 @@ impl<L: Tool> TracedTask<L> {
             injected_tail_result: None,
             next_state,
             next_state_rx: Some(next_state_rx),
-            timer: if options.command_bootstrap {
-                Timer::for_initial_command(tid, tid)
-            } else {
-                Timer::new(tid, tid)
-            },
+            timer,
             cancel_handler: Arc::new(AtomicBool::new(false)),
             injected_syscalls: 0,
             pending_signal: None,
@@ -7543,7 +7577,7 @@ impl<L: Tool> TracedTask<L> {
     }
 
     /// Create a child TracedTask corresponding to a clone()
-    fn cloned(&self, child: Pid) -> Self {
+    fn cloned(&self, child: Pid, timer: Timer) -> Self {
         // The new thread uses its group's table, which is now shared.
         self.global_state
             .sigtrap_tables
@@ -7607,7 +7641,7 @@ impl<L: Tool> TracedTask<L> {
             injected_tail_result: None,
             next_state,
             next_state_rx: Some(next_state_rx),
-            timer: Timer::new(self.pid, child),
+            timer,
             cancel_handler: Arc::new(AtomicBool::new(false)),
             injected_syscalls: 0,
             pending_signal: None,
@@ -7689,7 +7723,13 @@ impl<L: Tool> TracedTask<L> {
     /// Create a child TracedTask corresponding to a fork(), or a clone that
     /// makes a process; `shares_signal_actions` if it shares the creator's
     /// signal-action table (`CLONE_SIGHAND`).
-    fn forked(&self, child: Pid, shares_signal_actions: bool, shares_address_space: bool) -> Self {
+    fn forked(
+        &self,
+        child: Pid,
+        timer: Timer,
+        shares_signal_actions: bool,
+        shares_address_space: bool,
+    ) -> Self {
         // A shared address space is the same address space. A copied one
         // holds a sealed copy of the repair page only if the child's own
         // mappings show it: the guest can keep the page out of a fork's copy
@@ -7779,7 +7819,7 @@ impl<L: Tool> TracedTask<L> {
             injected_tail_result: None,
             next_state,
             next_state_rx: Some(next_state_rx),
-            timer: Timer::new(child, child),
+            timer,
             cancel_handler: Arc::new(AtomicBool::new(false)),
             injected_syscalls: 0,
             pending_signal: None,
@@ -13002,11 +13042,23 @@ impl<L: Tool + 'static> TracedTask<L> {
                 || shares_signal_actions(&parent),
                 |flags| flags & libc::CLONE_SIGHAND as u64 != 0,
             );
+        // The child's timer comes before its task, so a timer the host
+        // refuses is published ahead of anything the task's construction
+        // does next; a failure the wait or the reserved-input block above
+        // already published stays primary, with the refusal as its
+        // secondary. The task is still built and owned below, because
+        // cleanup needs an owner for the newborn, and the handler then ends
+        // without stepping the parent or reporting the child to gdb.
+        let (timer, timer_refused) = timer_or_refusal(
+            &self.global_state.fatal_session,
+            Timer::try_new(if is_thread { self.pid } else { child.pid() }, child.pid()),
+        );
         let mut child_task = if is_thread {
-            self.cloned(child.pid())
+            self.cloned(child.pid(), timer)
         } else {
             self.forked(
                 child.pid(),
+                timer,
                 shares_actions,
                 if input.is_some() {
                     reserved_input::kcmp_relation(parent.pid().as_raw(), child.pid().as_raw(), 1)
@@ -13194,6 +13246,12 @@ impl<L: Tool + 'static> TracedTask<L> {
             });
         }
 
+        // The child is owned now, and its driver takes the session's
+        // cancellation before it runs anything. Nothing steps the parent
+        // or tells gdb about a child the run has already ended over.
+        if timer_refused {
+            return Err(Errno::ECANCELED.into());
+        }
         // Even a failed parent restoration leaves the initialized child owned
         // by the registered task before the error crosses the callback boundary.
         parent_restore?;

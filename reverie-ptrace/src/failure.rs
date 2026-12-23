@@ -752,6 +752,37 @@ pub struct UntracedStubSyscall {
     pub address: u64,
 }
 
+/// The host wouldn't finish building a guest thread's perf timer, so the
+/// ptrace backend ended the run rather than trace the thread without the
+/// clock and timer every traced thread carries.
+///
+/// That's an ordinary condition of a loaded or policy-restricted host, not
+/// a defect in the guest or the Tool. A sweep at high parallelism met
+/// `ENOSPC` while building timers for threads of several unrelated runs at
+/// once, and a bounded ramp afterwards found the same errno at
+/// `fcntl(F_SETOWN_EX)` with 256 held tracees: the counters had opened,
+/// and wiring the timer's signal delivery is what the host refused. The
+/// limit is shared rather than per-process, since 32 children holding
+/// eight tracees each left the 257th, in a new process, failing the same
+/// way. It is
+/// also not the same as a host without perf or without a PMU profile,
+/// where threads get no timer at all. Here perf is present and only this
+/// thread's timer failed, so running on would give one thread of the run
+/// no clock while its peers kept theirs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "perf timer refused for thread {tid} in process {pid}: {errno}; \
+     the run is ended rather than tracing the thread without its clock and timer"
+)]
+pub struct PerfTimerRefused {
+    /// The guest process the thread belongs to.
+    pub pid: i32,
+    /// The thread whose timer couldn't be built.
+    pub tid: i32,
+    /// What the host returned while the timer was built.
+    pub errno: reverie::Errno,
+}
+
 /// A Tool's signal callback approved a delivery (`Guest::deliver_signal`)
 /// and then broke the approval: an injection or a register write changed the
 /// stop the checks read, it returned another signal or none, or it executed a

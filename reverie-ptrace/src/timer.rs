@@ -154,6 +154,36 @@ thread_local! {
     static SWITCH_OUT_FORCED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The waits [`TimerImpl::switch_out`] made on this thread.
     static SWITCH_OUTS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The timer construction a test refuses on this thread: how many
+    /// constructions still run as usual, and the errno the next one meets.
+    static TIMER_CONSTRUCTION_FAILURE_FOR_TEST: std::cell::Cell<Option<(u64, Errno)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Refuses the timer construction after `after` more constructions on this
+/// thread with `errno`, as a host that won't finish building the thread's
+/// timer does. Counted rather than immediate, so a test can let a run's
+/// root keep its timer and refuse a newborn's.
+#[cfg(test)]
+pub(crate) fn fail_timer_construction_for_test(after: u64, errno: Errno) {
+    TIMER_CONSTRUCTION_FAILURE_FOR_TEST.set(Some((after, errno)));
+}
+
+/// The errno a test planted for this timer construction, if this is the
+/// one it named.
+#[cfg(test)]
+fn timer_construction_failure_for_test() -> Option<Errno> {
+    match TIMER_CONSTRUCTION_FAILURE_FOR_TEST.get() {
+        Some((0, errno)) => {
+            TIMER_CONSTRUCTION_FAILURE_FOR_TEST.set(None);
+            Some(errno)
+        }
+        Some((after, errno)) => {
+            TIMER_CONSTRUCTION_FAILURE_FOR_TEST.set(Some((after - 1, errno)));
+            None
+        }
+        None => None,
+    }
 }
 
 /// Whether a notification due `notification` RCBs ahead, `margin` short of
@@ -695,34 +725,50 @@ pub(crate) struct ExecTimerIdentity {
 
 impl Timer {
     /// Create a new timer monitoring the specified thread.
-    pub fn new(guest_pid: Pid, guest_tid: Tid) -> Self {
+    pub fn try_new(guest_pid: Pid, guest_tid: Tid) -> Result<Self, crate::PerfTimerRefused> {
         Self::with_initial_command(guest_pid, guest_tid, false)
     }
 
-    pub(crate) fn for_initial_command(guest_pid: Pid, guest_tid: Tid) -> Self {
+    pub(crate) fn try_for_initial_command(
+        guest_pid: Pid,
+        guest_tid: Tid,
+    ) -> Result<Self, crate::PerfTimerRefused> {
         Self::with_initial_command(guest_pid, guest_tid, true)
     }
 
-    fn with_initial_command(guest_pid: Pid, guest_tid: Tid, initial_command: bool) -> Self {
-        // No errors are exposed here, as the construction should be
-        // bullet-proof, and if it wasn't, consumers wouldn't be able to
-        // meaningfully handle the error anyway. A CPU with no PMU profile has
-        // no event to count, so its tasks get no timer, as on a host without
-        // perf: building one would fail for every task, timer or not.
-        Self {
+    /// No timer, for a thread whose run has already failed and whose task
+    /// exists only so cleanup owns it. Nothing resumes such a thread, so
+    /// nothing reads its clock.
+    pub(crate) fn none() -> Self {
+        Self { inner: None }
+    }
+
+    fn with_initial_command(
+        guest_pid: Pid,
+        guest_tid: Tid,
+        initial_command: bool,
+    ) -> Result<Self, crate::PerfTimerRefused> {
+        let refused = |errno| crate::PerfTimerRefused {
+            pid: guest_pid.as_raw(),
+            tid: guest_tid.as_raw(),
+            errno,
+        };
+        #[cfg(test)]
+        if let Some(errno) = timer_construction_failure_for_test() {
+            return Err(refused(errno));
+        }
+        // A CPU with no PMU profile has no event to count, so its tasks get
+        // no timer, as on a host without perf: building one would fail for
+        // every task, timer or not. Where perf is present, a counter the
+        // host refuses is this thread's alone, and the caller ends the run
+        // by that name rather than tracing the thread without a clock.
+        Ok(Self {
             inner: if is_perf_supported() && try_get_pmu_config().is_some() {
-                Some(
-                    TimerImpl::new(guest_pid, guest_tid, initial_command).unwrap_or_else(|err| {
-                        panic!(
-                            "failed to initialize perf timer for tracee {guest_tid} \
-                         in process {guest_pid}: {err}"
-                        )
-                    }),
-                )
+                Some(TimerImpl::new(guest_pid, guest_tid, initial_command).map_err(refused)?)
             } else {
                 None
             },
-        }
+        })
     }
 
     fn inner(&self) -> &TimerImpl {
@@ -5845,7 +5891,7 @@ mod tests {
         assert_eq!(queued, how == QueuedTrap::Before, "queued before the steps");
         let trap_addr: u64 = task.read_value(si_addr).expect("read si_addr");
 
-        let mut timer = super::Timer::new(pid, Tid::from_raw(raw));
+        let mut timer = super::Timer::try_new(pid, Tid::from_raw(raw)).expect("a timer");
         let inner = timer.inner_mut_noinit().expect("a timer");
         let from = inner.read_clock();
         let mut step =
@@ -6197,7 +6243,7 @@ mod tests {
             .expect("wait")
             .assume_stopped();
         assert_eq!(event, super::TraceEvent::Signal(reverie::Signal::SIGSTOP));
-        let timer = super::Timer::new(Pid::from_raw(raw), Tid::from_raw(raw));
+        let timer = super::Timer::try_new(Pid::from_raw(raw), Tid::from_raw(raw)).expect("a timer");
         Some((timer, task, reap))
     }
 
@@ -6507,7 +6553,7 @@ mod tests {
         assert_eq!(event, TraceEvent::Signal(reverie::Signal::SIGSTOP));
         task.setoptions(nix::sys::ptrace::Options::PTRACE_O_TRACESYSGOOD)
             .expect("set options");
-        let mut timer = super::Timer::new(pid, Tid::from_raw(raw));
+        let mut timer = super::Timer::try_new(pid, Tid::from_raw(raw)).expect("a timer");
         let fd = timer.inner().timer.raw_fd();
         // Syscall stops alternate between entry and exit, from an entry.
         let mut entry = true;
