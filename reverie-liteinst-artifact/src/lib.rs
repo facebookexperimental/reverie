@@ -42266,9 +42266,22 @@ fn collect_proof_evidence(
         .join(format!("objdump-scope-{:04}.stdout", runner.serial));
     write_new(&disassembly_path, &disassembly)?;
     let objdump_disassembly = FileIdentity::read(&disassembly_path)?;
+    // Retained audit evidence for the loader surface, not a proof
+    // input: `retained_tool_text` verifies this file's identity and
+    // returns only the version text and the disassembly, while every
+    // symbol, relocation and dynamic tag a proof judges comes from
+    // parsing the ELF itself. That's why the static symbol table isn't
+    // here. The artifact stays retained by hash and the proofs above
+    // already read its static symbols directly, so dumping them again
+    // bought a second copy of the largest table in the file: measured
+    // 2026-12-22 on a native runtime image, `--symbols` emitted
+    // 16,925,811 bytes of which the static table was 13,428,310, and
+    // the loader surface below is 3,497,500. A receipt written before
+    // this change still requalifies, because requalification verifies
+    // the retained file's identity without rerunning readelf.
     runner.text(
         "readelf",
-        &["--symbols", "--relocs", "--dynamic", "--wide", path_string],
+        &["--dyn-syms", "--relocs", "--dynamic", "--wide", path_string],
         cwd,
     )?;
     let readelf_symbols_relocations = runner.commands.last().unwrap().stdout.clone();
@@ -90532,5 +90545,60 @@ mod runner_cpu_budget_tests {
         let accounted_path = cgroup.path.clone();
         cgroup.finish().unwrap();
         assert!(!accounted_path.exists(), "cost-guard cgroup was left");
+    }
+
+    /// The stream bound is a refusal, not a truncation the caller can
+    /// mistake for evidence. Callers size it from what they're judging,
+    /// so this pins both sides of it: a stream that exactly fits is
+    /// retained whole, and a genuinely oversized one on either pipe
+    /// stops the command and fails by name, with only the bound's worth
+    /// of bytes kept.
+    #[test]
+    fn an_oversized_stream_refuses_by_name() {
+        let scratch = Scratch::new("stream");
+        let bound = 4096;
+        let mut runner =
+            Runner::new(scratch.0.join("logs"), Duration::from_secs(60), bound).unwrap();
+        let emit =
+            |bytes: usize, pipe: &str| format!("head -c {bytes} /dev/zero | tr '\\0' x{pipe}");
+        let fitted = runner
+            .run("/bin/sh", &sh(&emit(bound, "")), &scratch.0)
+            .unwrap();
+        assert_eq!(fitted, vec![b'x'; bound]);
+        for (shape, pipe) in [("stdout", ""), ("stderr", " >&2")] {
+            let error = runner
+                .run("/bin/sh", &sh(&emit(bound * 64, pipe)), &scratch.0)
+                .unwrap_err();
+            assert!(
+                error.contains("stopped: exceeded command stream byte limit; logs "),
+                "{shape}: {error}"
+            );
+            let retained = runner.commands.last().unwrap();
+            for identity in [&retained.stdout, &retained.stderr] {
+                assert!(
+                    fs::metadata(&identity.path).unwrap().len() <= bound as u64,
+                    "{shape}: retained {} past the bound",
+                    identity.path.display()
+                );
+            }
+        }
+        // Raising the bound for one command, as a caller sizing it from
+        // an artifact does, admits that command and nothing about the
+        // next one, which the caller bounds again.
+        runner.max_stream_bytes = bound * 64;
+        assert_eq!(
+            runner
+                .run("/bin/sh", &sh(&emit(bound * 64, "")), &scratch.0)
+                .unwrap()
+                .len(),
+            bound * 64
+        );
+        runner.max_stream_bytes = bound;
+        assert!(
+            runner
+                .run("/bin/sh", &sh(&emit(bound * 64, "")), &scratch.0)
+                .unwrap_err()
+                .contains("exceeded command stream byte limit")
+        );
     }
 }
