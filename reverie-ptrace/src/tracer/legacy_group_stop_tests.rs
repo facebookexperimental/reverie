@@ -515,6 +515,7 @@ async fn legacy_group_cleanup_holds_real_classic_and_seized_stops() {
         waits.bind_running(&running);
         let stop = FatalTaskStop {
             tid: root,
+            pid: root,
             terminal,
             held: Arc::new(StdMutex::new(None)),
             frozen: AtomicBool::new(false),
@@ -599,6 +600,7 @@ async fn legacy_group_cleanup_captures_newchild_before_parent_commit() {
     waits.bind_running(&running);
     let stop = FatalTaskStop {
         tid: root,
+        pid: root,
         terminal,
         held: Arc::new(StdMutex::new(None)),
         frozen: AtomicBool::new(false),
@@ -1160,6 +1162,7 @@ async fn legacy_group_cleanup_preserves_existing_seized_job_control_stops() {
         waits.bind_running(&running);
         let stop = FatalTaskStop {
             tid: root,
+            pid: root,
             terminal,
             held: Arc::new(StdMutex::new(None)),
             frozen: AtomicBool::new(false),

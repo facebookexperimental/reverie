@@ -6713,7 +6713,8 @@ static void mode_sigtrap_self_queued_ignored(void) {
 /* A child cloned with SIGTRAP as its exit signal. Linux notifies the
  * parent with that signal and the child fields of siginfo (CLD_KILLED,
  * si_pid the child, si_status SIGKILL), where a trap's si_addr sits. */
-static volatile int ce_n, ce_code, ce_status, ce_sig;
+static _Atomic int ce_n;
+static volatile int ce_code, ce_status, ce_sig;
 static volatile pid_t ce_pid;
 static void ce_handler(int sig, siginfo_t* si, void* uc) {
   (void)uc;
@@ -6750,7 +6751,7 @@ static void mode_sigtrap_child_exit(void) {
   } while (got < 0 && errno == EINTR);
   say("childexit handled=%d code=%d pid_is_child=%d siginfo_status=%d reaped=%d killed=%d\n",
       ce_n, ce_code, ce_pid == child, ce_status, got == child,
-      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+      (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL));
 }
 
 /* A forged version of the notice above: the thread queues itself a
@@ -7112,6 +7113,67 @@ static void ce_reparented(int forge) {
 static void mode_sigtrap_child_exit_reparented(void) { ce_reparented(0); }
 static void mode_sigtrap_child_exit_reparented_forged(void) { ce_reparented(1); }
 
+/* Callback order for a genuine child notice. The main thread blocks
+ * SIGTRAP, kills and reaps a SIGTRAP child, then releases a sibling
+ * (SIGTRAP blocked there too, so only the main thread can take the
+ * shared notice) and unblocks. With sibling_first the sibling keeps
+ * making syscalls, so under the tracer's test hold its seccomp stop
+ * reconciles the empty shared queue while the genuine notice already
+ * sits in the main thread's delivery stop. Without it the sibling
+ * stays in user code until the handler has run, so the notice is
+ * classified before any sibling stop can reconcile. With duplicate
+ * the guest then queues an exact copy, which natively runs the
+ * handler again. */
+static _Atomic int ce_go, ce_sibling_calls;
+static void* ce_sibling(void* arg) {
+  int sibling_first = (int)(long)arg;
+  while (!atomic_load(&ce_go))
+    ;
+  if (sibling_first) {
+    do {
+      syscall(SYS_getpid);
+      atomic_fetch_add(&ce_sibling_calls, 1);
+    } while (ce_n == 0);
+  } else {
+    while (ce_n == 0)
+      ;
+    syscall(SYS_getpid);
+    atomic_fetch_add(&ce_sibling_calls, 1);
+  }
+  return NULL;
+}
+static void ce_callback_order(int sibling_first, int duplicate, int zombie) {
+  warm();
+  ce_install();
+  ce_block(1);
+  pthread_t sibling;
+  if (pthread_create(&sibling, NULL, ce_sibling, (void*)(long)sibling_first) != 0)
+    die("pthread_create child-notice sibling");
+  pid_t child = ce_clone(0, 0);
+  if (kill(child, SIGKILL) != 0)
+    die("kill SIGTRAP child");
+  int status = zombie ? 0 : ce_reap(child);
+  if (zombie)
+    ce_zombie(child);
+  atomic_store(&ce_go, 1);
+  ce_block(0);
+  ce_require(ce_n == 1 && ce_code == CLD_KILLED && ce_pid == child && ce_status == SIGKILL);
+  if (pthread_join(sibling, NULL) != 0)
+    die("pthread_join child-notice sibling");
+  if (duplicate) {
+    ce_block(1);
+    ce_queue_shared(child, CLD_KILLED, SIGKILL, 0);
+    ce_block(0);
+  }
+  say("cbord handled=%d code=%d pid_is_child=%d siginfo_status=%d sibling_calls=%d killed=%d\n",
+      ce_n, ce_code, ce_pid == child, ce_status, atomic_load(&ce_sibling_calls) > 0,
+      zombie || (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL));
+}
+static void mode_sigtrap_child_exit_sibling_first(void) { ce_callback_order(1, 0, 0); }
+static void mode_sigtrap_child_exit_notice_first(void) { ce_callback_order(0, 0, 0); }
+static void mode_sigtrap_child_exit_sibling_first_duplicate(void) { ce_callback_order(1, 1, 0); }
+static void mode_sigtrap_child_exit_duplicate_zombie(void) { ce_callback_order(1, 1, 1); }
+
 /* A genuine notice in a pid namespace of the guest's own. The root
  * unshares a user namespace (what an unprivileged pid namespace
  * needs) and a pid namespace, and the child it forks is that
@@ -7206,6 +7268,14 @@ int main(int argc, char** argv) {
     mode_sigtrap_child_exit_reparented_forged();
   else if (!strcmp(m, "sigtrap_child_exit_pid_namespace"))
     mode_sigtrap_child_exit_pid_namespace();
+  else if (!strcmp(m, "sigtrap_child_exit_sibling_first"))
+    mode_sigtrap_child_exit_sibling_first();
+  else if (!strcmp(m, "sigtrap_child_exit_notice_first"))
+    mode_sigtrap_child_exit_notice_first();
+  else if (!strcmp(m, "sigtrap_child_exit_sibling_first_duplicate"))
+    mode_sigtrap_child_exit_sibling_first_duplicate();
+  else if (!strcmp(m, "sigtrap_child_exit_duplicate_zombie"))
+    mode_sigtrap_child_exit_duplicate_zombie();
   else if (!strcmp(m, "rt_queue"))
     mode_rt_queue();
   else if (!strcmp(m, "self_raise"))

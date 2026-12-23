@@ -1030,6 +1030,7 @@ impl WaitOnPtracer for Running {
 
 pub(crate) struct FatalTaskStop {
     pub(crate) tid: Pid,
+    pub(crate) pid: Pid,
     pub(crate) terminal: TerminalCleanup,
     pub(crate) held: Arc<StdMutex<Option<HeldRootStop>>>,
     pub(crate) frozen: AtomicBool,

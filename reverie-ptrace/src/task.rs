@@ -3286,10 +3286,15 @@ struct SigtrapChildExits {
     queue_filtered_warned: bool,
     queue_error_warned: bool,
     queue_account_map_warned: bool,
+    threads_running_warned: bool,
     /// This run's forced-order hold, where a test armed one
     /// (`ChildDeathRecordHold`).
     #[cfg(test)]
     record_hold: Option<Arc<ChildDeathRecordHold>>,
+    /// This run's in-flight-stop hold, where a test armed one
+    /// (`ChildNoticeStopHold`).
+    #[cfg(test)]
+    stop_hold: Option<Arc<ChildNoticeStopHold>>,
 }
 
 /// Why a stop could not read the kernel's queue, so the diagnostic
@@ -3302,17 +3307,24 @@ enum QueueUnread {
     /// translated: the receiver's `uid_map` cannot be read, or it
     /// doesn't cover the id.
     AccountMapUnusable,
+    /// A traced thread of the receiver wasn't known to be stopped, so
+    /// the snapshot may have missed a notice it held.
+    ThreadsRunning,
 }
 
-/// What the kernel's queue holds for a thread group, as much of it as
-/// a reconciliation may act on. `Untranslatable` is not `None`: a
-/// child notice is queued there, the backend just can't tell whose
-/// account id it carries, so treating it as an empty queue would
-/// expire the very death that notice belongs to.
-enum QueuedNotice {
-    None,
-    Notice(ChildNotice),
+/// The child notices Linux still holds for a thread group, as much
+/// of them as a reconciliation may act on (`notices_linux_holds`).
+/// `Untranslatable` is not an empty set: a child notice is held
+/// there, the backend just can't tell whose account id it carries,
+/// so treating it as nothing would expire the very death that
+/// notice belongs to.
+enum HeldNotices {
+    Notices(Vec<ChildNotice>),
     Untranslatable,
+    /// A traced thread of the receiver wasn't known to be in a
+    /// tracing stop. It may hold a notice Linux dequeued for it that
+    /// is in no queue and no stop yet, so absence proves nothing.
+    Incomplete,
 }
 
 /// What one terminals read reports (`terminal_children`): the deaths
@@ -3333,6 +3345,8 @@ impl SigtrapChildExits {
         Self {
             #[cfg(test)]
             record_hold: ChildDeathRecordHold::of_this_thread(),
+            #[cfg(test)]
+            stop_hold: ChildNoticeStopHold::of_this_thread(),
             ..Self::default()
         }
     }
@@ -3345,6 +3359,7 @@ impl SigtrapChildExits {
             QueueUnread::TracerFiltered => &mut self.queue_filtered_warned,
             QueueUnread::ReadFailed => &mut self.queue_error_warned,
             QueueUnread::AccountMapUnusable => &mut self.queue_account_map_warned,
+            QueueUnread::ThreadsRunning => &mut self.threads_running_warned,
         };
         !std::mem::replace(warned, true)
     }
@@ -3433,22 +3448,27 @@ impl SigtrapChildExits {
     }
 
     /// Expires `receiver`'s deaths, recorded and `terminals` alike,
-    /// that the kernel's queue no longer accounts for. Linux queues a
-    /// death notice for the thread group, which holds one SIGTRAP, so
-    /// at a stop the only deaths still corroborating anything are the
-    /// one whose exact notice is `queued` there and, at a SIGTRAP
-    /// stop, the child the stop's own notice names (`keep`), since
-    /// that signal has already left the queue. Every other death was
-    /// coalesced behind another SIGTRAP, taken by `sigtimedwait` or a
-    /// signalfd, flushed by an ignored disposition, or sent as
+    /// that Linux no longer accounts for. `accounted` is every child
+    /// notice Linux still holds for the thread group at this stop:
+    /// the one in its shared queue, if any, and the ones it has
+    /// already dequeued into a traced thread's signal-delivery stop
+    /// (`notices_linux_holds`). A death stays exactly while one of
+    /// those notices matches it field for field. Every other death
+    /// was coalesced behind another SIGTRAP, taken by `sigtimedwait`
+    /// or a signalfd, flushed by an ignored disposition, or sent as
     /// SIGCHLD instead, and an exact copy queued later is a forgery.
-    fn reconcile(
-        &mut self,
+    ///
+    /// Taking the whole set is what keeps callback order out of the
+    /// answer where the notice is visible at all. A sibling whose
+    /// seccomp stop reconciles first reads an empty shared queue,
+    /// because Linux dequeued that notice for the holding thread;
+    /// its stop is in `accounted`, or the snapshot was incomplete
+    /// and nothing expired.
+    fn candidates(
+        &self,
         receiver: i32,
-        queued: Option<ChildNotice>,
-        keep: Option<i32>,
         terminals: &[(i32, ChildDeath)],
-    ) {
+    ) -> BTreeMap<i32, Vec<ChildDeath>> {
         let mut candidates: BTreeMap<i32, Vec<ChildDeath>> = BTreeMap::new();
         for (child, death) in &self.deaths {
             if death.parent == receiver {
@@ -3458,13 +3478,21 @@ impl SigtrapChildExits {
         for (child, death) in terminals {
             candidates.entry(*child).or_default().push(*death);
         }
+        candidates
+    }
+
+    fn reconcile(
+        &mut self,
+        receiver: i32,
+        accounted: &[ChildNotice],
+        candidates: BTreeMap<i32, Vec<ChildDeath>>,
+    ) {
         for (child, deaths) in candidates {
-            let pending = keep == Some(child)
-                || queued.is_some_and(|notice| {
-                    deaths
-                        .iter()
-                        .any(|death| notice.matches(child, death, receiver))
-                });
+            let pending = accounted.iter().any(|notice| {
+                deaths
+                    .iter()
+                    .any(|death| notice.matches(child, death, receiver))
+            });
             if !pending {
                 self.deaths.remove(&child);
                 self.spent.insert(child, receiver);
@@ -3746,6 +3774,12 @@ fn terminal_children(
             .iter()
             .find(|stop| stop.tid.as_raw() == pid)
             .and_then(|stop| stop.terminal.observed_exit_status().ok().flatten())
+            .or_else(|| {
+                tree.newborns
+                    .iter()
+                    .find(|newborn| newborn.tid.as_raw() == pid)
+                    .and_then(|newborn| newborn.terminal.observed_exit_status().ok().flatten())
+            })
     })
 }
 
@@ -3787,56 +3821,214 @@ fn select_terminal_children(
     terminals
 }
 
-/// Reconciles `receiver`'s death records against the SIGTRAP Linux
-/// still holds for its thread group, at a stop of `task`
-/// (`SigtrapChildExits::reconcile`). The state lock is held across
-/// the queue read: a child that dies meanwhile has its notice queued
-/// before its record can be written, so the read either sees the
-/// notice or the record lands after the reconciliation, and neither
-/// order expires a genuine notice. A queue that cannot be read
-/// expires nothing. `keep` names the child a SIGTRAP stop's own
-/// notice carries, that signal having left the queue already.
+/// Reconciles `receiver`'s death records against the child notices
+/// Linux still holds for its thread group, at a stop of `task`
+/// (`SigtrapChildExits::reconcile`, `notices_linux_holds`). The
+/// state lock is held across the reads: a child that dies meanwhile
+/// has its notice queued before its record can be written, so the
+/// reads either see the notice or the record lands after the
+/// reconciliation, and neither order expires a genuine notice.
+/// Notices that cannot be read expire nothing.
 fn reconcile_child_exits(
     task: &Stopped,
     receiver: Pid,
     exits: &StdMutex<SigtrapChildExits>,
     session: &FatalSession,
-    keep: Option<i32>,
+    own_stop: bool,
     tracer_filtered: impl FnOnce() -> bool,
 ) {
     let receiver = receiver.as_raw();
+    let tid = task.pid().as_raw();
     let mut state = exits.lock().unwrap();
     reconcile_child_exits_with(
         &mut state,
         receiver,
-        keep,
+        tid,
         &mut ChildExitReads {
             terminals: &mut |state| terminal_children(state, receiver, None, session),
             present: &|child| std::path::Path::new(&format!("/proc/{child}")).exists(),
             warn: &mut warn_queue_unread(receiver),
         },
         tracer_filtered,
-        || {
-            queued_sigtrap(task, true)
-                .map(|queued| {
-                    let Some(bytes) = queued else {
-                        return QueuedNotice::None;
-                    };
-                    // SAFETY: `siginfo_t` is plain old data of this size.
-                    let info = unsafe {
-                        std::mem::transmute_copy::<SiginfoBytes, libc::siginfo_t>(&bytes)
-                    };
-                    match child_notice(&info) {
-                        None => QueuedNotice::None,
-                        Some(notice) => match notice_in_tracer_namespace(notice, receiver) {
-                            Some(notice) => QueuedNotice::Notice(notice),
-                            None => QueuedNotice::Untranslatable,
-                        },
-                    }
-                })
-                .map_err(|error| format!("{error:?}"))
-        },
+        |candidates| notices_linux_holds(task, receiver, session, candidates, own_stop),
     );
+}
+
+/// The child notices Linux still holds for `receiver`'s thread
+/// group, as far as `candidates` need them: the shared queue first,
+/// then this stop's own notice where it can carry one, then the
+/// delivery stops of its traced threads.
+///
+/// Expiry admits what it doesn't know. A thread Linux dequeued a
+/// notice for may not have reached its delivery stop when the scan
+/// looks, holding the notice in no queue at all while procfs shows
+/// it running, so a snapshot with any receiver thread not known
+/// stopped is `Incomplete` and expires nothing. That defers expiry
+/// while a sibling spins in user code, and an exact copy queued in
+/// that interval can still be admitted; the filtered-tracer path
+/// accepts the same trade, and spending a genuine notice is the
+/// worse side of it. A procfs read that fails for any reason other
+/// than the thread being gone, or a field that won't parse, expires
+/// nothing too.
+///
+/// The scan stops as soon as every candidate is accounted for, so
+/// the common case — SIGTRAP blocked, the notice in the shared
+/// queue — costs the peek alone. Only the receiver's own threads
+/// are read from procfs, by the pid registration recorded.
+fn notices_linux_holds(
+    task: &Stopped,
+    receiver: i32,
+    session: &FatalSession,
+    candidates: &BTreeMap<i32, Vec<ChildDeath>>,
+    own_stop: bool,
+) -> Result<HeldNotices, String> {
+    let accounted = |notices: &[ChildNotice]| {
+        candidates.iter().all(|(child, deaths)| {
+            notices
+                .iter()
+                .any(|notice| deaths.iter().any(|d| notice.matches(*child, d, receiver)))
+        })
+    };
+    let mut notices = Vec::new();
+    let mut uid_map: Option<Option<String>> = None;
+    let translate = |notice: ChildNotice, uid_map: &mut Option<Option<String>>| {
+        let map = uid_map
+            .get_or_insert_with(|| read_status(format!("/proc/{receiver}/uid_map")).ok());
+        map.as_deref().and_then(|map| translate_notice(notice, map))
+    };
+    if let Some(bytes) = queued_sigtrap(task, true).map_err(|error| format!("{error:?}"))? {
+        // SAFETY: `siginfo_t` is plain old data of this size.
+        let info = unsafe { std::mem::transmute_copy::<SiginfoBytes, libc::siginfo_t>(&bytes) };
+        if let Some(notice) = child_notice(&info) {
+            match translate(notice, &mut uid_map) {
+                Some(notice) => notices.push(notice),
+                None => return Ok(HeldNotices::Untranslatable),
+            }
+        }
+    }
+    if accounted(&notices) {
+        return Ok(HeldNotices::Notices(notices));
+    }
+    let mut stops = Vec::new();
+    if own_stop {
+        stops.push(task.generation().assume_stopped());
+    }
+    let mut siblings = None;
+    loop {
+        for stopped in &stops {
+            match stopped_child_notice(stopped) {
+                Ok(Some(notice)) => match translate(notice, &mut uid_map) {
+                    Some(notice) => notices.push(notice),
+                    None => return Ok(HeldNotices::Untranslatable),
+                },
+                Ok(None) | Err(TraceError::Died(_)) => {}
+                Err(TraceError::Errno(Errno::ESRCH)) => {}
+                Err(error) => return Err(format!("{error:?}")),
+            }
+        }
+        if accounted(&notices) || siblings.is_some() {
+            return Ok(HeldNotices::Notices(notices));
+        }
+        match stopped_receiver_threads(task, receiver, session)? {
+            Some(threads) => {
+                stops = threads;
+                siblings = Some(());
+            }
+            None => return Ok(HeldNotices::Incomplete),
+        }
+    }
+}
+
+/// What one procfs status read says about a receiver thread.
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiverThread {
+    Stopped,
+    Gone,
+    Unknown,
+}
+
+/// Classifies a receiver thread from its status read. A thread that
+/// is gone (`ENOENT`, a zombie or dead) holds nothing, a tracing
+/// stop can be asked, and anything else running makes the snapshot
+/// incomplete. Other failures and unparseable fields are errors,
+/// since an unreadable thread isn't an empty one.
+fn receiver_thread(
+    status: std::io::Result<String>,
+    receiver: i32,
+) -> Result<ReceiverThread, String> {
+    let status = match status {
+        Ok(status) => status,
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+            return Ok(ReceiverThread::Gone);
+        }
+        Err(error) => return Err(format!("{error:?}")),
+    };
+    let tgid = status_text_field(&status, "Tgid:").and_then(|value| value.parse::<i32>().ok());
+    let state = status_text_field(&status, "State:");
+    match (tgid, state) {
+        (Some(tgid), Some(state)) if tgid == receiver && state.starts_with('t') => {
+            Ok(ReceiverThread::Stopped)
+        }
+        (Some(_), Some(state)) if state.starts_with('Z') || state.starts_with('X') => {
+            Ok(ReceiverThread::Gone)
+        }
+        (Some(_), Some(_)) => Ok(ReceiverThread::Unknown),
+        _ => Err("unparseable status".to_owned()),
+    }
+}
+
+/// Every traced thread of `receiver` besides `task`, where procfs
+/// shows each one in a tracing stop; `None` where any of them isn't
+/// known stopped. A thread that is gone (`ENOENT`) holds nothing,
+/// and every other procfs failure is an error, since an unreadable
+/// thread isn't an empty one. A newborn the session has not
+/// registered yet is still in its creation stop, so it holds no
+/// notice.
+fn stopped_receiver_threads(
+    task: &Stopped,
+    receiver: i32,
+    session: &FatalSession,
+) -> Result<Option<Vec<Stopped>>, String> {
+    let tasks: Vec<Arc<FatalTaskStop>> = session.tree.lock().unwrap().tasks.clone();
+    let mut stopped = Vec::new();
+    for entry in tasks {
+        if entry.tid == task.pid() || entry.pid.as_raw() != receiver {
+            continue;
+        }
+        match receiver_thread(
+            read_status(format!("/proc/{}/status", entry.tid)),
+            receiver,
+        ) {
+            Ok(ReceiverThread::Stopped) => stopped.push(entry.waits.stopped()),
+            Ok(ReceiverThread::Gone) => {}
+            Ok(ReceiverThread::Unknown) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(stopped))
+}
+
+/// The child notice `task` stopped to take, if its stop carries one.
+/// A trap names its own stop, so one whose siginfo does that carries
+/// no notice, however its bytes read as child fields. A group stop
+/// has no siginfo at all (`EINVAL`, `at_signal_delivery_stop`), so
+/// it carries none either.
+fn stopped_child_notice(task: &Stopped) -> Result<Option<ChildNotice>, TraceError> {
+    let info = match task.getsiginfo() {
+        Ok(info) => info,
+        Err(TraceError::Errno(Errno::EINVAL)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(notice) = child_notice(&info) else {
+        return Ok(None);
+    };
+    let regs = task.getregs()?;
+    Ok((!trap_siginfo_names_stop(
+        &info,
+        regs.ip(),
+        !cfg!(target_arch = "x86_64"),
+    ))
+    .then_some(notice))
 }
 
 /// The stop caller's diagnostics for a queue it couldn't use, one
@@ -3847,11 +4039,14 @@ fn warn_queue_unread(receiver: i32) -> impl FnMut(QueueUnread, Option<&str>) {
             "[scheduler/tool] a seccomp filter may restrict this tracer thread, so child SIGTRAP death records are not expired against the kernel queue in this run; the exact fields are what remains, and an exact copy of a coalesced or discarded death can still be admitted"
         ),
         QueueUnread::ReadFailed => tracing::warn!(
-            "[scheduler/tool] (pid = {receiver}) the kernel's SIGTRAP queue could not be read ({}), so no child death record expired at this stop; a persistent failure leaves the exact fields as the only rule",
+            "[scheduler/tool] (pid = {receiver}) the child notices Linux holds could not be read ({}), so no child death record expired at this stop; a persistent failure leaves the exact fields as the only rule",
             error.unwrap_or_default()
         ),
+        QueueUnread::ThreadsRunning => tracing::warn!(
+            "[scheduler/tool] (pid = {receiver}) a traced thread of the receiver was not known to be stopped, so no child death record expired at this stop; an exact copy of a coalesced or discarded death queued in that interval can still be admitted"
+        ),
         QueueUnread::AccountMapUnusable => tracing::warn!(
-            "[scheduler/tool] (pid = {receiver}) the kernel's SIGTRAP queue holds a child notice whose account id cannot be translated out of the receiver's user namespace, so no child death record expired at this stop; the notice itself is refused when it is taken"
+            "[scheduler/tool] (pid = {receiver}) Linux holds a child notice whose account id cannot be translated out of the receiver's user namespace, so no child death record expired at this stop; the notice itself is refused when it is taken"
         ),
     }
 }
@@ -3874,10 +4069,10 @@ struct ChildExitReads<'a> {
 fn reconcile_child_exits_with(
     state: &mut SigtrapChildExits,
     receiver: i32,
-    keep: Option<i32>,
+    _tid: i32,
     reads: &mut ChildExitReads<'_>,
     tracer_filtered: impl FnOnce() -> bool,
-    read_queue: impl FnOnce() -> Result<QueuedNotice, String>,
+    read_held: impl FnOnce(&BTreeMap<i32, Vec<ChildDeath>>) -> Result<HeldNotices, String>,
 ) {
     if !state.deaths.values().any(|death| death.parent == receiver)
         && !state
@@ -3911,17 +4106,24 @@ fn reconcile_child_exits_with(
         state.prune(receiver, reads.present, |state| (reads.terminals)(state));
         return;
     }
-    let queued = match read_queue() {
-        Ok(QueuedNotice::Notice(notice)) => Some(notice),
-        Ok(QueuedNotice::None) => None,
-        // A notice is queued there; the backend just can't translate
-        // its account id. Expiring against it as an empty queue
-        // would spend the death that notice belongs to, so nothing
-        // expires at this stop and the classifier refuses the notice
-        // itself when the guest takes it.
-        Ok(QueuedNotice::Untranslatable) => {
+    let candidates = state.candidates(receiver, &snapshot.deaths);
+    let accounted = match read_held(&candidates) {
+        Ok(HeldNotices::Notices(notices)) => notices,
+        // A notice is held there; the backend just can't translate
+        // its account id. Expiring against it as nothing held would
+        // spend the death that notice belongs to, so nothing expires
+        // at this stop and the classifier refuses the notice itself
+        // when the guest takes it.
+        Ok(HeldNotices::Untranslatable) => {
             if state.note_queue_unread(QueueUnread::AccountMapUnusable) {
                 (reads.warn)(QueueUnread::AccountMapUnusable, None);
+            }
+            state.prune(receiver, reads.present, |state| (reads.terminals)(state));
+            return;
+        }
+        Ok(HeldNotices::Incomplete) => {
+            if state.note_queue_unread(QueueUnread::ThreadsRunning) {
+                (reads.warn)(QueueUnread::ThreadsRunning, None);
             }
             state.prune(receiver, reads.present, |state| (reads.terminals)(state));
             return;
@@ -3934,22 +4136,16 @@ fn reconcile_child_exits_with(
             return;
         }
     };
-    state.reconcile(receiver, queued, keep, &snapshot.deaths);
-    state.prune(receiver, reads.present, |state| (reads.terminals)(state));
-}
-
-/// The child the SIGTRAP `task` stopped to take may be a notice for,
-/// which a reconciliation at that stop must not expire. A trap names
-/// its own stop, so one whose siginfo does that names no child.
-fn stopped_child_candidate(task: &Stopped) -> Option<i32> {
-    let info = task.getsiginfo().ok()?;
-    let notice = child_notice(&info)?;
-    match task.getregs() {
-        Ok(regs) if trap_siginfo_names_stop(&info, regs.ip(), !cfg!(target_arch = "x86_64")) => {
-            None
-        }
-        _ => Some(notice.child),
+    #[cfg(test)]
+    if let Some(hold) = &state.stop_hold
+        && hold.parked.lock().unwrap().is_some_and(|(parked, parked_tid)| {
+            parked == receiver && parked_tid != _tid
+        })
+    {
+        hold.reconciled.store(true, Ordering::SeqCst);
     }
+    state.reconcile(receiver, &accounted, candidates);
+    state.prune(receiver, reads.present, |state| (reads.terminals)(state));
 }
 
 /// Whether the SIGTRAP `task` stopped to take is Linux's notice that
@@ -4057,6 +4253,10 @@ fn is_child_exit_sigtrap(
         hold.classified.store(true, Ordering::SeqCst);
     }
     if state.admit(receiver.as_raw(), notice, &corroborations) {
+        #[cfg(test)]
+        if let Some(hold) = &state.stop_hold {
+            hold.admitted.store(true, Ordering::SeqCst);
+        }
         ChildExitSigtrap::Notice
     } else {
         ChildExitSigtrap::NotNotice
@@ -4200,6 +4400,59 @@ impl ChildDeathRecordHold {
 
     fn of_this_thread() -> Option<Arc<Self>> {
         CHILD_DEATH_RECORD_HOLD.with(|slot| slot.borrow().clone())
+    }
+}
+
+/// Test-only ordering point: parks the first child-notice delivery
+/// stop, before its own reconciliation, until another thread of the
+/// same receiver has reconciled. That forces the callback order a
+/// loaded host produces by chance, where a sibling's seccomp stop
+/// reads the shared queue after Linux has already dequeued the
+/// genuine notice into the parked thread's stop. The hold belongs
+/// to one run, as `ChildDeathRecordHold` does.
+#[cfg(test)]
+pub(crate) struct ChildNoticeStopHold {
+    /// `(receiver, tid)` of the parked notice stop.
+    parked: StdMutex<Option<(i32, i32)>>,
+    reconciled: AtomicBool,
+    admitted: AtomicBool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHILD_NOTICE_STOP_HOLD: std::cell::RefCell<Option<Arc<ChildNoticeStopHold>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl ChildNoticeStopHold {
+    pub(crate) fn arm_on_this_thread() -> Arc<Self> {
+        let hold = Arc::new(Self {
+            parked: StdMutex::new(None),
+            reconciled: AtomicBool::new(false),
+            admitted: AtomicBool::new(false),
+        });
+        CHILD_NOTICE_STOP_HOLD.with(|slot| *slot.borrow_mut() = Some(hold.clone()));
+        hold
+    }
+
+    pub(crate) fn release(&self) {
+        self.reconciled.store(true, Ordering::SeqCst);
+        CHILD_NOTICE_STOP_HOLD.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    /// Whether a sibling really reconciled while the notice stop
+    /// was parked, so a test cannot pass on the other order.
+    pub(crate) fn sibling_reconciled_first(&self) -> bool {
+        self.parked.lock().unwrap().is_some() && self.reconciled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn genuine_admitted(&self) -> bool {
+        self.admitted.load(Ordering::SeqCst)
+    }
+
+    fn of_this_thread() -> Option<Arc<Self>> {
+        CHILD_NOTICE_STOP_HOLD.with(|slot| slot.borrow().clone())
     }
 }
 
@@ -4347,6 +4600,59 @@ fn is_guest_int3_trap(task: &Stopped, rip: u64) -> Result<bool, TraceError> {
         Some(last) if last == INT_3[1] => byte_before(2) == Some(INT_3[0]),
         _ => false,
     })
+}
+
+/// The registered breakpoint site the SIGTRAP at `ip` actually
+/// executed, if any. Registration at `ip - 1` is not provenance:
+/// execution can branch, return from a signal frame or be stepped
+/// to just past a site it never ran, and a child notice, a step trap
+/// or a sender's signal can stop there. Two observations must agree
+/// with the table, as for the guest's own `int3`
+/// (`is_guest_int3_trap`): the kernel reports an executed `int3`
+/// with `SI_KERNEL`, which no child notice (codes 1 to 3), single
+/// step (`TRAP_TRACE`), ptrace report (`TRAP_BRKPT`) or sender
+/// carries, and the byte at the site is still the `int3` Reverie
+/// planted. X86_64 only, where the planted byte and the `ip - 1`
+/// geometry mean anything; elsewhere no stop is claimed here.
+///
+/// A thread that queues itself `SI_KERNEL` and stops just past a
+/// live site is still indistinguishable from the trap, as a forged
+/// trap address is in `TracedTask::unattributed_sigtrap`. Linux
+/// gives the tracer nothing more to tell them apart with.
+fn executed_breakpoint(
+    info: &libc::siginfo_t,
+    ip: u64,
+    registered: impl Fn(u64) -> bool,
+    byte_at: impl Fn(u64) -> Option<u8>,
+) -> Option<u64> {
+    if !cfg!(target_arch = "x86_64")
+        || info.si_signo != libc::SIGTRAP
+        || info.si_code != SI_KERNEL
+    {
+        return None;
+    }
+    let site = ip.checked_sub(1)?;
+    (registered(site) && byte_at(site) == Some(INT3)).then_some(site)
+}
+
+/// Clears a lifted breakpoint site when the step-over ends, however
+/// it ends.
+struct LiftedBreakpoint(Arc<StdMutex<Option<u64>>>, u64);
+
+impl LiftedBreakpoint {
+    fn new(lifted: Arc<StdMutex<Option<u64>>>, addr: u64) -> Self {
+        *lifted.lock().unwrap() = Some(addr);
+        Self(lifted, addr)
+    }
+}
+
+impl Drop for LiftedBreakpoint {
+    fn drop(&mut self) {
+        let mut lifted = self.0.lock().unwrap();
+        if *lifted == Some(self.1) {
+            *lifted = None;
+        }
+    }
 }
 
 /// Whether `nr` installs a temporary signal mask that the kernel restores only
@@ -6891,6 +7197,13 @@ pub struct TracedTask<L: Tool> {
     /// it gets its own memory.
     breakpoints: Arc<StdMutex<HashMap<u64, u64>>>,
 
+    /// The breakpoint site a shared-memory step-over has temporarily
+    /// lifted, shared exactly as `breakpoints` is. A thread that hit
+    /// the site just before it was lifted still carries the kernel's
+    /// `int3` report, so provenance treats the lifted site as planted
+    /// (`step_over_unfollowed_breakpoint`).
+    lifted_breakpoint: Arc<StdMutex<Option<u64>>>,
+
     /// Where this thread is when another thread is in a gdb stop.
     gdb_view: ThreadView,
 
@@ -7209,6 +7522,7 @@ impl<L: Tool> TracedTask<L> {
             resumed_by_gdb: None,
             gdb_resume_tx: Some(gdb_resume_tx),
             breakpoints: Default::default(),
+            lifted_breakpoint: Default::default(),
             gdb_view: ThreadView::default(),
             gdb_passed_signals: gdb_passed_signals.clone(),
             gdb_client_features,
@@ -7352,6 +7666,7 @@ impl<L: Tool> TracedTask<L> {
             resumed_by_gdb: self.resumed_by_gdb,
             gdb_resume_tx: Some(gdb_resume_tx),
             breakpoints: self.breakpoints.clone(),
+            lifted_breakpoint: self.lifted_breakpoint.clone(),
             gdb_view: ThreadView::default(),
             gdb_passed_signals: self.gdb_passed_signals.clone(),
             gdb_client_features: self.gdb_client_features.clone(),
@@ -7535,6 +7850,11 @@ impl<L: Tool> TracedTask<L> {
                         .expect("should not be poisoned: no code panics while holding it")
                         .clone(),
                 ))
+            },
+            lifted_breakpoint: if shares_address_space {
+                self.lifted_breakpoint.clone()
+            } else {
+                Default::default()
             },
             gdb_view: ThreadView::default(),
             gdb_passed_signals: self.gdb_passed_signals.clone(),
@@ -9670,18 +9990,42 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     async fn handle_sigtrap(&mut self, task: Stopped) -> Result<HandleSignalResult, TraceError> {
-        // Whatever this stop is, the thread group's queue now says
-        // which child death, if any, still has its notice queued
-        // there. Deaths it cannot account for expire here, before any
-        // arm can deliver a copy of one; the child this stop's own
-        // notice may name is kept, since that signal has left the
-        // queue (`reconcile_child_exits`).
+        #[cfg(test)]
+        {
+            let hold = self
+                .global_state
+                .sigtrap_child_exits
+                .lock()
+                .unwrap()
+                .stop_hold
+                .clone();
+            if let Some(hold) = hold
+                && matches!(stopped_child_notice(&task), Ok(Some(_)))
+                && {
+                    let mut parked = hold.parked.lock().unwrap();
+                    if parked.is_none() {
+                        *parked = Some((self.pid().as_raw(), task.pid().as_raw()));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            {
+                while !hold.reconciled.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        // Whatever this stop is, the notices Linux still holds for
+        // the thread group now say which child deaths still have one.
+        // Deaths they cannot account for expire here, before any arm
+        // can deliver a copy of one (`reconcile_child_exits`).
         reconcile_child_exits(
             &task,
             self.pid(),
             &self.global_state.sigtrap_child_exits,
             &self.fatal_session(),
-            stopped_child_candidate(&task),
+            true,
             || self.thread_may_be_seccomp_filtered(),
         );
         // SIGTRAP's disposition as known before this stop, which a hardware
@@ -9875,8 +10219,10 @@ impl<L: Tool + 'static> TracedTask<L> {
         // (`is_child_exit_sigtrap`). It is asked before the trap arms
         // below, because its code (1 to 3) is also a trap code, but a
         // trap of Reverie's keeps its stop: a validated injected trap
-        // or a breakpoint just before the stop claims it by
+        // or a breakpoint this stop actually executed claims it by
         // provenance, and a kernel trap names the stop's own address.
+        // A registered site just before the stop is not enough, since
+        // execution can land past a site it never ran.
         // Before this, a genuine notice fell through to
         // `unattributed_sigtrap`, which read the child's pid as a
         // fault address and ended the run.
@@ -9895,11 +10241,8 @@ impl<L: Tool + 'static> TracedTask<L> {
             });
         #[cfg(not(target_arch = "x86_64"))]
         let injected_trap = false;
-        let trap_claims_stop = injected_trap
-            || regs
-                .ip()
-                .checked_sub(1)
-                .is_some_and(|site| self.breakpoints().contains_key(&site));
+        let breakpoint_site = self.breakpoint_trap_site(&task, regs.ip());
+        let trap_claims_stop = injected_trap || breakpoint_site.is_some();
         match is_child_exit_sigtrap(
             &task,
             self.pid(),
@@ -9936,11 +10279,10 @@ impl<L: Tool + 'static> TracedTask<L> {
             ));
         }
 
-        let rip_minus_one = regs.ip() - 1;
         let tool_step_pending = self.tool_step_pending.load(Ordering::Relaxed);
 
-        Ok(if self.breakpoints().contains_key(&rip_minus_one) {
-            *regs.ip_mut() = rip_minus_one;
+        Ok(if let Some(site) = breakpoint_site {
+            *regs.ip_mut() = site;
             let next_state = if self.attached_by_gdb {
                 self.resume_from_swbreak(task, regs, BreakpointStop::Observed)
                     .await?
@@ -10861,18 +11203,17 @@ impl<L: Tool + 'static> TracedTask<L> {
             stats.record_signal_stop(&task, sig);
         }
         tracing::debug!("[{}] handle_signal: received signal {}", task.pid(), sig);
-        // A stop for another signal leaves the thread group's SIGTRAP
-        // queue as it was, so it can say which child deaths still have
-        // their notice queued there (`reconcile_child_exits`). A
-        // SIGTRAP stop reconciles in `handle_sigtrap`, where the child
-        // its own notice names has to be kept.
+        // A stop for another signal leaves the child notices Linux
+        // holds as they were, so they can say which deaths still have
+        // one (`reconcile_child_exits`). A SIGTRAP stop reconciles in
+        // `handle_sigtrap`.
         if sig.as_nix() != Some(Signal::SIGTRAP) {
             reconcile_child_exits(
                 &task,
                 self.pid(),
                 &self.global_state.sigtrap_child_exits,
                 &self.fatal_session(),
-                None,
+                false,
                 || self.thread_may_be_seccomp_filtered(),
             );
         }
@@ -11115,6 +11456,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         self.breakpoints = Arc::new(StdMutex::new(HashMap::new()));
         self.needs_step_over = Arc::new(Mutex::new(()));
         self.shares_breakpoint_memory = false;
+        self.lifted_breakpoint = Default::default();
 
         // TODO: Update PID? Need to write a test checking this.
 
@@ -11592,18 +11934,18 @@ impl<L: Tool + 'static> TracedTask<L> {
 
     async fn handle_seccomp(&mut self, mut task: Stopped) -> Result<Wait, Error> {
         let tid = self.tid();
-        // Before the syscall runs: the thread group's queue says
-        // which child death, if any, still has its notice queued
-        // there. A notice the guest has already taken, flushed or
-        // coalesced away expires its death here, so the call that
-        // might queue an exact copy of it cannot be corroborated by
-        // it (`reconcile_child_exits`).
+        // Before the syscall runs: the notices Linux still holds say
+        // which child deaths still have one, including a notice a
+        // sibling already holds in its delivery stop. A notice the
+        // guest has already taken, flushed or coalesced away expires
+        // its death here, so the call that might queue an exact copy
+        // of it cannot be corroborated by it (`reconcile_child_exits`).
         reconcile_child_exits(
             &task,
             self.pid(),
             &self.global_state.sigtrap_child_exits,
             &self.fatal_session(),
-            None,
+            false,
             || self.thread_may_be_seccomp_filtered(),
         );
         self.native_user_continuation(&task)
@@ -12711,6 +13053,13 @@ impl<L: Tool + 'static> TracedTask<L> {
         {
             child_task.ppid = Some(parent);
         }
+        // The child's parent and account id are read here, while the
+        // parent is stopped at its creation event and procfs still
+        // shows the child. Leaving this to the spawned child future
+        // let poll order decide: a parent that killed and reaped the
+        // child first took the account id with it, and the genuine
+        // notice was then refused.
+        child_task.note_sigtrap_child(false);
         // gdb is told of a new thread, and of a new process only if it asked
         // to follow forks or vforks (`fork-events+`, `vfork-events+` in its
         // `qSupported`). Natively gdbserver does not even trace a process gdb
@@ -13678,6 +14027,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         };
         let stop = Arc::new(FatalTaskStop {
             tid: self.tid(),
+            pid: self.pid(),
             terminal,
             held: self.ordinary_held_stop.clone(),
             frozen: AtomicBool::new(false),
@@ -21485,6 +21835,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         };
         let current: u64 = task.read_value(at)?;
         self.check_input_debug_write(addr, std::mem::size_of::<u64>())?;
+        // Recorded before the byte goes, and cleared however the step
+        // ends, so a concurrent hit at this site keeps its provenance.
+        let lifted = LiftedBreakpoint::new(self.lifted_breakpoint.clone(), addr);
         task.write_value(at, &breakpoint_removed(current, insn))?;
         // The step's trap must not reset a blocked or ignored SIGTRAP, as at
         // Reverie's other steps (`sigtrap_state`).
@@ -21513,6 +21866,9 @@ impl<L: Tool + 'static> TracedTask<L> {
             // The thread is gone. Its process shared the memory, whose
             // breakpoint a thread that stops there next finds out: gdb
             // inserts it again (`add_breakpoint`) once it sees it missing.
+            // The lifted record stays, since a hit from just before the
+            // lift still needs its provenance.
+            std::mem::forget(lifted);
             return Ok(wait);
         };
         // Put gdb's breakpoint back, whatever stop the step ended at, unless
@@ -21522,6 +21878,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             self.check_input_debug_write(addr, std::mem::size_of::<u64>())?;
             task.write_value(at, &breakpoint_inserted(current))?;
         }
+        drop(lifted);
         drop(step_over);
         match event {
             Event::Signal(Signal::SIGTRAP) if task.getsiginfo()?.si_code == libc::TRAP_TRACE => {
@@ -21910,9 +22267,8 @@ impl<L: Tool + 'static> TracedTask<L> {
         match wait {
             Wait::Stopped(task, event) if event == Event::Signal(Signal::SIGTRAP) => {
                 let mut regs = task.getregs()?;
-                let rip_minus_one = regs.ip() - 1;
-                if self.breakpoints().contains_key(&rip_minus_one) {
-                    *regs.ip_mut() = rip_minus_one;
+                if let Some(site) = self.breakpoint_trap_site(&task, regs.ip()) {
+                    *regs.ip_mut() = site;
                     self.resume_from_swbreak(task, regs, BreakpointStop::Unobserved)
                         .await
                 } else {
@@ -21921,6 +22277,27 @@ impl<L: Tool + 'static> TracedTask<L> {
             }
             other => Ok(other),
         }
+    }
+
+    /// The breakpoint site `task`'s SIGTRAP stop at `ip` actually
+    /// executed (`executed_breakpoint`). Every decision that treats
+    /// a stop as a breakpoint goes through here, so the notice
+    /// classifier and the rewind cannot disagree about what a hit is.
+    /// A siginfo that cannot be read is not evidence.
+    fn breakpoint_trap_site(&self, task: &Stopped, ip: u64) -> Option<u64> {
+        let info = task.getsiginfo().ok()?;
+        executed_breakpoint(
+            &info,
+            ip,
+            |site| self.breakpoints().contains_key(&site),
+            |site| {
+                if *self.lifted_breakpoint.lock().unwrap() == Some(site) {
+                    return Some(INT3);
+                }
+                task.read_value(Addr::<u8>::from_raw(site as usize)?)
+                    .ok()
+            },
+        )
     }
 
     /// The software breakpoints of this task's address space.
@@ -23061,12 +23438,13 @@ mod sender_coded_sigtrap_tests {
     use super::ChildExitReads;
     use super::ChildNotice;
     use super::ExitStatus;
+    use super::HeldNotices;
     use super::QueueUnread;
-    use super::QueuedNotice;
     use super::SigtrapChildExits;
     use super::TerminalChildren;
     use super::child_exit_zombie;
     use super::child_notice_candidate;
+    use super::executed_breakpoint;
     use super::is_sender_coded_sigtrap;
     use super::pid_namespace_differs;
     use super::reconcile_child_exits_with;
@@ -23235,7 +23613,7 @@ mod sender_coded_sigtrap_tests {
         }
         // The real notice still queued keeps its death, and taking it
         // spends the death against a later copy.
-        state.reconcile(100, Some(notice(4242)), None, &[]);
+        state.reconcile(100, &[notice(4242)], state.candidates(100, &[]));
         assert_eq!(state.deaths.get(&4242), Some(&death(100)));
         assert!(state.admit(100, notice(4242), &[death(100)]));
         assert!(!state.admit(100, notice(4242), &[death(100)]));
@@ -23246,21 +23624,34 @@ mod sender_coded_sigtrap_tests {
         state.prune_spent(100, |_| false);
         assert!(state.spent.is_empty());
 
-        // Two deaths behind one queued notice: the queued one stays,
-        // the coalesced one expires. A stop's own notice keeps its
-        // child the same way, that signal having left the queue.
+        // Two deaths behind one held notice: the held one stays, the
+        // coalesced one expires. A notice a sibling holds in its
+        // delivery stop keeps its child the same way, that signal
+        // having left the queue, and only an exact one does.
         let mut state = SigtrapChildExits::default();
         state.record(4242, death(100));
         state.record(4243, death(100));
-        state.reconcile(100, Some(notice(4242)), None, &[(4243, death(100))]);
+        state.reconcile(100, &[notice(4242)], state.candidates(100, &[(4243, death(100))]));
         assert_eq!(state.deaths.len(), 1);
         assert!(!state.admit(100, notice(4243), &[death(100)]));
-        state.reconcile(100, None, Some(4242), &[]);
+        state.reconcile(100, &[notice(4242)], state.candidates(100, &[]));
         assert_eq!(state.deaths.get(&4242), Some(&death(100)));
-        // An empty queue, or one holding something else, accounts for
+        // The same child with wrong fields in flight accounts for
+        // nothing: keeping by child alone would leave the death to
+        // corroborate a later exact copy.
+        state.reconcile(
+            100,
+            &[ChildNotice {
+                uid: 1001,
+                ..notice(4242)
+            }],
+            state.candidates(100, &[]),
+        );
+        assert!(!state.deaths.contains_key(&4242));
+        // Nothing held, or something else held, accounts for
         // no death: a discarded notice expires its terminal status
         // too, before the child's task has written any record.
-        state.reconcile(100, None, None, &[(4244, death(100))]);
+        state.reconcile(100, &[], state.candidates(100, &[(4244, death(100))]));
         assert!(state.deaths.is_empty());
         assert!(!state.admit(100, notice(4244), &[death(100)]));
         state.record(4244, death(100));
@@ -23436,6 +23827,65 @@ mod sender_coded_sigtrap_tests {
         }
     }
 
+    /// Registration just before a stop is not a breakpoint hit. Only
+    /// the kernel's `int3` report with the planted byte still at the
+    /// registered site claims the stop; a child notice, a step trap
+    /// and a sender stopping at the same address do not, and neither
+    /// does a site whose byte is gone.
+    #[test]
+    fn only_an_executed_int3_claims_a_registered_breakpoint() {
+        let site = 0x40_1000u64;
+        let registered = |addr| addr == site;
+        let planted = |_| Some(0xcc);
+        for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED, libc::TRAP_TRACE, libc::TRAP_BRKPT, libc::SI_USER, libc::SI_TKILL] {
+            assert_eq!(
+                executed_breakpoint(&siginfo(libc::SIGTRAP, code, 4242), site + 1, registered, planted),
+                None,
+                "code {code} past a live site"
+            );
+        }
+        let trap = siginfo(libc::SIGTRAP, 0x80, 0);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(executed_breakpoint(&trap, site + 1, registered, planted), Some(site));
+        }
+        assert_eq!(executed_breakpoint(&trap, site + 1, |_| false, planted), None);
+        assert_eq!(executed_breakpoint(&trap, site + 1, registered, |_| Some(0x90)), None);
+        assert_eq!(executed_breakpoint(&trap, site + 1, registered, |_| None), None);
+        assert_eq!(executed_breakpoint(&trap, 0, registered, planted), None);
+        // A site a shared-memory step-over has temporarily lifted
+        // still claims a concurrent hit, and the guard clears it.
+        let lifted = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let _guard = super::LiftedBreakpoint::new(lifted.clone(), site);
+            assert_eq!(*lifted.lock().unwrap(), Some(site));
+            if cfg!(target_arch = "x86_64") {
+                let byte = |addr| {
+                    if *lifted.lock().unwrap() == Some(addr) {
+                        Some(0xcc)
+                    } else {
+                        Some(0x90)
+                    }
+                };
+                assert_eq!(executed_breakpoint(&trap, site + 1, registered, byte), Some(site));
+            }
+        }
+        assert_eq!(*lifted.lock().unwrap(), None);
+        let byte = |addr| {
+            if *lifted.lock().unwrap() == Some(addr) {
+                Some(0xcc)
+            } else {
+                Some(0x90)
+            }
+        };
+        assert_eq!(executed_breakpoint(&trap, site + 1, registered, byte), None);
+        // A guard clears only its own address, so an older step-over
+        // can't wipe a later one's live record.
+        let first = super::LiftedBreakpoint::new(lifted.clone(), site);
+        let _second = super::LiftedBreakpoint::new(lifted.clone(), site + 0x100);
+        drop(first);
+        assert_eq!(*lifted.lock().unwrap(), Some(site + 0x100));
+    }
+
     /// The world a reconciliation reads, with the order a stop can
     /// meet forced into it. `after_snapshot` dies, publishes its
     /// terminal status and is reaped by a sibling just after a
@@ -23471,12 +23921,12 @@ mod sender_coded_sigtrap_tests {
         state: &mut SigtrapChildExits,
         world: &std::cell::RefCell<FakeWorld>,
         tracer_filtered: impl FnOnce() -> bool,
-        read_queue: impl FnOnce() -> Result<QueuedNotice, String>,
+        read_held: impl FnOnce() -> Result<HeldNotices, String>,
     ) {
         reconcile_child_exits_with(
             state,
             100,
-            None,
+            100,
             &mut ChildExitReads {
                 terminals: &mut |_| {
                     let mut world = world.borrow_mut();
@@ -23497,7 +23947,7 @@ mod sender_coded_sigtrap_tests {
                 warn: &mut |cause, _| world.borrow_mut().warnings.push(cause),
             },
             tracer_filtered,
-            read_queue,
+            |_| read_held(),
         );
     }
 
@@ -23558,7 +24008,7 @@ mod sender_coded_sigtrap_tests {
                         world
                             .borrow_mut()
                             .dies_and_is_reaped(4242, child_death(100));
-                        Ok(QueuedNotice::Untranslatable)
+                        Ok(HeldNotices::Untranslatable)
                     }
                     "read-failed" => {
                         world
@@ -23573,9 +24023,9 @@ mod sender_coded_sigtrap_tests {
                         world
                             .borrow_mut()
                             .dies_and_is_reaped(4242, child_death(100));
-                        Ok(QueuedNotice::None)
+                        Ok(HeldNotices::Notices(Vec::new()))
                     }
-                    _ => Ok(QueuedNotice::None),
+                    _ => Ok(HeldNotices::Notices(Vec::new())),
                 },
             );
             let Some(known) = state.children.get(&4242).copied() else {
@@ -23824,13 +24274,75 @@ mod sender_coded_sigtrap_tests {
                 &mut state,
                 &world,
                 || false,
-                || Ok(QueuedNotice::Untranslatable),
+                || Ok(HeldNotices::Untranslatable),
             );
         }
         assert_eq!(state.deaths.get(&4242), Some(&child_death(100)));
         assert!(state.spent.is_empty());
         assert!(state.children.contains_key(&4242));
         assert_eq!(world.borrow().warnings, [QueueUnread::AccountMapUnusable]);
+    }
+
+    /// A receiver thread that wasn't known stopped expires nothing,
+    /// since it may hold a notice Linux dequeued for it that is in no
+    /// queue yet. The same world with every thread stopped and
+    /// nothing held does expire, so the incomplete snapshot is what
+    /// keeps the death.
+    #[test]
+    fn a_running_receiver_thread_expires_no_death() {
+        let mut state = SigtrapChildExits::default();
+        state.note_child(4242, Some(100), Some(1000));
+        state.record(4242, child_death(100));
+        let world = std::cell::RefCell::new(FakeWorld::default());
+        for _ in 0..2 {
+            drive_reconciliation(&mut state, &world, || false, || {
+                Ok(HeldNotices::Incomplete)
+            });
+        }
+        assert_eq!(state.deaths.get(&4242), Some(&child_death(100)));
+        assert!(state.spent.is_empty());
+        assert_eq!(world.borrow().warnings, [QueueUnread::ThreadsRunning]);
+        drive_reconciliation(&mut state, &world, || false, || {
+            Ok(HeldNotices::Notices(Vec::new()))
+        });
+        assert!(state.deaths.is_empty(), "the same world stopped expires");
+    }
+
+    /// A procfs failure that isn't the thread being gone reaches the
+    /// reconciliation as a failed read, so it expires nothing.
+    #[test]
+    fn a_procfs_failure_expires_no_death() {
+        let mut state = SigtrapChildExits::default();
+        state.note_child(4242, Some(100), Some(1000));
+        state.record(4242, child_death(100));
+        let world = std::cell::RefCell::new(FakeWorld::default());
+        drive_reconciliation(&mut state, &world, || false, || {
+            Err("EMFILE".to_owned())
+        });
+        assert_eq!(state.deaths.get(&4242), Some(&child_death(100)));
+        assert!(state.spent.is_empty());
+        assert_eq!(world.borrow().warnings, [QueueUnread::ReadFailed]);
+    }
+
+    /// The scan's own classification, case by case: gone, unreadable,
+    /// unparseable, stopped, and running.
+    #[test]
+    fn receiver_threads_are_classified_from_procfs() {
+        use super::ReceiverThread;
+        let status =
+            |state: &str, tgid: i32| Ok(format!("State:\t{state}\nTgid:\t{tgid}\n"));
+        let err = |code| Err(std::io::Error::from_raw_os_error(code));
+        assert_eq!(super::receiver_thread(err(libc::ENOENT), 100), Ok(ReceiverThread::Gone));
+        assert!(super::receiver_thread(err(libc::EMFILE), 100).is_err());
+        assert!(super::receiver_thread(Ok("State:\tt\n".to_owned()), 100).is_err());
+        assert_eq!(
+            super::receiver_thread(status("t (tracing stop)", 100), 100),
+            Ok(ReceiverThread::Stopped)
+        );
+        assert_eq!(super::receiver_thread(status("R (running)", 100), 100), Ok(ReceiverThread::Unknown));
+        assert_eq!(super::receiver_thread(status("S (sleeping)", 100), 100), Ok(ReceiverThread::Unknown));
+        assert_eq!(super::receiver_thread(status("Z (zombie)", 100), 100), Ok(ReceiverThread::Gone));
+        assert_eq!(super::receiver_thread(status("X (dead)", 100), 100), Ok(ReceiverThread::Gone));
     }
 
     /// The refusals and diagnostics around the classifier: an

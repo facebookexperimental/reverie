@@ -734,6 +734,127 @@ async fn a_guest_int3_that_gdb_passes_on_kills_the_guest() {
     );
 }
 
+/// The guest whose SIGTRAP stops land just past a breakpoint site it
+/// never executed, and that site.
+struct NoticeGuest {
+    path: PathBuf,
+    site: u64,
+    after: u64,
+}
+
+fn notice_guest() -> &'static NoticeGuest {
+    static GUEST: LazyLock<NoticeGuest> = LazyLock::new(|| {
+        let (path, addresses) = build_guest(
+            "gdbstub_notice_past_breakpoint",
+            &[],
+            &["reverie_notice_site", "reverie_after_notice_site"],
+        );
+        assert_eq!(addresses[1], addresses[0] + 1, "the site is not one nop");
+        NoticeGuest {
+            path,
+            site: addresses[0],
+            after: addresses[1],
+        }
+    });
+    &GUEST
+}
+
+/// Resumes past any stops on the way until the guest stops at
+/// `after`, stops for a breakpoint, or ends.
+async fn resume_to_site_or_end(remote: &mut Remote, after: u64) -> String {
+    let mut seen = Vec::new();
+    loop {
+        let stop = remote.resume().await;
+        seen.push(stop.clone());
+        assert!(seen.len() <= 20, "the guest never reached the site or its end: {seen:?}");
+        if stop.contains("swbreak")
+            || (stop.starts_with("T05") && !stop.contains("create:") && stop_rip(&stop) == after)
+            || ((stop.starts_with('W') || stop.starts_with('X'))
+                && (!stop.contains(";process:")
+                    || stop
+                        .rsplit(";process:")
+                        .next()
+                        .and_then(|pid| u32::from_str_radix(pid, 16).ok())
+                        == Some(remote.pid)))
+        {
+            return stop;
+        }
+    }
+}
+
+/// A genuine child notice delivered just past a registered breakpoint
+/// site. The guest never executes the site: a signal-frame return
+/// lands one byte past it with SIGTRAP unblocked, where Linux
+/// delivers the child's notice. The registered site alone
+/// used to veto the notice and rewind the stop into the breakpoint,
+/// so GDB saw a software breakpoint and the handler never ran. The
+/// stop is the signal's, at the address past the site, and passing
+/// the signal on lets the handler see the child's death.
+#[tokio::test]
+async fn a_child_notice_past_a_breakpoint_site_is_not_the_breakpoint() {
+    let NoticeGuest { path, site, after } = notice_guest();
+    let (site, after) = (*site, *after);
+    let mut command = Command::new(path);
+    command.arg("notice");
+    let status = debug_command_to_end::<NoopTool, _, _>(
+        command,
+        "notice-past-breakpoint",
+        false,
+        |mut remote| async move {
+            remote.supported("multiprocess+;swbreak+;hwbreak+;vContSupported+").await;
+            remote.insert(site).await;
+            assert_eq!(guest_bytes(remote.pid, site, 1), [0xcc]);
+            // SIGCHLD and the SIGUSR1 whose frame the guest rewrites.
+            assert_eq!(remote.request("QPassSignals:14;1e;").await, "OK");
+            let stop = resume_to_site_or_end(&mut remote, after).await;
+            assert!(
+                !stop.contains("swbreak"),
+                "a child notice past the site is not a breakpoint hit: {stop:?}"
+            );
+            assert_eq!(
+                stop_rip(&stop),
+                after,
+                "the notice stop was rewound into the breakpoint: {stop:?}"
+            );
+            let thread = stop_thread(&stop).to_owned();
+            let end = remote.request(&format!("vCont;C05:{thread}")).await;
+            assert_exited_zero(&end, "after passing the child notice on");
+        },
+    )
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
+/// The same site, with a trap that is no notice: the guest sets the
+/// trap flag and jumps just past it, so the kernel's single-step
+/// trap stops there. Nothing executed the breakpoint, so the stop
+/// must not be rewound into one; the unclaimed trap keeps its usual
+/// handling and the guest runs on to its exit.
+#[tokio::test]
+async fn a_step_trap_past_a_breakpoint_site_does_not_rewind_into_it() {
+    let NoticeGuest { path, site, .. } = notice_guest();
+    let site = *site;
+    let mut command = Command::new(path);
+    command.arg("step");
+    let status = debug_command_to_end::<NoopTool, _, _>(
+        command,
+        "step-past-breakpoint",
+        false,
+        |mut remote| async move {
+            remote.insert(site).await;
+            assert_eq!(guest_bytes(remote.pid, site, 1), [0xcc]);
+            assert_eq!(remote.request("QPassSignals:14;1e;").await, "OK");
+            let end = resume_to_site_or_end(&mut remote, site + 1).await;
+            assert_exited_zero(
+                &end,
+                "a step trap past the site stopped GDB at a breakpoint it never hit",
+            );
+        },
+    )
+    .await;
+    assert_eq!(status, ExitStatus::Exited(0));
+}
+
 /// A Tool whose signal callback injects `getpid` before it delivers SIGUSR1,
 /// so that the thread's latest stop is the injection's, not the signal's.
 #[derive(Default)]

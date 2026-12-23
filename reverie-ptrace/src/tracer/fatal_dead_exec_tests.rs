@@ -91,6 +91,7 @@ mod fatal_dead_exec_tests {
         waits.bind_running(&running);
         let stop = FatalTaskStop {
             tid: pid,
+            pid,
             terminal: running.terminal_cleanup(),
             held: Arc::new(StdMutex::new(None)),
             frozen: AtomicBool::new(false),

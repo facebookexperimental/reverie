@@ -7806,6 +7806,167 @@ async fn a_childs_sigtrap_notice_survives_reaping_before_any_late_record() {
     }
 }
 
+
+/// Callback order must not decide whether a genuine notice survives.
+/// The guest's sibling keeps making syscalls while the main thread
+/// takes the notice, and a test-only hold parks that delivery stop
+/// until the sibling's seccomp stop has reconciled: Linux has
+/// already dequeued the notice into the parked stop, so the shared
+/// queue reads empty there. The hold reports that the sibling really
+/// went first, so this cannot pass on the other order. Both
+/// configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_notice_survives_a_sibling_reconciling_first() {
+    struct Clear(std::sync::Arc<crate::task::ChildNoticeStopHold>);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let expected =
+        ["cbord handled=1 code=2 pid_is_child=1 siginfo_status=9 sibling_calls=1 killed=1"];
+    let native = native_report("sigtrap_child_exit_sibling_first");
+    assert_eq!(prefixed_lines(&native, &["cbord "]), expected, "{native}");
+    for tail in [false, true] {
+        let hold = crate::task::ChildNoticeStopHold::arm_on_this_thread();
+        let _clear = Clear(hold.clone());
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let run = run_guest_options("sigtrap_child_exit_sibling_first", options)
+            .await
+            .unwrap_or_else(|error| panic!("tail={tail}: genuine notice refused: {error:#}"));
+        assert!(
+            hold.sibling_reconciled_first(),
+            "tail={tail}: no sibling reconciled while the notice stop was parked"
+        );
+        assert_eq!(run.status, ExitStatus::Exited(0), "tail={tail}: {}", run.report);
+        assert_eq!(
+            prefixed_lines(&run.report, &["cbord "]),
+            expected,
+            "tail={tail}: {}",
+            run.report
+        );
+    }
+}
+
+/// The other order: the sibling stays in user code until the handler
+/// has run, so the notice is classified before any sibling stop can
+/// reconcile. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_notice_is_delivered_when_it_is_classified_first() {
+    let expected =
+        ["cbord handled=1 code=2 pid_is_child=1 siginfo_status=9 sibling_calls=1 killed=1"];
+    let native = native_report("sigtrap_child_exit_notice_first");
+    assert_eq!(prefixed_lines(&native, &["cbord "]), expected, "{native}");
+    for run in run_both_configurations("sigtrap_child_exit_notice_first").await {
+        assert_eq!(run.status, ExitStatus::Exited(0), "{}", run.report);
+        assert_eq!(prefixed_lines(&run.report, &["cbord "]), expected, "{}", run.report);
+    }
+}
+
+/// An exact copy queued after the sibling-first notice above has
+/// been delivered. Accounting for the in-flight stop must not turn
+/// into keeping the death alive: the guest checks the genuine
+/// notice itself before queueing the copy, so the refusal cannot
+/// be that notice going missing, and natively the copy runs the
+/// handler a second time. Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_forged_duplicate_after_an_in_flight_notice_stays_refused() {
+    struct Clear(std::sync::Arc<crate::task::ChildNoticeStopHold>);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let native = native_report("sigtrap_child_exit_sibling_first_duplicate");
+    assert_eq!(
+        prefixed_lines(&native, &["cbord "]),
+        ["cbord handled=2 code=2 pid_is_child=1 siginfo_status=9 sibling_calls=1 killed=1"],
+        "{native}"
+    );
+    for tail in [false, true] {
+        let hold = crate::task::ChildNoticeStopHold::arm_on_this_thread();
+        let _clear = Clear(hold.clone());
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let error = match run_guest_options("sigtrap_child_exit_sibling_first_duplicate", options)
+            .await
+        {
+            Ok(run) => panic!(
+                "tail={tail}: the duplicate was not refused: {:?}\n{}",
+                run.status, run.report
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            hold.sibling_reconciled_first(),
+            "tail={tail}: no sibling reconciled while the notice stop was parked"
+        );
+        assert!(
+            hold.genuine_admitted(),
+            "tail={tail}: the genuine notice was never admitted, so the refusal may be its"
+        );
+        assert!(
+            error.contains("took a SIGTRAP with code 2")
+                && error.contains("no trap at its stop explains"),
+            "tail={tail}: {error}"
+        );
+    }
+}
+
+/// The same exact copy while the child is still an unreaped zombie,
+/// so the spent record itself refuses it rather than missing procfs.
+/// Both configurations.
+#[tokio::test(flavor = "current_thread")]
+async fn a_forged_duplicate_of_an_unreaped_child_stays_refused() {
+    struct Clear(std::sync::Arc<crate::task::ChildNoticeStopHold>);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let native = native_report("sigtrap_child_exit_duplicate_zombie");
+    assert_eq!(
+        prefixed_lines(&native, &["cbord "]),
+        ["cbord handled=2 code=2 pid_is_child=1 siginfo_status=9 sibling_calls=1 killed=1"],
+        "{native}"
+    );
+    for tail in [false, true] {
+        let hold = crate::task::ChildNoticeStopHold::arm_on_this_thread();
+        let _clear = Clear(hold.clone());
+        let options = GuestOptions {
+            tail,
+            ..GuestOptions::default()
+        };
+        let error = match run_guest_options("sigtrap_child_exit_duplicate_zombie", options)
+            .await
+        {
+            Ok(run) => panic!(
+                "tail={tail}: the duplicate was not refused: {:?}\n{}",
+                run.status, run.report
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            hold.sibling_reconciled_first(),
+            "tail={tail}: no sibling reconciled while the notice stop was parked"
+        );
+        assert!(
+            hold.genuine_admitted(),
+            "tail={tail}: the genuine notice was never admitted, so the refusal may be its"
+        );
+        assert!(
+            error.contains("took a SIGTRAP with code 2")
+                && error.contains("no trap at its stop explains"),
+            "tail={tail}: {error}"
+        );
+    }
+}
+
 /// The forged version of that notice: a thread queues itself a SIGTRAP
 /// with `CLD_KILLED` naming its own living child, whose exit signal is
 /// SIGCHLD. No zombie corroborates it, so it keeps the refusal a
