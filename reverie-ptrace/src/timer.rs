@@ -964,6 +964,26 @@ impl Timer {
         }
     }
 
+    /// Whether this timer proves `signal` is its own, by the checks it
+    /// requires before discarding one: timer-shaped siginfo naming this
+    /// counter's descriptor, plus a recorded overflow the kernel wrote, or
+    /// the controller's artificial signal with its namespace-checked sender.
+    /// Matching siginfo alone doesn't prove it, since a guest `F_SETSIG`
+    /// descriptor can equal the timer's, and an unbacked late notification
+    /// (throttling, a full buffer, unmapped records) stays unproven here as
+    /// it does at a step. Records are collected first, so one irq_work wrote
+    /// after the step's check counts. Nothing is consumed or marked taken:
+    /// a live notification keeps the delivery the backend still owes it.
+    pub(crate) fn owns_signal(&mut self, signal: &libc::siginfo_t) -> bool {
+        self.inner_mut_noinit().is_some_and(|timer| {
+            timer.controller_artificial_signal(signal).unwrap_or(false)
+                || (timer.owns_overflow_signal(signal) && {
+                    timer.collect_overflow_records();
+                    timer.overflow_recorded
+                })
+        })
+    }
+
     /// Return the signal type sent by the timer. This is intended to allow
     /// pre-filtering signals without the full overhead of gathering signal info
     /// to pass to ['Timer::generated_signal`].

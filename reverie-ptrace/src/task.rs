@@ -6913,6 +6913,10 @@ pub struct TracedTask<L: Tool> {
     /// syscall got interrupted (by signal)
     pending_signal: Option<AnySignal>,
 
+    /// How many signals this task has held, advancing at every hold so a Tool
+    /// can tell a repeated stop by one signal from an untouched hold.
+    pending_signal_generation: u64,
+
     /// How the delivery stop of the signal in `pending_signal` took it, when
     /// `status_to_result` held it.
     pending_signal_taken: Option<TakenSignal>,
@@ -7499,6 +7503,7 @@ impl<L: Tool> TracedTask<L> {
             cancel_handler: Arc::new(AtomicBool::new(false)),
             injected_syscalls: 0,
             pending_signal: None,
+            pending_signal_generation: 0,
             pending_signal_taken: None,
             pending_signal_reported: false,
             reported_signal: None,
@@ -7645,6 +7650,7 @@ impl<L: Tool> TracedTask<L> {
             cancel_handler: Arc::new(AtomicBool::new(false)),
             injected_syscalls: 0,
             pending_signal: None,
+            pending_signal_generation: 0,
             pending_signal_taken: None,
             pending_signal_reported: false,
             reported_signal: None,
@@ -7823,6 +7829,7 @@ impl<L: Tool> TracedTask<L> {
             cancel_handler: Arc::new(AtomicBool::new(false)),
             injected_syscalls: 0,
             pending_signal: None,
+            pending_signal_generation: 0,
             pending_signal_taken: None,
             pending_signal_reported: false,
             reported_signal: None,
@@ -20453,6 +20460,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             );
         }
         self.pending_signal = Some(sig);
+        self.pending_signal_generation = self.pending_signal_generation.wrapping_add(1);
         self.pending_signal_taken =
             TakenSignal::at_stop(stopped, sig, self.thread_may_be_seccomp_filtered());
         // A reported, requeued instance of `sig` is in the thread's own queue,
@@ -23243,6 +23251,20 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
         // Call a non-templatized function to reduce code bloat.
         let (nr, args) = syscall.into_parts();
         self.do_inject(nr, args).await
+    }
+
+    fn injection_held_signal(&mut self) -> reverie::InjectionHeldSignal {
+        let Some(signal) = self.pending_signal else {
+            return reverie::InjectionHeldSignal::None;
+        };
+        let taken = self.pending_signal_taken.as_ref().filter(|t| t.signal == signal);
+        reverie::HeldInjectionSignal::new(
+            signal.raw(),
+            self.pending_signal_generation,
+            taken.map(|taken| taken.bytes),
+            taken.is_some_and(|taken| self.timer.owns_signal(&taken.siginfo.0)),
+        )
+        .map_or(reverie::InjectionHeldSignal::None, reverie::InjectionHeldSignal::Held)
     }
 
     /// Returns `EINTR` or `ERESTARTSYS` from a syscall that ran while a

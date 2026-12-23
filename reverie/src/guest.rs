@@ -569,6 +569,22 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
     /// injects it again.
     async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno>;
 
+    /// What this backend holds for the guest thread because a signal stopped
+    /// an injection, or was held during one — a mask-swapping call's
+    /// synchronous signal after the call ran, and an absorbed `SIGTRAP`, land
+    /// in the same single slot. A later stop replaces what an earlier one left
+    /// there, and resume doesn't guarantee delivery.
+    ///
+    /// A tool needs this because nothing outside the backend can name that
+    /// signal: the stop took it off the kernel's queue, so the guest's pending
+    /// sets no longer show it, and [`Guest::inject`] reports only that the call
+    /// did not run. Which signal it was, with its siginfo and whether the
+    /// backend proved it is its own, is mechanism; what a tool makes of it
+    /// stays the tool's decision. The queue it came off isn't reported.
+    fn injection_held_signal(&mut self) -> crate::InjectionHeldSignal {
+        crate::InjectionHeldSignal::Unknown
+    }
+
     /// The exact explicitly bound caller operation, if this is a forwarding
     /// operation wrapper. Backends and nested Tool callbacks default to None.
     fn native_operation(&self) -> Option<crate::native_syscall::NativeOperation> {
@@ -1893,6 +1909,10 @@ where
         self.inner.inject(syscall).await
     }
 
+    fn injection_held_signal(&mut self) -> crate::InjectionHeldSignal {
+        self.inner.injection_held_signal()
+    }
+
     fn native_operation(&self) -> Option<crate::native_syscall::NativeOperation> {
         self.inner.native_operation()
     }
@@ -2393,6 +2413,10 @@ where
             }
             None => self.inner.inject(syscall).await,
         }
+    }
+
+    fn injection_held_signal(&mut self) -> crate::InjectionHeldSignal {
+        self.inner.injection_held_signal()
     }
 
     fn native_operation(&self) -> Option<crate::native_syscall::NativeOperation> {

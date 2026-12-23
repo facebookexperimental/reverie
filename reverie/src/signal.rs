@@ -189,6 +189,65 @@ impl UnreportedSignal {
     }
 }
 
+/// What a backend holds for a guest thread because a signal stopped an
+/// injection, or was held during one ([`crate::Guest::injection_held_signal`]).
+///
+/// An implementer answers always or never: `Unknown` is for a backend that
+/// doesn't track a held signal at all, and a backend that tracks one answers
+/// `None` or `Held` at every query. That totality is what lets a Tool compare
+/// the hold before and after an injection, since a sometimes-answering
+/// backend could present an unchanged hold as a new stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InjectionHeldSignal {
+    /// This backend doesn't track a held signal.
+    Unknown,
+    /// It tracks one and currently holds nothing.
+    None,
+    /// It holds the signal described here.
+    Held(HeldInjectionSignal),
+}
+
+/// One held signal, with the evidence the backend has for it. The number alone
+/// doesn't prove where a signal came from — a guest can send the backend's
+/// timer number itself — so the siginfo it arrived with rides along, and
+/// `backend_own` says separately whether the backend's own checks prove the
+/// signal is its mechanism's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeldInjectionSignal {
+    number: i32,
+    generation: u64,
+    siginfo: Option<[u8; SIGNAL_INFO_SIZE]>,
+    backend_own: bool,
+}
+
+impl HeldInjectionSignal {
+    /// Describes a held signal, or `None` when Linux has no signal numbered
+    /// `number` (it has 1 to 64). `generation` counts holds for this thread
+    /// and advances at every hold, so two stops by the same signal differ
+    /// while an untouched hold doesn't change. `backend_own` must mean the
+    /// backend proved the signal is its own mechanism's by the checks it
+    /// requires before discarding one, never that the number merely matches.
+    pub const fn new(
+        number: i32,
+        generation: u64,
+        siginfo: Option<[u8; SIGNAL_INFO_SIZE]>,
+        backend_own: bool,
+    ) -> Option<Self> {
+        if number < 1 || number > 64 {
+            return None;
+        }
+        Some(Self { number, generation, siginfo, backend_own })
+    }
+    /// The signal's number, 1 to 64.
+    pub const fn number(&self) -> i32 { self.number }
+    /// This thread's hold generation, monotonic across holds.
+    pub const fn generation(&self) -> u64 { self.generation }
+    /// The Linux `siginfo_t` bytes it arrived with, when recorded.
+    pub const fn siginfo(&self) -> Option<[u8; SIGNAL_INFO_SIZE]> { self.siginfo }
+    /// Whether the backend proved this signal is its own mechanism's.
+    pub const fn backend_own(&self) -> bool { self.backend_own }
+}
+
 /// What the backend could read of the frame words a guest `rt_sigreturn`
 /// reads before it installs the frame's mask. On x86-64 those are two words,
 /// `uc_flags` and `uc_sigmask` (`sys_rt_sigreturn`,
