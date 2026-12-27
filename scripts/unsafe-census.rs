@@ -1237,8 +1237,18 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-/// Every `.rs` file and `Cargo.toml` under `root`, relative to it.
-fn walk(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+/// Every `.rs` file and `Cargo.toml` under `root`, relative to it, outside the
+/// directories `--exclude-dir` names. The walk never enters one of those, so a
+/// manifest in generated output -- a Cargo registry a fetch left inside the
+/// checkout, say -- is neither read nor parsed, and no exclude it declares can
+/// reach back into the scanned tree. Workspace excludes still come from the
+/// manifests the walk finds, and `run_census` filters those out afterwards,
+/// because nothing knows them until a manifest says so.
+fn walk(
+    root: &Path,
+    exclude_dirs: &[PathBuf],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let excluded: Vec<PathBuf> = exclude_dirs.iter().map(|d| normalize(d)).collect();
     let mut rust = Vec::new();
     let mut manifests = Vec::new();
     let mut stack = vec![PathBuf::new()];
@@ -1250,7 +1260,9 @@ fn walk(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
                 .unwrap_or_default();
             let child = rel.join(&name);
             if path.is_dir() {
-                if !skipped_dir(&name) {
+                if !skipped_dir(&name)
+                    && !excluded.iter().any(|e| child.starts_with(e))
+                {
                     stack.push(child);
                 }
             } else if name.ends_with(".rs") {
@@ -1716,7 +1728,7 @@ fn run_census(
     test_only: &TestOnly,
     exclude_dirs: &[PathBuf],
 ) -> Result<Census, String> {
-    let (rust_files, manifests) = walk(root)?;
+    let (rust_files, manifests) = walk(root, exclude_dirs)?;
     let mut texts = Vec::new();
     for manifest in &manifests {
         let dir = manifest.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -1725,7 +1737,14 @@ fn run_census(
         texts.push((dir, text));
     }
     // Directories a workspace excludes are not built by it; Cargo refuses to
-    // treat a package there as a member, so the census skips it too.
+    // treat a package there as a member, so the census skips it too. An
+    // exclude must lie under the directory that declares it, though, and the
+    // census refuses one that doesn't by name: the walk prunes only what
+    // --exclude-dir names, so a manifest inside a workspace-excluded
+    // directory is still read, and an `exclude = ["../p"]` there would
+    // otherwise excuse scanned source nobody agreed to skip. Under this rule
+    // such a manifest can only exclude its own subtree, which is external
+    // already.
     let mut excluded: Vec<PathBuf> = exclude_dirs.iter().map(|d| normalize(d)).collect();
     for (dir, text) in &texts {
         let manifest: toml::Value =
@@ -1738,7 +1757,18 @@ fn run_census(
             let path = entry
                 .as_str()
                 .ok_or_else(|| format!("{}/Cargo.toml: non-string exclude", dir.display()))?;
-            excluded.push(normalize(&dir.join(path)));
+            let target = normalize(&dir.join(path));
+            if target.is_absolute()
+                || target.starts_with("..")
+                || target == *dir
+                || !target.starts_with(dir)
+            {
+                return Err(format!(
+                    "{}/Cargo.toml: workspace exclude {path:?} doesn't lie under its declaring directory",
+                    dir.display()
+                ));
+            }
+            excluded.push(target);
         }
     }
     // The census neither counts files in an excluded directory, or above the
@@ -3352,7 +3382,7 @@ fn workspace_roots(root: &Path, census: &Census) -> Result<Vec<PathBuf>, String>
         }
     }
     // Virtual workspace roots have no [package], so look for them directly.
-    let (_, manifests) = walk(root)?;
+    let (_, manifests) = walk(root, &census.excluded_dirs)?;
     for manifest in manifests {
         let dir = manifest.parent().unwrap_or(Path::new("")).to_path_buf();
         let text = std::fs::read_to_string(root.join(&manifest))
@@ -5883,6 +5913,91 @@ mod tests {
             "{:?}",
             check.lines
         );
+    }
+
+    #[test]
+    fn a_workspace_exclude_cannot_excuse_scanned_source() {
+        // The plant a reviewer ran: the root workspace excludes vendored, and
+        // vendored's own manifest tries to exclude ../p in turn. The walk
+        // prunes only --exclude-dir, so that manifest is read, and without
+        // this rule the census counts only q and passes its own check.
+        let tree = Tree::new(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"p\", \"q\"]\nexclude = [\"vendored\"]\n",
+            ),
+            ("p/Cargo.toml", PACKAGE),
+            ("p/src/lib.rs", BLOCK),
+            (
+                "q/Cargo.toml",
+                "[package]\nname = \"q\"\nversion = \"0.1.0\"\n",
+            ),
+            ("q/src/lib.rs", ""),
+            (
+                "vendored/Cargo.toml",
+                "[workspace]\nmembers = []\nexclude = [\"../p\"]\n",
+            ),
+            ("scripts/unsafe-scope.toml", ""),
+        ]);
+        let error = run_write(&args(&tree.0, &["write", "--init"])).unwrap_err();
+        assert!(
+            error.contains("vendored/Cargo.toml: workspace exclude \"../p\" doesn't lie under"),
+            "{error}"
+        );
+        // An exclude inside its own subtree still works, wherever it's read.
+        std::fs::write(
+            tree.0.join("vendored/Cargo.toml"),
+            "[workspace]\nmembers = []\nexclude = [\"nested\"]\n",
+        )
+        .unwrap();
+        run_write(&args(&tree.0, &["write", "--init"])).unwrap();
+        let text = std::fs::read_to_string(tree.0.join("scripts/unsafe-baseline.txt")).unwrap();
+        assert!(text.contains("p/src/lib.rs"), "{text}");
+    }
+
+    #[test]
+    fn an_excluded_directory_is_never_entered() {
+        // What a fetch leaves inside a checkout: a registry crate whose
+        // published tarball drops an example's root file, a manifest that
+        // does not parse at all, and a workspace exclude reaching back out
+        // of the excluded directory. None of it is this tree's source, and
+        // with --exclude-dir the census reads none of it. Without the flag
+        // the same tree refuses, so the pass isn't vacuous.
+        let tree = Tree::new(&[
+            ("p/Cargo.toml", PACKAGE),
+            ("p/src/lib.rs", ""),
+            (
+                "ignored/registry/nom/Cargo.toml",
+                "[package]\nname = \"nom\"\nversion = \"7.1.3\"\nedition = \"2021\"\n\n[[example]]\nname = \"custom_error\"\n",
+            ),
+            ("ignored/registry/nom/src/lib.rs", BLOCK),
+            ("ignored/broken/Cargo.toml", "this is not [ toml"),
+            (
+                "ignored/escape/Cargo.toml",
+                "[workspace]\nmembers = []\nexclude = [\"../../p\"]\n",
+            ),
+            ("scripts/unsafe-scope.toml", ""),
+        ]);
+        let root = tree.0.clone();
+        run_write(&args(
+            &root,
+            &["write", "--init", "--exclude-dir", "ignored"],
+        ))
+        .unwrap();
+        let text = std::fs::read_to_string(root.join("scripts/unsafe-baseline.txt")).unwrap();
+        assert!(!text.contains("ignored/"), "{text}");
+        assert_eq!(
+            run_check(&args(&root, &["check", "--exclude-dir", "ignored"]))
+                .unwrap()
+                .code,
+            PASS
+        );
+        // The compiler comparisons walk the tree again for virtual workspace
+        // roots, and they stay out of the excluded directory too.
+        let census = load_census(&args(&root, &["check", "--exclude-dir", "ignored"])).unwrap();
+        assert_eq!(workspace_roots(&root, &census).unwrap(), vec![PathBuf::from("p")]);
+        // The plant: without the flag the generated tree stops the census.
+        assert!(run_check(&args(&root, &["check"])).is_err());
     }
 
     #[test]
