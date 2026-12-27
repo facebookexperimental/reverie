@@ -119,6 +119,7 @@ pub mod signal;
 pub mod stats;
 pub mod sync;
 pub mod trap;
+mod r#unsafe;
 
 #[cfg(feature = "coordinator-rpc")]
 pub mod rpc;

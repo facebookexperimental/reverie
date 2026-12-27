@@ -744,6 +744,47 @@ mod test {
         assert!(passed);
     }
 
+    /// A breakpoint near a page end is the ordinary case, not an edge:
+    /// the debugger's eight-byte `write_value` must stay one
+    /// `PTRACE_POKEDATA` across two read-only pages. Splitting it into
+    /// page chunks would send each chunk through the
+    /// permission-respecting copy, which faults on text.
+    #[test]
+    fn write_value_pokes_eight_bytes_across_read_only_pages() {
+        let page = page_size();
+        for back in 1..8 {
+            let (mapping, length) = map_pages(2);
+            unsafe { core::ptr::write_bytes(mapping, 0xa5, length) };
+            let passed = fork_helper(
+                mapping as usize,
+                move |child, address| {
+                    let mut memory = Stopped::new_unchecked(child);
+                    let at = address + page - back;
+                    let word = 0x0123_4567_89ab_cdefu64;
+                    memory
+                        .write_value(AddrMut::<u64>::from_raw(at).unwrap(), &word)
+                        .unwrap();
+                    assert_eq!(
+                        memory.read_u64(Addr::from_raw(at).unwrap()).unwrap(),
+                        word,
+                        "back={back}"
+                    );
+                    true
+                },
+                move |address| {
+                    assert_eq!(
+                        unsafe {
+                            libc::mprotect(*address as *mut libc::c_void, length, libc::PROT_READ)
+                        },
+                        0
+                    );
+                },
+            );
+            unmap_pages(mapping, length);
+            assert!(passed, "back={back}");
+        }
+    }
+
     /// The bytes of the child's word at `address`, read back through
     /// `PTRACE_PEEKDATA`.
     fn word_at(memory: &Stopped, address: usize) -> [u8; 8] {

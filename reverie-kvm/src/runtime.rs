@@ -40,6 +40,7 @@ use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RawSyscall;
 use reverie::syscalls::RemoteIoVec;
+use reverie::syscalls::ScalarDestination;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 
@@ -3355,6 +3356,10 @@ impl MemoryAccess for KvmStack {
         buf: &[u8],
     ) -> std::result::Result<usize, Errno> {
         self.memory.write_with_user_access(addr, buf)
+    }
+
+    fn check_scalar_destination(&mut self, addr: AddrMut<u8>, length: usize) -> ScalarDestination {
+        self.memory.check_scalar_destination(addr, length)
     }
 
     fn read_remote_vectored(

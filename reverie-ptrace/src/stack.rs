@@ -15,6 +15,7 @@ use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RemoteIoVec;
+use reverie::syscalls::ScalarDestination;
 use safeptrace::Error as TraceError;
 use safeptrace::Stopped;
 
@@ -165,6 +166,24 @@ impl Stack for GuestStack {
 impl MemoryAccess for GuestStack {
     fn write_with_user_access(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
         self.task.write_with_user_access(addr, buf)
+    }
+
+    // The rollback form reads the original bytes through `read`, so the
+    // check alone isn't enough: without these, a write-only split scalar
+    // would fault in process_vm_readv where ToolMemory's peek succeeds.
+    fn read<'a, A>(&self, addr: A, buf: &mut [u8]) -> Result<usize, Errno>
+    where
+        A: Into<Addr<'a, u8>>,
+    {
+        self.task.read(addr, buf)
+    }
+
+    fn write(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
+        self.task.write(addr, buf)
+    }
+
+    fn check_scalar_destination(&mut self, addr: AddrMut<u8>, length: usize) -> ScalarDestination {
+        self.task.check_scalar_destination(addr, length)
     }
 
     fn read_remote_vectored(
@@ -542,6 +561,64 @@ mod tests {
             let bytes = &buffer.0[1..1 + len];
             assert_eq!(bytes.as_ptr().addr() % core::mem::align_of::<u64>(), 1);
             assert_eq!(u64s_from_bytes(bytes), expected, "{len} bytes at offset 1");
+        }
+    }
+
+    /// A write-only split scalar through the stack: the check peeks with
+    /// ptrace, and the rollback read has to reach the same peek rather
+    /// than process_vm_readv, which can't read those pages at all.
+    #[test]
+    fn stack_write_value_covers_write_only_split() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        unsafe { std::ptr::write_bytes(mapping.cast::<u8>(), 0xa5, 2 * page) };
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                if libc::mprotect(mapping, 2 * page, libc::PROT_WRITE) != 0
+                    || libc::ptrace(
+                        libc::PTRACE_TRACEME,
+                        0,
+                        std::ptr::null_mut::<libc::c_void>(),
+                        std::ptr::null_mut::<libc::c_void>(),
+                    ) != 0
+                    || libc::raise(libc::SIGSTOP) != 0
+                {
+                    libc::_exit(2);
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let arena = Arc::new(StackArena::default());
+        let mut stack = GuestStack::new(Pid::from_raw(pid), arena).unwrap();
+        let at = mapping as usize + page - 2;
+        assert_eq!(
+            stack.write_value(AddrMut::<u32>::from_raw(at).unwrap(), &0u32),
+            Ok(())
+        );
+        let memory = Stopped::new_unchecked(Pid::from_raw(pid));
+        let mut bytes = [0u8; 8];
+        memory
+            .read_exact(Addr::<u8>::from_raw(at - 2).unwrap(), &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [0xa5, 0xa5, 0, 0, 0, 0, 0xa5, 0xa5]);
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+            libc::munmap(mapping, 2 * page);
         }
     }
 }

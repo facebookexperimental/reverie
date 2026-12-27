@@ -37,6 +37,7 @@ use reverie::syscalls::Errno;
 use reverie::syscalls::LocalMemory;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RemoteIoVec;
+use reverie::syscalls::ScalarDestination;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::SyscallInfo;
@@ -5816,6 +5817,16 @@ impl MemoryAccess for GuestMemory<'_> {
         match &mut self.kind {
             GuestMemoryKind::Local(memory) => memory.compare_exchange_u32(addr, expected, desired),
             GuestMemoryKind::Native(memory) => memory.compare_exchange_u32(addr, expected, desired),
+        }
+    }
+
+    fn check_scalar_destination(&mut self, addr: AddrMut<u8>, length: usize) -> ScalarDestination {
+        if let Err(error) = self.check() {
+            return ScalarDestination::Refused(error);
+        }
+        match &mut self.kind {
+            GuestMemoryKind::Local(memory) => memory.check_scalar_destination(addr, length),
+            GuestMemoryKind::Native(memory) => memory.check_scalar_destination(addr, length),
         }
     }
 }

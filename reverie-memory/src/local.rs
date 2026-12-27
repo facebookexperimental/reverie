@@ -14,6 +14,8 @@ use super::AddrMut;
 use super::Errno;
 use super::MemoryAccess;
 use super::RemoteIoVec;
+use super::ScalarDestination;
+use super::populate_write_destination;
 
 /// A local address space.
 ///
@@ -28,7 +30,7 @@ use super::RemoteIoVec;
 /// represent that fault as `Ok(0)`, matching safeptrace. Other errors and partial
 /// byte counts are preserved in both interfaces.
 pub struct LocalMemory {
-    syscall: unsafe fn(syscalls::Sysno, [usize; 6]) -> Result<usize, Errno>,
+    pub(crate) syscall: unsafe fn(syscalls::Sysno, [usize; 6]) -> Result<usize, Errno>,
 }
 
 impl Default for LocalMemory {
@@ -149,6 +151,14 @@ impl MemoryAccess for LocalMemory {
             0 if !buf.is_empty() => Err(Errno::EFAULT),
             copied => Ok(copied),
         }
+    }
+
+    fn check_scalar_destination(&mut self, addr: AddrMut<u8>, length: usize) -> ScalarDestination {
+        // The same syscall mechanism as the copies, so a runtime that
+        // reaches the kernel through an admitted instruction keeps doing so.
+        populate_write_destination(addr, length, |start, length| {
+            super::r#unsafe::madvise_populate_write(self, start, length)
+        })
     }
 
     fn read_remote_vectored(

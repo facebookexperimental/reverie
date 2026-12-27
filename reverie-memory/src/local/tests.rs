@@ -819,6 +819,135 @@ fn user_access_writes_preserve_a_non_fault_errno() {
     );
 }
 
+/// A scalar is one `put_user` store, so a fault on either page leaves
+/// every byte as it was. The plain copies above keep their prefix; this
+/// is the case they cannot serve. The second page is in turn
+/// inaccessible, read-only, and writable, and the boundary sits at each
+/// offset a four- or eight-byte value can cross at.
+#[test]
+#[cfg(not(miri))]
+fn split_scalars_are_all_or_nothing_at_every_boundary() {
+    let page = Mapping::new().page;
+    for protection in [
+        libc::PROT_NONE,
+        libc::PROT_READ,
+        libc::PROT_READ | libc::PROT_WRITE,
+    ] {
+        for (length, back) in [(4usize, 1usize), (4, 2), (4, 3), (8, 1), (8, 4), (8, 7)] {
+            let mapping = Mapping::new();
+            let before = mapping.snapshot();
+            mapping.protect_second(protection);
+            let start = page - back;
+            let mut memory = LocalMemory::new();
+            let address = AddrMut::<u8>::from_raw(mapping.address(start)).unwrap();
+            let result = if length == 4 {
+                memory.write_value(address.cast::<u32>(), &0u32)
+            } else {
+                memory.write_value(address.cast::<u64>(), &0u64)
+            };
+            let writable = protection & libc::PROT_WRITE != 0;
+            assert_eq!(
+                result,
+                if writable { Ok(()) } else { Err(Errno::EFAULT) },
+                "prot={protection} length={length} back={back}"
+            );
+            let mut expected = before;
+            if writable {
+                expected[start..start + length].fill(0);
+            }
+            assert_eq!(
+                mapping.snapshot(),
+                expected,
+                "prot={protection} length={length} back={back}"
+            );
+        }
+    }
+}
+
+/// The two destinations a read probe and a map probe each get wrong. A
+/// write-only split cannot be read at all, and Linux still stores it; a
+/// writable memfd mapping past the end of its file looks writable in the
+/// map, and Linux faults without changing the last accessible byte.
+#[test]
+#[cfg(not(miri))]
+fn split_scalars_cover_write_only_and_beyond_end_of_file() {
+    let mapping = Mapping::new();
+    let page = mapping.page;
+    let before = mapping.snapshot();
+    assert_eq!(
+        unsafe { libc::mprotect(mapping.base.cast(), page * 2, libc::PROT_WRITE) },
+        0
+    );
+    let mut memory = LocalMemory::new();
+    let start = page - 2;
+    assert_eq!(
+        memory.write_value(
+            AddrMut::<u8>::from_raw(mapping.address(start))
+                .unwrap()
+                .cast::<u32>(),
+            &0u32
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        unsafe {
+            libc::mprotect(
+                mapping.base.cast(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        },
+        0
+    );
+    let mut expected = before;
+    expected[start..start + 4].fill(0);
+    assert_eq!(mapping.snapshot(), expected);
+
+    for flags in [libc::MAP_PRIVATE, libc::MAP_SHARED] {
+        let fd = unsafe { libc::memfd_create(c"scalar".as_ptr(), 0) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd, page as libc::off_t) }, 0);
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let base = base.cast::<u8>();
+        unsafe { std::slice::from_raw_parts_mut(base, page).fill(0xa5) };
+        // One accessible byte: the faulting word must not clear it. A word
+        // wholly inside the file still lands.
+        assert_eq!(
+            memory.write_value(
+                AddrMut::<u8>::from_raw(base as usize + page - 1)
+                    .unwrap()
+                    .cast::<u32>(),
+                &0u32
+            ),
+            Err(Errno::EFAULT),
+            "flags={flags}"
+        );
+        assert_eq!(unsafe { base.add(page - 1).read() }, 0xa5, "flags={flags}");
+        assert_eq!(
+            memory.write_value(
+                AddrMut::<u8>::from_raw(base as usize + page - 4)
+                    .unwrap()
+                    .cast::<u32>(),
+                &0u32
+            ),
+            Ok(()),
+            "flags={flags}"
+        );
+        assert_eq!(unsafe { libc::munmap(base.cast(), page * 2) }, 0);
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
+}
+
 #[path = "executor_tests.rs"]
 // Every test in this module issues real syscalls (the executor's process_vm
 // calls, and fork), which Miri cannot run, so the Miri build leaves it out.

@@ -14,6 +14,8 @@ use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RemoteIoVec;
+use reverie::syscalls::ScalarDestination;
+use reverie::syscalls::populate_write_destination;
 
 use super::native_rpc::NativeInvocation;
 
@@ -331,6 +333,21 @@ fn vectored_result(value: Result<usize, Errno>) -> Result<usize, Errno> {
 }
 
 impl MemoryAccess for NativeMemory<'_> {
+    fn check_scalar_destination(
+        &mut self,
+        address: AddrMut<u8>,
+        length: usize,
+    ) -> ScalarDestination {
+        // The current-owner check runs before the native syscall, as for
+        // the copies. A stale owner is certain refusal, not a reason to
+        // fall back to reading bytes this callback no longer owns.
+        if self.invocation.ensure_current().is_err() {
+            return ScalarDestination::Refused(Errno::ESTALE);
+        }
+        populate_write_destination(address, length, |start, length| {
+            crate::r#unsafe::madvise_populate_write(self.invocation, start, length)
+        })
+    }
     fn read_remote_vectored(
         &self,
         from: &[RemoteIoVec],
@@ -535,4 +552,124 @@ fn decode_private_memory(
         version: native.version,
         regions,
     })
+}
+
+#[cfg(test)]
+mod scalar_destination_tests {
+    use super::super::host::native_state::NativeThreadIdentity;
+    use super::*;
+
+    // Context 0 reaches the kernel, 1 is a mapping guard answering EPERM
+    // before the kernel, as the restorer and exec guards do.
+    unsafe extern "C" fn invoke(
+        context: usize,
+        number: i64,
+        arguments: *const u64,
+        _purpose: u32,
+    ) -> i64 {
+        if context == 1 {
+            return -i64::from(libc::EPERM);
+        }
+        let args = unsafe { std::slice::from_raw_parts(arguments, 6) };
+        unsafe { libc::syscall(number, args[0], args[1], args[2], args[3], args[4], args[5]) }
+    }
+
+    unsafe extern "C" fn current(context: usize) -> i32 {
+        i32::from(context != 2)
+    }
+
+    unsafe extern "C" fn no_registers(_: usize, _: *mut libc::user_regs_struct) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn no_writer(_: usize, _: *const libc::user_regs_struct) -> i32 {
+        0
+    }
+
+    fn memory<'a>(context: usize, table: &'a NativeServiceTable) -> NativeMemory<'a> {
+        let pid = Pid::from_raw(unsafe { libc::getpid() });
+        let identity =
+            unsafe { NativeThreadIdentity::from_admitted(pid, pid, pid, pid, 1).unwrap() };
+        NativeMemory {
+            invocation: unsafe {
+                NativeInvocation::from_admitted(context, invoke, current, identity)
+            },
+            table,
+        }
+    }
+
+    #[test]
+    fn native_scalar_destination_covers_owner_guard_and_backing() {
+        let table = NativeServiceTable {
+            read_registers: no_registers,
+            write_registers: no_writer,
+            compare_exchange_u32: None,
+            controller_capture: None,
+            private_memory: None,
+            mapping_capture: None,
+            read_memory: None,
+        };
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(base, libc::MAP_FAILED as usize);
+        let crossing = AddrMut::<u8>::from_raw(base + page - 2).unwrap();
+
+        // Write-only passes, because populating faults the pages in as the
+        // store would.
+        assert_eq!(
+            unsafe { libc::mprotect(base as *mut libc::c_void, page * 2, libc::PROT_WRITE) },
+            0
+        );
+        assert_eq!(
+            memory(0, &table).check_scalar_destination(crossing, 4),
+            ScalarDestination::Writable
+        );
+        // A guard's EPERM and a stale owner both fail closed, distinctly.
+        assert_eq!(
+            memory(1, &table).check_scalar_destination(crossing, 4),
+            ScalarDestination::Refused(Errno::EFAULT)
+        );
+        assert_eq!(
+            memory(2, &table).check_scalar_destination(crossing, 4),
+            ScalarDestination::Refused(Errno::ESTALE)
+        );
+        assert_eq!(
+            unsafe { libc::munmap(base as *mut libc::c_void, page * 2) },
+            0
+        );
+
+        // A writable mapping past the end of its file can't take the store.
+        let fd = unsafe { libc::memfd_create(c"scalar".as_ptr(), 0) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd, page as libc::off_t) }, 0);
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        } as usize;
+        assert_eq!(
+            memory(0, &table)
+                .check_scalar_destination(AddrMut::<u8>::from_raw(base + page - 1).unwrap(), 4),
+            ScalarDestination::Refused(Errno::EFAULT)
+        );
+        assert_eq!(
+            unsafe { libc::munmap(base as *mut libc::c_void, page * 2) },
+            0
+        );
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    }
 }

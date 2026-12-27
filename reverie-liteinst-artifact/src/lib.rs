@@ -2011,8 +2011,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/host.rs",
-        765993,
-        "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
+        766477,
+        "7865ea5f4ec9f9709c55c9f885c34359e3a674706da4fa4c92878762e36f5b8f",
     ),
     (
         "reverie-inguest/src/guest/host_linux.rs",
@@ -2110,8 +2110,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/lib.rs",
-        25603,
-        "2b2ea8be63e7327543839549e53cf2c062c324774b4f08dd483a0a07693cd2e4",
+        25617,
+        "5759d2526f549a0a61112a2938c565bd7864badde04635ee57313a35f9a308f8",
     ),
     (
         "reverie-inguest/src/lifecycle.rs",
@@ -2205,8 +2205,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
-        60749,
-        "48bbbd2bde7c7d20d52e27dc57f1e185a400c60bb29ec4474d004b512b99e6cb",
+        63975,
+        "f2cc5c3d9b289f0ace67de85b7d74f00d3950564b75ba93a4194c8adde360a2d",
     ),
     (
         "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
@@ -44899,6 +44899,11 @@ mod tests {
             "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            766477,
+            "7865ea5f4ec9f9709c55c9f885c34359e3a674706da4fa4c92878762e36f5b8f",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25125,
             "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
@@ -45057,6 +45062,11 @@ mod tests {
             "reverie-inguest/src/lib.rs",
             25603,
             "2b2ea8be63e7327543839549e53cf2c062c324774b4f08dd483a0a07693cd2e4",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            25617,
+            "5759d2526f549a0a61112a2938c565bd7864badde04635ee57313a35f9a308f8",
         ),
         (
             "reverie-inguest/src/lifecycle.rs",
@@ -45312,6 +45322,11 @@ mod tests {
             "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
             60749,
             "48bbbd2bde7c7d20d52e27dc57f1e185a400c60bb29ec4474d004b512b99e6cb",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            63975,
+            "f2cc5c3d9b289f0ace67de85b7d74f00d3950564b75ba93a4194c8adde360a2d",
         ),
         (
             "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
@@ -46017,6 +46032,12 @@ mod tests {
             "f971cdc3065b4ae89135cb92df20aafd5c18bc1cf67b568138a68b4d97658847",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            766477,
+            "7865ea5f4ec9f9709c55c9f885c34359e3a674706da4fa4c92878762e36f5b8f",
+            "a7718998519daaf545683165811b495a659586b1ffedd26ddf9f86dcd9801ba3",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25125,
             "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
@@ -46207,6 +46228,12 @@ mod tests {
             25603,
             "2b2ea8be63e7327543839549e53cf2c062c324774b4f08dd483a0a07693cd2e4",
             "88b8aa76ccc6234c8e611bbd906af971075e11d40503d5a83f847e9f8a85355d",
+        ),
+        (
+            "reverie-inguest/src/lib.rs",
+            25617,
+            "5759d2526f549a0a61112a2938c565bd7864badde04635ee57313a35f9a308f8",
+            "337fd850d5fb466702b4ba8b10140aea3b83a65d4f4140d561a0fa9c614e6e1b",
         ),
         (
             "reverie-inguest/src/lifecycle.rs",
@@ -46513,6 +46540,12 @@ mod tests {
             60749,
             "48bbbd2bde7c7d20d52e27dc57f1e185a400c60bb29ec4474d004b512b99e6cb",
             "8f3366b92e6b1603829041dda5fd5296cefa911acc470fd135ae4ff5e717a5a9",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            63975,
+            "f2cc5c3d9b289f0ace67de85b7d74f00d3950564b75ba93a4194c8adde360a2d",
+            "5118c2bc06179782ca843394286efc9cfa675e396acd63046a7a25377f650612",
         ),
         (
             "reverie-liteinst-artifact/tests/fixtures/musl_libc_common_map.txt",
@@ -48548,6 +48581,11 @@ mod tests {
             "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            766477,
+            "7865ea5f4ec9f9709c55c9f885c34359e3a674706da4fa4c92878762e36f5b8f",
+        ),
+        (
             "reverie-inguest/src/guest/installed_tool.rs",
             36668,
             "6202160ffd24f3db7443098ffddfc2f6e12435b4767b957c04521532ae11dd13",
@@ -48568,6 +48606,11 @@ mod tests {
             "2b2ea8be63e7327543839549e53cf2c062c324774b4f08dd483a0a07693cd2e4",
         ),
         (
+            "reverie-inguest/src/lib.rs",
+            25617,
+            "5759d2526f549a0a61112a2938c565bd7864badde04635ee57313a35f9a308f8",
+        ),
+        (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
             42075,
             "bc1bedad0df1d0091cf9c8348f11f7696568b59202eac56201703ef38384d17d",
@@ -48581,6 +48624,11 @@ mod tests {
             "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
             60749,
             "48bbbd2bde7c7d20d52e27dc57f1e185a400c60bb29ec4474d004b512b99e6cb",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+            63975,
+            "f2cc5c3d9b289f0ace67de85b7d74f00d3950564b75ba93a4194c8adde360a2d",
         ),
         (
             "reverie-liteinst/Cargo.toml",
@@ -50279,6 +50327,11 @@ mod tests {
                 "201861f94496acbee46a45e82754f8c7ecde584e46bc191e5fa29548b9587e7a",
             ),
             (
+                "reverie-inguest/src/guest/host.rs",
+                765993,
+                "643e8477057f9cbe847ffd84082f75d3b9e1833bd4ebfd5f625dd901f0e993e2",
+            ),
+            (
                 "reverie-inguest/src/guest/host_linux.rs",
                 24921,
                 "3236278ee1985a08a47c01658e20bf9c3e6569ce2ca3c3551cd59a41804e00f5",
@@ -50437,6 +50490,11 @@ mod tests {
                 "reverie-inguest/src/lib.rs",
                 25470,
                 "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
+            ),
+            (
+                "reverie-inguest/src/lib.rs",
+                25603,
+                "2b2ea8be63e7327543839549e53cf2c062c324774b4f08dd483a0a07693cd2e4",
             ),
             (
                 "reverie-inguest/src/tool_host.rs",
@@ -50857,6 +50915,11 @@ mod tests {
                 "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
                 57467,
                 "d10f9cff1d91ef2574991d46ceb3651d7ff51446ef9c5a07483265ab5aab4c98",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
+                60749,
+                "48bbbd2bde7c7d20d52e27dc57f1e185a400c60bb29ec4474d004b512b99e6cb",
             ),
             (
                 "reverie-liteinst-preload/Cargo.toml",

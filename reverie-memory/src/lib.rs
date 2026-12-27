@@ -8,6 +8,7 @@
 
 mod addr;
 mod local;
+mod r#unsafe;
 
 use core::mem;
 use std::ffi::CString;
@@ -103,6 +104,25 @@ pub fn write_vectored_by_number<M: MemoryAccess + ?Sized>(
         .map(|slice| RemoteIoVec::from_raw(slice.as_ptr().expose_provenance(), slice.len()))
         .collect::<Result<Vec<_>, _>>()?;
     memory.write_remote_vectored(read_from, &write_to)
+}
+
+/// What a memory can say about a scalar destination, for
+/// [`MemoryAccess::check_scalar_destination`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarDestination {
+    /// This memory doesn't offer the `put_user` contract. The scalar goes
+    /// through one whole write, and the caller may assume nothing about
+    /// what a fault leaves behind.
+    Unchecked,
+    /// Each page is writable and backed, so a copy of the whole range
+    /// cannot fault partway.
+    Writable,
+    /// Some byte cannot be stored to, or the backend failed with its own
+    /// errno. Nothing is written.
+    Refused(Errno),
+    /// The memory cannot decide. The shared store reads the original bytes
+    /// first and puts them back if a later page faults.
+    Rollback,
 }
 
 /// Trait for accessing potentially remote memory.
@@ -307,6 +327,40 @@ pub trait MemoryAccess {
         Err(Errno::ENOSYS)
     }
 
+    /// Whether every byte of `[addr, addr + length)` can take a scalar
+    /// store, for a memory that offers the `put_user` contract described
+    /// on [`Self::write_value`]. That contract is opt-in, and overriding
+    /// this method is how a memory opts in. [`ScalarDestination`] keeps
+    /// the answers apart, so a memory that never agreed to the contract
+    /// can't look like one that proved a destination writable.
+    ///
+    /// The memories that override it are the Tool memories a guest's
+    /// outputs go through: ptrace's `ToolMemory` and the stack that wraps
+    /// it, and the in-guest local and native memories behind their Guest
+    /// wrapper. A memory that doesn't override it keeps one whole write,
+    /// exactly as it behaved before the contract existed, and a caller may
+    /// assume nothing more than that. The debugger's stopped-task memory
+    /// is the case that matters: it exists to ignore page protection, its
+    /// eight-byte poke is one `PTRACE_POKEDATA`, and splitting that poke
+    /// into permission-respecting chunks would break breakpoints near a
+    /// page end. KVM's `UserMemory` keeps its plain prefix write and its
+    /// stack delegates to it, so a terminal `EIO` is never read before a
+    /// write or presented as a fault; the atomic scalar store KVM does
+    /// have belongs to its emulated provider, not to this trait.
+    ///
+    /// A mapping's permissions alone are not certain: a writable mapping
+    /// that runs past the end of its file looks writable in the map, but
+    /// the page beyond the file cannot take a store. An implementation
+    /// that knows only the map therefore refuses the ranges the map
+    /// excludes and answers `ScalarDestination::Rollback` for the rest.
+    fn check_scalar_destination(
+        &mut self,
+        _addr: AddrMut<u8>,
+        _length: usize,
+    ) -> ScalarDestination {
+        ScalarDestination::Unchecked
+    }
+
     /// Reads exactly the number of bytes wanted by `buf`.
     fn read_exact<'a, A>(&self, addr: A, mut buf: &mut [u8]) -> Result<(), Errno>
     where
@@ -463,6 +517,14 @@ pub trait MemoryAccess {
 
     /// Writes a value to the given address.
     ///
+    /// On a memory that overrides [`Self::check_scalar_destination`], a
+    /// value of at most eight bytes is published as `put_user` publishes
+    /// it: entirely, or not at all with `EFAULT`, even when it crosses
+    /// from a writable page into one that cannot take the store
+    /// (`write_value_bytes`). On any other memory it's one whole write,
+    /// whatever that memory's write does. Larger values keep
+    /// `copy_to_user`'s prefix semantics either way.
+    ///
     /// The value's bytes are handed to the implementation and copied out, so
     /// `T` must have no padding or other uninitialized bytes ([`IntoBytes`])
     /// and no interior mutability ([`Immutable`]); `zerocopy`'s derives check
@@ -484,7 +546,7 @@ pub trait MemoryAccess {
         A: Into<AddrMut<'a, T>>,
         T: IntoBytes + Immutable + 'a,
     {
-        self.write_exact(addr.into().cast::<u8>(), value.as_bytes())
+        write_value_bytes(self, addr.into().cast::<u8>(), value.as_bytes())
     }
 
     /// Writes a value whose type is not yet proven free of padding.
@@ -510,7 +572,7 @@ pub trait MemoryAccess {
             ::core::slice::from_raw_parts((value as *const T).cast::<u8>(), mem::size_of::<T>())
         };
 
-        self.write_exact(addr.into().cast::<u8>(), value_buf)
+        write_value_bytes(self, addr.into().cast::<u8>(), value_buf)
     }
 
     /// Reads a slice of values. Returns an error if the buffer fails to get
@@ -663,6 +725,152 @@ pub trait MemoryAccess {
     {
         MemoryWriter::new(self, addr)
     }
+}
+
+/// Linux's `MADV_POPULATE_WRITE` advice (`include/uapi/asm-generic/mman-common.h`).
+pub const MADV_POPULATE_WRITE: usize = 23;
+
+/// `MADV_POPULATE_WRITE` as the certain check behind
+/// [`MemoryAccess::check_scalar_destination`] for a memory in the calling
+/// process. `madvise` issues that one syscall with the page-aligned range
+/// this computes, through whatever mechanism the memory already uses for
+/// its kernel copies.
+///
+/// Populating for write faults each page in exactly as the store itself
+/// would, without changing a byte, which is what makes the answer
+/// certain: a write-only page passes although no read of it could, and a
+/// writable mapping past the end of its file fails although its map entry
+/// says writable. `ENOMEM` and `EFAULT` mean the store would fault, and
+/// a native invoker's mapping guard answering `EPERM` fails closed the
+/// same way, so those become `EFAULT`. `EINVAL` needs one more question,
+/// because it covers both a page that doesn't allow writing and a kernel
+/// without this advice. A zero-length probe answers it: a kernel with
+/// the advice accepts the empty range, so the full range's `EINVAL` is
+/// the page itself and the store is refused with `EFAULT` before a byte
+/// is written. Only when the probe also answers `EINVAL` is the advice
+/// missing, and only then does this fall back to the rollback form.
+/// The bound that remains is a write-only split on a kernel without populate,
+/// which rollback can't read; supported hosts have had the advice since
+/// 5.14. Ownership failures don't come through this helper, because the
+/// memory checks its owner first.
+pub fn populate_write_destination(
+    addr: AddrMut<u8>,
+    length: usize,
+    mut madvise: impl FnMut(usize, usize) -> Result<usize, Errno>,
+) -> ScalarDestination {
+    let page = page_size();
+    let start = addr.as_raw() & !(page - 1);
+    let Some(end) = addr
+        .as_raw()
+        .checked_add(length)
+        .and_then(|end| end.checked_add(page - 1))
+        .map(|end| end & !(page - 1))
+    else {
+        return ScalarDestination::Refused(Errno::EFAULT);
+    };
+    match madvise(start, end - start) {
+        Ok(_) => ScalarDestination::Writable,
+        Err(Errno::EINVAL) if madvise(start, 0) == Err(Errno::EINVAL) => {
+            ScalarDestination::Rollback
+        }
+        Err(_) => ScalarDestination::Refused(Errno::EFAULT),
+    }
+}
+
+/// The host's page size from `AT_PAGESZ`, read with raw syscalls into a
+/// stack buffer and cached only once a valid entry was read. This runs
+/// inside in-guest runtimes, where a dynamic libc call can run guest code
+/// and a heap allocation can land in the guest's heap, so it allocates
+/// nothing and interposes nothing. A failed open isn't cached: a chroot
+/// without /proc shouldn't pin the fallback for the process's life.
+pub fn page_size() -> usize {
+    // Miri models a 4K page and supports no inline assembly, so there's
+    // no kernel to ask and the raw syscalls in unsafe.rs can't run there.
+    #[cfg(miri)]
+    return 4096;
+    #[cfg(not(miri))]
+    {
+        static PAGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let cached = PAGE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let Some(size) = r#unsafe::auxv_page_size() else {
+            return 4096;
+        };
+        PAGE_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+        size
+    }
+}
+
+/// The largest value the kernel publishes with one `put_user` store.
+const PUT_USER_MAX: usize = 8;
+
+/// The store behind [`MemoryAccess::write_value`]. A scalar of at most
+/// eight bytes lands whole or not at all, including when it crosses a
+/// page: Linux's `put_user` is one store, so a fault on the second page
+/// leaves the first page's bytes as they were, where a plain copy would
+/// leave its transferred prefix behind. Larger values keep
+/// `copy_to_user`'s prefix semantics, and a copy inside one page is
+/// already whole, because the page either takes it or does not.
+///
+/// The crossing case first asks
+/// [`MemoryAccess::check_scalar_destination`]. A memory that cannot
+/// decide gets the rollback form: the original bytes of each page are
+/// read before anything is written, so an unbacked page (a writable
+/// mapping past the end of its file, for instance) faults on the read,
+/// and a page that reads but will not take the store has the earlier
+/// page put back before the fault is reported. Another writer that
+/// stores into the same bytes between those steps can still lose its
+/// store, as it can with the word writes of
+/// [`MemoryAccess::write_forced`]; the caller keeps the target stopped.
+fn write_value_bytes<M: MemoryAccess + ?Sized>(
+    memory: &mut M,
+    addr: AddrMut<u8>,
+    bytes: &[u8],
+) -> Result<(), Errno> {
+    let start = addr.as_raw();
+    if bytes.len() <= 1 || bytes.len() > PUT_USER_MAX {
+        return memory.write_exact(addr, bytes);
+    }
+    let page = page_size();
+    if (start & (page - 1)) + bytes.len() <= page {
+        return memory.write_exact(addr, bytes);
+    }
+    start.checked_add(bytes.len()).ok_or(Errno::EFAULT)?;
+    match memory.check_scalar_destination(addr, bytes.len()) {
+        ScalarDestination::Unchecked | ScalarDestination::Writable => {
+            return memory.write_exact(addr, bytes);
+        }
+        ScalarDestination::Refused(error) => return Err(error),
+        ScalarDestination::Rollback => {}
+    }
+    // At most eight bytes cross at most one boundary.
+    let split = page - (start & (page - 1));
+    let chunks = [(start, &bytes[..split]), (start + split, &bytes[split..])];
+    let mut originals = [[0u8; PUT_USER_MAX]; 2];
+    for ((at, chunk), original) in chunks.iter().zip(&mut originals) {
+        let at = Addr::<u8>::from_raw(*at).ok_or(Errno::EFAULT)?;
+        // The backend's errno stands. A terminal failure isn't an
+        // ordinary fault, and only the backend knows which of its errors
+        // mean the destination can't take the store.
+        memory.read_exact(at, &mut original[..chunk.len()])?;
+    }
+    for (index, (at, chunk)) in chunks.iter().enumerate() {
+        let at = AddrMut::<u8>::from_raw(*at).ok_or(Errno::EFAULT)?;
+        if let Err(error) = memory.write_exact(at, chunk) {
+            for ((earlier, written), original) in chunks[..index].iter().zip(&originals) {
+                if let Some(earlier) = AddrMut::<u8>::from_raw(*earlier) {
+                    // The fault is the answer either way. A rollback that
+                    // also fails means the page changed under a stopped
+                    // target, and no errno names that better.
+                    let _ = memory.write_exact(earlier, &original[..written.len()]);
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// A wrapper around both an address space and a pointer for sequential reads.
@@ -1433,5 +1641,241 @@ mod forced_write_default_tests {
             Err(Errno::ENOSYS)
         );
         assert_eq!(target, [0xa5; 8]);
+    }
+}
+
+#[cfg(test)]
+mod scalar_rollback_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// Two pages by number, each with its own read and write answer, and
+    /// no certain destination check: the rollback form is what runs. A
+    /// page copy is whole, as a kernel copy inside one page is.
+    struct Pages {
+        bytes: RefCell<Vec<u8>>,
+        base: usize,
+        readable: [bool; 2],
+        writable: [bool; 2],
+        writes: RefCell<Vec<(usize, usize)>>,
+        read_error: Option<Errno>,
+    }
+
+    impl Pages {
+        fn new(readable: [bool; 2], writable: [bool; 2]) -> Self {
+            Self {
+                bytes: RefCell::new(vec![0xa5; page_size() * 2]),
+                base: page_size() * 16,
+                readable,
+                writable,
+                writes: RefCell::default(),
+                read_error: None,
+            }
+        }
+
+        fn page(&self, address: usize) -> usize {
+            (address - self.base) / page_size()
+        }
+    }
+
+    impl MemoryAccess for Pages {
+        fn check_scalar_destination(
+            &mut self,
+            _addr: AddrMut<u8>,
+            _length: usize,
+        ) -> ScalarDestination {
+            ScalarDestination::Rollback
+        }
+
+        fn read_remote_vectored(
+            &self,
+            read_from: &[RemoteIoVec],
+            write_to: &mut [io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            if let Some(error) = self.read_error {
+                return Err(error);
+            }
+            let mut copied = 0;
+            for (from, to) in read_from.iter().zip(write_to.iter_mut()) {
+                if !self.readable[self.page(from.address())] {
+                    return if copied == 0 {
+                        Err(Errno::EFAULT)
+                    } else {
+                        Ok(copied)
+                    };
+                }
+                let length = from.length().min(to.len());
+                let at = from.address() - self.base;
+                to[..length].copy_from_slice(&self.bytes.borrow()[at..at + length]);
+                copied += length;
+            }
+            Ok(copied)
+        }
+
+        fn write_remote_vectored(
+            &mut self,
+            read_from: &[io::IoSlice],
+            write_to: &[RemoteIoVec],
+        ) -> Result<usize, Errno> {
+            let mut copied = 0;
+            for (from, to) in read_from.iter().zip(write_to) {
+                if !self.writable[self.page(to.address())] {
+                    return if copied == 0 {
+                        Err(Errno::EFAULT)
+                    } else {
+                        Ok(copied)
+                    };
+                }
+                let length = from.len().min(to.length());
+                let at = to.address() - self.base;
+                self.bytes.borrow_mut()[at..at + length].copy_from_slice(&from[..length]);
+                self.writes.borrow_mut().push((to.address(), length));
+                copied += length;
+            }
+            Ok(copied)
+        }
+    }
+
+    #[test]
+    fn an_uncertain_split_scalar_rolls_its_first_page_back() {
+        // Read-only second page: the first page is written, then put back.
+        let mut memory = Pages::new([true, true], [true, false]);
+        let start = memory.base + page_size() - 2;
+        assert_eq!(
+            memory.write_value(AddrMut::<u8>::from_raw(start).unwrap().cast::<u32>(), &0u32),
+            Err(Errno::EFAULT)
+        );
+        assert!(memory.bytes.borrow().iter().all(|&byte| byte == 0xa5));
+        assert_eq!(
+            *memory.writes.borrow(),
+            vec![(start, 2), (start, 2)],
+            "the store and its rollback"
+        );
+
+        // Unbacked second page: the read faults before anything is written.
+        let mut memory = Pages::new([true, false], [true, true]);
+        let start = memory.base + page_size() - 1;
+        assert_eq!(
+            memory.write_value(AddrMut::<u8>::from_raw(start).unwrap().cast::<u32>(), &0u32),
+            Err(Errno::EFAULT)
+        );
+        assert!(memory.bytes.borrow().iter().all(|&byte| byte == 0xa5));
+        assert!(memory.writes.borrow().is_empty());
+
+        // Both pages take it, and a value inside one page is not probed.
+        let mut memory = Pages::new([true, true], [true, true]);
+        let start = memory.base + page_size() - 3;
+        assert_eq!(
+            memory.write_value(AddrMut::<u8>::from_raw(start).unwrap().cast::<u64>(), &0u64),
+            Ok(())
+        );
+        assert_eq!(
+            &memory.bytes.borrow()[page_size() - 3..page_size() + 5],
+            &[0; 8]
+        );
+        let mut unreadable = Pages::new([false, false], [true, true]);
+        assert_eq!(
+            unreadable.write_value(
+                AddrMut::<u8>::from_raw(unreadable.base + 8)
+                    .unwrap()
+                    .cast::<u32>(),
+                &0u32
+            ),
+            Ok(())
+        );
+    }
+
+    /// A backend failure isn't a fault, and the exact boundaries are the
+    /// ones ptrace's deleted helper test pinned.
+    #[test]
+    fn backend_errors_stand_and_boundaries_are_exact() {
+        let mut memory = Pages::new([true, true], [true, true]);
+        memory.read_error = Some(Errno::EIO);
+        assert_eq!(
+            memory.write_value(
+                AddrMut::<u8>::from_raw(memory.base + page_size() - 2)
+                    .unwrap()
+                    .cast::<u32>(),
+                &0u32
+            ),
+            Err(Errno::EIO)
+        );
+        assert!(memory.writes.borrow().is_empty());
+
+        // Inside one page, the destination is never even read: the last
+        // byte, and a word ending exactly at the boundary.
+        let mut memory = Pages::new([false, false], [true, true]);
+        assert_eq!(
+            memory.write_value(
+                AddrMut::<u8>::from_raw(memory.base + page_size() - 1)
+                    .unwrap()
+                    .cast::<u8>(),
+                &0u8
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            memory.write_value(
+                AddrMut::<u8>::from_raw(memory.base + page_size() - 8)
+                    .unwrap()
+                    .cast::<u64>(),
+                &0u64
+            ),
+            Ok(())
+        );
+        // Two bytes at the last byte do cross, so the unreadable pages fault.
+        assert_eq!(
+            memory.write_value(
+                AddrMut::<u8>::from_raw(memory.base + page_size() - 1)
+                    .unwrap()
+                    .cast::<u16>(),
+                &0u16
+            ),
+            Err(Errno::EFAULT)
+        );
+    }
+
+    /// Only EINVAL falls back, because only it can mean a store Linux
+    /// would accept. A guard's EPERM and the kernel's backing failures
+    /// stay faults.
+    #[test]
+    fn only_einval_falls_back_to_rollback() {
+        let at = AddrMut::<u8>::from_raw(page_size() * 4 - 2).unwrap();
+        for (error, expected) in [
+            (Errno::EPERM, ScalarDestination::Refused(Errno::EFAULT)),
+            (Errno::ENOMEM, ScalarDestination::Refused(Errno::EFAULT)),
+            (Errno::EFAULT, ScalarDestination::Refused(Errno::EFAULT)),
+            (Errno::EIO, ScalarDestination::Refused(Errno::EFAULT)),
+        ] {
+            assert_eq!(
+                populate_write_destination(at, 4, |_, _| Err(error)),
+                expected,
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            populate_write_destination(at, 4, |_, _| Ok(0)),
+            ScalarDestination::Writable
+        );
+        // A kernel without the advice refuses the zero-length probe too,
+        // and that's the only EINVAL that falls back. The cases above
+        // answer the probe with the same error, so a read-only page on a
+        // modern kernel is the closure below: full length EINVAL, zero
+        // length success, no writes.
+        assert_eq!(
+            populate_write_destination(at, 4, |_, length| {
+                if length == 0 {
+                    Ok(0)
+                } else {
+                    Err(Errno::EINVAL)
+                }
+            }),
+            ScalarDestination::Refused(Errno::EFAULT)
+        );
+        assert_eq!(
+            populate_write_destination(at, 4, |_, _| Err(Errno::EINVAL)),
+            ScalarDestination::Rollback
+        );
     }
 }

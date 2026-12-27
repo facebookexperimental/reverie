@@ -24,12 +24,13 @@
 //! implementation stops before this backend's runtime-private pages.
 //!
 //! A scalar the kernel would publish with `put_user` (at most eight bytes) is
-//! one store: on a fault nothing is written. A copy that crosses into a
-//! non-writable page would instead leave its writable prefix behind, so
-//! [`ToolMemory::write_value`] checks every page of such a scalar first.
+//! one store: on a fault nothing is written. The shared
+//! `MemoryAccess::write_value` owns that contract for the memories that opt in; this
+//! memory contributes only what the stopped task's map can say for certain
+//! (`check_scalar_destination`), because a writable mapping past the end
+//! of its file looks writable there and still cannot take the store.
 
 use std::io;
-use std::mem;
 
 use reverie::Errno;
 use reverie::Pid;
@@ -37,6 +38,7 @@ use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RemoteIoVec;
+use reverie::syscalls::ScalarDestination;
 use safeptrace::Stopped;
 
 use crate::cp;
@@ -66,7 +68,8 @@ impl ToolMemory {
         let maps = procfs::process::Process::new(self.0.pid().as_raw())
             .and_then(|process| process.maps())
             .map_err(|_| Errno::EFAULT)?;
-        let mut page = address & !(PAGE_SIZE - 1);
+        let size = reverie::syscalls::page_size();
+        let mut page = address & !(size - 1);
         while page < end {
             let page_start = page as u64;
             let writable = maps.iter().any(|map| {
@@ -77,18 +80,10 @@ impl ToolMemory {
             if !writable {
                 return Ok(false);
             }
-            page += PAGE_SIZE;
+            page += size;
         }
         Ok(true)
     }
-}
-
-const PAGE_SIZE: usize = 4096;
-/// The largest value the kernel publishes with one `put_user` store.
-const PUT_USER_MAX: usize = 8;
-
-fn crosses_page(address: usize, length: usize) -> bool {
-    length > 1 && (address & (PAGE_SIZE - 1)) + length > PAGE_SIZE
 }
 
 /// Whether `[address, address + length)` overlaps Reverie's private page.
@@ -187,28 +182,34 @@ impl MemoryAccess for ToolMemory {
         self.0.write_forced(addr, buf)
     }
 
-    /// A value of at most eight bytes is published as `put_user` publishes
-    /// it: entirely, or not at all with `EFAULT`. Within one page the copy is
-    /// already all-or-nothing. Across a page boundary every page is checked
-    /// first, so a writable prefix is never left behind. Larger values keep
-    /// `copy_to_user`'s prefix semantics.
-    fn write_value<'a, A, T>(&mut self, addr: A, value: &T) -> Result<(), Errno>
-    where
-        A: Into<AddrMut<'a, T>>,
-        T: Sized + 'a,
-    {
-        let addr = addr.into().cast::<u8>();
-        // SAFETY: `value` is a live `T`, viewed as its `size_of::<T>()` bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(value as *const T as *const u8, mem::size_of::<T>())
-        };
-        if bytes.len() <= PUT_USER_MAX && crosses_page(addr.as_raw(), bytes.len()) {
-            refuse_private_page_write(addr.as_raw(), bytes.len())?;
-            if !self.pages_writable(addr.as_raw(), bytes.len())? {
-                return Err(Errno::EFAULT);
-            }
+    /// What the map excludes is certain, and so is Reverie's private
+    /// page. What the map allows is not: both pages of a writable mapping
+    /// that runs past the end of its file read as writable, while the
+    /// page beyond the file cannot supply a store, so the shared scalar
+    /// write still reads the original bytes and rolls back on a fault.
+    fn check_scalar_destination(&mut self, addr: AddrMut<u8>, length: usize) -> ScalarDestination {
+        if let Err(error) = refuse_private_page_write(addr.as_raw(), length) {
+            return ScalarDestination::Refused(error);
         }
-        self.write_exact(addr, bytes)
+        match self.pages_writable(addr.as_raw(), length) {
+            Ok(true) => {
+                // The map can't tell a backed page from one past the end
+                // of its file, so peek at the scalar here, where ptrace's
+                // vocabulary belongs: PEEKDATA reports EIO for a word that
+                // runs into an unbacked page, and the store it guards
+                // faults. A peek that succeeds still isn't certainty, so
+                // the shared rollback form does the rest.
+                let mut probe = [0u8; 8];
+                let at: Addr<u8> = addr.into();
+                match self.0.read(at, &mut probe[..length.min(8)]) {
+                    Ok(_) => ScalarDestination::Rollback,
+                    Err(Errno::EIO) => ScalarDestination::Refused(Errno::EFAULT),
+                    Err(error) => ScalarDestination::Refused(error),
+                }
+            }
+            Ok(false) => ScalarDestination::Refused(Errno::EFAULT),
+            Err(error) => ScalarDestination::Refused(error),
+        }
     }
 }
 
@@ -227,14 +228,5 @@ mod tests {
         assert!(!overlaps_private_page(end, 8));
         assert!(!overlaps_private_page(start, 0));
         assert!(overlaps_private_page(usize::MAX - 3, 8));
-    }
-
-    #[test]
-    fn page_crossing_is_exact() {
-        assert!(!crosses_page(PAGE_SIZE - 8, 8));
-        assert!(crosses_page(PAGE_SIZE - 4, 8));
-        assert!(crosses_page(PAGE_SIZE - 1, 2));
-        assert!(!crosses_page(PAGE_SIZE - 1, 1));
-        assert!(!crosses_page(PAGE_SIZE, 8));
     }
 }
