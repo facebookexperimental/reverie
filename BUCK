@@ -5,6 +5,8 @@ load(
     "DOWNSTREAM_TEST_VISIBILITY",
     "REVERIE_ONCALL",
     "REVERIE_SOURCE_ROOT",
+    "RPC_TOOL_LIBCRYPTO_ENV",
+    "RPC_TOOL_LIBCRYPTO_RESOURCES",
     "downstream_source_exports",
     "excluded_paths_test",
     "gated_test",
@@ -3289,7 +3291,12 @@ _LITEINST_TESTS = [
         link_style = "static",
         # As the guest binaries above.
         linker_flags = ["-Wl,--no-export-dynamic"],
-        resources = [":liteinst-test-tree"] + [":reverie-liteinst-{}".format(src.replace("_", "-")) for src in _LITEINST_TEST_BINARIES],
+        resources = [":liteinst-test-tree"]
+        + [":reverie-liteinst-{}".format(src.replace("_", "-")) for src in _LITEINST_TEST_BINARIES]
+        # The libcrypto rpc_tool's dlopen case measures, declared where
+        # fb-only/defs.bzl names one; empty where the test searches the
+        # system paths instead.
+        + (RPC_TOOL_LIBCRYPTO_RESOURCES if test == "rpc_tool" else []),
         run_env = {
             # As Cargo sets it when it runs a test; the artifact tests read the
             # workspace through it at run time.
@@ -3297,7 +3304,8 @@ _LITEINST_TESTS = [
             # The runtime the tests preload into compatibility guests. Cargo CI
             # names its allocator-fixture build, whose variant stays gated off.
             "REVERIE_LITEINST_PRELOAD": "$(location :reverie-liteinst-preload[cdylib])",
-        },
+        }
+        | (RPC_TOOL_LIBCRYPTO_ENV if test == "rpc_tool" else {}),
         # Compile-time env! paths, kept project-relative as in
         # :reverie-ptrace-unittest.
         rustc_flags = [
@@ -3337,7 +3345,8 @@ _LITEINST_TESTS = [
         env = {
             "CARGO_MANIFEST_DIR": "$(location :liteinst-test-tree)/reverie-liteinst",
             "REVERIE_LITEINST_PRELOAD": "$(location :reverie-liteinst-preload[cdylib])",
-        },
+        }
+        | (RPC_TOOL_LIBCRYPTO_ENV if test == "rpc_tool" else {}),
         labels = ["buck2_run_from_project_root"],
         test = "//hermetic_infra/reverie:reverie-liteinst-{}-test".format(test.replace("_", "-")),
     )

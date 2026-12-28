@@ -10,6 +10,10 @@ use reverie_liteinst::STRADDLER_STALENESS_TICKS_ENV;
 
 const INSTRUCTION_CONTROL_UNAVAILABLE_STATUS: i32 = 77;
 const TEST_STRADDLER_STALENESS_TICKS: &str = "20000";
+/// The libcrypto the build declared for the dlopen case, when it
+/// declared one (fb-only/defs.bzl). Unset under Cargo, where the case
+/// searches the system paths.
+const LIBCRYPTO_ENV: &str = "REVERIE_LITEINST_LIBCRYPTO";
 
 #[test]
 fn fallback_uses_owned_frames_after_guest_stack_revocation() {
@@ -2048,21 +2052,41 @@ fn dlopen_constructor_cpuid_reaches_the_tool_through_the_continuation() {
     }
 }
 
-// The production case itself: the host's libcrypto runs OPENSSL_cpuid_setup
-// from its initializer during dlopen. Skipped on a host without libcrypto 3.
+// The production case itself: a real libcrypto runs OPENSSL_cpuid_setup
+// from its initializer during dlopen. The Buck build declares the
+// library its platform provides, because the guest runs on that
+// platform's libc and the host's copy may not load against it; a
+// declared path that's missing fails here by name, and one that won't
+// load fails in the guest with dlerror(). Without a declared library
+// (Cargo, where guest and library share the host libc) this searches
+// the system paths and is skipped on a host without libcrypto 3.
 #[test]
 fn dlopen_system_libcrypto_initializer_reaches_the_tool() {
-    let Some(library) = [
-        "/usr/lib64/libcrypto.so.3",
-        "/lib64/libcrypto.so.3",
-        "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
-        "/lib/x86_64-linux-gnu/libcrypto.so.3",
-    ]
-    .into_iter()
-    .map(std::path::Path::new)
-    .find(|path| path.exists()) else {
-        eprintln!("libcrypto.so.3 is not installed; the system dlopen case is unmeasured");
-        return;
+    let library = match std::env::var_os(LIBCRYPTO_ENV) {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            assert!(
+                path.is_file(),
+                "{LIBCRYPTO_ENV} names {}, which is not a file",
+                path.display()
+            );
+            path
+        }
+        None => {
+            let Some(library) = [
+                "/usr/lib64/libcrypto.so.3",
+                "/lib64/libcrypto.so.3",
+                "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+                "/lib/x86_64-linux-gnu/libcrypto.so.3",
+            ]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists()) else {
+                eprintln!("libcrypto.so.3 is not installed; the system dlopen case is unmeasured");
+                return;
+            };
+            library.to_owned()
+        }
     };
     for on_alt_stack in [true, false] {
         let output = late_code_guest(
