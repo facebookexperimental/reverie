@@ -223,6 +223,16 @@ fn guest_refusal_insn(dir: &Path) -> PathBuf {
     )
 }
 
+fn guest_loop_class(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_LOOP_CLASS",
+        dir,
+        "loop_class",
+        "loop_class.S",
+        &["-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none"],
+    )
+}
+
 fn guest_hello_ordinary(dir: &Path) -> PathBuf {
     resolve_guest_elf(
         "MINIJIT_ELF_HELLO_ORDINARY",
@@ -455,13 +465,22 @@ struct O1ElfOutcome {
     stderr: Vec<u8>,
     steps: u64,
     instructions: u64,
+    /// Every conditional branch: Jcc plus the loop-like ones below.
     branches: u64,
+    /// `LOOP`/`LOOPE`/`LOOPNE`/`JRCXZ`/`JECXZ` that jumped to their target.
+    loop_like_taken: u64,
+    /// The same instructions falling through.
+    loop_like_not_taken: u64,
     syscall_nrs: BTreeMap<u32, u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RawOpClass {
-    CondBranch,
+    Jcc,
+    /// Opcodes `E0..E3`, with the instruction's whole length.
+    LoopLike {
+        len: u64,
+    },
     Syscall,
     Other,
 }
@@ -484,9 +503,11 @@ fn classify_raw_x86_64(bytes: &[u8]) -> RawOpClass {
         return RawOpClass::Other;
     }
     match bytes[i] {
-        0x70..=0x7f | 0xe0..=0xe3 => RawOpClass::CondBranch,
+        0x70..=0x7f => RawOpClass::Jcc,
+        // One opcode byte and a rel8 after the prefixes.
+        0xe0..=0xe3 => RawOpClass::LoopLike { len: i as u64 + 2 },
         0x0f if i + 1 < bytes.len() => match bytes[i + 1] {
-            0x80..=0x8f => RawOpClass::CondBranch,
+            0x80..=0x8f => RawOpClass::Jcc,
             0x05 => RawOpClass::Syscall,
             _ => RawOpClass::Other,
         },
@@ -623,6 +644,8 @@ fn o1_run_elf(prog: &Path, args: &[&str]) -> O1ElfOutcome {
     let mut steps: u64 = 0;
     let mut instructions: u64 = 0;
     let mut branches: u64 = 0;
+    let mut loop_like_taken: u64 = 0;
+    let mut loop_like_not_taken: u64 = 0;
     let mut syscall_nrs: BTreeMap<u32, u64> = BTreeMap::new();
     const MAX_STEPS: u64 = 50_000;
     const TRAP_TRACE: i32 = 2;
@@ -673,8 +696,17 @@ fn o1_run_elf(prog: &Path, args: &[&str]) -> O1ElfOutcome {
             after.rip
         );
         instructions += 1;
-        if op_class == RawOpClass::CondBranch {
-            branches += 1;
+        match op_class {
+            RawOpClass::Jcc => branches += 1,
+            RawOpClass::LoopLike { len } => {
+                branches += 1;
+                if after.rip == before.rip.wrapping_add(len) {
+                    loop_like_not_taken += 1;
+                } else {
+                    loop_like_taken += 1;
+                }
+            }
+            RawOpClass::Syscall | RawOpClass::Other => {}
         }
         if op_class == RawOpClass::Syscall {
             *syscall_nrs.entry(before.rax as u32).or_insert(0) += 1;
@@ -692,6 +724,8 @@ fn o1_run_elf(prog: &Path, args: &[&str]) -> O1ElfOutcome {
         steps,
         instructions,
         branches,
+        loop_like_taken,
+        loop_like_not_taken,
         syscall_nrs,
     }
 }
@@ -1115,6 +1149,242 @@ fn elf_control_c3_named_refusals_never_fall_back() {
         "CONTROL[C3b_refusal_insn] cleanly refused {:?}",
         spawn_res.err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Loop-like branch class: the translator credits LOOPcc and JRCXZ as conditional
+// branches, so the hardware event it is checked against must count them too
+// ---------------------------------------------------------------------------
+
+/// One `argv[1]` class of `guests/loop_class.S`, and what it must retire.
+struct LoopClass {
+    arg: &'static str,
+    name: &'static str,
+    /// Loop-like branches only; the class's Jcc count comes from O1.
+    taken: u64,
+    not_taken: u64,
+    exit: i32,
+    /// `false` for the 67h (ECX-counting) forms, which the translator refuses.
+    translated: bool,
+}
+
+/// Every loop-like row takes some branches and not others, so a counter that sees
+/// only one kind can't match; the two counts differ, so the test can say which.
+const LOOP_CLASSES: [LoopClass; 7] = {
+    const fn row(
+        arg: &'static str,
+        name: &'static str,
+        (taken, not_taken): (u64, u64),
+        exit: i32,
+        translated: bool,
+    ) -> LoopClass {
+        LoopClass {
+            arg,
+            name,
+            taken,
+            not_taken,
+            exit,
+            translated,
+        }
+    }
+    [
+        row("0", "jcc_control", (0, 0), 42, true),
+        row("1", "loop", (35, 7), 42, true),
+        row("2", "loope", (35, 14), 56, true),
+        row("3", "loopne", (35, 14), 56, true),
+        row("4", "jrcxz", (10, 30), 30, true),
+        row("5", "jecxz", (10, 30), 30, false),
+        row("6", "loop_ecx", (35, 7), 42, false),
+    ]
+};
+
+const LOOP_CLASS_STDOUT: &[u8] = b"loop class done\n";
+
+/// O1's run of one class, with the class's own retirement counts proven.
+fn loop_class_o1(bin: &Path, c: &LoopClass) -> O1ElfOutcome {
+    let o1 = o1_run_elf(bin, &[c.arg]);
+    assert_eq!(
+        (o1.exit_status, o1.stdout.as_slice()),
+        (c.exit, LOOP_CLASS_STDOUT),
+        "{}: O1 exit/stdout",
+        c.name
+    );
+    assert_eq!(
+        (o1.loop_like_taken, o1.loop_like_not_taken),
+        (c.taken, c.not_taken),
+        "{}: O1 loop-like (taken, not taken)",
+        c.name
+    );
+    o1
+}
+
+/// Run `f` with the RCB counter open on `pid`, returning its delta over `f`.
+fn with_rcb_pmu<T>(pid: i32, f: impl FnOnce() -> T) -> (T, Result<u64, String>) {
+    let fd = perf_open(pid);
+    let read = || fd.as_ref().map_err(Clone::clone).and_then(|&fd| perf_read(fd));
+    let before = read();
+    let out = f();
+    let delta = perf_delta(before, read());
+    perf_close(fd);
+    (out, delta)
+}
+
+/// Which loop-like branches a native reading includes, given O1's counts.
+fn loop_class_counted(native_pmu: u64, o1: &O1ElfOutcome) -> &'static str {
+    let jcc = o1.branches - o1.loop_like_taken - o1.loop_like_not_taken;
+    if native_pmu == o1.branches {
+        "all"
+    } else if native_pmu == jcc + o1.loop_like_taken {
+        "taken only"
+    } else if native_pmu == jcc + o1.loop_like_not_taken {
+        "not taken only"
+    } else if native_pmu == jcc {
+        "none"
+    } else {
+        "unexplained"
+    }
+}
+
+/// No translation here: the guest runs natively, and this CPU's RCB event must
+/// count every loop-like branch, taken or not. A miscount or a failed reading is
+/// reported only after every class has run, so one log holds the whole CPU
+/// profile.
+#[test]
+fn elf_loop_class_native_pmu_counts_every_loop_like_branch() {
+    let _g = lock();
+    let dir = TempDir::new("loop-class-native");
+    let bin = guest_loop_class(dir.path());
+    let mut mismatches = Vec::new();
+    for c in &LOOP_CLASSES {
+        let o1 = loop_class_o1(&bin, c);
+        let (elf, _deadline) = deadline::elf_spawn(&bin, &[c.arg]).expect("spawn loop class");
+        let (native, pmu) = with_rcb_pmu(elf.pid(), || {
+            elf.run_native_bypass_control_for_test()
+                .expect("native loop class runs to exit")
+        });
+        assert_eq!(native.exit_status, c.exit, "{}: native exit", c.name);
+        let counted = match &pmu {
+            Ok(delta) => loop_class_counted(*delta, &o1),
+            Err(_) => "NO_PMU",
+        };
+        let line = format!(
+            "LOOPCLASS[{}]: event={:x?} native_pmu={pmu:?} o1_branches={} loop_like_taken={} \
+             loop_like_not_taken={} counted={counted}",
+            c.name,
+            rcb_event(),
+            o1.branches,
+            c.taken,
+            c.not_taken,
+        );
+        println!("{line}");
+        if counted != "all" {
+            mismatches.push(line);
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "this CPU's RCB event was not shown to count what the translator credits:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+/// Both ELF drivers have their own loop-like emission. Each must credit exactly
+/// O1's branches and instructions, and match the PMU with no loop-like slack.
+#[test]
+fn elf_loop_class_translation_matches_o1_and_pmu() {
+    let _g = lock();
+    let dir = TempDir::new("loop-class-jit");
+    let bin = guest_loop_class(dir.path());
+    for c in LOOP_CLASSES.iter().filter(|c| c.translated) {
+        let o1 = loop_class_o1(&bin, c);
+        run_elf_witnessed(
+            &format!("loop_class_{}", c.name),
+            &bin,
+            &[c.arg],
+            LOOP_CLASS_STDOUT,
+            c.exit,
+        );
+
+        let (elf, _deadline) =
+            deadline::dynamic_elf_spawn(&bin, &[c.arg]).expect("spawn loop class (dynamic driver)");
+        let (jit, pmu) = with_rcb_pmu(elf.pid(), || {
+            elf.run(DynamicSyscallPolicy::GlibcSingleThreaded)
+                .unwrap_or_else(|e| panic!("{}: dynamic driver refused: {e}", c.name))
+        });
+        let ec = &jit.exit_counts;
+        println!(
+            "WITNESS[loop_class_{}_dynamic_driver]: exit={} branches={} (o1={}) insns={} (o1={}) \
+             poll_entries={} exits={} seam=(step={},cont={}) pmu={pmu:?}",
+            c.name,
+            jit.exit_status,
+            jit.branches,
+            o1.branches,
+            jit.instructions,
+            o1.instructions,
+            ec.poll_entries,
+            jit.exits,
+            ec.single_steps,
+            ec.cont_requests,
+        );
+        assert_eq!(
+            (jit.exit_status, jit.stdout.as_slice()),
+            (c.exit, LOOP_CLASS_STDOUT),
+            "{}: dynamic driver exit/stdout",
+            c.name
+        );
+        assert_eq!(
+            (jit.branches, jit.instructions),
+            (o1.branches, o1.instructions),
+            "{}: dynamic driver (branches, instructions) vs O1",
+            c.name
+        );
+        assert_eq!(
+            (ec.single_steps, ec.cont_requests),
+            (0, jit.exits),
+            "{}: dynamic driver (single steps, resumes)",
+            c.name
+        );
+        assert_eq!(
+            pmu,
+            Ok(jit.branches + ec.poll_entries),
+            "{}: dynamic driver PMU vs branches + poll_entries",
+            c.name
+        );
+    }
+}
+
+/// The 67h forms count ECX and re-encode to three bytes, which neither driver
+/// emits. Both must refuse by name before the guest writes anything.
+#[test]
+fn elf_loop_class_addr32_forms_refuse_by_name() {
+    let _g = lock();
+    let dir = TempDir::new("loop-class-addr32");
+    let bin = guest_loop_class(dir.path());
+    for c in LOOP_CLASSES.iter().filter(|c| !c.translated) {
+        let (elf, _deadline) = deadline::elf_spawn(&bin, &[c.arg]).expect("spawn addr32 class");
+        let (closure, closure_out, _) = elf.run_with_output(ProgramSyscallPolicy::StaticMinimal);
+        let (elf, _deadline) =
+            deadline::dynamic_elf_spawn(&bin, &[c.arg]).expect("spawn addr32 class (dynamic)");
+        let (demand, demand_out, _) =
+            elf.run_with_output(DynamicSyscallPolicy::GlibcSingleThreaded);
+        for (driver, res, out) in [
+            ("static", closure, closure_out),
+            ("dynamic", demand, demand_out),
+        ] {
+            assert!(
+                matches!(
+                    res,
+                    Err(RunError::Refuse(Refuse::Unrelocatable {
+                        reason: "loop-like re-encode not rel8",
+                        ..
+                    }))
+                ),
+                "{} ({driver} driver): expected the named refusal, got {res:?}",
+                c.name
+            );
+            assert!(out.is_empty(), "{} ({driver} driver): wrote {out:?}", c.name);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -134,6 +134,11 @@ _STATIC_ELF_GUESTS = {
         "tests/guests/hello_c_nostdlib.c",
         "$(cc) -O1 -mno-sse -mno-sse2 -ffreestanding -fno-builtin -fno-asynchronous-unwind-tables -fno-stack-protector -nostdlib -fPIE -pie -Wl,--no-dynamic-linker,--entry=_start,--build-id=none $SRCS -o $OUT",
     ),
+    "MINIJIT_ELF_LOOP_CLASS": (
+        "elf-guest-loop-class",
+        "tests/guests/loop_class.S",
+        "$(cc) -nostdlib -static -no-pie -Wl,--build-id=none $SRCS -o $OUT",
+    ),
     "MINIJIT_ELF_REFUSAL_INSN": (
         "elf-guest-refusal-insn",
         "tests/guests/hello_refusal_insn.S",
@@ -222,6 +227,8 @@ _ELF_HELLO_PMU_GATES = {
         "elf_hello_ordinary_glibc_emulated_rseq_matches_pmu_and_seam",
         "elf_hello_ordinary_glibc_printf_loop_matches_native_and_pmu",
         "elf_hello_ordinary_glibc_puts_and_nonzero_exit_match_native_and_pmu",
+        "elf_loop_class_native_pmu_counts_every_loop_like_branch",
+        "elf_loop_class_translation_matches_o1_and_pmu",
     ]
 }
 
