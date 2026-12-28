@@ -263,6 +263,16 @@ fn guest_hello_rseq(dir: &Path) -> PathBuf {
     )
 }
 
+fn guest_exec_merge(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_EXEC_MERGE",
+        dir,
+        "hello_exec_merge",
+        "hello_exec_merge.c",
+        &["-O2"],
+    )
+}
+
 fn guest_mremap_fixed(dir: &Path) -> PathBuf {
     resolve_guest_elf(
         "MINIJIT_ELF_MREMAP_FIXED",
@@ -1565,6 +1575,25 @@ fn elf_hello_ordinary_glibc_controls_c1_c2_c3() {
         "C3d dynamic expected Refuse::MappingPolicy on MREMAP_FIXED, got {res4:?}"
     );
     println!("CONTROL[C3d_dynamic_mremap_fixed_refusal] cleanly refused {res4:?}");
+}
+
+/// The guest runs code in one page, then the kernel merges newly executable pages
+/// around it. Code in the grown mapping must be read and translated from there.
+#[test]
+fn elf_code_mapping_that_grew_around_an_admitted_one_runs() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-exec-merge");
+    let bin = guest_exec_merge(dir.path());
+    let native = run_native_elf(&bin, &[]);
+    // `merged=1` is the guest's own reading of its maps: the case happened.
+    let expected = (23, b"merged=1 mid=11 high=12\n".to_vec(), Vec::new());
+    assert_eq!(native, expected, "native run");
+    let (elf, _deadline) =
+        deadline::dynamic_elf_spawn(&bin, &[]).expect("spawn exec-merge dynamic elf");
+    let jit = elf
+        .run(DynamicSyscallPolicy::GlibcSingleThreaded)
+        .unwrap_or_else(|e| panic!("exec-merge guest refused: {e}"));
+    assert_eq!((jit.exit_status, jit.stdout, jit.stderr), expected);
 }
 
 #[test]

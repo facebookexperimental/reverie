@@ -169,6 +169,7 @@ _STATIC_ELF_GUESTS = {
 ]
 
 _DYNAMIC_ELF_GUESTS = {
+    "MINIJIT_ELF_EXEC_MERGE": ("elf-guest-exec-merge", "tests/guests/hello_exec_merge.c"),
     "MINIJIT_ELF_HELLO_FORK": ("elf-guest-hello-fork", "tests/guests/hello_fork.c"),
     "MINIJIT_ELF_HELLO_ORDINARY": ("elf-guest-hello-ordinary", "tests/guests/hello_ordinary.c"),
     "MINIJIT_ELF_HELLO_PRINTF": ("elf-guest-hello-printf", "tests/guests/hello_printf.c"),

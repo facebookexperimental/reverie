@@ -59,6 +59,8 @@
 //!   memory-classifier call sites, and `exec.rs`'s three assembly items,
 //!   two foreign blocks and one call by number, each present exactly
 //!   once, so an edit inside one is caught even when no count moves;
+//! - `TRANSLATOR`: the translator's modules name only one another and a few
+//!   `std` paths, so none of them can name a module that drives a process;
 //! - the modules the scan reads are exactly the modules the crate
 //!   declares: `lib.rs` plus every file module (`mod NAME;`, a raw
 //!   identifier included) that any scanned file declares, so a new
@@ -100,7 +102,9 @@
 //!   pointer;
 //! - wrappers in other crates;
 //! - raw machine bytes executed through the crate's own exec path (the
-//!   translator emits and runs guest code by design).
+//!   translator emits and runs guest code by design);
+//! - a method or trait that a module outside `TRANSLATOR` gives a translator
+//!   type: the translator can call it without naming that module.
 //!
 //! Every token and every planted or pinned text is built with
 //! `concat!`, so this file holds no token literally, and it is scanned
@@ -224,6 +228,31 @@ const SWALLOW: &[&str] = &[
 /// An exit from an owned child with no kill and reap (W1 K1'):
 /// exactly the one `release_without_reap` in owned.rs.
 const ESCAPE: &[&str] = &[concat!("Manually", "Drop"), concat!("mem::", "forget")];
+
+/// The translator: `engine` and every module it names, closed under naming.
+/// None of them reaches a process, a file or the kernel.
+const TRANSLATOR: &[&str] = &[
+    "decode",
+    "engine",
+    "fixtures",
+    "pcmap",
+    "refuse",
+    "state",
+    "translate",
+    "types",
+];
+
+/// The words a path out of a translator module must start with (this crate's
+/// own name is one in test builds, through the self dev-dependency), each with
+/// the texts that may hold it besides `crate::<translator module>::`. Any other
+/// use is a violation: a glob, a group, a rename and an outer `super` included.
+const TRANSLATOR_WORDS: &[(&str, &[&str])] = &[
+    ("crate", &["(crate)"]),
+    ("super", &["mod tests{use super::*;"]),
+    ("std", &["std::collections::", "std::error::", "std::mem::"]),
+    ("libc", &[]),
+    (concat!("liteinst", "_jit"), &[]),
+];
 
 /// The EXITKILL option and its one use at the owned spawn (W1 K1').
 /// o1.rs and tracee.rs (the oracle's and the test-seams
@@ -649,6 +678,7 @@ const MODULES: &[(&str, &str)] = &[
     ("attach.rs", include_str!("attach.rs")),
     ("cache.rs", include_str!("cache.rs")),
     ("decode.rs", include_str!("decode.rs")),
+    ("engine.rs", include_str!("engine.rs")),
     ("exec.rs", include_str!("exec.rs")),
     ("fixtures.rs", include_str!("fixtures.rs")),
     ("handler.rs", include_str!("handler.rs")),
@@ -697,6 +727,12 @@ enum Violation {
         count: usize,
         pinned: usize,
     },
+    /// A translator module uses `word` `count` times outside its allowed texts.
+    Outside {
+        file: &'static str,
+        word: &'static str,
+        count: usize,
+    },
     /// `file` holds the exact text `text` `count` times, not once.
     PinnedText {
         check: &'static str,
@@ -737,6 +773,10 @@ impl Violation {
                 "ASSERT[#2:{check}] {file} holds {:?} {count} time(s) together; \
                  pinned at exactly {pinned}",
                 rule(check).tokens
+            ),
+            Violation::Outside { file, word, count } => format!(
+                "ASSERT[#2:translator] {file} uses `{word}` {count} time(s) to name \
+                 something outside the translator ({TRANSLATOR:?})"
             ),
             Violation::PinnedText {
                 check,
@@ -1090,6 +1130,35 @@ fn canonical_token(token: &str) -> Vec<Sym> {
     out
 }
 
+/// Uses of the identifier `word` in `code` that lie in none of the `allowed`
+/// canonical texts.
+fn outside(code: &[Sym], word: &str, allowed: &[String]) -> usize {
+    // A join separates two identifiers, as a space does.
+    let code: String = code
+        .iter()
+        .map(|s| match s {
+            Sym::Char(c) => *c,
+            Sym::Join => ' ',
+        })
+        .collect();
+    let whole = |i: usize| {
+        !code[..i].chars().next_back().is_some_and(ident_char)
+            && !code[i + word.len()..].chars().next().is_some_and(ident_char)
+    };
+    let covered = |i: usize| {
+        allowed.iter().any(|text| {
+            text.match_indices(word).any(|(at, _)| {
+                i.checked_sub(at)
+                    .and_then(|start| code.get(start..))
+                    .is_some_and(|rest| rest.starts_with(text.as_str()))
+            })
+        })
+    };
+    code.match_indices(word)
+        .filter(|&(i, _)| whole(i) && !covered(i))
+        .count()
+}
+
 /// Every broken rule in `files` (path under `src/`, text), in a fixed
 /// order: the module set first, then each rule over each file. Empty
 /// when every rule holds.
@@ -1167,6 +1236,23 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
             }
         }
     }
+    for (index, &(file, _)) in files.iter().enumerate() {
+        // `x.rs` and its file modules, `x/*.rs`, are the same module here.
+        let top = file.trim_end_matches(".rs").split('/').next();
+        if !top.is_some_and(|m| TRANSLATOR.contains(&m)) {
+            continue;
+        }
+        for &(word, texts) in TRANSLATOR_WORDS {
+            let mut allowed: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+            if word == "crate" {
+                allowed.extend(TRANSLATOR.iter().map(|m| format!("crate::{m}::")));
+            }
+            let count = outside(&lexed[index].code, word, &allowed);
+            if count > 0 {
+                found.push(Violation::Outside { file, word, count });
+            }
+        }
+    }
     // Exact-text pins, for each pinned file that is scanned (the module
     // set check above already reports a declared module that is not).
     for &(check, pin_file, text) in PINNED_TEXT {
@@ -1190,6 +1276,72 @@ fn check(files: &[(&'static str, &str)]) -> Vec<Violation> {
 
 mod tests {
     use super::*;
+
+    /// Ways out of the translator, spelled as Rust allows them and not copied
+    /// from the rule: each must be one violation, and none may need a new entry.
+    #[test]
+    fn the_translator_names_only_itself() {
+        let clean = "use std::collections::BTreeMap;\nuse crate::types::Generation;\n\
+                     pub(crate) fn f(_: BTreeMap<u8, Generation>) {}\n\
+                     #[cfg(test)]\nmod tests {\n    use super::*;\n}\n";
+        let run = |planted: &str| {
+            let text = format!("{clean}{planted}\n");
+            check(&[("lib.rs", "mod engine;\n"), ("engine.rs", &text)])
+        };
+        assert_eq!(run(""), Vec::<Violation>::new(), "the clean text must pass");
+        for (planted, word) in [
+            ("use crate::tracee::Tracee;", "crate"),
+            ("use crate /* c */ :: r#tracee::Tracee;", "crate"),
+            ("use crate::{tracee::Tracee, types::Generation};", "crate"),
+            ("mod m { use crate::*; }", "crate"),
+            ("use crate as root;", "crate"),
+            ("use crate::owned as o;", "crate"),
+            ("fn g() { crate::o1::run_o1(); }", "crate"),
+            ("pub(in crate::remote) fn g() {}", "crate"),
+            ("use super::{tracee::PtraceTracee};", "super"),
+            ("fn g(p: i32) { super::procfs::HostProc.maps(p); }", "super"),
+            ("fn g() { super::program::DynamicElfExecutable::spawn(); }", "super"),
+            ("use super::*;", "super"),
+            ("use self::super::inject;", "super"),
+            ("fn g() { std::fs::read(\"/proc/1/maps\"); }", "std"),
+            ("use std::{process, collections::BTreeSet};", "std"),
+            ("use std as s;", "std"),
+            ("fn g() { unsafe { libc::process_vm_writev() }; }", "libc"),
+            (concat!("use liteinst", "_jit::tracee;"), concat!("liteinst", "_jit")),
+        ] {
+            assert_eq!(
+                run(planted),
+                vec![Violation::Outside {
+                    file: "engine.rs",
+                    word,
+                    count: 1
+                }],
+                "ASSERT[#2:planted] `{planted}` must not pass"
+            );
+        }
+        // A file module of a translator module is held to the same list.
+        assert_eq!(
+            check(&[
+                ("lib.rs", "mod engine;\n"),
+                ("engine.rs", "mod reach;\n"),
+                ("engine/reach.rs", "use crate::tracee::Tracee;\n"),
+            ]),
+            vec![Violation::Outside {
+                file: "engine/reach.rs",
+                word: "crate",
+                count: 1
+            }]
+        );
+        // An inner module's second `super` leaves the file.
+        assert_eq!(
+            run("mod m { mod tests { use super::super::*; } }"),
+            vec![Violation::Outside {
+                file: "engine.rs",
+                word: "super",
+                count: 2
+            }]
+        );
+    }
 
     /// The clean synthetic module of the planted cases: it passes every
     /// rule on its own.

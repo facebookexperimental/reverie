@@ -39,6 +39,7 @@ compile_error!("liteinst-jit requires Linux x86-64");
 pub mod attach;
 pub mod cache;
 pub mod decode;
+mod engine;
 pub mod exec;
 pub mod fixtures;
 pub mod handler;

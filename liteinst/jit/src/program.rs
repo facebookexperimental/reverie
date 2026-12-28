@@ -43,14 +43,13 @@
 //!   allowlist (`SYS_rseq` emulated as `-ENOSYS`; lifecycle and unlisted
 //!   syscalls refused by name).
 
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
-use iced_x86::Encoder;
-use liteinst_x86::{ConditionCode, Mnemonic};
+use liteinst_x86::Mnemonic;
 
-use crate::decode::{DecodeEnvelope, DecodedInsn, InsnClass, NondetKind, SupportedDecoder};
+use crate::decode::{DecodeEnvelope, InsnClass, NondetKind};
+use crate::engine::{BlockLoc, JitEngine};
 use crate::exec::{POLL_BUDGET, RunError};
 use crate::indirect::{IndirectKind, ResolveError, push_crosses_page, resolve_program};
 use crate::inject::{InjectError, PatchSite, inject_syscall, syscall_errno};
@@ -62,26 +61,13 @@ use crate::remote::{
     Custody, ExitCounts, ProgramOutcome, RemoteExecutable, apply_state, choose_arena_addr,
     get_regs, get_siginfo, read_mem, regs_to_state, seam_err, set_regs, wait_stop, write_mem,
 };
-use crate::state::{
-    GuestState, JitData, OFF_BRANCH_COUNT, OFF_EXIT_KIND, OFF_EXIT_NEXT, OFF_EXIT_SRC,
-    OFF_HOST_R12, OFF_HOST_R13, OFF_HOST_R14, OFF_HOST_R15, OFF_HOST_RBP, OFF_HOST_RBX,
-    OFF_HOST_RSP, OFF_INSTRUCTION_COUNT, OFF_POLL, OFF_SCRATCH, OFF_SPILL_FLAGS, OFF_SPILL_RAX,
-    OFF_STATE, SCRATCH_LEN, ST_R8, ST_R9, ST_R10, ST_R11, ST_R12, ST_R13, ST_R14, ST_R15, ST_RAX,
-    ST_RBP, ST_RBX, ST_RCX, ST_RDI, ST_RDX, ST_RFLAGS, ST_RSI, ST_RSP, exit_kind,
-};
+use crate::state::{GuestState, JitData, exit_kind};
 use crate::tracee::{Errno, PtraceTracee, Tracee};
-use crate::translate::{Block, MAX_INSNS_PER_BLOCK, Terminator};
-use crate::types::{Generation, RegionFacts};
+use crate::types::RegionFacts;
 
-const PAGE: usize = 4096;
-/// Per-cluster executable code cache capacity (2 MiB).
-pub const PROGRAM_CODE_CAP: usize = 2 << 20;
-/// Total per-cluster arena length: 2 MiB RX code + 256 KiB RW `JitData`.
-pub const PROGRAM_ARENA_LEN: usize = PROGRAM_CODE_CAP + 64 * PAGE;
+pub use crate::engine::{PROGRAM_ARENA_LEN, PROGRAM_CODE_CAP};
 /// Maximum distance between a cluster's initial mappings that share one arena.
 const CLUSTER_SPAN: u64 = 0x2000_0000;
-/// Maximum distance from a placed arena to a guest region for safe rel32 reach.
-const ARENA_MAX_REACH: u64 = 0x7000_0000;
 
 /// Syscall admission policy for [`DynamicElfExecutable`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,350 +153,6 @@ fn inject_err_to_refuse(e: InjectError) -> Refuse {
     }
 }
 
-fn cc_value(cc: ConditionCode) -> Option<u8> {
-    Some(match cc {
-        ConditionCode::o => 0,
-        ConditionCode::no => 1,
-        ConditionCode::b => 2,
-        ConditionCode::ae => 3,
-        ConditionCode::e => 4,
-        ConditionCode::ne => 5,
-        ConditionCode::be => 6,
-        ConditionCode::a => 7,
-        ConditionCode::s => 8,
-        ConditionCode::ns => 9,
-        ConditionCode::p => 10,
-        ConditionCode::np => 11,
-        ConditionCode::l => 12,
-        ConditionCode::ge => 13,
-        ConditionCode::le => 14,
-        ConditionCode::g => 15,
-        _ => return None,
-    })
-}
-
-/// One placed 2 MiB RX + 256 KiB RW arena covering an address cluster.
-struct ProgramArena {
-    code_base: u64,
-    data_addr: u64,
-    common_exit_pc: u64,
-    /// Exact address of the final `0xcc` byte inside `common_exit`.
-    common_exit_trap_pc: u64,
-    /// Cursor right after `common_exit`, where reset clears back to.
-    reset_cursor: usize,
-    /// Append cursor inside `[0, PROGRAM_CODE_CAP)`.
-    cursor: usize,
-}
-
-impl ProgramArena {
-    fn contains_addr(&self, addr: u64) -> bool {
-        addr >= self.code_base && addr < self.code_base + PROGRAM_ARENA_LEN as u64
-    }
-
-    fn overlaps(&self, start: u64, end: u64) -> bool {
-        start < self.code_base + PROGRAM_ARENA_LEN as u64 && self.code_base < end
-    }
-
-    fn in_rel32_reach_of(&self, region_start: u64, region_end: u64) -> bool {
-        let arena_end = self.code_base + PROGRAM_ARENA_LEN as u64;
-        self.code_base.abs_diff(region_start) <= ARENA_MAX_REACH
-            && self.code_base.abs_diff(region_end) <= ARENA_MAX_REACH
-            && arena_end.abs_diff(region_start) <= ARENA_MAX_REACH
-            && arena_end.abs_diff(region_end) <= ARENA_MAX_REACH
-    }
-}
-
-/// Byte emitter targeting an append offset inside one [`ProgramArena`].
-struct BlockEmitter {
-    buf: Vec<u8>,
-    gen_base: u64,
-    data_addr: u64,
-    common_exit_pc: u64,
-}
-
-impl BlockEmitter {
-    fn new(gen_base: u64, data_addr: u64, common_exit_pc: u64) -> Self {
-        Self {
-            buf: Vec::with_capacity(512),
-            gen_base,
-            data_addr,
-            common_exit_pc,
-        }
-    }
-
-    fn pc(&self) -> u64 {
-        self.gen_base.wrapping_add(self.buf.len() as u64)
-    }
-
-    fn field(&self, off: usize) -> u64 {
-        self.data_addr.wrapping_add(off as u64)
-    }
-
-    fn disp_to(&self, target: u64, insn_len: u64) -> Result<i32, Refuse> {
-        let next = self.pc().wrapping_add(insn_len);
-        let d = target.wrapping_sub(next) as i64;
-        i32::try_from(d).map_err(|_| Refuse::Unrelocatable {
-            src_pc: 0,
-            reason: "program cache target out of rel32 reach",
-        })
-    }
-
-    fn disp(&self, field_off: usize, insn_len: u64) -> Result<i32, Refuse> {
-        self.disp_to(self.field(field_off), insn_len)
-    }
-
-    fn mov_mem_rax(&mut self, off: usize) -> Result<(), Refuse> {
-        let d = self.disp(off, 7)?;
-        self.buf.extend_from_slice(&[0x48, 0x89, 0x05]);
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        Ok(())
-    }
-
-    fn mov_rax_mem(&mut self, off: usize) -> Result<(), Refuse> {
-        let d = self.disp(off, 7)?;
-        self.buf.extend_from_slice(&[0x48, 0x8b, 0x05]);
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        Ok(())
-    }
-
-    fn mov_mem_reg(&mut self, off: usize, reg: u8) -> Result<(), Refuse> {
-        let d = self.disp(off, 7)?;
-        let rex = 0x48 | if reg >= 8 { 0x04 } else { 0 };
-        let modrm = 0x05 | ((reg & 7) << 3);
-        self.buf.extend_from_slice(&[rex, 0x89, modrm]);
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        Ok(())
-    }
-
-    fn mov_reg_mem(&mut self, off: usize, reg: u8) -> Result<(), Refuse> {
-        let d = self.disp(off, 7)?;
-        let rex = 0x48 | if reg >= 8 { 0x04 } else { 0 };
-        let modrm = 0x05 | ((reg & 7) << 3);
-        self.buf.extend_from_slice(&[rex, 0x8b, modrm]);
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        Ok(())
-    }
-
-    fn jmp_abs(&mut self, target: u64) -> Result<(), Refuse> {
-        let d = self.disp_to(target, 5)?;
-        self.buf.push(0xe9);
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        Ok(())
-    }
-
-    /// Emit a placeholder `jmp rel32` and return the buffer offset of its
-    /// 4-byte displacement (for local or later in-place patching).
-    fn jmp_placeholder(&mut self) -> usize {
-        self.buf.push(0xe9);
-        let off = self.buf.len();
-        self.buf.extend_from_slice(&[0; 4]);
-        off
-    }
-
-    fn patch_rel32(&mut self, disp_off: usize, target_pc: u64) -> Result<(), Refuse> {
-        let next = self.gen_base.wrapping_add(disp_off as u64).wrapping_add(4);
-        let d =
-            i32::try_from(target_pc.wrapping_sub(next) as i64).map_err(|_| Refuse::Unrelocatable {
-                src_pc: 0,
-                reason: "program local fixup out of rel32 reach",
-            })?;
-        self.buf[disp_off..disp_off + 4].copy_from_slice(&d.to_le_bytes());
-        Ok(())
-    }
-
-    fn emit_exit_stub(&mut self, kind: u64, src: u64, next: u64) -> Result<(), Refuse> {
-        self.mov_mem_rax(OFF_SPILL_RAX)?;
-        for (off, val) in [
-            (OFF_EXIT_KIND, kind),
-            (OFF_EXIT_SRC, src),
-            (OFF_EXIT_NEXT, next),
-        ] {
-            self.buf.extend_from_slice(&[0x48, 0xb8]);
-            self.buf.extend_from_slice(&val.to_le_bytes());
-            self.mov_mem_rax(off)?;
-        }
-        self.mov_rax_mem(OFF_SPILL_RAX)?;
-        self.jmp_abs(self.common_exit_pc)
-    }
-
-    fn emit_credit_stub(&mut self, counter_off: usize, amount: u64) -> Result<(), Refuse> {
-        self.mov_mem_rax(OFF_SPILL_RAX)?;
-        self.buf.extend_from_slice(&[0x0f, 0x90, 0xc0]); // seto al
-        self.buf.push(0x9f); // lahf
-        self.mov_mem_rax(OFF_SPILL_FLAGS)?;
-        if amount == 1 {
-            let d = self.disp(counter_off, 7)?;
-            self.buf.extend_from_slice(&[0x48, 0xff, 0x05]);
-            self.buf.extend_from_slice(&d.to_le_bytes());
-        } else if let Ok(v) = i8::try_from(i64::try_from(amount).unwrap_or(i64::MAX)) {
-            let d = self.disp(counter_off, 8)?;
-            self.buf.extend_from_slice(&[0x48, 0x83, 0x05]);
-            self.buf.extend_from_slice(&d.to_le_bytes());
-            self.buf.push(v as u8);
-        } else {
-            let v = i32::try_from(amount).map_err(|_| Refuse::BudgetExceeded {
-                what: "block instruction count",
-            })?;
-            let d = self.disp(counter_off, 11)?;
-            self.buf.extend_from_slice(&[0x48, 0x81, 0x05]);
-            self.buf.extend_from_slice(&d.to_le_bytes());
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-        self.mov_rax_mem(OFF_SPILL_FLAGS)?;
-        self.buf.extend_from_slice(&[0x04, 0x7f]); // add al, 0x7f (OF)
-        self.buf.push(0x9e); // sahf
-        self.mov_rax_mem(OFF_SPILL_RAX)
-    }
-
-    /// Emit the block-head poll stub (`dec [OFF_POLL]; jnz +22; ...`),
-    /// returning the buffer offset of the `jmp poll_exit` displacement.
-    fn emit_poll_stub(&mut self) -> Result<usize, Refuse> {
-        self.mov_mem_rax(OFF_SPILL_RAX)?;
-        self.buf.extend_from_slice(&[0x0f, 0x90, 0xc0]);
-        self.buf.push(0x9f);
-        self.mov_mem_rax(OFF_SPILL_FLAGS)?;
-        let d = self.disp(OFF_POLL, 7)?;
-        self.buf.extend_from_slice(&[0x48, 0xff, 0x0d]); // dec qword [rip+d]
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        self.buf.extend_from_slice(&[0x75, 22]); // jnz over poll-exit path
-        self.mov_rax_mem(OFF_SPILL_FLAGS)?;
-        self.buf.extend_from_slice(&[0x04, 0x7f]);
-        self.buf.push(0x9e);
-        self.mov_rax_mem(OFF_SPILL_RAX)?;
-        let poll_jmp_off = self.jmp_placeholder();
-        // Continue path: restore flags and RAX.
-        self.mov_rax_mem(OFF_SPILL_FLAGS)?;
-        self.buf.extend_from_slice(&[0x04, 0x7f]);
-        self.buf.push(0x9e);
-        self.mov_rax_mem(OFF_SPILL_RAX)?;
-        Ok(poll_jmp_off)
-    }
-
-    fn emit_common_exit_trap(&mut self) -> Result<u64, Refuse> {
-        self.mov_mem_reg(OFF_STATE + ST_RSP, 4)?;
-        let target = self.field(OFF_SCRATCH).wrapping_add(SCRATCH_LEN as u64);
-        let d = self.disp_to(target, 7)?;
-        self.buf.extend_from_slice(&[0x48, 0x8d, 0x25]); // lea rsp, [rip+d]
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        self.buf.push(0x9c); // pushfq
-        let d = self.disp(OFF_STATE + ST_RFLAGS, 6)?;
-        self.buf.extend_from_slice(&[0x8f, 0x05]); // pop qword [rip+d]
-        self.buf.extend_from_slice(&d.to_le_bytes());
-        self.buf.push(0xfc); // cld
-        for (off, reg) in [
-            (ST_RAX, 0u8),
-            (ST_RCX, 1),
-            (ST_RDX, 2),
-            (ST_RBX, 3),
-            (ST_RBP, 5),
-            (ST_RSI, 6),
-            (ST_RDI, 7),
-            (ST_R8, 8),
-            (ST_R9, 9),
-            (ST_R10, 10),
-            (ST_R11, 11),
-            (ST_R12, 12),
-            (ST_R13, 13),
-            (ST_R14, 14),
-            (ST_R15, 15),
-        ] {
-            self.mov_mem_reg(OFF_STATE + off, reg)?;
-        }
-        self.mov_reg_mem(OFF_HOST_RSP, 4)?;
-        self.mov_reg_mem(OFF_HOST_RBX, 3)?;
-        self.mov_reg_mem(OFF_HOST_RBP, 5)?;
-        self.mov_reg_mem(OFF_HOST_R12, 12)?;
-        self.mov_reg_mem(OFF_HOST_R13, 13)?;
-        self.mov_reg_mem(OFF_HOST_R14, 14)?;
-        self.mov_reg_mem(OFF_HOST_R15, 15)?;
-        let trap_pc = self.pc();
-        self.buf.push(0xcc); // int3 to tracer
-        Ok(trap_pc)
-    }
-}
-
-/// Decode exactly one basic block starting at `start` within `region` under
-/// `envelope`, without following direct edges into cold unexecuted paths.
-fn decode_single_block(
-    region: &RegionFacts,
-    start: u64,
-    envelope: DecodeEnvelope,
-) -> Result<Block, Refuse> {
-    if !region.immutable_private {
-        return Err(Refuse::SelfModifyingOrWritableCode { src: region.base });
-    }
-    if !region.contains(start) {
-        return Err(Refuse::UnmappedCode {
-            src_pc: start,
-            generation: region.generation.0,
-        });
-    }
-    let mut decoder = SupportedDecoder::new_with_envelope(&region.bytes, region.base, envelope);
-    decoder.reset(start)?;
-    let mut insns = Vec::new();
-    let mut pc = start;
-    let (term, terminator) = loop {
-        if insns.len() >= MAX_INSNS_PER_BLOCK {
-            return Err(Refuse::BudgetExceeded {
-                what: "insns per block",
-            });
-        }
-        if !region.contains(pc) {
-            break (None, Terminator::Fallthrough { next: pc });
-        }
-        let d = decoder.next_supported()?;
-        let next = pc.wrapping_add(d.len as u64);
-        match d.class {
-            InsnClass::Ordinary => {
-                insns.push(d);
-                pc = next;
-                if !region.contains(pc) {
-                    break (None, Terminator::Fallthrough { next: pc });
-                }
-            }
-            InsnClass::CondBranch { target, loop_like } => {
-                break (
-                    Some(d),
-                    Terminator::Cond {
-                        target,
-                        fallthrough: next,
-                        loop_like,
-                    },
-                );
-            }
-            InsnClass::DirectJump { target } => {
-                break (Some(d), Terminator::Jump { target });
-            }
-            InsnClass::DirectCall { target } => {
-                break (
-                    Some(d),
-                    Terminator::Call {
-                        target,
-                        return_pc: next,
-                    },
-                );
-            }
-            InsnClass::Return => {
-                let pop_extra = if d.instruction.op_count() == 1 {
-                    d.instruction.immediate16()
-                } else {
-                    0
-                };
-                break (Some(d), Terminator::Return { pop_extra });
-            }
-            InsnClass::Indirect => break (Some(d), Terminator::Indirect),
-            InsnClass::Syscall => break (Some(d), Terminator::SyscallExit { next }),
-            InsnClass::Nondet(_) => break (Some(d), Terminator::NondetExit { next }),
-        }
-    };
-    Ok(Block {
-        start,
-        insns,
-        term,
-        terminator,
-    })
-}
-
 /// Group initial `r-xp` mapping ranges into clusters within [`CLUSTER_SPAN`].
 fn cluster_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
@@ -531,8 +173,9 @@ fn cluster_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 fn place_program_arena(
     tracee: &Checked<PtraceTracee>,
     site: &PatchSite,
+    jit: &mut JitEngine,
     at: u64,
-) -> Result<ProgramArena, Refuse> {
+) -> Result<(), Refuse> {
     let len = PROGRAM_ARENA_LEN as u64;
     let rax = inject_syscall(
         tracee,
@@ -605,19 +248,10 @@ fn place_program_arena(
             errno: 0,
         });
     }
-    let mut e = BlockEmitter::new(at, code_end, at);
-    let trap_pc = e.emit_common_exit_trap()?;
-    tracee
-        .write_code(at, &e.buf)
-        .map_err(seam_err("program arena install common exit"))?;
-    let reset_cursor = e.buf.len();
-    Ok(ProgramArena {
-        code_base: at,
-        data_addr: code_end,
-        common_exit_pc: at,
-        common_exit_trap_pc: trap_pc,
-        reset_cursor,
-        cursor: reset_cursor,
+    jit.add_arena(at, |addr, bytes| {
+        tracee
+            .write_code(addr, bytes)
+            .map_err(seam_err("program arena install common exit"))
     })
 }
 
@@ -626,16 +260,7 @@ fn place_program_arena(
 pub struct DynamicElfExecutable {
     guard: Custody<PtraceTracee>,
     initial_state: GuestState,
-    arenas: Vec<ProgramArena>,
-    /// Admitted `r-xp` guest code regions keyed by region base address.
-    regions: BTreeMap<u64, RegionFacts>,
-    generation: Generation,
-    /// Translated blocks: `src_pc -> (arena_idx, gen_entry)`.
-    block_loc: BTreeMap<u64, (usize, u64)>,
-    /// Terminators that exit to the dispatcher (`Indirect`, `Syscall`, `Nondet`),
-    /// keyed by terminator `src_pc`.
-    block_terms: BTreeMap<u64, DecodedInsn>,
-    envelope: DecodeEnvelope,
+    jit: JitEngine,
     stdout_pipe: Option<std::process::ChildStdout>,
     stderr_pipe: Option<std::process::ChildStderr>,
 }
@@ -707,7 +332,7 @@ impl DynamicElfExecutable {
         }
         let clusters = cluster_ranges(exec_ranges);
         let site = PatchSite::capture(&guard.tracee)?;
-        let mut arenas = Vec::with_capacity(clusters.len());
+        let mut jit = JitEngine::new(envelope);
         for (c_lo, c_hi) in clusters {
             let live_maps =
                 HostProc
@@ -717,17 +342,12 @@ impl DynamicElfExecutable {
                         errno,
                     })?;
             let at = choose_arena_addr(&live_maps, c_lo, c_hi, PROGRAM_ARENA_LEN as u64)?;
-            arenas.push(place_program_arena(&guard.tracee, &site, at)?);
+            place_program_arena(&guard.tracee, &site, &mut jit, at)?;
         }
         let mut exe = DynamicElfExecutable {
             guard,
             initial_state: regs_to_state(&site.regs),
-            arenas,
-            regions: BTreeMap::new(),
-            generation: Generation(1),
-            block_loc: BTreeMap::new(),
-            block_terms: BTreeMap::new(),
-            envelope,
+            jit,
             stdout_pipe,
             stderr_pipe,
         };
@@ -746,7 +366,7 @@ impl DynamicElfExecutable {
     }
 
     pub fn arena_count(&self) -> usize {
-        self.arenas.len()
+        self.jit.arenas().len()
     }
 
     fn set_guest_regs(&self, state: &GuestState) -> Result<(), Refuse> {
@@ -758,32 +378,25 @@ impl DynamicElfExecutable {
     fn write_jit_data(&self, arena_idx: usize, data: &JitData) -> Result<(), Refuse> {
         write_mem(
             &self.guard.tracee,
-            self.arenas[arena_idx].data_addr,
+            self.jit.arenas()[arena_idx].data_addr,
             crate::r#unsafe::jit_data_as_bytes(data),
         )
     }
 
     fn read_jit_data(&self, arena_idx: usize) -> Result<JitData, Refuse> {
         let mut buf = vec![0u8; core::mem::size_of::<JitData>()];
-        read_mem(&self.guard.tracee, self.arenas[arena_idx].data_addr, &mut buf)?;
+        read_mem(&self.guard.tracee, self.jit.arenas()[arena_idx].data_addr, &mut buf)?;
         Ok(crate::r#unsafe::jit_data_from_bytes(&buf))
     }
 
-    fn find_region_base(&self, pc: u64) -> Option<u64> {
-        self.regions
-            .range(..=pc)
-            .next_back()
-            .and_then(|(&base, r)| r.contains(pc).then_some(base))
-    }
-
-    /// Ensure the executable mapping containing `pc` is admitted in
-    /// `self.regions`, reading `/proc/<pid>/maps` on first entry and refusing
+    /// Ensure the executable mapping containing `pc` is admitted, and return its
+    /// region's base, reading `/proc/<pid>/maps` on first entry and refusing
     /// writable, shared, unmapped, or JIT-arena addresses by name.
     fn ensure_region(&mut self, pc: u64) -> Result<u64, Refuse> {
-        if let Some(base) = self.find_region_base(pc) {
+        if let Some(base) = self.jit.find_region_base(pc) {
             return Ok(base);
         }
-        if self.arenas.iter().any(|a| a.contains_addr(pc)) {
+        if self.jit.arenas().iter().any(|a| a.contains_addr(pc)) {
             return Err(Refuse::SelfModifyingOrWritableCode { src: pc });
         }
         let pid = self.guard.tracee.pid();
@@ -804,7 +417,7 @@ impl DynamicElfExecutable {
         let Some((m_start, m_end, m_read, m_write, m_exec, m_private)) = found else {
             return Err(Refuse::UnmappedCode {
                 src_pc: pc,
-                generation: self.generation.0,
+                generation: self.jit.generation().0,
             });
         };
         if !m_read || m_write || !m_exec || !m_private {
@@ -818,236 +431,29 @@ impl DynamicElfExecutable {
         let region = RegionFacts {
             base: m_start,
             bytes,
-            generation: self.generation,
+            generation: self.jit.generation(),
             immutable_private: true,
         };
-        self.regions.insert(m_start, region);
+        self.jit.admit_region(region);
         Ok(m_start)
     }
 
-    /// Ensure the single basic block at `src_pc` is translated and installed,
-    /// returning `(arena_idx, gen_entry)`.
-    fn ensure_block(&mut self, src_pc: u64) -> Result<(usize, u64), Refuse> {
-        if let Some(&loc) = self.block_loc.get(&src_pc) {
+    /// Ensure the single basic block at `src_pc` is translated and installed.
+    fn ensure_block(&mut self, src_pc: u64) -> Result<BlockLoc, Refuse> {
+        if let Some(loc) = self.jit.block(src_pc) {
             return Ok(loc);
         }
         let region_base = self.ensure_region(src_pc)?;
-        let (region_start, region_end) = {
-            let r = &self.regions[&region_base];
-            (r.base, r.end())
-        };
-        let arena_idx = self
-            .arenas
-            .iter()
-            .position(|a| a.in_rel32_reach_of(region_start, region_end))
-            .ok_or(Refuse::MappingPolicy {
-                operation: "dynamic elf: no placed arena within rel32 reach of region",
-                errno: 0,
-            })?;
-        let block = decode_single_block(&self.regions[&region_base], src_pc, self.envelope)?;
-        let gen_base = self.arenas[arena_idx]
-            .code_base
-            .wrapping_add(self.arenas[arena_idx].cursor as u64);
-        let data_addr = self.arenas[arena_idx].data_addr;
-        let common_exit_pc = self.arenas[arena_idx].common_exit_pc;
-
-        let mut e = BlockEmitter::new(gen_base, data_addr, common_exit_pc);
-        let poll_jmp_off = e.emit_poll_stub()?;
-        let insn_total = block.instruction_total();
-        if insn_total > 0 {
-            e.emit_credit_stub(OFF_INSTRUCTION_COUNT, insn_total)?;
-        }
-        let region = &self.regions[&region_base];
-        for insn in &block.insns {
-            let start = e.pc();
-            if insn.instruction.is_ip_rel_memory_operand() {
-                let mut enc = Encoder::new(64);
-                enc.encode(&insn.instruction, start)
-                    .map_err(|_| Refuse::Unrelocatable {
-                        src_pc: insn.pc,
-                        reason: "rip-relative re-encode failed",
-                    })?;
-                let bytes = enc.take_buffer();
-                if bytes.len() != insn.len {
-                    return Err(Refuse::Unrelocatable {
-                        src_pc: insn.pc,
-                        reason: "rip-relative re-encode changed length",
-                    });
-                }
-                e.buf.extend_from_slice(&bytes);
-            } else {
-                let src = region
-                    .slice_from(insn.pc)
-                    .ok_or(Refuse::Decode { src_pc: insn.pc })?;
-                e.buf.extend_from_slice(&src[..insn.len]);
-            }
-        }
-
-        // Helper: resolve a same-arena cached target or record a lazy edge stub.
-        let mut lazy_edges: Vec<(usize, u64)> = Vec::new();
-        let link_or_lazy = |e: &mut BlockEmitter,
-                            lazy: &mut Vec<(usize, u64)>,
-                            block_loc: &BTreeMap<u64, (usize, u64)>,
-                            target: u64|
-         -> Result<(), Refuse> {
-            if let Some(&(t_arena, t_gen)) = block_loc.get(&target)
-                && t_arena == arena_idx
-            {
-                e.jmp_abs(t_gen)
-            } else {
-                let disp_off = e.jmp_placeholder();
-                lazy.push((disp_off, target));
-                Ok(())
-            }
-        };
-
-        let term_pc = block.term_pc().unwrap_or(block.start);
-        match block.terminator {
-            Terminator::Cond {
-                target,
-                fallthrough,
-                loop_like,
-            } => {
-                let (tk_disp_off, ft_disp_off) = if loop_like {
-                    let term = block
-                        .term
-                        .as_ref()
-                        .ok_or(Refuse::Decode { src_pc: term_pc })?;
-                    let start = e.pc();
-                    let mut ins = term.instruction;
-                    ins.set_near_branch64(start.wrapping_add(2 + 5));
-                    let mut enc = Encoder::new(64);
-                    let n = enc.encode(&ins, start).map_err(|_| Refuse::Unrelocatable {
-                        src_pc: term_pc,
-                        reason: "loop-like re-encode failed",
-                    })?;
-                    if n != 2 {
-                        return Err(Refuse::Unrelocatable {
-                            src_pc: term_pc,
-                            reason: "loop-like re-encode not rel8",
-                        });
-                    }
-                    e.buf.extend_from_slice(&enc.take_buffer());
-                    let ft_off = e.jmp_placeholder();
-                    let tk_off = e.jmp_placeholder();
-                    (tk_off, ft_off)
-                } else {
-                    let term = block
-                        .term
-                        .as_ref()
-                        .ok_or(Refuse::Decode { src_pc: term_pc })?;
-                    let cc = cc_value(term.instruction.condition_code()).ok_or(
-                        Refuse::Unrelocatable {
-                            src_pc: term_pc,
-                            reason: "unknown condition code",
-                        },
-                    )?;
-                    e.buf.extend_from_slice(&[0x0f, 0x80 + cc]);
-                    let tk_off = e.buf.len();
-                    e.buf.extend_from_slice(&[0; 4]);
-                    let ft_off = e.jmp_placeholder();
-                    (tk_off, ft_off)
-                };
-                // Taken branch count stub
-                let tk_stub_pc = e.pc();
-                e.patch_rel32(tk_disp_off, tk_stub_pc)?;
-                e.emit_credit_stub(OFF_BRANCH_COUNT, 1)?;
-                link_or_lazy(&mut e, &mut lazy_edges, &self.block_loc, target)?;
-                // Fallthrough branch count stub (Mutant M2 target site)
-                let ft_stub_pc = e.pc();
-                e.patch_rel32(ft_disp_off, ft_stub_pc)?;
-                e.emit_credit_stub(OFF_BRANCH_COUNT, 1)?;
-                link_or_lazy(&mut e, &mut lazy_edges, &self.block_loc, fallthrough)?;
-            }
-            Terminator::Jump { target } => {
-                link_or_lazy(&mut e, &mut lazy_edges, &self.block_loc, target)?;
-            }
-            Terminator::Call { target, return_pc } => {
-                e.mov_mem_rax(OFF_SPILL_RAX)?;
-                e.buf.extend_from_slice(&[0x48, 0xb8]);
-                e.buf.extend_from_slice(&return_pc.to_le_bytes());
-                e.buf.extend_from_slice(&[0x48, 0x8d, 0x64, 0x24, 0xf8]); // lea rsp, [rsp-8]
-                e.buf.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]); // mov [rsp], rax
-                e.mov_rax_mem(OFF_SPILL_RAX)?;
-                link_or_lazy(&mut e, &mut lazy_edges, &self.block_loc, target)?;
-            }
-            Terminator::Fallthrough { next } => {
-                link_or_lazy(&mut e, &mut lazy_edges, &self.block_loc, next)?;
-            }
-            Terminator::Return { pop_extra } => {
-                e.emit_exit_stub(exit_kind::RETURN, term_pc, u64::from(pop_extra))?;
-            }
-            Terminator::Indirect => {
-                if let Some(t) = &block.term {
-                    self.block_terms.insert(t.pc, t.clone());
-                }
-                e.emit_exit_stub(exit_kind::INDIRECT, term_pc, 0)?;
-            }
-            Terminator::SyscallExit { next } => {
-                if let Some(t) = &block.term {
-                    self.block_terms.insert(t.pc, t.clone());
-                }
-                e.emit_exit_stub(exit_kind::SYSCALL, term_pc, next)?;
-            }
-            Terminator::NondetExit { next } => {
-                if let Some(t) = &block.term {
-                    self.block_terms.insert(t.pc, t.clone());
-                }
-                e.emit_exit_stub(exit_kind::NONDET, term_pc, next)?;
-            }
-        }
-
-        // Local poll-exit stub
-        let poll_exit_pc = e.pc();
-        e.patch_rel32(poll_jmp_off, poll_exit_pc)?;
-        e.emit_exit_stub(exit_kind::POLL, block.start, block.start)?;
-
-        // Local lazy-edge exit stubs
-        for (disp_off, target_pc) in lazy_edges {
-            let stub_pc = e.pc();
-            e.patch_rel32(disp_off, stub_pc)?;
-            let disp_addr = gen_base.wrapping_add(disp_off as u64);
-            e.emit_exit_stub(exit_kind::UNTRANSLATED_EDGE, target_pc, disp_addr)?;
-        }
-
-        let new_cursor = self.arenas[arena_idx]
-            .cursor
-            .checked_add(e.buf.len())
-            .filter(|&c| c <= PROGRAM_CODE_CAP)
-            .ok_or(Refuse::BudgetExceeded {
-                what: "program code cache",
-            })?;
-        self.guard
-            .tracee
-            .write_code(gen_base, &e.buf)
-            .map_err(|Errno(errno)| Refuse::CodeInstall {
-                src_pc,
-                reason: "program block write_code",
-                errno,
-            })?;
-        self.arenas[arena_idx].cursor = new_cursor;
-        self.block_loc.insert(src_pc, (arena_idx, gen_base));
-        Ok((arena_idx, gen_base))
-    }
-
-    fn invalidate_overlapping_regions(&mut self, start: u64, end: u64) {
-        if start >= end {
-            return;
-        }
-        let had_overlap = self
-            .regions
-            .values()
-            .any(|r| r.base < end && start < r.end());
-        if !had_overlap {
-            return;
-        }
-        self.regions.retain(|_, r| !(r.base < end && start < r.end()));
-        self.generation = self.generation.next();
-        self.block_loc.clear();
-        self.block_terms.clear();
-        for arena in &mut self.arenas {
-            arena.cursor = arena.reset_cursor;
-        }
+        self.jit.translate_block(region_base, src_pc, |addr, bytes| {
+            self.guard
+                .tracee
+                .write_code(addr, bytes)
+                .map_err(|Errno(errno)| Refuse::CodeInstall {
+                    src_pc,
+                    reason: "program block write_code",
+                    errno,
+                })
+        })
     }
 
     fn step_normal_syscall(
@@ -1156,15 +562,18 @@ impl DynamicElfExecutable {
         let mut tot_instructions: u64 = 0;
         let mut poll_remaining = POLL_BUDGET;
         let mut counts = ExitCounts {
-            initial_blocks_translated: self.block_loc.len(),
+            initial_blocks_translated: self.jit.block_count(),
             ..Default::default()
         };
         self.guard.tracee.reset_resume_counts();
 
         loop {
-            let (arena_idx, gen_entry) = self.ensure_block(state.rip)?;
-            let code_lo = self.arenas[arena_idx].code_base;
-            let code_hi = code_lo.wrapping_add(self.arenas[arena_idx].cursor as u64);
+            let BlockLoc {
+                arena: arena_idx,
+                pc: gen_entry,
+            } = self.ensure_block(state.rip)?;
+            let code_lo = self.jit.arenas()[arena_idx].code_base;
+            let code_hi = code_lo.wrapping_add(self.jit.arenas()[arena_idx].cursor as u64);
             if gen_entry < code_lo || gen_entry >= code_hi {
                 return Err(Refuse::RemoteSubstrate {
                     operation: "program entry outside translated code cache",
@@ -1201,7 +610,7 @@ impl DynamicElfExecutable {
             let regs = get_regs(&self.guard.tracee)?;
             let si = get_siginfo(&self.guard.tracee)?;
             const SI_KERNEL: i32 = 0x80;
-            let expected_trap_rip = self.arenas[arena_idx]
+            let expected_trap_rip = self.jit.arenas()[arena_idx]
                 .common_exit_trap_pc
                 .wrapping_add(1);
             if sig != libc::SIGTRAP
@@ -1229,31 +638,19 @@ impl DynamicElfExecutable {
                     counts.untranslated_edges += 1;
                     let target_pc = data.exit_src;
                     let disp_addr = data.exit_next;
-                    let (target_arena, target_gen) = self.ensure_block(target_pc)?;
-                    // Same-arena direct edges patch their 4-byte rel32 in place
-                    // (a 2 MiB arena guarantees every intra-arena offset fits in
-                    // i32, so failure here is a hard code-install error).
-                    // Cross-arena direct edges intentionally stay unpatched and
-                    // dispatch through `UNTRANSLATED_EDGE` on traversal.
-                    if target_arena == arena_idx && disp_addr != 0 {
-                        let next_rip = disp_addr.wrapping_add(4);
-                        let d = i32::try_from(target_gen.wrapping_sub(next_rip) as i64).map_err(
-                            |_| Refuse::CodeInstall {
-                                src_pc: target_pc,
-                                reason: "same-arena direct-edge rel32 out of i32 range",
-                                errno: 0,
-                            },
-                        )?;
-                        self.guard
-                            .tracee
-                            .write_code(disp_addr, &d.to_le_bytes())
-                            .map_err(|Errno(errno)| Refuse::CodeInstall {
-                                src_pc: target_pc,
-                                reason: "program direct-edge rel32 patch",
-                                errno,
+                    self.ensure_block(target_pc)?;
+                    let patched =
+                        self.jit
+                            .link_edge(arena_idx, disp_addr, target_pc, |addr, d| {
+                                self.guard.tracee.write_code(addr, d).map_err(|Errno(errno)| {
+                                    Refuse::CodeInstall {
+                                        src_pc: target_pc,
+                                        reason: "program direct-edge rel32 patch",
+                                        errno,
+                                    }
+                                })
                             })?;
-                        counts.edges_patched += 1;
-                    }
+                    counts.edges_patched += u64::from(patched);
                     state.rip = target_pc;
                 }
                 exit_kind::RETURN => {
@@ -1269,8 +666,8 @@ impl DynamicElfExecutable {
                     let src = data.exit_src;
                     state.rip = src;
                     let insn = self
-                        .block_terms
-                        .get(&src)
+                        .jit
+                        .terminator(src)
                         .cloned()
                         .ok_or(Refuse::IndirectUnresolved { src_pc: src })?;
                     let mut failed = None;
@@ -1319,7 +716,7 @@ impl DynamicElfExecutable {
                         .into());
                     }
                     // Admit and translate target BEFORE pushing call return address.
-                    let is_new_target = !self.block_loc.contains_key(&r.target);
+                    let is_new_target = self.jit.block(r.target).is_none();
                     self.ensure_block(r.target)?;
                     if is_new_target {
                         counts.discovered_indirect_targets.push(r.target);
@@ -1341,8 +738,8 @@ impl DynamicElfExecutable {
                     let src = data.exit_src;
                     let next = data.exit_next;
                     let kind = self
-                        .block_terms
-                        .get(&src)
+                        .jit
+                        .terminator(src)
                         .and_then(|t| match t.class {
                             InsnClass::Nondet(k) => Some(k),
                             _ => None,
@@ -1394,8 +791,8 @@ impl DynamicElfExecutable {
                     let next = data.exit_next;
                     state.rip = src;
                     let mnemonic = self
-                        .block_terms
-                        .get(&src)
+                        .jit
+                        .terminator(src)
                         .map(|t| t.instruction.mnemonic());
                     match mnemonic {
                         Some(Mnemonic::Syscall) => {}
@@ -1477,7 +874,7 @@ impl DynamicElfExecutable {
                     };
                     if is_map_mut && state.rdi != 0 && guard_len > 0 {
                         let end = state.rdi.saturating_add(guard_len);
-                        if self.arenas.iter().any(|a| a.overlaps(state.rdi, end)) {
+                        if self.jit.arenas().iter().any(|a| a.overlaps(state.rdi, end)) {
                             return Err(Refuse::MappingPolicy {
                                 operation: "guest mapping syscall overlaps JIT arena",
                                 errno: 0,
@@ -1490,9 +887,9 @@ impl DynamicElfExecutable {
                         tot_instructions += 1;
                         counts.syscalls += 1;
                         *counts.syscall_nrs.entry(nr).or_insert(0) += 1;
-                        counts.blocks_translated = self.block_loc.len();
-                        counts.regions_admitted = self.regions.len();
-                        counts.arenas_placed = self.arenas.len();
+                        counts.blocks_translated = self.jit.block_count();
+                        counts.regions_admitted = self.jit.region_count();
+                        counts.arenas_placed = self.jit.arenas().len();
                         counts.single_steps = self.guard.tracee.single_step_calls();
                         counts.cont_requests = self.guard.tracee.cont_calls();
                         counts.cont_syscall_requests = self.guard.tracee.cont_syscall_calls();
@@ -1526,13 +923,13 @@ impl DynamicElfExecutable {
                             } else {
                                 req_addr
                             };
-                            self.invalidate_overlapping_regions(
+                            self.jit.invalidate_overlapping_regions(
                                 eff_addr,
                                 eff_addr.saturating_add(req_len),
                             );
                         }
                         if nr == libc::SYS_mremap as u32 && req_new_len > 0 {
-                            self.invalidate_overlapping_regions(
+                            self.jit.invalidate_overlapping_regions(
                                 state.rax,
                                 state.rax.saturating_add(req_new_len),
                             );
@@ -1577,12 +974,9 @@ impl DynamicElfExecutable {
             buf
         });
         let entry_rip = self.initial_state.rip;
-        let arena_code_base = self.arenas.first().map_or(0, |a| a.code_base);
-        let region_base = self.find_region_base(entry_rip).unwrap_or(0);
-        let region_len = self
-            .regions
-            .get(&region_base)
-            .map_or(0, |r| r.bytes.len());
+        let arena_code_base = self.jit.arenas().first().map_or(0, |a| a.code_base);
+        let region_base = self.jit.find_region_base(entry_rip).unwrap_or(0);
+        let region_len = self.jit.region_len(region_base);
         let run_res = self.run_loop(policy);
         // Tear down child on error/refusal BEFORE joining pipe readers.
         drop(self.guard);
@@ -1634,12 +1028,9 @@ impl DynamicElfExecutable {
             buf
         });
         let entry_rip = self.initial_state.rip;
-        let arena_code_base = self.arenas.first().map_or(0, |a| a.code_base);
-        let region_base = self.find_region_base(entry_rip).unwrap_or(0);
-        let region_len = self
-            .regions
-            .get(&region_base)
-            .map_or(0, |r| r.bytes.len());
+        let arena_code_base = self.jit.arenas().first().map_or(0, |a| a.code_base);
+        let region_base = self.jit.find_region_base(entry_rip).unwrap_or(0);
+        let region_len = self.jit.region_len(region_base);
         let exit_res = (|| -> Result<i32, RunError> {
             self.set_guest_regs(&self.initial_state)?;
             loop {
