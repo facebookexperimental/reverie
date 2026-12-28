@@ -36,6 +36,13 @@ static int mapped_as_one(uintptr_t start, uintptr_t end) {
     return found;
 }
 
+/* Calls the code at `at`. The copy makes the function pointer without a cast. */
+static int call(const unsigned char *at) {
+    int (*code)(void);
+    memcpy(&code, &at, sizeof(code));
+    return code();
+}
+
 /*
  * Makes three adjacent pages executable one at a time: middle, low, high. The
  * middle page runs first, so its mapping is known before the kernel merges the
@@ -55,13 +62,13 @@ int main(void) {
     if (mprotect(p + PAGE, PAGE, PROT_READ | PROT_EXEC) != 0) {
         return 91;
     }
-    int mid = ((int (*)(void))(uintptr_t)(p + PAGE + ENTRY))();
+    int mid = call(p + PAGE + ENTRY);
     if (mprotect(p, PAGE, PROT_READ | PROT_EXEC) != 0 ||
         mprotect(p + 2 * PAGE, PAGE, PROT_READ | PROT_EXEC) != 0) {
         return 92;
     }
     int merged = mapped_as_one((uintptr_t)p, (uintptr_t)(p + 3 * PAGE));
-    int high = ((int (*)(void))(uintptr_t)(p + 2 * PAGE + ENTRY))();
+    int high = call(p + 2 * PAGE + ENTRY);
     printf("merged=%d mid=%d high=%d\n", merged, mid, high);
     return mid + high;
 }
