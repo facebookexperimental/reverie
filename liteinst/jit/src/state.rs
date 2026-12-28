@@ -22,6 +22,10 @@ pub mod exit_kind {
     /// stub: the stop is at the successor of the branch that
     /// retired last (budgeted translations only).
     pub const BUDGET: u64 = 6;
+    /// A demand-translated direct edge whose target block is not yet
+    /// linked in the code cache (`exit_src` = target source PC,
+    /// `exit_next` = address of the 4-byte `rel32` displacement to patch).
+    pub const UNTRANSLATED_EDGE: u64 = 7;
 }
 
 /// Full general-purpose guest state transferred at cache entry/exit.

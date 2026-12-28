@@ -204,6 +204,11 @@ const OWNED_SYSCALL: usize = 2;
 /// original-step path, pinned at exactly one site in remote.rs.
 const PLANT: &[&str] = &[concat!("planted::", "plant(")];
 
+/// Tracee resume call sites outside `tracee.rs`, pinned by exact count so no
+/// unreviewed native or syscall resume can enter the engine silently.
+const CONT: &[&str] = &[concat!(".co", "nt(")];
+const CONT_SYSCALL: &[&str] = &[concat!("cont_", "syscall(")];
+
 /// A raw `/proc/<pid>/mem` open (W1 K1'): code writes go
 /// through the tracee's `write_code`, the only place that opens it.
 const PROCMEM: &[&str] = &[concat!("/", "mem\"")];
@@ -525,6 +530,27 @@ const RULES: &[Rule] = &[
         pinned: &[("remote.rs", 1)],
     },
     Rule {
+        check: "cont-pin",
+        tokens: CONT,
+        allowed: &["tracee.rs"],
+        pinned: &[
+            ("remote/checked.rs", 2),
+            ("inject.rs", 1),
+            ("remote.rs", 11),
+            ("program.rs", 2),
+        ],
+    },
+    Rule {
+        check: "cont-syscall-pin",
+        tokens: CONT_SYSCALL,
+        allowed: &["tracee.rs"],
+        pinned: &[
+            ("remote/checked.rs", 3),
+            ("remote.rs", 7),
+            ("program.rs", 3),
+        ],
+    },
+    Rule {
         check: "procmem",
         tokens: PROCMEM,
         allowed: &["tracee.rs"],
@@ -634,6 +660,7 @@ const MODULES: &[(&str, &str)] = &[
     ("pcmap.rs", include_str!("pcmap.rs")),
     ("placement.rs", include_str!("placement.rs")),
     ("procfs.rs", include_str!("procfs.rs")),
+    ("program.rs", include_str!("program.rs")),
     ("recovery.rs", include_str!("recovery.rs")),
     ("refuse.rs", include_str!("refuse.rs")),
     ("remote.rs", include_str!("remote.rs")),
@@ -644,6 +671,7 @@ const MODULES: &[(&str, &str)] = &[
     ("tracee.rs", include_str!("tracee.rs")),
     ("translate.rs", include_str!("translate.rs")),
     ("types.rs", include_str!("types.rs")),
+    ("unsafe.rs", include_str!("unsafe.rs")),
 ];
 
 /// One broken rule.
@@ -1271,6 +1299,8 @@ mod tests {
             let mut s = String::new();
             for (token, n) in [
                 (PLANT[0], plants),
+                (CONT[0], 11),
+                (CONT_SYSCALL[0], 7),
                 (EXITKILL[0], exitkills),
                 (OWNED_OPTIONS[0], uses),
                 (RELEASE_REAPED[0], 1),
@@ -1308,6 +1338,30 @@ mod tests {
         };
         let in_remote = |text: &str| check(&[("lib.rs", "pub mod remote;\n"), ("remote.rs", text)]);
         let in_owned = |text: &str| check(&[("lib.rs", "pub mod owned;\n"), ("owned.rs", text)]);
+        assert_eq!(
+            in_remote(&format!("{}\n{}", remote_with(1, 1, 1, drop_link), CONT[0])),
+            vec![Violation::Pinned {
+                check: "cont-pin",
+                file: "remote.rs",
+                count: 12,
+                pinned: 11,
+            }],
+            "ASSERT[#2:planted] an unreviewed cont resume in remote.rs must break cont-pin"
+        );
+        assert_eq!(
+            in_remote(&format!(
+                "{}\n{}",
+                remote_with(1, 1, 1, drop_link),
+                CONT_SYSCALL[0]
+            )),
+            vec![Violation::Pinned {
+                check: "cont-syscall-pin",
+                file: "remote.rs",
+                count: 8,
+                pinned: 7,
+            }],
+            "ASSERT[#2:planted] an unreviewed cont_syscall resume in remote.rs must break cont-syscall-pin"
+        );
         assert_eq!(
             in_remote(&remote_with(1, 1, 1, drop_link)),
             Vec::<Violation>::new(),
@@ -1396,7 +1450,12 @@ mod tests {
         // more request breaks it.
         let with_checked = |steps: usize| {
             let remote = format!("mod checked;\n{}", remote_with(1, 1, 1, drop_link));
-            let checked = format!("{}\n", STEP[0]).repeat(steps);
+            let checked = format!(
+                "{}{}{}",
+                format!("{}\n", STEP[0]).repeat(steps),
+                format!("{}\n", CONT[0]).repeat(2),
+                format!("{}\n", CONT_SYSCALL[0]).repeat(3),
+            );
             check(&[
                 ("lib.rs", "pub mod remote;\n"),
                 ("remote.rs", remote.as_str()),

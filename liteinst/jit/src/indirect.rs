@@ -126,12 +126,42 @@ pub fn resolve(
     s: &GuestState,
     read_u64: &mut dyn FnMut(u64) -> Option<u64>,
 ) -> Result<Resolved, ResolveError> {
+    resolve_inner(insn, pc, len, s, read_u64, false)
+}
+
+/// As [`resolve`], also accepting the 64-bit flat `DS` (`0x3e`) prefix used by
+/// CET `notrack jmp`/`notrack call` in system dynamic loaders and shared
+/// libraries. Non-flat segment prefixes (`FS`/`GS`) and all other overrides
+/// still return `ResolveError::Unsupported`.
+pub fn resolve_program(
+    insn: &Instruction,
+    pc: u64,
+    len: usize,
+    s: &GuestState,
+    read_u64: &mut dyn FnMut(u64) -> Option<u64>,
+) -> Result<Resolved, ResolveError> {
+    resolve_inner(insn, pc, len, s, read_u64, true)
+}
+
+fn resolve_inner(
+    insn: &Instruction,
+    pc: u64,
+    len: usize,
+    s: &GuestState,
+    read_u64: &mut dyn FnMut(u64) -> Option<u64>,
+    allow_notrack_ds: bool,
+) -> Result<Resolved, ResolveError> {
     let kind = match insn.code() {
         Code::Jmp_rm64 => IndirectKind::Jump,
         Code::Call_rm64 => IndirectKind::Call,
         _ => return Err(ResolveError::Unsupported),
     };
-    if insn.op_count() != 1 || insn.segment_prefix() != Register::None {
+    let seg_ok = match insn.segment_prefix() {
+        Register::None => true,
+        Register::DS if allow_notrack_ds => true,
+        _ => false,
+    };
+    if insn.op_count() != 1 || !seg_ok {
         return Err(ResolveError::Unsupported);
     }
     let next_ip = pc.wrapping_add(len as u64);
@@ -199,4 +229,41 @@ pub fn new_roots(
 /// ABI-aligned stack never meets this refusal.
 pub fn push_crosses_page(rsp: u64) -> bool {
     (rsp.wrapping_sub(8) & 0xfff) > 0xff8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::decode_one;
+
+    #[test]
+    fn resolve_program_admits_notrack_ds_and_refuses_fs() {
+        let s = GuestState {
+            rax: 0x7f00_1234,
+            ..Default::default()
+        };
+        let mut no_mem = |_: u64| None;
+
+        // `3e ff e0`: CET `notrack jmp *%rax` (flat DS prefix)
+        let notrack = decode_one(&[0x3e, 0xff, 0xe0], 0x1000).unwrap();
+        assert_eq!(
+            resolve(&notrack.instruction, notrack.pc, notrack.len, &s, &mut no_mem),
+            Err(ResolveError::Unsupported)
+        );
+        assert_eq!(
+            resolve_program(&notrack.instruction, notrack.pc, notrack.len, &s, &mut no_mem),
+            Ok(Resolved {
+                kind: IndirectKind::Jump,
+                target: 0x7f00_1234,
+                next_ip: 0x1003,
+            })
+        );
+
+        // `64 ff e0`: FS segment prefix must stay refused in both resolvers.
+        let fs_jmp = decode_one(&[0x64, 0xff, 0xe0], 0x1000).unwrap();
+        assert_eq!(
+            resolve_program(&fs_jmp.instruction, fs_jmp.pc, fs_jmp.len, &s, &mut no_mem),
+            Err(ResolveError::Unsupported)
+        );
+    }
 }

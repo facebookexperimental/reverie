@@ -50,6 +50,7 @@ mod owned;
 pub mod pcmap;
 mod placement;
 pub mod procfs;
+pub mod program;
 pub mod recovery;
 pub mod refuse;
 pub mod remote;
@@ -58,6 +59,7 @@ mod source_guard;
 pub mod state;
 pub mod tracee;
 pub mod translate;
+mod r#unsafe;
 pub mod types;
 
 pub use cache::{CacheIndex, CacheRecord};

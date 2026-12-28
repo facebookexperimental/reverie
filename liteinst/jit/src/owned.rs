@@ -23,6 +23,7 @@
 //! suite's existing Linux 5.4 floor.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 
 use crate::remote::checked::SeamState;
 use crate::tracee::{Errno, PtraceTracee, Tracee};
@@ -109,10 +110,58 @@ impl OwnedChild {
         })
     }
 
+    /// Spawn an executable ELF binary under `PTRACE_TRACEME` so the kernel
+    /// stops it at its entry point before any guest instruction runs, with
+    /// piped stdout/stderr and a pidfd opened immediately.
+    pub(crate) fn spawn_traced_elf(
+        prog: &std::path::Path,
+        args: &[&str],
+    ) -> Result<OwnedChild, Errno> {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // SAFETY: the closure executes only async-signal-safe `ptrace(PTRACE_TRACEME)`.
+        unsafe {
+            cmd.pre_exec(|| {
+                let r = libc::ptrace(
+                    libc::PTRACE_TRACEME,
+                    0,
+                    core::ptr::null_mut::<u8>(),
+                    core::ptr::null_mut::<u8>(),
+                );
+                if r != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| Errno(e.raw_os_error().unwrap_or(0)))?;
+        OwnedChild::new(child)
+    }
+
+    /// The child's pid.
+    pub(crate) fn pid(&self) -> i32 {
+        self.ptrace.pid()
+    }
+
     /// The child's stdout, if it was piped (the spawn handshake reads
     /// its setup report there).
     pub(crate) fn stdout(&mut self) -> Option<&mut std::process::ChildStdout> {
         self.child.stdout.as_mut()
+    }
+
+    /// Take the child's piped stdout and stderr handles for concurrent draining.
+    pub(crate) fn take_output_pipes(
+        &mut self,
+    ) -> (
+        Option<std::process::ChildStdout>,
+        Option<std::process::ChildStderr>,
+    ) {
+        (self.child.stdout.take(), self.child.stderr.take())
     }
 
     /// Give up a child that already ended and that a wait the engine

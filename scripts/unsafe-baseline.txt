@@ -18,11 +18,11 @@
 # an `external-root` line; a new one needs a justify-external-root line, since
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
-total 7446
+total 7455
 total-allow 16
 total-test-only 0
 total-unreached 389
-total-outside 7424
+total-outside 7423
 total-external-root 0
 experimental/nostd-print/src/unsafe.rs 1
 experimental/reverie-rpc-macros/src/expand.rs 2
@@ -142,6 +142,7 @@ liteinst/crates/liteinst-launch/tests/support/b3_exec/raw.rs 17
 liteinst/crates/liteinst-launch/tests/support/b3_exec_cleanup.rs 24
 liteinst/crates/liteinst-launch/tests/support/b3_signal/bootstrap.rs 12
 liteinst/jit/src/bin/custody_child.rs 12
+liteinst/jit/src/bin/elf_run.rs 3
 liteinst/jit/src/bin/o1_child.rs 1
 liteinst/jit/src/bin/remote_child.rs 6
 liteinst/jit/src/bin/signal_native_child.rs 4
@@ -150,11 +151,11 @@ liteinst/jit/src/handler.rs 1
 liteinst/jit/src/harness.rs 16
 liteinst/jit/src/inject.rs 1
 liteinst/jit/src/o1.rs 16
-liteinst/jit/src/owned.rs 7
-liteinst/jit/src/remote.rs 5
+liteinst/jit/src/owned.rs 8
 liteinst/jit/src/remote/seams.rs 2
 liteinst/jit/src/state.rs 2
 liteinst/jit/src/tracee.rs 8
+liteinst/jit/src/unsafe.rs 10
 liteinst/src/backedge_clock.rs 12
 liteinst/src/backedge_clock/batch.rs 1
 liteinst/src/bundle.rs 15
@@ -599,7 +600,7 @@ outside liteinst 933
 outside liteinst/crates/liteinst-aarch64-patch 75
 outside liteinst/crates/liteinst-inprocess 207
 outside liteinst/crates/liteinst-launch 651
-outside liteinst/jit 134
+outside liteinst/jit 133
 outside reverie 196
 outside reverie-examples 44
 outside reverie-inguest 2062
@@ -616,6 +617,7 @@ outside reverie-ptrace 123
 outside reverie-rpc-transport 226
 outside safeptrace 83
 justify experimental/nostd-print/src/unsafe.rs 1 P2 moves nostd-print's one unsafe operation, the raw write(2) system call to a standard stream, from src/lib.rs into src/unsafe.rs behind the safe sys_write; the crate's outside count falls from 1 to 0
+justify liteinst/jit/src/unsafe.rs 10 moves liteinst-jit plain-data byte views (JitData, libc::siginfo_t) from src/remote.rs and new x86-64 architectural reads (xgetbv(0) gated by xsave detection, rdtsc, rdtscp) for DynamicElfExecutable into src/unsafe.rs behind safe crate-internal wrappers; package outside count falls from 134 to 133
 justify reverie-inguest/src/unsafe.rs 1 madvise_populate_write fixes the syscall number and advice and goes through the callback's real invoker, which rechecks the owner itself; the kernel decides every address a caller can name, and no other syscall is reachable
 justify reverie-memory/src/unsafe.rs 4 auxv_page_size reads AT_PAGESZ with three raw syscalls into a stack buffer it owns because libc can run guest code in-guest, and madvise_populate_write fixes the syscall number and advice so the kernel decides every address a caller can name; no other syscall is reachable, and the package's outside count doesn't rise
 justify reverie-signal/src/unsafe.rs 1 P1 moves reverie-signal's one unsafe operation, the _fxsave64 that saves the legacy FPU image, from src/frame.rs into src/unsafe.rs behind the safe save(); the crate's outside count falls from 1 to 0

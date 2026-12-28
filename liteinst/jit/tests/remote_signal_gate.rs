@@ -4983,6 +4983,7 @@ fn bound_inventory() {
         ("arena_placement.rs", Exempt),
         ("budget_tail.rs", Armed),
         ("custody.rs", Armed),
+        ("elf_hello.rs", Armed),
         ("generation_events.rs", Armed),
         ("indirect_budget_handoff.rs", Armed),
         ("indirect_resolve.rs", Armed),

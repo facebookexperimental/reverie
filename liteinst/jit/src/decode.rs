@@ -529,6 +529,497 @@ fn allowed_ordinary(m: Mnemonic) -> bool {
     )
 }
 
+/// Instruction admission envelope.
+///
+/// - [`DecodeEnvelope::P1a`]: the default GPR/RFLAGS/memory + explicit
+///   `FS`/`GS` address envelope (safe both in-process and remote).
+/// - [`DecodeEnvelope::RemoteSimd`]: for remote out-of-process ptrace drivers
+///   only, where the tracer runs in a separate process and never touches guest
+///   XMM/YMM/ZMM/K registers. Adds an explicit allowlist of ordinary integer
+///   and data-movement SSE/AVX/AVX2/AVX-512/BMI/GPR instructions, CET
+///   `rdsspd`/`rdsspq` hint-NOPs (guarded by `check_cet_inactive()`),
+///   unprivileged `xtest` (`0F 01 D6`, used in glibc `*_rtm` IFUNC epilogues
+///   before `vzeroupper` on TSX-capable Intel CPUs; `xbegin`/`xend`/`xabort`
+///   remain strictly refused so guests can never enter a transaction), and
+///   unprivileged user `fxsave`/`fxrstor`/`xsave`/`xsavec`/`xsaveopt`/`xrstor`
+///   (used by `ld.so` lazy PLT resolvers; copied natively without masking
+///   `EDX:EAX` against host XCR0 components), while keeping direct MXCSR, x87,
+///   privileged `xsaves`/`xrstors`/`xsetbv`, AMX, PKRU (`wrpkru`), FSGSBASE,
+///   `incsspq`, TSX `xbegin`/`xend`/`xabort`, and other system opcode spaces
+///   (`0F 01`, `0F AE`, `D8..DF`) refused by name.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DecodeEnvelope {
+    #[default]
+    P1a,
+    RemoteSimd,
+}
+
+/// Unprivileged user-mode extended-state save/restore forms executed by
+/// dynamic-linker lazy PLT resolvers (`_dl_runtime_resolve_{xsavec,xsave,fxsave}`).
+/// Admitted ONLY in [`DecodeEnvelope::RemoteSimd`] (separate tracer process
+/// where guest XMM/YMM/ZMM/K/x87 state is never touched by the dispatcher);
+/// privileged `xsaves`/`xrstors`/`xsetbv` and `P1a` stay strictly refused.
+fn is_remote_user_xstate(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Fxsave
+            | Mnemonic::Fxsave64
+            | Mnemonic::Fxrstor
+            | Mnemonic::Fxrstor64
+            | Mnemonic::Xsave
+            | Mnemonic::Xsave64
+            | Mnemonic::Xsavec
+            | Mnemonic::Xsavec64
+            | Mnemonic::Xsaveopt
+            | Mnemonic::Xsaveopt64
+            | Mnemonic::Xrstor
+            | Mnemonic::Xrstor64
+    )
+}
+
+/// Positive admission extension for [`DecodeEnvelope::RemoteSimd`]: ordinary
+/// extra GPR/BMI and integer/data-movement SSE/AVX/AVX2/AVX-512/mask
+/// instructions that touch only GPRs, RFLAGS, memory, and XMM/YMM/ZMM/K
+/// registers with no MXCSR, x87, AMX, or hidden system state effects.
+fn allowed_remote_simd(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        // Extra GPR / BMI1 / BMI2 / CET hint-NOP (rdssp is a NOP when shadow stack is inactive)
+        Mnemonic::Rdsspd
+            | Mnemonic::Rdsspq
+            | Mnemonic::Shld
+            | Mnemonic::Shrd
+            | Mnemonic::Cmpxchg8b
+            | Mnemonic::Cmpxchg16b
+            | Mnemonic::Clc
+            | Mnemonic::Stc
+            | Mnemonic::Cmc
+            | Mnemonic::Andn
+            | Mnemonic::Bextr
+            | Mnemonic::Blsi
+            | Mnemonic::Blsmsk
+            | Mnemonic::Blsr
+            | Mnemonic::Bzhi
+            | Mnemonic::Mulx
+            | Mnemonic::Pdep
+            | Mnemonic::Pext
+            | Mnemonic::Rorx
+            | Mnemonic::Sarx
+            | Mnemonic::Shlx
+            | Mnemonic::Shrx
+            // SSE / SSE2 / SSSE3 / SSE4 data-movement, compare, shuffle, bitwise, integer ALU
+            | Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movapd
+            | Mnemonic::Movupd
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Movd
+            | Mnemonic::Movq
+            | Mnemonic::Movss
+            | Mnemonic::Movsd
+            | Mnemonic::Movlps
+            | Mnemonic::Movhps
+            | Mnemonic::Movlpd
+            | Mnemonic::Movhpd
+            | Mnemonic::Movlhps
+            | Mnemonic::Movhlps
+            | Mnemonic::Movmskps
+            | Mnemonic::Movmskpd
+            | Mnemonic::Movddup
+            | Mnemonic::Movshdup
+            | Mnemonic::Movsldup
+            | Mnemonic::Movntdq
+            | Mnemonic::Movntps
+            | Mnemonic::Movntpd
+            | Mnemonic::Movntdqa
+            | Mnemonic::Lddqu
+            | Mnemonic::Pxor
+            | Mnemonic::Por
+            | Mnemonic::Pand
+            | Mnemonic::Pandn
+            | Mnemonic::Xorps
+            | Mnemonic::Xorpd
+            | Mnemonic::Orps
+            | Mnemonic::Orpd
+            | Mnemonic::Andps
+            | Mnemonic::Andpd
+            | Mnemonic::Andnps
+            | Mnemonic::Andnpd
+            | Mnemonic::Pcmpeqb
+            | Mnemonic::Pcmpeqw
+            | Mnemonic::Pcmpeqd
+            | Mnemonic::Pcmpeqq
+            | Mnemonic::Pcmpgtb
+            | Mnemonic::Pcmpgtw
+            | Mnemonic::Pcmpgtd
+            | Mnemonic::Pcmpgtq
+            | Mnemonic::Pmovmskb
+            | Mnemonic::Pmovzxbw
+            | Mnemonic::Pmovzxbd
+            | Mnemonic::Pmovzxbq
+            | Mnemonic::Pmovzxwd
+            | Mnemonic::Pmovzxwq
+            | Mnemonic::Pmovzxdq
+            | Mnemonic::Pmovsxbw
+            | Mnemonic::Pmovsxbd
+            | Mnemonic::Pmovsxbq
+            | Mnemonic::Pmovsxwd
+            | Mnemonic::Pmovsxwq
+            | Mnemonic::Pmovsxdq
+            | Mnemonic::Paddb
+            | Mnemonic::Paddw
+            | Mnemonic::Paddd
+            | Mnemonic::Paddq
+            | Mnemonic::Psubb
+            | Mnemonic::Psubw
+            | Mnemonic::Psubd
+            | Mnemonic::Psubq
+            | Mnemonic::Pminub
+            | Mnemonic::Pmaxub
+            | Mnemonic::Pminsb
+            | Mnemonic::Pmaxsb
+            | Mnemonic::Pminuw
+            | Mnemonic::Pmaxuw
+            | Mnemonic::Pminsw
+            | Mnemonic::Pmaxsw
+            | Mnemonic::Pminud
+            | Mnemonic::Pmaxud
+            | Mnemonic::Pminsd
+            | Mnemonic::Pmaxsd
+            | Mnemonic::Pshufb
+            | Mnemonic::Pshufd
+            | Mnemonic::Pshufhw
+            | Mnemonic::Pshuflw
+            | Mnemonic::Shufps
+            | Mnemonic::Shufpd
+            | Mnemonic::Punpcklbw
+            | Mnemonic::Punpcklwd
+            | Mnemonic::Punpckldq
+            | Mnemonic::Punpcklqdq
+            | Mnemonic::Punpckhbw
+            | Mnemonic::Punpckhwd
+            | Mnemonic::Punpckhdq
+            | Mnemonic::Punpckhqdq
+            | Mnemonic::Unpcklps
+            | Mnemonic::Unpckhps
+            | Mnemonic::Unpcklpd
+            | Mnemonic::Unpckhpd
+            | Mnemonic::Palignr
+            | Mnemonic::Pinsrb
+            | Mnemonic::Pinsrw
+            | Mnemonic::Pinsrd
+            | Mnemonic::Pinsrq
+            | Mnemonic::Pextrb
+            | Mnemonic::Pextrw
+            | Mnemonic::Pextrd
+            | Mnemonic::Pextrq
+            | Mnemonic::Psllw
+            | Mnemonic::Pslld
+            | Mnemonic::Psllq
+            | Mnemonic::Pslldq
+            | Mnemonic::Psrlw
+            | Mnemonic::Psrld
+            | Mnemonic::Psrlq
+            | Mnemonic::Psrldq
+            | Mnemonic::Psraw
+            | Mnemonic::Psrad
+            | Mnemonic::Ptest
+            | Mnemonic::Packuswb
+            | Mnemonic::Packsswb
+            | Mnemonic::Packusdw
+            | Mnemonic::Packssdw
+            | Mnemonic::Pblendvb
+            | Mnemonic::Pblendw
+            | Mnemonic::Blendps
+            | Mnemonic::Blendpd
+            | Mnemonic::Blendvps
+            | Mnemonic::Blendvpd
+            | Mnemonic::Pcmpestri
+            | Mnemonic::Pcmpestrm
+            | Mnemonic::Pcmpistri
+            | Mnemonic::Pcmpistrm
+            // AVX / AVX2 / AVX-512 (EVEX) integer & data movement & masks
+            | Mnemonic::Vzeroupper
+            | Mnemonic::Vzeroall
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovupd
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqa32
+            | Mnemonic::Vmovdqa64
+            | Mnemonic::Vmovdqu
+            | Mnemonic::Vmovdqu8
+            | Mnemonic::Vmovdqu16
+            | Mnemonic::Vmovdqu32
+            | Mnemonic::Vmovdqu64
+            | Mnemonic::Vmovd
+            | Mnemonic::Vmovq
+            | Mnemonic::Vmovss
+            | Mnemonic::Vmovsd
+            | Mnemonic::Vmovlps
+            | Mnemonic::Vmovhps
+            | Mnemonic::Vmovlpd
+            | Mnemonic::Vmovhpd
+            | Mnemonic::Vmovlhps
+            | Mnemonic::Vmovhlps
+            | Mnemonic::Vmovmskps
+            | Mnemonic::Vmovmskpd
+            | Mnemonic::Vmovddup
+            | Mnemonic::Vmovshdup
+            | Mnemonic::Vmovsldup
+            | Mnemonic::Vmovntdq
+            | Mnemonic::Vmovntps
+            | Mnemonic::Vmovntpd
+            | Mnemonic::Vmovntdqa
+            | Mnemonic::Vlddqu
+            | Mnemonic::Vpxor
+            | Mnemonic::Vpxord
+            | Mnemonic::Vpxorq
+            | Mnemonic::Vpor
+            | Mnemonic::Vpord
+            | Mnemonic::Vporq
+            | Mnemonic::Vpand
+            | Mnemonic::Vpandd
+            | Mnemonic::Vpandq
+            | Mnemonic::Vpandn
+            | Mnemonic::Vpandnd
+            | Mnemonic::Vpandnq
+            | Mnemonic::Vxorps
+            | Mnemonic::Vxorpd
+            | Mnemonic::Vorps
+            | Mnemonic::Vorpd
+            | Mnemonic::Vandps
+            | Mnemonic::Vandpd
+            | Mnemonic::Vandnps
+            | Mnemonic::Vandnpd
+            | Mnemonic::Vpcmpeqb
+            | Mnemonic::Vpcmpeqw
+            | Mnemonic::Vpcmpeqd
+            | Mnemonic::Vpcmpeqq
+            | Mnemonic::Vpcmpgtb
+            | Mnemonic::Vpcmpgtw
+            | Mnemonic::Vpcmpgtd
+            | Mnemonic::Vpcmpgtq
+            | Mnemonic::Vpcmpb
+            | Mnemonic::Vpcmpub
+            | Mnemonic::Vpcmpw
+            | Mnemonic::Vpcmpuw
+            | Mnemonic::Vpcmpd
+            | Mnemonic::Vpcmpud
+            | Mnemonic::Vpcmpq
+            | Mnemonic::Vpcmpuq
+            | Mnemonic::Vpmovmskb
+            | Mnemonic::Vpmovb2m
+            | Mnemonic::Vpmovw2m
+            | Mnemonic::Vpmovd2m
+            | Mnemonic::Vpmovq2m
+            | Mnemonic::Vpmovm2b
+            | Mnemonic::Vpmovm2w
+            | Mnemonic::Vpmovm2d
+            | Mnemonic::Vpmovm2q
+            | Mnemonic::Vpmovzxbw
+            | Mnemonic::Vpmovzxbd
+            | Mnemonic::Vpmovzxbq
+            | Mnemonic::Vpmovzxwd
+            | Mnemonic::Vpmovzxwq
+            | Mnemonic::Vpmovzxdq
+            | Mnemonic::Vpmovsxbw
+            | Mnemonic::Vpmovsxbd
+            | Mnemonic::Vpmovsxbq
+            | Mnemonic::Vpmovsxwd
+            | Mnemonic::Vpmovsxwq
+            | Mnemonic::Vpmovsxdq
+            | Mnemonic::Vpaddb
+            | Mnemonic::Vpaddw
+            | Mnemonic::Vpaddd
+            | Mnemonic::Vpaddq
+            | Mnemonic::Vpsubb
+            | Mnemonic::Vpsubw
+            | Mnemonic::Vpsubd
+            | Mnemonic::Vpsubq
+            | Mnemonic::Vpminub
+            | Mnemonic::Vpmaxub
+            | Mnemonic::Vpminsb
+            | Mnemonic::Vpmaxsb
+            | Mnemonic::Vpminuw
+            | Mnemonic::Vpmaxuw
+            | Mnemonic::Vpminsw
+            | Mnemonic::Vpmaxsw
+            | Mnemonic::Vpminud
+            | Mnemonic::Vpmaxud
+            | Mnemonic::Vpminsd
+            | Mnemonic::Vpmaxsd
+            | Mnemonic::Vpminuq
+            | Mnemonic::Vpmaxuq
+            | Mnemonic::Vpminsq
+            | Mnemonic::Vpmaxsq
+            | Mnemonic::Vpshufb
+            | Mnemonic::Vpshufd
+            | Mnemonic::Vpshufhw
+            | Mnemonic::Vpshuflw
+            | Mnemonic::Vshufps
+            | Mnemonic::Vshufpd
+            | Mnemonic::Vpunpcklbw
+            | Mnemonic::Vpunpcklwd
+            | Mnemonic::Vpunpckldq
+            | Mnemonic::Vpunpcklqdq
+            | Mnemonic::Vpunpckhbw
+            | Mnemonic::Vpunpckhwd
+            | Mnemonic::Vpunpckhdq
+            | Mnemonic::Vpunpckhqdq
+            | Mnemonic::Vunpcklps
+            | Mnemonic::Vunpckhps
+            | Mnemonic::Vunpcklpd
+            | Mnemonic::Vunpckhpd
+            | Mnemonic::Vpalignr
+            | Mnemonic::Valignd
+            | Mnemonic::Valignq
+            | Mnemonic::Vpbroadcastb
+            | Mnemonic::Vpbroadcastw
+            | Mnemonic::Vpbroadcastd
+            | Mnemonic::Vpbroadcastq
+            | Mnemonic::Vbroadcastss
+            | Mnemonic::Vbroadcastsd
+            | Mnemonic::Vbroadcasti128
+            | Mnemonic::Vbroadcasti32x2
+            | Mnemonic::Vbroadcasti32x4
+            | Mnemonic::Vbroadcasti64x2
+            | Mnemonic::Vbroadcasti32x8
+            | Mnemonic::Vbroadcasti64x4
+            | Mnemonic::Vextracti128
+            | Mnemonic::Vextracti32x4
+            | Mnemonic::Vextracti64x2
+            | Mnemonic::Vextracti32x8
+            | Mnemonic::Vextracti64x4
+            | Mnemonic::Vinserti128
+            | Mnemonic::Vinserti32x4
+            | Mnemonic::Vinserti64x2
+            | Mnemonic::Vinserti32x8
+            | Mnemonic::Vinserti64x4
+            | Mnemonic::Vpermq
+            | Mnemonic::Vpermd
+            | Mnemonic::Vperm2i128
+            | Mnemonic::Vperm2f128
+            | Mnemonic::Vpermb
+            | Mnemonic::Vpermw
+            | Mnemonic::Vpermi2b
+            | Mnemonic::Vpermi2w
+            | Mnemonic::Vpermi2d
+            | Mnemonic::Vpermi2q
+            | Mnemonic::Vpermt2b
+            | Mnemonic::Vpermt2w
+            | Mnemonic::Vpermt2d
+            | Mnemonic::Vpermt2q
+            | Mnemonic::Vpinsrb
+            | Mnemonic::Vpinsrw
+            | Mnemonic::Vpinsrd
+            | Mnemonic::Vpinsrq
+            | Mnemonic::Vpextrb
+            | Mnemonic::Vpextrw
+            | Mnemonic::Vpextrd
+            | Mnemonic::Vpextrq
+            | Mnemonic::Vpsllw
+            | Mnemonic::Vpslld
+            | Mnemonic::Vpsllq
+            | Mnemonic::Vpslldq
+            | Mnemonic::Vpsrlw
+            | Mnemonic::Vpsrld
+            | Mnemonic::Vpsrlq
+            | Mnemonic::Vpsrldq
+            | Mnemonic::Vpsraw
+            | Mnemonic::Vpsrad
+            | Mnemonic::Vpsraq
+            | Mnemonic::Vpsllvw
+            | Mnemonic::Vpsllvd
+            | Mnemonic::Vpsllvq
+            | Mnemonic::Vpsrlvw
+            | Mnemonic::Vpsrlvd
+            | Mnemonic::Vpsrlvq
+            | Mnemonic::Vpsravw
+            | Mnemonic::Vpsravd
+            | Mnemonic::Vpsravq
+            | Mnemonic::Vptest
+            | Mnemonic::Vptestmb
+            | Mnemonic::Vptestmw
+            | Mnemonic::Vptestmd
+            | Mnemonic::Vptestmq
+            | Mnemonic::Vptestnmb
+            | Mnemonic::Vptestnmw
+            | Mnemonic::Vptestnmd
+            | Mnemonic::Vptestnmq
+            | Mnemonic::Vpackuswb
+            | Mnemonic::Vpacksswb
+            | Mnemonic::Vpackusdw
+            | Mnemonic::Vpackssdw
+            | Mnemonic::Vpblendvb
+            | Mnemonic::Vpblendw
+            | Mnemonic::Vpblendd
+            | Mnemonic::Vblendps
+            | Mnemonic::Vblendpd
+            | Mnemonic::Vblendvps
+            | Mnemonic::Vblendvpd
+            | Mnemonic::Vpternlogd
+            | Mnemonic::Vpternlogq
+            | Mnemonic::Vpcmpestri
+            | Mnemonic::Vpcmpestrm
+            | Mnemonic::Vpcmpistri
+            | Mnemonic::Vpcmpistrm
+            | Mnemonic::Kmovb
+            | Mnemonic::Kmovw
+            | Mnemonic::Kmovd
+            | Mnemonic::Kmovq
+            | Mnemonic::Kandb
+            | Mnemonic::Kandw
+            | Mnemonic::Kandd
+            | Mnemonic::Kandq
+            | Mnemonic::Kandnb
+            | Mnemonic::Kandnw
+            | Mnemonic::Kandnd
+            | Mnemonic::Kandnq
+            | Mnemonic::Korb
+            | Mnemonic::Korw
+            | Mnemonic::Kord
+            | Mnemonic::Korq
+            | Mnemonic::Kxorb
+            | Mnemonic::Kxorw
+            | Mnemonic::Kxord
+            | Mnemonic::Kxorq
+            | Mnemonic::Kxnorb
+            | Mnemonic::Kxnorw
+            | Mnemonic::Kxnord
+            | Mnemonic::Kxnorq
+            | Mnemonic::Knotb
+            | Mnemonic::Knotw
+            | Mnemonic::Knotd
+            | Mnemonic::Knotq
+            | Mnemonic::Kortestb
+            | Mnemonic::Kortestw
+            | Mnemonic::Kortestd
+            | Mnemonic::Kortestq
+            | Mnemonic::Ktestb
+            | Mnemonic::Ktestw
+            | Mnemonic::Ktestd
+            | Mnemonic::Ktestq
+            | Mnemonic::Kshiftlb
+            | Mnemonic::Kshiftlw
+            | Mnemonic::Kshiftld
+            | Mnemonic::Kshiftlq
+            | Mnemonic::Kshiftrb
+            | Mnemonic::Kshiftrw
+            | Mnemonic::Kshiftrd
+            | Mnemonic::Kshiftrq
+            | Mnemonic::Kunpckbw
+            | Mnemonic::Kunpckwd
+            | Mnemonic::Kunpckdq
+            | Mnemonic::Kaddb
+            | Mnemonic::Kaddw
+            | Mnemonic::Kaddd
+            | Mnemonic::Kaddq
+    )
+}
+
 /// Decode one instruction and admit it only if its effects are
 /// inside the explicit P1a envelope. Ordinary instructions must be
 /// plain next-instruction flow over GPRs/memory: no privilege, no
@@ -540,21 +1031,39 @@ fn allowed_ordinary(m: Mnemonic) -> bool {
 /// existing exit semantics; anything else refuses by name. A
 /// permissive decoder fallback is not a relocation proof.
 pub fn decode_supported(bytes: &[u8], pc: u64) -> Result<DecodedInsn, Refuse> {
+    decode_supported_with_envelope(bytes, pc, DecodeEnvelope::P1a)
+}
+
+/// As [`decode_supported`], selecting an explicit [`DecodeEnvelope`].
+pub fn decode_supported_with_envelope(
+    bytes: &[u8],
+    pc: u64,
+    envelope: DecodeEnvelope,
+) -> Result<DecodedInsn, Refuse> {
     let d = decode_one(bytes, pc).ok_or(Refuse::Decode { src_pc: pc })?;
     let mut factory = InstructionInfoFactory::new();
-    admit_supported(d, bytes, &mut factory)
+    admit_supported(d, bytes, &mut factory, envelope)
 }
 
 fn admit_supported(
     d: DecodedInsn,
     bytes: &[u8],
     factory: &mut InstructionInfoFactory,
+    envelope: DecodeEnvelope,
 ) -> Result<DecodedInsn, Refuse> {
     let pc = d.pc;
     let ins = &d.instruction;
     match d.class {
         InsnClass::Ordinary => {
-            if !allowed_ordinary(ins.mnemonic()) {
+            let remote_xstate =
+                envelope == DecodeEnvelope::RemoteSimd && is_remote_user_xstate(ins.mnemonic());
+            let remote_xtest =
+                envelope == DecodeEnvelope::RemoteSimd && ins.mnemonic() == Mnemonic::Xtest;
+            let mnemonic_ok = allowed_ordinary(ins.mnemonic())
+                || (envelope == DecodeEnvelope::RemoteSimd && allowed_remote_simd(ins.mnemonic()))
+                || remote_xstate
+                || remote_xtest;
+            if !mnemonic_ok {
                 return Err(Refuse::Unrelocatable {
                     src_pc: pc,
                     reason: "mnemonic outside modeled P1a envelope",
@@ -601,7 +1110,9 @@ fn admit_supported(
                     reason: "privileged instruction outside P1a envelope",
                 });
             }
-            if let Some(reason) = refused_mnemonic(ins.mnemonic()) {
+            if !remote_xstate
+                && let Some(reason) = refused_mnemonic(ins.mnemonic())
+            {
                 return Err(Refuse::Unrelocatable { src_pc: pc, reason });
             }
             if let Some(reason) = refused_segment_register_operand(ins) {
@@ -611,7 +1122,7 @@ fn admit_supported(
                 Ok(seg) => seg,
                 Err(reason) => return Err(Refuse::Unrelocatable { src_pc: pc, reason }),
             };
-            if ins.is_save_restore_instruction() {
+            if !remote_xstate && ins.is_save_restore_instruction() {
                 return Err(Refuse::Unrelocatable {
                     src_pc: pc,
                     reason: "save/restore instruction outside P1a envelope",
@@ -623,7 +1134,9 @@ fn admit_supported(
             // shadow-stack) and 0F AE (save/restore, MXCSR, fences,
             // WAITPKG) maps and the x87 ESC map are refused as
             // spaces, not example-by-example.
-            if let Some(reason) = refused_opcode_space(bytes) {
+            if !(remote_xstate || remote_xtest)
+                && let Some(reason) = refused_opcode_space(bytes)
+            {
                 return Err(Refuse::Unrelocatable { src_pc: pc, reason });
             }
             if ins.has_xacquire_prefix() || ins.has_xrelease_prefix() {
@@ -654,7 +1167,22 @@ fn admit_supported(
                 if Some(r) == tls_segment && used.access() == OpAccess::Read {
                     continue;
                 }
-                if r != Register::None && !r.is_gpr() && !r.is_ip() {
+                let vector_ok = envelope == DecodeEnvelope::RemoteSimd
+                    && (r.is_xmm()
+                        || r.is_ymm()
+                        || r.is_zmm()
+                        || matches!(
+                            r,
+                            Register::K0
+                                | Register::K1
+                                | Register::K2
+                                | Register::K3
+                                | Register::K4
+                                | Register::K5
+                                | Register::K6
+                                | Register::K7
+                        ));
+                if r != Register::None && !r.is_gpr() && !r.is_ip() && !vector_ok {
                     return Err(Refuse::Unrelocatable {
                         src_pc: pc,
                         reason: "non-GPR register effect outside P1a envelope",
@@ -706,15 +1234,21 @@ pub struct SupportedDecoder<'a> {
     factory: InstructionInfoFactory,
     bytes: &'a [u8],
     base: u64,
+    envelope: DecodeEnvelope,
 }
 
 impl<'a> SupportedDecoder<'a> {
     pub fn new(bytes: &'a [u8], base: u64) -> Self {
+        Self::new_with_envelope(bytes, base, DecodeEnvelope::P1a)
+    }
+
+    pub fn new_with_envelope(bytes: &'a [u8], base: u64, envelope: DecodeEnvelope) -> Self {
         Self {
             decoder: decoder64(bytes, base),
             factory: InstructionInfoFactory::new(),
             bytes,
             base,
+            envelope,
         }
     }
 
@@ -749,7 +1283,7 @@ impl<'a> SupportedDecoder<'a> {
         {
             return Err(Refuse::Decode { src_pc: pc });
         }
-        admit_supported(d, bytes, &mut self.factory)
+        admit_supported(d, bytes, &mut self.factory, self.envelope)
     }
 }
 
@@ -1293,5 +1827,60 @@ mod tests {
             stream.next_supported().unwrap_err(),
             decode_supported(&emms, 0x1000).unwrap_err()
         );
+    }
+
+    #[test]
+    fn remote_simd_admits_vector_data_ops_and_keeps_system_state_refused() {
+        let admitted: &[(&str, &[u8])] = &[
+            ("movdqu", &[0xf3, 0x0f, 0x6f, 0x06]),          // movdqu (%rsi), %xmm0
+            ("movaps", &[0x0f, 0x28, 0xc1]),                // movaps %xmm1, %xmm0
+            ("pxor", &[0x66, 0x0f, 0xef, 0xc0]),            // pxor %xmm0, %xmm0
+            ("vpxor", &[0xc5, 0xf9, 0xef, 0xc0]),           // vpxor %xmm0, %xmm0, %xmm0
+            ("vzeroupper", &[0xc5, 0xf8, 0x77]),            // vzeroupper
+            ("kmovq", &[0xc4, 0xe1, 0xfb, 0x93, 0xc1]),     // kmovq %k1, %rax
+            ("rdsspq", &[0xf3, 0x48, 0x0f, 0x1e, 0xc8]),    // rdsspq %rax (CET hint-NOP when SHSTK off)
+            ("xtest", &[0x0f, 0x01, 0xd6]),                 // xtest (glibc *_rtm IFUNC epilogue check)
+            ("xsavec", &[0x0f, 0xc7, 0x64, 0x24, 0x40]),    // xsavec 0x40(%rsp) (ld.so PLT resolver)
+            ("xrstor", &[0x0f, 0xae, 0x6c, 0x24, 0x40]),    // xrstor 0x40(%rsp) (ld.so PLT resolver)
+            ("shld", &[0x48, 0x0f, 0xa4, 0xd8, 0x04]),      // shld $4, %rbx, %rax
+        ];
+        for (name, bytes) in admitted {
+            assert!(
+                decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd).is_ok(),
+                "RemoteSimd must admit {name}"
+            );
+            assert!(
+                decode_supported(bytes, 0x1000).is_err(),
+                "P1a default must still refuse {name}"
+            );
+        }
+
+        let refused: &[(&str, &[u8])] = &[
+            ("ldmxcsr", &[0x0f, 0xae, 0x10]),
+            ("vldmxcsr", &[0xc5, 0xf8, 0xae, 0x10]),
+            ("xsaves", &[0x0f, 0xc7, 0x28]),
+            ("xsetbv", &[0x0f, 0x01, 0xd1]),
+            ("fninit", &[0xdb, 0xe3]),
+            ("emms", &[0x0f, 0x77]),
+            ("sttilecfg", &[0xc4, 0xe2, 0x79, 0x49, 0x00]),
+            ("wrpkru", &[0x0f, 0x01, 0xef]),
+            ("popfq", &[0x9d]),
+            ("hlt", &[0xf4]),
+            ("rdfsbase", &[0xf3, 0x48, 0x0f, 0xae, 0xc0]),
+            ("incsspq", &[0xf3, 0x48, 0x0f, 0xae, 0xeb]),
+            ("swapgs", &[0x0f, 0x01, 0xf8]),
+            ("xbegin", &[0xc7, 0xf8, 0x00, 0x00, 0x00, 0x00]),
+            ("xend", &[0x0f, 0x01, 0xd5]),
+            ("xabort", &[0xc6, 0xf8, 0x00]),
+        ];
+        for (name, bytes) in refused {
+            assert!(
+                matches!(
+                    decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd),
+                    Err(Refuse::Unrelocatable { .. })
+                ),
+                "RemoteSimd must still refuse {name}"
+            );
+        }
     }
 }

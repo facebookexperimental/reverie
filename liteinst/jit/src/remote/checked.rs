@@ -64,10 +64,15 @@ enum Kind {
 }
 
 /// The checked seam over the provider `T`. The provider is private,
-/// with no accessor: no request can go around the state.
+/// with no accessor: no request can go around the state. Every-build
+/// resume counters track `cont`, `cont_syscall` and `single_step` calls
+/// made through this seam.
 pub(crate) struct Checked<T> {
     inner: T,
     state: Cell<SeamState>,
+    single_step_calls: Cell<u64>,
+    cont_calls: Cell<u64>,
+    cont_syscall_calls: Cell<u64>,
 }
 
 impl<T> Checked<T> {
@@ -75,12 +80,35 @@ impl<T> Checked<T> {
         Checked {
             inner,
             state: Cell::new(SeamState::Live),
+            single_step_calls: Cell::new(0),
+            cont_calls: Cell::new(0),
+            cont_syscall_calls: Cell::new(0),
         }
     }
 
     /// The state now.
     pub(crate) fn state(&self) -> SeamState {
         self.state.get()
+    }
+
+    /// Reset the per-run resume counters (called after setup/arena placement,
+    /// before guest execution begins).
+    pub(crate) fn reset_resume_counts(&self) {
+        self.single_step_calls.set(0);
+        self.cont_calls.set(0);
+        self.cont_syscall_calls.set(0);
+    }
+
+    pub(crate) fn single_step_calls(&self) -> u64 {
+        self.single_step_calls.get()
+    }
+
+    pub(crate) fn cont_calls(&self) -> u64 {
+        self.cont_calls.get()
+    }
+
+    pub(crate) fn cont_syscall_calls(&self) -> u64 {
+        self.cont_syscall_calls.get()
     }
 
     /// The provider, for the crate's tests only (the recording fakes'
@@ -163,12 +191,15 @@ impl<T: Tracee> Tracee for Checked<T> {
         self.call(Kind::StopDependent, |t| t.set_debugreg(n, value))
     }
     fn cont(&self, sig: i32) -> Result<(), Errno> {
+        self.cont_calls.set(self.cont_calls.get() + 1);
         self.call(Kind::Resume, |t| t.cont(sig))
     }
     fn cont_syscall(&self, sig: i32) -> Result<(), Errno> {
+        self.cont_syscall_calls.set(self.cont_syscall_calls.get() + 1);
         self.call(Kind::Resume, |t| t.cont_syscall(sig))
     }
     fn single_step(&self, sig: i32) -> Result<(), Errno> {
+        self.single_step_calls.set(self.single_step_calls.get() + 1);
         self.call(Kind::Resume, |t| t.single_step(sig))
     }
     fn wait_stop(&self) -> Result<i32, Errno> {
@@ -338,6 +369,22 @@ mod tests {
                     "ASSERT[#12x:record] {name} failing with errno {errno} must leave {want:?}, \
                      not {:?}: {r:?}",
                     c.state()
+                );
+                if name == "single_step" {
+                    assert_eq!(c.single_step_calls(), 1);
+                } else if name == "cont" {
+                    assert_eq!(c.cont_calls(), 1);
+                } else if name == "cont_syscall" {
+                    assert_eq!(c.cont_syscall_calls(), 1);
+                }
+                c.reset_resume_counts();
+                assert_eq!(
+                    (
+                        c.single_step_calls(),
+                        c.cont_calls(),
+                        c.cont_syscall_calls()
+                    ),
+                    (0, 0, 0)
                 );
             }
         }

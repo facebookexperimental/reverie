@@ -922,7 +922,7 @@ fn cet_shadow_stack_active() -> Result<bool, Refuse> {
     }
 }
 
-fn check_cet_inactive() -> Result<(), Refuse> {
+pub(crate) fn check_cet_inactive() -> Result<(), Refuse> {
     if cet_shadow_stack_active()? {
         return Err(Refuse::Arch {
             what: "CET shadow stack active (call/ret rewriting unadmitted)",

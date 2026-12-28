@@ -59,10 +59,11 @@
 //! is a substrate for later P1b stages, not a public API
 //! contract, and makes no whole-program claim.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
 
+use crate::ArenaPlacement;
 use crate::decode::{InsnClass, NondetKind};
 use crate::exec::{
     BudgetEnd, BudgetRun, CODE_CAP, Fault, IndirectStop, Outcome, POLL_BUDGET, RunError,
@@ -71,6 +72,7 @@ use crate::exec::{
 use crate::indirect::{IndirectKind, ResolveError, Resolved};
 use crate::owned::OwnedChild;
 use crate::pcmap::{CallStage, CommonStage, ExitStage, Phase as MapPhase, Recovery as MapRecovery};
+use crate::procfs::{HostProc, ProcReader, parse_maps_line};
 use crate::recovery::{FaultInput, RecoveryInput};
 use crate::refuse::Refuse;
 use crate::state::{GuestState, JitData, exit_kind};
@@ -78,7 +80,7 @@ use crate::tracee::{Errno, PtraceTracee, Tracee};
 use crate::translate::{
     ExitStyle, TranslateOptions, Translation, translate_roots_with_options, translate_with_options,
 };
-use crate::types::{CountProfile, RegionFacts};
+use crate::types::{CountProfile, Generation, RegionFacts};
 
 #[cfg(feature = "test-seams")]
 use crate::owned::LAST_REAP;
@@ -616,7 +618,7 @@ fn remote_err(operation: &'static str) -> Refuse {
 /// The refusal for a failed tracee request: the `RemoteSubstrate`
 /// shape `remote_err` builds, named by `operation`, with the errno
 /// the request returned.
-fn seam_err(operation: &'static str) -> impl FnOnce(Errno) -> Refuse {
+pub(crate) fn seam_err(operation: &'static str) -> impl FnOnce(Errno) -> Refuse {
     move |Errno(errno)| Refuse::RemoteSubstrate { operation, errno }
 }
 
@@ -668,19 +670,26 @@ fn indirect_read_fault(failed: Option<Refuse>, addr: u64) -> IndirectStop {
     }
 }
 
-fn get_regs(t: &(impl Tracee + ?Sized)) -> Result<libc::user_regs_struct, Refuse> {
+pub(crate) fn get_regs(t: &(impl Tracee + ?Sized)) -> Result<libc::user_regs_struct, Refuse> {
     t.get_regs().map_err(seam_err("PTRACE_GETREGS"))
 }
 
-fn set_regs(t: &(impl Tracee + ?Sized), regs: &libc::user_regs_struct) -> Result<(), Refuse> {
+pub(crate) fn set_regs(
+    t: &(impl Tracee + ?Sized),
+    regs: &libc::user_regs_struct,
+) -> Result<(), Refuse> {
     t.set_regs(regs).map_err(seam_err("PTRACE_SETREGS"))
 }
 
-fn get_siginfo(t: &(impl Tracee + ?Sized)) -> Result<libc::siginfo_t, Refuse> {
+pub(crate) fn get_siginfo(t: &(impl Tracee + ?Sized)) -> Result<libc::siginfo_t, Refuse> {
     t.get_siginfo().map_err(seam_err("PTRACE_GETSIGINFO"))
 }
 
-fn read_mem(t: &(impl Tracee + ?Sized), addr: u64, buf: &mut [u8]) -> Result<(), Refuse> {
+pub(crate) fn read_mem(
+    t: &(impl Tracee + ?Sized),
+    addr: u64,
+    buf: &mut [u8],
+) -> Result<(), Refuse> {
     t.read_mem(addr, buf).map_err(seam_err("process_vm_readv"))
 }
 
@@ -712,7 +721,11 @@ fn setup_step(status: i32) -> Option<&'static str> {
     })
 }
 
-fn write_mem(t: &(impl Tracee + ?Sized), addr: u64, buf: &[u8]) -> Result<(), Refuse> {
+pub(crate) fn write_mem(
+    t: &(impl Tracee + ?Sized),
+    addr: u64,
+    buf: &[u8],
+) -> Result<(), Refuse> {
     #[cfg(feature = "test-seams")]
     TRACER_WRITES
         .lock()
@@ -804,11 +817,11 @@ fn read_sigblk(pid: i32) -> Result<u64, Refuse> {
     Ok(read_status_masks(pid)?.blocked)
 }
 
-fn wait_stop(t: &(impl Tracee + ?Sized)) -> Result<i32, Refuse> {
+pub(crate) fn wait_stop(t: &(impl Tracee + ?Sized)) -> Result<i32, Refuse> {
     t.wait_stop().map_err(seam_err("waitpid"))
 }
 
-fn regs_to_state(r: &libc::user_regs_struct) -> GuestState {
+pub(crate) fn regs_to_state(r: &libc::user_regs_struct) -> GuestState {
     GuestState {
         rax: r.rax,
         rbx: r.rbx,
@@ -831,7 +844,7 @@ fn regs_to_state(r: &libc::user_regs_struct) -> GuestState {
     }
 }
 
-fn apply_state(r: &mut libc::user_regs_struct, s: &GuestState) {
+pub(crate) fn apply_state(r: &mut libc::user_regs_struct, s: &GuestState) {
     r.rax = s.rax;
     r.rbx = s.rbx;
     r.rcx = s.rcx;
@@ -1437,14 +1450,7 @@ fn gen_for_midblock(t: &Translation, src: u64) -> Option<u64> {
 /// preserved byte-for-byte from the kernel's own record.
 fn set_siginfo_addr(t: &(impl Tracee + ?Sized), addr: u64) -> Result<(), Refuse> {
     let mut info = get_siginfo(t)?;
-    // SAFETY: byte view over the plain-data siginfo record;
-    // its size covers the si_addr word by the ABI layout.
-    let bytes = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(info).cast::<u8>(),
-            core::mem::size_of::<libc::siginfo_t>(),
-        )
-    };
+    let bytes = crate::r#unsafe::siginfo_as_bytes_mut(&mut info);
     bytes[16..24].copy_from_slice(&addr.to_le_bytes());
     t.set_siginfo(&info).map_err(seam_err("PTRACE_SETSIGINFO"))
 }
@@ -1458,8 +1464,7 @@ fn stop_siginfo(t: &(impl Tracee + ?Sized), sig: i32) -> Option<(i32, i32, u64)>
         return None;
     }
     let info = get_siginfo(t).ok()?;
-    // SAFETY: filled by PTRACE_GETSIGINFO above.
-    let addr = unsafe { info.si_addr() } as usize as u64;
+    let addr = crate::r#unsafe::siginfo_addr(&info);
     Some((info.si_signo, info.si_code, addr))
 }
 
@@ -1476,11 +1481,11 @@ fn stop_siginfo(t: &(impl Tracee + ?Sized), sig: i32) -> Option<(i32, i32, u64)>
 pub(crate) struct Custody<T> {
     /// The thread as the tracee seam reaches it, through the checked
     /// seam: no request can go around its state.
-    tracee: Checked<T>,
+    pub(crate) tracee: Checked<T>,
     /// The child this executable spawned; `None` for an attached
     /// tracee, and after the engine's own wait reaped an ended guest
     /// (`OwnedChild::release_reaped`).
-    owned: Option<OwnedChild>,
+    pub(crate) owned: Option<OwnedChild>,
 }
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -2043,19 +2048,7 @@ impl RemoteExecutable<PtraceTracee> {
                 sa_mask: w(3),
             };
         }
-        let status = wait_stop(&guard.tracee)?;
-        if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
-            return Err(Refuse::RemoteSubstrate {
-                operation: "remote child initial stop",
-                errno: 0,
-            });
-        }
-        // OWNED_PTRACE_OPTIONS: syscall stops distinguishable from plain
-        // traps, and EXITKILL (see the constant).
-        guard
-            .tracee
-            .set_options(OWNED_PTRACE_OPTIONS)
-            .map_err(seam_err("PTRACE_SETOPTIONS"))?;
+        Self::finish_initial_stop(&guard)?;
         // Seed the mirror mask from the stopped child's actual
         // kernel state, never from the request that produced it.
         let mut registry = SignalRegistry {
@@ -2064,6 +2057,23 @@ impl RemoteExecutable<PtraceTracee> {
         };
         registry.set_mask(read_sigblk(pid)?);
         Ok(Self::with_custody(guard, info, registry))
+    }
+
+    pub(crate) fn finish_initial_stop(guard: &Custody<PtraceTracee>) -> Result<(), Refuse> {
+        let status = wait_stop(&guard.tracee)?;
+        if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
+            return Err(Refuse::RemoteSubstrate {
+                operation: "remote child initial stop",
+                errno: 0,
+            });
+        }
+        // OWNED_PTRACE_OPTIONS: syscall stops distinguishable from plain
+        // traps, and kernel kill-on-tracer-exit (see the constant).
+        guard
+            .tracee
+            .set_options(OWNED_PTRACE_OPTIONS)
+            .map_err(seam_err("PTRACE_SETOPTIONS"))?;
+        Ok(())
     }
 }
 
@@ -2785,14 +2795,7 @@ impl<T: Tracee> RemoteExecutable<T> {
         let Some(info) = self.delivery_stop_siginfo(status) else {
             return;
         };
-        // SAFETY: byte view over the plain-data siginfo record; its
-        // size covers offsets 16..32 by the ABI layout.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(
-                core::ptr::addr_of!(info).cast::<u8>(),
-                core::mem::size_of::<libc::siginfo_t>(),
-            )
-        };
+        let bytes = crate::r#unsafe::siginfo_as_bytes(&info);
         let word = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
         self.seams
             .arrival_report
@@ -3117,20 +3120,15 @@ impl<T: Tracee> RemoteExecutable<T> {
     fn read_jit_data(&self) -> Result<JitData, Refuse> {
         let mut buf = vec![0u8; core::mem::size_of::<JitData>()];
         read_mem(&self.guard.tracee, self.data_addr(), &mut buf)?;
-        // SAFETY: JitData is repr(C) plain data; the buffer holds
-        // exactly one child-written image of it.
-        Ok(unsafe { core::ptr::read_unaligned(buf.as_ptr().cast::<JitData>()) })
+        Ok(crate::r#unsafe::jit_data_from_bytes(&buf))
     }
 
     fn write_jit_data(&self, data: &JitData) -> Result<(), Refuse> {
-        // SAFETY: byte view of the repr(C) plain-data struct.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(
-                (data as *const JitData).cast::<u8>(),
-                core::mem::size_of::<JitData>(),
-            )
-        };
-        write_mem(&self.guard.tracee, self.data_addr(), bytes)
+        write_mem(
+            &self.guard.tracee,
+            self.data_addr(),
+            crate::r#unsafe::jit_data_as_bytes(data),
+        )
     }
 
     /// Read child memory (test/differential support).
@@ -4414,9 +4412,19 @@ impl<T: Tracee> RemoteExecutable<T> {
     /// restarting it and `-EINTR`. Nothing is credited.
     fn step_syscall_or_interrupt(
         &self,
+        state: GuestState,
+        pc: u64,
+        data: &JitData,
+    ) -> Result<Stepped, RunError> {
+        self.step_syscall_or_interrupt_checked(state, pc, data, false)
+    }
+
+    fn step_syscall_or_interrupt_checked(
+        &self,
         mut state: GuestState,
         pc: u64,
         data: &JitData,
+        verify_entry: bool,
     ) -> Result<Stepped, RunError> {
         state.rip = pc;
         self.set_guest_regs(&state)?;
@@ -4455,8 +4463,17 @@ impl<T: Tracee> RemoteExecutable<T> {
                 si.map(|(signo, code, _)| (signo, code)),
                 false,
             ) {
-                StopClass::SyscallStop =>
-                {
+                StopClass::SyscallStop => {
+                    if phase == Phase::SyscallEntry && verify_entry {
+                        let entry_regs = get_regs(&self.guard.tracee)?;
+                        if entry_regs.rip != pc.wrapping_add(2)
+                            || entry_regs.orig_rax as u32 != recorded.rax as u32
+                        {
+                            return Err(self.unexpected_stop(
+                                "elf syscall entry: rip or orig_rax disagrees with exit_src",
+                            ));
+                        }
+                    }
                     #[cfg(feature = "test-seams")]
                     if phase == Phase::SyscallEntry {
                         self.mark_syscall_entry();
@@ -4700,14 +4717,62 @@ impl<T: Tracee> RemoteExecutable<T> {
         Ok((handler_state, frames, credit))
     }
 
+    /// Step a terminating guest syscall (`SYS_exit` or `SYS_exit_group`)
+    /// at `exit_src` through its syscall-entry stop to process exit,
+    /// returning the kernel exit code. The checked tracee seam observes
+    /// `WIFEXITED` and transitions to `Reaped`, so custody teardown neither
+    /// signals nor reaps a second time.
+    fn step_exit_syscall(
+        &self,
+        mut state: GuestState,
+        exit_src: u64,
+        nr: u32,
+    ) -> Result<i32, RunError> {
+        state.rip = exit_src;
+        self.set_guest_regs(&state)?;
+        self.guard
+            .tracee
+            .cont_syscall(0)
+            .map_err(seam_err("PTRACE_SYSCALL (exit entry)"))?;
+        let status = wait_stop(&self.guard.tracee)?;
+        if !libc::WIFSTOPPED(status)
+            || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80)
+            || (status >> 16) != 0
+        {
+            return Err(self.unexpected_stop("elf exit syscall: unexpected entry stop"));
+        }
+        let regs = get_regs(&self.guard.tracee)?;
+        if regs.orig_rax as u32 != nr || regs.rip != exit_src.wrapping_add(2) {
+            return Err(self.unexpected_stop("elf exit syscall: entry provenance mismatch"));
+        }
+        self.guard
+            .tracee
+            .cont_syscall(0)
+            .map_err(seam_err("PTRACE_SYSCALL (exit finish)"))?;
+        let status = wait_stop(&self.guard.tracee)?;
+        if !libc::WIFEXITED(status) {
+            return Err(self.unexpected_stop("elf exit syscall: guest did not exit cleanly"));
+        }
+        Ok(libc::WEXITSTATUS(status))
+    }
+
     /// Run from `state.rip` until a return pops
     /// `return_sentinel`, a named refusal, or a fault — the
     /// remote mirror of the in-process dispatcher loop, with
     /// pass-through stepping in place of handler emulation.
     pub fn run(
         &mut self,
+        state: GuestState,
+        return_sentinel: u64,
+    ) -> Result<Outcome, RunError> {
+        self.run_inner(state, return_sentinel, None)
+    }
+
+    fn run_inner(
+        &mut self,
         mut state: GuestState,
         return_sentinel: u64,
+        mut elf: Option<&mut ElfRunState>,
     ) -> Result<Outcome, RunError> {
         if self.translation.is_none() {
             return Err(Refuse::Arch {
@@ -4793,6 +4858,18 @@ impl<T: Tracee> RemoteExecutable<T> {
             self.write_jit_data(&fresh)?;
             // The guest state written by the common exit is the
             // source-PC state; only the register RIP is generated.
+            if let Some(es) = elf.as_deref_mut() {
+                let code_lo = self.info.arena_base;
+                let code_hi = code_lo.wrapping_add(t.code.len() as u64);
+                if gen_entry < code_lo || gen_entry >= code_hi {
+                    return Err(Refuse::RemoteSubstrate {
+                        operation: "elf entry outside translated code cache",
+                        errno: 0,
+                    }
+                    .into());
+                }
+                es.counts.cache_entries += 1;
+            }
             let mut entry_state = state;
             entry_state.rip = gen_entry;
             self.set_guest_regs(&entry_state)?;
@@ -4973,6 +5050,9 @@ impl<T: Tracee> RemoteExecutable<T> {
             }
             state = data.state;
             exits += 1;
+            if let Some(es) = elf.as_deref_mut() {
+                es.counts.poll_entries += seeded_poll.wrapping_sub(data.poll_remaining);
+            }
             if let Some(run) = self.budget_run.as_mut() {
                 run.exited(seeded_poll, &data);
             }
@@ -5009,6 +5089,9 @@ impl<T: Tracee> RemoteExecutable<T> {
             }
             match data.exit_kind {
                 exit_kind::RETURN => {
+                    if let Some(es) = elf.as_deref_mut() {
+                        es.counts.returns += 1;
+                    }
                     let slot = self.read_return_slot(state.rsp)?;
                     let Some(target) = slot else {
                         state.rip = data.exit_src;
@@ -5124,6 +5207,9 @@ impl<T: Tracee> RemoteExecutable<T> {
                     }
                 }
                 exit_kind::POLL => {
+                    if let Some(es) = elf.as_deref_mut() {
+                        es.counts.polls += 1;
+                    }
                     // Delivery happens only from ptrace
                     // signal-delivery stops. An eligible
                     // UNBLOCKED pending signal observed here is
@@ -5181,6 +5267,9 @@ impl<T: Tracee> RemoteExecutable<T> {
                     poll_remaining = self.poll_budget();
                 }
                 exit_kind::INDIRECT => {
+                    if let Some(es) = elf.as_deref_mut() {
+                        es.counts.indirects += 1;
+                    }
                     // P1b.1 §1.2, as the in-process arm. Every stop
                     // on this arm reports the state before the
                     // instruction, its block-head pre-credit excluded
@@ -5198,12 +5287,18 @@ impl<T: Tracee> RemoteExecutable<T> {
                     let stop = match self.indirect_steps(t, &state, src, active.len()) {
                         Ok((r, swap)) => {
                             if let Some((next, roots)) = swap {
+                                let target_was_untranslated = !t.blocks.contains_key(&r.target);
                                 // The arena already holds the new
                                 // image: swap before anything else
                                 // can stop the run.
                                 self.translation = Some(next);
                                 self.roots = roots;
                                 self.retranslations += 1;
+                                if target_was_untranslated
+                                    && let Some(es) = elf.as_deref_mut()
+                                {
+                                    es.counts.discovered_indirect_targets.push(r.target);
+                                }
                             }
                             match self.indirect_push(&state, &r) {
                                 Ok(next) => {
@@ -5242,7 +5337,53 @@ impl<T: Tracee> RemoteExecutable<T> {
                 exit_kind::SYSCALL => {
                     state.rip = data.exit_src;
                     syscall_guard(t, data.exit_src, state.rax)?;
-                    if !PASS_THROUGH_SYSCALLS.contains(&(state.rax as u32)) {
+                    let nr = state.rax as u32;
+                    if let Some(es) = elf.as_deref_mut() {
+                        match es.policy {
+                            ProgramSyscallPolicy::StaticMinimal => {}
+                            #[cfg(feature = "test-seams")]
+                            ProgramSyscallPolicy::DenyWriteForControl
+                                if nr == libc::SYS_write as u32 =>
+                            {
+                                return Err(Refuse::NoHandler {
+                                    src_pc: data.exit_src,
+                                }
+                                .into());
+                            }
+                            #[cfg(feature = "test-seams")]
+                            ProgramSyscallPolicy::DenyWriteForControl => {}
+                        }
+                        let is_exit =
+                            nr == libc::SYS_exit as u32 || nr == libc::SYS_exit_group as u32;
+                        let is_static_allowed = is_exit || nr == libc::SYS_write as u32;
+                        if !is_static_allowed {
+                            return Err(Refuse::NoHandler {
+                                src_pc: data.exit_src,
+                            }
+                            .into());
+                        }
+                        if is_exit {
+                            let code = self.step_exit_syscall(state, data.exit_src, nr)?;
+                            tot_instructions += 1;
+                            es.counts.syscalls += 1;
+                            *es.counts.syscall_nrs.entry(nr).or_insert(0) += 1;
+                            es.counts.blocks_translated = t.blocks.len();
+                            es.counts.regions_admitted = 1;
+                            es.counts.arenas_placed = 1;
+                            es.counts.retranslations = self.retranslations;
+                            es.counts.single_steps = self.guard.tracee.single_step_calls();
+                            es.counts.cont_requests = self.guard.tracee.cont_calls();
+                            es.counts.cont_syscall_requests =
+                                self.guard.tracee.cont_syscall_calls();
+                            es.counts.original_step_attempts =
+                                Some(self.original_step_attempts.get());
+                            es.exit_status = Some(code);
+                            let mut out = done;
+                            out.state = state;
+                            out.instructions = tot_instructions;
+                            return Ok(out);
+                        }
+                    } else if !PASS_THROUGH_SYSCALLS.contains(&nr) {
                         return Err(Refuse::NoHandler {
                             src_pc: data.exit_src,
                         }
@@ -5368,7 +5509,12 @@ impl<T: Tracee> RemoteExecutable<T> {
                         }
                     } else {
                         let obs = self.observe_syscall_entry(state.rax as u32, &state);
-                        match self.step_syscall_or_interrupt(state, data.exit_src, &data)? {
+                        match self.step_syscall_or_interrupt_checked(
+                            state,
+                            data.exit_src,
+                            &data,
+                            elf.is_some(),
+                        )? {
                             Stepped::Done(s) => {
                                 state = s;
                                 let tracee = &self.guard.tracee;
@@ -5445,10 +5591,23 @@ impl<T: Tracee> RemoteExecutable<T> {
                     }
                     // The call entered and completed: progress at this
                     // depth.
+                    if let Some(es) = elf.as_deref_mut() {
+                        if state.rip != data.exit_src.wrapping_add(2) {
+                            return Err(self.unexpected_stop(
+                                "elf syscall: post-syscall rip is not exit_src + 2",
+                            ));
+                        }
+                        es.counts.syscalls += 1;
+                        *es.counts.syscall_nrs.entry(nr).or_insert(0) += 1;
+                    }
                     step_retries[d] = 0;
                     tot_instructions += 1;
                 }
                 exit_kind::NONDET => {
+                    if let Some(es) = elf.as_deref_mut() {
+                        es.counts.nondets += 1;
+                        *es.counts.nondet_kinds.entry("cpuid").or_insert(0) += 1;
+                    }
                     state.rip = data.exit_src;
                     // The term's own decoded length gives the successor
                     // the breakpoint step must stop at.
@@ -5543,46 +5702,11 @@ impl<T: Tracee> RemoteExecutable<T> {
     }
 }
 
-/// The attach-mode driver's two entries into this executable:
-/// an executable over a host the caller already traces, whose arena
-/// the caller placed (code RX, data RW), installed with no mailbox.
-/// Test seams only, like every attach entry (`crate::attach`).
-#[cfg(feature = "test-seams")]
 impl RemoteExecutable<PtraceTracee> {
-    /// An executable over an attached tracee. Its custody owns no
-    /// child (`Custody::attached`), so it never kills, reaps or waits
-    /// on the process, which its caller owns. `actions` is the queried
-    /// signal-action mirror (index 0 unused), seeded verbatim, as
-    /// `spawn` seeds its dump; the blocked mask comes from `/proc`, as
-    /// in `spawn`.
-    pub(crate) fn attach_inner(
-        tracee: PtraceTracee,
-        info: RemoteChildInfo,
-        actions: [GuestAction; 65],
-    ) -> Result<Self, Refuse> {
-        let pid = tracee.pid();
-        // A reused pid must not inherit an earlier child's recorded
-        // writes (as `spawn` does).
-        TRACER_WRITES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|w| w.0 != pid);
-        let guard = Custody::attached(tracee);
-        let mut registry = SignalRegistry {
-            actions,
-            ..SignalRegistry::default()
-        };
-        registry.set_mask(read_sigblk(pid)?);
-        Ok(Self::with_custody(guard, info, registry))
-    }
-
-    /// The attached prepare: `prepare_inner`'s checks and translation,
-    /// then the code through the P1b.1 install, then the signal-entry
-    /// stub by its own code write, both through the tracee's
-    /// `write_code` (by default a `/proc/<pid>/mem` write). The
-    /// arena is RX, so `write_mem` (`process_vm_writev`) cannot reach
-    /// it. No mailbox. One-shot, as `prepare_inner`.
-    pub(crate) fn prepare_attached(
+    /// Install a translation into a caller-placed RX/RW arena with no
+    /// mailbox handshake: translate, install code through `write_code`,
+    /// then install the signal-entry stub at the arena tail.
+    pub(crate) fn prepare_placed_arena(
         &mut self,
         region: &RegionFacts,
         entry: u64,
@@ -5637,6 +5761,569 @@ impl RemoteExecutable<PtraceTracee> {
         self.entry = entry;
         self.roots = BTreeSet::from([entry]);
         Ok(())
+    }
+}
+
+/// The attach-mode driver's two entries into this executable:
+/// an executable over a host the caller already traces, whose arena
+/// the caller placed (code RX, data RW), installed with no mailbox.
+/// Test seams only, like every attach entry (`crate::attach`).
+#[cfg(feature = "test-seams")]
+impl RemoteExecutable<PtraceTracee> {
+    /// An executable over an attached tracee. Its custody owns no
+    /// child (`Custody::attached`), so it never kills, reaps or waits
+    /// on the process, which its caller owns. `actions` is the queried
+    /// signal-action mirror (index 0 unused), seeded verbatim, as
+    /// `spawn` seeds its dump; the blocked mask comes from `/proc`, as
+    /// in `spawn`.
+    pub(crate) fn attach_inner(
+        tracee: PtraceTracee,
+        info: RemoteChildInfo,
+        actions: [GuestAction; 65],
+    ) -> Result<Self, Refuse> {
+        let pid = tracee.pid();
+        // A reused pid must not inherit an earlier child's recorded
+        // writes (as `spawn` does).
+        TRACER_WRITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.0 != pid);
+        let guard = Custody::attached(tracee);
+        let mut registry = SignalRegistry {
+            actions,
+            ..SignalRegistry::default()
+        };
+        registry.set_mask(read_sigblk(pid)?);
+        Ok(Self::with_custody(guard, info, registry))
+    }
+
+    /// The attached prepare: `prepare_inner`'s checks and translation,
+    /// then the code through the P1b.1 install, then the signal-entry
+    /// stub by its own code write, both through the tracee's
+    /// `write_code` (by default a `/proc/<pid>/mem` write). The
+    /// arena is RX, so `write_mem` (`process_vm_writev`) cannot reach
+    /// it. No mailbox. One-shot, as `prepare_inner`.
+    pub(crate) fn prepare_attached(
+        &mut self,
+        region: &RegionFacts,
+        entry: u64,
+        profile: CountProfile,
+        rcb_budget: bool,
+    ) -> Result<(), Refuse> {
+        self.prepare_placed_arena(region, entry, profile, rcb_budget)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone ELF program runner (Stage 1: static/no-libc ELF64 executables)
+// ---------------------------------------------------------------------------
+
+/// Breakdown of dispatcher exits, every-build `Checked<T>` seam resume counts,
+/// and translation coverage for an ELF run.
+///
+/// Execution model: every non-syscall guest instruction executes as translated
+/// code in the placed RX arena(s) (or dispatcher emulation for `ret`, indirect
+/// transfers, and Stage 2 `cpuid`/`xgetbv`/`rdtsc`/`rseq`). Each allowlisted
+/// `syscall` instruction retires natively at its original `exit_src` PC bounded
+/// strictly to one 2-byte `syscall` under `PTRACE_SYSCALL` (`SyscallEntry` and
+/// `SyscallExit` both checked at `exit_src + 2`, `orig_rax == nr`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExitCounts {
+    pub returns: u64,
+    pub indirects: u64,
+    pub syscalls: u64,
+    pub syscall_nrs: BTreeMap<u32, u64>,
+    pub nondets: u64,
+    pub nondet_kinds: BTreeMap<&'static str, u64>,
+    pub polls: u64,
+    pub untranslated_edges: u64,
+    pub edges_patched: u64,
+    pub regions_admitted: usize,
+    pub arenas_placed: usize,
+    pub cache_entries: u64,
+    /// Dynamic translated basic-block entries executed (sum of poll-budget
+    /// decrements across cache entries).
+    pub poll_entries: u64,
+    /// Blocks translated before guest execution started (initial closure or
+    /// entry block).
+    pub initial_blocks_translated: usize,
+    pub blocks_translated: usize,
+    /// Indirect transfer targets newly discovered and translated at runtime.
+    pub discovered_indirect_targets: Vec<u64>,
+    pub retranslations: u64,
+    /// Every-build counter of `Checked::single_step` calls during the run.
+    pub single_steps: u64,
+    /// Every-build counter of `Checked::cont` calls during the run.
+    pub cont_requests: u64,
+    /// Every-build counter of `Checked::cont_syscall` calls during the run.
+    pub cont_syscall_requests: u64,
+    /// Every-build counter of planted-breakpoint `step_original` attempts on
+    /// runners that have a `planted::plant` path (`Some(n)` in `remote.rs`;
+    /// `None` in `program.rs`, which has no `planted::plant` path as enforced
+    /// by `source_guard` `plant-pin`).
+    pub original_step_attempts: Option<u64>,
+}
+
+/// Syscall admission policy for [`ElfExecutable`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgramSyscallPolicy {
+    /// Strict minimal static/no-libc allowlist: ONLY `SYS_write`, `SYS_exit`,
+    /// and `SYS_exit_group`; every other syscall refuses `Refuse::NoHandler`.
+    StaticMinimal,
+    /// Test-only negative control: refuses `SYS_write` with `Refuse::NoHandler`
+    /// to prove guest output exits through `exit_kind::SYSCALL`.
+    #[cfg(feature = "test-seams")]
+    DenyWriteForControl,
+}
+
+/// Completed ELF program execution and witness counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProgramOutcome {
+    pub exit_status: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub branches: u64,
+    pub instructions: u64,
+    pub exits: u64,
+    pub exit_counts: ExitCounts,
+    pub entry_rip: u64,
+    pub arena_code_base: u64,
+    pub region_base: u64,
+    pub region_len: usize,
+}
+
+struct ElfRunState {
+    policy: ProgramSyscallPolicy,
+    counts: ExitCounts,
+    exit_status: Option<i32>,
+}
+
+/// Choose a page-aligned gap of `arena_len` bytes from `/proc/<pid>/maps`
+/// strictly inside `±1 GiB` of `[region_start, region_end)` so RIP-relative
+/// instructions re-encode within signed `i32` displacement reach at their
+/// original source length. Leaves at least one guard page from every existing
+/// VMA and prefers 16 MiB clearance from the guest region to stay clear of
+/// the `brk` heap.
+pub fn choose_arena_addr(
+    maps: &str,
+    region_start: u64,
+    region_end: u64,
+    arena_len: u64,
+) -> Result<u64, Refuse> {
+    const MAX_SPAN: u64 = 0x4000_0000;
+    const MIN_USER: u64 = 0x0010_0000;
+    const MAX_USER: u64 = 0x7fff_f000_0000;
+    const PREFERRED_GAP: u64 = 0x0100_0000;
+    let page = PAGE as u64;
+    let round_up = |v: u64| v.checked_add(page - 1).map(|x| x & !(page - 1));
+    let round_down = |v: u64| v & !(page - 1);
+
+    if arena_len == 0 || !arena_len.is_multiple_of(page) || region_start >= region_end {
+        return Err(Refuse::MappingPolicy {
+            operation: "elf arena chooser: invalid region or length",
+            errno: 0,
+        });
+    }
+    let lo = round_up(region_end.saturating_sub(MAX_SPAN).max(MIN_USER)).ok_or(
+        Refuse::MappingPolicy {
+            operation: "elf arena chooser: lower bound overflow",
+            errno: 0,
+        },
+    )?;
+    let hi = round_down(region_start.saturating_add(MAX_SPAN).min(MAX_USER));
+    if lo.checked_add(arena_len).is_none_or(|end| end > hi) {
+        return Err(Refuse::MappingPolicy {
+            operation: "elf arena chooser: empty rel32 window",
+            errno: 0,
+        });
+    }
+
+    let mut occupied: Vec<(u64, u64)> = Vec::new();
+    for line in maps.lines() {
+        let m = parse_maps_line(line)?;
+        occupied.push((m.start.saturating_sub(page), m.end.saturating_add(page)));
+    }
+    occupied.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in occupied {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+
+    let mut free_gaps: Vec<(u64, u64)> = Vec::new();
+    let mut cursor = lo;
+    for (s, e) in merged {
+        if e <= cursor {
+            continue;
+        }
+        if s >= hi {
+            break;
+        }
+        let gap_end = round_down(s.min(hi));
+        if gap_end > cursor && gap_end - cursor >= arena_len {
+            free_gaps.push((cursor, gap_end));
+        }
+        cursor = match round_up(e.max(cursor)) {
+            Some(c) if c < hi => c,
+            _ => {
+                cursor = hi;
+                break;
+            }
+        };
+    }
+    if hi > cursor && hi - cursor >= arena_len {
+        free_gaps.push((cursor, hi));
+    }
+
+    let fits = |cand: u64| {
+        cand.checked_add(arena_len).is_some_and(|cand_end| {
+            free_gaps
+                .iter()
+                .any(|&(g_lo, g_hi)| cand >= g_lo && cand_end <= g_hi)
+        })
+    };
+    if let Some(pref_hi) = region_end
+        .checked_add(PREFERRED_GAP)
+        .and_then(round_up)
+        .filter(|&c| fits(c))
+    {
+        return Ok(pref_hi);
+    }
+    if let Some(pref_lo) = region_start
+        .checked_sub(PREFERRED_GAP.saturating_add(arena_len))
+        .map(round_down)
+        .filter(|&c| fits(c))
+    {
+        return Ok(pref_lo);
+    }
+    free_gaps
+        .first()
+        .map(|&(g_lo, _)| g_lo)
+        .ok_or(Refuse::MappingPolicy {
+            operation: "elf arena chooser: no free gap within rel32 reach",
+            errno: libc::EEXIST,
+        })
+}
+
+fn inject_err_to_refuse(e: crate::inject::InjectError) -> Refuse {
+    if e.restored {
+        e.refusal
+    } else {
+        Refuse::RemoteSubstrate {
+            operation: "elf inject: site bytes not restored",
+            errno: 0,
+        }
+    }
+}
+
+/// A real standalone ELF64 process stopped at its entry point (`_start`),
+/// equipped with a placed RX/RW JIT arena and translated code ready to execute
+/// entirely through `liteinst-jit`.
+pub struct ElfExecutable {
+    inner: RemoteExecutable<PtraceTracee>,
+    initial_state: GuestState,
+    arena: ArenaPlacement,
+    region_base: u64,
+    region_len: usize,
+    stdout_pipe: Option<std::process::ChildStdout>,
+    stderr_pipe: Option<std::process::ChildStderr>,
+}
+
+impl ElfExecutable {
+    /// Spawn `prog` with `args` under ptrace, stop it at `_start` before any
+    /// guest instruction runs, verify its executable mapping from
+    /// `/proc/<pid>/maps`, place an RX/RW JIT arena within rel32 reach, query
+    /// initial signal dispositions, and translate from `_start`.
+    pub fn spawn(prog: &std::path::Path, args: &[&str]) -> Result<Self, Refuse> {
+        let owned = OwnedChild::spawn_traced_elf(prog, args).map_err(|Errno(errno)| {
+            Refuse::RemoteSubstrate {
+                operation: "spawn traced elf",
+                errno,
+            }
+        })?;
+        let pid = owned.pid();
+        #[cfg(feature = "test-seams")]
+        TRACER_WRITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.0 != pid);
+        let mut guard = Custody {
+            tracee: Checked::new(PtraceTracee::new(pid)),
+            owned: Some(owned),
+        };
+        RemoteExecutable::finish_initial_stop(&guard)?;
+        let (stdout_pipe, stderr_pipe) = guard
+            .owned
+            .as_mut()
+            .map(OwnedChild::take_output_pipes)
+            .unwrap_or((None, None));
+        let mut regs = get_regs(&guard.tracee)?;
+        // Post-execve PTRACE_TRACEME stop arrives at `_start` with `orig_rax == SYS_execve`;
+        // normalize `orig_rax` to -1 (no syscall in progress) before arena syscall injection.
+        if regs.orig_rax != u64::MAX && regs.orig_rax != libc::SYS_execve as u64 {
+            return Err(Refuse::RemoteSubstrate {
+                operation: "elf initial stop: unexpected orig_rax",
+                errno: 0,
+            });
+        }
+        if regs.orig_rax == libc::SYS_execve as u64 {
+            regs.orig_rax = u64::MAX;
+            set_regs(&guard.tracee, &regs)?;
+        }
+        let entry_rip = regs.rip;
+        let maps = HostProc.maps(pid).map_err(|Errno(errno)| Refuse::RemoteSubstrate {
+            operation: "elf spawn: read /proc maps",
+            errno,
+        })?;
+        let mut found = None;
+        for line in maps.lines() {
+            let m = parse_maps_line(line)?;
+            if m.start <= entry_rip && entry_rip < m.end {
+                found = Some((m.start, m.end, m.read, m.write, m.exec, m.private));
+                break;
+            }
+        }
+        let Some((m_start, m_end, m_read, m_write, m_exec, m_private)) = found else {
+            return Err(Refuse::UnmappedCode {
+                src_pc: entry_rip,
+                generation: 1,
+            });
+        };
+        if !m_read || m_write || !m_exec || !m_private {
+            return Err(Refuse::SelfModifyingOrWritableCode { src: m_start });
+        }
+        let region_len = usize::try_from(m_end - m_start).map_err(|_| Refuse::BudgetExceeded {
+            what: "elf code region size",
+        })?;
+        let mut bytes = vec![0u8; region_len];
+        read_mem(&guard.tracee, m_start, &mut bytes)?;
+        let region = RegionFacts {
+            base: m_start,
+            bytes,
+            generation: Generation(1),
+            immutable_private: true,
+        };
+        let arena_at = choose_arena_addr(&maps, m_start, m_end, ARENA_LEN as u64)?;
+        let site = crate::inject::PatchSite::capture(&guard.tracee)?;
+        let arena = crate::inject::place_arena(&guard.tracee, &site, arena_at)
+            .map_err(|e| inject_err_to_refuse(e.error))?;
+        arena.verify(&HostProc, pid)?;
+        let scratch = arena.data_addr() + core::mem::offset_of!(JitData, scratch) as u64;
+        let mut actions = [GuestAction::default(); 65];
+        for (sig, slot) in actions.iter_mut().enumerate().skip(1) {
+            let rax = crate::inject::inject_syscall(
+                &guard.tracee,
+                &site,
+                libc::SYS_rt_sigaction as u64,
+                [sig as u64, 0, scratch, 8, 0, 0],
+            )
+            .map_err(inject_err_to_refuse)?;
+            if rax != 0 {
+                return Err(Refuse::RemoteSubstrate {
+                    operation: "elf spawn: rt_sigaction query",
+                    errno: crate::inject::syscall_errno(rax).unwrap_or(0),
+                });
+            }
+            let mut words = [0u8; 32];
+            read_mem(&guard.tracee, scratch, &mut words)?;
+            let w = |i: usize| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap());
+            *slot = GuestAction {
+                handler: w(0),
+                flags: w(1),
+                restorer: w(2),
+                sa_mask: w(3),
+            };
+        }
+        let info = RemoteChildInfo {
+            base: m_start,
+            stack_top: site.regs.rsp,
+            data: 0,
+            dst: 0,
+            src: 0,
+            arena_base: arena.code_base(),
+            mailbox: 0,
+        };
+        let mut registry = SignalRegistry {
+            actions,
+            ..SignalRegistry::default()
+        };
+        registry.set_mask(read_sigblk(pid)?);
+        let mut inner = RemoteExecutable::with_custody(guard, info, registry);
+        inner.prepare_placed_arena(&region, entry_rip, CountProfile::BranchesAndInstructions, false)?;
+        Ok(ElfExecutable {
+            inner,
+            initial_state: regs_to_state(&site.regs),
+            arena,
+            region_base: m_start,
+            region_len,
+            stdout_pipe,
+            stderr_pipe,
+        })
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.inner.guard.tracee.pid()
+    }
+
+    pub fn arena(&self) -> ArenaPlacement {
+        self.arena
+    }
+
+    pub fn entry_rip(&self) -> u64 {
+        self.initial_state.rip
+    }
+
+    pub fn region_base(&self) -> u64 {
+        self.region_base
+    }
+
+    pub fn region_len(&self) -> usize {
+        self.region_len
+    }
+
+    /// Execute the ELF process through `liteinst-jit`, draining stdout and
+    /// stderr concurrently and returning both the result and any bytes written
+    /// before termination or refusal.
+    pub fn run_with_output(
+        mut self,
+        policy: ProgramSyscallPolicy,
+    ) -> (Result<ProgramOutcome, RunError>, Vec<u8>, Vec<u8>) {
+        let out_pipe = self.stdout_pipe.take();
+        let err_pipe = self.stderr_pipe.take();
+        let out_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = out_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = err_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let initial_blocks_translated = self.inner.translation.as_ref().map_or(0, |t| t.blocks.len());
+        let counts = ExitCounts {
+            initial_blocks_translated,
+            ..Default::default()
+        };
+        let mut elf_state = ElfRunState {
+            policy,
+            counts,
+            exit_status: None,
+        };
+        self.inner.guard.tracee.reset_resume_counts();
+        let run_res = self
+            .inner
+            .run_inner(self.initial_state, u64::MAX, Some(&mut elf_state));
+        // Drop `inner` (tearing down the child on refusal/error so its pipe
+        // write ends close) BEFORE joining the pipe readers.
+        let entry_rip = self.initial_state.rip;
+        let arena_code_base = self.arena.code_base();
+        let region_base = self.region_base;
+        let region_len = self.region_len;
+        drop(self.inner);
+        let stdout = out_reader.join().unwrap_or_default();
+        let stderr = err_reader.join().unwrap_or_default();
+        let res = match run_res {
+            Ok(outcome) => match elf_state.exit_status {
+                Some(exit_status) => Ok(ProgramOutcome {
+                    exit_status,
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                    branches: outcome.branches,
+                    instructions: outcome.instructions,
+                    exits: outcome.exits,
+                    exit_counts: elf_state.counts,
+                    entry_rip,
+                    arena_code_base,
+                    region_base,
+                    region_len,
+                }),
+                None => Err(Refuse::RemoteSubstrate {
+                    operation: "elf run returned without exit syscall",
+                    errno: 0,
+                }
+                .into()),
+            },
+            Err(e) => Err(e),
+        };
+        (res, stdout, stderr)
+    }
+
+    /// Execute the ELF process through `liteinst-jit`.
+    pub fn run(self, policy: ProgramSyscallPolicy) -> Result<ProgramOutcome, RunError> {
+        self.run_with_output(policy).0
+    }
+
+    /// Negative control (test-seams only): bypass the JIT arena and resume the
+    /// stopped ELF natively at `_start` until it exits, returning zero JIT
+    /// counts alongside the real stdout/stderr/exit status so the witness
+    /// verifier can be proven to reject bypassed execution.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn run_native_bypass_control_for_test(mut self) -> Result<ProgramOutcome, RunError> {
+        let out_pipe = self.stdout_pipe.take();
+        let err_pipe = self.stderr_pipe.take();
+        let out_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = out_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = err_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let entry_rip = self.initial_state.rip;
+        let arena_code_base = self.arena.code_base();
+        let region_base = self.region_base;
+        let region_len = self.region_len;
+        let exit_res = (|| -> Result<i32, RunError> {
+            self.inner.set_guest_regs(&self.initial_state)?;
+            loop {
+                self.inner.cont(0)?;
+                let status = wait_stop(&self.inner.guard.tracee)?;
+                if libc::WIFEXITED(status) {
+                    return Ok(libc::WEXITSTATUS(status));
+                }
+                if !libc::WIFSTOPPED(status) {
+                    return Err(Refuse::RemoteSubstrate {
+                        operation: "native bypass control: unexpected status",
+                        errno: 0,
+                    }
+                    .into());
+                }
+            }
+        })();
+        drop(self.inner);
+        let stdout = out_reader.join().unwrap_or_default();
+        let stderr = err_reader.join().unwrap_or_default();
+        let exit_status = exit_res?;
+        Ok(ProgramOutcome {
+            exit_status,
+            stdout,
+            stderr,
+            branches: 0,
+            instructions: 0,
+            exits: 0,
+            exit_counts: ExitCounts::default(),
+            entry_rip,
+            arena_code_base,
+            region_base,
+            region_len,
+        })
     }
 }
 
@@ -6961,6 +7648,43 @@ mod custody_tests {
             exe2.read_return_slot(0x8000),
             Ok(None),
             "ASSERT[#12w:efault-native] an unmapped slot must stay the guest fault"
+        );
+    }
+
+    #[test]
+    fn choose_arena_addr_stays_within_rel32_reach_and_clear_of_vmas() {
+        let maps = "\
+00400000-00401000 r--p 00000000 00:20 1 /tmp/hello
+00401000-00402000 r-xp 00001000 00:20 1 /tmp/hello
+00402000-00403000 rw-p 00002000 00:20 1 /tmp/hello
+7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0 [stack]
+";
+        let at = choose_arena_addr(maps, 0x40_1000, 0x40_2000, ARENA_LEN as u64).unwrap();
+        assert_eq!(at % (PAGE as u64), 0);
+        assert!(at >= 0x40_3000 + PAGE as u64);
+        assert!(at.abs_diff(0x40_1000) < 0x4000_0000);
+
+        let pie_maps = "\
+555555554000-555555555000 r--p 00000000 00:20 2 /tmp/hello_pie
+555555555000-555555556000 r-xp 00001000 00:20 2 /tmp/hello_pie
+555555556000-555555557000 rw-p 00002000 00:20 2 /tmp/hello_pie
+";
+        let at_pie =
+            choose_arena_addr(pie_maps, 0x5555_5555_5000, 0x5555_5555_6000, ARENA_LEN as u64)
+                .unwrap();
+        assert_eq!(at_pie % (PAGE as u64), 0);
+        assert!(at_pie.abs_diff(0x5555_5555_5000) < 0x4000_0000);
+    }
+
+    #[test]
+    fn choose_arena_addr_refuses_when_rel32_window_is_full() {
+        let full = "00001000-7ffffff00000 r-xp 00000000 00:00 0 \n";
+        assert_eq!(
+            choose_arena_addr(full, 0x40_1000, 0x40_2000, ARENA_LEN as u64),
+            Err(Refuse::MappingPolicy {
+                operation: "elf arena chooser: no free gap within rel32 reach",
+                errno: libc::EEXIST,
+            })
         );
     }
 }

@@ -64,3 +64,10 @@ path = "src/bin/signal_native_child.rs"
 test = false
 bench = false
 doc = false
+
+[[bin]]
+name = "liteinst-jit-elf-run"
+path = "src/bin/elf_run.rs"
+test = false
+bench = false
+doc = false

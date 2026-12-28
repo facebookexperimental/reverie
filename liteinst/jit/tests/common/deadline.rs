@@ -573,6 +573,30 @@ fn place_attach_arena(
     })
 }
 
+/// `ElfExecutable::spawn`, armed with a run deadline.
+pub fn elf_spawn(
+    prog: &std::path::Path,
+    args: &[&str],
+) -> Result<(liteinst_jit::remote::ElfExecutable, Deadline), Refuse> {
+    custody(|| {
+        let exe = liteinst_jit::remote::ElfExecutable::spawn(prog, args)?;
+        let deadline = Deadline::arm(exe.pid());
+        Ok((exe, deadline))
+    })
+}
+
+/// `DynamicElfExecutable::spawn`, armed with a run deadline.
+pub fn dynamic_elf_spawn(
+    prog: &std::path::Path,
+    args: &[&str],
+) -> Result<(liteinst_jit::program::DynamicElfExecutable, Deadline), Refuse> {
+    custody(|| {
+        let exe = liteinst_jit::program::DynamicElfExecutable::spawn(prog, args)?;
+        let deadline = Deadline::arm(exe.pid());
+        Ok((exe, deadline))
+    })
+}
+
 /// `Command::status`, armed: spawn, arm, wait, then drop the
 /// deadline (a kill fails the test by name). The whole call is one
 /// custody section; the nested `command_child` takes no second
@@ -602,8 +626,10 @@ pub fn command_status(cmd: &mut Command) -> std::io::Result<ExitStatus> {
 ///   in one place and started in another is still caught.
 ///
 /// This file is not scanned, so the helpers' own calls never match.
-const RAW_SPAWNS: [&str; 10] = [
+const RAW_SPAWNS: [&str; 12] = [
     "RemoteExecutable::spawn",
+    "ElfExecutable::spawn",
+    "DynamicElfExecutable::spawn",
     "run_o1(",
     "run_o1_bytes(",
     "run_o1s(",

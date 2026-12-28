@@ -1,5 +1,6 @@
-load("@fbcode//hermetic_infra/reverie/fb-only:defs.bzl", "REVERIE_ONCALL")
-load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
+load("@fbcode//hermetic_infra/reverie/fb-only:defs.bzl", "REVERIE_ONCALL", "gated_test", "run_gated_only")
+load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule", "cxx_genrule")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
@@ -95,6 +96,7 @@ rust_unittest(
 # for the tests.
 _BINS = {
     "liteinst-jit-custody-child": "src/bin/custody_child.rs",
+    "liteinst-jit-elf-run": "src/bin/elf_run.rs",
     "liteinst-jit-o1-child": "src/bin/o1_child.rs",
     "liteinst-jit-remote-child": "src/bin/remote_child.rs",
     "liteinst-jit-run": "src/bin/run.rs",
@@ -116,6 +118,83 @@ _BINS = {
     for name, root in _BINS.items()
 ]
 
+_STATIC_ELF_GUESTS = {
+    "MINIJIT_ELF_HELLO_ASM_STATIC": (
+        "elf-guest-hello-asm-static",
+        "tests/guests/hello_asm_static.S",
+        "$(cc) -nostdlib -static -no-pie -Wl,--build-id=none $SRCS -o $OUT",
+    ),
+    "MINIJIT_ELF_HELLO_C_NOPIE": (
+        "elf-guest-hello-c-nopie",
+        "tests/guests/hello_c_nostdlib.c",
+        "$(cc) -O1 -mno-sse -mno-sse2 -ffreestanding -fno-builtin -fno-asynchronous-unwind-tables -fno-stack-protector -nostdlib -static -fno-pie -no-pie -Wl,--entry=_start,--build-id=none $SRCS -o $OUT",
+    ),
+    "MINIJIT_ELF_HELLO_C_PIE": (
+        "elf-guest-hello-c-pie",
+        "tests/guests/hello_c_nostdlib.c",
+        "$(cc) -O1 -mno-sse -mno-sse2 -ffreestanding -fno-builtin -fno-asynchronous-unwind-tables -fno-stack-protector -nostdlib -fPIE -pie -Wl,--no-dynamic-linker,--entry=_start,--build-id=none $SRCS -o $OUT",
+    ),
+    "MINIJIT_ELF_REFUSAL_INSN": (
+        "elf-guest-refusal-insn",
+        "tests/guests/hello_refusal_insn.S",
+        "$(cc) -nostdlib -static -no-pie -Wl,--build-id=none $SRCS -o $OUT",
+    ),
+    "MINIJIT_ELF_REFUSAL_SYSCALL": (
+        "elf-guest-refusal-syscall",
+        "tests/guests/hello_refusal_syscall.S",
+        "$(cc) -nostdlib -static -no-pie -Wl,--build-id=none $SRCS -o $OUT",
+    ),
+}
+
+[
+    cxx_genrule(
+        name = name + "-compile",
+        srcs = [src],
+        out = name + ".bin",
+        cmd = cmd,
+        target_compatible_with = _X86_64_LINUX,
+    )
+    for _, (name, src, cmd) in _STATIC_ELF_GUESTS.items()
+]
+
+[
+    buck_genrule(
+        name = name,
+        out = name + ".bin",
+        cmd = 'cp "$(location :{}-compile)" "$OUT"'.format(name),
+        executable = True,
+        target_compatible_with = _X86_64_LINUX,
+    )
+    for _, (name, _, _) in _STATIC_ELF_GUESTS.items()
+]
+
+_DYNAMIC_ELF_GUESTS = {
+    "MINIJIT_ELF_HELLO_FORK": ("elf-guest-hello-fork", "tests/guests/hello_fork.c"),
+    "MINIJIT_ELF_HELLO_ORDINARY": ("elf-guest-hello-ordinary", "tests/guests/hello_ordinary.c"),
+    "MINIJIT_ELF_HELLO_PRINTF": ("elf-guest-hello-printf", "tests/guests/hello_printf.c"),
+    "MINIJIT_ELF_HELLO_RSEQ": ("elf-guest-hello-rseq", "tests/guests/hello_rseq.c"),
+    "MINIJIT_ELF_MREMAP_FIXED": ("elf-guest-mremap-fixed", "tests/guests/hello_mremap_fixed.c"),
+}
+
+[
+    cpp_binary(
+        name = name,
+        srcs = [src],
+        allocator = "malloc",
+        compiler_flags = ["-O2"],
+        target_compatible_with = _X86_64_LINUX,
+    )
+    for _, (name, src) in _DYNAMIC_ELF_GUESTS.items()
+]
+
+_ELF_GUEST_TARGETS = [name for _, (name, _, _) in _STATIC_ELF_GUESTS.items()] + [name for _, (name, _) in _DYNAMIC_ELF_GUESTS.items()]
+
+_ELF_GUEST_ENV = (
+    {env_k: "$(location :{})".format(name) for env_k, (name, _, _) in _STATIC_ELF_GUESTS.items()}
+    | {env_k: "$(location :{})".format(name) for env_k, (name, _) in _DYNAMIC_ELF_GUESTS.items()}
+    | {"MINIJIT_BUCK_GUESTS": "1"}
+)
+
 _TEST_ENV = dict(
     {"CARGO_BIN_EXE_" + name: "$(location :{}-test-bin)".format(name) for name in _BINS},
     CARGO_MANIFEST_DIR = "$(location :jit-test-tree)",
@@ -124,6 +203,26 @@ _TEST_ENV = dict(
 )
 
 _TESTS = [f.removeprefix("tests/").removesuffix(".rs") for f in glob(["tests/*.rs"])]
+
+_ELF_HELLO_PMU_REASON = (
+    "asserts exact hardware retired-conditional-branch PMU equality "
+    + "(pmu_delta == branches + poll_entries); runs where pmu_probe measures an "
+    + "exact hardware RCB counter present and reports counted not_relevant where absent"
+)
+
+_ELF_HELLO_PMU_GATES = {
+    case: ("pmu", _ELF_HELLO_PMU_REASON)
+    for case in [
+        "elf_control_c1_native_bypass_and_forged_counts_fail_witness",
+        "elf_hello_asm_static_matches_o1_and_pmu",
+        "elf_hello_c_nostdlib_nopie_matches_o1_and_pmu",
+        "elf_hello_c_nostdlib_pie_and_nonzero_exit_matches_o1_and_pmu",
+        "elf_hello_ordinary_glibc_controls_c1_c2_c3",
+        "elf_hello_ordinary_glibc_emulated_rseq_matches_pmu_and_seam",
+        "elf_hello_ordinary_glibc_printf_loop_matches_native_and_pmu",
+        "elf_hello_ordinary_glibc_puts_and_nonzero_exit_match_native_and_pmu",
+    ]
+}
 
 [
     rust_unittest(
@@ -136,14 +235,23 @@ _TESTS = [f.removeprefix("tests/").removesuffix(".rs") for f in glob(["tests/*.r
         compile_env = _TEST_ENV,
         crate = test,
         crate_root = "tests/{}.rs".format(test),
-        resources = [":jit-test-tree"] + [":{}-test-bin".format(name) for name in _BINS],
-        run_env = _TEST_ENV,
+        labels = run_gated_only() if test == "elf_hello" else [],
+        resources = [":jit-test-tree"] + [":{}-test-bin".format(name) for name in _BINS] + ([":" + g for g in _ELF_GUEST_TARGETS] if test == "elf_hello" else []),
+        run_env = _TEST_ENV | _ELF_GUEST_ENV if test == "elf_hello" else _TEST_ENV,
         rustc_flags = ["--env-set={}={}".format(k, v) for k, v in _TEST_ENV.items()],
         target_compatible_with = _X86_64_LINUX,
         deps = _DEPS + [":liteinst-jit-test-seams"],
     )
     for test in _TESTS
 ]
+
+gated_test(
+    name = "liteinst-jit-elf-hello-test-gated",
+    env = _TEST_ENV | _ELF_GUEST_ENV,
+    gates = _ELF_HELLO_PMU_GATES,
+    pmu_probe = True,
+    test = "//hermetic_infra/reverie/liteinst/jit:liteinst-jit-elf-hello-test",
+)
 
 # This package's .rs files and Cargo manifests, with its subpackages', for the
 # unsafe census's reverie:census-files (reverie/fb-only/unsafe_census).
