@@ -1189,7 +1189,7 @@ const LOOP_CLASSES: [LoopClass; 7] = {
     }
     [
         row("0", "jcc_control", (0, 0), 42, true),
-        row("1", "loop", (35, 7), 42, true),
+        row("1", "loop", (35, 7), 48, true),
         row("2", "loope", (35, 14), 56, true),
         row("3", "loopne", (35, 14), 56, true),
         row("4", "jrcxz", (10, 30), 30, true),
@@ -1216,6 +1216,30 @@ fn loop_class_o1(bin: &Path, c: &LoopClass) -> O1ElfOutcome {
         c.name
     );
     o1
+}
+
+/// What a driver must get right with no counter: the class's own result, exactly
+/// O1's branches and instructions, and one resume per exit with no native step.
+fn assert_loop_class_run(driver: &str, c: &LoopClass, o1: &O1ElfOutcome, jit: &ProgramOutcome) {
+    let ec = &jit.exit_counts;
+    assert_eq!(
+        (jit.exit_status, jit.stdout.as_slice()),
+        (c.exit, LOOP_CLASS_STDOUT),
+        "{}: {driver} driver exit/stdout",
+        c.name
+    );
+    assert_eq!(
+        (jit.branches, jit.instructions),
+        (o1.branches, o1.instructions),
+        "{}: {driver} driver (branches, instructions) vs O1",
+        c.name
+    );
+    assert_eq!(
+        (ec.single_steps, ec.cont_requests),
+        (0, jit.exits),
+        "{}: {driver} driver (single steps, resumes)",
+        c.name
+    );
 }
 
 /// Run `f` with the RCB counter open on `pid`, returning its delta over `f`.
@@ -1326,30 +1350,36 @@ fn elf_loop_class_translation_matches_o1_and_pmu() {
             ec.single_steps,
             ec.cont_requests,
         );
-        assert_eq!(
-            (jit.exit_status, jit.stdout.as_slice()),
-            (c.exit, LOOP_CLASS_STDOUT),
-            "{}: dynamic driver exit/stdout",
-            c.name
-        );
-        assert_eq!(
-            (jit.branches, jit.instructions),
-            (o1.branches, o1.instructions),
-            "{}: dynamic driver (branches, instructions) vs O1",
-            c.name
-        );
-        assert_eq!(
-            (ec.single_steps, ec.cont_requests),
-            (0, jit.exits),
-            "{}: dynamic driver (single steps, resumes)",
-            c.name
-        );
+        assert_loop_class_run("dynamic", c, &o1, &jit);
         assert_eq!(
             pmu,
             Ok(jit.branches + ec.poll_entries),
             "{}: dynamic driver PMU vs branches + poll_entries",
             c.name
         );
+    }
+}
+
+/// The same classes through both drivers with no counter, so this one also runs on
+/// a host whose CPU has no usable one.
+#[test]
+fn elf_loop_class_translation_matches_o1() {
+    let _g = lock();
+    let dir = TempDir::new("loop-class-o1");
+    let bin = guest_loop_class(dir.path());
+    for c in LOOP_CLASSES.iter().filter(|c| c.translated) {
+        let o1 = loop_class_o1(&bin, c);
+        let (elf, _deadline) = deadline::elf_spawn(&bin, &[c.arg]).expect("spawn loop class");
+        let closure = elf
+            .run(ProgramSyscallPolicy::StaticMinimal)
+            .unwrap_or_else(|e| panic!("{}: static driver refused: {e}", c.name));
+        assert_loop_class_run("static", c, &o1, &closure);
+        let (elf, _deadline) =
+            deadline::dynamic_elf_spawn(&bin, &[c.arg]).expect("spawn loop class (dynamic driver)");
+        let demand = elf
+            .run(DynamicSyscallPolicy::GlibcSingleThreaded)
+            .unwrap_or_else(|e| panic!("{}: dynamic driver refused: {e}", c.name));
+        assert_loop_class_run("dynamic", c, &o1, &demand);
     }
 }
 

@@ -48,13 +48,14 @@ class_jcc:
     ret
 
 /*
- * LOOP: 7 x (5 taken + 1 not taken). The body leaves flags alone, and the exit
- * status changes if ZF == 0 doesn't survive the loop.
+ * LOOP: 7 x (5 taken + 1 not taken). ZF is 0 on odd passes and 1 on even ones,
+ * and the body leaves flags alone, so the exit status changes if LOOP depends
+ * on ZF or if ZF doesn't survive the loop.
  */
 class_loop:
     mov $7, %edx
 1:  mov $6, %ecx
-    or $1, %esi
+    test $1, %dl
 2:  lea 1(%rbx), %ebx
     loop 2b
     jne 3f
