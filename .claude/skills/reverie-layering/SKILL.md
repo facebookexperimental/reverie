@@ -1,4 +1,5 @@
 ---
+oncalls: ['hermit']
 name: reverie-layering
 description: "Reverie is an independent product that must make sense without Hermit, its main consumer: keep Hermit and Detcore implementation logic out of Reverie by adding generic mechanisms, and judge independence in review from the design and dependencies; fix a backend compatibility gap at the layer that owns the behaviour. Use when designing or reviewing a Reverie API, hook, flag, build target, test or dependency, or a backend compatibility fix."
 ---
