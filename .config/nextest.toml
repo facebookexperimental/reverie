@@ -4,7 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-nextest-version = "0.9.100"
+# 0.9.143 is the first release that fully understands Cargo 1.100's build
+# directory layout v2: earlier versions miss build/<pkg>/<hash>/run/stdout
+# (losing build-script runtime environment) or the dylib search path, and
+# this workspace pins Cargo 1.100. The floor sits at 0.9.151 rather than
+# 0.9.143 so it doesn't permit a version with a known silent-test-loss bug:
+# before 0.9.151, a test waiting for a test-group slot could end the run
+# without being run at all. This file defines no groups today, but a group
+# added later shouldn't inherit that bug unnoticed, and the 0.9.149 and
+# 0.9.150 security fixes sit in the same window.
+nextest-version = "0.9.151"
 
 # Validation runs every test in its own process with bounded retries.
 # Per-test CPU is the primary limit on the serial path
