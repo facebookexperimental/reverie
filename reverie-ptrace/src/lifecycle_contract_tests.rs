@@ -31,6 +31,9 @@
 
 #[path = "../../reverie-test-support/src/lifecycle.rs"]
 pub(crate) mod lifecycle;
+#[path = "../../reverie-test-support/src/lifecycle_recorder.rs"]
+mod lifecycle_recorder;
+use lifecycle_recorder::*;
 
 use lifecycle::*;
 use reverie::Error;

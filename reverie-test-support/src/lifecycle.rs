@@ -53,9 +53,6 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 /// The shared guest's source, compiled by each backend test.
 pub const GUEST_SOURCE: &str = include_str!("lifecycle_guest.c");
@@ -144,11 +141,6 @@ impl Mode {
         }
     }
 
-    /// The mode a `name` came from, for tests that rerun themselves in a
-    /// subprocess and pass the mode through the environment.
-    pub fn from_name(name: &str) -> Option<Mode> {
-        Mode::ALL.into_iter().find(|mode| mode.name() == name)
-    }
 }
 
 /// A lifecycle event, as the guest issued it by raw syscall number.
@@ -215,59 +207,6 @@ pub struct Observation {
     /// comparator drops these; a site that can't tell must not guess, and
     /// its backend test filters by sequence instead.
     pub initial: bool,
-}
-
-static RECORDER: Mutex<Option<Vec<Observation>>> = Mutex::new(None);
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// Starts recording in this process.
-///
-/// A backend whose notes live in the test's own process arms the recorder
-/// around one run, in a subprocess that runs nothing else. Synthetic task
-/// numbers repeat across parallel runs, so process isolation is what makes
-/// the records attributable, not a lock. Arming twice is a test bug and
-/// panics rather than merging two runs.
-pub fn arm() {
-    let mut slot = RECORDER.lock().unwrap();
-    assert!(slot.is_none(), "lifecycle recorder armed twice");
-    *slot = Some(Vec::new());
-    SEQUENCE.store(0, Ordering::SeqCst);
-}
-
-/// Records one backend note, or does nothing when no run is armed.
-///
-/// The unarmed path is what lets a `cfg(test)` note sit in production code
-/// that every other unit test exercises. Notes never alter a return value,
-/// and a poisoned lock panics instead of quietly dropping evidence.
-pub fn note(kind: Kind, leg: Leg, task: i32, other: i32, detail: i64, initial: bool) {
-    let mut slot = RECORDER.lock().unwrap();
-    if let Some(observations) = slot.as_mut() {
-        observations.push(Observation {
-            seq: SEQUENCE.fetch_add(1, Ordering::SeqCst),
-            kind,
-            leg,
-            task,
-            other,
-            detail,
-            initial,
-        });
-    }
-}
-
-/// Notes a lifecycle syscall by number, ignoring every other call.
-pub fn note_syscall(number: i64, leg: Leg, task: i32, detail: i64, initial: bool) {
-    if let Some(kind) = Kind::from_syscall(number) {
-        note(kind, leg, task, 0, detail, initial);
-    }
-}
-
-/// Ends the armed run and returns its notes in sequence order.
-pub fn take() -> Vec<Observation> {
-    RECORDER
-        .lock()
-        .unwrap()
-        .take()
-        .expect("lifecycle recorder was not armed")
 }
 
 /// One line of the guest's own record.

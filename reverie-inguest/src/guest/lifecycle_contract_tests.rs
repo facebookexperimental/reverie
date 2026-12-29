@@ -598,7 +598,7 @@ fn lifecycle_contract_inguest() {
     // the environment as mode:scenario:watched:record:guest.
     if let Ok(spec) = std::env::var(CHILD_ENV) {
         let mut parts = spec.split(':');
-        let mode = Mode::from_name(parts.next().unwrap()).unwrap();
+        let mode = mode_from_name(parts.next().unwrap()).unwrap();
         let scenario_name = parts.next().unwrap();
         let scenario = Scenario::ALL
             .into_iter()
@@ -713,4 +713,10 @@ fn lifecycle_contract_inguest() {
         );
     }
     assert!(failures.is_empty(), "in-guest rows failed: {failures:?}");
+}
+
+/// The mode a name came from. Only this test passes a mode through the
+/// environment, so the shared comparator doesn't carry it.
+fn mode_from_name(name: &str) -> Option<Mode> {
+    Mode::ALL.into_iter().find(|mode| mode.name() == name)
 }

@@ -601,6 +601,7 @@ rust_unittest(
         "reverie-ptrace/tests/fixtures/ptrace_seccomp_filter_no_syscalls.txt",
         "reverie-test-support/src/lifecycle.rs",
         "reverie-test-support/src/lifecycle_guest.c",
+        "reverie-test-support/src/lifecycle_recorder.rs",
     ],
     autocargo = {"ignore_rule": True},
     crate = "reverie_ptrace",
@@ -1442,6 +1443,7 @@ rust_unittest(
     + [
         "reverie-test-support/src/lifecycle.rs",
         "reverie-test-support/src/lifecycle_guest.c",
+        "reverie-test-support/src/lifecycle_recorder.rs",
     ],
     autocargo = {"ignore_rule": True},
     compile_env = {
