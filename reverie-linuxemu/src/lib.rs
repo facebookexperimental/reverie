@@ -56,6 +56,7 @@ pub mod provider;
 pub mod signal;
 pub mod terminal_cleanup;
 pub mod terminal_read;
+pub(crate) mod r#unsafe;
 
 #[cfg(test)]
 mod bootstrap_tests;

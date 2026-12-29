@@ -18,7 +18,7 @@
 # an `external-root` line; a new one needs a justify-external-root line, since
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
-total 7453
+total 7454
 total-allow 16
 total-test-only 0
 total-unreached 389
@@ -371,6 +371,7 @@ reverie-linuxemu/src/proc_mechanics.rs 2
 reverie-linuxemu/src/signal.rs 4
 reverie-linuxemu/src/terminal_cleanup.rs 1
 reverie-linuxemu/src/terminal_read.rs 15
+reverie-linuxemu/src/unsafe.rs 1
 reverie-linuxemu/tests/support/broker_bootstrap_cases.rs 13
 reverie-linuxemu/tests/support/broker_client_death_cases.rs 53
 reverie-linuxemu/tests/support/broker_fatal_abort_cases.rs 18
@@ -619,6 +620,7 @@ outside safeptrace 83
 justify experimental/nostd-print/src/unsafe.rs 1 P2 moves nostd-print's one unsafe operation, the raw write(2) system call to a standard stream, from src/lib.rs into src/unsafe.rs behind the safe sys_write; the crate's outside count falls from 1 to 0
 justify liteinst/jit/src/unsafe.rs 10 moves liteinst-jit plain-data byte views (JitData, libc::siginfo_t) from src/remote.rs and new x86-64 architectural reads (xgetbv(0) gated by xsave detection, rdtsc, rdtscp) for DynamicElfExecutable into src/unsafe.rs behind safe crate-internal wrappers; package outside count falls from 134 to 133
 justify reverie-inguest/src/unsafe.rs 1 madvise_populate_write fixes the syscall number and advice and goes through the callback's real invoker, which rechecks the owner itself; the kernel decides every address a caller can name, and no other syscall is reachable
+justify reverie-linuxemu/src/unsafe.rs 1 host_fadvise64 is the raw fadvise64 call behind a safe wrapper; it takes no pointers, so the kernel validates the descriptor, range and advice itself and no argument can make it touch this process's memory, and the package's outside count doesn't rise
 justify reverie-memory/src/unsafe.rs 4 auxv_page_size reads AT_PAGESZ with three raw syscalls into a stack buffer it owns because libc can run guest code in-guest, and madvise_populate_write fixes the syscall number and advice so the kernel decides every address a caller can name; no other syscall is reachable, and the package's outside count doesn't rise
 justify reverie-signal/src/unsafe.rs 1 P1 moves reverie-signal's one unsafe operation, the _fxsave64 that saves the legacy FPU image, from src/frame.rs into src/unsafe.rs behind the safe save(); the crate's outside count falls from 1 to 0
 justify reverie-syscalls/src/unsafe.rs 15 R2 moves the crate's remaining production unsafe operations into the module, each with the justification it had before the move, including the unchecked guest reads that zerocopy's bounds left without a checked path; the crate's outside count falls to 0, and converting statx field by field then removed two more

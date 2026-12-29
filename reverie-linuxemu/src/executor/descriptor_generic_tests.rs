@@ -1626,3 +1626,447 @@ fn random_device_reads_are_tool_visible_after_duplication() {
         )));
     }
 }
+
+/// One native `fadvise64`, with every argument at its full register width.
+fn fadvise_native(fd: u64, offset: u64, length: u64, advice: u64) -> i64 {
+    // SAFETY: fadvise64 has no pointers; the kernel validates every scalar.
+    descriptor_native_outcome(unsafe {
+        libc::syscall(libc::SYS_fadvise64, fd, offset, length, advice)
+    })
+}
+
+fn fadvise_guest(
+    memory: &mut GuestMemory,
+    state: &mut LoadedStaticElf,
+    fd: u64,
+    offset: u64,
+    length: u64,
+    advice: u64,
+) -> i64 {
+    syscall_result(
+        memory,
+        state,
+        libc::SYS_fadvise64,
+        [fd, offset, length, advice, 0, 0],
+    )
+}
+
+/// The argument rows every descriptor kind is compared on. The order Linux
+/// checks them in is the point: a descriptor the lookup refuses, then a
+/// pipe, then the arguments, so a pipe with bad advice is ESPIPE and a
+/// closed descriptor with bad advice is EBADF.
+fn fadvise_argument_rows() -> Vec<(&'static str, u64, u64, u64)> {
+    let mut rows: Vec<_> = (0..=5)
+        .map(|advice| ("valid advice", 0, 0, advice))
+        .collect();
+    rows.extend([
+        ("advice 6", 0, 0, 6),
+        ("advice 7", 0, 0, 7),
+        ("advice 99", 0, 0, 99),
+        ("advice -1", 0, 0, u64::MAX),
+        // Only the low int word of the advice counts.
+        ("advice 2^32", 0, 0, 1 << 32),
+        ("advice 2^32+6", 0, 0, (1 << 32) + 6),
+        ("negative offset", (-5_i64) as u64, 10, 0),
+        ("negative length", 0, u64::MAX, 0),
+        ("negative length, bad advice", 0, u64::MAX, 99),
+        ("offset+length overflow", i64::MAX as u64, 10, 0),
+        ("ordinary range", 4096, 4096, 3),
+    ]);
+    rows
+}
+
+/// `fadvise64` answers as the host kernel does for the descriptor kinds a
+/// guest can hold that a host file backs, on every argument row, because
+/// the executor forwards the translated descriptor after its own lookup.
+/// The native twin is a duplicate of the very file the guest holds, so the
+/// comparison cannot drift with the runner's kernel or filesystem.
+#[test]
+fn fadvise64_matches_native_for_host_backed_descriptors() {
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let regular = descriptor_regular_file(&root, "regular");
+    let regular_path = root.0.join(&regular);
+    let opened = |path: &std::path::Path, flags: libc::c_int| {
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is NUL-terminated; success returns a new fd.
+        let fd = unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC) };
+        assert!(fd >= 0, "open {path:?} flags {flags:#x}");
+        // SAFETY: the descriptor was just opened and is owned here.
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    let created = |fd: libc::c_int, label: &str| {
+        assert!(fd >= 0, "{label}: {}", std::io::Error::last_os_error());
+        // SAFETY: the call just created this descriptor, which is owned here.
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    let [pipe_reader, _pipe_writer] = pipe_fionread_host_pipe();
+    let (socket, _socket_peer) = UnixStream::pair().unwrap();
+    let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    // SAFETY: mask is live storage of the right type.
+    unsafe {
+        assert_eq!(libc::sigemptyset(&mut mask), 0);
+        assert_eq!(libc::sigaddset(&mut mask, libc::SIGUSR1), 0);
+    }
+    let fixtures: Vec<(&str, std::fs::File)> = vec![
+        ("regular file", opened(&regular_path, libc::O_RDWR)),
+        ("write-only file", opened(&regular_path, libc::O_WRONLY)),
+        ("directory", opened(&root.0, libc::O_RDONLY | libc::O_DIRECTORY)),
+        ("O_PATH", opened(&regular_path, libc::O_PATH)),
+        ("pipe read end", pipe_reader),
+        (
+            "socket",
+            std::fs::File::from(std::os::fd::OwnedFd::from(socket)),
+        ),
+        // SAFETY: each creation call below takes only scalar flags (and, for
+        // signalfd, the live mask above) and returns a new descriptor.
+        ("eventfd", created(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }, "eventfd")),
+        ("epoll", created(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }, "epoll")),
+        (
+            "signalfd",
+            created(
+                unsafe { libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) },
+                "signalfd",
+            ),
+        ),
+        (
+            "timerfd",
+            created(
+                unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC) },
+                "timerfd",
+            ),
+        ),
+        (
+            "pidfd",
+            created(
+                unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) } as libc::c_int,
+                "pidfd",
+            ),
+        ),
+        ("memfd", syncfs_memfd("fadvise-ordinary")),
+        ("inotify", created(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }, "inotify")),
+        ("/dev/zero", opened(std::path::Path::new("/dev/zero"), libc::O_RDONLY)),
+        ("/dev/null", opened(std::path::Path::new("/dev/null"), libc::O_RDWR)),
+        ("/dev/urandom", opened(std::path::Path::new("/dev/urandom"), libc::O_RDONLY)),
+        (
+            "native /proc/self/status",
+            opened(std::path::Path::new("/proc/self/status"), libc::O_RDONLY),
+        ),
+    ];
+    for (label, file) in fixtures {
+        let native = file.try_clone().unwrap();
+        let guest = insert_file_with_flags(&mut state, file, false, None);
+        assert!(guest >= 0, "{label}: {guest}");
+        for (row, offset, length, advice) in fadvise_argument_rows() {
+            assert_eq!(
+                fadvise_guest(&mut memory, &mut state, guest as u64, offset, length, advice),
+                fadvise_native(native.as_raw_fd() as u64, offset, length, advice),
+                "{label}, {row} (offset {offset:#x}, length {length:#x}, advice {advice:#x})"
+            );
+        }
+        // Only the low int word of the descriptor counts, on both sides.
+        assert_eq!(
+            fadvise_guest(&mut memory, &mut state, (1_u64 << 32) | guest as u64, 0, 0, 0),
+            fadvise_native((1_u64 << 32) | native.as_raw_fd() as u64, 0, 0, 0),
+            "{label}, descriptor with high bits"
+        );
+        assert_eq!(close(&mut state, guest as u64), 0);
+        // The closed guest number is EBADF even with bad advice, exactly as
+        // a descriptor number the native process cannot hold.
+        assert_eq!(
+            fadvise_guest(&mut memory, &mut state, guest as u64, 0, 0, 99),
+            fadvise_native(i32::MAX as u64, 0, 0, 99),
+            "{label}, closed descriptor with bad advice"
+        );
+    }
+    for bad in [i32::MAX as u64, u64::MAX, i32::MIN as u32 as u64] {
+        for (row, offset, length, advice) in fadvise_argument_rows() {
+            assert_eq!(
+                fadvise_guest(&mut memory, &mut state, bad, offset, length, advice),
+                fadvise_native(bad, offset, length, advice),
+                "bad descriptor {bad:#x}, {row}"
+            );
+        }
+    }
+}
+
+/// The descriptors LinuxEmu creates itself, rather than ones a test inserts:
+/// a guest pipe, a synthetic `/proc/self/status` (a memfd behind a proc
+/// identity) and a signalfd (an eventfd carrier). Forwarding has to give
+/// the native answer for the object the guest thinks it holds, not for the
+/// carrier, and these rows are where the two could differ.
+#[test]
+fn fadvise64_matches_native_for_guest_created_descriptors() {
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    assert_eq!(
+        syscall_result(&mut memory, &mut state, libc::SYS_pipe2, [0x300, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut pipe = [0_u8; 8];
+    memory.read(0x300, &mut pipe).unwrap();
+    let guest_pipe = i32::from_ne_bytes(pipe[0..4].try_into().unwrap());
+    let guest_proc = open_readonly(&mut memory, &mut state, "/proc/self/status");
+    assert!(guest_proc >= 0, "guest /proc/self/status: {guest_proc}");
+    assert!(
+        state.proc_files.contains_key(&(guest_proc as i32)),
+        "the fixture must be the synthetic proc file, not the host's"
+    );
+    let [native_pipe, _writer] = pipe_fionread_host_pipe();
+    let native_proc = std::fs::File::open("/proc/self/status").unwrap();
+    for (label, guest, native) in [
+        ("guest pipe", guest_pipe as u64, native_pipe.as_raw_fd() as u64),
+        ("guest /proc/self/status", guest_proc as u64, native_proc.as_raw_fd() as u64),
+    ] {
+        for (row, offset, length, advice) in fadvise_argument_rows() {
+            assert_eq!(
+                fadvise_guest(&mut memory, &mut state, guest, offset, length, advice),
+                fadvise_native(native, offset, length, advice),
+                "{label}, {row}"
+            );
+        }
+    }
+
+    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let guest_signalfd = sigfd_call(&mut executor, -1, &[libc::SIGUSR1]);
+    assert!(guest_signalfd >= 0, "guest signalfd: {guest_signalfd}");
+    let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    // SAFETY: mask is live storage of the right type.
+    let native_signalfd = unsafe {
+        assert_eq!(libc::sigemptyset(&mut mask), 0);
+        assert_eq!(libc::sigaddset(&mut mask, libc::SIGUSR1), 0);
+        let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+        assert!(fd >= 0);
+        std::fs::File::from_raw_fd(fd)
+    };
+    for (row, offset, length, advice) in fadvise_argument_rows() {
+        assert_eq!(
+            executor.execute(
+                &SyscallRequest::new(
+                    libc::SYS_fadvise64 as u64,
+                    [guest_signalfd as u64, offset, length, advice, 0, 0],
+                ),
+                &memory,
+            ),
+            fadvise_native(native_signalfd.as_raw_fd() as u64, offset, length, advice),
+            "guest signalfd, {row}"
+        );
+    }
+}
+
+/// Captured stdout and stderr are pipes to the guest, so `fadvise64` on them
+/// is ESPIPE however the supervisor itself was started, including with its
+/// own stdout closed or open `O_PATH`. Forwarding would answer for the
+/// supervisor's own stdout, which succeeds when that is a regular file and
+/// gives EBADF when there isn't one, so each backing runs in its own
+/// exact-test child with both standard descriptors redirected to it. Output
+/// received back through SCM_RIGHTS has lost its alias by then and answers
+/// for the supervisor's file, as it does everywhere else today, so no case
+/// here enshrines that host-dependent answer.
+#[test]
+fn fadvise64_captured_output_is_espipe_whatever_backs_the_supervisor() {
+    fadvise_capture_case("regular");
+}
+
+#[test]
+fn fadvise64_captured_output_pipe_backing() {
+    fadvise_capture_case("pipe");
+}
+
+#[test]
+fn fadvise64_captured_output_missing_backing() {
+    fadvise_capture_case("missing");
+}
+
+#[test]
+fn fadvise64_captured_output_opath_backing() {
+    fadvise_capture_case("opath");
+}
+
+fn fadvise_capture_case(wanted: &str) {
+    let test = match wanted {
+        "pipe" => "executor::tests::fadvise64_captured_output_pipe_backing",
+        "missing" => "executor::tests::fadvise64_captured_output_missing_backing",
+        "opath" => "executor::tests::fadvise64_captured_output_opath_backing",
+        _ => "executor::tests::fadvise64_captured_output_is_espipe_whatever_backs_the_supervisor",
+    };
+    let Ok(mode) = std::env::var("REVERIE_FADVISE_CAPTURE_CHILD") else {
+        let mode = wanted;
+        {
+            let record = TestDir::new();
+            let log = record.0.join("libtest.log");
+            let output = std::process::Command::new("timeout")
+                .args(["--kill-after=2s", "10s"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture", "--logfile"])
+                .arg(&log)
+                .env("REVERIE_FADVISE_CAPTURE_CHILD", mode)
+                .env("REVERIE_FADVISE_DIAGNOSTICS", record.0.join("diagnostics"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode}, diagnostics={}: {output:?}",
+                std::fs::read_to_string(record.0.join("diagnostics")).unwrap_or_default()
+            );
+            assert_eq!(
+                std::fs::read_to_string(log).unwrap(),
+                format!("ok {test}\n"),
+                "mode={mode}"
+            );
+        }
+        return;
+    };
+    // A panic while 1 and 2 are closed or O_PATH would otherwise say
+    // nothing, so the child keeps a diagnostics file open from the start.
+    if let Ok(path) = std::env::var("REVERIE_FADVISE_DIAGNOSTICS") {
+        let diagnostics = std::fs::File::create(path).unwrap();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write as _;
+            let _ = writeln!(&diagnostics, "{info}");
+        }));
+    }
+    let root = TestDir::new();
+    let backing = root.0.join("captured-backing");
+    std::fs::write(&backing, b"supervisor output").unwrap();
+    let [pipe_reader, pipe_writer] = pipe_fionread_host_pipe();
+    let endpoint = match mode.as_str() {
+        "pipe" => pipe_writer,
+        "opath" => {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(&backing)
+                .unwrap()
+        }
+        _ => std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backing)
+            .unwrap(),
+    };
+    let stdout_restore = RedirectedStandardFd::new(1, &endpoint);
+    let stderr_restore = RedirectedStandardFd::new(2, &endpoint);
+    // Everything that opens a host descriptor happens before the missing
+    // case closes 1 and 2, or the next open would reuse one of them.
+    let mut state = test_state(&root.0);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut output = CapturedOutput::default();
+    let alias = duplicate_fd(&mut state, 1, None, 0, false);
+    let replacement = root.0.join("ordinary-replacement");
+    std::fs::write(&replacement, b"ordinary").unwrap();
+    let replacement_file = std::fs::File::open(&replacement).unwrap();
+    // The control: natively, the supervisor's own stdout answers 0 for a
+    // regular file and ESPIPE for a pipe. The guest must see neither.
+    if mode == "missing" {
+        // SAFETY: closing this child's own redirected standard descriptors;
+        // the restore guards put the saved ones back at the end.
+        unsafe {
+            assert_eq!(libc::close(1), 0);
+            assert_eq!(libc::close(2), 0);
+        }
+    }
+    assert_eq!(
+        fadvise_native(1, 0, 0, 0),
+        match mode.as_str() {
+            "pipe" => negative_errno(libc::ESPIPE),
+            "missing" | "opath" => negative_errno(libc::EBADF),
+            _ => 0,
+        },
+        "mode={mode}, native supervisor stdout"
+    );
+    // Only the implicit numbers are missing or O_PATH here. A duplicate is
+    // a table entry, and duplicating an O_PATH supervisor stdout would make
+    // an O_PATH entry rather than the modeled pipe.
+    let captured: Vec<u64> = if alias >= 3 && matches!(mode.as_str(), "regular" | "pipe") {
+        vec![1, 2, alias as u64]
+    } else {
+        vec![1, 2]
+    };
+    for fd in captured.iter().copied() {
+        for (row, offset, length, advice) in fadvise_argument_rows() {
+            assert_eq!(
+                syscall_result_with_output(
+                    &mut memory,
+                    &mut state,
+                    &mut output,
+                    libc::SYS_fadvise64,
+                    [fd, offset, length, advice, 0, 0],
+                ),
+                negative_errno(libc::ESPIPE),
+                "mode={mode}, captured fd {fd}, {row}"
+            );
+        }
+    }
+    // A regular file the guest puts on a standard number is an ordinary
+    // file again: capture decides by description, never by number.
+    assert_eq!(close(&mut state, 1), 0);
+    assert_eq!(
+        insert_file_with_flags(&mut state, replacement_file, false, None),
+        1
+    );
+    assert_eq!(
+        syscall_result_with_output(
+            &mut memory,
+            &mut state,
+            &mut output,
+            libc::SYS_fadvise64,
+            [1, 0, 0, 0, 0, 0],
+        ),
+        0,
+        "mode={mode}, ordinary replacement on stdout"
+    );
+    assert_eq!(
+        syscall_result_with_output(
+            &mut memory,
+            &mut state,
+            &mut output,
+            libc::SYS_fadvise64,
+            [1, 0, 0, 99, 0, 0],
+        ),
+        negative_errno(libc::EINVAL),
+        "mode={mode}, ordinary replacement with bad advice"
+    );
+    drop(stderr_restore);
+    drop(stdout_restore);
+    drop(pipe_reader);
+}
+
+/// A proc-fd O_PATH reopen is a table entry that keeps its captured alias,
+/// and Linux's filtered lookup refuses it before the file type matters, so
+/// it stays EBADF where implicit captured output is ESPIPE.
+#[test]
+fn fadvise64_opath_reopen_keeps_ebadf() {
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut output = CapturedOutput::default();
+    let backing = root.0.join("reopened");
+    std::fs::write(&backing, b"output").unwrap();
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&backing)
+            .unwrap()
+    };
+    let reopened = insert_file_with_flags(&mut state, file, false, Some(OutputAlias::Stdout));
+    assert!(reopened >= 3, "O_PATH reopen: {reopened}");
+    for (row, offset, length, advice) in fadvise_argument_rows() {
+        assert_eq!(
+            syscall_result_with_output(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::SYS_fadvise64,
+                [reopened as u64, offset, length, advice, 0, 0],
+            ),
+            negative_errno(libc::EBADF),
+            "O_PATH reopen, {row}"
+        );
+    }
+}

@@ -955,6 +955,7 @@ impl ElfExecutor {
                 | libc::SYS_fallocate
                 | libc::SYS_ftruncate
                 | libc::SYS_readahead
+                | libc::SYS_fadvise64
         ) {
             // Ordinary filesystem completion is admitted; an arbitrary device
             // driver or imported socket is not a storage-completion authority.
@@ -1105,6 +1106,7 @@ impl ElfExecutor {
                     | libc::SYS_prlimit64
                     | libc::SYS_pselect6
                     | libc::SYS_readahead
+                    | libc::SYS_fadvise64
                     | libc::SYS_readlink
                     | libc::SYS_readlinkat
                     | libc::SYS_removexattr

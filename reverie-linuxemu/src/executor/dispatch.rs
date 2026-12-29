@@ -487,6 +487,11 @@ fn execute_basic_syscall_inner(
             // TODO-HUMAN-REVIEW(PR-227): Review translated host readahead semantics.
             readahead(state, args)
         }
+        _ if number == libc::SYS_fadvise64 as u64 => {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(reverie-linuxemu): Review translated host fadvise64 semantics.
+            fadvise64(state, args, capture_output)
+        }
         _ if number == libc::SYS_sync_file_range as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review translated host range-sync semantics.
@@ -1673,6 +1678,7 @@ mod routing_tests {
         "SYS_exit_group",
         "SYS_faccessat",
         "SYS_faccessat2",
+        "SYS_fadvise64",
         "SYS_fallocate",
         "SYS_fchdir",
         "SYS_fchmod",

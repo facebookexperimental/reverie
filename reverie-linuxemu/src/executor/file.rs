@@ -253,6 +253,60 @@ pub(super) fn readahead(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(reverie-linuxemu): Review translated host fadvise64 semantics.
+pub(super) fn fadvise64(state: &LoadedStaticElf, args: &[u64; 6], capture_output: bool) -> i64 {
+    // Linux consumes only the low int descriptor word, and its filtered
+    // descriptor lookup refuses a closed or O_PATH descriptor before the
+    // file or the arguments are looked at (fs/fadvise.c).
+    let fd = args[0] as libc::c_int;
+    if capture_output && output_alias(state, fd).is_some() {
+        // Captured stdout and stderr are pipes to the guest, as lseek has
+        // them, and a supervisor started with its own stdout closed or
+        // open O_PATH still gives the guest that open pipe. Ambient host
+        // fd 1/2 therefore isn't inspected for implicit output at all; only
+        // a table entry is probed, because a proc-fd O_PATH reopen keeps
+        // its alias and must stay EBADF. Output a guest receives back
+        // through SCM_RIGHTS has lost its alias before this handler runs,
+        // so it forwards below and answers for the supervisor's file, as
+        // it does for lseek, fstat and write today.
+        if let Some(file) = state.files.get(&fd) {
+            match file_status_flags(file) {
+                Ok(flags) if flags & libc::O_PATH != 0 => {
+                    return negative_errno(libc::EBADF);
+                }
+                Err(error) => return error,
+                _ => {}
+            }
+        }
+        return negative_errno(libc::ESPIPE);
+    }
+    let Some(host_fd) = host_fd(state, fd) else {
+        return negative_errno(libc::EBADF);
+    };
+    if let Err(error) = refuse_o_path_descriptor(host_fd) {
+        return error;
+    }
+    // Everything else goes to the host file behind the guest descriptor,
+    // synthetic proc memfds and signalfd carriers included, because the
+    // kernel checks the file type before the arguments: a pipe with bad
+    // advice or a negative length is ESPIPE, and only a file that takes
+    // advice reaches the EINVAL rows. Repeating those checks here could
+    // only get their order wrong. The advice is an int, so its high word
+    // doesn't count.
+    let result = crate::r#unsafe::host_fadvise64(
+        host_fd,
+        args[1] as libc::off64_t,
+        args[2] as libc::off64_t,
+        args[3] as libc::c_int,
+    );
+    if result == 0 {
+        0
+    } else {
+        io_error(std::io::Error::last_os_error())
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-227): Review translated host range-sync semantics.
 pub(super) fn sync_file_range(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.

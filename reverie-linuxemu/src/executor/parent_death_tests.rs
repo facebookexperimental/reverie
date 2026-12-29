@@ -2051,6 +2051,29 @@ fn pdeath_finite_domain_rejects_unmodeled_io_and_shared_task_creation_before_eff
     assert_eq!(executor.next_pid.load(Ordering::SeqCst), next_pid);
     assert!(executor.process_action.is_none());
     assert!(executor.pending_processes.is_empty());
+    // The control for the finite domain's other side: fadvise64 is ordinary
+    // filesystem completion, like readahead, so an enrolled run admits it on
+    // a regular file and the kernel still decides the advice.
+    let path = root.0.join("enrolled-fadvise");
+    std::fs::write(&path, b"ordinary").unwrap();
+    executor
+        .file_table
+        .lock()
+        .unwrap()
+        .files
+        .insert(7, std::fs::File::open(&path).unwrap());
+    for (advice, expected) in [(0, 0), (99, -i64::from(libc::EINVAL))] {
+        assert_eq!(
+            executor
+                .execute_checked(
+                    &SyscallRequest::new(libc::SYS_fadvise64 as u64, [7, 0, 0, advice, 0, 0]),
+                    &memory
+                )
+                .unwrap(),
+            expected,
+            "enrolled fadvise64 with advice {advice}"
+        );
+    }
 }
 
 #[test]
