@@ -106,6 +106,18 @@ impl FileTableState {
             .collect()
     }
 
+    /// Takes the table's slots out, for the last task's exit, after
+    /// [`Self::take_pidfds`] and [`Self::take_native_polls`] have taken
+    /// their records from them. A slot's derived description holds a
+    /// duplicate of its entry's host file, so leaving the slots in the
+    /// table would let whoever else holds it keep every open file
+    /// description alive past the exit. The caller drops them once it has
+    /// released the table, because closing a host descriptor under the
+    /// table guard is what the surrounding exit code exists to prevent.
+    pub(super) fn take_slots(&mut self) -> std::collections::BTreeMap<i32, FdSlot> {
+        std::mem::take(&mut self.slots)
+    }
+
     /// The published entry identity for `fd` (slot-owned since slice 16).
     pub(super) fn entry_id(&self, fd: i32) -> Option<&Arc<crate::elf::FdEntry>> {
         self.slots.get(&fd).and_then(|slot| slot.entry_id.as_ref())

@@ -122,3 +122,110 @@ fn release_files_on_exit_does_not_wait_for_live_sibling_locks() {
     );
     drop(issuer);
 }
+
+/// The last task's exit closes the table's descriptors whoever else holds
+/// the table, and the code says so: exit takes the files, the pidfd
+/// records, and the poll bindings out by hand, precisely so a transient
+/// observer can't defer them. The derived descriptions belong on that
+/// list too, because each one holds an extra duplicate of its open file
+/// description. Leaving them behind keeps a pipe writer open past the
+/// exit that should have ended it, and a reader waiting for end of file
+/// is the guest that notices.
+#[test]
+fn last_task_exit_closes_descriptions_despite_an_observer() {
+    if run_isolated("last_task_exit_closes_descriptions_despite_an_observer") {
+        return;
+    }
+    let (reader, writer) = nonblocking_pipe();
+    let mut state = native_loaded_state(&std::env::current_dir().unwrap());
+    assert!(state.insert_file(3, writer).is_empty());
+    let mut executor = ElfExecutor::new(state, false);
+    assert!(
+        executor.file_table.lock().unwrap().description(3).is_some(),
+        "the fixture needs a derived description, or this case proves nothing"
+    );
+    assert_eq!(
+        read_byte(&reader).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+
+    // A facts reader or a cross-process lookup holding the table for a
+    // while is all an observer is.
+    let observer = executor.file_table.clone();
+    executor.release_files_on_exit();
+    let observed = read_byte(&reader);
+    let left: (Vec<_>, Vec<_>) = {
+        let table = observer.lock().unwrap();
+        (
+            table.files.keys().copied().collect(),
+            table.slots.keys().copied().collect(),
+        )
+    };
+    drop(observer);
+    assert!(
+        matches!(observed, Ok(None)),
+        "an observer of the table kept the writer open past exit: {observed:?}, \
+         files left {:?}, slots left {:?}",
+        left.0,
+        left.1
+    );
+    assert_eq!(
+        left,
+        (Vec::new(), Vec::new()),
+        "the last task left table entries behind"
+    );
+}
+
+/// The counterpart control: a sibling that still owns the table keeps its
+/// descriptions with its files. Taking the slots on every exit, rather
+/// than the last one, would split the two and close a live thread's
+/// duplicate out from under it.
+#[test]
+fn a_live_sibling_keeps_its_descriptions_when_a_thread_exits() {
+    if run_isolated("a_live_sibling_keeps_its_descriptions_when_a_thread_exits") {
+        return;
+    }
+    let (reader, writer) = nonblocking_pipe();
+    let mut state = native_loaded_state(&std::env::current_dir().unwrap());
+    assert!(state.insert_file(3, writer).is_empty());
+    let mut issuer = ElfExecutor::new(state, false);
+    let mut sibling = issuer.thread_child(2).unwrap();
+    let observer = sibling.file_table.clone();
+    assert!(observer.lock().unwrap().description(3).is_some());
+
+    issuer.release_files_on_exit();
+    {
+        let table = observer.lock().unwrap();
+        assert!(
+            table.files.contains_key(&3) && table.description(3).is_some(),
+            "a thread's exit took a live sibling's file or description"
+        );
+    }
+    assert_eq!(
+        read_byte(&reader).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN),
+        "the live sibling must retain its writer"
+    );
+    let mut memory = GuestMemory::new(0, 4096).unwrap();
+    memory.write(0x100, b"s").unwrap();
+    assert_eq!(
+        sibling.execute(
+            &SyscallRequest::new(libc::SYS_write as u64, [3, 0x100, 1, 0, 0, 0]),
+            &memory,
+        ),
+        1,
+        "the live sibling must retain a usable guest descriptor"
+    );
+    assert_eq!(read_byte(&reader).unwrap(), Some(b's'));
+
+    // Now the sibling is the last task, so the observer it leaves behind
+    // must not keep the writer either.
+    sibling.release_files_on_exit();
+    let observed = read_byte(&reader);
+    drop(observer);
+    assert!(
+        matches!(observed, Ok(None)),
+        "an observer kept the writer open past the last sibling's exit: {observed:?}"
+    );
+    drop(issuer);
+}
