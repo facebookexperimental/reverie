@@ -175,11 +175,16 @@ _STATIC_ELF_GUESTS = {
 
 _DYNAMIC_ELF_GUESTS = {
     "MINIJIT_ELF_EXEC_MERGE": ("elf-guest-exec-merge", "tests/guests/hello_exec_merge.c"),
+    "MINIJIT_ELF_HANDLER": ("elf-guest-handler", "tests/guests/hello_handler.c"),
     "MINIJIT_ELF_HELLO_FORK": ("elf-guest-hello-fork", "tests/guests/hello_fork.c"),
     "MINIJIT_ELF_HELLO_ORDINARY": ("elf-guest-hello-ordinary", "tests/guests/hello_ordinary.c"),
     "MINIJIT_ELF_HELLO_PRINTF": ("elf-guest-hello-printf", "tests/guests/hello_printf.c"),
     "MINIJIT_ELF_HELLO_RSEQ": ("elf-guest-hello-rseq", "tests/guests/hello_rseq.c"),
     "MINIJIT_ELF_MREMAP_FIXED": ("elf-guest-mremap-fixed", "tests/guests/hello_mremap_fixed.c"),
+    "MINIJIT_ELF_PRCTL": ("elf-guest-prctl", "tests/guests/hello_prctl.c"),
+    "MINIJIT_ELF_QUERY_SYSCALLS": ("elf-guest-query-syscalls", "tests/guests/hello_query_syscalls.c"),
+    "MINIJIT_ELF_SOCKET": ("elf-guest-socket", "tests/guests/hello_socket.c"),
+    "MINIJIT_ELF_UNLISTED_SYSCALL": ("elf-guest-unlisted-syscall", "tests/guests/hello_unlisted_syscall.c"),
 }
 
 [

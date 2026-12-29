@@ -40,6 +40,21 @@ pub enum Refuse {
     /// A syscall-class or nondeterministic instruction exited its block
     /// but no handler was registered to serve it.
     NoHandler { src_pc: u64 },
+    /// The guest issued a Linux syscall the runner's allowlist doesn't
+    /// admit. The call never entered the kernel: the guest is left at
+    /// the `syscall` instruction with the state before it, and `nr`
+    /// names the call so a refusal log doesn't need the guest's
+    /// disassembly to say what stopped the program.
+    SyscallNotAllowed { src_pc: u64, nr: u32 },
+    /// The syscall is admitted, but not with this first argument. Some
+    /// calls are a family rather than a capability, `prctl` above all,
+    /// so the runner admits named options and refuses the rest here
+    /// rather than pretending it doesn't know the call.
+    SyscallArgumentNotAllowed {
+        src_pc: u64,
+        nr: u32,
+        argument: u64,
+    },
     /// The instruction cannot be copied with proven equivalence.
     Unrelocatable { src_pc: u64, reason: &'static str },
     /// A control target lands mid-instruction in the decoded stream.
@@ -126,7 +141,9 @@ impl Refuse {
             | Refuse::UnmappedCode { .. }
             | Refuse::RcbBudget { .. }
             | Refuse::CodeInstall { .. } => "R-CODE",
-            Refuse::NoHandler { .. } => "R-INSTR",
+            Refuse::NoHandler { .. }
+            | Refuse::SyscallNotAllowed { .. }
+            | Refuse::SyscallArgumentNotAllowed { .. } => "R-INSTR",
             Refuse::SignalOwnership { .. } => "R-SIGNAL",
             Refuse::MappingPolicy { .. } => "R-WX",
             Refuse::ExecSuccessor => "R-EXEC",

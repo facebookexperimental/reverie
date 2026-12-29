@@ -41,7 +41,9 @@
 //! - Tracer-side emulation of `cpuid`, `xgetbv(0)`, `rdtsc`/`rdtscp` (zero
 //!   breakpoint steps, zero single steps) and explicit single-threaded syscall
 //!   allowlist (`SYS_rseq` emulated as `-ENOSYS`; lifecycle and unlisted
-//!   syscalls refused by name).
+//!   syscalls refused by name, `prctl` admitted for named options only, and
+//!   a signal handler installed but never delivered, because every
+//!   delivery stop refuses by name).
 
 use std::io::Read;
 use std::path::Path;
@@ -127,7 +129,64 @@ const GLIBC_ALLOWED_SYSCALLS: &[u32] = &[
     libc::SYS_rseq as u32,
     libc::SYS_faccessat2 as u32,
     libc::SYS_getdents64 as u32,
+    // Read-only queries ordinary programs make early: parent and
+    // process-group identity, descriptor duplication, and filesystem
+    // and extended-attribute questions. None of them maps memory or
+    // reaches the tracer, and the kernel validates every guest pointer.
+    libc::SYS_dup as u32,
+    libc::SYS_getppid as u32,
+    libc::SYS_getpgrp as u32,
+    libc::SYS_statfs as u32,
+    libc::SYS_getxattr as u32,
+    libc::SYS_lgetxattr as u32,
+    // Admitted for named options only; see `PRCTL_ALLOWED_OPTIONS`.
+    libc::SYS_prctl as u32,
+    // The name-lookup path, where a lookup daemon answers over a Unix
+    // socket and passes its cache back as a descriptor. This runner
+    // makes no sandbox claim, so a guest reaches whatever it could
+    // reach natively. A blocking call can hang the run, which is why
+    // callers own a deadline; a signal that interrupts one arrives as a
+    // delivery stop and refuses by name.
+    libc::SYS_socket as u32,
+    libc::SYS_connect as u32,
+    libc::SYS_sendto as u32,
+    libc::SYS_poll as u32,
+    libc::SYS_recvmsg as u32,
 ];
+
+/// The `prctl` options the runner admits. A directory listing asks
+/// whether a capability is in the bounding set, which is a read. The
+/// rest of `prctl` is not one capability: `PR_SET_SECCOMP`,
+/// `PR_SET_DUMPABLE` and `PR_SET_TSC` would each break tracing or make
+/// an emulated instruction disagree with the guest, so admitting the
+/// syscall wholesale would admit far more than any program here needs.
+const PRCTL_ALLOWED_OPTIONS: &[u64] = &[23]; // PR_CAPBSET_READ, uapi/linux/prctl.h
+
+/// The refusal for a signal the kernel stopped the guest to deliver, if
+/// `status` is such a stop.
+///
+/// Installing a handler goes to the kernel like any other admitted
+/// call, because ordinary programs install handlers they never receive
+/// and the kernel has to report the same handler back. Delivery is
+/// different: left to the kernel, the handler would be guest code
+/// running untranslated. The tracer sees every delivery stop before
+/// the guest does and never reinjects one, so the run ends here, with
+/// the guest still stopped and nothing of the handler executed.
+/// `rt_sigreturn` stays off the allowlist for the same reason. Trap and
+/// syscall stops, and ptrace events, aren't delivery stops.
+fn signal_delivery_refusal(status: i32) -> Option<Refuse> {
+    if !libc::WIFSTOPPED(status) || (status >> 16) != 0 {
+        return None;
+    }
+    let sig = libc::WSTOPSIG(status);
+    if sig == libc::SIGTRAP || sig == (libc::SIGTRAP | 0x80) {
+        return None;
+    }
+    Some(Refuse::SignalOwnership {
+        signum: sig,
+        taken: Vec::new(),
+    })
+}
 
 fn lifecycle_refusal(nr: u32) -> Option<Refuse> {
     match nr {
@@ -470,6 +529,9 @@ impl DynamicElfExecutable {
                 .cont_syscall(0)
                 .map_err(seam_err("program PTRACE_SYSCALL"))?;
             let status = wait_stop(&self.guard.tracee)?;
+            if let Some(refusal) = signal_delivery_refusal(status) {
+                return Err(refusal.into());
+            }
             if !libc::WIFSTOPPED(status)
                 || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80)
                 || (status >> 16) != 0
@@ -519,6 +581,9 @@ impl DynamicElfExecutable {
             .cont_syscall(0)
             .map_err(seam_err("program PTRACE_SYSCALL (exit entry)"))?;
         let status = wait_stop(&self.guard.tracee)?;
+        if let Some(refusal) = signal_delivery_refusal(status) {
+            return Err(refusal.into());
+        }
         if !libc::WIFSTOPPED(status)
             || libc::WSTOPSIG(status) != (libc::SIGTRAP | 0x80)
             || (status >> 16) != 0
@@ -542,6 +607,9 @@ impl DynamicElfExecutable {
             .cont_syscall(0)
             .map_err(seam_err("program PTRACE_SYSCALL (exit finish)"))?;
         let status = wait_stop(&self.guard.tracee)?;
+        if let Some(refusal) = signal_delivery_refusal(status) {
+            return Err(refusal.into());
+        }
         if !libc::WIFEXITED(status) {
             return Err(Refuse::RemoteSubstrate {
                 operation: "program exit syscall: guest did not exit cleanly",
@@ -599,6 +667,9 @@ impl DynamicElfExecutable {
                 .map_err(seam_err("program PTRACE_CONT"))?;
 
             let status = wait_stop(&self.guard.tracee)?;
+            if let Some(refusal) = signal_delivery_refusal(status) {
+                return Err(refusal.into());
+            }
             if !libc::WIFSTOPPED(status) {
                 return Err(Refuse::RemoteSubstrate {
                     operation: "program guest ended unexpectedly inside cache",
@@ -830,20 +901,20 @@ impl DynamicElfExecutable {
                     #[cfg(not(feature = "test-seams"))]
                     let _ = policy;
                     if !GLIBC_ALLOWED_SYSCALLS.contains(&nr) {
-                        return Err(Refuse::NoHandler { src_pc: src }.into());
+                        return Err(Refuse::SyscallNotAllowed { src_pc: src, nr }.into());
                     }
-                    // Refuse custom async handler installation in Stage 2:
-                    // only queries (act == NULL) and SIG_DFL/SIG_IGN are served.
-                    if nr == libc::SYS_rt_sigaction as u32 && state.rsi != 0 {
-                        let mut handler_word = [0u8; 8];
-                        read_mem(&self.guard.tracee, state.rsi, &mut handler_word)?;
-                        if u64::from_le_bytes(handler_word) > 1 {
-                            return Err(Refuse::SignalOwnership {
-                                signum: state.rdi as i32,
-                                taken: Vec::new(),
-                            }
-                            .into());
+                    // `rt_sigaction` reaches the kernel whether it queries,
+                    // ignores or installs a handler. Delivery is where the
+                    // runner stops; see `signal_delivery_refusal`.
+                    if nr == libc::SYS_prctl as u32
+                        && !PRCTL_ALLOWED_OPTIONS.contains(&state.rdi)
+                    {
+                        return Err(Refuse::SyscallArgumentNotAllowed {
+                            src_pc: src,
+                            nr,
+                            argument: state.rdi,
                         }
+                        .into());
                     }
                     // Refuse fixed-destination / dontunmap mremap by name:
                     // `r8` can target arbitrary virtual addresses (including
@@ -1089,5 +1160,35 @@ mod tests {
                 (0x7f00_0010_0000, 0x7f00_0037_6000),
             ]
         );
+    }
+
+    #[test]
+    fn only_delivery_stops_refuse_as_signals() {
+        // `wait` stop status: low byte 0x7f, signal in the next byte,
+        // ptrace event above that.
+        let stopped = |sig: i32, event: i32| (event << 16) | (sig << 8) | 0x7f;
+        assert_eq!(
+            signal_delivery_refusal(stopped(libc::SIGSEGV, 0)),
+            Some(Refuse::SignalOwnership {
+                signum: libc::SIGSEGV,
+                taken: Vec::new(),
+            })
+        );
+        assert_eq!(
+            signal_delivery_refusal(stopped(libc::SIGCHLD, 0)),
+            Some(Refuse::SignalOwnership {
+                signum: libc::SIGCHLD,
+                taken: Vec::new(),
+            })
+        );
+        // The cache trap, a syscall stop and a ptrace event keep their
+        // own handling, and an exit isn't a stop at all.
+        assert_eq!(signal_delivery_refusal(stopped(libc::SIGTRAP, 0)), None);
+        assert_eq!(
+            signal_delivery_refusal(stopped(libc::SIGTRAP | 0x80, 0)),
+            None
+        );
+        assert_eq!(signal_delivery_refusal(stopped(libc::SIGTRAP, 3)), None);
+        assert_eq!(signal_delivery_refusal(3 << 8), None);
     }
 }

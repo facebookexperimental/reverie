@@ -293,6 +293,56 @@ fn guest_mremap_fixed(dir: &Path) -> PathBuf {
     )
 }
 
+fn guest_unlisted_syscall(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_UNLISTED_SYSCALL",
+        dir,
+        "hello_unlisted_syscall",
+        "hello_unlisted_syscall.c",
+        &["-O2"],
+    )
+}
+
+fn guest_query_syscalls(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_QUERY_SYSCALLS",
+        dir,
+        "hello_query_syscalls",
+        "hello_query_syscalls.c",
+        &["-O2"],
+    )
+}
+
+fn guest_prctl(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_PRCTL",
+        dir,
+        "hello_prctl",
+        "hello_prctl.c",
+        &["-O2"],
+    )
+}
+
+fn guest_socket(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_SOCKET",
+        dir,
+        "hello_socket",
+        "hello_socket.c",
+        &["-O2"],
+    )
+}
+
+fn guest_handler(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_HANDLER",
+        dir,
+        "hello_handler",
+        "hello_handler.c",
+        &["-O2"],
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Layer 3: Fail-closed hardware PMU retired conditional branch counter
 // ---------------------------------------------------------------------------
@@ -1986,6 +2036,202 @@ fn elf_hello_ordinary_glibc_emulated_rseq_matches_pmu_and_seam() {
             errs.join("\n")
         );
     }
+}
+
+/// An unlisted syscall refuses with its number, and nothing past it runs.
+/// The guest's `kill(pid, 0)` succeeds natively, so the native run is what
+/// proves the call was really reached and really would have returned.
+#[test]
+fn elf_unlisted_syscall_refuses_with_its_number() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-unlisted-syscall");
+    let bin = guest_unlisted_syscall(dir.path());
+    assert_eq!(
+        run_native_elf(&bin, &[]),
+        (0, b"before\nafter\n".to_vec(), Vec::new()),
+        "native run"
+    );
+    let (elf, _deadline) =
+        deadline::dynamic_elf_spawn(&bin, &[]).expect("spawn unlisted-syscall dynamic elf");
+    let (res, stdout, stderr) = elf.run_with_output(DynamicSyscallPolicy::GlibcSingleThreaded);
+    let Err(RunError::Refuse(Refuse::SyscallNotAllowed { nr, .. })) = res else {
+        panic!("expected Refuse::SyscallNotAllowed on kill, got {res:?}");
+    };
+    assert_eq!(nr, libc::SYS_kill as u32, "refused syscall number");
+    assert_eq!(stdout, b"before\n", "only the line before the call");
+    assert!(stderr.is_empty(), "guest stderr: {stderr:?}");
+}
+
+/// Run one dynamic guest translated, refusing to let a refusal read as a
+/// result, and hand back what a native run hands back.
+fn run_dynamic_elf(bin: &Path, args: &[&str], what: &str) -> (i32, Vec<u8>, Vec<u8>) {
+    let (elf, _deadline) = deadline::dynamic_elf_spawn(bin, args)
+        .unwrap_or_else(|e| panic!("spawn {what} dynamic elf: {e}"));
+    let jit = elf
+        .run(DynamicSyscallPolicy::GlibcSingleThreaded)
+        .unwrap_or_else(|e| panic!("{what} guest refused: {e}"));
+    (jit.exit_status, jit.stdout, jit.stderr)
+}
+
+/// The identity, duplication and filesystem questions an ordinary program
+/// asks first run translated, with the same answers the kernel gives
+/// natively. The guest prints relations and errnos rather than pids, so
+/// the two runs have to match byte for byte.
+#[test]
+fn elf_query_syscalls_match_native() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-query-syscalls");
+    let bin = guest_query_syscalls(dir.path());
+    let native = run_native_elf(&bin, &[]);
+    assert_eq!(native.0, 0, "native run: {native:?}");
+    assert!(
+        native.1.starts_with(b"dup\nppid=1 pgrp=1 dup=1 dup_write=4 statfs=0 "),
+        "the guest really made the calls: {:?}",
+        String::from_utf8_lossy(&native.1)
+    );
+    assert_eq!(run_dynamic_elf(&bin, &[], "query-syscalls"), native);
+}
+
+/// `prctl` runs for the option a listing needs and refuses the rest by
+/// name. Admitting the call wholesale would also admit the options that
+/// break tracing, so the refusing half is the point of this test.
+#[test]
+fn elf_prctl_runs_named_option_and_refuses_the_rest() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-prctl");
+    let bin = guest_prctl(dir.path());
+    let native = run_native_elf(&bin, &[]);
+    assert_eq!(native.0, 0, "native capbset run: {native:?}");
+    assert_eq!(run_dynamic_elf(&bin, &[], "prctl capbset"), native);
+
+    assert_eq!(
+        run_native_elf(&bin, &["dumpable"]),
+        (0, b"before\ndumpable=0\n".to_vec(), Vec::new()),
+        "PR_SET_DUMPABLE succeeds natively"
+    );
+    let (elf, _deadline) =
+        deadline::dynamic_elf_spawn(&bin, &["dumpable"]).expect("spawn prctl dynamic elf");
+    let (res, stdout, _stderr) = elf.run_with_output(DynamicSyscallPolicy::GlibcSingleThreaded);
+    let Err(RunError::Refuse(Refuse::SyscallArgumentNotAllowed { nr, argument, .. })) = res
+    else {
+        panic!("expected Refuse::SyscallArgumentNotAllowed on PR_SET_DUMPABLE, got {res:?}");
+    };
+    assert_eq!(nr, libc::SYS_prctl as u32);
+    assert_eq!(argument, 4, "PR_SET_DUMPABLE");
+    assert_eq!(stdout, b"before\n", "only the line before the call");
+}
+
+/// A Unix-socket peer the test owns, answering `connections` requests the
+/// way a lookup daemon would: it reads the request and sends the reply
+/// with a descriptor attached through `SCM_RIGHTS`. Bounded, so a guest
+/// that never connects can't leave the test waiting.
+fn serve_socket_peer(path: &Path, connections: usize) {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixListener;
+
+    let listener = UnixListener::bind(path).expect("bind socket peer");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking socket peer");
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut served = 0;
+        while served < connections && std::time::Instant::now() < deadline {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => return,
+            };
+            let mut request = [0u8; 4];
+            if stream.read_exact(&mut request).is_err() || &request != b"ping" {
+                return;
+            }
+            let null = std::fs::File::open("/dev/null").expect("open /dev/null to pass");
+            let reply = b"pong";
+            let mut iov = libc::iovec {
+                iov_base: reply.as_ptr() as *mut libc::c_void,
+                iov_len: reply.len(),
+            };
+            let mut control = [0u8; 64];
+            // SAFETY: `msg` points at `iov` and `control`, both of which
+            // outlive the call, and the control buffer is larger than one
+            // descriptor needs. `null` stays open until `sendmsg` returns,
+            // which is what makes the passed descriptor valid.
+            unsafe {
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+                msg.msg_controllen = libc::CMSG_SPACE(4) as usize;
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(4) as usize;
+                std::ptr::copy_nonoverlapping(
+                    &null.as_raw_fd(),
+                    libc::CMSG_DATA(cmsg) as *mut i32,
+                    1,
+                );
+                libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+            }
+            served += 1;
+        }
+    });
+}
+
+/// The lookup shape runs translated against a peer the test provides, so
+/// nothing here depends on a system daemon. The descriptor in the reply
+/// matters as much as the bytes: that's how a lookup cache arrives.
+#[test]
+fn elf_socket_lookup_shape_matches_native() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-socket");
+    let bin = guest_socket(dir.path());
+    let path = dir.path().join("sock");
+    serve_socket_peer(&path, 2);
+    let arg = path.to_str().expect("socket path is UTF-8");
+    let native = run_native_elf(&bin, &[arg]);
+    assert_eq!(
+        native,
+        (0, b"reply=pong n=4 got_fd=1\n".to_vec(), Vec::new()),
+        "native run"
+    );
+    assert_eq!(run_dynamic_elf(&bin, &[arg], "socket"), native);
+}
+
+/// A handler the program never receives isn't a reason to refuse it, and a
+/// handler it would receive must never run. The faulting half carries the
+/// weight here: natively the marker prints, and translated it can't.
+#[test]
+fn elf_handler_installs_but_delivery_refuses() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-handler");
+    let bin = guest_handler(dir.path());
+    let native = run_native_elf(&bin, &[]);
+    assert_eq!(
+        native,
+        (0, b"installed=1 marker_absent=1\n".to_vec(), Vec::new()),
+        "native run"
+    );
+    assert_eq!(run_dynamic_elf(&bin, &[], "handler install"), native);
+
+    assert_eq!(
+        run_native_elf(&bin, &["fault"]),
+        (42, b"before\nhandler\n".to_vec(), Vec::new()),
+        "the handler really runs natively"
+    );
+    let (elf, _deadline) =
+        deadline::dynamic_elf_spawn(&bin, &["fault"]).expect("spawn handler dynamic elf");
+    let (res, stdout, stderr) = elf.run_with_output(DynamicSyscallPolicy::GlibcSingleThreaded);
+    let Err(RunError::Refuse(Refuse::SignalOwnership { signum, .. })) = res else {
+        panic!("expected Refuse::SignalOwnership on SIGSEGV delivery, got {res:?}");
+    };
+    assert_eq!(signum, libc::SIGSEGV);
+    assert_eq!(stdout, b"before\n", "no handler marker, nothing past the fault");
+    assert!(stderr.is_empty(), "guest stderr: {stderr:?}");
 }
 
 #[test]
