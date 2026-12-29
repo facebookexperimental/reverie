@@ -5368,6 +5368,7 @@ impl<T: Tracee> RemoteExecutable<T> {
                             es.counts.syscalls += 1;
                             *es.counts.syscall_nrs.entry(nr).or_insert(0) += 1;
                             es.counts.blocks_translated = t.blocks.len();
+                            es.counts.blocks_live = t.blocks.len();
                             es.counts.regions_admitted = 1;
                             es.counts.arenas_placed = 1;
                             es.counts.retranslations = self.retranslations;
@@ -5847,8 +5848,15 @@ pub struct ExitCounts {
     /// Blocks translated before guest execution started (initial closure or
     /// entry block).
     pub initial_blocks_translated: usize,
+    /// Blocks installed over the whole run, evicted ones included.
     pub blocks_translated: usize,
-    /// Indirect transfer targets newly discovered and translated at runtime.
+    /// Blocks still in the cache when the run ended.
+    pub blocks_live: usize,
+    /// Whole-cache evictions because an arena filled. The static runner
+    /// translates its closure once and never evicts.
+    pub cache_flushes: u64,
+    /// Indirect transfer targets that were absent when an indirect
+    /// transfer first named them, each once, in discovery order.
     pub discovered_indirect_targets: Vec<u64>,
     pub retranslations: u64,
     /// Every-build counter of `Checked::single_step` calls during the run.

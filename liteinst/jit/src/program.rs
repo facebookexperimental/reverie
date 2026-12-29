@@ -45,6 +45,7 @@
 //!   a signal handler installed but never delivered, because every
 //!   delivery stop refuses by name).
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -633,6 +634,7 @@ impl DynamicElfExecutable {
             initial_blocks_translated: self.jit.block_count(),
             ..Default::default()
         };
+        let mut discovered: BTreeSet<u64> = BTreeSet::new();
         self.guard.tracee.reset_resume_counts();
 
         loop {
@@ -709,18 +711,26 @@ impl DynamicElfExecutable {
                     counts.untranslated_edges += 1;
                     let target_pc = data.exit_src;
                     let disp_addr = data.exit_next;
+                    // The one cache address that outlives a translation.
+                    // If this translation evicts, the displacement names
+                    // dead code and the edge isn't patched.
+                    let epoch = self.jit.cache_epoch();
                     self.ensure_block(target_pc)?;
-                    let patched =
-                        self.jit
-                            .link_edge(arena_idx, disp_addr, target_pc, |addr, d| {
-                                self.guard.tracee.write_code(addr, d).map_err(|Errno(errno)| {
-                                    Refuse::CodeInstall {
-                                        src_pc: target_pc,
-                                        reason: "program direct-edge rel32 patch",
-                                        errno,
-                                    }
-                                })
-                            })?;
+                    let patched = self.jit.link_edge(
+                        arena_idx,
+                        epoch,
+                        disp_addr,
+                        target_pc,
+                        |addr, d| {
+                            self.guard.tracee.write_code(addr, d).map_err(|Errno(errno)| {
+                                Refuse::CodeInstall {
+                                    src_pc: target_pc,
+                                    reason: "program direct-edge rel32 patch",
+                                    errno,
+                                }
+                            })
+                        },
+                    )?;
                     counts.edges_patched += u64::from(patched);
                     state.rip = target_pc;
                 }
@@ -789,7 +799,7 @@ impl DynamicElfExecutable {
                     // Admit and translate target BEFORE pushing call return address.
                     let is_new_target = self.jit.block(r.target).is_none();
                     self.ensure_block(r.target)?;
-                    if is_new_target {
+                    if is_new_target && discovered.insert(r.target) {
                         counts.discovered_indirect_targets.push(r.target);
                     }
                     if r.kind == IndirectKind::Call {
@@ -958,7 +968,9 @@ impl DynamicElfExecutable {
                         tot_instructions += 1;
                         counts.syscalls += 1;
                         *counts.syscall_nrs.entry(nr).or_insert(0) += 1;
-                        counts.blocks_translated = self.jit.block_count();
+                        counts.blocks_translated = self.jit.translations();
+                        counts.blocks_live = self.jit.block_count();
+                        counts.cache_flushes = self.jit.cache_flushes();
                         counts.regions_admitted = self.jit.region_count();
                         counts.arenas_placed = self.jit.arenas().len();
                         counts.single_steps = self.guard.tracee.single_step_calls();
@@ -1073,6 +1085,15 @@ impl DynamicElfExecutable {
 
     pub fn run(self, policy: DynamicSyscallPolicy) -> Result<ProgramOutcome, RunError> {
         self.run_with_output(policy).0
+    }
+
+    /// Test seam: make the code cache fill sooner, so an ordinary
+    /// guest evicts it. The cap only goes down, and arenas keep their
+    /// physical size and placement.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn lower_code_cap_for_test(&mut self, cap: usize) {
+        self.jit.lower_code_cap(cap);
     }
 
     /// Negative control (test-seams only): bypass all JIT arenas and run the

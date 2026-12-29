@@ -343,6 +343,16 @@ fn guest_handler(dir: &Path) -> PathBuf {
     )
 }
 
+fn guest_cache_cycle(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_CACHE_CYCLE",
+        dir,
+        "hello_cache_cycle",
+        "hello_cache_cycle.c",
+        &["-O2"],
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Layer 3: Fail-closed hardware PMU retired conditional branch counter
 // ---------------------------------------------------------------------------
@@ -1671,9 +1681,23 @@ fn run_dynamic_elf_witnessed(
     expected_stdout: &[u8],
     expected_exit: i32,
 ) -> (ProgramOutcome, (i32, Vec<u8>, Vec<u8>), u64) {
+    run_dynamic_elf_witnessed_capped(label, prog, args, expected_stdout, expected_exit, None)
+}
+
+fn run_dynamic_elf_witnessed_capped(
+    label: &str,
+    prog: &Path,
+    args: &[&str],
+    expected_stdout: &[u8],
+    expected_exit: i32,
+    code_cap: Option<usize>,
+) -> (ProgramOutcome, (i32, Vec<u8>, Vec<u8>), u64) {
     let native = run_native_elf(prog, args);
-    let (elf, _deadline) =
+    let (mut elf, _deadline) =
         deadline::dynamic_elf_spawn(prog, args).expect("spawn dynamic elf under minijit");
+    if let Some(cap) = code_cap {
+        elf.lower_code_cap_for_test(cap);
+    }
     let pmu_fd = perf_open(elf.pid());
     let before = pmu_fd
         .as_ref()
@@ -2232,6 +2256,49 @@ fn elf_handler_installs_but_delivery_refuses() {
     assert_eq!(signum, libc::SIGSEGV);
     assert_eq!(stdout, b"before\n", "no handler marker, nothing past the fault");
     assert!(stderr.is_empty(), "guest stderr: {stderr:?}");
+}
+
+/// A cyclic working set under a cache too small for it. Stages come
+/// back after eviction through direct edges, returns and a
+/// function-pointer table, and the PMU equation still has to hold
+/// exactly, because the counters live in the tracer and a flush
+/// happens while the guest is stopped.
+#[test]
+fn elf_cache_eviction_cycles_and_matches_pmu() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-cache-cycle");
+    let bin = guest_cache_cycle(dir.path());
+    let native = run_native_elf(&bin, &[]);
+    assert_eq!(native.0, 0, "native cycle: {native:?}");
+    let (jit, _, _) = run_dynamic_elf_witnessed_capped(
+        "cache_cycle_eviction",
+        &bin,
+        &[],
+        &native.1,
+        0,
+        Some(32 * 1024),
+    );
+    let ec = &jit.exit_counts;
+    println!(
+        "EVICTION: flushes={} translations={} live={} discovered={}",
+        ec.cache_flushes,
+        ec.blocks_translated,
+        ec.blocks_live,
+        ec.discovered_indirect_targets.len()
+    );
+    assert!(ec.cache_flushes >= 2, "the small cache had to evict repeatedly: {ec:?}");
+    assert!(
+        ec.blocks_translated > ec.blocks_live,
+        "cumulative translations exceed the live cache: {ec:?}"
+    );
+    let mut targets = ec.discovered_indirect_targets.clone();
+    targets.sort_unstable();
+    targets.dedup();
+    assert_eq!(
+        targets.len(),
+        ec.discovered_indirect_targets.len(),
+        "rediscovered targets aren't recorded twice"
+    );
 }
 
 #[test]

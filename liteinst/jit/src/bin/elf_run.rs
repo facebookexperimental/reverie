@@ -248,13 +248,15 @@ fn main() -> ExitCode {
         ec.arenas_placed
     );
     println!(
-        "exit_status={} branches={} instructions={} exits={} initial_blocks={} blocks_translated={} discovered_indirect_targets={} poll_entries={} cache_entries={} edges_patched={} retranslations={}",
+        "exit_status={} branches={} instructions={} exits={} initial_blocks={} blocks_translated={} blocks_live={} cache_flushes={} discovered_indirect_targets={} poll_entries={} cache_entries={} edges_patched={} retranslations={}",
         outcome.exit_status,
         outcome.branches,
         outcome.instructions,
         outcome.exits,
         ec.initial_blocks_translated,
         ec.blocks_translated,
+        ec.blocks_live,
+        ec.cache_flushes,
         ec.discovered_indirect_targets.len(),
         ec.poll_entries,
         ec.cache_entries,
