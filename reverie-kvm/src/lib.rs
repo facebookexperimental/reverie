@@ -102,6 +102,8 @@ pub use tools::StraceEntry;
 pub use tools::StraceLog;
 pub use tools::StraceTool;
 pub use tools::SyscallCounter;
+pub use reverie_linuxemu::elf::InvalidSystemIdentity;
+pub use reverie_linuxemu::elf::SystemIdentity;
 pub use vm::KvmBackend;
 pub use vm::VMCALL_SYSCALL_TRANSPORT;
 

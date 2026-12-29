@@ -1045,7 +1045,7 @@ fn execute_basic_syscall_inner(
             // AUTONOMOUS-BOT-IMPLEMENTED
             personality(state, args[0])
         }
-        _ if number == libc::SYS_uname as u64 => uname(&mut ProviderMemory(memory), args[0]),
+        _ if number == libc::SYS_uname as u64 => uname(&mut ProviderMemory(memory), state, args[0]),
         _ if number == libc::SYS_rt_sigaction as u64 => rt_sigaction(memory, state, args),
         _ if number == libc::SYS_rt_sigprocmask as u64 => rt_sigprocmask(memory, state, args),
         _ if number == libc::SYS_rt_sigpending as u64 => {

@@ -67,9 +67,9 @@ use super::mm::FLAG_SYNC;
 pub(crate) struct HostVmFacts {
     /// Whether the host kernel prints `VM_MAYBE_GUARD` (`gu`), which a
     /// guard installed with `MADV_GUARD_INSTALL` sets on its mapping in
-    /// kernels after 6.17. The guest is told the host's kernel release
-    /// (`uname(2)`), so the guest's kernel prints it exactly when the host's
-    /// does. Read by installing a guard on a page of the backend's own and
+    /// kernels after 6.17. The guest may be told another release, but its
+    /// mappings follow the host kernel, so the flag prints exactly when the
+    /// host's does. Read by installing a guard on a page of the backend's own and
     /// reading that page's `VmFlags` from its own `smaps`; a kernel that
     /// refuses the advice (EINVAL) has no guards, and prints no `gu`.
     pub(crate) guard_flag_printed: Option<bool>,

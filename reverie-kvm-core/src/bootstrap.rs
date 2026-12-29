@@ -936,10 +936,10 @@ pub(crate) fn install_user_windows(memory: &mut GuestMemory) -> Result<()> {
 //
 // Deterministic kernel version advertised by the vDSO note. Encoded as
 // `(major << 16) | (minor << 8) | patch`, this is `LINUX_VERSION_CODE` for
-// "6.0.0". It is not tied to `uname(2)`: the executor's `uname` in
-// reverie-linuxemu/src/executor/identity.rs forwards the host's answer, and the
-// Tool decides the release the guest sees. Keeping the value fixed preserves
-// determinism regardless of the real host kernel.
+// "6.0.0". The executor's `uname(2)` answers the run's configured identity
+// and defaults to this release, so a direct run's two release strings agree;
+// a caller that configures another machine owns the difference. Neither
+// reads the real host kernel.
 const GUEST_LINUX_VERSION_MAJOR: u32 = 6;
 const GUEST_LINUX_VERSION_MINOR: u32 = 0;
 const GUEST_LINUX_VERSION_PATCH: u32 = 0;
@@ -950,7 +950,7 @@ const _: () = assert!(GUEST_LINUX_VERSION_CODE == reverie::vdso::CANONICAL_LINUX
 
 /// Writes the canonical vDSO at [`VDSO_ADDRESS`]. Its kernel-version note
 /// reports [`GUEST_LINUX_VERSION_CODE`], the release the executor's `uname(2)`
-/// reports.
+/// reports unless the run configured another identity.
 fn write_vdso(memory: &mut GuestMemory) -> Result<()> {
     memory.write_raw(VDSO_ADDRESS, reverie::vdso::canonical_vdso_image())
 }

@@ -18,11 +18,11 @@
 # an `external-root` line; a new one needs a justify-external-root line, since
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
-total 7455
+total 7453
 total-allow 16
 total-test-only 0
 total-unreached 389
-total-outside 7423
+total-outside 7421
 total-external-root 0
 experimental/nostd-print/src/unsafe.rs 1
 experimental/reverie-rpc-macros/src/expand.rs 2
@@ -339,7 +339,7 @@ reverie-linuxemu/src/executor/file.rs 51
 reverie-linuxemu/src/executor/futex.rs 1
 reverie-linuxemu/src/executor/host_mount.rs 4
 reverie-linuxemu/src/executor/host_probe.rs 9
-reverie-linuxemu/src/executor/identity.rs 4
+reverie-linuxemu/src/executor/identity.rs 2
 reverie-linuxemu/src/executor/inotify.rs 7
 reverie-linuxemu/src/executor/ioctl.rs 2
 reverie-linuxemu/src/executor/mapping_list.rs 9
@@ -606,7 +606,7 @@ outside reverie-examples 44
 outside reverie-inguest 2062
 outside reverie-kvm 103
 outside reverie-kvm-core 87
-outside reverie-linuxemu 773
+outside reverie-linuxemu 771
 outside reverie-liteinst 1342
 outside reverie-liteinst-artifact 13
 outside reverie-liteinst-preload 40

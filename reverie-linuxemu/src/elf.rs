@@ -1288,6 +1288,88 @@ pub struct Credentials {
     pub credential_root: crate::credentials::RootIds,
 }
 
+/// The system a run's guests are told they run on: the six `uname(2)`
+/// fields, fixed for the run and kept by its forks, clones and execs.
+///
+/// The executor never asks the host, so no host value can reach a guest,
+/// including through a copy that faults partway and leaves its prefix in
+/// guest memory or in a shared file. A caller that wants its own machine
+/// described sets one before the run. The default release is 6.0.0, the
+/// canonical vDSO note's, so the two release strings a guest can read
+/// agree; this emulator's tests may hold it to newer behaviour in places,
+/// but a reference isn't a claim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemIdentity {
+    /// Sysname, nodename, release, version, machine and domainname, each
+    /// NUL-terminated in its 65-byte kernel field.
+    fields: [[u8; 65]; 6],
+}
+
+/// A `uname` field that doesn't fit the kernel's structure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvalidSystemIdentity {
+    field: &'static str,
+}
+
+impl std::fmt::Display for InvalidSystemIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "system identity {} is longer than 64 bytes or contains a NUL",
+            self.field
+        )
+    }
+}
+
+impl std::error::Error for InvalidSystemIdentity {}
+
+impl SystemIdentity {
+    /// An identity from its six fields in kernel order. Each field is at
+    /// most 64 bytes with no NUL, so a stored value always fits the
+    /// 65-byte field Linux copies out; anything else is refused by name
+    /// rather than truncated silently.
+    pub fn new(
+        sysname: &[u8],
+        nodename: &[u8],
+        release: &[u8],
+        version: &[u8],
+        machine: &[u8],
+        domainname: &[u8],
+    ) -> std::result::Result<Self, InvalidSystemIdentity> {
+        let mut fields = [[0; 65]; 6];
+        for (stored, (name, value)) in fields.iter_mut().zip([
+            ("sysname", sysname),
+            ("nodename", nodename),
+            ("release", release),
+            ("version", version),
+            ("machine", machine),
+            ("domainname", domainname),
+        ]) {
+            if value.len() > 64 || value.contains(&0) {
+                return Err(InvalidSystemIdentity { field: name });
+            }
+            stored[..value.len()].copy_from_slice(value);
+        }
+        Ok(Self { fields })
+    }
+
+    /// The 390 bytes `uname` copies to the guest.
+    pub(crate) fn utsname(&self) -> [u8; 65 * 6] {
+        let mut bytes = [0; 65 * 6];
+        for (index, field) in self.fields.iter().enumerate() {
+            bytes[index * 65..(index + 1) * 65].copy_from_slice(field);
+        }
+        bytes
+    }
+}
+
+impl Default for SystemIdentity {
+    fn default() -> Self {
+        Self::new(b"Linux", b"localhost", b"6.0.0", b"#1 SMP", b"x86_64", b"(none)")
+            .expect("the default identity fits")
+    }
+}
+
 #[derive(Debug)]
 pub struct LoadedStaticElf {
     pub entry_point: u64,
@@ -1512,6 +1594,10 @@ pub struct LoadedStaticElf {
     /// instruction (`ElfExecutor::with_output`); none until then. Forks,
     /// clones and execs keep them, so that a run reads the host once.
     pub(crate) host_vm_facts: crate::executor::vm_flags::HostVmFacts,
+    /// The system `uname` describes to this run's guests, set once as the
+    /// executor makes the run's first task and kept by forks, clones and
+    /// execs (`SystemIdentity`).
+    pub system_identity: SystemIdentity,
     pub fdinfo_files:
         std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::FdinfoDescription>>,
     // AUTONOMOUS-BOT-IMPLEMENTED: Preserve deterministic file-object identity.
@@ -1780,6 +1866,7 @@ impl LoadedStaticElf {
             synthetic_proc_nofollow_fds,
             regular_create_directory_policy: self.regular_create_directory_policy,
             host_vm_facts: self.host_vm_facts,
+            system_identity: self.system_identity.clone(),
             fdinfo_files,
             fd_object_inodes,
             file_identity_table: self.file_identity_table.clone(),
@@ -1813,6 +1900,7 @@ impl LoadedStaticElf {
             std::sync::Arc::new(AtomicU8::new(previous.thp_disabled.load(Ordering::SeqCst)));
         let regular_create_directory_policy = previous.regular_create_directory_policy;
         let host_vm_facts = previous.host_vm_facts;
+        let system_identity = previous.system_identity.clone();
         let cloexec_fds = previous.cloexec_fds;
         // The close-on-exec bindings drop once the epoll domain lock, a leaf,
         // is released, and their epoll entries join the call's retired ones,
@@ -2029,6 +2117,7 @@ impl LoadedStaticElf {
         self.synthetic_proc_nofollow_fds = synthetic_proc_nofollow_fds;
         self.regular_create_directory_policy = regular_create_directory_policy;
         self.host_vm_facts = host_vm_facts;
+        self.system_identity = system_identity;
         self.fdinfo_files = fdinfo_files;
         self.fd_object_inodes = fd_object_inodes;
         self.file_identity_table = file_identity_table;
@@ -2852,6 +2941,7 @@ fn load_executable(
         synthetic_proc_nofollow_fds: std::collections::BTreeSet::new(),
         regular_create_directory_policy: initialize_regular_create_directory_policy()?,
         host_vm_facts: crate::executor::vm_flags::HostVmFacts::UNCAPTURED,
+        system_identity: SystemIdentity::default(),
         fdinfo_files: std::collections::BTreeMap::new(),
         fd_object_inodes: std::collections::BTreeMap::new(),
         file_identity_table: std::sync::Arc::new(std::sync::Mutex::new(GuestFileIdentityTable {

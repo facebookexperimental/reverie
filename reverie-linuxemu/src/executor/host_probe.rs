@@ -11,8 +11,8 @@
 //! description in this process and reading the block the kernel prints for
 //! it in this process's own `smaps` (`show_smap` in `fs/proc/task_mmu.c`).
 //!
-//! The host kernel is the kernel the guest is told it runs (`uname(2)` gives
-//! the host's release), and a probe hands it the same `struct file` and the
+//! The mapping code still follows the host kernel, whatever kernel the
+//! guest is told it runs, and a probe hands it the same `struct file` and the
 //! same `mmap(2)` arguments, so it runs the same code on the same inputs:
 //! `do_mmap`, then the file's own mmap hook. That holds where the file's
 //! filesystem does not show which hook runs, as overlayfs does not

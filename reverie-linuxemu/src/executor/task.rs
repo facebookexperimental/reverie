@@ -672,7 +672,19 @@ impl ElfExecutor {
     /// now, before the guest's first instruction, and logs them at INFO
     /// under the caller's subscriber, once for the run: the run's forks,
     /// clones and execs keep them.
-    pub fn with_output(mut state: LoadedStaticElf, output: Option<CapturedOutput>) -> Self {
+    pub fn with_output(state: LoadedStaticElf, output: Option<CapturedOutput>) -> Self {
+        let identity = state.system_identity.clone();
+        Self::with_output_and_system_identity(state, output, identity)
+    }
+
+    /// [`Self::with_output`] for a run whose guests are told they run on
+    /// `identity`, which its forks, clones and execs keep.
+    pub fn with_output_and_system_identity(
+        mut state: LoadedStaticElf,
+        output: Option<CapturedOutput>,
+        identity: crate::elf::SystemIdentity,
+    ) -> Self {
+        state.system_identity = identity;
         state.host_vm_facts = super::vm_flags::HostVmFacts::capture_for_run();
         let file_table;
         let _retirement = state.file_retirement.hold();

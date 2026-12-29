@@ -1337,8 +1337,8 @@ fn provider_disposition(error: Error) -> Result<ProviderOutcome> {
 ///   commands and `prctl` options, among others) answer a bare `-ENOSYS`
 ///   without a refusal, as do the admission checks above. An absent refusal
 ///   therefore does not establish that a request was supported.
-/// - The clock reads, `uname`, `getrandom` and the random devices go to the
-///   host. The
+/// - The clock reads, `getrandom` and the random devices go to the host.
+///   `uname` answers the run's configured identity instead. The
 ///   executor still makes up some values a guest sees: the synthetic `/proc`
 ///   files, and its signal model's decisions, which
 ///   Detcore owns too and which are scheduled for deletion; and a fixed
@@ -6484,7 +6484,11 @@ impl KvmBackend {
         let failure = RunFailure::new(&global_state);
         self.set_tool_failure(Some(FailureContext::new(failure.clone(), pid, pid)));
         let entry_scope = self.start_entry_driver();
-        let executor = ElfExecutor::with_output(loaded, capture_owner.clone());
+        let executor = ElfExecutor::with_output_and_system_identity(
+            loaded,
+            capture_owner.clone(),
+            self.system_identity.clone(),
+        );
         // Atomic run-level installation precedes Tool/thread construction and
         // the first handle_thread_start. No capability is inferred from a PID.
         // A Tool that requires the control and declines it is refused here,

@@ -567,9 +567,8 @@ pub(super) fn personality(state: &mut LoadedStaticElf, raw: u64) -> i64 {
     // layout bit); other execution domains or address-layout changes are not
     // implemented. Refuse before publishing state rather than reporting a flag with no effect.
     // UNAME26 is kept and reported: its one effect in Linux is the release
-    // `uname` reports, which the Tool decides (Detcore replaces the release on
-    // every backend, ptrace's included). A run without a Tool sees the host's
-    // release unchanged, unlike Linux, which reports `2.6.<60 + minor>`.
+    // `uname` reports. This executor answers the run's configured release
+    // unchanged, unlike Linux, which reports `2.6.<60 + minor>`.
     if requested & !PERSONALITY_UNAME26 != previous & !PERSONALITY_UNAME26 {
         return negative_errno(libc::ENOSYS);
     }
@@ -577,30 +576,18 @@ pub(super) fn personality(state: &mut LoadedStaticElf, raw: u64) -> i64 {
     i64::from(previous)
 }
 
-/// `uname(2)` from the host, whatever the guest's personality. Detcore
-/// answers the kernel fields itself (`sysname`, `release` and `version`, so
-/// a guest's UNAME26 personality never shows) and passes the rest
-/// (`machine`, and `nodename` and `domainname` in a UTS namespace) through.
-/// Without a Tool, a UNAME26 guest sees the host's release, where Linux
-/// reports its `2.6.<60 + minor>` form.
-///
-/// In a Hermit run, every completed call's result is Detcore's. One failed
-/// call is not: a `utsname` buffer spanning two writable MAP_SHARED pages
-/// whose backing file was truncated so that the second page faults receives
-/// the fields that fit in the first page (with the buffer 195 bytes before
-/// the page end, `sysname`, `nodename` and `release`) before the fault. The
-/// run then stops before Detcore sees the result, and those host values, the
-/// host's release included, stay in the file. Before, a UNAME26 guest's
-/// release there was this executor's compatibility form. A buffer that is
-/// not accessible fails before anything is written.
+/// `uname(2)` from the run's configured identity, whatever the guest's
+/// personality. No host call is made, so no host value reaches the guest:
+/// a buffer spanning two writable MAP_SHARED pages whose backing file was
+/// truncated, so that the second page faults during the store, keeps the
+/// configured fields that fit in the first page and nothing else. A buffer
+/// that isn't accessible fails before anything is written. A UNAME26 guest
+/// sees the configured release where Linux would report its
+/// `2.6.<60 + minor>` form, which stays a documented gap.
 pub(super) fn uname<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
+    state: &LoadedStaticElf,
     address: u64,
 ) -> i64 {
-    // SAFETY: zero is a valid utsname, and the pointer names a live one.
-    let mut host = unsafe { std::mem::zeroed::<libc::utsname>() };
-    if unsafe { libc::uname(&mut host) } != 0 {
-        return io_error(std::io::Error::last_os_error());
-    }
-    write_struct(memory, address, &host)
+    write_bytes(memory, address, &state.system_identity.utsname())
 }

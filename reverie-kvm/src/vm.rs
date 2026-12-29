@@ -82,6 +82,7 @@ use crate::clock::StepMode;
 use crate::clock::VcpuMemory;
 use crate::elf::ExecInterpreter;
 use crate::elf::LoadedStaticElf;
+use crate::elf::SystemIdentity;
 use crate::elf::TaskLifecycleTable;
 use crate::elf::load_static_elf;
 use crate::elf::load_static_elf_file;
@@ -2146,6 +2147,8 @@ pub struct KvmBackend {
     pub(crate) root_pid: i32,
     /// Task IDs each new guest task spends (`set_ids_per_task`).
     pub(crate) ids_per_task: i32,
+    /// The system a run's guests are told they run on (`set_system_identity`).
+    pub(crate) system_identity: SystemIdentity,
     // Bytes reserved below a signal frame's ceiling for the XSAVE image
     // (`set_signal_xsave_reservation`), fixed before an image loads and
     // inherited by every fork, vfork and thread child. An exec keeps this
@@ -2592,6 +2595,7 @@ impl KvmBackend {
             native_exit_broker: None,
             root_pid: 1,
             ids_per_task: reverie::task_ids::LINUX_IDS_PER_TASK,
+            system_identity: SystemIdentity::default(),
             signal_xsave_reservation: XSAVE_SIGNAL_SIZE,
             exit_collector: None,
             abandoned_runs: Arc::default(),
@@ -2764,6 +2768,17 @@ impl KvmBackend {
         if let Some(loaded) = self.static_elf.as_mut() {
             loaded.ids_per_task = ids_per_task;
         }
+        Ok(())
+    }
+
+    /// Tells a run's guests they run on `identity`, which `uname` answers
+    /// in full, machine included. Call it before running: the executor
+    /// takes it as it makes the run's first task, and forks, clones and
+    /// execs keep it. Without it, a guest sees the default Linux this
+    /// backend's emulator claims, never the supervisor host's.
+    pub fn set_system_identity(&mut self, identity: SystemIdentity) -> Result<()> {
+        AbandonedRuns::admit(&self.abandoned_runs)?;
+        self.system_identity = identity;
         Ok(())
     }
 
@@ -6743,7 +6758,7 @@ impl KvmBackend {
         let loaded = self.static_elf.take().ok_or(Error::StaticElfNotInstalled)?;
         // A new root executor starts with an empty segment slot.
         self.clear_pending_segment();
-        let mut executor = ElfExecutor::with_output(loaded, None);
+        let mut executor = ElfExecutor::with_output_and_system_identity(loaded, None, self.system_identity.clone());
         let result = self.run_static_elf_process(&mut executor);
         let (status, _, _) = result.map_err(|error| self.finish_direct_process_error(error))?;
         Ok(conventional_exit_code(status))
@@ -6765,7 +6780,11 @@ impl KvmBackend {
         let loaded = self.static_elf.take().ok_or(Error::StaticElfNotInstalled)?;
         // A new root executor starts with an empty segment slot.
         self.clear_pending_segment();
-        let mut executor = ElfExecutor::with_output(loaded, capture_owner.clone());
+        let mut executor = ElfExecutor::with_output_and_system_identity(
+            loaded,
+            capture_owner.clone(),
+            self.system_identity.clone(),
+        );
         let result = self.run_static_elf_process(&mut executor);
         let (status, stdout, stderr) =
             result.map_err(|error| self.finish_direct_process_error(error))?;

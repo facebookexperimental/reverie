@@ -40,7 +40,8 @@ pub const CANONICAL_VDSO_SIZE: u64 = 4096;
 
 /// The `LINUX_VERSION_CODE` in the canonical vDSO's kernel-version note,
 /// which glibc reads (`_dl_discover_osversion`) instead of calling `uname(2)`:
-/// 6.0.0, the release reverie-kvm reports through `uname(2)`.
+/// 6.0.0, the release reverie-kvm reports through `uname(2)` unless the run
+/// configured another identity.
 pub const CANONICAL_LINUX_VERSION_CODE: u32 = 6 << 16;
 
 /// Each function the image exports, by its `__vdso_` name, with its alias and

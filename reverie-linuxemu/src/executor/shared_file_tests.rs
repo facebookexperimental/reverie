@@ -2606,4 +2606,55 @@ mod shared_file_dispatch_tests {
         );
         assert!(f.memory.entry_gate().pending_failure().is_none());
     }
+
+    /// A `uname` buffer spanning two writable MAP_SHARED pages whose file
+    /// was truncated under the second one: the copy stores the fields that
+    /// fit and then fails terminally, before any Tool sees a result. What
+    /// stays in the file has to be the run's configured identity. This is
+    /// the case that used to leave the supervisor host's sysname, nodename
+    /// and release in a guest's file.
+    #[test]
+    fn uname_truncated_shared_copy_leaves_the_configured_prefix() {
+        let mut f = Fixture::new();
+        let fd = f.open(true);
+        let address = f.state.mm.mmap_next;
+        assert_eq!(
+            syscall_result(
+                &mut f.memory,
+                &mut f.state,
+                libc::SYS_mmap,
+                [
+                    0,
+                    2 * PAGE_SIZE,
+                    (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                    libc::MAP_SHARED as u64,
+                    fd as u64,
+                    0,
+                ],
+            ),
+            address as i64
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&f.path)
+            .unwrap();
+        file.set_len(PAGE_SIZE).unwrap();
+        // Three whole fields fit in the surviving page.
+        let output = address + PAGE_SIZE - 195;
+        let mut executor = f.take_executor();
+        let error = executor
+            .execute_checked(
+                &SyscallRequest::new(libc::SYS_uname as u64, [output, 0, 0, 0, 0, 0]),
+                &f.memory,
+            )
+            .unwrap_err();
+        assert!(matches!(error.primary(), crate::Error::SharedFileCopy {
+            operation: "write", address: actual, requested: 390,
+            transferred: 195, prior_transferred: 0, source,
+        } if *actual == output && source.raw_os_error() == Some(libc::EFAULT)), "{error:?}");
+        let mut expected = f.expected[..PAGE_SIZE as usize].to_vec();
+        expected[PAGE_SIZE as usize - 195..].copy_from_slice(&default_utsname()[..195]);
+        assert_eq!(std::fs::read(&f.path).unwrap(), expected);
+    }
 }
