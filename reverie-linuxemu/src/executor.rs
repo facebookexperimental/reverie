@@ -32,6 +32,9 @@ use std::sync::atomic::Ordering;
 use futures::FutureExt;
 use reverie::ExitStatus;
 use reverie::Signal;
+use reverie::provider::lifecycle::CallRecord;
+use reverie::provider::lifecycle::LifecycleObserver;
+use reverie::provider::lifecycle::TaskRecord;
 
 use crate::GuestMemory;
 use crate::SyscallRequest;
@@ -187,12 +190,26 @@ struct OpenHow {
     resolve: u64,
 }
 
+/// Why an executor holds a pending exit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingExitCause {
+    /// The task called `exit` or `exit_group`.
+    Call,
+    /// A fatal signal, by number.
+    Signal(i32),
+    /// The tool or the backend ended the thread.
+    Retired,
+}
+
 pub(crate) enum SyscallAction {
     Continue {
         result: i64,
         segment: Option<(SegmentBase, u64)>,
     },
-    Exit(ExitStatus),
+    /// A pending exit and why it's pending. The site that knows names
+    /// the cause, because dispatch makes this action both for `exit`
+    /// and for a self-sent fatal signal.
+    Exit(ExitStatus, PendingExitCause),
     Failure(crate::Error),
 }
 
@@ -508,6 +525,22 @@ pub struct ElfExecutor {
     // joins them. Keyed by PID, which is never reissued within a run.
     namespace_orphanage: Arc<Mutex<std::collections::BTreeMap<i32, PendingProcess>>>,
     process_action: Option<ProcessAction>,
+    /// Whoever the backend tells when a lifecycle record opens or closes.
+    /// Only tests install one today, and children inherit it.
+    lifecycle_observer: Option<LifecycleObserver>,
+    /// This task's next lifecycle-call number. Other syscalls don't count.
+    lifecycle_calls: u64,
+    /// The staged action's call record, held beside the action so neither
+    /// can be dropped alone.
+    staged_record: Option<CallRecord>,
+    /// The pending exit's call record, when a call made that exit.
+    exit_record: Option<CallRecord>,
+    /// This task's life, closed when its exit is taken, or as dropped
+    /// when the executor goes with no exit.
+    task_record: Option<TaskRecord>,
+    /// Why the pending exit is pending. Only the sites that set an exit
+    /// name it, so the commit doesn't have to guess from the status.
+    exit_cause: Option<PendingExitCause>,
     pending_segment: Option<(SegmentBase, u64)>,
     current_user_stack_pointer: Option<u64>,
     exit_status: Option<ExitStatus>,
@@ -709,6 +742,7 @@ pub fn test_loaded_state_for_vm(cwd: &std::path::Path) -> LoadedStaticElf {
 mod tests {
     include!("../tests/support/executor_terminal_tests.rs");
     include!("executor/parent_death_tests.rs");
+    include!("executor/lifecycle_record_tests.rs");
     include!("executor/personality_tests.rs");
     include!("executor/pipe_owner_tests.rs");
     include!("executor/ioctl_nonblocking_tests.rs");
@@ -1520,7 +1554,7 @@ mod tests {
             } => {
                 panic!("filesystem syscall changed a segment base")
             }
-            SyscallAction::Exit(code) => panic!("filesystem syscall exited with {code:?}"),
+            SyscallAction::Exit(code, _) => panic!("filesystem syscall exited with {code:?}"),
             SyscallAction::Failure(error) => {
                 panic!("filesystem syscall failed internally: {error}")
             }
@@ -1548,7 +1582,7 @@ mod tests {
             SyscallAction::Continue {
                 segment: Some(_), ..
             } => panic!("filesystem syscall changed a segment base"),
-            SyscallAction::Exit(code) => panic!("filesystem syscall exited with {code:?}"),
+            SyscallAction::Exit(code, _) => panic!("filesystem syscall exited with {code:?}"),
             SyscallAction::Failure(error) => {
                 panic!("filesystem syscall failed internally: {error}")
             }
@@ -31028,7 +31062,7 @@ mod tests {
                                 SyscallAction::Continue { .. } => {
                                     panic!("zero read changed segment")
                                 }
-                                SyscallAction::Exit(status) => {
+                                SyscallAction::Exit(status, _) => {
                                     panic!("zero read exited: {status:?}")
                                 }
                                 SyscallAction::Failure(error) => {
@@ -31121,7 +31155,7 @@ mod tests {
                         segment: None,
                     } => assert_eq!(result, expected),
                     SyscallAction::Continue { .. } => panic!("zero read changed segment"),
-                    SyscallAction::Exit(status) => panic!("zero read exited: {status:?}"),
+                    SyscallAction::Exit(status, _) => panic!("zero read exited: {status:?}"),
                     SyscallAction::Failure(error) => panic!("zero read failed: {error}"),
                 }
                 assert_eq!(state.stdin.as_ref().unwrap().as_raw_fd(), raw);
@@ -31180,7 +31214,7 @@ mod tests {
                 SyscallAction::Continue { result, .. } => {
                     panic!("terminal zero read returned {result}")
                 }
-                SyscallAction::Exit(status) => panic!("terminal zero read exited: {status:?}"),
+                SyscallAction::Exit(status, _) => panic!("terminal zero read exited: {status:?}"),
             }
             assert_eq!(state.stdin.as_ref().unwrap().as_raw_fd(), raw);
             assert_read_zero_canaries(&memory);
@@ -44251,7 +44285,7 @@ mod tests {
                 &mut state,
                 &SyscallRequest::new(libc::SYS_exit as u64, [raw, 0, 0, 0, 0, 0]),
             ) {
-                SyscallAction::Exit(status) => {
+                SyscallAction::Exit(status, _) => {
                     assert_eq!(status, ExitStatus::Exited(expected));
                 }
                 SyscallAction::Continue { .. } => {
@@ -44425,7 +44459,7 @@ mod tests {
                 libc::SYS_tkill as u64,
                 &[pid as u64, libc::SIGKILL as u64, 0, 0, 0, 0],
             ),
-            SyscallAction::Exit(_)
+            SyscallAction::Exit(..)
         ));
     }
 
@@ -44756,7 +44790,7 @@ mod tests {
                 libc::SYS_kill as u64,
                 &[unkillable_pid as u64, libc::SIGKILL as u64, 0, 0, 0, 0],
             ),
-            SyscallAction::Exit(_)
+            SyscallAction::Exit(..)
         ));
     }
 
@@ -45018,7 +45052,7 @@ mod tests {
     fn result_of(action: SyscallAction) -> i64 {
         match action {
             SyscallAction::Continue { result, .. } => result,
-            SyscallAction::Exit(code) => panic!("expected Continue, got Exit({code:?})"),
+            SyscallAction::Exit(code, _) => panic!("expected Continue, got Exit({code:?})"),
             SyscallAction::Failure(error) => {
                 panic!("expected Continue, got internal failure: {error}")
             }

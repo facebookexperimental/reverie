@@ -240,7 +240,7 @@ mod shared_file_dispatch_tests {
             SyscallAction::Continue { result, .. } => {
                 panic!("terminal refusal became syscall result {result}")
             }
-            SyscallAction::Exit(status) => panic!("terminal refusal became exit {status:?}"),
+            SyscallAction::Exit(status, _) => panic!("terminal refusal became exit {status:?}"),
         }
     }
 

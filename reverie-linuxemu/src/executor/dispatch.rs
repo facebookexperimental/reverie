@@ -411,7 +411,10 @@ fn execute_basic_syscall_inner(
     let capture_metadata = output.as_ref().map(|output| output.metadata());
 
     if number == libc::SYS_exit as u64 || number == libc::SYS_exit_group as u64 {
-        return SyscallAction::Exit(ExitStatus::Exited((args[0] as i32) & 0xff));
+        return SyscallAction::Exit(
+            ExitStatus::Exited((args[0] as i32) & 0xff),
+            PendingExitCause::Call,
+        );
     }
     if let Some(error) = fdinfo_private_carrier_error(state, number, args) {
         return continue_with(error);
@@ -1144,6 +1147,67 @@ impl ElfExecutor {
         self.execute_checked_inner(request, memory, Some(terminal_read))
     }
 
+    /// The lifecycle kind this call attempts, or `None` for an ordinary
+    /// call. A clone's flags decide thread, vfork or fork.
+    fn lifecycle_kind(
+        &self,
+        request: &SyscallRequest,
+        memory: &GuestMemory,
+    ) -> Option<reverie::provider::lifecycle::CallKind> {
+        use reverie::provider::lifecycle::CallKind;
+        let number = request.number();
+        if number == libc::SYS_fork as u64 {
+            Some(CallKind::Fork)
+        } else if number == libc::SYS_vfork as u64 {
+            Some(CallKind::Vfork)
+        } else if number == libc::SYS_clone as u64 || number == libc::SYS_clone3 as u64 {
+            let flags = if number == libc::SYS_clone as u64 {
+                request.args()[0]
+            } else {
+                // The flags are read on their own, not through the whole
+                // request: a thread with a bad stack pair or an unsupported
+                // field is still a thread, and a size dispatch refuses still
+                // names what the guest asked for. Unreadable memory is the
+                // only guess, and it records a fork. Dispatch reads the
+                // struct again, so a sibling that rewrites the flags between
+                // the two reads can still make the kind disagree with the
+                // action; deciding once and passing it through belongs with
+                // the rows, where a guest can show it.
+                let mut bytes = [0; 8];
+                match ProviderMemory(memory).read_exact(request.args()[0], &mut bytes) {
+                    Ok(()) => u64::from_le_bytes(bytes),
+                    Err(_) => 0,
+                }
+            };
+            if flags & libc::CLONE_THREAD as u64 != 0 {
+                Some(CallKind::Thread)
+            } else if flags & libc::CLONE_VFORK as u64 != 0 {
+                Some(CallKind::Vfork)
+            } else {
+                Some(CallKind::Fork)
+            }
+        } else if number == libc::SYS_execve as u64 || number == libc::SYS_execveat as u64 {
+            Some(CallKind::Exec)
+        } else if number == libc::SYS_exit as u64 || number == libc::SYS_exit_group as u64 {
+            Some(CallKind::Exit)
+        } else {
+            None
+        }
+    }
+
+    /// Installs the observer tests read lifecycle records through.
+    pub fn set_lifecycle_observer(
+        &mut self,
+        observer: reverie::provider::lifecycle::LifecycleObserver,
+    ) {
+        assert!(
+            self.lifecycle_observer.is_none(),
+            "a lifecycle observer is installed once, at the start of a run"
+        );
+        self.lifecycle_observer = Some(observer);
+        self.open_task_record(reverie::provider::lifecycle::TaskOrigin::StartOfRun);
+    }
+
     fn execute_checked_inner(
         &mut self,
         request: &SyscallRequest,
@@ -1169,6 +1233,23 @@ impl ElfExecutor {
         // then, before the guest continues (`PrivateCopies`); a replacement
         // that fails there ends the run by name (`CallScope::end`).
         let call = self.state.private_copy_gate.call_scope();
+        // This function owns the call record from issue until a staged
+        // action or the pending exit takes it. A run error drops the local
+        // record, which closes it as backend failure on every route.
+        let mut lifecycle = self.lifecycle_kind(request, memory).map(|kind| {
+            let key = reverie::provider::lifecycle::CallKey {
+                task: reverie::provider::lifecycle::TaskKey::Minted {
+                    tid: reverie::Pid::from_raw(self.state.tid),
+                    birth: self.task_generation,
+                },
+                call: self.lifecycle_calls,
+            };
+            self.lifecycle_calls += 1;
+            let mut record = CallRecord::open(key, kind, self.lifecycle_observer.clone());
+            record.issue();
+            record
+        });
+        let staged_before = self.process_action.is_some();
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)
             .map_err(|error| memory.capture_shared_file_error(error));
@@ -1182,10 +1263,33 @@ impl ElfExecutor {
         // (`LoadedStaticElf::retired_epolls`).
         self.state.retired_epolls.clear();
         if let Some(failure) = memory.entry_gate().pending_failure() {
+            // The local record drops here, so a run error found after
+            // dispatch can't leave a staged record open.
             return Err(failure.error());
         }
         let value = result?;
         ended?;
+        if let Some(record) = lifecycle.take() {
+            use reverie::provider::lifecycle::CallClose;
+            if !staged_before && self.process_action.is_some() {
+                self.staged_record = Some(record);
+            } else if self.exit_status.is_some()
+                && self.exit_cause == Some(PendingExitCause::Call)
+                && value >= 0
+            {
+                // A second exit before the first is finished replaces
+                // its status today, so its record replaces the old one,
+                // which drops as backend failure. Finishing leftovers
+                // in `inject` removes that route.
+                drop(self.exit_record.replace(record));
+            } else if value < 0 {
+                record.close(CallClose::Failed(value));
+            } else {
+                // A lifecycle call that succeeded without staging an
+                // action or an exit made nothing this backend can name.
+                record.close(CallClose::BackendFailure);
+            }
+        }
         Ok(value)
     }
 
@@ -1448,8 +1552,17 @@ impl ElfExecutor {
                 }
                 Ok(result)
             }
-            SyscallAction::Exit(code) => {
+            SyscallAction::Exit(code, cause) => {
+                // A self-sent fatal signal makes this same action, and it
+                // killed the caller first, so a pending exit call doesn't
+                // claim the signal's status.
+                if matches!(cause, PendingExitCause::Signal(_)) {
+                    if let Some(record) = self.exit_record.take() {
+                        record.close(reverie::provider::lifecycle::CallClose::CallerGone);
+                    }
+                }
                 self.exit_status = Some(code);
+                self.exit_cause = Some(cause);
                 self.forced_exit = false;
                 self.exit_group = request.number() != libc::SYS_exit as u64;
                 Ok(0)
@@ -1600,11 +1713,11 @@ mod routing_tests {
     fn exit_arms_return_exit_action_before_fallback() {
         assert!(matches!(
             probe(libc::SYS_exit as u64, [7, 0, 0, 0, 0, 0]),
-            SyscallAction::Exit(ExitStatus::Exited(7))
+            SyscallAction::Exit(ExitStatus::Exited(7), PendingExitCause::Call)
         ));
         assert!(matches!(
             probe(libc::SYS_exit_group as u64, [3, 0, 0, 0, 0, 0]),
-            SyscallAction::Exit(ExitStatus::Exited(3))
+            SyscallAction::Exit(ExitStatus::Exited(3), PendingExitCause::Call)
         ));
     }
 

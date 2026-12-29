@@ -198,7 +198,7 @@ mod read_zero_refusal_tests {
                                         SyscallAction::Continue { .. } => {
                                             panic!("zero socket read changed segment")
                                         }
-                                        SyscallAction::Exit(status) => {
+                                        SyscallAction::Exit(status, _) => {
                                             panic!("zero socket read exited: {status:?}")
                                         }
                                         SyscallAction::Failure(error) => {
@@ -888,7 +888,7 @@ mod read_zero_refusal_tests {
                                 SyscallAction::Continue { .. } => {
                                     panic!("{label}: zero read changed segment")
                                 }
-                                SyscallAction::Exit(status) => {
+                                SyscallAction::Exit(status, _) => {
                                     panic!("{label}: zero read exited: {status:?}")
                                 }
                                 SyscallAction::Failure(error) => {

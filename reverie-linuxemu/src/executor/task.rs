@@ -771,6 +771,12 @@ impl ElfExecutor {
             transferred_processes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             namespace_orphanage: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             process_action: None,
+            lifecycle_observer: None,
+            lifecycle_calls: 0,
+            staged_record: None,
+            exit_record: None,
+            task_record: None,
+            exit_cause: None,
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
@@ -1463,6 +1469,12 @@ impl ElfExecutor {
             transferred_processes: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             namespace_orphanage: self.namespace_orphanage.clone(),
             process_action: None,
+            lifecycle_observer: self.lifecycle_observer.clone(),
+            lifecycle_calls: 0,
+            staged_record: None,
+            exit_record: None,
+            task_record: None,
+            exit_cause: None,
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
@@ -1648,6 +1660,12 @@ impl ElfExecutor {
             transferred_processes: self.transferred_processes.clone(),
             namespace_orphanage: self.namespace_orphanage.clone(),
             process_action: None,
+            lifecycle_observer: self.lifecycle_observer.clone(),
+            lifecycle_calls: 0,
+            staged_record: None,
+            exit_record: None,
+            task_record: None,
+            exit_cause: None,
             pending_segment: None,
             current_user_stack_pointer: None,
             exit_status: None,
@@ -2013,7 +2031,7 @@ impl ElfExecutor {
             executable_file,
             interpreter,
             ..
-        }) = self.process_action.take()
+        }) = self.drain_process_action()
         {
             files.extend(executable_file.map(Shared));
             files.extend(interpreter.map(|interpreter| Shared(interpreter.into_file())));
@@ -2099,7 +2117,7 @@ impl ElfExecutor {
         drop(pidfds);
         drop(native_polls);
         drop(slots);
-        let action = self.process_action.take();
+        let action = self.drain_process_action();
         self.state
             .file_retirement
             .retire(retired.into_values().chain(stdin));
@@ -2660,7 +2678,43 @@ impl ElfExecutor {
         self.state.install_extension_table(table);
     }
 
+    /// Opens this task's life record if it doesn't have one. The root's
+    /// record opens when an observer is installed, because nothing could
+    /// have seen it earlier; a child's opens at its construction sites.
+    pub(crate) fn open_task_record(&mut self, origin: reverie::provider::lifecycle::TaskOrigin) {
+        if self.task_record.is_none() {
+            self.task_record = Some(TaskRecord::open(
+                reverie::provider::lifecycle::TaskKey::Minted {
+                    tid: reverie::Pid::from_raw(self.state.tid),
+                    birth: self.task_generation,
+                },
+                origin,
+                self.lifecycle_observer.clone(),
+            ));
+        }
+    }
+
+    /// Lets go of this task with no exit, closing its life as dropped and
+    /// any call it still holds as backend failure.
+    pub(crate) fn drain_task(&mut self) {
+        drop(self.staged_record.take());
+        drop(self.exit_record.take());
+        self.exit_cause = None;
+        self.process_action = None;
+        if let Some(record) = self.task_record.take() {
+            record.close(reverie::provider::lifecycle::TaskClose::Dropped);
+        }
+    }
+
     pub fn take_process_action(&mut self) -> Option<ProcessAction> {
+        self.process_action.take()
+    }
+
+    /// Lets go of a staged action nobody will carry out, closing its
+    /// record as backend failure in the same act. Cleanup uses this, so
+    /// an action and its record can't be stranded apart.
+    pub(crate) fn drain_process_action(&mut self) -> Option<ProcessAction> {
+        drop(self.staged_record.take());
         self.process_action.take()
     }
 
@@ -2752,6 +2806,11 @@ impl ElfExecutor {
         self.exit_status = None;
         self.exit_group = false;
         self.forced_exit = false;
+        self.exit_cause = None;
+        // A leftover exit should have been finished before this exec ran,
+        // so a record still here closes as backend failure and any test
+        // that sees one fails.
+        drop(self.exit_record.take());
         self.clear_child_tid = None;
         drop(_transaction);
         drop(files);
@@ -3289,6 +3348,13 @@ impl Drop for ElfExecutor {
         if self.state.tid == self.state.pid {
             lifecycle.forget_process_exit(self.state.pid, self.process_generation);
         }
+        drop(lifecycle);
+        drop(_transaction);
+        // The entry's gone, so nothing can commit this task's exit now.
+        // Its life closes as dropped rather than as backend failure, and
+        // any call it still held closes as backend failure, because the
+        // run ended it by letting go.
+        self.drain_task();
     }
 }
 

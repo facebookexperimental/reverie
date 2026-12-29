@@ -2408,7 +2408,19 @@ impl ElfExecutor {
     }
 
     pub fn force_signal_exit(&mut self, signal: libc::c_int) {
-        self.exit_status = terminating_signal_status(signal, self.current_dumpable());
+        let Some(status) = terminating_signal_status(signal, self.current_dumpable()) else {
+            return;
+        };
+        self.exit_status = Some(status);
+        // The signal replaces whatever exit was pending, because it
+        // killed the caller first. That call's record says so rather
+        // than staying open or claiming the signal's status.
+        if self.exit_status.is_some() {
+            if let Some(record) = self.exit_record.take() {
+                record.close(reverie::provider::lifecycle::CallClose::CallerGone);
+            }
+            self.exit_cause = Some(PendingExitCause::Signal(signal));
+        }
         self.exit_group = true;
         // This overwrite is not a frame failure's status.
         self.forced_exit = false;
@@ -2474,7 +2486,7 @@ impl ElfExecutor {
         let own_status = status;
         let mut group = std::mem::take(&mut self.exit_group);
         let own_group = group;
-        let (status, process_status, group_started) = {
+        let (status, process_status, group_started, committed_group, exec_froze) = {
             let mut lifecycle = self
                 .state
                 .task_lifecycle
@@ -2491,9 +2503,18 @@ impl ElfExecutor {
             // Tool's signal hook stands where a tracer's signal-delivery stop
             // does, and a traced thread's fatal signal reaches do_group_exit
             // through get_signal.
+            // The record's precedence is read here, under the same lock
+            // that commits the exit: a group exit this process already
+            // committed, then another thread's exec, then the stored
+            // cause.
+            let committed_group = lifecycle
+                .live_task_group_exit_status(self.admitted_signal_identity())
+                .is_some();
+            let exec_froze =
+                lifecycle.exec_froze_live_task(self.admitted_signal_identity());
             if group
                 && !matches!(status, ExitStatus::Signaled(reverie::Signal::SIGKILL, _))
-                && lifecycle.exec_froze_live_task(self.admitted_signal_identity())
+                && exec_froze
             {
                 // An exec by another thread of this group froze this live
                 // task's death (prepare_parent_death_exec) before the task's
@@ -2535,7 +2556,13 @@ impl ElfExecutor {
                 lifecycle.exit(self.state.tid, self.task_generation, status, group);
             let process_status =
                 lifecycle.process_exit_status(self.state.pid, self.process_generation);
-            (status, process_status, group_started)
+            (
+                status,
+                process_status,
+                group_started,
+                committed_group,
+                exec_froze,
+            )
         };
         // A group exit is the logical process-exit transition even while host
         // cancellation is still retiring peer task handles. Record it at the
@@ -2586,6 +2613,41 @@ impl ElfExecutor {
                     .release_zombie_capabilities(self.state.pid, self.process_generation);
             }
         }
+        if let Some(record) = self.exit_record.take() {
+            // Precedence can beat this call: a group exit a peer already
+            // committed, or another thread's exec. The call then didn't
+            // exit with that status, so it says the caller went first,
+            // just as the fatal-signal site does.
+            let beaten = committed_group || exec_froze && !group;
+            record.close(if beaten {
+                reverie::provider::lifecycle::CallClose::CallerGone
+            } else {
+                reverie::provider::lifecycle::CallClose::Exited(status)
+            });
+        }
+        if let Some(record) = self.task_record.take() {
+            use reverie::provider::lifecycle::TaskClose;
+            let close = if committed_group || group && self.exit_cause == Some(PendingExitCause::Call)
+            {
+                TaskClose::GroupExit(status)
+            } else if exec_froze && !group {
+                TaskClose::AnotherThreadsExec
+            } else {
+                match self.exit_cause.take() {
+                    Some(PendingExitCause::Call) if group => TaskClose::GroupExit(status),
+                    Some(PendingExitCause::Call) => TaskClose::OwnExit(status),
+                    Some(PendingExitCause::Signal(signal)) => TaskClose::Signal(signal),
+                    Some(PendingExitCause::Retired) => TaskClose::Retired,
+                    // No site set a cause for this status, so the record
+                    // can't say how the task ended.
+                    None => TaskClose::NotSeen(Some(status)),
+                }
+            };
+            self.exit_cause = None;
+            record.close(close);
+        } else {
+            self.exit_cause = None;
+        }
         Some(ProcessExit { status, group })
     }
 
@@ -2599,6 +2661,7 @@ impl ElfExecutor {
         if self.exit_status.is_none() {
             // The inserted status is not a frame failure's.
             self.forced_exit = false;
+            self.exit_cause = Some(PendingExitCause::Retired);
         }
         self.exit_status.get_or_insert(status);
         self.exit_group |= group;
@@ -2611,6 +2674,7 @@ impl ElfExecutor {
     pub fn retire_guest_thread(&mut self, status: ExitStatus, group: bool) -> ProcessExit {
         if self.exit_status.is_none() {
             self.forced_exit = false;
+            self.exit_cause = Some(PendingExitCause::Retired);
         }
         self.exit_status.get_or_insert(status);
         self.exit_group |= group;
@@ -3570,7 +3634,7 @@ fn send_signal(
     // SIGKILL can never be caught, blocked, or ignored.
     if signal == libc::SIGKILL {
         return terminating_signal_status(signal, process_dumpable(state))
-            .map(SyscallAction::Exit)
+            .map(|status| SyscallAction::Exit(status, PendingExitCause::Signal(signal)))
             .unwrap_or_else(|| refuse_signal(refusal, SignalRefusal::EXIT_STATUS));
     }
 
@@ -3793,7 +3857,7 @@ fn decide_thread_signal(
                 return refuse_signal(refusal, SignalRefusal::SIGKILL_SIBLING).into();
             }
             return terminating_signal_status(signal, task.dumpable)
-                .map(SyscallAction::Exit)
+                .map(|status| SyscallAction::Exit(status, PendingExitCause::Signal(signal)))
                 .unwrap_or_else(|| refuse_signal(refusal, SignalRefusal::EXIT_STATUS))
                 .into();
         }
