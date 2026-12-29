@@ -1094,6 +1094,7 @@ run_check "E2E compare workflow pin" "$ROOT_DIR/scripts/check-e2e-compare.rs" "$
 run_check "E2E compare workflow pin self-test" "$ROOT_DIR/scripts/check-e2e-compare.rs" --self-test
 run_check "Catalogue history append-only" "$ROOT_DIR/scripts/check-catalog-bindings-append-only.rs"
 run_check "Stable-list exceptions" python3 -I -B "$ROOT_DIR/scripts/check-stable-exceptions.py"
+run_check "Allocator fixture output directories" "$ROOT_DIR/scripts/build-liteinst-test-runtime.rs" --self-test
 run_check "Build workspace" cargo build --workspace --features "$STABLE_FEATURES"
 run_check "LiteInst allocator fixtures" build_liteinst_allocator_fixtures
 setup_validation_tmpdir || return 1

@@ -226,6 +226,30 @@
       "jobs_flag": ""
     },
     {
+      "group": "check",
+      "job": "allocator_fixture_self_test",
+      "desc": "Allocator fixture output directories",
+      "description": "Runs scripts/build-liteinst-test-runtime.rs --self-test, which builds nothing: planted Cargo messages in the per-unit layout of Cargo 1.100 must give the declaration controls every output directory of the job, exactly once and before the native link paths, so dropping one fails here rather than as a transitive crate rustc can't find. The same reading must collapse the shared deps/ of Cargo through 1.99, and an artifact outside the producer target, a relative or missing output, and a job that reported no artifacts must each be refused by name. Compiling the producer script is the node's real cost, which is why its hint follows fixtures.liteinst rather than the other checks.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./scripts/build-liteinst-test-runtime.rs --self-test",
+      "deps": [],
+      "env": {},
+      "timeout": 600,
+      "cpu_timeout": 600,
+      "priority": 60,
+      "hint": {
+        "resources": {},
+        "est_duration_s": 45,
+        "rss_baseline_bytes": 4000000000,
+        "hard_mem_max_bytes": 16000000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 4
+      },
+      "jobs_flag": ""
+    },
+    {
       "group": "lint",
       "job": "rustfmt",
       "desc": "Rustfmt",

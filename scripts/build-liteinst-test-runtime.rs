@@ -13,6 +13,7 @@
 //!
 //! Usage: build-liteinst-test-runtime.rs --for-ci /absolute/unique-generation
 //! Or: build-liteinst-test-runtime.rs /absolute/producer-config.json
+//! Or: build-liteinst-test-runtime.rs --self-test
 //! Config contains explicit workspace, separate target, unique bundle, profile,
 //! exact Cargo profile object, oracle paths/hashes and source HEAD/tree/lock hash.
 //! No directory search or warm-file fallback is permitted.
@@ -724,8 +725,16 @@ fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--help" {
         println!(
-            "Usage: build-liteinst-test-runtime.rs --for-ci /absolute/unique-generation\n       build-liteinst-test-runtime.rs /absolute/producer-config.json\nRun from the clean RV checkout root. The producer executes zero tests."
+            "Usage: build-liteinst-test-runtime.rs --for-ci /absolute/unique-generation\n       build-liteinst-test-runtime.rs /absolute/producer-config.json\n       build-liteinst-test-runtime.rs --self-test\nRun from the clean RV checkout root. Producing fixtures executes zero tests; --self-test runs only the planted output-directory controls and builds nothing."
         );
+        return Ok(());
+    }
+    if args.len() == 1 && args[0] == "--self-test" {
+        let cases = allocator_declaration_fixture::self_test()?;
+        for case in &cases {
+            println!("allocator declaration fixture self-test: PASS {case}");
+        }
+        println!("allocator declaration fixture self-test: {} cases", cases.len());
         return Ok(());
     }
     let config = if args.len() == 2 && args[0] == "--for-ci" {

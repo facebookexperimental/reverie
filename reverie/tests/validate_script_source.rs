@@ -258,6 +258,54 @@ fn changelog_check_stays_scheduled_where_entries_are_written() {
     );
 }
 
+#[test]
+fn allocator_fixture_self_test_stays_scheduled_in_both_paths() {
+    // Nothing discovers the producer's --self-test, so the DAG and the
+    // serial path each list it and this test stops either line dropping
+    // out with nothing going red. The fixture node alone wouldn't catch
+    // that: it fails only when a directory some control needs is missing,
+    // while the self-test names the whole set.
+    let dag: serde_json::Value =
+        serde_json::from_str(VALIDATE_DAG).expect("validate DAG must be valid JSON");
+    let steps = dag["steps"]
+        .as_array()
+        .expect("validate DAG must declare its steps");
+    let matches: Vec<_> = steps
+        .iter()
+        .filter(|step| step["group"] == "check" && step["job"] == "allocator_fixture_self_test")
+        .collect();
+    assert_eq!(matches.len(), 1, "expected one allocator self-test node");
+    assert_eq!(
+        matches[0]["cmd"],
+        "./scripts/build-liteinst-test-runtime.rs --self-test"
+    );
+    assert_eq!(matches[0]["labels"], serde_json::json!(["full"]));
+    // A commented line isn't an invocation, so match the whole live line
+    // inside run_validation_serial, as the changelog test above does.
+    let script: Vec<&str> = VALIDATE_SCRIPT.lines().collect();
+    let start = script
+        .iter()
+        .position(|line| *line == "run_validation_serial() {")
+        .expect("validate.sh must define run_validation_serial");
+    let mut depth = 1i32;
+    let mut serial = Vec::new();
+    for line in &script[start + 1..] {
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if depth == 0 {
+            break;
+        }
+        serial.push(*line);
+    }
+    assert_eq!(depth, 0, "run_validation_serial must close");
+    let line = "run_check \"Allocator fixture output directories\" \
+                \"$ROOT_DIR/scripts/build-liteinst-test-runtime.rs\" --self-test";
+    assert_eq!(
+        serial.iter().filter(|live| **live == line).count(),
+        1,
+        "the serial path must run, at column zero and uncommented: {line}"
+    );
+}
+
 const AARCH64_COUNTS_RUNNER: &str = include_str!("../../scripts/run-liteinst-aarch64-counts.py");
 const AARCH64_COUNTS_MANIFEST: &str = include_str!("../../scripts/liteinst-aarch64-counts.json");
 

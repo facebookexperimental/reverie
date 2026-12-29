@@ -177,6 +177,265 @@ fn select_rlib(
     Ok((rlib, event, native_paths))
 }
 
+/// Every directory this Cargo job wrote a compiler artifact into.
+///
+/// Cargo through 1.99 put every unit in one shared `deps/`, so the core
+/// rlib's own directory also held its transitive crates. Cargo 1.100 gives
+/// each unit `<profile>/build/<package>/<hash>/out` and hardlinks what a
+/// selection asked for to the profile root, so no one directory holds the
+/// graph and rustc can't resolve a transitive crate such as
+/// `reverie_inguest` from the core rlib's directory alone. The producer's
+/// messages name every artifact this job built, and its target is fresh and
+/// dedicated, so the artifacts' directories are exactly this job's output:
+/// nothing here searches a directory or guesses a layout, and both layouts
+/// come out of the same reading.
+fn cargo_output_directories(messages: &str, target: &Path) -> Result<Vec<PathBuf>> {
+    let target = canonical(target)?;
+    let mut directories = Vec::new();
+    for line in messages.lines().filter(|line| !line.is_empty()) {
+        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+        if event["reason"] != "compiler-artifact" {
+            continue;
+        }
+        for name in event["filenames"]
+            .as_array()
+            .ok_or("Cargo artifact outputs missing")?
+        {
+            let name = Path::new(name.as_str().ok_or("Cargo artifact output is not a string")?);
+            check(
+                name.is_absolute(),
+                "Cargo artifact output is not an absolute path",
+            )?;
+            let directory =
+                canonical(name.parent().ok_or("Cargo artifact output has no directory")?)
+                    .map_err(|error| {
+                        format!("Cargo artifact output directory {}: {error}", name.display())
+                    })?;
+            check(
+                directory.is_dir() && directory.starts_with(&target),
+                "Cargo artifact output directory is outside the explicit producer target",
+            )?;
+            directories.push(directory);
+        }
+    }
+    directories.sort();
+    directories.dedup();
+    check(
+        !directories.is_empty(),
+        "Cargo reported no compiler-artifact output directories",
+    )?;
+    Ok(directories)
+}
+
+/// The arguments every control shares: the exact core rlib, every output
+/// directory of the job that built it, then the native link paths.
+fn common_rustc_arguments(
+    rlib: &Path,
+    output_directories: &[PathBuf],
+    native_paths: &[String],
+) -> Vec<String> {
+    let mut arguments = vec![
+        "--edition=2024".into(),
+        "-C".into(),
+        "lto=off".into(),
+        "--extern".into(),
+        format!("reverie_liteinst={}", rlib.display()),
+    ];
+    for directory in output_directories {
+        arguments.extend(["-L".into(), format!("dependency={}", directory.display())]);
+    }
+    for path in native_paths {
+        arguments.extend(["-L".into(), path.clone()]);
+    }
+    arguments
+}
+
+/// Planted controls for the output-directory reading, on a scratch target.
+///
+/// The per-unit case names its expected set outright, so dropping any one
+/// directory -- in the reading or in the arguments built from it -- fails
+/// here rather than as a crate rustc can't find in a real producer run. A
+/// `#[cfg(test)]` module couldn't carry this: nothing runs this script's
+/// tests, and testing the producer through rust-script would drag in the
+/// artifact crate's whole test suite through its path include.
+pub fn self_test() -> Result<Vec<&'static str>> {
+    let scratch = std::env::temp_dir().join(format!(
+        "reverie-allocator-fixture-self-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
+    let result = self_test_in(&canonical(&scratch)?);
+    let _ = fs::remove_dir_all(&scratch);
+    result
+}
+
+fn self_test_in(scratch: &Path) -> Result<Vec<&'static str>> {
+    let target = scratch.join("target");
+    // The shapes Cargo 1.100 writes for this job: a unit directory each for
+    // the core rlib, a transitive crate, a proc macro and a build script,
+    // plus the profile root the selected cdylib is hardlinked to.
+    let unit = |package: &str, hash: &str| {
+        target
+            .join("release/build")
+            .join(package)
+            .join(hash)
+            .join("out")
+    };
+    let core = unit("reverie-liteinst", "1111111111111111");
+    let inguest = unit("reverie-inguest", "2222222222222222");
+    let proc_macro = unit("serde-derive", "3333333333333333");
+    let build_script = unit("libc", "4444444444444444");
+    let leaf = unit("reverie-liteinst-preload", "5555555555555555");
+    let profile = target.join("release");
+    let outside = scratch.join("outside");
+    for directory in [&core, &inguest, &proc_macro, &build_script, &leaf, &outside] {
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    }
+    let artifact =
+        |names: Vec<PathBuf>| serde_json::json!({"reason":"compiler-artifact", "filenames":names});
+    let messages = [
+        serde_json::json!({"reason":"compiler-message", "message":{}}),
+        artifact(vec![build_script.join("build-script-build")]),
+        serde_json::json!({"reason":"build-script-executed", "linked_paths":[&outside]}),
+        artifact(vec![proc_macro.join("libserde_derive-3333.so")]),
+        artifact(vec![
+            inguest.join("libreverie_inguest-2222.rlib"),
+            inguest.join("libreverie_inguest-2222.rmeta"),
+        ]),
+        artifact(vec![
+            core.join("libreverie_liteinst-1111.rlib"),
+            core.join("libreverie_liteinst-1111.rmeta"),
+        ]),
+        // The selected leaf in its own unit directory and at the profile
+        // root Cargo hardlinks it to: both directories stay.
+        artifact(vec![
+            leaf.join("libreverie_liteinst_preload-5555.so"),
+            profile.join("libreverie_liteinst_preload.so"),
+        ]),
+        // A repeated artifact adds no second copy of its directory.
+        artifact(vec![inguest.join("libreverie_inguest-2222.rlib")]),
+        serde_json::json!({"reason":"build-finished", "success":true}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let mut expected = vec![
+        core.clone(),
+        inguest,
+        proc_macro,
+        build_script,
+        leaf,
+        profile.clone(),
+    ];
+    expected.sort();
+    let directories = cargo_output_directories(&messages, &target)?;
+    check(
+        directories == expected,
+        &format!("per-unit output directories are {directories:?}; expected {expected:?}"),
+    )?;
+    // The arguments carry every one of them, in order, before the native
+    // link paths. Equality is the point: a dropped directory is a failure
+    // here, not a shorter list nobody notices.
+    let rlib = core.join("libreverie_liteinst-1111.rlib");
+    let native = vec![format!("native={}", outside.display())];
+    let mut arguments = vec![
+        "--edition=2024".to_owned(),
+        "-C".to_owned(),
+        "lto=off".to_owned(),
+        "--extern".to_owned(),
+        format!("reverie_liteinst={}", rlib.display()),
+    ];
+    for directory in &expected {
+        arguments.extend(["-L".to_owned(), format!("dependency={}", directory.display())]);
+    }
+    arguments.extend(["-L".to_owned(), native[0].clone()]);
+    check(
+        common_rustc_arguments(&rlib, &directories, &native) == arguments,
+        "rustc arguments don't carry every Cargo output directory exactly once",
+    )?;
+
+    // Cargo through 1.99: one shared deps/ for every unit, so the same
+    // reading collapses to deps/ and the profile root.
+    let deps = profile.join("deps");
+    fs::create_dir_all(&deps).map_err(|error| error.to_string())?;
+    let shared = [
+        artifact(vec![deps.join("libreverie_inguest-2222.rlib")]),
+        artifact(vec![deps.join("libreverie_liteinst-1111.rlib")]),
+        artifact(vec![
+            deps.join("libreverie_liteinst_preload-5555.so"),
+            profile.join("libreverie_liteinst_preload.so"),
+        ]),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    check(
+        cargo_output_directories(&shared, &target)? == [profile, deps],
+        "the shared deps/ layout doesn't collapse to deps/ and the profile root",
+    )?;
+
+    let refusals = [
+        (
+            "refuses-artifact-outside-target",
+            artifact(vec![outside.join("libelsewhere.rlib")]).to_string(),
+            "outside the explicit producer target",
+        ),
+        (
+            "refuses-relative-artifact",
+            serde_json::json!({"reason":"compiler-artifact", "filenames":["release/deps/libx.rlib"]})
+                .to_string(),
+            "not an absolute path",
+        ),
+        (
+            "refuses-missing-filenames",
+            serde_json::json!({"reason":"compiler-artifact"}).to_string(),
+            "outputs missing",
+        ),
+        (
+            "refuses-nonstring-filename",
+            serde_json::json!({"reason":"compiler-artifact", "filenames":[1]}).to_string(),
+            "not a string",
+        ),
+        (
+            "refuses-missing-output-directory",
+            artifact(vec![target.join("release/build/gone/6666666666666666/out/libgone.rlib")])
+                .to_string(),
+            "Cargo artifact output directory",
+        ),
+        (
+            "refuses-job-with-no-artifacts",
+            serde_json::json!({"reason":"build-finished", "success":true}).to_string(),
+            "no compiler-artifact output directories",
+        ),
+    ];
+    for (name, messages, phrase) in &refusals {
+        match cargo_output_directories(messages, &target) {
+            Err(error) if error.contains(phrase) => {}
+            other => {
+                return Err(format!(
+                    "self-test case {name} wasn't refused by name (wanted {phrase:?}; got {other:?})"
+                ));
+            }
+        }
+    }
+    // Named and pinned, so a green run says which cases passed and
+    // deleting one fails instead of quietly checking less.
+    let mut cases = vec![
+        "per-unit-output-directories",
+        "rustc-arguments-carry-every-directory",
+        "shared-deps-layout-collapses",
+    ];
+    cases.extend(refusals.iter().map(|(name, _, _)| *name));
+    check(
+        cases.len() == 9,
+        &format!("self-test has {} cases; the pinned count is 9", cases.len()),
+    )?;
+    Ok(cases)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Expected {
     Success,
@@ -364,10 +623,13 @@ pub fn run(
     )?;
     let (rlib, event, native_paths) =
         select_rlib(root, metadata, &messages, &selected_leaf.profile, target)?;
-    let dependency = rlib
-        .path
-        .parent()
-        .ok_or("rlib dependency directory missing")?;
+    let output_directories = cargo_output_directories(&messages, target)?;
+    check(
+        output_directories.contains(&canonical(
+            rlib.path.parent().ok_or("rlib directory missing")?,
+        )?),
+        "Cargo output directories don't hold the selected core rlib",
+    )?;
     let sources = root.join("scripts/fixtures/allocator-declarations");
     let mut identities = Vec::new();
     let module = FileIdentity::read(&root.join("scripts/allocator_declaration_fixture.rs"))?;
@@ -392,19 +654,8 @@ pub fn run(
     // existing exact deadline, with the same stream cap and outer containment.
     runner.deadline = producer.deadline;
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let mut common = vec![
-        "--edition=2024".into(),
-        "-C".into(),
-        "lto=off".into(),
-        "--extern".into(),
-        format!("reverie_liteinst={}", rlib.path.display()),
-        "-L".into(),
-        format!("dependency={}", dependency.display()),
-    ];
-    for path in &native_paths {
-        common.extend(["-L".into(), path.clone()]);
-    }
-    write_new(&out.join("inputs.json"), &serde_json::to_vec_pretty(&serde_json::json!({"cargo_messages":cargo_messages, "selected_leaf":selected_leaf, "cargo_artifact":event, "rlib":rlib, "dependency_directory":dependency, "native_link_paths":native_paths, "control_sources":identities, "rustc":rustc, "common_arguments":common, "same_producer_deadline":true, "max_stream_bytes":producer.max_stream_bytes, "runtime_executions":0})).map_err(|error| error.to_string())?)?;
+    let common = common_rustc_arguments(&rlib.path, &output_directories, &native_paths);
+    write_new(&out.join("inputs.json"), &serde_json::to_vec_pretty(&serde_json::json!({"cargo_messages":cargo_messages, "selected_leaf":selected_leaf, "cargo_artifact":event, "rlib":rlib, "cargo_output_directories":output_directories, "native_link_paths":native_paths, "control_sources":identities, "rustc":rustc, "common_arguments":common, "same_producer_deadline":true, "max_stream_bytes":producer.max_stream_bytes, "runtime_executions":0})).map_err(|error| error.to_string())?)?;
     let steps = [
         (
             "executable-missing",
