@@ -3584,8 +3584,13 @@ fn cargo_check_dep_info(
     };
     let manifest = root.join(dir).join("Cargo.toml");
     let mut command = Command::new(cargo);
-    // In the workspace, so its own .cargo/config applies, as for a build.
+    // In the workspace, so its own .cargo/config applies, as for a build. The
+    // caller's rustflags are dropped: Cargo would use them in place of the
+    // config's, and validation's `-D warnings` would fail this check on lints,
+    // which don't change the files rustc compiles.
     command.current_dir(root.join(dir));
+    command.env_remove("RUSTFLAGS");
+    command.env_remove("CARGO_ENCODED_RUSTFLAGS");
     command.args(["check", "--locked", "--offline", "--message-format", "json"]);
     command.args(selection);
     if let Some(triple) = triple {
