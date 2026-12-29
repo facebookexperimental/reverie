@@ -40,6 +40,9 @@ mod tools;
 mod vm;
 
 #[cfg(test)]
+mod lifecycle_contract_tests;
+
+#[cfg(test)]
 #[path = "entry_cleanup_tests.rs"]
 #[allow(clippy::disallowed_methods, reason = "tests may make threads freely")]
 mod entry_cleanup_tests;

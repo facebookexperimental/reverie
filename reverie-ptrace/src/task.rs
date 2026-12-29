@@ -11433,6 +11433,11 @@ impl<L: Tool + 'static> TracedTask<L> {
 
     // handle ptrace exec event
     async fn handle_exec_event(&mut self, task: Stopped) -> Result<Wait, TraceError> {
+        #[cfg(all(test, target_arch = "x86_64"))]
+        crate::lifecycle_contract_tests::effect_exec(
+            task.pid().as_raw(),
+            self.command_bootstrap,
+        );
         // Successful exec replaced the old scratch memory. Its callback can
         // still own guards until the injected exec unwinds; those retain the
         // old Arc, so their Drop cannot release a frame of this new image.
@@ -12975,6 +12980,12 @@ impl<L: Tool + 'static> TracedTask<L> {
         child_context: Option<libc::user_regs_struct>,
         input: Option<&NativeCallContext>,
     ) -> Result<Wait, TraceError> {
+        #[cfg(all(test, target_arch = "x86_64"))]
+        crate::lifecycle_contract_tests::effect_new_child(
+            op,
+            parent.pid().as_raw(),
+            child.pid().as_raw(),
+        );
         self.segv_new_task_seen = true;
         tracing::debug!(
             "[scheduler] handling fork from parent {} to child {}: {:?}",

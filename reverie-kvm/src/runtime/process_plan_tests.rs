@@ -337,3 +337,75 @@ fn a_process_outcome_with_a_failed_result_is_a_run_error() {
         _ => panic!("a Process outcome with a failed result must end the run"),
     }
 }
+
+/// The lifecycle contract's dropped-callback probe: a fork stages an
+/// action, its outcome goes away without completion running, and a later,
+/// unrelated call succeeds on its own. Completion takes whatever the
+/// executor holds (`complete_injection` calls `take_process_action`
+/// without a key), so the later call's completion carries out the earlier
+/// fork as part of itself. This records today's gap as an expected
+/// failure for L2, which binds a staged action to the call that staged it
+/// and finishes an abandoned one under its own key; when L2 lands, the
+/// later call must not be able to take this action and the probe fails
+/// until it's updated with the slice.
+#[test]
+fn a_later_call_can_take_a_dropped_callbacks_action() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let mut memory = GuestMemory::new(0, 4096).unwrap();
+    let task = Pid::from_raw(executor.task_tid());
+    let mut completed = false;
+    let mut e = StaticElfSyscallExecutor {
+        backend: &mut backend,
+        executor: &mut executor,
+        memory: memory.clone(),
+        process_context: ProcessExecutionContext::SyscallBoundary(
+            &CompletedSyscallBoundary::FOR_TEST,
+        ),
+        callback_site: None,
+        original_syscall: None,
+        signal_guard: SignalGuard::Ordinary,
+        last_result: None,
+        polled_read_attempt: None,
+        process_completed: &mut completed,
+    };
+    {
+        let staged =
+            futures::executor::block_on(<StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
+                &mut e,
+                task,
+                fork().as_provider(),
+                &mut memory,
+            ))
+            .unwrap();
+        assert!(
+            matches!(staged, ProviderOutcome::Process { result, .. } if result > 0),
+            "{staged:?}"
+        );
+        // The callback drops its outcome here: completion never runs for
+        // the call that staged the fork.
+    }
+    let getpid = SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
+    let later =
+        futures::executor::block_on(<StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
+            &mut e,
+            task,
+            getpid.as_provider(),
+            &mut memory,
+        ))
+        .unwrap();
+    assert!(
+        matches!(later, ProviderOutcome::Return(pid) if pid > 0),
+        "the later call reports no action of its own: {later:?}"
+    );
+    // This take is what the later call's completion does, keylessly. The
+    // action it gets is the dropped fork, not anything the later call
+    // staged.
+    assert!(
+        matches!(
+            e.executor.take_process_action(),
+            Some(crate::executor::ProcessAction::Fork { .. })
+        ),
+        "a later call's completion takes the dropped callback's fork"
+    );
+}

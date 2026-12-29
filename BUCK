@@ -448,7 +448,7 @@ _PROCESS_TESTS = [f.removeprefix("reverie-process/tests/").removesuffix(".rs") f
 # Command helpers for Reverie's generic conformance tests (tests/BUCK).
 rust_library(
     name = "reverie-test-support",
-    srcs = glob(["reverie-test-support/src/**/*.rs"]),
+    srcs = glob(["reverie-test-support/src/**/*.rs"]) + ["reverie-test-support/src/lifecycle_guest.c"],
     autocargo = {
         "cargo_toml_config": {
             "features": {
@@ -599,6 +599,8 @@ rust_unittest(
     + [
         "reverie-ptrace/tests/fixtures/ptrace_seccomp_filter_all_syscalls.txt",
         "reverie-ptrace/tests/fixtures/ptrace_seccomp_filter_no_syscalls.txt",
+        "reverie-test-support/src/lifecycle.rs",
+        "reverie-test-support/src/lifecycle_guest.c",
     ],
     autocargo = {"ignore_rule": True},
     crate = "reverie_ptrace",
@@ -1436,7 +1438,11 @@ rust_unittest(
         "reverie-kvm/tests/fixtures/**",
         "reverie-kvm/tests/support/**/*.rs",
         "reverie-linuxemu/tests/support/**/*.rs",
-    ]),
+    ])
+    + [
+        "reverie-test-support/src/lifecycle.rs",
+        "reverie-test-support/src/lifecycle_guest.c",
+    ],
     autocargo = {"ignore_rule": True},
     compile_env = {
         "CARGO_MANIFEST_DIR": "$(location :kvm-signal-abi-fixtures)",
@@ -1979,7 +1985,9 @@ rust_library(
 
 rust_library(
     name = "reverie-inguest",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     autocargo = {
         "cargo_target_config": {
             "crate_type": [
@@ -2170,7 +2178,9 @@ rust_library(
 # twice, which a static (opt) link refuses.
 rust_library(
     name = "reverie-inguest-exec-stop",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -2218,7 +2228,9 @@ rust_library(
 # `private-libc-exports` stays with the private image's own build.
 rust_library(
     name = "reverie-inguest-exec-stop-private",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -2262,7 +2274,9 @@ rust_library(
 # declares: `launcher` (which implies `coordinator-rpc`) and `rcb-clock`.
 rust_library(
     name = "reverie-inguest-liteinst",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     compatible_with = [
         "ovr_config//os:linux-arm64",
@@ -2311,7 +2325,9 @@ rust_library(
 # report it incompatible/skipped. Remove both gates there.
 rust_library(
     name = "reverie-inguest-liteinst-allocator-fixture",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
     crate_root = "reverie-inguest/src/lib.rs",
@@ -2354,7 +2370,9 @@ rust_library(
 # under test kills (https://github.com/rrnewton/reverie/issues/867).
 rust_unittest(
     name = "reverie-inguest-unittest",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
@@ -2392,7 +2410,9 @@ rust_unittest(
 # the same crate with that feature so those tests run in CI.
 rust_unittest(
     name = "reverie-inguest-unittest-launcher",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",
@@ -2433,7 +2453,9 @@ rust_unittest(
 # configuration, which neither unittest above enables.
 rust_unittest(
     name = "reverie-inguest-unittest-fixed-gates",
-    srcs = glob(["reverie-inguest/src/**/*.rs"]) + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"] + ["reverie/src/cargo_layout.rs"],
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "reverie_inguest",

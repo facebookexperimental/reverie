@@ -1357,6 +1357,16 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         request: &ProviderRequest,
         memory: &mut GuestMemory,
     ) -> Result<ProviderOutcome> {
+        #[cfg(test)]
+        crate::lifecycle_contract_tests::provider_asked(
+            request.number() as i64,
+            task.as_raw(),
+            matches!(
+                self.process_context,
+                ProcessExecutionContext::InitialExec(_)
+                    | ProcessExecutionContext::InitialExecCompleted
+            ),
+        );
         // This adapter is bound to one task's executor, so a call for any
         // other task is a broken backend invariant, never a syscall result.
         // Every KvmGuest is built with the tid its executor was created with
@@ -1497,6 +1507,17 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
                 plan: StagedProcessAction::staged(),
             });
         }
+        #[cfg(test)]
+        crate::lifecycle_contract_tests::provider_closed(
+            request.number() as i64,
+            task.as_raw(),
+            result,
+            matches!(
+                self.process_context,
+                ProcessExecutionContext::InitialExec(_)
+                    | ProcessExecutionContext::InitialExecCompleted
+            ),
+        );
         Ok(ProviderOutcome::Return(result))
     }
 

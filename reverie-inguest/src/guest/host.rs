@@ -95,6 +95,9 @@ pub use native_exit::NativeExitRpc;
 #[cfg(test)]
 #[path = "native_entry_tests.rs"]
 mod native_entry_tests;
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "lifecycle_contract_tests.rs"]
+mod lifecycle_contract_tests;
 
 #[cfg(feature = "exec-private-init")]
 #[path = "image_guest.rs"]
@@ -2109,6 +2112,9 @@ where
                 number,
                 args,
             );
+            #[cfg(all(test, target_arch = "x86_64"))]
+            let lifecycle_effect =
+                lifecycle_contract_tests::exec_forwarding(number, tid.as_raw());
             match stripped_signal_mask(&self.runtime, number, args) {
                 Err(error) => guest.event.result = -i64::from(error.into_raw()),
                 Ok(None) => guest.event.result = unsafe { guest.event.forward() },
@@ -2125,6 +2131,8 @@ where
                     .result;
                 }
             }
+            #[cfg(all(test, target_arch = "x86_64"))]
+            lifecycle_contract_tests::exec_returned(lifecycle_effect);
             return;
         }
         let args = guest.event.args.map(|arg| arg as usize);
@@ -2580,6 +2588,8 @@ fn finish_tool_exit<T: Tool + 'static, R: HostRuntime>(
     } = context;
     let rpc = &host.rpc;
     let runtime = &host.runtime;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    lifecycle_contract_tests::effect_exit(tid.as_raw());
     // The exit callbacks run from here: an ending a callback staged has
     // reached the host, and these callbacks may reach the coordinator.
     ENDING_STAGED.store(false, core::sync::atomic::Ordering::Release);
@@ -5412,6 +5422,8 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
             break;
         }
     }
+    #[cfg(all(test, target_arch = "x86_64"))]
+    lifecycle_contract_tests::effect_fork(number, result);
     result
 }
 

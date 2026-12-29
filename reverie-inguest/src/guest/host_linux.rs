@@ -133,9 +133,20 @@ impl<G: PhysicalGate> LinuxProvider for HostLinux<G> {
             });
         }
         let (number, args) = parts(request);
-        cx.syscall(number, args)
-            .map(ProviderOutcome::Return)
-            .map_err(GateError::Gate)
+        #[cfg(all(test, target_arch = "x86_64"))]
+        let lifecycle_effect =
+            super::lifecycle_contract_tests::provider_asked(number, task.as_raw());
+        let result = cx.syscall(number, args);
+        #[cfg(all(test, target_arch = "x86_64"))]
+        if let Ok(raw) = &result {
+            super::lifecycle_contract_tests::provider_closed(
+                number,
+                task.as_raw(),
+                *raw,
+                lifecycle_effect,
+            );
+        }
+        result.map(ProviderOutcome::Return).map_err(GateError::Gate)
     }
 }
 

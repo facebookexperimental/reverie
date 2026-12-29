@@ -3381,6 +3381,8 @@ impl KvmBackend {
         }
         #[cfg(test)]
         tests::entry_action_tests::observe("exec_image");
+        #[cfg(test)]
+        crate::lifecycle_contract_tests::effect_exec(executor.task_tid());
         // ElfExecutor preflights the image before scheduling this action. From
         // this reset onward, any exceptional loader or KVM failure is fatal to
         // the backend and is never reported back to the old guest image. This
@@ -3846,6 +3848,12 @@ impl KvmBackend {
         fault: Option<&UserTrap>,
         stop: Pin<&mut (dyn Future<Output = ()> + Send + '_)>,
     ) -> Result<Option<ForkedProcess>> {
+        #[cfg(test)]
+        crate::lifecycle_contract_tests::effect_fork(
+            share_address_space,
+            executor.task_tid(),
+            child_pid,
+        );
         // A process clone that shares the address space on Linux is the
         // provider's vfork-style child (it admits CLONE_VM only with
         // CLONE_VFORK), whose parent waits for its exec or exit. Like a
@@ -5451,9 +5459,15 @@ impl KvmBackend {
         T::GlobalState: 'static,
         <T::GlobalState as GlobalTool>::Config: 'static,
     {
+        #[cfg(test)]
+        let lifecycle_kind = crate::lifecycle_contract_tests::action_kind(&action);
         let action_result = self
             .run_process_action_with_tool_inner(executor, action, true, context, None)
             .await;
+        #[cfg(test)]
+        if action_result.is_ok() {
+            crate::lifecycle_contract_tests::action_closed(lifecycle_kind, executor.task_tid());
+        }
         self.finish_injected_tool_process_action_at_boundary(continuation, action_result)
     }
 
@@ -5473,9 +5487,15 @@ impl KvmBackend {
         <T::GlobalState as GlobalTool>::Config: 'static,
     {
         let pending_child_starts = context.pending_child_starts.clone();
+        #[cfg(test)]
+        let lifecycle_kind = crate::lifecycle_contract_tests::action_kind(&action);
         let action_result = self
             .run_process_action_with_tool_inner(executor, action, true, context, None)
             .await;
+        #[cfg(test)]
+        if action_result.is_ok() {
+            crate::lifecycle_contract_tests::action_closed(lifecycle_kind, executor.task_tid());
+        }
         self.finish_tool_process_action_at_boundary(
             executor,
             &pending_child_starts,

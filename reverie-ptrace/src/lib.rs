@@ -61,6 +61,8 @@ mod failure;
 mod gdbstub;
 mod injected_syscall;
 mod link_path;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod lifecycle_contract_tests;
 mod memory_map;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod offset_step_interruption_tests;

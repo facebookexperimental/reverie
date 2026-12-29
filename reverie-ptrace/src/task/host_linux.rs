@@ -91,8 +91,23 @@ impl<L: Tool + 'static> LinuxProvider for HostLinux<'_, L> {
             return Err(Errno::EPROTO.into());
         }
         let (nr, args) = parts(request)?;
-        let result = cx.inner_inject_with_input(nr, args, self.input).await?;
-        Ok(classify(result, cx.last_injection_ran))
+        #[cfg(all(test, target_arch = "x86_64"))]
+        crate::lifecycle_contract_tests::provider_asked(
+            nr as i64,
+            cx.tid.as_raw(),
+            cx.command_bootstrap,
+        );
+        let result = cx.inner_inject_with_input(nr, args, self.input).await;
+        #[cfg(all(test, target_arch = "x86_64"))]
+        if let Ok(result) = &result {
+            crate::lifecycle_contract_tests::provider_closed(
+                nr as i64,
+                cx.tid.as_raw(),
+                encode(*result),
+                cx.command_bootstrap,
+            );
+        }
+        Ok(classify(result?, cx.last_injection_ran))
     }
 }
 

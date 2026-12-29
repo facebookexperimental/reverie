@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod lifecycle;
+
 use reverie::Error;
 use reverie::GlobalTool;
 use reverie::Tool;
