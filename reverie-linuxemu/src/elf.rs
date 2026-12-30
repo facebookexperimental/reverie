@@ -2813,7 +2813,11 @@ fn load_executable(
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.
     assert_eq!(stack_window, layout.stack().start);
-    write_user_stack(memory, stack.pointer(), stack.bytes())?;
+    write_user_stack(
+        &crate::provider_memory::ProviderMemory(memory),
+        stack.pointer(),
+        stack.bytes(),
+    )?;
     let (stack_pointer, auxv) = (stack.pointer(), stack.auxv().to_vec());
     let stack_executable = elf.stack_executable();
     // The stack's mapping as Linux's setup_arg_pages makes it: read-write,
@@ -3375,11 +3379,15 @@ fn host_random_bytes<const N: usize>() -> Result<[u8; N]> {
 }
 
 /// Writes `bytes` at user address `address` in the stack window.
-fn write_user_stack(memory: &mut GuestMemory, address: u64, bytes: &[u8]) -> Result<()> {
-    let physical = memory
-        .user_range_to_guest(address, bytes.len() as u64)
-        .ok_or(Error::LongModeMemoryTooSmall)?;
-    memory.write_raw(physical, bytes)
+fn write_user_stack(
+    memory: &impl reverie::provider::Mappings,
+    address: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    memory
+        .write_backed(reverie::provider::UserAddress::new(address), bytes)
+        .then_some(())
+        .ok_or(Error::LongModeMemoryTooSmall)
 }
 
 fn align_up(value: u64, alignment: u64) -> Result<u64> {
