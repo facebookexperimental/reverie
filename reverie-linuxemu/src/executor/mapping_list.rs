@@ -64,6 +64,8 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use reverie::provider::MappingRecords;
+
 use super::abi::LINUX_F_DUPFD_QUERY;
 use super::host_mount;
 use super::host_mount::MountId;
@@ -75,10 +77,8 @@ use super::mm::FLAG_NOHUGEPAGE;
 use super::vm_flags::FileVmFacts;
 use super::vm_flags::FlagBacking;
 pub(crate) use super::vm_flags::MapShape;
-use crate::GuestMemory;
 use crate::memory::DeclaredMapping;
 use crate::memory::MappingIdentity;
-use crate::memory::USER_STACK_TOP;
 use crate::memory::UserMappingRun;
 
 /// The provider flags that stick to a merged mapping instead of keeping it
@@ -736,22 +736,15 @@ pub(super) fn with_vm_flags(
 /// mappings are the executor's (`ElfExecutor::memory_map`); every other run
 /// of pages is read from the memory under one acquisition of its lock.
 pub(crate) fn list_mappings(
-    memory: &GuestMemory,
+    memory: &impl MappingRecords,
     image: &ImageMapFacts,
 ) -> Result<reverie::MemoryMap, reverie::FactError> {
     let unknown = || reverie::MemoryMap::new(Vec::new(), false);
     let Some(mut mappings) = super::facts::stack_window_mappings(memory, image)? else {
         return unknown();
     };
-    let window = memory
-        .user_layout()
-        .0
-        .into_iter()
-        .find(|window| window.user_end == USER_STACK_TOP);
-    let brk = memory
-        .allocation_cursors()
-        .map_or(image.start_brk, |cursors| cursors.program_break);
-    let window = window.map(|window| (window.user_start, window.user_end));
+    let window = memory.stack_window_range();
+    let brk = memory.program_break().unwrap_or(image.start_brk);
     let mut lines = LineBuilder::new(image, window);
     for run in &memory.user_mapping_runs().runs {
         lines.push(run);
@@ -890,7 +883,7 @@ impl<'a> LineBuilder<'a> {
 ///   stated (a file name that cannot be read, or an invalid fact), this
 ///   still answers, counting that line as listed.
 pub(crate) fn lists_a_mapping_in(
-    memory: &GuestMemory,
+    memory: &impl MappingRecords,
     image: &ImageMapFacts,
     start: u64,
     end: u64,
@@ -940,7 +933,7 @@ pub(crate) fn lists_a_mapping_in(
 /// ([`RunPart::of`]) and each line built once ([`LineBuilder`]), so the
 /// work is linear in the runs read.
 fn range_meets_listed_line(
-    runs: &crate::memory::MappingRuns<'_>,
+    runs: &dyn reverie::provider::MappingRuns,
     image: &ImageMapFacts,
     window: Option<(u64, u64)>,
     start: u64,
@@ -1079,13 +1072,8 @@ pub(crate) struct LineExtent {
 }
 
 /// The stack window's user range of `memory`, if it has one.
-fn stack_window(memory: &GuestMemory) -> Option<(u64, u64)> {
-    memory
-        .user_layout()
-        .0
-        .into_iter()
-        .find(|window| window.user_end == USER_STACK_TOP)
-        .map(|window| (window.user_start, window.user_end))
+fn stack_window(memory: &impl MappingRecords) -> Option<(u64, u64)> {
+    memory.stack_window_range()
 }
 
 /// The line of `memory` (whose image fixed `image`) that holds the page at
@@ -1097,7 +1085,7 @@ fn stack_window(memory: &GuestMemory) -> Option<(u64, u64)> {
 /// that grows until the line ends inside it on both sides, so the work is
 /// proportional to the line, not to the address space.
 pub(crate) fn line_holding(
-    memory: &GuestMemory,
+    memory: &impl MappingRecords,
     image: &ImageMapFacts,
     address: u64,
 ) -> Option<LineExtent> {
@@ -1109,6 +1097,7 @@ pub(crate) fn line_holding(
     {
         return super::facts::stack_window_line_holding(memory, address);
     }
+    let address_end = memory.user_address_end();
     let mut radius = 16 * page;
     loop {
         let low = address.saturating_sub(radius);
@@ -1119,8 +1108,8 @@ pub(crate) fn line_holding(
             .into_iter()
             .find(|line| line.start <= address && address < line.end)?;
         // A line that reaches an end of the range may go on past it.
-        let open = line.start == low && low != 0 || line.end == high && high < USER_STACK_TOP;
-        if !open || radius >= USER_STACK_TOP {
+        let open = line.start == low && low != 0 || line.end == high && high < address_end;
+        if !open || radius >= address_end {
             return Some(LineExtent {
                 start: line.start,
                 end: line.end,
@@ -1134,15 +1123,15 @@ pub(crate) fn line_holding(
 
 /// Sets the provider flags `set` on every declared page of the user range
 /// `[start, end)`, outside the stack window and in it.
-fn set_flags(memory: &GuestMemory, start: u64, end: u64, set: u16) {
+fn set_flags(memory: &impl MappingRecords, start: u64, end: u64, set: u16) {
     if end <= start {
         return;
     }
-    memory.edit_user_declared(start, end - start, |declared, _| DeclaredMapping {
+    memory.edit_declared(start, end - start, |declared, _| DeclaredMapping {
         flags: declared.flags | set,
         ..declared
     });
-    memory.flag_user_range(start, end - start, set, 0);
+    memory.flag_range(start, end - start, set, 0);
 }
 
 /// Before a call that may split lines at the user addresses `boundaries`
@@ -1152,7 +1141,11 @@ fn set_flags(memory: &GuestMemory, start: u64, end: u64, set: u16) {
 /// as a split copies `VM_MAYBE_GUARD` on Linux. This changes no line's
 /// flags: the line has the flag already ([`STICKY_FLAGS`]). Nothing is read
 /// when no page of the address space has the flag.
-pub(crate) fn spread_guard_marks(memory: &GuestMemory, image: &ImageMapFacts, boundaries: &[u64]) {
+pub(crate) fn spread_guard_marks(
+    memory: &impl MappingRecords,
+    image: &ImageMapFacts,
+    boundaries: &[u64],
+) {
     if memory.flagged_pages(FLAG_MAYBE_GUARD) == 0 {
         return;
     }
@@ -1172,7 +1165,7 @@ pub(crate) fn spread_guard_marks(memory: &GuestMemory, image: &ImageMapFacts, bo
 /// Linux sets `VM_MAYBE_GUARD` on each whole mapping the advice covers part
 /// of (`madvise_guard_install`).
 pub(crate) fn mark_guarded_lines(
-    memory: &GuestMemory,
+    memory: &impl MappingRecords,
     image: &ImageMapFacts,
     start: u64,
     length: u64,

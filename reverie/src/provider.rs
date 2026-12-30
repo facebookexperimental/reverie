@@ -91,14 +91,22 @@ mod request;
 
 pub use memory::Access;
 pub use memory::AddressSpace;
+pub use memory::DeclaredMapping;
 pub use memory::Discarded;
 pub use memory::GuestMemoryAccess;
 pub use memory::LentOperand;
 pub use memory::LentOperandMut;
 pub use memory::MapError;
+pub use memory::MappingIdentity;
+pub use memory::MappingRecords;
+pub use memory::MappingRuns;
 pub use memory::ProtectError;
 pub use memory::RangeState;
+pub use memory::StackWindowRuns;
 pub use memory::UserLayout;
+pub use memory::UserMappingRun;
+pub use memory::UserMappingRuns;
+pub use memory::WindowPage;
 pub use request::SyscallRequest;
 
 /// What one executed syscall produced.

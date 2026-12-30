@@ -32,6 +32,7 @@ use std::sync::atomic::Ordering;
 use futures::FutureExt;
 use reverie::ExitStatus;
 use reverie::Signal;
+use reverie::provider::MappingRecords;
 use reverie::provider::lifecycle::CallRecord;
 use reverie::provider::lifecycle::LifecycleObserver;
 use reverie::provider::lifecycle::TaskRecord;

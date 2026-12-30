@@ -13,7 +13,10 @@
 //! These are step U1 of the minimal provider seam
 //! (<https://github.com/rrnewton/hermit/issues/4659>). Their contracts are
 //! stated in Linux terms only, so that any implementation of Linux user-memory
-//! semantics could serve them, including a foreign user-space kernel. The KVM
+//! semantics could serve them, including a foreign user-space kernel.
+//! [`MappingRecords`] carries no such promise: its flags, lineages and
+//! identities are the provider's own bookkeeping, and a backend stores them
+//! without deciding anything from them. The KVM
 //! backend's guest arena (`reverie_kvm::GuestMemory`) is today's only
 //! implementation, and today's syscall executor is generic over them.
 //!
@@ -320,7 +323,8 @@ pub struct Discarded {
 
 /// The guest's user address space: queries and the edits whose effects Linux
 /// defines on existing mappings. Placement (choosing where a new mapping
-/// goes) is the provider's policy and is not part of this interface.
+/// goes) is the provider's policy and is not part of this interface; what
+/// the pages record about their mappings is [`MappingRecords`].
 ///
 /// Every edit takes effect before the guest's next instruction: when it
 /// returns `Ok`, every guest thread of the address space observes the new
@@ -407,4 +411,168 @@ pub trait AddressSpace {
     /// returns `Unsupported` before any page changes; which ranges, if any,
     /// is documented on the implementation.
     fn guard_remove(&self, address: u64, length: u64) -> std::result::Result<Discarded, MapError>;
+}
+
+/// The mapping a provider declared for a guest page: the protection the
+/// guest asked for, flags the provider keeps on the mapping, and a lineage
+/// the provider assigns. A memory stores and copies them and decides nothing
+/// from them. A page keeps them while it stays mapped, through a protection
+/// change, a flag or lineage change, a move and into a copy.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct DeclaredMapping {
+    /// The declared protection.
+    pub prot: u8,
+    /// The provider's flags.
+    pub flags: u16,
+    /// The provider's lineage, zero for a new mapping.
+    pub lineage: u32,
+}
+
+/// What a mapping maps, as its provider names it. Two identities are the same
+/// one only when one is a clone of the other ([`MappingIdentity::same`]).
+#[derive(Clone)]
+pub struct MappingIdentity(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl MappingIdentity {
+    /// An identity holding `value`.
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> Self {
+        Self(std::sync::Arc::new(value))
+    }
+    /// The value, if it is a `T`.
+    pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+    /// Whether `self` and `other` are clones of one identity.
+    pub fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for MappingIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MappingIdentity({:p})", std::sync::Arc::as_ptr(&self.0))
+    }
+}
+
+/// A run of mapped user pages, adjacent and in address order, that agree in
+/// every field below, file offsets counting as agreeing when each page's
+/// continues the one before it. An implementation may keep runs apart for
+/// reasons of its own as well, so two neighbouring runs need not differ in a
+/// field here. One split is promised rather than allowed: the heap's
+/// first page never joins the image page below it, even when every field
+/// agrees, since Linux lists the heap from where the break started.
+#[derive(Clone, Debug)]
+pub struct UserMappingRun {
+    /// The run's first user address.
+    pub start: u64,
+    /// The user address just past the run.
+    pub end: u64,
+    /// The mapping declared for the pages, if one was.
+    pub declared: Option<DeclaredMapping>,
+    /// Whether the guest may reach the pages, for pages with no declared
+    /// mapping. A guard does not count, since it splits no mapping.
+    pub accessible: bool,
+    /// Whether the guest may write the pages, as `accessible`.
+    pub writable: bool,
+    /// Whether the pages are the stack's.
+    pub stack: bool,
+    /// The file offset of the run's first byte, where the pages map a file.
+    pub file_offset: Option<u64>,
+    /// Whether the pages are shared anonymous memory.
+    pub shared_anonymous: bool,
+    /// Whether the pages are a shared view of an ordinary file.
+    pub shared_file: bool,
+    /// The identity the provider gave the mapping that placed the pages.
+    pub identity: Option<MappingIdentity>,
+}
+
+/// An address space's mapped user pages.
+#[derive(Clone, Debug)]
+pub struct UserMappingRuns {
+    /// The runs, in address order, leaving out pages the implementation
+    /// reserves for itself.
+    pub runs: Vec<UserMappingRun>,
+}
+
+/// The stack window's mapped pages as runs, each cut to the window.
+#[derive(Clone, Debug)]
+pub struct StackWindowRuns {
+    /// The window's first user address.
+    pub start: u64,
+    /// The user address just past the window.
+    pub end: u64,
+    /// The runs, in address order.
+    pub runs: Vec<UserMappingRun>,
+    /// Whether the runs hold every mapped page of the window.
+    pub holds_every_page: bool,
+}
+
+/// A mapped page of the stack window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowPage {
+    /// The page's user address.
+    pub user_address: u64,
+    /// The mapping declared for the page, if one was.
+    pub declared: Option<DeclaredMapping>,
+    /// Whether the page is the stack's.
+    pub stack: bool,
+}
+
+/// One consistent state of an address space's mapping runs. Every answer is
+/// of that state and never part of a change.
+pub trait MappingRuns {
+    /// Every whole run that meets `[address, address + length)`.
+    fn meeting(&self, address: u64, length: u64) -> Vec<UserMappingRun>;
+    /// The last run that ends at or below `address`.
+    fn before(&self, address: u64) -> Option<UserMappingRun>;
+    /// The first run that starts at or above `address`.
+    fn after(&self, address: u64) -> Option<UserMappingRun>;
+    /// The stack window's runs, when something watches it and its record is certain.
+    fn stack_window(&self) -> Option<StackWindowRuns>;
+}
+
+/// What an address space records about its mappings, and the flag edits the
+/// provider makes to those records. Every address is a user address. Runs
+/// leave out pages the implementation reserves for itself, which the guest
+/// did not map.
+pub trait MappingRecords {
+    /// Runs `read` on one consistent state of the space. The closure must not
+    /// use this memory otherwise, since an implementation may hold its lock.
+    fn read_mapping_runs<T>(&self, read: impl FnOnce(&dyn MappingRuns) -> T) -> T;
+    /// Every mapped user page, in runs.
+    fn user_mapping_runs(&self) -> UserMappingRuns;
+    /// The mapped pages of a range, rounded out to whole pages and cut at its ends.
+    fn user_mapping_runs_in(&self, address: u64, length: u64) -> UserMappingRuns;
+    /// How many pages carry the provider flags in `mask`, once per bit.
+    fn flagged_pages(&self, mask: u16) -> usize;
+    /// Replaces the declared mapping of each declared page that isn't the
+    /// stack's, wherever it lies, keeping its guard. A non-stack page inside
+    /// the stack window is edited here and by [`Self::flag_range`] both. The
+    /// range rounds out to whole pages, unmapped and undeclared pages are
+    /// skipped, and the edit learns whether a page is shared. It must keep
+    /// the protection: the memory derives access from what it returns, with
+    /// none of a protection change's checks.
+    fn edit_declared(
+        &self,
+        address: u64,
+        length: u64,
+        edit: impl Fn(DeclaredMapping, bool) -> DeclaredMapping,
+    );
+    /// Sets and clears provider flags on every declared page geographically
+    /// in the stack window, stack or not, skipping unmapped and undeclared
+    /// pages. Ranges are page-aligned: this steps by pages from the start
+    /// itself, so an unaligned range may never reach its last page.
+    fn flag_range(&self, address: u64, length: u64, set: u16, clear: u16);
+    /// The stack window's user range, if the space has one.
+    fn stack_window_range(&self) -> Option<(u64, u64)>;
+    /// The stack window's mapped pages, when something watches it and its record is certain.
+    fn user_stack_window_pages(&self) -> Option<Vec<WindowPage>>;
+    /// Gives the window's declared pages of a page-aligned range one lineage, skipping the rest.
+    fn set_stack_lineage(&self, address: u64, length: u64, lineage: u32);
+    /// Whether this space is still shared with the parent it came from.
+    fn shares_parent_address_space(&self) -> bool;
+    /// The end of the user address space.
+    fn user_address_end(&self) -> u64;
+    /// The program break the memory holds, once a loader set it.
+    fn program_break(&self) -> Option<u64>;
 }

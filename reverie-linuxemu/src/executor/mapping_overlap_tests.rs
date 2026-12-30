@@ -584,7 +584,7 @@ fn check(
     );
     // The window's lines from the index equal those from every window page.
     let (by_index, by_pages) = super::facts::stack_window_lines_both_ways(
-        memory,
+        &ProviderMemory(memory),
         &super::mapping_list::ImageMapFacts::of(&executor.state),
     );
     assert_eq!(by_index, by_pages, "the window's lines after {context}");
@@ -729,7 +729,7 @@ fn seeded_spaces(work: bool) -> Seen {
                 check(&executor, &memory, &arenas, &mut seen, work, &context);
             }
             let child_memory = memory.snapshot().unwrap();
-            ElfExecutor::inherit_mappings_in_forked_child(&child_memory).unwrap();
+            ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child_memory)).unwrap();
             let child = executor
                 .fork_child(executor.state.pid + 40, false, false)
                 .unwrap();

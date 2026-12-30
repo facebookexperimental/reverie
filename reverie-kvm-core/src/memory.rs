@@ -1600,45 +1600,8 @@ impl Drop for PendingReservation {
     }
 }
 
-/// The mapping a provider declared for a guest page: the protection the
-/// guest asked for (`PROT_READ`, `PROT_WRITE` and `PROT_EXEC` bits, none for
-/// `PROT_NONE`), flags the provider keeps on the mapping, and a lineage the
-/// provider assigns. This memory stores and copies them and decides nothing
-/// from them: a page keeps them while it stays mapped, through a protection
-/// change ([`GuestMemory::protect_user_range`]), a flag or lineage change
-/// ([`GuestMemory::flag_user_range`],
-/// [`GuestMemory::set_user_stack_window_lineage`]), a move
-/// ([`GuestMemory::remap_user_range`]) and into a copy.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct DeclaredMapping {
-    /// The declared protection.
-    pub prot: u8,
-    /// The provider's flags.
-    pub flags: u16,
-    /// The provider's lineage, zero for a new mapping
-    /// ([`GuestMemory::map_user_protection`]). LinuxEmu gives each mapping of
-    /// the stack window that a forked child inherits one of its own, and
-    /// each mapping of a forked child that was locked in the parent one that
-    /// no other page of the address space has. 32 bits wide: the distinct
-    /// lineages of the pages are at most one per page of guest memory, so a
-    /// free one exists for any guest below 16 TiB. LinuxEmu's allocator
-    /// still checks, and refuses the fork rather than reuse a live lineage
-    /// if none is left. A page's state is 16 bytes with it (12 with a 16-bit
-    /// lineage).
-    pub lineage: u32,
-}
-
-/// A mapped page of the stack window, as
-/// [`GuestMemory::user_stack_window_pages`] reports it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WindowPage {
-    /// The page's user address.
-    pub user_address: u64,
-    /// The mapping declared for the page, if one was ([`DeclaredMapping`]).
-    pub declared: Option<DeclaredMapping>,
-    /// What the page is reserved for, if anything.
-    pub reservation: Option<RegionKind>,
-}
+pub use reverie::provider::DeclaredMapping;
+pub use reverie::provider::WindowPage;
 
 /// A user page's state: whether the guest can reach it and write it, and the
 /// mapping it belongs to where the caller declared it (`None` otherwise:
@@ -2846,7 +2809,7 @@ impl GuestMemory {
                     Some(WindowPage {
                         user_address: window.user_start + number * page - window.physical_start,
                         declared: page_state.declared(),
-                        reservation: state.reservations.get(&number).copied(),
+                        stack: state.reservations.get(&number) == Some(&RegionKind::Stack),
                     })
                 })
                 .collect(),
@@ -7130,6 +7093,29 @@ mod tests {
         }
     }
 
+    /// The heap's first page never joins the image page below it, even when
+    /// every field a run reports agrees. Linux lists the heap from where the
+    /// break started, so merging them would move that line.
+    #[test]
+    fn the_heap_never_joins_the_image_page_below_it() {
+        let page = PAGE_SIZE as u64;
+        let memory = GuestMemory::new(0, (16 * MIB) as usize).unwrap();
+        let start = 8 * page;
+        for (at, kind) in [(start, RegionKind::Elf), (start + page, RegionKind::Heap)] {
+            memory.reserve_region(at, page, kind).unwrap().commit();
+            memory.map_user_permissions(at, page, true, true).unwrap();
+            memory.describe_mapping(at, page, Some(3), 1, None);
+        }
+        memory.enable_user_access();
+        let runs = memory.user_mapping_runs().runs;
+        let touching: Vec<_> = runs
+            .iter()
+            .filter(|r| r.end > start && r.start < start + 2 * page)
+            .collect();
+        assert_eq!(touching.len(), 2, "{runs:?}");
+        assert_eq!(touching[1].start, start + page);
+    }
+
     /// The storable ranges hold every user address of every page a user store
     /// is admitted to: all user addresses before permissions are enforced,
     /// then each accessible page (read-only ones too, which `UserMemory::write`
@@ -7256,10 +7242,7 @@ mod tests {
         let page = PAGE_SIZE as u64;
         let mut extents: Vec<(u64, u64, DeclaredMapping)> = Vec::new();
         for window_page in memory.user_stack_window_pages()? {
-            let Some(declared) = window_page
-                .declared
-                .filter(|_| window_page.reservation == Some(RegionKind::Stack))
-            else {
+            let Some(declared) = window_page.declared.filter(|_| window_page.stack) else {
                 continue;
             };
             match extents.last_mut() {
@@ -7667,13 +7650,29 @@ mod tests {
                 .find(|window_page| window_page.user_address == user(inside))
                 .unwrap();
             assert_eq!(changed.declared, declared_now, "{name}");
-            assert_eq!(changed.reservation, reservation, "{name}");
+            assert_eq!(
+                changed.stack,
+                reservation == Some(RegionKind::Stack),
+                "{name}"
+            );
+            assert_eq!(
+                memory
+                    .mapping
+                    .address_space
+                    .lock()
+                    .unwrap()
+                    .reservations
+                    .get(&(inside / page))
+                    .copied(),
+                reservation,
+                "{name}"
+            );
             assert!(
                 pages
                     .iter()
                     .filter(|window_page| window_page.user_address != user(inside))
                     .all(|window_page| window_page.declared == Some(declared(RW, 0))
-                        && window_page.reservation == Some(RegionKind::Stack)),
+                        && window_page.stack),
                 "{name}"
             );
         }
@@ -7692,7 +7691,7 @@ mod tests {
             .iter()
             .find(|window_page| window_page.user_address == window + inside - 8 * MIB)
             .unwrap();
-        assert_eq!(found.reservation, Some(RegionKind::Mmap));
+        assert!(!found.stack);
         // A change the pages do not hold, noted where it reaches the window.
         let (memory, window) = watched_stack_window();
         memory.note_user_mapping_change(window - page, page);

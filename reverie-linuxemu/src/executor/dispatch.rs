@@ -297,7 +297,7 @@ fn execute_basic_syscall_dispatch(
     // Before any path below can split a line, under the allocation
     // transaction, which every change to the layout holds.
     super::mapping_list::spread_guard_marks(
-        &owner,
+        &ProviderMemory(&owner),
         &super::mapping_list::ImageMapFacts::of(state),
         &layout_edit_boundaries(number, args, &owner).unwrap_or_default(),
     );
@@ -1047,13 +1047,13 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let outcome = mprotect(&ProviderMemory(memory), args);
-            account_protection_change(memory, outcome.applied, args);
+            account_protection_change(&ProviderMemory(memory), outcome.applied, args);
             outcome.result
         }
         _ if number == libc::SYS_pkey_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let outcome = pkey_mprotect(&ProviderMemory(memory), args);
-            account_protection_change(memory, outcome.applied, args);
+            account_protection_change(&ProviderMemory(memory), outcome.applied, args);
             outcome.result
         }
         _ if number == libc::SYS_pkey_alloc as u64 => {
@@ -1068,8 +1068,8 @@ fn execute_basic_syscall_inner(
             // Advice answered as a hint that changes the flags Linux keeps on the
             // mappings it covers: the pages keep them (`DeclaredMapping::flags`).
             if let Some((start, length, set, clear)) = madvise_flag_change(args) {
-                memory.flag_user_range(start, length, set, clear);
-                memory.edit_user_declared(start, length, |declared, shared| {
+                ProviderMemory(memory).flag_range(start, length, set, clear);
+                ProviderMemory(memory).edit_declared(start, length, |declared, shared| {
                     crate::memory::DeclaredMapping {
                         flags: declared.flags & !clear | advised_flags(set, shared),
                         ..declared
@@ -1083,7 +1083,7 @@ fn execute_basic_syscall_inner(
                 && (result == 0 || result == negative_errno(libc::ENOMEM))
             {
                 super::mapping_list::mark_guarded_lines(
-                    memory,
+                    &ProviderMemory(memory),
                     &super::mapping_list::ImageMapFacts::of(state),
                     args[0],
                     args[1].saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1),
@@ -1098,14 +1098,14 @@ fn execute_basic_syscall_inner(
             // but unlocks the mappings before a hole and only then fails
             // there (ENOMEM): its unlocked prefix stays unlocked.
             if result != negative_errno(libc::EINVAL) {
-                unlock_mappings(memory, args[0], args[1]);
+                unlock_mappings(&ProviderMemory(memory), args[0], args[1]);
             }
             result
         }
         _ if number == libc::SYS_munlockall as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-145): Review the deterministic no-op unlock-all model.
-            unlock_all_mappings(memory);
+            unlock_all_mappings(&ProviderMemory(memory));
             0
         }
         _ if number == libc::SYS_mincore as u64 => mincore(&mut ProviderMemory(memory), args),
@@ -1749,7 +1749,7 @@ impl ElfExecutor {
 /// a part left with the flags of its neighbour merges with it, as
 /// `mlock_fixup` merges them; the list of mappings finds both from the
 /// pages.
-fn unlock_mappings(memory: &GuestMemory, address: u64, length: u64) {
+fn unlock_mappings(memory: &impl reverie::provider::MappingRecords, address: u64, length: u64) {
     if memory.flagged_pages(FLAG_LOCKED) == 0 {
         return;
     }
@@ -1768,16 +1768,16 @@ fn unlock_mappings(memory: &GuestMemory, address: u64, length: u64) {
 
 /// After `munlockall(2)`: takes `FLAG_LOCKED` from every mapping, as
 /// `apply_mlockall_flags` clears `VM_LOCKED_MASK` from each (`mm/mlock.c`).
-fn unlock_all_mappings(memory: &GuestMemory) {
+fn unlock_all_mappings(memory: &impl reverie::provider::MappingRecords) {
     if memory.flagged_pages(FLAG_LOCKED) != 0 {
-        clear_locked(memory, 0, crate::memory::USER_ADDRESS_END);
+        clear_locked(memory, 0, memory.user_address_end());
     }
 }
 
 /// Clears `FLAG_LOCKED` on the declared pages of the user range
 /// `[start, start + length)`. No page of the stack window has it.
-fn clear_locked(memory: &GuestMemory, start: u64, length: u64) {
-    memory.edit_user_declared(start, length, |declared, _| {
+fn clear_locked(memory: &impl reverie::provider::MappingRecords, start: u64, length: u64) {
+    memory.edit_declared(start, length, |declared, _| {
         crate::memory::DeclaredMapping {
             flags: declared.flags & !FLAG_LOCKED,
             ..declared
@@ -1818,12 +1818,16 @@ fn advised_flags(set: u16, shared: bool) -> u16 {
 /// mapping it changes and keeps both where it then fails, so exactly
 /// the applied prefix is charged here, never the range the guest
 /// asked for.
-fn account_protection_change(memory: &GuestMemory, applied: u64, args: &[u64; 6]) {
+fn account_protection_change(
+    memory: &impl reverie::provider::MappingRecords,
+    applied: u64,
+    args: &[u64; 6],
+) {
     if applied == 0 {
         return;
     }
     let writable = args[2] & libc::PROT_WRITE as u64 != 0;
-    memory.edit_user_declared(args[0], applied, |declared, shared| {
+    memory.edit_declared(args[0], applied, |declared, shared| {
         let flags = declared.flags;
         let flags = if shared {
             flags

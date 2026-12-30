@@ -1,0 +1,1 @@
+- `reverie::provider` now carries `MappingRecords` and the mapping-record types, so a provider can list mappings and edit their flags without naming a backend's memory. Runs keep the heap's first page apart from the image page below it, since the heap is listed from where the break started.

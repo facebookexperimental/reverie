@@ -625,14 +625,17 @@ impl ElfExecutor {
         match self.link_owner(tid) {
             // A thread of this process: the address space its syscalls change.
             Ok(_) => super::mapping_list::list_mappings(
-                memory,
+                &crate::provider_memory::ProviderMemory(memory),
                 &super::mapping_list::ImageMapFacts::of(&self.state),
             ),
             // A live thread of another process: its process's address space,
             // as the run recorded it, while that process's threads hold it.
             Err(reverie::FactError::NotProvided) => {
                 let (other, image) = self.other_process_address_space(tid)?;
-                super::mapping_list::list_mappings(&other, &image)
+                super::mapping_list::list_mappings(
+                    &crate::provider_memory::ProviderMemory(&other),
+                    &image,
+                )
             }
             Err(error) => Err(error),
         }
@@ -656,14 +659,19 @@ impl ElfExecutor {
         }
         match self.link_owner(tid) {
             Ok(_) => super::mapping_list::lists_a_mapping_in(
-                memory,
+                &crate::provider_memory::ProviderMemory(memory),
                 &super::mapping_list::ImageMapFacts::of(&self.state),
                 start,
                 end,
             ),
             Err(reverie::FactError::NotProvided) => {
                 let (other, image) = self.other_process_address_space(tid)?;
-                super::mapping_list::lists_a_mapping_in(&other, &image, start, end)
+                super::mapping_list::lists_a_mapping_in(
+                    &crate::provider_memory::ProviderMemory(&other),
+                    &image,
+                    start,
+                    end,
+                )
             }
             Err(error) => Err(error),
         }
@@ -735,7 +743,7 @@ impl ElfExecutor {
     /// closes, and a run between two others can join neither. The backend
     /// calls this once on a forked child's memory, before the child runs; the
     /// memory counts each change in the child's own record.
-    pub fn keep_inherited_stack_mappings_apart(memory: &GuestMemory) {
+    pub fn keep_inherited_stack_mappings_apart(memory: &impl reverie::provider::MappingRecords) {
         Self::keep_window_mappings_apart(memory);
     }
 
@@ -764,7 +772,9 @@ impl ElfExecutor {
     /// ([`GuestMemory::shares_parent_address_space`]) is left as it is: on
     /// Linux it is the parent's own address space, whose mappings stay
     /// locked.
-    pub fn inherit_mappings_in_forked_child(memory: &GuestMemory) -> crate::Result<()> {
+    pub fn inherit_mappings_in_forked_child(
+        memory: &impl reverie::provider::MappingRecords,
+    ) -> crate::Result<()> {
         if memory.shares_parent_address_space() {
             return Ok(());
         }
@@ -794,7 +804,7 @@ impl ElfExecutor {
         }
         let lineages = fresh_lineages(memory, mappings.len())?;
         for ((start, end), lineage) in mappings.into_iter().zip(lineages) {
-            memory.edit_user_declared(start, end - start, |declared, _| {
+            memory.edit_declared(start, end - start, |declared, _| {
                 if declared.flags & super::FLAG_LOCKED == 0 {
                     declared
                 } else {
@@ -810,7 +820,7 @@ impl ElfExecutor {
     }
 
     /// See [`ElfExecutor::keep_inherited_stack_mappings_apart`].
-    fn keep_window_mappings_apart(memory: &GuestMemory) {
+    fn keep_window_mappings_apart(memory: &impl reverie::provider::MappingRecords) {
         // A record that is not certain lists nothing until the next image.
         let Some(pages) = memory.user_stack_window_pages() else {
             return;
@@ -819,12 +829,12 @@ impl ElfExecutor {
             start: page.user_address,
             end: page.user_address + PAGE_SIZE,
             declared: page.declared,
-            reservation: page.reservation,
+            stack: page.stack,
         });
         for (index, run) in stack_window_runs(parts).into_iter().enumerate() {
             if run.declared.is_some() {
                 // Adjacent runs get different lineages, even past u32::MAX.
-                memory.set_user_stack_window_lineage(run.start, run.end - run.start, index as u32);
+                memory.set_stack_lineage(run.start, run.end - run.start, index as u32);
             }
         }
     }
@@ -835,7 +845,7 @@ impl ElfExecutor {
 /// `image`: `None` when they cannot be established ([`stack_window_lines`]).
 /// Read from the memory's index of runs, not from the window's pages.
 pub(super) fn stack_window_mappings(
-    memory: &GuestMemory,
+    memory: &impl reverie::provider::MappingRecords,
     image: &super::mapping_list::ImageMapFacts,
 ) -> std::result::Result<Option<Vec<reverie::MappingFact>>, reverie::FactError> {
     let window = memory.read_mapping_runs(|runs| runs.stack_window());
@@ -878,7 +888,7 @@ pub(super) type WindowLineFacts = (u64, u64, u16, u16, Option<crate::memory::Dec
 /// served the window); `None` where the list holds none of them.
 #[cfg(test)]
 pub(super) fn stack_window_lines_both_ways(
-    memory: &GuestMemory,
+    memory: &impl reverie::provider::MappingRecords,
     image: &super::mapping_list::ImageMapFacts,
 ) -> (Option<Vec<WindowLineFacts>>, Option<Vec<WindowLineFacts>>) {
     let facts = |runs: Vec<WindowRun>| {
@@ -908,7 +918,7 @@ pub(super) fn stack_window_lines_both_ways(
                     start: page.user_address,
                     end: page.user_address + PAGE_SIZE,
                     declared: page.declared,
-                    reservation: page.reservation,
+                    stack: page.stack,
                 }))
             })
             .filter(|runs| runs.iter().all(|run| run.declared.is_some()))
@@ -952,7 +962,10 @@ pub(super) fn stack_window_lines(
 /// 16 TiB; [`free_lineages`] checks it, and where none is left this fails
 /// with [`crate::Error::HostAllocation`], changing nothing, rather than
 /// give one twice.
-pub(super) fn fresh_lineages(memory: &GuestMemory, count: usize) -> crate::Result<Vec<u32>> {
+pub(super) fn fresh_lineages(
+    memory: &impl reverie::provider::MappingRecords,
+    count: usize,
+) -> crate::Result<Vec<u32>> {
     let live: std::collections::BTreeSet<u32> = memory
         .user_mapping_runs()
         .runs
@@ -994,7 +1007,7 @@ pub(super) fn free_lineages(
 /// the window's record is not certain, or no known mapping holds the page.
 /// Read from the memory's index of runs, not from the window's pages.
 pub(super) fn stack_window_line_holding(
-    memory: &GuestMemory,
+    memory: &impl reverie::provider::MappingRecords,
     address: u64,
 ) -> Option<super::mapping_list::LineExtent> {
     let window = memory.read_mapping_runs(|runs| runs.stack_window())?;
@@ -1033,7 +1046,7 @@ struct WindowPart {
     start: u64,
     end: u64,
     declared: Option<crate::memory::DeclaredMapping>,
-    reservation: Option<crate::memory::RegionKind>,
+    stack: bool,
 }
 
 impl WindowPart {
@@ -1043,7 +1056,7 @@ impl WindowPart {
             start: run.start,
             end: run.end,
             declared: run.declared,
-            reservation: run.reservation,
+            stack: run.stack,
         }
     }
 }
@@ -1058,7 +1071,7 @@ impl WindowPart {
 /// window no file, policy, userfaultfd context or name can be set, so that
 /// is when their protection, the other flags this executor keeps, and their
 /// lineage agree. `FLAG_ACCOUNT_UNKNOWN` never reaches the window: only
-/// `GuestMemory::edit_user_declared` sets it, which skips the stack's pages.
+/// `MappingRecords::edit_declared` sets it, which skips the stack's pages.
 ///
 /// The parts are the window's mapped pages in address order, one page each
 /// or runs of pages that agree in everything this reads (the memory's index
@@ -1067,9 +1080,7 @@ fn stack_window_runs(parts: impl IntoIterator<Item = WindowPart>) -> Vec<WindowR
     let guard = super::FLAG_MAYBE_GUARD;
     let mut runs: Vec<WindowRun> = Vec::new();
     for part in parts {
-        let declared = part
-            .declared
-            .filter(|_| part.reservation == Some(crate::memory::RegionKind::Stack));
+        let declared = part.declared.filter(|_| part.stack);
         let sticky = declared.map_or(0, |declared| declared.flags & guard);
         let declared = declared.map(|declared| crate::memory::DeclaredMapping {
             flags: declared.flags & !guard,
@@ -3317,7 +3328,7 @@ mod memory_map_tests {
     /// (`ElfExecutor::inherit_mappings_in_forked_child`).
     fn forked(memory: &GuestMemory) -> GuestMemory {
         let child = memory.snapshot().unwrap();
-        ElfExecutor::inherit_mappings_in_forked_child(&child).unwrap();
+        ElfExecutor::inherit_mappings_in_forked_child(&ProviderMemory(&child)).unwrap();
         child
     }
 

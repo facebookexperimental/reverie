@@ -488,6 +488,65 @@ impl ProviderMemory<'_> {
     }
 }
 
+impl reverie::provider::MappingRecords for ProviderMemory<'_> {
+    fn read_mapping_runs<T>(
+        &self,
+        read: impl FnOnce(&dyn reverie::provider::MappingRuns) -> T,
+    ) -> T {
+        self.0.read_mapping_runs(|runs| read(runs))
+    }
+    fn user_mapping_runs(&self) -> reverie::provider::UserMappingRuns {
+        self.0.user_mapping_runs()
+    }
+    fn user_mapping_runs_in(
+        &self,
+        address: u64,
+        length: u64,
+    ) -> reverie::provider::UserMappingRuns {
+        self.0.user_mapping_runs_in(address, length)
+    }
+    fn flagged_pages(&self, mask: u16) -> usize {
+        self.0.flagged_pages(mask)
+    }
+    fn edit_declared(
+        &self,
+        address: u64,
+        length: u64,
+        edit: impl Fn(reverie::provider::DeclaredMapping, bool) -> reverie::provider::DeclaredMapping,
+    ) {
+        self.0.edit_user_declared(address, length, edit)
+    }
+    fn flag_range(&self, address: u64, length: u64, set: u16, clear: u16) {
+        self.0.flag_user_range(address, length, set, clear)
+    }
+    fn stack_window_range(&self) -> Option<(u64, u64)> {
+        self.0
+            .user_layout()
+            .0
+            .into_iter()
+            .find(|window| window.user_end == crate::memory::USER_STACK_TOP)
+            .map(|window| (window.user_start, window.user_end))
+    }
+    fn user_stack_window_pages(&self) -> Option<Vec<reverie::provider::WindowPage>> {
+        self.0.user_stack_window_pages()
+    }
+    fn set_stack_lineage(&self, address: u64, length: u64, lineage: u32) {
+        self.0
+            .set_user_stack_window_lineage(address, length, lineage)
+    }
+    fn shares_parent_address_space(&self) -> bool {
+        self.0.shares_parent_address_space()
+    }
+    fn user_address_end(&self) -> u64 {
+        crate::memory::USER_ADDRESS_END
+    }
+    fn program_break(&self) -> Option<u64> {
+        self.0
+            .allocation_cursors()
+            .map(|cursors| cursors.program_break)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -26,10 +26,14 @@
 //! The runs report every difference; which runs Linux would print as one
 //! mapping is the provider's to decide.
 
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+pub use reverie::provider::MappingIdentity;
+pub use reverie::provider::StackWindowRuns;
+pub use reverie::provider::UserMappingRun;
+pub use reverie::provider::UserMappingRuns;
 
 use super::AddressSpaceState;
 use super::DeclaredMapping;
@@ -38,111 +42,37 @@ use super::PAGE_SIZE;
 use super::RegionKind;
 use super::UserPageState;
 
-/// What a mapping maps, as its provider names it: any value the provider
-/// gives a new mapping ([`GuestMemory::describe_mapping`]) and reads back
-/// with its pages ([`UserMappingRun::identity`]). Two identities are the same
-/// one only when one is a clone of the other ([`MappingIdentity::same`]).
-#[derive(Clone)]
-pub struct MappingIdentity(Arc<dyn Any + Send + Sync>);
-
-impl MappingIdentity {
-    /// An identity holding `value`.
-    pub fn new<T: Any + Send + Sync>(value: T) -> Self {
-        Self(Arc::new(value))
-    }
-
-    /// The value, if it is a `T`.
-    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.0.downcast_ref()
-    }
-
-    /// Whether `self` and `other` are clones of one identity.
-    pub fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
+/// One page's run with what this backend reserves it for. Merging compares
+/// the whole reservation, as it did before the run type moved to core, while
+/// the run itself reports only whether the page is the stack's.
+struct PageRun {
+    run: UserMappingRun,
+    reservation: Option<RegionKind>,
 }
 
-impl std::fmt::Debug for MappingIdentity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MappingIdentity({:p})", Arc::as_ptr(&self.0))
-    }
-}
-
-/// A run of mapped user pages, adjacent and in address order, that agree in
-/// every field below, file offsets counting as agreeing when each page's
-/// continues the one before it.
-#[derive(Clone, Debug)]
-pub struct UserMappingRun {
-    /// The run's first user address.
-    pub start: u64,
-    /// The user address just past the run.
-    pub end: u64,
-    /// The mapping declared for the pages, if one was ([`DeclaredMapping`]).
-    pub declared: Option<DeclaredMapping>,
-    /// Whether the guest may reach the pages, for pages with no declared
-    /// mapping (a guard does not count: it splits no mapping).
-    pub accessible: bool,
-    /// Whether the guest may write the pages, as `accessible`.
-    pub writable: bool,
-    /// What the pages are reserved for, if anything.
-    pub reservation: Option<RegionKind>,
-    /// The file offset of the run's first byte, where the pages map a file.
-    pub file_offset: Option<u64>,
-    /// Whether the pages are `MAP_SHARED | MAP_ANONYMOUS` memory.
-    pub shared_anonymous: bool,
-    /// Whether the pages are a shared view of an ordinary file.
-    pub shared_file: bool,
-    /// The identity the provider gave the mapping that placed the pages, if
-    /// it gave one ([`GuestMemory::describe_mapping`]).
-    pub identity: Option<MappingIdentity>,
-}
-
-impl UserMappingRun {
-    /// Whether `next`, a page at this run's end, continues the run.
-    fn continued_by(&self, next: &UserMappingRun) -> bool {
-        self.end == next.start
-            && self.declared == next.declared
-            && self.accessible == next.accessible
-            && self.writable == next.writable
+impl PageRun {
+    fn continued_by(&self, next: &PageRun) -> bool {
+        let (run, next_run) = (&self.run, &next.run);
+        run.end == next_run.start
+            && run.declared == next_run.declared
+            && run.accessible == next_run.accessible
+            && run.writable == next_run.writable
             && self.reservation == next.reservation
-            && self.shared_anonymous == next.shared_anonymous
-            && self.shared_file == next.shared_file
-            && match (self.file_offset, next.file_offset) {
+            && run.shared_anonymous == next_run.shared_anonymous
+            && run.shared_file == next_run.shared_file
+            && match (run.file_offset, next_run.file_offset) {
                 (None, None) => true,
                 (Some(offset), Some(next_offset)) => {
-                    offset.checked_add(self.end - self.start) == Some(next_offset)
+                    offset.checked_add(run.end - run.start) == Some(next_offset)
                 }
                 _ => false,
             }
-            && match (&self.identity, &next.identity) {
+            && match (&run.identity, &next_run.identity) {
                 (None, None) => true,
                 (Some(identity), Some(next_identity)) => identity.same(next_identity),
                 _ => false,
             }
     }
-}
-
-/// An address space's mapped user pages ([`GuestMemory::user_mapping_runs`]).
-#[derive(Clone, Debug)]
-pub struct UserMappingRuns {
-    /// The runs, in address order.
-    pub runs: Vec<UserMappingRun>,
-}
-
-/// The stack window's mapped pages as runs of the index
-/// ([`MappingRuns::stack_window`]), each cut to the window.
-#[derive(Clone, Debug)]
-pub struct StackWindowRuns {
-    /// The window's first user address.
-    pub start: u64,
-    /// The user address just past the window.
-    pub end: u64,
-    /// The runs, in address order.
-    pub runs: Vec<UserMappingRun>,
-    /// Whether the runs hold every mapped page of the window: false when a
-    /// mapped page of it belongs to no run (a page this backend reserves for
-    /// itself, which no run includes).
-    pub holds_every_page: bool,
 }
 
 /// The identity of the mapping that placed physical page `page`, given the
@@ -500,20 +430,35 @@ impl MappingRuns<'_> {
     }
 }
 
-impl UserMappingRuns {
-    /// The runs of the one-page runs `pages`, in any order: how the list of
-    /// mappings merged pages before the index, kept for its oracle.
-    #[cfg(any(test, feature = "test-support"))]
-    fn of_pages(mut pages: Vec<UserMappingRun>) -> Self {
-        pages.sort_by_key(|page| page.start);
-        let mut runs: Vec<UserMappingRun> = Vec::new();
-        for page in pages {
-            match runs.last_mut() {
-                Some(run) if run.continued_by(&page) => run.end = page.end,
-                _ => runs.push(page),
-            }
+impl reverie::provider::MappingRuns for MappingRuns<'_> {
+    fn meeting(&self, address: u64, length: u64) -> Vec<UserMappingRun> {
+        MappingRuns::meeting(self, address, length)
+    }
+    fn before(&self, address: u64) -> Option<UserMappingRun> {
+        MappingRuns::before(self, address)
+    }
+    fn after(&self, address: u64) -> Option<UserMappingRun> {
+        MappingRuns::after(self, address)
+    }
+    fn stack_window(&self) -> Option<StackWindowRuns> {
+        MappingRuns::stack_window(self)
+    }
+}
+
+/// The runs of the one-page runs `pages`, in any order: how the list of
+/// mappings merged pages before the index, kept for its oracle.
+#[cfg(any(test, feature = "test-support"))]
+fn runs_of_pages(mut pages: Vec<PageRun>) -> UserMappingRuns {
+    pages.sort_by_key(|page| page.run.start);
+    let mut runs: Vec<PageRun> = Vec::new();
+    for page in pages {
+        match runs.last_mut() {
+            Some(run) if run.continued_by(&page) => run.run.end = page.run.end,
+            _ => runs.push(page),
         }
-        Self { runs }
+    }
+    UserMappingRuns {
+        runs: runs.into_iter().map(|page| page.run).collect(),
     }
 }
 
@@ -694,6 +639,7 @@ mod runs {
         use super::super::MappingIdentity;
         #[cfg(any(test, feature = "test-support"))]
         use super::super::MappingRead;
+        use super::super::PageRun;
         use super::super::UserMappingRun;
         #[cfg(any(test, feature = "test-support"))]
         use super::super::UserMappingRuns;
@@ -878,7 +824,7 @@ mod runs {
             /// `None` for a page this backend reserves for itself or one
             /// with no user address. The one read of a page's facts: a test
             /// build counts it for its purpose.
-            fn page_run(&self, page: u64, state: UserPageState) -> Option<UserMappingRun> {
+            fn page_run(&self, page: u64, state: UserPageState) -> Option<PageRun> {
                 #[cfg(any(test, feature = "test-support"))]
                 match self.purpose {
                     Purpose::Query => self.log.borrow_mut().page_facts += 1,
@@ -895,26 +841,29 @@ mod runs {
                     UserPageState::Accessible { writable, .. } => (true, writable),
                     _ => (false, false),
                 };
-                Some(UserMappingRun {
-                    start,
-                    end: start + page_size,
-                    declared: state.declared(),
-                    accessible,
-                    writable,
+                Some(PageRun {
                     reservation,
-                    file_offset: self.file_pages.get(&page).copied(),
-                    shared_anonymous: self.shared_anonymous_pages.contains(&page),
-                    shared_file: self.backing_pages.get(&page).is_some_and(|installed| {
-                        matches!(
-                            installed._slice.backing.kind,
-                            BackingKind::OrdinaryFile { .. }
-                        )
-                    }),
-                    identity: super::super::identity_in(
-                        self.mapping_incarnations,
-                        self.mapping_identities,
-                        page,
-                    ),
+                    run: UserMappingRun {
+                        start,
+                        end: start + page_size,
+                        declared: state.declared(),
+                        accessible,
+                        writable,
+                        stack: reservation == Some(RegionKind::Stack),
+                        file_offset: self.file_pages.get(&page).copied(),
+                        shared_anonymous: self.shared_anonymous_pages.contains(&page),
+                        shared_file: self.backing_pages.get(&page).is_some_and(|installed| {
+                            matches!(
+                                installed._slice.backing.kind,
+                                BackingKind::OrdinaryFile { .. }
+                            )
+                        }),
+                        identity: super::super::identity_in(
+                            self.mapping_incarnations,
+                            self.mapping_identities,
+                            page,
+                        ),
+                    },
                 })
             }
 
@@ -925,7 +874,7 @@ mod runs {
             /// it reads is read through [`RunInputs::page_run`].
             pub(super) fn derive_runs(&self, first: u64, last: u64) -> Vec<(u64, u64)> {
                 let page_size = PAGE_SIZE as u64;
-                let mut pages: Vec<(u64, UserMappingRun)> = Vec::new();
+                let mut pages: Vec<(u64, PageRun)> = Vec::new();
                 for (user_first, user_last, physical_first) in
                     self.layout.user_segments(first, last)
                 {
@@ -933,7 +882,7 @@ mod runs {
                     for (&physical, &state) in self.pages.range(physical_first..=physical_last) {
                         let user = user_first + (physical - physical_first);
                         if let Some(run) = self.page_run(physical, state)
-                            && run.start == user * page_size
+                            && run.run.start == user * page_size
                         {
                             pages.push((user, run));
                         }
@@ -941,19 +890,21 @@ mod runs {
                 }
                 pages.sort_by_key(|(user, _)| *user);
                 let mut runs = Vec::new();
-                let mut current: Option<(u64, UserMappingRun)> = None;
+                let mut current: Option<(u64, PageRun)> = None;
                 for (user, run) in pages {
                     match &mut current {
-                        Some((_, merged)) if merged.continued_by(&run) => merged.end = run.end,
+                        Some((_, merged)) if merged.continued_by(&run) => {
+                            merged.run.end = run.run.end
+                        }
                         _ => {
                             if let Some((run_first, merged)) = current.replace((user, run)) {
-                                runs.push((run_first, merged.end / page_size));
+                                runs.push((run_first, merged.run.end / page_size));
                             }
                         }
                     }
                 }
                 if let Some((run_first, merged)) = current {
-                    runs.push((run_first, merged.end / page_size));
+                    runs.push((run_first, merged.run.end / page_size));
                 }
                 runs
             }
@@ -980,7 +931,7 @@ mod runs {
                 }
                 let (_, _, physical) = *self.layout.user_segments(at, at).first()?;
                 let state = *self.pages.get(&physical)?;
-                let mut run = self.page_run(physical, state)?;
+                let mut run = self.page_run(physical, state)?.run;
                 if run.start != at * page_size {
                     return None;
                 }
@@ -992,12 +943,12 @@ mod runs {
             /// checked against.
             #[cfg(any(test, feature = "test-support"))]
             pub(super) fn runs_by_pages(&self) -> UserMappingRuns {
-                let pages: Vec<UserMappingRun> = self
+                let pages: Vec<PageRun> = self
                     .pages
                     .iter()
                     .filter_map(|(&page, state)| self.page_run(page, *state))
                     .collect();
-                UserMappingRuns::of_pages(pages)
+                super::super::runs_of_pages(pages)
             }
 
             /// The stack window, from the layout.
