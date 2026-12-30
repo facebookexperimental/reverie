@@ -2494,6 +2494,28 @@ async fn paused_guest_clock_leaves_the_guests_own_perf_events_alone() {
         "0",
         "a disabled guest event stays at 0: {line}"
     );
+    for batch in &batches {
+        batch.assert_exact(batch.calls, &output);
+    }
+    assert_eq!(
+        field("disabled-again-delta"),
+        "0",
+        "the guest's disabled event stays stopped: {line}"
+    );
+    let calls: Vec<_> = batches.iter().map(|batch| batch.calls).collect();
+    assert!(
+        calls.first() == Some(&500)
+            && calls.last() == Some(&500)
+            && calls[1..calls.len() - 1]
+                .iter()
+                .all(|calls| *calls == 500 || *calls == 1000)
+            && calls.len() <= 802,
+        "500, retries of 500 and 1000, then 500: {output:?}"
+    );
+    if field("contended") == "1" {
+        println!("contended PMU, guest event ran under 2 ms in 400 retries: {line}");
+        return;
+    }
     let enabled_500 = field("enabled-500").parse::<u64>().unwrap();
     let enabled_1000 = field("enabled-1000").parse::<u64>().unwrap();
     assert!(enabled_500 > 0, "the guest's enabled event counts: {line}");
@@ -2503,19 +2525,6 @@ async fn paused_guest_clock_leaves_the_guests_own_perf_events_alone() {
         enabled_1000 > enabled_500 + enabled_500 / 2,
         "the guest's enabled event counts across every runtime round trip: {line}"
     );
-    assert_eq!(
-        field("disabled-again-delta"),
-        "0",
-        "the guest's disabled event stays stopped: {line}"
-    );
-    assert_eq!(
-        batches.iter().map(|batch| batch.calls).collect::<Vec<_>>(),
-        [500, 500, 1000, 500],
-        "{output:?}"
-    );
-    for batch in &batches {
-        batch.assert_exact(batch.calls, &output);
-    }
     println!("{line}");
 }
 

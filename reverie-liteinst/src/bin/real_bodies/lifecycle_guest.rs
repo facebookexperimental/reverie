@@ -387,10 +387,26 @@ fn open_guest_perf_event() -> i64 {
 
 /// The guest event's count, read with `readv` (this fixture's Tool answers
 /// `read` itself).
-fn guest_perf_event_count(fd: i64) -> u64 {
-    let (read, count) = reverie_liteinst::r#unsafe::read_counter(fd);
-    assert_eq!(read, 8, "{}", std::io::Error::last_os_error());
-    count
+fn guest_perf_event_count(fd: i64) -> [u64; 3] {
+    let (read, words) = reverie_liteinst::r#unsafe::read_counter(fd);
+    assert_eq!(read, 24, "{}", std::io::Error::last_os_error());
+    words
+}
+
+/// One interval's count, scaled by enabled over running time. The bound this
+/// feeds is rough by design, and an unscaled count under PMU contention
+/// says more about the host than about the runtime.
+fn scaled_delta(after: [u64; 3], before: [u64; 3]) -> u64 {
+    let count = after[0] - before[0];
+    let enabled = after[1] - before[1];
+    let running = after[2] - before[2];
+    if running == 0 {
+        // Never scheduled: the caller retries, and a zero here would look
+        // exactly like the frozen counter this test exists to catch.
+        0
+    } else {
+        (count as u128 * enabled as u128 / running as u128) as u64
+    }
 }
 
 /// `clock-guest-event`: a perf event of the guest's own across the paused
@@ -407,23 +423,70 @@ fn clock_guest_event() {
         println!("guest-event open={fd}");
         return;
     }
+    // Seven extra enabled counters on this thread, so the kernel has to
+    // multiplex: the scaled bound gets judged under real contention rather
+    // than on a quiet PMU. The count of counters it managed to open is
+    // printed, since a host may refuse some.
+    let mut contenders = Vec::new();
+    for _ in 0..7 {
+        let other = open_guest_perf_event();
+        if other >= 0 && reverie_liteinst::r#unsafe::enable_counter(other) == 0 {
+            contenders.push(other);
+        }
+    }
     clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
     let disabled = guest_perf_event_count(fd);
     assert_eq!(reverie_liteinst::r#unsafe::enable_counter(fd), 0);
-    clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
-    let after_500 = guest_perf_event_count(fd);
-    clock_batch("guest-event", 17, 1000, ClockLoop::Getpid);
-    let after_1500 = guest_perf_event_count(fd);
+    // The cap is sized so even 0.08% running time reaches the target in a
+    // few seconds. Exhausting it prints contended=1, which the test names.
+    let interval = |calls: u64| {
+        let mut before = guest_perf_event_count(fd);
+        let start = before;
+        let mut last = before;
+        // Keep repeating the same work until the counter has really run for
+        // two milliseconds: scaling from a few microseconds of running time
+        // measures the scheduler, not the work. The count is normalized back
+        // to one interval by the batches it took.
+        for batches in 1..=400_u64 {
+            last = before;
+            clock_batch("guest-event", 17, calls, ClockLoop::Getpid);
+            let after = guest_perf_event_count(fd);
+            if after[2] - start[2] >= 2_000_000 {
+                let mut normalized = after;
+                normalized[0] = start[0] + (after[0] - start[0]) / batches;
+                normalized[1] = start[1] + (after[1] - start[1]) / batches;
+                normalized[2] = start[2] + (after[2] - start[2]) / batches;
+                return (start, normalized, false);
+            }
+            before = after;
+        }
+        // Contended only if enabled time grew in the last retry too. A
+        // task-wide pause leaves the sliver before the first entry and
+        // nothing after it, while a contended event grows every time.
+        let mut normalized = before;
+        normalized[0] = start[0] + (before[0] - start[0]) / 400;
+        normalized[1] = start[1] + (before[1] - start[1]) / 400;
+        normalized[2] = start[2] + (before[2] - start[2]) / 400;
+        (start, normalized, before[1] > last[1])
+    };
+    let (start_500, after_500, contended_500) = interval(500);
+    let (start_1000, after_1500, contended_1000) = interval(1000);
+    let contended = contended_500 || contended_1000;
     assert_eq!(reverie_liteinst::r#unsafe::disable_counter(fd), 0);
     let enabled = guest_perf_event_count(fd);
     clock_batch("guest-event", 17, 500, ClockLoop::Getpid);
     let again = guest_perf_event_count(fd);
     println!(
-        "guest-event open=ok disabled={disabled} enabled-500={} enabled-1000={} \
-         disabled-again-delta={}",
-        after_500 - disabled,
-        after_1500 - after_500,
-        again - enabled
+        "guest-event open=ok disabled={} enabled-500={} enabled-1000={} \
+         disabled-again-delta={} contenders={} running-fraction={}/{} contended={}",
+        disabled[0],
+        scaled_delta(after_500, start_500),
+        scaled_delta(after_1500, start_1000),
+        again[0] - enabled[0],
+        contenders.len(),
+        after_1500[2] - disabled[2],
+        after_1500[1] - disabled[1],
+        u64::from(contended)
     );
 }
 

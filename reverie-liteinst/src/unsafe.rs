@@ -301,21 +301,24 @@ pub fn perf_event_open() -> i64 {
     attr[..4].copy_from_slice(&0_u32.to_ne_bytes());
     attr[4..8].copy_from_slice(&64_u32.to_ne_bytes());
     attr[8..16].copy_from_slice(&1_u64.to_ne_bytes());
+    // PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING, so a
+    // multiplexed counter's count can be scaled by the time it really ran.
+    attr[32..40].copy_from_slice(&3_u64.to_ne_bytes());
     attr[40..48].copy_from_slice(&(1_u64 | (1 << 5) | (1 << 6)).to_ne_bytes());
     // SAFETY: fixed number, the kernel reads the live local attribute block.
     unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 8_u64) }
 }
 
-/// Reads eight bytes of a counter with `readv`, or returns the short count.
-pub fn read_counter(fd: i64) -> (isize, u64) {
-    let mut count = 0_u64;
+/// Reads a counter's count, time enabled and time running with `readv`.
+pub fn read_counter(fd: i64) -> (isize, [u64; 3]) {
+    let mut words = [0_u64; 3];
     let vector = libc::iovec {
-        iov_base: (&raw mut count).cast(),
-        iov_len: 8,
+        iov_base: (&raw mut words).cast(),
+        iov_len: 24,
     };
     // SAFETY: one vector naming this live local.
     let read = unsafe { libc::readv(fd as libc::c_int, &vector, 1) };
-    (read, count)
+    (read, words)
 }
 
 pub fn enable_counter(fd: i64) -> libc::c_int {
