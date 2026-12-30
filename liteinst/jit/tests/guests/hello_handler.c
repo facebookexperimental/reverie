@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 /* Ordinary programs install handlers they never receive: a shell with no
@@ -50,8 +51,18 @@ int main(int argc, char **argv) {
         if (write(1, "before\n", 7) != 7) {
             return 4;
         }
-        volatile int *null = (volatile int *)0;
-        *null = 1;
+        /* A protected mapping, not a literal null. Writing through
+         * null is undefined behaviour, and one compiler already
+         * replaced that store with ud2, which faults as SIGILL and
+         * proves nothing about signal delivery. */
+        long page_size = sysconf(_SC_PAGESIZE);
+        char *page = mmap(
+            NULL, (size_t)page_size, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) {
+            return 6;
+        }
+        *(volatile int *)page = 1;
         if (write(1, "after\n", 6) != 6) {
             return 5;
         }

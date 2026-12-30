@@ -1966,6 +1966,8 @@ mod tests {
             ("vcvtsi2sd", &[0xc5, 0xeb, 0x2a, 0xc0]),
             ("addsd", &[0xf2, 0x0f, 0x58, 0xc1]),
             ("comisd", &[0x66, 0x0f, 0x2f, 0xc1]),
+            ("ud2", &[0x0f, 0x0b]),
+            ("int3", &[0xcc]),
         ];
         for (name, bytes) in refused {
             let refusal = decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd)
