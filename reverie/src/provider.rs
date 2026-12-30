@@ -84,6 +84,7 @@
 //!   provider needs a fixed value to be faithful, such as its own pid
 //!   numbering, the Tool supplies it through configuration.
 
+pub mod exec;
 pub mod lifecycle;
 mod memory;
 mod request;

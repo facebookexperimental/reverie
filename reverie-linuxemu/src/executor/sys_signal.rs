@@ -674,11 +674,15 @@ impl ElfExecutor {
             ));
         }
         let image = &self.state.executable_image;
-        let elf = crate::elf::parse_elf(image).map_err(|_| {
-            Self::parent_death_exec_error("enrolled exec requires a retained static ELF")
-        })?;
+        // A retained image already passed the loader, so the shared plan
+        // accepts it here; anything else isn't a retained image at all.
+        let elf =
+            reverie::provider::exec::plan_image(image, reverie::provider::exec::ImageKind::Main)
+                .map_err(|_| {
+                    Self::parent_death_exec_error("enrolled exec requires a retained static ELF")
+                })?;
         if elf
-            .program_headers
+            .program_headers()
             .iter()
             .any(|header| header.p_type == goblin::elf::program_header::PT_INTERP)
         {

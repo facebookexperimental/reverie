@@ -25,21 +25,32 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
+// The shared image plan checks every image now, so the header and segment
+// constants below are left only where tests build images by hand.
+#[cfg(test)]
 use goblin::elf::Elf;
-use goblin::elf::header::EI_CLASS;
-use goblin::elf::header::EI_DATA;
+#[cfg(test)]
 use goblin::elf::header::ELFCLASS64;
+#[cfg(test)]
 use goblin::elf::header::ELFDATA2LSB;
+#[cfg(any(test, feature = "test-support"))]
 use goblin::elf::header::EM_X86_64;
+#[cfg(any(test, feature = "test-support"))]
 use goblin::elf::header::ET_DYN;
+#[cfg(test)]
 use goblin::elf::header::ET_EXEC;
 use goblin::elf::program_header::PF_R;
 use goblin::elf::program_header::PF_W;
 use goblin::elf::program_header::PF_X;
-use goblin::elf::program_header::PT_GNU_STACK;
+#[cfg(any(test, feature = "test-support"))]
 use goblin::elf::program_header::PT_INTERP;
+#[cfg(any(test, feature = "test-support"))]
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
+use reverie::provider::exec::ExecImageError;
+use reverie::provider::exec::ImageKind;
+use reverie::provider::exec::ImagePlan;
+use reverie::provider::exec::plan_image;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -58,6 +69,18 @@ use crate::memory::UserWindow;
 use crate::signal::ProcessSignalState;
 use crate::signal::SharedThreadSignalState;
 
+// Both error types belong to other crates, so this can't be a `From` impl.
+fn image_error(error: ExecImageError) -> Error {
+    match error {
+        ExecImageError::Parse(error) => Error::ElfParse(error),
+        ExecImageError::Unsupported(message) => Error::UnsupportedElf(message),
+    }
+}
+
+fn planned(image: &[u8], kind: ImageKind) -> Result<ImagePlan> {
+    plan_image(image, kind).map_err(image_error)
+}
+
 #[path = "parent_death.rs"]
 pub(crate) mod parent_death;
 
@@ -74,7 +97,7 @@ pub const CONTAINER_INIT_PID: i32 = 1;
 /// The largest program-header table of a main image this loader runs: the
 /// one boot page it copies the table to (`PROGRAM_HEADERS_ADDRESS`), 73
 /// entries. That is a limit of this backend's own, not Linux's: Linux reads a
-/// table of up to 64 KiB ([`MAX_PROGRAM_HEADER_TABLE`]), and an interpreter's
+/// table of up to 64 KiB, and an interpreter's
 /// table, which is not copied, is accepted up to that.
 const MAX_PROGRAM_HEADERS_SIZE: usize = PAGE_SIZE as usize;
 pub(crate) const MAX_INTERPRETER_BYTES: u64 = 16 * 1024 * 1024;
@@ -1365,8 +1388,15 @@ impl SystemIdentity {
 
 impl Default for SystemIdentity {
     fn default() -> Self {
-        Self::new(b"Linux", b"localhost", b"6.0.0", b"#1 SMP", b"x86_64", b"(none)")
-            .expect("the default identity fits")
+        Self::new(
+            b"Linux",
+            b"localhost",
+            b"6.0.0",
+            b"#1 SMP",
+            b"x86_64",
+            b"(none)",
+        )
+        .expect("the default identity fits")
     }
 }
 
@@ -2228,9 +2258,9 @@ impl CwdSource<'_> {
 /// it (the ELF header and program headers first, then the path), or `None`
 /// for an image with no interpreter.
 pub(crate) fn exec_interpreter_path(image: &[u8]) -> Result<Option<String>> {
-    let elf = parse_elf(image)?;
-    validate_elf(&elf, true)?;
-    interpreter_path(image, &elf)
+    planned(image, ImageKind::Main)?
+        .interpreter_path(image)
+        .map_err(image_error)
 }
 
 /// [`load_static_elf_with_execfn`] for `image` read from `executable_file`,
@@ -2531,8 +2561,7 @@ fn load_executable(
         );
     }
 
-    let elf = parse_elf(image)?;
-    validate_elf(&elf, true)?;
+    let elf = planned(image, ImageKind::Main)?;
 
     for entry in argv
         .iter()
@@ -2548,41 +2577,42 @@ fn load_executable(
     }
 
     let staged_interpreter;
-    let (interpreter_image, interpreter_file) =
-        match (interpreter_path(image, &elf)?, interpreter_source) {
-            (None, InterpreterSource::HostPath | InterpreterSource::Resolved(None)) => (None, None),
-            (None, InterpreterSource::Resolved(Some(_))) => {
-                return Err(Error::UnsupportedElf(
-                    "an interpreter was resolved for an image with no PT_INTERP".to_string(),
-                ));
-            }
-            (Some(path), InterpreterSource::HostPath) => {
-                let (image, file) = read_interpreter(&path)?;
-                staged_interpreter = image;
-                (Some(staged_interpreter.as_slice()), Some(file))
-            }
-            (Some(path), InterpreterSource::Resolved(Some(resolved))) if resolved.path == path => {
-                (Some(resolved.image.as_slice()), Some(resolved.file.clone()))
-            }
-            (Some(path), InterpreterSource::Resolved(_)) => {
-                return Err(Error::UnsupportedElf(format!(
-                    "the interpreter {path:?} was not resolved for this exec"
-                )));
-            }
-        };
+    let (interpreter_image, interpreter_file) = match (
+        elf.interpreter_path(image).map_err(image_error)?,
+        interpreter_source,
+    ) {
+        (None, InterpreterSource::HostPath | InterpreterSource::Resolved(None)) => (None, None),
+        (None, InterpreterSource::Resolved(Some(_))) => {
+            return Err(Error::UnsupportedElf(
+                "an interpreter was resolved for an image with no PT_INTERP".to_string(),
+            ));
+        }
+        (Some(path), InterpreterSource::HostPath) => {
+            let (image, file) = read_interpreter(&path)?;
+            staged_interpreter = image;
+            (Some(staged_interpreter.as_slice()), Some(file))
+        }
+        (Some(path), InterpreterSource::Resolved(Some(resolved))) if resolved.path == path => {
+            (Some(resolved.image.as_slice()), Some(resolved.file.clone()))
+        }
+        (Some(path), InterpreterSource::Resolved(_)) => {
+            return Err(Error::UnsupportedElf(format!(
+                "the interpreter {path:?} was not resolved for this exec"
+            )));
+        }
+    };
     let image_identity = executable_file.as_ref().and_then(|file| {
         crate::executor::mapping_list::MappedObject::file(file, &segment_shapes(&elf))
     });
     let interpreter = interpreter_image
         .map(|interpreter_image| -> Result<_> {
-            let interpreter = parse_elf(interpreter_image)?;
-            validate_elf(&interpreter, false)?;
-            if interpreter.header.e_type != ET_DYN {
+            let interpreter = planned(interpreter_image, ImageKind::Interpreter)?;
+            if !interpreter.is_position_independent() {
                 return Err(Error::UnsupportedElf(
                     "program interpreter must be ET_DYN".to_string(),
                 ));
             }
-            let (first, end) = load_span(&interpreter)?;
+            let (first, end) = interpreter.load_span().map_err(image_error)?;
             Ok((interpreter, first, end - first))
         })
         .transpose()?;
@@ -2610,12 +2640,12 @@ fn load_executable(
     let mut pie_window = None;
     let mut layout = None;
     let mut pie_start = 0;
-    if elf.header.e_type == ET_DYN
+    if elf.is_position_independent()
         && interpreter.is_some()
         && let Some(mut pie_layout) =
             establish_linux_layout(memory, BOOT_RESERVED_END, 0, interpreter_span)?
     {
-        let (first, end) = load_span(&elf)?;
+        let (first, end) = elf.load_span().map_err(image_error)?;
         pie_start = interpreted_pie_start(&elf)?;
         pie_window = establish_pie_window(
             memory,
@@ -2633,7 +2663,7 @@ fn load_executable(
     // A PIE's image is relocated relative to its first loaded page, which
     // lands at user `pie_start`; an image linked above that moves down, so
     // its user bias may wrap (it is only ever added to linked addresses).
-    let (main_first, _) = load_span(&elf)?;
+    let (main_first, _) = elf.load_span().map_err(image_error)?;
     let (main_bias, main_end) = match &pie_window {
         Some(window) => {
             let physical_start = window.physical_start + (pie_start - window.user_start);
@@ -2650,7 +2680,7 @@ fn load_executable(
             )
         }
         None => {
-            let bias = if elf.header.e_type == ET_DYN {
+            let bias = if elf.is_position_independent() {
                 MAIN_LOAD_BIAS
             } else {
                 0
@@ -2671,9 +2701,7 @@ fn load_executable(
     };
     // Linux's end_data: the highest end of a PT_LOAD segment's file contents.
     let min_break = elf
-        .program_headers
-        .iter()
-        .filter(|header| header.p_type == PT_LOAD)
+        .loads()
         .map(|header| {
             user_address(header.p_vaddr)
                 .and_then(|start| start.checked_add(header.p_filesz))
@@ -2682,7 +2710,7 @@ fn load_executable(
         .try_fold(BOOT_RESERVED_END, |end, segment| {
             Ok::<_, Error>(end.max(segment?))
         })?;
-    let main_entry = user_address(elf.entry)
+    let main_entry = user_address(elf.entry())
         .ok_or_else(|| Error::UnsupportedElf("main entry point overflow".to_string()))?;
     let layout = match layout {
         Some(layout) => Some(layout),
@@ -2711,9 +2739,10 @@ fn load_executable(
                 interpreter_identity.as_ref(),
             )?;
             reserve_vdso_gap(memory, physical_start)?;
-            let interpreter_entry = user_bias.checked_add(interpreter.entry).ok_or_else(|| {
-                Error::UnsupportedElf("interpreter entry point overflow".to_string())
-            })?;
+            let interpreter_entry =
+                user_bias.checked_add(interpreter.entry()).ok_or_else(|| {
+                    Error::UnsupportedElf("interpreter entry point overflow".to_string())
+                })?;
             (interpreter_entry, user_bias)
         }
         (None, Some(layout)) => {
@@ -2725,10 +2754,8 @@ fn load_executable(
     };
 
     let program_headers_address = elf
-        .program_headers
-        .iter()
-        .find(|header| header.p_type == goblin::elf::program_header::PT_PHDR)
-        .and_then(|header| user_address(header.p_vaddr))
+        .program_headers_vaddr()
+        .and_then(user_address)
         .unwrap_or(PROGRAM_HEADERS_ADDRESS);
     memory
         .reserve_region(
@@ -2759,12 +2786,7 @@ fn load_executable(
         at_base,
         main_entry,
     )?;
-    // Linux takes the last PT_GNU_STACK header's PF_X.
-    let stack_executable = elf
-        .program_headers
-        .iter()
-        .rfind(|header| header.p_type == PT_GNU_STACK)
-        .is_some_and(|header| header.p_flags & PF_X != 0);
+    let stack_executable = elf.stack_executable();
     // The stack's mapping as Linux's setup_arg_pages makes it: read-write,
     // and executable for a PT_GNU_STACK with PF_X.
     let stack_prot =
@@ -3045,83 +3067,6 @@ pub(crate) fn resolve_executable_path(argv0: &str, envp: &[&str], cwd: &Path) ->
     )))
 }
 
-fn validate_elf(elf: &Elf<'_>, allow_interpreter: bool) -> Result<()> {
-    if elf.header.e_ident[EI_CLASS] != ELFCLASS64
-        || elf.header.e_ident[EI_DATA] != ELFDATA2LSB
-        || elf.header.e_machine != EM_X86_64
-    {
-        return Err(Error::UnsupportedElf(
-            "expected a little-endian ELF64 x86-64 image".to_string(),
-        ));
-    }
-    if elf.header.e_type != ET_EXEC && elf.header.e_type != ET_DYN {
-        return Err(Error::UnsupportedElf(
-            "only ET_EXEC and ET_DYN images are supported".to_string(),
-        ));
-    }
-    if !allow_interpreter
-        && elf
-            .program_headers
-            .iter()
-            .any(|header| header.p_type == PT_INTERP)
-    {
-        return Err(Error::UnsupportedElf(
-            "nested PT_INTERP is not supported".to_string(),
-        ));
-    }
-    if !elf
-        .program_headers
-        .iter()
-        .any(|header| header.p_type == PT_LOAD)
-    {
-        return Err(Error::UnsupportedElf(
-            "image contains no PT_LOAD segments".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn interpreter_path(image: &[u8], elf: &Elf<'_>) -> Result<Option<String>> {
-    let Some(header) = elf
-        .program_headers
-        .iter()
-        .find(|header| header.p_type == PT_INTERP)
-    else {
-        return Ok(None);
-    };
-    let start = usize::try_from(header.p_offset)
-        .map_err(|_| Error::UnsupportedElf("PT_INTERP offset is too large".to_string()))?;
-    let size = usize::try_from(header.p_filesz)
-        .map_err(|_| Error::UnsupportedElf("PT_INTERP size is too large".to_string()))?;
-    // Linux reads a PT_INTERP of 2 to PATH_MAX bytes, its NUL included, and
-    // refuses any other size with ENOEXEC (`load_elf_binary`,
-    // fs/binfmt_elf.c), so the path this copies is at most 4095 bytes.
-    if !(2..=MAX_INTERPRETER_PATH).contains(&size) {
-        return Err(Error::UnsupportedElf(format!(
-            "PT_INTERP of {size} bytes: Linux reads only 2 to {MAX_INTERPRETER_PATH} bytes"
-        )));
-    }
-    let end = start
-        .checked_add(size)
-        .ok_or_else(|| Error::UnsupportedElf("PT_INTERP range overflow".to_string()))?;
-    let bytes = image
-        .get(start..end)
-        .ok_or_else(|| Error::UnsupportedElf("PT_INTERP extends past the image".to_string()))?;
-    let Some(bytes) = bytes.strip_suffix(&[0]) else {
-        return Err(Error::UnsupportedElf(
-            "PT_INTERP path is not NUL-terminated".to_string(),
-        ));
-    };
-    if bytes.contains(&0) {
-        return Err(Error::UnsupportedElf(
-            "PT_INTERP path contains an embedded NUL".to_string(),
-        ));
-    }
-    let path = std::str::from_utf8(bytes)
-        .map_err(|_| Error::UnsupportedElf("PT_INTERP path is not UTF-8".to_string()))?;
-    Ok(Some(path.to_string()))
-}
-
 /// A copy of `image` for the loaded process to keep ([`LoadedStaticElf`]'s
 /// `executable_image`). An image is as large as the file it came from, so the
 /// buffer is allocated fallibly: a host that cannot allocate it reports the
@@ -3136,58 +3081,6 @@ fn copy_image(image: &[u8]) -> Result<std::sync::Arc<Vec<u8>>> {
         })?;
     copy.extend_from_slice(image);
     Ok(std::sync::Arc::new(copy))
-}
-
-/// The largest PT_INTERP Linux reads, its NUL included: `PATH_MAX`
-/// (`load_elf_binary`, fs/binfmt_elf.c).
-const MAX_INTERPRETER_PATH: usize = libc::PATH_MAX as usize;
-
-/// The size of an ELF64 program header, the only entry size Linux accepts
-/// (`load_elf_phdrs`, fs/binfmt_elf.c).
-const ELF64_PROGRAM_HEADER_SIZE: usize = 56;
-
-/// The largest program-header table Linux reads: 64 KiB, 1170 entries
-/// (`load_elf_phdrs`, fs/binfmt_elf.c). Linux 6.16 and earlier also refused a
-/// table larger than one page; 6.17 dropped that (kernel commit 8030790477e8,
-/// "binfmt_elf: remove the 4k limitation of program header size").
-const MAX_PROGRAM_HEADER_TABLE: usize = 65536;
-
-/// `image`'s ELF header and program headers: the only parts of an image this
-/// loader reads.
-///
-/// Linux's ELF loader reads exactly these, and never a section header or a
-/// string table (`load_elf_binary` and `load_elf_phdrs`, fs/binfmt_elf.c). A
-/// full parse (`goblin::elf::Elf::parse`) would also build the section-header
-/// table and an index of every string table, both sized by the file and
-/// allocated infallibly, so a host short of memory would abort the process
-/// rather than refuse the exec. This parse allocates only the program-header
-/// table, which, as Linux does, it accepts only with 56-byte entries, and only
-/// when it is not empty and at most [`MAX_PROGRAM_HEADER_TABLE`] (64 KiB) long;
-/// Linux loads no image with any other table. A main image's table must also
-/// fit the one page this loader copies it to ([`MAX_PROGRAM_HEADERS_SIZE`]),
-/// a limit of this backend's own that `copy_program_headers` checks.
-pub(crate) fn parse_elf(image: &[u8]) -> Result<Elf<'_>> {
-    let header = Elf::parse_header(image)?;
-    let mut elf = Elf::lazy_parse(header)?;
-    let count = usize::from(header.e_phnum);
-    let table = count * ELF64_PROGRAM_HEADER_SIZE;
-    if usize::from(header.e_phentsize) != ELF64_PROGRAM_HEADER_SIZE
-        || count == 0
-        || table > MAX_PROGRAM_HEADER_TABLE
-    {
-        return Err(Error::UnsupportedElf(format!(
-            "program header table of {count} entries of {} bytes: Linux loads only \
-             {ELF64_PROGRAM_HEADER_SIZE}-byte entries, at least one and at most \
-             {MAX_PROGRAM_HEADER_TABLE} bytes of them",
-            header.e_phentsize
-        )));
-    }
-    let offset = usize::try_from(header.e_phoff)
-        .map_err(|_| Error::UnsupportedElf("program header offset overflow".to_string()))?;
-    let ctx = goblin::container::Ctx::new(header.container()?, header.endianness()?);
-    elf.program_headers =
-        goblin::elf::program_header::ProgramHeader::parse(image, offset, count, ctx)?;
-    Ok(elf)
 }
 
 /// How much of a file Linux reads to recognize its format, and so the most of
@@ -3348,7 +3241,7 @@ fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
 fn load_segments(
     memory: &mut GuestMemory,
     image: &[u8],
-    elf: &Elf<'_>,
+    elf: &ImagePlan,
     physical_bias: u64,
     identity: Option<&MappingIdentity>,
 ) -> Result<u64> {
@@ -3375,48 +3268,21 @@ fn load_segments(
 fn load_segments_relocated(
     memory: &mut GuestMemory,
     image: &[u8],
-    elf: &Elf<'_>,
+    elf: &ImagePlan,
     relocate: &dyn Fn(u64) -> Option<u64>,
     identity: Option<&MappingIdentity>,
 ) -> Result<u64> {
-    let entry = relocate(elf.entry)
-        .ok_or_else(|| Error::UnsupportedElf("ELF entry point overflow".to_string()))?;
-    let mut image_end = 0;
-    let mut entry_is_executable = false;
-    for header in elf
-        .program_headers
-        .iter()
-        .filter(|header| header.p_type == PT_LOAD)
-    {
-        if header.p_filesz > header.p_memsz {
-            return Err(Error::UnsupportedElf(format!(
-                "PT_LOAD filesz {:#x} exceeds memsz {:#x}",
-                header.p_filesz, header.p_memsz
-            )));
-        }
-
-        let segment_start = relocate(header.p_vaddr)
-            .ok_or_else(|| Error::UnsupportedElf("PT_LOAD address overflow".to_string()))?;
-        let segment_end = segment_start
-            .checked_add(header.p_memsz)
-            .ok_or_else(|| Error::UnsupportedElf("PT_LOAD address overflow".to_string()))?;
-        if segment_start < BOOT_RESERVED_END && segment_end > 0 {
-            return Err(Error::UnsupportedElf(format!(
-                "PT_LOAD {segment_start:#x}..{segment_end:#x} overlaps bootstrap memory"
-            )));
-        }
-
-        let file_start = usize::try_from(header.p_offset)
-            .map_err(|_| Error::UnsupportedElf("PT_LOAD offset is too large".to_string()))?;
-        let file_size = usize::try_from(header.p_filesz)
-            .map_err(|_| Error::UnsupportedElf("PT_LOAD filesz is too large".to_string()))?;
-        let file_end = file_start
-            .checked_add(file_size)
-            .ok_or_else(|| Error::UnsupportedElf("PT_LOAD file range overflow".to_string()))?;
-        let contents = image.get(file_start..file_end).ok_or_else(|| {
-            Error::UnsupportedElf("PT_LOAD extends past the ELF image".to_string())
-        })?;
-
+    // Every segment check runs in the shared plan before this function
+    // writes a byte, so a malformed second segment can't leave the first
+    // one installed in an address space the caller still owns.
+    let placed = elf
+        .relocate(image, relocate, BOOT_RESERVED_END)
+        .map_err(image_error)?;
+    for segment in placed.segments() {
+        let header = segment.header();
+        let segment_start = segment.start();
+        let segment_end = segment.end();
+        let contents = &image[segment.file_range()];
         let reserved_start = segment_start & !(PAGE_SIZE - 1);
         let reserved_end = align_up(segment_end, PAGE_SIZE)?;
         memory
@@ -3428,9 +3294,7 @@ fn load_segments_relocated(
             .commit();
         memory.write_raw(segment_start, contents)?;
         let zero_start = segment_start + header.p_filesz;
-        let zero_len = usize::try_from(header.p_memsz - header.p_filesz)
-            .map_err(|_| Error::UnsupportedElf("PT_LOAD memsz is too large".to_string()))?;
-        memory.zero_raw(zero_start, zero_len)?;
+        memory.zero_raw(zero_start, segment.zero_len())?;
         let mapped_start = segment_start & !(PAGE_SIZE - 1);
         let mapped_end = align_up(segment_end, PAGE_SIZE)?;
         let file_end = align_up(zero_start, PAGE_SIZE)?;
@@ -3483,27 +3347,16 @@ fn load_segments_relocated(
                 None,
             );
         }
-
-        entry_is_executable |=
-            header.p_flags & PF_X != 0 && (segment_start..segment_end).contains(&entry);
-        image_end = image_end.max(segment_end);
     }
-
-    if !entry_is_executable {
-        return Err(Error::UnsupportedElf(
-            "entry point is not inside an executable PT_LOAD segment".to_string(),
-        ));
-    }
-    Ok(image_end)
+    Ok(placed.image_end())
 }
 
 /// The shapes Linux maps `elf`'s file-backed `PT_LOAD` segments with, which
 /// decide their flags: each private, with its segment's protection, from its
 /// page-aligned file offset (`elf_map` in `fs/binfmt_elf.c`).
-fn segment_shapes(elf: &Elf<'_>) -> Vec<crate::executor::mapping_list::MapShape> {
-    elf.program_headers
-        .iter()
-        .filter(|header| header.p_type == PT_LOAD && header.p_filesz != 0)
+fn segment_shapes(elf: &ImagePlan) -> Vec<crate::executor::mapping_list::MapShape> {
+    elf.loads()
+        .filter(|header| header.p_filesz != 0)
         .map(|header| crate::executor::mapping_list::MapShape {
             prot: segment_prot(header.p_flags),
             shared: false,
@@ -3528,11 +3381,11 @@ fn segment_prot(p_flags: u32) -> u8 {
     prot as u8
 }
 
-fn copy_program_headers(memory: &mut GuestMemory, image: &[u8], elf: &Elf<'_>) -> Result<()> {
-    let start = usize::try_from(elf.header.e_phoff)
+fn copy_program_headers(memory: &mut GuestMemory, image: &[u8], elf: &ImagePlan) -> Result<()> {
+    let start = usize::try_from(elf.program_header_offset())
         .map_err(|_| Error::UnsupportedElf("program-header offset is too large".to_string()))?;
-    let size = usize::from(elf.header.e_phentsize)
-        .checked_mul(usize::from(elf.header.e_phnum))
+    let size = usize::from(elf.program_header_size())
+        .checked_mul(elf.program_header_count())
         .ok_or_else(|| Error::UnsupportedElf("program-header size overflow".to_string()))?;
     if size > MAX_PROGRAM_HEADERS_SIZE {
         return Err(Error::UnsupportedElf(format!(
@@ -3583,7 +3436,7 @@ fn host_random_bytes<const N: usize>() -> Result<[u8; N]> {
 #[allow(clippy::too_many_arguments)]
 fn build_initial_stack(
     memory: &mut GuestMemory,
-    elf: &Elf<'_>,
+    elf: &ImagePlan,
     execfn: &[u8],
     argv: &[&str],
     envp: &[&str],
@@ -3638,8 +3491,8 @@ fn build_initial_stack(
         .map_err(Error::UnsupportedHost)?;
     let auxv = guest_auxv(&GuestAuxvValues {
         program_headers: program_headers_address,
-        program_header_size: u64::from(elf.header.e_phentsize),
-        program_header_count: u64::from(elf.header.e_phnum),
+        program_header_size: u64::from(elf.program_header_size()),
+        program_header_count: elf.program_header_count() as u64,
         base: at_base,
         entry: at_entry,
         random: random_address,
@@ -3809,12 +3662,8 @@ impl PieWindow {
 /// down to the largest power-of-two PT_LOAD alignment (maximum_alignment, at
 /// least a page), less the first PT_LOAD's address, page-aligned down; plus
 /// that segment's page.
-fn interpreted_pie_start(elf: &Elf<'_>) -> Result<u64> {
-    let loads = || {
-        elf.program_headers
-            .iter()
-            .filter(|header| header.p_type == PT_LOAD)
-    };
+fn interpreted_pie_start(elf: &ImagePlan) -> Result<u64> {
+    let loads = || elf.loads();
     let alignment = loads()
         .map(|header| header.p_align)
         .filter(|align| align.is_power_of_two())
@@ -3829,7 +3678,7 @@ fn interpreted_pie_start(elf: &Elf<'_>) -> Result<u64> {
     // The bias wraps for an image linked above the base; adding the first
     // page back undoes the wrap. establish_pie_window bounds the result.
     let bias = base.wrapping_sub(first) & !(PAGE_SIZE - 1);
-    let (first_page, _) = load_span(elf)?;
+    let (first_page, _) = elf.load_span().map_err(image_error)?;
     Ok(bias.wrapping_add(first_page))
 }
 
@@ -3884,30 +3733,6 @@ pub(crate) fn establish_pie_window(
         physical_end: end,
         user_start,
     }))
-}
-
-/// The page-aligned span `[first, end)` of `elf`'s PT_LOAD segments.
-fn load_span(elf: &Elf<'_>) -> Result<(u64, u64)> {
-    let loads = elf
-        .program_headers
-        .iter()
-        .filter(|header| header.p_type == PT_LOAD);
-    let first = loads
-        .clone()
-        .map(|header| header.p_vaddr & !(PAGE_SIZE - 1))
-        .min()
-        .ok_or_else(|| Error::UnsupportedElf("ELF has no PT_LOAD segment".to_string()))?;
-    let mut end = 0;
-    for header in loads {
-        end = end.max(align_up(
-            header
-                .p_vaddr
-                .checked_add(header.p_memsz)
-                .ok_or_else(|| Error::UnsupportedElf("PT_LOAD address overflow".to_string()))?,
-            PAGE_SIZE,
-        )?);
-    }
-    Ok((first, end))
 }
 
 /// Reserves the host vDSO pages' range ([`VDSO_GAP`]) just below physical
@@ -4191,9 +4016,33 @@ mod tests {
         );
         assert_eq!(memory.reserved_pages(), 0);
         assert_eq!(memory.allocation_cursors(), None);
+        // The shared image plan refuses the entry point before the loader
+        // writes a byte, where the old interleaved checks had already
+        // installed this segment by the time they reached it.
         let mut bytes = [0; 2];
         memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
-        assert_eq!(bytes, [0x90, 0xc3]);
+        assert_eq!(bytes, [0, 0]);
+        // A failure that only comes after installation -- here a
+        // program-header table past the one page this loader copies it to --
+        // still claims no byte rollback. The reservations go and the bytes
+        // the installer wrote stay, which is why an exec keeps validating in
+        // a second arena.
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        assert!(
+            load_static_elf(
+                &mut memory,
+                &program_header_table_test_elf(74, 56),
+                &["wide-table"],
+                &[],
+                &std::env::current_dir().unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(memory.reserved_pages(), 0);
+        assert_eq!(memory.allocation_cursors(), None);
+        let mut bytes = [0; 1];
+        memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xf4]);
     }
 
     #[test]
@@ -5607,11 +5456,27 @@ mod tests {
         assert_eq!(full.section_headers.len(), (512 * 1024 - 0x2000) / 64);
         assert_eq!(full.shdr_strtab.len(), 512 * 1024);
         assert_eq!(full.shdr_strtab.get_at(2), Some("a"));
-        let elf = parse_elf(&image).unwrap();
-        assert!(elf.section_headers.is_empty());
-        assert_eq!(elf.program_headers, full.program_headers);
-        assert_eq!(elf.header, full.header);
-        assert_eq!(elf.entry, full.entry);
+        // The plan has nowhere to hold section headers. That alone wouldn't
+        // prove the parse skipped them, so
+        // `an_exec_of_an_image_with_vast_section_metadata_reads_only_its_program_headers`
+        // carries that half, under an address-space limit with no room for
+        // the tables. Here, every fact the plan does carry has to match the
+        // full parse exactly, since `plan_image` copies them one by one.
+        let elf = plan_image(&image, ImageKind::Main).unwrap();
+        assert_eq!(elf.program_header_count(), full.program_headers.len());
+        for (planned, parsed) in elf.program_headers().iter().zip(&full.program_headers) {
+            assert_eq!(planned.p_type, parsed.p_type);
+            assert_eq!(planned.p_flags, parsed.p_flags);
+            assert_eq!(planned.p_offset, parsed.p_offset);
+            assert_eq!(planned.p_vaddr, parsed.p_vaddr);
+            assert_eq!(planned.p_filesz, parsed.p_filesz);
+            assert_eq!(planned.p_memsz, parsed.p_memsz);
+            assert_eq!(planned.p_align, parsed.p_align);
+        }
+        assert_eq!(elf.entry(), full.entry);
+        assert_eq!(elf.program_header_offset(), full.header.e_phoff);
+        assert_eq!(elf.program_header_size(), full.header.e_phentsize);
+        assert_eq!(elf.is_position_independent(), full.header.e_type == ET_DYN);
     }
 
     /// [`minimal_test_elf`] with its program-header table moved to 0x2000 and
@@ -5641,17 +5506,28 @@ mod tests {
     fn a_program_header_table_is_accepted_only_within_linuxs_bounds() {
         for count in [73_u16, 74, 1170] {
             let image = program_header_table_test_elf(count, 56);
-            let elf = parse_elf(&image).unwrap_or_else(|error| panic!("{count} entries: {error}"));
-            assert_eq!(elf.program_headers.len(), usize::from(count));
-            assert_eq!(elf.program_headers[0].p_type, PT_LOAD);
+            let elf = plan_image(&image, ImageKind::Main)
+                .unwrap_or_else(|error| panic!("{count} entries: {error}"));
+            assert_eq!(elf.program_header_count(), usize::from(count));
+            assert_eq!(elf.program_headers()[0].p_type, PT_LOAD);
         }
+        // The exact message matters here, because `plan_image` checks the
+        // whole header: without the table bounds, a zero-entry table would
+        // still be refused for having no PT_LOAD, and the bound could
+        // vanish without this case noticing.
         for (count, entry_size) in [(1171, 56), (0, 56), (1, 64), (1, 32)] {
+            let expected = format!(
+                "program header table of {count} entries of {entry_size} bytes: Linux loads \
+                 only 56-byte entries, at least one and at most 65536 bytes of them"
+            );
+            let error = plan_image(
+                &program_header_table_test_elf(count, entry_size),
+                ImageKind::Main,
+            )
+            .expect_err("a table outside Linux's bounds");
             assert!(
-                matches!(
-                    parse_elf(&program_header_table_test_elf(count, entry_size)),
-                    Err(Error::UnsupportedElf(_))
-                ),
-                "{count} entries of {entry_size} bytes"
+                matches!(&error, ExecImageError::Unsupported(message) if message == &expected),
+                "{count} entries of {entry_size} bytes: {error}"
             );
         }
     }
@@ -5706,7 +5582,9 @@ mod tests {
         };
         let read = |contents: &[u8]| {
             let image = minimal_test_elf_with_interpreter(&[0xf4], contents);
-            interpreter_path(&image, &parse_elf(&image).unwrap())
+            plan_image(&image, ImageKind::Main)
+                .unwrap()
+                .interpreter_path(&image)
         };
         assert_eq!(read(&path(2)).unwrap().as_deref(), Some("/"));
         let longest = read(&path(4096)).unwrap().unwrap();
@@ -5714,10 +5592,178 @@ mod tests {
         assert!(longest.starts_with("/a"));
         for size in [0, 1, 4097, 64 * 1024] {
             assert!(
-                matches!(read(&path(size)), Err(Error::UnsupportedElf(_))),
+                matches!(read(&path(size)), Err(ExecImageError::Unsupported(_))),
                 "{size} bytes"
             );
         }
+    }
+
+    /// The exact diagnostic this loader gives each malformed image shape.
+    /// The table pins the checks in their order, wherever they live, so
+    /// moving them cannot quietly change which error a guest's exec (or an
+    /// initial load's caller) sees. It includes an image with two faults a
+    /// segment apart, because checking a whole image before installing any
+    /// of it is exactly the change that could swap the winner.
+    #[test]
+    fn malformed_images_keep_their_exact_diagnostics() {
+        fn put16(image: &mut [u8], offset: usize, value: u16) {
+            image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put32(image: &mut [u8], offset: usize, value: u32) {
+            image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put64(image: &mut [u8], offset: usize, value: u64) {
+            image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        // `minimal_test_elf`'s header is at 0, its sole PT_LOAD at 64 (type
+        // 64, flags 68, offset 72, vaddr 80, filesz 96, memsz 104), the
+        // entry point at 24, and room for a second header at 120.
+        let mut cases: Vec<(&str, Vec<u8>, String)> = Vec::new();
+        let mut case = |name: &'static str, image: Vec<u8>, expected: &str| {
+            cases.push((name, image, expected.to_owned()));
+        };
+        let mut image = minimal_test_elf(&[0xf4]);
+        put16(&mut image, 18, 3);
+        case(
+            "machine",
+            image,
+            "expected a little-endian ELF64 x86-64 image",
+        );
+        let mut image = minimal_test_elf(&[0xf4]);
+        put16(&mut image, 16, 1);
+        case(
+            "type",
+            image,
+            "only ET_EXEC and ET_DYN images are supported",
+        );
+        let mut image = minimal_test_elf(&[0xf4]);
+        put32(&mut image, 64, 0);
+        case("no load", image, "image contains no PT_LOAD segments");
+        let mut image = minimal_test_elf(&[0xf4]);
+        put16(&mut image, 56, 1171);
+        case(
+            "table",
+            image,
+            "program header table of 1171 entries of 56 bytes: Linux loads only \
+             56-byte entries, at least one and at most 65536 bytes of them",
+        );
+        let mut image = minimal_test_elf(&[0xf4]);
+        put64(&mut image, 96, 0x3000);
+        case(
+            "filesz past memsz",
+            image,
+            "PT_LOAD filesz 0x3000 exceeds memsz 0x2000",
+        );
+        let mut image = minimal_test_elf(&[0xf4]);
+        put64(&mut image, 72, 0x9000);
+        case("past image", image, "PT_LOAD extends past the ELF image");
+        let mut image = minimal_test_elf(&[0xf4]);
+        put64(&mut image, 80, 0x10_0000);
+        case(
+            "reserved memory",
+            image,
+            "PT_LOAD 0x100000..0x102000 overlaps bootstrap memory",
+        );
+        let mut image = minimal_test_elf(&[0xf4]);
+        put64(&mut image, 80, u64::MAX - 0xfff);
+        case("address overflow", image, "PT_LOAD address overflow");
+        let mut image = minimal_test_elf(&[0xf4]);
+        put64(&mut image, 24, TEST_LOAD_ADDRESS + 0x9000);
+        case(
+            "entry outside",
+            image,
+            "entry point is not inside an executable PT_LOAD segment",
+        );
+        let mut image = minimal_test_elf(&[0xf4]);
+        put32(&mut image, 68, 4);
+        case(
+            "entry not executable",
+            image,
+            "entry point is not inside an executable PT_LOAD segment",
+        );
+        let mut image = minimal_test_elf_with_interpreter(&[0xf4], b"/x\0");
+        put64(&mut image, 128, 0x9000);
+        case(
+            "interpreter range",
+            image,
+            "PT_INTERP extends past the image",
+        );
+        // Two faults: the entry point is outside every segment, and the
+        // second segment's file contents exceed its memory. The segment
+        // check has always won, because the entry check runs after every
+        // segment; checking the whole image up front must not change that.
+        let mut image = minimal_test_elf(&[0xf4]);
+        let header = image[64..120].to_vec();
+        image[120..176].copy_from_slice(&header);
+        put16(&mut image, 56, 2);
+        put64(&mut image, 136, 0x30_0000);
+        put64(&mut image, 152, 0x3000);
+        put64(&mut image, 24, 0x50_0000);
+        case(
+            "two faults, segment before entry",
+            image,
+            "PT_LOAD filesz 0x3000 exceeds memsz 0x2000",
+        );
+
+        let cwd = std::env::current_dir().unwrap();
+        for (name, image, expected) in cases {
+            let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+            let error = load_static_elf(&mut memory, &image, &["main"], &[], &cwd).expect_err(name);
+            assert!(
+                matches!(&error, Error::UnsupportedElf(message) if message == &expected),
+                "{name}: {error}"
+            );
+        }
+        // Argument NULs are checked between the header parse and the
+        // PT_INTERP read, so an image that also has a bad interpreter range
+        // still reports the NUL.
+        let mut image = minimal_test_elf_with_interpreter(&[0xf4], b"/x\0");
+        put64(&mut image, 128, 0x9000);
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let error = load_static_elf(&mut memory, &image, &["main", "a\0b"], &[], &cwd)
+            .expect_err("embedded NUL and bad interpreter range");
+        assert!(
+            matches!(&error, Error::UnsupportedElf(message)
+                if message == "an execfn/argv/envp entry contains an embedded NUL byte"),
+            "{error}"
+        );
+    }
+
+    /// A malformed later segment is refused by name even when an earlier
+    /// segment cannot be installed at all, here one that lands past the
+    /// guest memory. The loader checks the whole image before it writes a
+    /// byte, so the image's own fault wins over the installation failure
+    /// the old interleaved order reported first. A guest sees ENOEXEC
+    /// either way (`exec_image_load_error` maps both), which the exec-path
+    /// test in `exec_interpreter_tests` pins; only this diagnostic moves.
+    #[test]
+    fn a_later_malformed_segment_is_refused_before_an_earlier_one_is_installed() {
+        let mut image = minimal_test_elf(&[0xf4]);
+        let header = image[64..120].to_vec();
+        image[120..176].copy_from_slice(&header);
+        image[56..58].copy_from_slice(&2_u16.to_le_bytes());
+        // The first segment (and the entry point) sit past the 16 MiB guest
+        // memory, so installing it would fail; the second segment's file
+        // contents exceed its memory.
+        for offset in [24, 80, 88] {
+            image[offset..offset + 8].copy_from_slice(&0x200_0000_u64.to_le_bytes());
+        }
+        image[136..144].copy_from_slice(&0x30_0000_u64.to_le_bytes());
+        image[152..160].copy_from_slice(&0x3000_u64.to_le_bytes());
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let error = load_static_elf(
+            &mut memory,
+            &image,
+            &["main"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .expect_err("a malformed second segment");
+        assert!(
+            matches!(&error, Error::UnsupportedElf(message)
+                if message == "PT_LOAD filesz 0x3000 exceeds memsz 0x2000"),
+            "{error}"
+        );
     }
 
     /// Parses `image`'s `#!` line as UTF-8, for the assertions below.

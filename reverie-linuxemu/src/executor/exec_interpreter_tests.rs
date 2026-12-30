@@ -770,3 +770,91 @@ fn a_load_maps_only_the_interpreter_the_exec_staged() {
     );
     assert_eq!(exec_interpreter_mapped_inodes(&memory), Vec::<u64>::new());
 }
+
+/// An exec of a malformed image is ENOEXEC with the caller untouched: no
+/// typed refusal, nothing published, and the caller's memory, identity and
+/// retained image exactly as they were. The images cover the loader's
+/// segment checks through the real exec path, including two with two faults
+/// each, where checking the whole image before installing it could change
+/// the answer. The last one's first segment lands past the guest memory, so
+/// its loader diagnostic depends on that order (see the loader test beside
+/// it); the guest's errno doesn't.
+#[test]
+fn an_exec_of_a_malformed_image_is_enoexec_with_the_caller_untouched() {
+    fn put64(image: &mut [u8], offset: usize, value: u64) {
+        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    fn two_segments() -> Vec<u8> {
+        let mut image = crate::elf::minimal_test_elf(&[0x0f, 0x0b]);
+        let header = image[64..120].to_vec();
+        image[120..176].copy_from_slice(&header);
+        image[56..58].copy_from_slice(&2_u16.to_le_bytes());
+        image
+    }
+    // `minimal_test_elf`'s sole PT_LOAD is at 64 (offset 72, vaddr 80,
+    // filesz 96), its entry point at 24, and a second header fits at 120.
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut image = crate::elf::minimal_test_elf(&[0x0f, 0x0b]);
+    put64(&mut image, 96, 0x3000);
+    cases.push(("filesz past memsz", image));
+    let mut image = crate::elf::minimal_test_elf(&[0x0f, 0x0b]);
+    put64(&mut image, 72, 0x9000);
+    cases.push(("segment past the image", image));
+    let mut image = crate::elf::minimal_test_elf(&[0x0f, 0x0b]);
+    put64(&mut image, 80, 0x10_0000);
+    cases.push(("reserved memory", image));
+    let mut image = crate::elf::minimal_test_elf(&[0x0f, 0x0b]);
+    put64(&mut image, 24, 0x29_0000);
+    cases.push(("entry outside a segment", image));
+    // A malformed second segment and an entry point outside every segment.
+    let mut image = two_segments();
+    put64(&mut image, 136, 0x30_0000);
+    put64(&mut image, 152, 0x3000);
+    put64(&mut image, 24, 0x50_0000);
+    cases.push(("two faults, segment and entry", image));
+    // A first segment past the 32 MiB guest memory, which can't be
+    // installed, and a malformed second segment behind it.
+    let mut image = two_segments();
+    for offset in [24, 80, 88] {
+        put64(&mut image, offset, 0x400_0000);
+    }
+    put64(&mut image, 136, 0x30_0000);
+    put64(&mut image, 152, 0x3000);
+    cases.push(("two faults, installation and segment", image));
+
+    const SENTINEL_ADDRESS: u64 = 0x30_0000;
+    const SENTINEL: [u8; 8] = *b"old-live";
+    let root = TestDir::new();
+    for (index, (name, image)) in cases.iter().enumerate() {
+        let path = root.0.join(format!("malformed-{index}"));
+        host_resources_write_executable(&path, image);
+        let mut memory = GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap();
+        let request = host_resources_exec_request(&mut memory, path.as_os_str().as_bytes());
+        memory.write(SENTINEL_ADDRESS, &SENTINEL).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let identity = (executor.state.pid, executor.state.tid);
+        let retained = executor.state.executable_image.clone();
+
+        let result = executor.execute_process_action(&request, &memory);
+
+        assert_eq!(
+            result,
+            Some(negative_errno(libc::ENOEXEC)),
+            "{name}: refusal {:?}",
+            executor.take_unsupported_refusal()
+        );
+        assert_eq!(executor.take_unsupported_refusal(), None, "{name}");
+        assert!(
+            executor.take_process_action().is_none(),
+            "{name}: an exec was published"
+        );
+        let mut observed = [0; SENTINEL.len()];
+        memory.read(SENTINEL_ADDRESS, &mut observed).unwrap();
+        assert_eq!(observed, SENTINEL, "{name}: the caller's memory changed");
+        assert_eq!((executor.state.pid, executor.state.tid), identity, "{name}");
+        assert!(
+            Arc::ptr_eq(&executor.state.executable_image, &retained),
+            "{name}: the retained image changed"
+        );
+    }
+}
