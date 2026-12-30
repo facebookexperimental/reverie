@@ -46,7 +46,6 @@ pub const SIGNAL_STACK_ALIGNMENT: u64 = 16;
 pub const XSAVE_ALIGNMENT: u64 = 64;
 
 pub const SA_RESTORER: u64 = 0x0400_0000;
-pub const SS_AUTODISARM: i32 = i32::MIN;
 pub const USER_CODE_SELECTOR: u16 = 0x23;
 pub const USER_DATA_SELECTOR: u16 = 0x1b;
 pub const SEGV_MAPERR: i32 = 1;
@@ -208,39 +207,8 @@ impl KernelSigaction {
 
 /// The kernel `stack_t` layout embedded in `ucontext` and used by
 /// `sigaltstack`.
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GuestStack {
-    pub sp: u64,
-    pub flags: i32,
-    pub size: u64,
-}
-
-impl GuestStack {
-    pub const SIZE: usize = 24;
-
-    pub fn decode(bytes: [u8; Self::SIZE]) -> Self {
-        Self {
-            sp: read_u64(&bytes, 0),
-            flags: read_i32(&bytes, 8),
-            size: read_u64(&bytes, 16),
-        }
-    }
-
-    pub fn encode(self) -> [u8; Self::SIZE] {
-        let mut bytes = [0; Self::SIZE];
-        write_u64(&mut bytes, 0, self.sp);
-        write_i32(&mut bytes, 8, self.flags);
-        write_u64(&mut bytes, 16, self.size);
-        bytes
-    }
-
-    pub fn contains(self, stack_pointer: u64) -> bool {
-        self.flags & (libc::SS_DISABLE | SS_AUTODISARM) == 0
-            && stack_pointer > self.sp
-            && stack_pointer - self.sp <= self.size
-    }
-}
+pub use crate::altstack::GuestStack;
+pub use crate::altstack::SS_AUTODISARM;
 
 /// The x86-64 kernel `sigcontext` embedded in `ucontext`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -893,10 +861,6 @@ fn read_u16(bytes: &[u8], offset: usize) -> u16 {
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32 bytes"))
-}
-
-fn read_i32(bytes: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("i32 bytes"))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {

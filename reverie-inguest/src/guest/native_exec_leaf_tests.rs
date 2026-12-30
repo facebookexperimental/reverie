@@ -81,6 +81,7 @@ unsafe fn continued_exec(context: *mut RegisterContext, pkru: &mut Option<u32>) 
         instruction_pointer: c.instruction_pointer,
         result: 0,
         context: context as usize,
+        stack_pointer: None,
         dispatch: SyscallDispatch::Fallback,
         guest_pkru: *pkru,
         unsupported_refusal: None,

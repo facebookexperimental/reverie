@@ -197,6 +197,7 @@ pub(super) unsafe fn forward(s: &RelayState, p: &mut Progress, frame: &mut Boots
         instruction_pointer: post - 2,
         result: 0,
         context: 0,
+        stack_pointer: None,
         dispatch: SyscallDispatch::Trap,
         guest_pkru: None,
         unsupported_refusal: None,

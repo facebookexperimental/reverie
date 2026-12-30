@@ -46,6 +46,10 @@ pub struct SyscallEvent {
     pub result: i64,
     /// The dispatch path's register context, as an address.
     pub context: usize,
+    /// The guest's stack pointer at the call, read by whoever held the
+    /// live register context when this event was made. Carrying the value
+    /// is the proof: no later reader dereferences `context` for it.
+    pub stack_pointer: Option<u64>,
     /// How the call reached the runtime.
     pub dispatch: SyscallDispatch,
     /// The guest's PKRU value to run the call under, when it is not the runtime's.
@@ -89,6 +93,7 @@ impl SyscallEvent {
             result: 0,
             context,
             dispatch: SyscallDispatch::InstalledHook,
+            stack_pointer: None,
             guest_pkru: None,
             unsupported_refusal: None,
         }

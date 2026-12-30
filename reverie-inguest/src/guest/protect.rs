@@ -730,17 +730,15 @@ fn send_retirement(socket: libc::c_int, message: &[u8]) {
 /// signal `n`.
 static REFUSED_SIGNAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether [`protect_runtime_control`] refused an alternate signal stack since
-/// the Tool last took the refusals.
-static REFUSED_ALTERNATE_STACK: AtomicBool = AtomicBool::new(false);
-
 /// The guest signal controls [`protect_runtime_control`] refused with `EPERM`,
 /// which the Tool never sees as calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RefusedSignalControls {
     /// The signals whose new action was refused, bit `n - 1` for signal `n`.
     pub actions: u64,
-    /// Whether an alternate signal stack was refused.
+    /// Retired, and always false: the guest's stack is virtual now, so
+    /// nothing refuses one. The field stays while the Tool's RPC carries
+    /// the pair, because a revision bump for a dead bool isn't worth it.
     pub alternate_stack: bool,
 }
 
@@ -749,23 +747,17 @@ pub struct RefusedSignalControls {
 /// taking clears them). A forked child starts with its parent's record.
 pub fn take_refused_signal_controls() -> RefusedSignalControls {
     // The Tool asks at every syscall; almost always nothing was refused.
-    if REFUSED_SIGNAL_ACTIONS.load(Ordering::Acquire) == 0
-        && !REFUSED_ALTERNATE_STACK.load(Ordering::Acquire)
-    {
+    if REFUSED_SIGNAL_ACTIONS.load(Ordering::Acquire) == 0 {
         return RefusedSignalControls::default();
     }
     RefusedSignalControls {
         actions: REFUSED_SIGNAL_ACTIONS.swap(0, Ordering::AcqRel),
-        alternate_stack: REFUSED_ALTERNATE_STACK.swap(false, Ordering::AcqRel),
+        alternate_stack: false,
     }
 }
 
 /// Records the refusal of the guest signal control `event` asked for.
 fn record_refused_signal_control(event: &SyscallEvent) {
-    if event.number == libc::SYS_sigaltstack {
-        REFUSED_ALTERNATE_STACK.store(true, Ordering::Release);
-        return;
-    }
     // Linux reads the signal argument as a C int. A number that is not a
     // signal is never refused (`signal_action_supported`).
     let signal = event.args[0] as i32;
@@ -893,8 +885,11 @@ fn record_refused_process_creation(event: &SyscallEvent) {
 // TODO-HUMAN-REVIEW(PR-127): Review process-global preload safety guards.
 /// Refuses a guest syscall that would take control from the runtime: a
 /// fork-like call when process forks are not allowed (`ENOTSUP`), and a
-/// signal action [`signal_action_supported`] refuses or an alternate signal
-/// stack (`EPERM`). Returns whether `event` was refused, with its result set.
+/// signal action [`signal_action_supported`] refuses (`EPERM`). A
+/// `sigaltstack` isn't refused here: the guest's stack is virtual, so a
+/// patched hook and a trap both let the call reach the Tool and take a
+/// scheduler turn, and the host decides it. Returns whether `event` was
+/// refused, with its result set.
 /// Each refusal is recorded for the Tool to report
 /// ([`take_refused_process_creations`], [`take_refused_signal_controls`]).
 pub fn protect_runtime_control(event: &mut SyscallEvent) -> bool {
@@ -907,10 +902,8 @@ fn refuse_runtime_control(event: &mut SyscallEvent, process_forks_allowed: bool)
     let protected_signal =
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-133): Review fail-closed guest signal-handler policy.
-        (!signal_action_supported(event.number, event.args)
-            && !crate::guest::sigalrm::decides_action(event.number, event.args))
-        // AUTONOMOUS-BOT-IMPLEMENTED
-        || (event.number == libc::SYS_sigaltstack && event.args[0] != 0);
+        !signal_action_supported(event.number, event.args)
+            && !crate::guest::sigalrm::decides_action(event.number, event.args);
 
     if unsupported_process {
         record_refused_process_creation(event);
@@ -1921,6 +1914,7 @@ pub(crate) mod tests {
             instruction_pointer: 0x1234,
             result: 0,
             context: 0,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -5600,9 +5594,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// A refused handler or alternate stack is recorded for the Tool, once:
-    /// taking the record clears it. A query, a default action and an
-    /// alternate-stack query are not refused and not recorded.
+    /// A refused handler is recorded for the Tool, once: taking the record
+    /// clears it. A query, a default action and an alternate-stack call,
+    /// setting one included, are not refused and not recorded: the guest's
+    /// stack is virtual now, so its call reaches the Tool and takes a turn.
     #[test]
     fn refused_signal_controls_are_recorded_for_the_tool_once() {
         crate::run_isolated(
@@ -5630,7 +5625,10 @@ pub(crate) mod tests {
             libc::SYS_sigaltstack,
             [stack.as_ptr() as u64, 0, 0, 0, 0, 0],
         );
-        assert!(protect_runtime_control(&mut alternate));
+        assert!(
+            !protect_runtime_control(&mut alternate),
+            "a guest stack set passes through unrecorded"
+        );
         for allowed in [
             event(
                 libc::SYS_rt_sigaction,
@@ -5662,7 +5660,7 @@ pub(crate) mod tests {
             take_refused_signal_controls(),
             RefusedSignalControls {
                 actions: 1 << (libc::SIGUSR1 - 1),
-                alternate_stack: true,
+                alternate_stack: false,
             }
         );
         assert_eq!(
@@ -5918,6 +5916,7 @@ mod mapped_input_lease_tests {
                 instruction_pointer: 0,
                 result: 0,
                 context: 0,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::Trap,
                 guest_pkru: None,
                 unsupported_refusal: None,

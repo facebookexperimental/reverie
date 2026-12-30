@@ -2167,6 +2167,7 @@ rust_library(
         "fbsource//third-party/rust:syscalls",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2215,6 +2216,7 @@ rust_library(
         ":reverie-rpc-transport",
         ":reverie-syscalls",
         ":safeptrace",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2269,6 +2271,7 @@ rust_library(
         ":reverie-rpc-transport",
         ":reverie-syscalls",
         ":safeptrace",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2312,6 +2315,7 @@ rust_library(
         "fbsource//third-party/rust:tracing",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2364,6 +2368,7 @@ rust_library(
         "fbsource//third-party/rust:tracing",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2403,6 +2408,7 @@ rust_unittest(
         ":reverie-ptrace",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2447,6 +2453,7 @@ rust_unittest(
         ":reverie-ptrace",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2487,6 +2494,7 @@ rust_unittest(
         ":reverie-ptrace",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -2562,6 +2570,7 @@ rust_library(
         ":reverie-rpc-transport",
         ":reverie-syscalls",
         ":safeptrace",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 
@@ -3134,6 +3143,7 @@ rust_library(
         ":reverie-loader",
         ":reverie-rpc-transport",
         ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
 )
 

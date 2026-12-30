@@ -119,6 +119,7 @@ impl ExecCut {
             unsupported_refusal: None,
             instruction_pointer: self.instruction_pointer,
             context: self.context,
+            stack_pointer: None,
             dispatch: if self.fallback {
                 SyscallDispatch::Fallback
             } else {

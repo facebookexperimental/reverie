@@ -2401,8 +2401,12 @@ impl ElfExecutor {
         let mut thread_signals = self.state.thread_signals.lock();
         thread_signals.blocked = blocked;
         thread_signals.saved_sigmask = None;
-        if let Ok(restored) =
-            validate_altstack_update(thread_signals.altstack, Some(restorer_stack_pointer), stack)
+        if let Ok(restored) = reverie_signal::altstack::validate_altstack_update(
+            thread_signals.altstack,
+            Some(restorer_stack_pointer),
+            stack,
+        )
+        .map_err(negative_errno)
         {
             thread_signals.altstack = restored;
         }
@@ -4123,47 +4127,6 @@ fn signal_is_blocked(state: &LoadedStaticElf, signal: libc::c_int) -> bool {
     state.thread_signals.lock().blocked.contains(signal)
 }
 
-/// The stack a thread holds after asking for `requested`, as Linux's
-/// `do_sigaltstack` (kernel/signal.c) decides it, in its order: EPERM while
-/// `current_stack_pointer` runs on the current stack; EINVAL unless the mode,
-/// the flags without SS_AUTODISARM, is 0, SS_ONSTACK or SS_DISABLE; no change
-/// for a request equal to the stack held; for SS_DISABLE, no address and size
-/// and the flags as given; otherwise ENOMEM below MINSIGSTKSZ bytes, else the
-/// request as given, flags included.
-fn validate_altstack_update(
-    current: Option<GuestStack>,
-    current_stack_pointer: Option<u64>,
-    requested: GuestStack,
-) -> Result<Option<GuestStack>, i64> {
-    if current.is_some_and(|stack| {
-        current_stack_pointer.is_some_and(|stack_pointer| stack.contains(stack_pointer))
-    }) {
-        return Err(negative_errno(libc::EPERM));
-    }
-    let mode = requested.flags & !SS_AUTODISARM;
-    if mode != 0 && mode != libc::SS_ONSTACK && mode != libc::SS_DISABLE {
-        return Err(negative_errno(libc::EINVAL));
-    }
-    if requested == current.unwrap_or(INITIAL_ALTSTACK) {
-        return Ok(current);
-    }
-    if mode == libc::SS_DISABLE {
-        let disabled = GuestStack {
-            sp: 0,
-            size: 0,
-            ..requested
-        };
-        // Stored as given, SS_DISABLE included. Collapsing it into the
-        // initial state would make a later {0, 0, 0} request succeed by the
-        // no-change return above, where Linux answers ENOMEM.
-        return Ok(Some(disabled));
-    }
-    if requested.size < libc::MINSIGSTKSZ as u64 {
-        return Err(negative_errno(libc::ENOMEM));
-    }
-    Ok(Some(requested))
-}
-
 pub(super) fn sigaltstack(
     memory: &mut GuestMemory,
     state: &mut LoadedStaticElf,
@@ -4182,38 +4145,25 @@ pub(super) fn sigaltstack(
         Some(stack)
     };
     let previous = state.thread_signals.lock().altstack;
-    let on_stack = previous.is_some_and(|stack| {
-        current_user_stack_pointer.is_some_and(|stack_pointer| stack.contains(stack_pointer))
-    });
     if let Some(requested) = requested {
         state.thread_signals.lock().altstack =
-            match validate_altstack_update(previous, current_user_stack_pointer, requested) {
+            match reverie_signal::altstack::validate_altstack_update(
+                previous,
+                current_user_stack_pointer,
+                requested,
+            )
+            .map_err(negative_errno)
+            {
                 Ok(stack) => stack,
                 Err(error) => return error,
             };
     }
     if args[1] != 0 {
-        if let Some(mut previous) = previous {
-            // As Linux's do_sigaltstack reports it: sas_ss_flags (SS_DISABLE
-            // for a stack with no size, as exec or SS_DISABLE with
-            // SS_AUTODISARM leaves one, SS_ONSTACK while the caller runs on
-            // it) with the stored SS_AUTODISARM.
-            let status = if previous.size == 0 {
-                libc::SS_DISABLE
-            } else if on_stack {
-                libc::SS_ONSTACK
-            } else {
-                0
-            };
-            previous.flags = status | (previous.flags & SS_AUTODISARM);
-            return write_bytes(&mut ProviderMemory(memory), args[1], &previous.encode());
-        }
-        // The initial state reports as disabled, whatever its raw flags:
-        // sas_ss_flags answers SS_DISABLE for a stack with no size.
         return write_bytes(
             &mut ProviderMemory(memory),
             args[1],
-            &DISABLED_ALTSTACK.encode(),
+            &reverie_signal::altstack::reported_altstack(previous, current_user_stack_pointer)
+                .encode(),
         );
     }
     0

@@ -1468,6 +1468,7 @@ dependencies = [
  "reverie-loader",
  "reverie-memory",
  "reverie-rpc-transport",
+ "reverie-signal",
  "reverie-syscalls",
  "safeptrace",
  "serde",

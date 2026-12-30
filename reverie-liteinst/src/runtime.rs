@@ -3491,6 +3491,7 @@ unsafe extern "C" fn unpublished_syscall_hook(context: *mut HookContext) {
         instruction_pointer: context.instruction_pointer,
         result: UNSET_RESULT,
         context: context_pointer,
+        stack_pointer: None,
         dispatch: SyscallDispatch::Fallback,
         // The real sigreturn restored the guest's live permissions; do not
         // open a key or borrow a saved permission value for the operation.
@@ -3788,6 +3789,7 @@ unsafe impl TrapSeam for LiteinstSeam {
                 instruction_pointer: event.instruction_pointer(),
                 result: UNSET_RESULT,
                 context: 0,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::Trap,
                 guest_pkru: event.guest_pkru(),
                 unsupported_refusal: None,
@@ -4717,6 +4719,7 @@ mod tests {
                     instruction_pointer: 0,
                     result: super::super::UNSET_RESULT,
                     context: 0,
+                    stack_pointer: None,
                     dispatch: match case {
                         "trap" => SyscallDispatch::Trap,
                         "installed-hook" => SyscallDispatch::InstalledHook,

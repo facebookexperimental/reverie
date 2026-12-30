@@ -383,6 +383,7 @@ mod tests {
             instruction_pointer: 0x2000,
             result: 0,
             context: 0,
+            stack_pointer: None,
             dispatch: crate::guest::event::SyscallDispatch::Fallback,
             guest_pkru: None,
             unsupported_refusal: None,

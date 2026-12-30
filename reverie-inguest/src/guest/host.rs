@@ -357,9 +357,17 @@ impl<R: HostRuntime> Drop for PrivateBirthGuard<'_, R> {
 }
 
 /// Decide a guest signal call through the runtime's virtual SIGALRM state;
-/// `Some` is its result and it must not be forwarded.
+/// `Some` is its result and it must not be forwarded. Every `sigaltstack`
+/// on this host's Tool routes is decided there: the unsubscribed
+/// dispatch, `inject` and the tail injection. The native entry
+/// deliberately bypasses this host's guards and stays untouched, and the
+/// passthrough dispatcher outside Tool mode still forwards a query, so
+/// neither is covered by that claim. `event` is the guest's own event, whose saved
+/// context names the stack pointer the guest had, where it has one.
 fn virtual_signal_call(
     runtime: &impl HostRuntime,
+    tid: Pid,
+    event: &SyscallEvent,
     guest_pkru: Option<u32>,
     original_args: [u64; 6],
     number: i64,
@@ -375,6 +383,8 @@ fn virtual_signal_call(
     let policy = super::sigalrm::Policy {
         reserved: runtime.reserved_signal_mask(),
         rights,
+        tid: tid.as_raw(),
+        stack_pointer: event.stack_pointer,
     };
     // SAFETY: called only while forwarding the guest's own call, in its turn.
     if let Some(result) = unsafe { super::sigalrm::intercept(&policy, number, args) } {
@@ -670,6 +680,24 @@ struct PreparedExecState<T: Tool> {
     phase: PreparedExecPhase,
 }
 
+/// Proof that this process is a fork child with one thread. The type
+/// lives here and its constructor is private to this module, so only the
+/// host's fork-child reinitialization can mint one; that restriction is
+/// what makes the unsafe module's force-unlock safe for every caller.
+pub(crate) struct ForkChild(());
+
+impl ForkChild {
+    fn mint() -> Self {
+        Self(())
+    }
+
+    /// Isolated tests run in their own single-purpose process.
+    #[cfg(test)]
+    pub(crate) fn for_isolated_test() -> Self {
+        Self(())
+    }
+}
+
 impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
     /// This process's coordinator connection.
     pub fn rpc(&self) -> &CoordinatorRpc<T::GlobalState> {
@@ -734,7 +762,7 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
     ///   (`alloc::quiesce_for_fork`), so the child inherits a
     ///   consistent free list; per-connection locks are likewise
     ///   never touched (see `CoordinatorRpc::reinit_after_fork`).
-    fn reinit_after_fork(&self) {
+    fn reinit_after_fork(&self, parent_tid: Pid, child_tid: Pid) {
         // SAFETY: the force-unlock contract holds here — the only
         // surviving thread is the forking one, it holds none of these
         // locks at this point, and no other thread exists yet in the
@@ -768,6 +796,15 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
             core::mem::replace(&mut *stacks, HashMap::with_hasher(hasher))
         };
         core::mem::forget(copied);
+        // The guest stacks follow the same argument without needing a
+        // leak-replace of their own: a fixed table of atomics, only a
+        // thread's own acts writing its entry, so the forking thread's
+        // entry is stable and the rest is discarded unread.
+        super::sigalrm::reinit_guest_stack_after_fork(
+            &ForkChild::mint(),
+            parent_tid.as_raw(),
+            child_tid.as_raw(),
+        );
         self.active_dispatches.store(
             LOCAL_DISPATCHES.get(),
             core::sync::atomic::Ordering::Release,
@@ -2094,8 +2131,15 @@ where
                 guest.event.result = result;
                 return;
             }
-            if let Some(result) = virtual_signal_call(&self.runtime, guest_pkru, args, number, args)
-            {
+            if let Some(result) = virtual_signal_call(
+                &self.runtime,
+                tid,
+                guest.event,
+                guest_pkru,
+                args,
+                number,
+                args,
+            ) {
                 guest.event.result = result;
                 return;
             }
@@ -2286,6 +2330,7 @@ where
             instruction_pointer: NativeIsa::instruction_pointer(context),
             result: 0,
             context: context as *mut RegisterContext as usize,
+            stack_pointer: Some(NativeIsa::stack_pointer(context)),
             dispatch: SyscallDispatch::InstalledHook,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -2487,7 +2532,7 @@ fn finish_fork_child<T: Tool + 'static, R: HostRuntime>(
     // Sibling dispatches may have held host spinlocks at the fork
     // instant; their copies here would spin forever. Reinitialize
     // before the first host-lock use below.
-    host.reinit_after_fork();
+    host.reinit_after_fork(parent_tid, child_tid);
     runtime.fork_child_rebind();
     runtime.emit_stage(b"fork-child-thread-start-begin");
     // The parent lease object is this child's inherited copy of the
@@ -2601,6 +2646,9 @@ fn finish_tool_exit<T: Tool + 'static, R: HostRuntime>(
     if let Err(error) = on_exit {
         tool_fatal(125, &error);
     }
+    // The thread's guest stack goes with it, so a reused tid inherits
+    // nothing of its predecessor.
+    super::sigalrm::drop_guest_stack(tid.as_raw());
     if let Some((birth_base, birth_len)) = host.birth_stacks.lock().remove(&tid.as_raw()) {
         // The exiting thread resumed on its guest stack long ago; its
         // birth stack is free to release from here. (A thread whose
@@ -5013,6 +5061,18 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
         Ok(cell) => cell,
         Err(refusal) => return record_birth_refusal(event, refusal),
     };
+    // The newborn's guest-stack slot, promised before anything is mapped
+    // or cloned. A guest can choose to reach the registry's bound, so a
+    // full one refuses this clone by name; it mustn't be a death in a
+    // newborn that already exists. Every failure below drops the promise.
+    let Some(stack_reservation) = super::sigalrm::reserve_guest_stack_for_birth() else {
+        event.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::ThreadCreation,
+            Errno::EOPNOTSUPP,
+            "the guest alternate-stack registry has no slot for another thread",
+        ));
+        return -i64::from(libc::EOPNOTSUPP);
+    };
     // SAFETY: anonymous private mapping owned by this birth until the
     // child registers it for retire-time release.
     let birth_base = unsafe {
@@ -5074,7 +5134,9 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
         }
         return result;
     }
-    // The child owns the record and the birth stack from here.
+    // The child owns the record and the birth stack from here, and it
+    // claims the promised stack slot in its own admission.
+    stack_reservation.hand_over();
     core::mem::forget(birth);
     // Derive the child's state from this thread's, here in the parent's
     // context, and publish it: the child waits for it before its lease
@@ -5171,6 +5233,11 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
     host.birth_stacks
         .lock()
         .insert(tid.as_raw(), birth.birth_stack);
+    // Linux's for_clone_thread resets the alternate stack, so the newborn
+    // starts disabled rather than untouched, and a reused tid keeps
+    // nothing. The parent promised this slot before the clone and
+    // refused the clone by name where there was none, so this can't fail.
+    super::sigalrm::reset_guest_stack_for_birth(tid.as_raw());
     // One admission checklist order everywhere (trait doc): state lease,
     // then per-thread arming verification, then thread-start callbacks.
     // The per-thread coordinator connection opens lazily at this
@@ -5193,6 +5260,7 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
         instruction_pointer: birth.trap.guest[0],
         result: 0,
         context: core::ptr::addr_of!(birth.trap.guest) as usize,
+        stack_pointer: None,
         dispatch: SyscallDispatch::Trap,
         guest_pkru: (birth.trap.has_pkru != 0).then_some(birth.trap.guest_pkru as u32),
         unsupported_refusal: None,
@@ -5490,13 +5558,15 @@ fn injected_syscall_guard(
         // it stays refused (see HostRuntime::exec_watch_armed).
         || (matches!(number, libc::SYS_execve | libc::SYS_execveat)
             && !runtime.exec_watch_armed());
+    // A sigaltstack isn't guarded here in either shape: this host's Tool
+    // routes past this guard decide it in virtual_signal_call, and the lifecycle
+    // route, which runs a physical leaf instead, refuses it on its own
+    // deny list.
     let protected_signal =
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-133): Review fail-closed guest signal-handler policy.
-        (!runtime.signal_action_supported(number, args)
-            && !super::sigalrm::decides_action(number, args))
-        // AUTONOMOUS-BOT-IMPLEMENTED
-        || (number == libc::SYS_sigaltstack && args[0] != 0);
+        !runtime.signal_action_supported(number, args)
+            && !super::sigalrm::decides_action(number, args);
 
     if unsupported_process {
         Some(Errno::EOPNOTSUPP)
@@ -5639,6 +5709,12 @@ pub(super) fn guard_lifecycle_injection(
             | libc::SYS_exit
             | libc::SYS_exit_group
             | libc::SYS_rt_sigreturn
+            // The shared guard no longer covers a stack set, because guest
+            // routes decide sigaltstack virtually. This route runs a
+            // physical leaf, so it refuses the call outright here, query
+            // included: a lifecycle image doesn't get to move the
+            // runtime's stack, or read it back as its own.
+            | libc::SYS_sigaltstack
             | libc::SYS_rseq
             | libc::SYS_seccomp
             | libc::SYS_unshare
@@ -6346,6 +6422,8 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         }
         if let Some(result) = virtual_signal_call(
             self.runtime,
+            self.tid,
+            self.event,
             self.event.guest_pkru,
             self.event.args,
             number,
@@ -6601,6 +6679,8 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             }
         } else if let Some(result) = virtual_signal_call(
             self.runtime,
+            self.tid,
+            self.event,
             self.event.guest_pkru,
             self.event.args,
             number,
@@ -10212,6 +10292,7 @@ mod process_owner_tests {
             instruction_pointer: 0,
             result: -1,
             context: 0,
+            stack_pointer: None,
             dispatch: SyscallDispatch::InstalledHook,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -10450,6 +10531,7 @@ mod process_owner_tests {
             instruction_pointer: w7_birth_stub as *const () as usize as u64,
             result: 0,
             context: &raw const saved as usize,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -10583,6 +10665,7 @@ mod process_owner_tests {
             instruction_pointer: w7_birth_stub as *const () as usize as u64,
             result: 0,
             context: &raw const saved as usize,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -11302,6 +11385,7 @@ mod process_owner_tests {
             instruction_pointer: 0x1000,
             result: 0,
             context: &raw const saved as usize,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -11396,6 +11480,7 @@ mod process_owner_tests {
             instruction_pointer: 0x1000,
             result: 0,
             context: &raw const saved as usize,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -11491,6 +11576,7 @@ mod process_owner_tests {
             instruction_pointer: 0x1000,
             result: 0,
             context: &raw const saved as usize,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -11708,6 +11794,7 @@ mod process_owner_tests {
             instruction_pointer: w7_birth_stub as *const () as usize as u64,
             result: 0,
             context: &raw const saved as usize,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Trap,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -11923,6 +12010,7 @@ mod process_owner_tests {
                 instruction_pointer: w7_birth_stub as *const () as usize as u64,
                 result: 0,
                 context: &raw const saved as usize,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::Trap,
                 guest_pkru: None,
                 unsupported_refusal: None,
@@ -11948,6 +12036,7 @@ mod process_owner_tests {
                         instruction_pointer: w7_birth_stub as *const () as usize as u64,
                         result: 0,
                         context: &raw const saved as usize,
+                        stack_pointer: None,
                         dispatch: SyscallDispatch::Trap,
                         guest_pkru: None,
                         unsupported_refusal: None,
@@ -15537,6 +15626,7 @@ mod process_owner_tests {
                     instruction_pointer: w7_birth_stub as *const () as usize as u64,
                     result: 0,
                     context: &raw const saved as usize,
+                    stack_pointer: None,
                     dispatch: SyscallDispatch::Trap,
                     guest_pkru: None,
                     unsupported_refusal: None,
@@ -15949,6 +16039,7 @@ mod tests {
             instruction_pointer: 0,
             result: 0,
             context: 0,
+            stack_pointer: None,
             dispatch: SyscallDispatch::InstalledHook,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -16096,6 +16187,7 @@ mod tests {
             instruction_pointer: 0,
             result: 0,
             context: 0,
+            stack_pointer: None,
             dispatch: SyscallDispatch::InstalledHook,
             guest_pkru: None,
             unsupported_refusal: None,
@@ -16588,6 +16680,7 @@ mod tests {
                 instruction_pointer: 0,
                 result: 0,
                 context: 0,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::InstalledHook,
                 guest_pkru: None,
                 unsupported_refusal: None,
@@ -16967,6 +17060,47 @@ mod tests {
             }
         }
 
+        /// The shared guard no longer refuses a guest `sigaltstack`, in
+        /// either shape: `virtual_signal_call` decides every one of them,
+        /// and nothing downstream forwards it. A lifecycle image keeps
+        /// the refusal on its own deny list, query included, because
+        /// that route runs a physical leaf and a successor doesn't get
+        /// to move, or read, the runtime's stack.
+        #[test]
+        fn sigaltstack_is_virtual_for_the_guest_and_refused_for_a_lifecycle_image() {
+            for args in [[0x8000, 0, 0, 0, 0, 0], [0, 0x8000, 0, 0, 0, 0], [0; 6]] {
+                assert_eq!(
+                    injected_syscall_guard(&TailStartRuntime, libc::SYS_sigaltstack, args, false),
+                    None,
+                    "{args:?}"
+                );
+                #[cfg(any(feature = "exec-private-successor", feature = "exec-private-init"))]
+                match guard_lifecycle_injection(
+                    &TailStartRuntime,
+                    libc::SYS_sigaltstack,
+                    args,
+                    || true,
+                ) {
+                    GuardedLifecycleInjection::Refused(Err(error)) => {
+                        assert_eq!(error, Errno::EOPNOTSUPP, "{args:?}");
+                    }
+                    GuardedLifecycleInjection::Refused(Ok(result)) => {
+                        panic!("lifecycle sigaltstack answered {result}: {args:?}")
+                    }
+                    GuardedLifecycleInjection::Physical { .. } => {
+                        panic!("lifecycle sigaltstack would run physically: {args:?}")
+                    }
+                }
+            }
+            // The lifecycle route still forwards an ordinary call, so the
+            // refusal above can't pass by refusing everything.
+            #[cfg(any(feature = "exec-private-successor", feature = "exec-private-init"))]
+            assert!(matches!(
+                guard_lifecycle_injection(&TailStartRuntime, libc::SYS_getpid, [0; 6], || true),
+                GuardedLifecycleInjection::Physical { .. }
+            ));
+        }
+
         #[test]
         fn guest_perf_events_prctl_is_refused_on_the_forward_path() {
             for option in [
@@ -17116,6 +17250,7 @@ mod tests {
                 instruction_pointer: 0,
                 result: 0,
                 context: 0,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::InstalledHook,
                 guest_pkru: None,
                 unsupported_refusal: None,
@@ -17155,6 +17290,7 @@ mod tests {
                 instruction_pointer: 0,
                 result: 0,
                 context: 0,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::InstalledHook,
                 guest_pkru: None,
                 unsupported_refusal: None,
@@ -17280,6 +17416,7 @@ mod tests {
                 instruction_pointer: 0,
                 result: 0,
                 context: 0,
+                stack_pointer: None,
                 dispatch: SyscallDispatch::InstalledHook,
                 guest_pkru: None,
                 unsupported_refusal: None,

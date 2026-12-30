@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 use std::fs;
 use std::process::Command;
 use std::process::Output;
@@ -972,17 +980,13 @@ fn installed_hook_reentry_bypasses_tool_with_shared_coordinator_rpc() {
             "{on_alt_stack} {entry_delivery:?}"
         );
         assert_eq!(entry_delivery.stdout, b"sigalrm-entry-delivery-ok\n");
+        // The guest stack at delivery: the frame saves it, SA_ONSTACK
+        // beside a usable one is EPERM, autodisarm disarms and the
+        // unedited frame re-arms, and an edited uc_stack goes through
+        // Linux's validator rather than ending the process.
         let stack_edit = admitted_on_stack("sigalrm-stack-edit", true, on_alt_stack);
-        assert_eq!(
-            stack_edit.status.code(),
-            Some(reverie_inguest::guest::sigalrm::DELIVERY_LOST_STATUS),
-            "{on_alt_stack} {stack_edit:?}"
-        );
-        assert_eq!(stack_edit.stdout, b"sigalrm-stack-edit-armed\n");
-        assert!(
-            String::from_utf8_lossy(&stack_edit.stderr).contains("changed uc_stack"),
-            "{on_alt_stack} {stack_edit:?}"
-        );
+        assert!(stack_edit.status.success(), "{on_alt_stack} {stack_edit:?}");
+        assert_eq!(stack_edit.stdout, b"sigalrm-stack-edit-ok\n");
         for mode in ["sigalrm-entry-mask", "sigalrm-entry-stack"] {
             let entry = admitted_on_stack(mode, true, on_alt_stack);
             assert_eq!(

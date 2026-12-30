@@ -589,6 +589,7 @@ mod tests {
             instruction_pointer: 0,
             result: 19,
             context: 0,
+            stack_pointer: None,
             dispatch: SyscallDispatch::Fallback,
             guest_pkru: None,
             unsupported_refusal: None,

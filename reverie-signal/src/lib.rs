@@ -16,12 +16,14 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod altstack;
+
+#[cfg(all(feature = "frame", target_os = "linux", target_arch = "x86_64"))]
 pub mod frame;
 
 pub mod restart;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "frame", target_os = "linux", target_arch = "x86_64"))]
 #[expect(
     unsafe_code,
     reason = "the crate's unsafe operations live only in this module, each behind a safe API whose soundness the module argues"

@@ -669,6 +669,7 @@ mod tests {
                     instruction_pointer: 0,
                     result: 0,
                     context: 0,
+                    stack_pointer: None,
                     dispatch: SyscallDispatch::Trap,
                     guest_pkru: None,
                     unsupported_refusal: None,

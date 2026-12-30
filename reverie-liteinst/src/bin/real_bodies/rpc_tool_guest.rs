@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 use core::arch::global_asm;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicI64;
@@ -1794,8 +1802,9 @@ fn sigalrm_virtual_guest(path: &Path) {
     );
     assert_eq!(physical_sigalrm_action().handler, libc::SIG_DFL as u64);
 
-    // With handlers admitted the alternate stack is always virtual and
-    // disabled, before any handler too; and the guest cannot add a seccomp
+    // With handlers admitted the alternate stack is virtual, and this
+    // guest hasn't installed one, before any handler too; and the guest
+    // cannot add a seccomp
     // filter (one could fake the runtime's own calls).
     assert!(alternate_stack_is_disabled());
     let (mut program, mut fprog) = allow_all_filter();
@@ -2054,7 +2063,7 @@ fn sigalrm_virtual_guest(path: &Path) {
         Some(libc::EPERM)
     );
 
-    // A disabled alternate stack, never the runtime's.
+    // The guest's own stack, still none here, never the runtime's.
     let mut stack: libc::stack_t = unsafe { core::mem::zeroed() };
     assert_eq!(
         unsafe { libc::sigaltstack(core::ptr::null(), &mut stack) },
@@ -2254,12 +2263,60 @@ static DELIVERED_OLDMASK: AtomicU64 = AtomicU64::new(0);
 static DELIVERED_INFO_SCRUBBED: AtomicBool = AtomicBool::new(false);
 /// When nonzero, the handler stores it in its frame's uc_sigmask.
 static EDITED_RETURN_MASK: AtomicU64 = AtomicU64::new(0);
-/// When set, the handler writes an enabled stack into its frame's uc_stack.
+/// When set, the handler writes `EDITED_STACK` into its frame's uc_stack.
 static EDIT_RETURN_STACK: AtomicBool = AtomicBool::new(false);
+/// The stack the handler edits in: ss_sp, ss_flags (zero-extended), ss_size.
+static EDITED_STACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When set, the handler records its frame's uc_stack and its own
+/// sigaltstack query, each as ss_sp, ss_flags and ss_size.
+static RECORD_STACK: AtomicBool = AtomicBool::new(false);
+static DELIVERED_UC_STACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DELIVERED_STACK_QUERY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// When set, the handler writes only the padding bytes of its frame's
 /// uc_stack, which Linux ignores.
 static EDIT_RETURN_STACK_PADDING: AtomicBool = AtomicBool::new(false);
 static ONE_ARGUMENT_DELIVERED: AtomicU64 = AtomicU64::new(0);
+
+/// Linux's `SS_AUTODISARM`, which the libc crate doesn't export.
+const SS_AUTODISARM: i32 = i32::MIN;
+
+/// A `stack_t` image's ss_sp, ss_flags (zero-extended) and ss_size.
+fn stack_image_fields(image: &[u8; 24]) -> [u64; 3] {
+    [
+        u64::from_ne_bytes(image[0..8].try_into().unwrap()),
+        u64::from(u32::from_ne_bytes(image[8..12].try_into().unwrap())),
+        u64::from_ne_bytes(image[16..24].try_into().unwrap()),
+    ]
+}
+
+/// The 24-byte `stack_t` image of ss_sp, ss_flags and ss_size, padding zero.
+fn stack_fields_image(fields: [u64; 3]) -> [u8; 24] {
+    let mut image = [0_u8; 24];
+    image[0..8].copy_from_slice(&fields[0].to_ne_bytes());
+    image[8..12].copy_from_slice(&(fields[1] as u32).to_ne_bytes());
+    image[16..24].copy_from_slice(&fields[2].to_ne_bytes());
+    image
+}
+
+fn guest_sigaltstack(requested: Option<[u64; 3]>) -> (i64, [u64; 3]) {
+    let image = requested.map(stack_fields_image);
+    let mut old = [0xff_u8; 24];
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_sigaltstack,
+            image
+                .as_ref()
+                .map_or(core::ptr::null(), |bytes| bytes.as_ptr()),
+            old.as_mut_ptr(),
+        )
+    };
+    let result = if result == 0 {
+        0
+    } else {
+        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap())
+    };
+    (result, stack_image_fields(&old))
+}
 
 unsafe extern "C" fn recording_sigalrm_handler(
     _signal: libc::c_int,
@@ -2273,7 +2330,12 @@ unsafe extern "C" fn recording_sigalrm_handler(
     expected[0..4].copy_from_slice(&libc::SIGALRM.to_ne_bytes());
     expected[8..12].copy_from_slice(&0x80_i32.to_ne_bytes());
     DELIVERED_INFO_SCRUBBED.store(bytes == expected, Ordering::SeqCst);
-    let saved = unsafe { context.cast::<u8>().add(296).cast::<u64>().read_unaligned() };
+    let (saved, frame_stack) = unsafe {
+        (
+            context.cast::<u8>().add(296).cast::<u64>().read_unaligned(),
+            core::ptr::read_unaligned(context.cast::<u8>().add(16).cast::<[u8; 24]>()),
+        )
+    };
     DELIVERED_SAVED_MASK.store(saved, Ordering::SeqCst);
     let oldmask = unsafe {
         (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_OLDMASK as usize]
@@ -2297,13 +2359,28 @@ unsafe extern "C" fn recording_sigalrm_handler(
             )
         };
     }
+    if RECORD_STACK.load(Ordering::SeqCst) {
+        let image = frame_stack;
+        let queried = reverie_liteinst::r#unsafe::guest_altstack::sigaltstack(None).1;
+        for (slot, value) in DELIVERED_UC_STACK.iter().zip(stack_image_fields(&image)) {
+            slot.store(value, Ordering::SeqCst);
+        }
+        for (slot, value) in DELIVERED_STACK_QUERY
+            .iter()
+            .zip(stack_image_fields(&queried))
+        {
+            slot.store(value, Ordering::SeqCst);
+        }
+    }
     if EDIT_RETURN_STACK.load(Ordering::SeqCst) {
-        let stack = Box::leak(vec![0_u8; 64 * 1024].into_boxed_slice());
-        let mut image = [0_u8; 24];
-        image[0..8].copy_from_slice(&(stack.as_ptr() as u64).to_ne_bytes());
-        image[16..24].copy_from_slice(&(stack.len() as u64).to_ne_bytes());
+        let fields = EDITED_STACK
+            .each_ref()
+            .map(|slot| slot.load(Ordering::SeqCst));
         unsafe {
-            core::ptr::write_unaligned(context.cast::<u8>().add(16).cast::<[u8; 24]>(), image)
+            core::ptr::write_unaligned(
+                context.cast::<u8>().add(16).cast::<[u8; 24]>(),
+                stack_fields_image(fields),
+            )
         };
     }
     // The guest's mask inside its handler, as it queries it.
@@ -2512,10 +2589,10 @@ fn sigalrm_full_event_guest(path: &Path, at_entry: bool) {
         {
             chunk.copy_from_slice(&slot.load(Ordering::SeqCst).to_ne_bytes());
         }
-        assert_eq!(
-            stack,
-            reverie_inguest::guest::sigalrm::disabled_stack_bytes()
-        );
+        // A thread that never touched its stack saves the raw initial
+        // state in the frame, {0, 0, 0}, as Linux's unsafe_save_altstack
+        // writes it; only a sigaltstack report calls that SS_DISABLE.
+        assert_eq!(stack, [0_u8; 24]);
         assert_eq!(guest_mask_call(libc::SIG_BLOCK, None), usr1);
         assert_eq!(physical_mask(), usr1 | alarm);
         println!(
@@ -2636,19 +2713,76 @@ fn sigalrm_delivery_guest(path: &Path) {
     println!("sigalrm-delivery-ok");
 }
 
-/// Signal phase 1, step I4: a handler that changes uc_stack in its frame
-/// ends the process (phase 1 supports no guest stack).
+/// The guest alternate stack at the delivery seam. A stack installed
+/// before the handler is what the frame saves and what the handler
+/// queries; `SA_ONSTACK` beside it is EPERM, because the physical
+/// handler can't run on it. Every delivery disarms an autodisarm stack
+/// after saving it, and the unedited frame re-arms it on return, as
+/// Linux does. A handler's edited `uc_stack` goes through Linux's
+/// validator instead of ending the process: a valid edit installs, an
+/// invalid one is ignored while the return works.
 fn sigalrm_stack_edit_guest(path: &Path) {
     unsafe { reverie_liteinst::install_tool::<CounterTool>(path) }.unwrap();
+    let first = Box::leak(vec![0_u8; 64 * 1024].into_boxed_slice());
+    let second = Box::leak(vec![0_u8; 64 * 1024].into_boxed_slice());
+    let ordinary = [first.as_ptr() as u64, 0, first.len() as u64];
+    let armed = [
+        first.as_ptr() as u64,
+        u64::from(SS_AUTODISARM as u32),
+        first.len() as u64,
+    ];
+    let edited = [second.as_ptr() as u64, 0, second.len() as u64];
+    let disabled = [0, u64::from(libc::SS_DISABLE as u32), 0];
+    // The other order first: an SA_ONSTACK handler with no stack
+    // installs, as it always has, and a stack that would then be used
+    // is EPERM until the handler goes away.
+    sigalrm_sigaction(&guest_handler_action(libc::SA_ONSTACK)).unwrap();
+    assert_eq!(guest_sigaltstack(Some(ordinary)).0, -i64::from(libc::EPERM));
+    assert_eq!(guest_sigaltstack(None), (0, disabled));
+    let mut default = reverie_liteinst::r#unsafe::guest_altstack::default_action();
+    default.sa_sigaction = libc::SIG_DFL;
+    sigalrm_sigaction(&default).unwrap();
+    assert_eq!(guest_sigaltstack(Some(ordinary)), (0, disabled));
+    // SA_ONSTACK with a stack that would actually be used: EPERM, and
+    // nothing installed, so the stack is still the guest's to change.
+    assert_eq!(
+        sigalrm_sigaction(&guest_handler_action(libc::SA_ONSTACK)),
+        Err(libc::EPERM)
+    );
+    assert_eq!(guest_sigaltstack(None), (0, ordinary));
     let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
     action.sa_sigaction = recording_sigalrm_handler as *const () as usize;
     action.sa_flags = libc::SA_SIGINFO;
     sigalrm_sigaction(&action).unwrap();
+    RECORD_STACK.store(true, Ordering::SeqCst);
+    let deliver = || reverie_liteinst::r#unsafe::guest_altstack::deliver(DELIVER_SIGALRM_MARKER);
+    let recorded =
+        |slots: &[AtomicU64; 3]| slots.each_ref().map(|slot| slot.load(Ordering::SeqCst));
+    // The frame tells the truth about the stack the guest has.
+    assert_eq!(deliver(), 0);
+    assert_eq!(recorded(&DELIVERED_UC_STACK), ordinary);
+    assert_eq!(recorded(&DELIVERED_STACK_QUERY), ordinary);
+    assert_eq!(guest_sigaltstack(None), (0, ordinary));
+    // Autodisarm: saved armed, disabled inside the handler whichever
+    // stack it runs on, re-armed by the unedited frame on return.
+    assert_eq!(guest_sigaltstack(Some(armed)).0, 0);
+    assert_eq!(deliver(), 0);
+    assert_eq!(recorded(&DELIVERED_UC_STACK), armed);
+    assert_eq!(recorded(&DELIVERED_STACK_QUERY), disabled);
+    assert_eq!(guest_sigaltstack(None), (0, armed));
+    // A valid edit installs; an invalid one is ignored.
+    for (slot, value) in EDITED_STACK.iter().zip(edited) {
+        slot.store(value, Ordering::SeqCst);
+    }
     EDIT_RETURN_STACK.store(true, Ordering::SeqCst);
-    println!("sigalrm-stack-edit-armed");
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    unsafe { libc::syscall(libc::SYS_getppid, DELIVER_SIGALRM_MARKER) };
-    println!("sigalrm-stack-edit-returned");
+    assert_eq!(deliver(), 0);
+    assert_eq!(guest_sigaltstack(None), (0, edited));
+    EDITED_STACK[1].store(0x1234, Ordering::SeqCst);
+    assert_eq!(deliver(), 0);
+    EDIT_RETURN_STACK.store(false, Ordering::SeqCst);
+    assert_eq!(guest_sigaltstack(None), (0, edited));
+    assert_eq!(DELIVERED.load(Ordering::SeqCst), 4);
+    println!("sigalrm-stack-edit-ok");
 }
 
 /// Signal phase 1, the frame invariant: once a physical mask or alternate

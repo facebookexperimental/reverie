@@ -183,6 +183,7 @@ fn ordinary_root_handoff_preserves_first_event_and_normal_fields() {
                     instruction_pointer: 0x1234,
                     result: 0,
                     context: 0,
+                    stack_pointer: None,
                     dispatch: SyscallDispatch::InstalledHook,
                     guest_pkru: None,
                     unsupported_refusal: None,

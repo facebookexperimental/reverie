@@ -54,3 +54,22 @@ pub(crate) fn madvise_populate_write(
     };
     Errno::from_ret(value as usize)
 }
+
+/// Force-release a registry lock in a fork child. The token carries the
+/// proof: one thread, no guard held, and no other thread yet to hold or
+/// later drop one.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn force_unlock_after_fork<T>(
+    _child: &crate::guest::host::ForkChild,
+    lock: &crate::sync::SpinMutex<T>,
+) {
+    // SAFETY: above.
+    unsafe { lock.force_unlock() }
+}
+
+/// This thread's tid, by raw syscall so a signal trampoline doesn't run
+/// libc code to learn it.
+pub(crate) fn current_tid() -> i32 {
+    // SAFETY: gettid takes no operands and touches no memory.
+    (unsafe { crate::trap::raw_syscall6(libc::SYS_gettid, [0; 6]) }) as i32
+}

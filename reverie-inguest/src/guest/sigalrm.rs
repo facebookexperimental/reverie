@@ -1,7 +1,10 @@
-// Copyright (c) Meta Platforms, Inc. and affiliates.
-//
-// This source code is licensed under the BSD-style license found in the
-// LICENSE file in the root directory of this source tree.
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
 
 //! Signal phase 1, the runtime's half: the guest's virtual SIGALRM action and
 //! signal mask (dev-hermit
@@ -17,25 +20,59 @@
 //!   guest code outside a delivery the runtime prepared; the guest's mask is
 //!   virtual: physical = (virtual ∪ {SIGALRM}) minus the reserved signals;
 //! - `rt_sigpending` hides the physical SIGALRM (the scheduler's ledger, not
-//!   the kernel, holds a handled process's pending SIGALRM; Detcore adds it);
-//! - a `sigaltstack` query returns a disabled stack.
+//!   the kernel, holds a handled process's pending SIGALRM; Detcore adds it).
 //!
-//! The state is per process. Phase 1's in-guest processes have one thread
-//! (a non-fork clone is refused), so the process's virtual mask is that
-//! thread's; a fork child inherits all of it with the memory.
+//! The guest's alternate signal stack is virtual on the host's Tool
+//! routes, whether handlers are admitted or not, because the physical one
+//! is the runtime's own: a set must not reach the kernel and a query must
+//! not read it back. Routes outside Tool mode stay outside that claim, as
+//! they were before: the native entry bypasses this host's guards by
+//! design, the shared passthrough dispatcher forwards a query, and
+//! LiteInst's own non-Tool process_syscall forwards compat, strace and
+//! passthrough calls with no sigaltstack guard at all, so a set there can
+//! still move the runtime's stack. Linux's state
+//! machine decides the call here ([`sigaltstack`]), a delivery frame saves
+//! the stack as the thread holds it, and an edited `uc_stack` goes back
+//! through the same validator on return. What phase 1 still can't do is
+//! run a handler on that stack, so `SA_ONSTACK` beside a stack that would
+//! actually be used is EPERM, in either order. A watched exec is a known
+//! deviation beside this: Linux clears the address and size and keeps the
+//! raw flags, `SS_ONSTACK`, `SS_DISABLE` and `SS_AUTODISARM` alike, which
+//! a later `{0, 0, 0}` request exposes as ENOMEM. The re-bootstrapped
+//! successor starts with fresh runtime state instead, so no exec-left
+//! state is reachable here. Carrying the flags through the watcher is its
+//! own change.
 //!
-//! Everything here runs inside the guest call's own turn, from the call
-//! Detcore forwards, never concurrently.
+//! The SIGALRM state is per process. Phase 1's in-guest processes have one
+//! thread (a non-fork clone is refused there), so the process's virtual
+//! mask is that thread's; a fork child inherits all of it with the memory.
+//! A stack belongs to a thread, which is also what Linux says, and thread
+//! admission exists in the host even where a Tool doesn't enable it, so
+//! stacks are keyed by tid.
+//!
+//! The SIGALRM calls run inside the guest call's own turn, from the call
+//! Detcore forwards. A stack call can arrive on any admitted thread, so
+//! the registry carries its own lock; the trampoline takes it briefly on
+//! either side of the handler, never across guest code.
 
 use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicI32;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
+
+use reverie_signal::altstack::DISABLED_ALTSTACK;
+use reverie_signal::altstack::GuestStack;
+use reverie_signal::altstack::INITIAL_ALTSTACK;
+use reverie_signal::altstack::SS_AUTODISARM;
+use reverie_signal::altstack::reported_altstack;
+use reverie_signal::altstack::validate_altstack_update;
 
 use crate::guest::restorer;
 use crate::guest::support::KernelSigaction;
 use crate::signal::SA_RESTORER;
 use crate::signal::raw_sigaction;
 use crate::signal::raw_sigprocmask;
+use crate::sync::SpinMutex;
 use crate::trap::raw_syscall6;
 
 const SIGSET_SIZE: u64 = core::mem::size_of::<u64>() as u64;
@@ -226,7 +263,8 @@ pub fn physical_mask(virtual_mask: u64, handled: bool, reserved: u64) -> u64 {
 /// The physical action for an admitted guest SIGALRM action: the trampoline,
 /// `SA_SIGINFO`, the runtime's restorer, the guest's `SA_RESTART` only, and
 /// a mask of the guest's `sa_mask` plus SIGALRM, without the reserved
-/// signals. `SA_ONSTACK` is never set: phase 1 refuses a guest stack.
+/// signals. `SA_ONSTACK` is never set: a handler beside a guest stack that would
+/// actually be used is refused, so there's never a stack for it to mean.
 pub fn physical_action(guest: &KernelSigaction, trampoline: u64, reserved: u64) -> KernelSigaction {
     KernelSigaction {
         handler: trampoline,
@@ -456,6 +494,13 @@ pub struct Policy {
     pub reserved: u64,
     /// The guest's protection-key rights for this call.
     pub rights: GuestRights,
+    /// The calling thread, whose stack a `sigaltstack` decides.
+    pub tid: i32,
+    /// The stack pointer the guest had at the call, where a saved context
+    /// names one. The EPERM rule and the report both need the guest's, not
+    /// the runtime's; `None` counts as off-stack, as Reverie's Linux model
+    /// treats a missing context.
+    pub stack_pointer: Option<u64>,
 }
 
 /// Decide a guest signal call Detcore forwards. `Some(result)` is the call's
@@ -481,9 +526,10 @@ pub unsafe fn intercept(policy: &Policy, number: i64, args: [u64; 6]) -> Option<
             sigprocmask(policy, args)
         }
         libc::SYS_rt_sigpending if handled() => sigpending(policy, args),
-        // The guest's alternate stack is virtual, and always disabled, in
-        // every process that admits handlers: before, during and after one.
-        libc::SYS_sigaltstack if admitted() && args[0] == 0 => sigaltstack_query(policy, args),
+        // Total on this host's Tool routes, admitted or not: the guards
+        // no longer refuse a set, so nothing downstream stops a physical
+        // forward. Every call that reaches here gets its answer here.
+        libc::SYS_sigaltstack => sigaltstack(policy, args),
         _ => return None,
     };
     Some(match result {
@@ -546,10 +592,20 @@ fn change_action(
                 restore_physical_action(&old_physical);
                 return Err(error);
             }
+            // Under the stack lock, so a sibling's set sees the handler
+            // either installed or gone, never a half-published action.
+            let _pending = GUEST_STACK_LOCK.lock();
             HANDLED.store(false, Ordering::Release);
         }
         return Ok(old);
     }
+    // Phase 1 accepted SA_ONSTACK and stripped it while no guest stack
+    // could exist. One can now, so a handler beside a stack that would
+    // actually be used is EPERM before anything changes; a query and a
+    // change to SIG_DFL or SIG_IGN don't come here.
+    let Some(mut reservation) = reserve_onstack(new.flags) else {
+        return Err(libc::EPERM);
+    };
     if handler_refusal(&new, |address| unsafe {
         restorer::glibc_restorer_accepted(address)
     })
@@ -590,10 +646,20 @@ fn change_action(
         // can_protect_restorer said there was room, and nothing else runs.
         lose_signal_state();
     }
-    VIRTUAL_MASK.store(next_mask, Ordering::Release);
-    set_virtual_action(&new);
-    RESERVED.store(policy.reserved, Ordering::Release);
-    HANDLED.store(true, Ordering::Release);
+    {
+        // Publish under the stack lock and hand the reservation over to
+        // the installed handler in the same step, so no sibling set can
+        // slip between the two.
+        let mut pending = GUEST_STACK_LOCK.lock();
+        VIRTUAL_MASK.store(next_mask, Ordering::Release);
+        set_virtual_action(&new);
+        RESERVED.store(policy.reserved, Ordering::Release);
+        HANDLED.store(true, Ordering::Release);
+        if reservation.active {
+            pending.onstack -= 1;
+            reservation.active = false;
+        }
+    }
     Ok(old)
 }
 
@@ -675,28 +741,358 @@ fn sigpending(policy: &Policy, args: [u64; 6]) -> Result<i64, i32> {
     Ok(0)
 }
 
+/// One thread's guest stack, or a free slot while `tid` is 0.
+struct GuestStackSlot {
+    tid: AtomicI32,
+    flags: AtomicI32,
+    sp: AtomicU64,
+    size: AtomicU64,
+}
+
+/// Every thread's guest stack. A fixed table of atomics, because the
+/// trampoline reaches it in signal context and a fork child has to read
+/// the forking thread's entry out of a copy a sibling may have been
+/// mutating: nothing allocates, and no entry is ever traversed through a
+/// container a dead thread left mid-operation. Only a thread's own acts
+/// write its entry, so that entry is stable at any fork instant, and a
+/// slot a sibling was claiming still reads as free because the tid is
+/// stored last. The bound is generous beside any thread count this
+/// runtime admits in practice, and every caller fails closed past it
+/// rather than sharing or losing a stack quietly.
+static GUEST_STACKS: [GuestStackSlot; 16384] = [const {
+    GuestStackSlot {
+        tid: AtomicI32::new(0),
+        flags: AtomicI32::new(0),
+        sp: AtomicU64::new(0),
+        size: AtomicU64::new(0),
+    }
+}; 16384];
+
+/// What the registry's lock holds beside the table itself.
+#[derive(Clone, Copy, Default)]
+struct GuestStackPending {
+    /// `SA_ONSTACK` handler installs in flight.
+    onstack: u64,
+    /// Thread births that have reserved a slot and not yet claimed it.
+    births: u64,
+}
+
+/// The registry's lock. Live threads take it for every registry read and
+/// write, briefly and never across guest code or a copy of guest memory,
+/// so an entry can't be read half-written and the `SA_ONSTACK` and
+/// capacity invariants below have one serialization point. A fork child
+/// force-releases it, as the host's registries do.
+static GUEST_STACK_LOCK: SpinMutex<GuestStackPending> = SpinMutex::new(GuestStackPending {
+    onstack: 0,
+    births: 0,
+});
+
+fn guest_stack_locked(tid: i32) -> Option<GuestStack> {
+    GUEST_STACKS
+        .iter()
+        .find(|slot| tid != 0 && slot.tid.load(Ordering::Acquire) == tid)
+        .map(|slot| GuestStack {
+            sp: slot.sp.load(Ordering::Acquire),
+            flags: slot.flags.load(Ordering::Acquire),
+            size: slot.size.load(Ordering::Acquire),
+        })
+}
+
+fn store_guest_stack_locked(
+    pending: GuestStackPending,
+    tid: i32,
+    stack: Option<GuestStack>,
+) -> Result<(), i32> {
+    let held = GUEST_STACKS
+        .iter()
+        .find(|slot| tid != 0 && slot.tid.load(Ordering::Acquire) == tid);
+    let Some(stack) = stack else {
+        if let Some(slot) = held {
+            slot.tid.store(0, Ordering::Release);
+        }
+        return Ok(());
+    };
+    let slot = match held {
+        Some(slot) => slot,
+        None => {
+            // A birth in flight has already been promised its slot, so a
+            // new claim here can't take the last one out from under it.
+            let used = GUEST_STACKS
+                .iter()
+                .filter(|slot| slot.tid.load(Ordering::Acquire) != 0)
+                .count() as u64;
+            if used + pending.births >= GUEST_STACKS.len() as u64 {
+                return Err(libc::ENOMEM);
+            }
+            GUEST_STACKS
+                .iter()
+                .find(|slot| slot.tid.load(Ordering::Acquire) == 0)
+                .ok_or(libc::ENOMEM)?
+        }
+    };
+    slot.sp.store(stack.sp, Ordering::Release);
+    slot.flags.store(stack.flags, Ordering::Release);
+    slot.size.store(stack.size, Ordering::Release);
+    // Last, so a slot copied mid-claim by a fork still reads as free.
+    slot.tid.store(tid, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(test)]
+fn guest_stack(tid: i32) -> Option<GuestStack> {
+    let _pending = GUEST_STACK_LOCK.lock();
+    guest_stack_locked(tid)
+}
+
+#[cfg(any(feature = "coordinator-rpc", test))]
+fn store_guest_stack(tid: i32, stack: Option<GuestStack>) -> Result<(), i32> {
+    let pending = GUEST_STACK_LOCK.lock();
+    store_guest_stack_locked(*pending, tid, stack)
+}
+
+/// Whether an `SA_ONSTACK` handler is installed or being installed, so no
+/// thread's stack may become usable: the physical handler is the
+/// trampoline and it can't run the guest's handler on the guest's stack,
+/// so accepting either half beside the other would silently deliver on
+/// the wrong stack. `pending` is the lock's own count, read under it.
+fn onstack_in_force(pending: GuestStackPending) -> bool {
+    pending.onstack != 0 || (handled() && virtual_action().flags & libc::SA_ONSTACK as u64 != 0)
+}
+
+/// A live `SA_ONSTACK` reservation ([`onstack_in_force`]), released on
+/// drop unless the install published the handler first.
+struct OnstackReservation {
+    active: bool,
+}
+
+impl Drop for OnstackReservation {
+    fn drop(&mut self) {
+        if self.active {
+            GUEST_STACK_LOCK.lock().onstack -= 1;
+        }
+    }
+}
+
+/// Admit a handler with `flags`, or `None` where it asks for `SA_ONSTACK`
+/// and some thread's virtual stack would actually be used. Any thread's,
+/// not only the caller's: the action is the process's, and a delivery to
+/// the thread holding the stack would have to run on it. The reservation
+/// covers the install itself, whose physical steps run without the lock,
+/// so a sibling can't install a stack between this check and the
+/// publication.
+fn reserve_onstack(flags: u64) -> Option<OnstackReservation> {
+    // Where delivery doesn't exist the install is EOPNOTSUPP a few steps
+    // later, and a stack shouldn't turn that answer into EPERM.
+    if cfg!(not(target_arch = "x86_64")) || flags & libc::SA_ONSTACK as u64 == 0 {
+        return Some(OnstackReservation { active: false });
+    }
+    let mut pending = GUEST_STACK_LOCK.lock();
+    let usable = GUEST_STACKS.iter().any(|slot| {
+        slot.tid.load(Ordering::Acquire) != 0 && slot.size.load(Ordering::Acquire) != 0
+    });
+    if usable {
+        return None;
+    }
+    pending.onstack += 1;
+    Some(OnstackReservation { active: true })
+}
+
+/// Drop an exiting thread's stack, so a reused tid inherits nothing.
+#[cfg(any(feature = "coordinator-rpc", test))]
+pub(crate) fn drop_guest_stack(tid: i32) {
+    let _ = store_guest_stack(tid, None);
+}
+
+/// A slot promised to a thread birth, released on drop unless the
+/// newborn claims it first.
+#[cfg(any(feature = "coordinator-rpc", test))]
+pub(crate) struct GuestStackBirthReservation {
+    active: bool,
+}
+
+#[cfg(any(feature = "coordinator-rpc", test))]
+impl GuestStackBirthReservation {
+    /// Hand the slot over to the newborn, which claims it in
+    /// [`reset_guest_stack_for_birth`].
+    pub(crate) fn hand_over(mut self) {
+        self.active = false;
+    }
+}
+
+#[cfg(any(feature = "coordinator-rpc", test))]
+impl Drop for GuestStackBirthReservation {
+    fn drop(&mut self) {
+        if self.active {
+            GUEST_STACK_LOCK.lock().births -= 1;
+        }
+    }
+}
+
+/// Promise a newborn its slot before the physical clone, or `None` where
+/// the registry has none left. The host refuses that clone by name, which
+/// is the only honest place for the bound: a guest can choose to reach
+/// it, so it mustn't be a death in the newborn. A stack set can't take a
+/// promised slot in the meantime.
+#[cfg(any(feature = "coordinator-rpc", test))]
+pub(crate) fn reserve_guest_stack_for_birth() -> Option<GuestStackBirthReservation> {
+    let mut pending = GUEST_STACK_LOCK.lock();
+    let used = GUEST_STACKS
+        .iter()
+        .filter(|slot| slot.tid.load(Ordering::Acquire) != 0)
+        .count() as u64;
+    if used + pending.births >= GUEST_STACKS.len() as u64 {
+        return None;
+    }
+    pending.births += 1;
+    Some(GuestStackBirthReservation { active: true })
+}
+
+/// Start a newborn thread from `sas_ss_reset`, as Linux's `for_clone_thread`
+/// leaves it: disabled, not the raw initial state, so a query reports
+/// `SS_DISABLE` and a `{0, 0, 0}` request is ENOMEM. This claims the slot
+/// [`reserve_guest_stack_for_birth`] promised before the clone, in the
+/// same step that releases the promise, so it can't find the registry
+/// full. A caller that didn't reserve first gets no such guarantee.
+#[cfg(any(feature = "coordinator-rpc", test))]
+pub(crate) fn reset_guest_stack_for_birth(tid: i32) {
+    let mut pending = GUEST_STACK_LOCK.lock();
+    pending.births = pending.births.saturating_sub(1);
+    let _ = store_guest_stack_locked(*pending, tid, Some(DISABLED_ALTSTACK));
+}
+
+/// In a fork child, keep only the forking thread's stack, exactly as held
+/// and under the child's new tid; sibling threads don't survive, and
+/// neither do their stacks or an install one of them had in flight.
+///
+/// The copied lock may have been held at the fork instant, so it's
+/// force-released first, on the same contract as the host's registries:
+/// the forking thread is the only one here and it holds no guard. The data
+/// needs no leak-replace beside that, unlike a hash map copied
+/// mid-rehash. Every slot is atomics, only a thread's own acts write its
+/// entry, and a claim stores its tid last, so the forking thread's entry
+/// is stable and everything else is discarded without being trusted.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn reinit_guest_stack_after_fork(
+    child: &super::host::ForkChild,
+    parent_tid: i32,
+    child_tid: i32,
+) {
+    crate::r#unsafe::force_unlock_after_fork(child, &GUEST_STACK_LOCK);
+    let mut pending = GUEST_STACK_LOCK.lock();
+    *pending = GuestStackPending::default();
+    let held = guest_stack_locked(parent_tid);
+    for slot in &GUEST_STACKS {
+        slot.tid.store(0, Ordering::Release);
+    }
+    if held.is_some() {
+        // The table was just emptied, so a slot exists.
+        let _ = store_guest_stack_locked(*pending, child_tid, held);
+    }
+}
+
+/// The `uc_stack` a delivery frame saves, taken before the guest handler
+/// runs: the stack as the thread holds it, stored flags included and
+/// never a computed `SS_ONSTACK`, or the raw initial state. Every
+/// delivery then disarms an `SS_AUTODISARM` stack, whichever stack the
+/// handler runs on, as Linux's `signal_delivered` does; the frame has
+/// already saved what it was.
+#[cfg(any(target_arch = "x86_64", test))]
+fn take_delivery_stack(tid: i32) -> GuestStack {
+    let _pending = GUEST_STACK_LOCK.lock();
+    let held = guest_stack_locked(tid);
+    if held.is_some_and(|stack| stack.flags & SS_AUTODISARM != 0) {
+        // The thread holds the slot being written.
+        let _ = store_guest_stack_locked(*_pending, tid, Some(DISABLED_ALTSTACK));
+    }
+    held.unwrap_or(INITIAL_ALTSTACK)
+}
+
+/// Put a frame's `uc_stack` back through the validator on return, with
+/// the restorer's stack pointer, as Linux's `restore_altstack` does. A
+/// failure is ignored while the return itself works, so a handler can't
+/// replace an active stack through its ucontext and an invalid edit
+/// costs it nothing else. An unedited autodisarm frame re-arms the stack
+/// the delivery disarmed, which is also Linux's answer. The one edit
+/// refused besides Linux's is a stack that would be used beside an
+/// `SA_ONSTACK` handler ([`onstack_in_force`]).
+#[cfg(any(target_arch = "x86_64", test))]
+fn restore_delivery_stack(tid: i32, frame: GuestStack, restorer_stack_pointer: u64) {
+    let pending = GUEST_STACK_LOCK.lock();
+    let Ok(next) =
+        validate_altstack_update(guest_stack_locked(tid), Some(restorer_stack_pointer), frame)
+    else {
+        return;
+    };
+    if next.is_some_and(GuestStack::would_be_used) && onstack_in_force(*pending) {
+        return;
+    }
+    // A thread with no slot in a full registry loses the edit the way it
+    // would lose the call, with no other effect on the return.
+    let _ = store_guest_stack_locked(*pending, tid, next);
+}
+
 /// A disabled `stack_t` as Linux writes it: `ss_sp` 0, `ss_flags`
 /// `SS_DISABLE`, the four padding bytes zero, `ss_size` 0.
 pub fn disabled_stack_bytes() -> [u8; 24] {
-    let mut bytes = [0_u8; 24];
-    bytes[8..12].copy_from_slice(&libc::SS_DISABLE.to_ne_bytes());
-    bytes
+    DISABLED_ALTSTACK.encode()
 }
 
-fn sigaltstack_query(policy: &Policy, args: [u64; 6]) -> Result<i64, i32> {
+/// The guest's `sigaltstack` on the host's Tool routes, decided here in
+/// full and never forwarded from them:
+/// the physical stack is the runtime's own, so a set must not reach the
+/// kernel and a query must not read it back.
+///
+/// Linux's copy order is the call's: the request is copied in first, so a
+/// bad pointer is EFAULT before any rule about its contents, and the old
+/// stack is copied out last, after the change, so a bad old-stack pointer
+/// is EFAULT with the change already made. The one refusal besides
+/// Linux's is a stack that would be used beside an `SA_ONSTACK` handler
+/// ([`onstack_in_force`]), decided after Linux's own rules so an invalid
+/// request still gets Linux's error.
+///
+/// The copies apply key 0's rights ([`GuestRights`]) only while handlers
+/// are admitted, which is the only state where no other key exists.
+/// Outside it they run with the calling thread's current rights, as the
+/// host's stripped signal mask does, and they share that path's deviation:
+/// at an installed hook those are the guest's rights, so a buffer whose
+/// key the guest denies fails with EFAULT as on Linux, while on the
+/// SIGSYS fallback path the runtime has opened every key and the same
+/// call is accepted.
+fn sigaltstack(policy: &Policy, args: [u64; 6]) -> Result<i64, i32> {
+    let rights = if admitted() {
+        policy.rights
+    } else {
+        GuestRights::default()
+    };
+    let requested = if args[0] == 0 {
+        None
+    } else {
+        Some(GuestStack::decode(read_guest::<[u8; 24]>(rights, args[0])?))
+    };
+    let previous = {
+        let pending = GUEST_STACK_LOCK.lock();
+        let previous = guest_stack_locked(policy.tid);
+        if let Some(requested) = requested {
+            let next = validate_altstack_update(previous, policy.stack_pointer, requested)?;
+            if next.is_some_and(GuestStack::would_be_used) && onstack_in_force(*pending) {
+                return Err(libc::EPERM);
+            }
+            store_guest_stack_locked(*pending, policy.tid, next)?;
+        }
+        previous
+    };
     if args[1] != 0 {
-        write_guest(policy.rights, args[1], &disabled_stack_bytes())?;
+        write_guest(
+            rights,
+            args[1],
+            &reported_altstack(previous, policy.stack_pointer).encode(),
+        )?;
     }
     Ok(0)
 }
 
 // Signal phase 1, step I4: delivery (design section 4, "The commit" steps 4
 // to 8, and "The trampoline").
-
-/// The exit status when a SIGALRM delivery cannot be completed as Linux
-/// would (a physical SIGALRM already pending, the instance cannot be queued,
-/// or the guest changed its alternate stack in the frame): a determinism loss.
-pub const DELIVERY_LOST_STATUS: i32 = 115;
 
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static PREPARED_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -942,23 +1338,6 @@ const UC_SIGMASK_OFFSET: usize = 296;
 #[cfg(target_arch = "x86_64")]
 const UC_OLDMASK_OFFSET: usize = 40 + 8 * libc::REG_OLDMASK as usize;
 
-fn delivery_lost(message: &[u8]) -> ! {
-    unsafe {
-        let _ = raw_syscall6(
-            libc::SYS_write,
-            [
-                libc::STDERR_FILENO as u64,
-                message.as_ptr() as u64,
-                message.len() as u64,
-                0,
-                0,
-                0,
-            ],
-        );
-        crate::guest::support::exit_now(DELIVERY_LOST_STATUS)
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 // Calls the guest's SIGALRM handler (rcx) with the trampoline's three
 // arguments (rdi, rsi, rdx; Linux passes all three whatever SA_SIGINFO says),
@@ -1029,10 +1408,12 @@ fn read_pkru() -> u32 {
 /// It runs only the delivery the runtime prepared: the instance must carry
 /// `SI_QUEUE`, this process's pid and the prepared nonce, or the process
 /// ends before any guest code runs. It then shows the guest Linux's view:
-/// the Tool-selected full siginfo, the saved-return mask in `uc_sigmask`, a disabled
-/// alternate stack in `uc_stack`, and the activation mask as its virtual mask;
-/// calls the guest's handler; and on its return takes `uc_sigmask` (which the
-/// guest may have edited) as the virtual mask, puts the physical mask and the
+/// the Tool-selected full siginfo, the saved-return mask in `uc_sigmask`, the
+/// guest's own alternate stack in `uc_stack`, and the activation mask as its
+/// virtual mask; every delivery disarms an autodisarm stack after the frame
+/// has saved it. It calls the guest's handler, and on its return takes
+/// `uc_sigmask` (which the guest may have edited) as the virtual mask, puts
+/// `uc_stack` back through Linux's validator, restores the physical mask and the
 /// runtime's own alternate stack back in the frame, and returns through the
 /// runtime's restorer. The frame's saved PKRU is never touched, so
 /// rt_sigreturn restores it (or the guest's edit of it) as Linux would.
@@ -1086,6 +1467,11 @@ unsafe extern "C" fn sigalrm_trampoline(
     }
     let runtime_stack =
         unsafe { core::ptr::read_unaligned(context.add(UC_STACK_OFFSET).cast::<[u8; 24]>()) };
+    // Taken out before the handler and put back afterwards, exactly as the
+    // prepared delivery moved into this activation above: no lock is held
+    // across guest code.
+    let tid = crate::r#unsafe::current_tid();
+    let guest_stack = take_delivery_stack(tid);
     let physical_oldmask = unsafe {
         context
             .add(UC_OLDMASK_OFFSET)
@@ -1104,7 +1490,7 @@ unsafe extern "C" fn sigalrm_trampoline(
             .write_unaligned(saved);
         core::ptr::write_unaligned(
             context.add(UC_STACK_OFFSET).cast::<[u8; 24]>(),
-            disabled_stack_bytes(),
+            guest_stack.encode(),
         );
     }
     VIRTUAL_MASK.store(activation_mask(base, action_mask), Ordering::Release);
@@ -1130,13 +1516,10 @@ unsafe extern "C" fn sigalrm_trampoline(
     };
     let stack =
         unsafe { core::ptr::read_unaligned(context.add(UC_STACK_OFFSET).cast::<[u8; 24]>()) };
-    // By its fields: Linux ignores the padding after ss_flags.
-    if stack_fields(&stack) != stack_fields(&disabled_stack_bytes()) {
-        delivery_lost(
-            b"reverie-inguest: a SIGALRM handler changed uc_stack, which phase 1 does \
-not support; the process ends\n",
-        );
-    }
+    // By its fields: Linux ignores the padding after ss_flags. The kernel
+    // returns through the restorer with its stack pointer at the ucontext,
+    // so the context itself is the pointer restore_altstack judges from.
+    restore_delivery_stack(tid, GuestStack::decode(stack), context as u64);
     let next = edited & !UNBLOCKABLE;
     VIRTUAL_MASK.store(next, Ordering::Release);
     let reserved = RESERVED.load(Ordering::Acquire);
@@ -1448,5 +1831,598 @@ mod tests {
             Ok(SIGALRM_BIT)
         );
         assert_eq!(next_mask(usr1, 7, 0), Err(libc::EINVAL));
+    }
+    // The guest alternate stack. Every test here holds the admission lock:
+    // the registry, admission and the virtual action are process state, and
+    // unit tests share the process.
+
+    const MIN_STACK: u64 = libc::MINSIGSTKSZ as u64;
+
+    fn altstack(sp: u64, flags: i32, size: u64) -> GuestStack {
+        GuestStack { sp, flags, size }
+    }
+
+    fn stack_policy(tid: i32, stack_pointer: Option<u64>) -> Policy {
+        Policy {
+            reserved: 0,
+            rights: GuestRights::default(),
+            tid,
+            stack_pointer,
+        }
+    }
+
+    /// One `sigaltstack` call through [`intercept`]: its result and the 24
+    /// bytes it wrote for the old stack (all ones where it wrote none).
+    fn sigaltstack_call(
+        tid: i32,
+        stack_pointer: Option<u64>,
+        requested: Option<GuestStack>,
+    ) -> (i64, [u8; 24]) {
+        let image = requested.map(GuestStack::encode);
+        let mut old = [0xff_u8; 24];
+        let args = [
+            image
+                .as_ref()
+                .map_or(0, |bytes| (bytes as *const [u8; 24]) as u64),
+            (&raw mut old) as u64,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let result = unsafe {
+            intercept(
+                &stack_policy(tid, stack_pointer),
+                libc::SYS_sigaltstack,
+                args,
+            )
+        };
+        (result.expect("sigaltstack is always decided here"), old)
+    }
+
+    #[test]
+    fn altstack_updates_follow_linuxs_order() {
+        let _admission = lock_admission_for_test();
+        let enabled = altstack(0x8000, 0, MIN_STACK);
+        let autodisarm = altstack(0x8000, SS_AUTODISARM, MIN_STACK);
+        let after_exec = altstack(0, SS_AUTODISARM, 0);
+        let off = Some(0x4000);
+        // On the stack, EPERM beats every rule about the request itself:
+        // a bad mode, a tiny size and even the stack already held, whose
+        // no-change return comes later in Linux's order.
+        for requested in [
+            altstack(0x8000, 0x1234, 1),
+            altstack(0, libc::SS_DISABLE, 0),
+            enabled,
+        ] {
+            assert_eq!(
+                validate_altstack_update(Some(enabled), Some(enabled.sp + 1), requested),
+                Err(libc::EPERM),
+                "{requested:?}"
+            );
+        }
+        // A bad mode beats ENOMEM, and SS_AUTODISARM doesn't launder one.
+        for flags in [
+            libc::SS_ONSTACK | libc::SS_DISABLE,
+            4,
+            0x1234,
+            libc::SS_ONSTACK | libc::SS_DISABLE | SS_AUTODISARM,
+        ] {
+            assert_eq!(
+                validate_altstack_update(None, off, altstack(0x8000, flags, 1)),
+                Err(libc::EINVAL),
+                "{flags:#x}"
+            );
+        }
+        // A request equal to the stack held changes nothing, before the
+        // size check: the raw initial state, and the stack an exec leaves.
+        assert_eq!(
+            validate_altstack_update(None, off, INITIAL_ALTSTACK),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_altstack_update(Some(after_exec), off, after_exec),
+            Ok(Some(after_exec))
+        );
+        // The same {0, 0, 0} after an explicit disable is ENOMEM: the raw
+        // flags differ, so no no-change return applies.
+        assert_eq!(
+            validate_altstack_update(Some(DISABLED_ALTSTACK), off, INITIAL_ALTSTACK),
+            Err(libc::ENOMEM)
+        );
+        // SS_DISABLE ignores the address and a tiny size, and keeps the
+        // flags as given, so SS_DISABLE | SS_AUTODISARM stays
+        // distinguishable from having no stack.
+        assert_eq!(
+            validate_altstack_update(Some(enabled), off, altstack(0x8000, libc::SS_DISABLE, 1)),
+            Ok(Some(DISABLED_ALTSTACK))
+        );
+        assert_eq!(
+            validate_altstack_update(
+                Some(enabled),
+                off,
+                altstack(0x8000, libc::SS_DISABLE | SS_AUTODISARM, 1)
+            ),
+            Ok(Some(altstack(0, libc::SS_DISABLE | SS_AUTODISARM, 0)))
+        );
+        // SS_ONSTACK and SS_AUTODISARM are stored as given.
+        for requested in [altstack(0x8000, libc::SS_ONSTACK, MIN_STACK), autodisarm] {
+            assert_eq!(
+                validate_altstack_update(None, off, requested),
+                Ok(Some(requested))
+            );
+        }
+        // No stack pointer (a call with no saved context) is off-stack.
+        assert_eq!(
+            validate_altstack_update(Some(enabled), None, DISABLED_ALTSTACK),
+            Ok(Some(DISABLED_ALTSTACK))
+        );
+    }
+
+    #[test]
+    fn altstack_boundaries_are_linuxs() {
+        let _admission = lock_admission_for_test();
+        let enabled = altstack(0x8000, 0, MIN_STACK);
+        let top = enabled.sp + enabled.size;
+        // (base, top]: the base isn't on the stack, the exact top is, and
+        // one past it isn't. An armed autodisarm stack is off-stack
+        // wherever the caller runs.
+        assert!(!enabled.contains(enabled.sp));
+        assert!(enabled.contains(enabled.sp + 1));
+        assert!(enabled.contains(top));
+        assert!(!enabled.contains(top + 1));
+        let armed = altstack(enabled.sp, SS_AUTODISARM, MIN_STACK);
+        assert!(!armed.contains(enabled.sp + 1) && !armed.contains(top));
+        assert!(!DISABLED_ALTSTACK.contains(1));
+        // The boundaries decide EPERM, not only the predicate.
+        for (pointer, expected) in [
+            (enabled.sp, Ok(Some(DISABLED_ALTSTACK))),
+            (top, Err(libc::EPERM)),
+            (top + 1, Ok(Some(DISABLED_ALTSTACK))),
+        ] {
+            assert_eq!(
+                validate_altstack_update(Some(enabled), Some(pointer), DISABLED_ALTSTACK),
+                expected,
+                "{pointer:#x}"
+            );
+        }
+        // One byte below MINSIGSTKSZ fails; the size itself passes.
+        assert_eq!(
+            validate_altstack_update(None, Some(0x4000), altstack(0x8000, 0, MIN_STACK - 1)),
+            Err(libc::ENOMEM)
+        );
+        assert_eq!(
+            validate_altstack_update(None, Some(0x4000), enabled),
+            Ok(Some(enabled))
+        );
+        // Linux stores an overflowing descriptor without adding sp and
+        // size, and membership still works by subtraction.
+        let overflowing = altstack(u64::MAX - 8, 0, MIN_STACK);
+        assert_eq!(
+            validate_altstack_update(None, Some(0x4000), overflowing),
+            Ok(Some(overflowing))
+        );
+        assert!(overflowing.contains(u64::MAX));
+        assert!(!overflowing.contains(u64::MAX - 8));
+        // The image round-trips, padding zero, whatever the flags.
+        let mut bytes = overflowing.encode();
+        assert_eq!(&bytes[12..16], &[0; 4]);
+        bytes[12..16].copy_from_slice(&[0xff; 4]);
+        assert_eq!(GuestStack::decode(bytes), overflowing);
+    }
+
+    #[test]
+    fn altstack_reports_are_linuxs_byte_images() {
+        let _admission = lock_admission_for_test();
+        let enabled = altstack(0x8000, 0, MIN_STACK);
+        let cases = [
+            // No stack reports disabled, whatever the raw flags.
+            (None, Some(0x4000), DISABLED_ALTSTACK),
+            // Disabled with autodisarm reports both.
+            (
+                Some(altstack(0, libc::SS_DISABLE | SS_AUTODISARM, 0)),
+                Some(0x4000),
+                altstack(0, libc::SS_DISABLE | SS_AUTODISARM, 0),
+            ),
+            // No size after an exec is disabled, with the stored autodisarm.
+            (
+                Some(altstack(0, SS_AUTODISARM, 0)),
+                Some(0x4000),
+                altstack(0, libc::SS_DISABLE | SS_AUTODISARM, 0),
+            ),
+            (Some(altstack(0, 0, 0)), Some(0x4000), DISABLED_ALTSTACK),
+            // On the stack, and ordinary. A stored SS_ONSTACK doesn't make
+            // an off-stack caller report one.
+            (
+                Some(enabled),
+                Some(enabled.sp + enabled.size),
+                altstack(enabled.sp, libc::SS_ONSTACK, MIN_STACK),
+            ),
+            (Some(enabled), Some(0x4000), enabled),
+            (
+                Some(altstack(enabled.sp, libc::SS_ONSTACK, MIN_STACK)),
+                Some(0x4000),
+                enabled,
+            ),
+            // An armed autodisarm stack is off-stack in the report too.
+            (
+                Some(altstack(enabled.sp, SS_AUTODISARM, MIN_STACK)),
+                Some(enabled.sp + 1),
+                altstack(enabled.sp, SS_AUTODISARM, MIN_STACK),
+            ),
+        ];
+        for (held, pointer, expected) in cases {
+            let bytes = reported_altstack(held, pointer).encode();
+            assert_eq!(bytes, expected.encode(), "{held:?} at {pointer:?}");
+            assert_eq!(&bytes[12..16], &[0; 4], "padding is zero");
+        }
+        assert_eq!(disabled_stack_bytes(), DISABLED_ALTSTACK.encode());
+    }
+
+    #[test]
+    fn the_sigaltstack_call_is_total_and_keeps_linuxs_copy_order() {
+        let _admission = lock_admission_for_test();
+        set_admitted(false);
+        let tid = 2_100_001;
+        drop_guest_stack(tid);
+        let enabled = altstack(0x80_0000, 0, MIN_STACK);
+        // A set in a process that admits no handlers works: that's the
+        // widening, and the query then shows the guest's stack, never the
+        // runtime's own.
+        let (result, old) = sigaltstack_call(tid, Some(0x4000), Some(enabled));
+        assert_eq!(result, 0);
+        assert_eq!(old, disabled_stack_bytes());
+        let (result, old) = sigaltstack_call(tid, Some(0x4000), None);
+        assert_eq!(result, 0);
+        assert_eq!(GuestStack::decode(old), enabled);
+        // A bad request pointer is EFAULT with nothing changed, before any
+        // rule about contents nobody could read.
+        let result = unsafe {
+            intercept(
+                &stack_policy(tid, Some(enabled.sp + 1)),
+                libc::SYS_sigaltstack,
+                [8, 0, 0, 0, 0, 0],
+            )
+        };
+        assert_eq!(result, Some(-i64::from(libc::EFAULT)));
+        assert_eq!(guest_stack(tid), Some(enabled));
+        // A bad old-stack pointer is EFAULT with the change already made,
+        // as Linux copies the old stack out last.
+        let image = DISABLED_ALTSTACK.encode();
+        let result = unsafe {
+            intercept(
+                &stack_policy(tid, Some(0x4000)),
+                libc::SYS_sigaltstack,
+                [(&raw const image) as u64, 8, 0, 0, 0, 0],
+            )
+        };
+        assert_eq!(result, Some(-i64::from(libc::EFAULT)));
+        assert_eq!(guest_stack(tid), Some(DISABLED_ALTSTACK));
+        // Both pointers null succeeds and changes nothing.
+        let result = unsafe {
+            intercept(
+                &stack_policy(tid, Some(0x4000)),
+                libc::SYS_sigaltstack,
+                [0; 6],
+            )
+        };
+        assert_eq!(result, Some(0));
+        assert_eq!(guest_stack(tid), Some(DISABLED_ALTSTACK));
+        // A refused update copies nothing out: Linux returns the error
+        // before reporting the old stack.
+        let (result, old) = sigaltstack_call(tid, Some(0x4000), Some(altstack(0x8000, 0, 1)));
+        assert_eq!(result, -i64::from(libc::ENOMEM));
+        assert_eq!(old, [0xff; 24]);
+        drop_guest_stack(tid);
+    }
+
+    #[test]
+    fn key_zero_rights_scope_the_altstack_copies_to_admitted_processes() {
+        let _admission = lock_admission_for_test();
+        let tid = 2_100_002;
+        drop_guest_stack(tid);
+        let enabled = altstack(0x80_0000, 0, MIN_STACK);
+        let image = enabled.encode();
+        let mut old = [0xff_u8; 24];
+        let args = [(&raw const image) as u64, (&raw mut old) as u64, 0, 0, 0, 0];
+        // Key 0 access-disabled in the guest's saved PKRU, for the call's
+        // own buffers.
+        let policy = Policy {
+            reserved: 0,
+            rights: GuestRights {
+                pkru: Some(0b01),
+                original_args: args,
+            },
+            tid,
+            stack_pointer: Some(0x4000),
+        };
+        // Admitted, where no key but 0 exists, the runtime applies key 0's
+        // bits itself.
+        set_admitted(true);
+        let admitted_result = unsafe { intercept(&policy, libc::SYS_sigaltstack, args) };
+        // Not admitted, the copies run with the calling thread's current
+        // rights, as the stripped mask's precedent does: a readable key-1
+        // buffer must not be refused for key 0's bits.
+        set_admitted(false);
+        let plain_result = unsafe { intercept(&policy, libc::SYS_sigaltstack, args) };
+        assert_eq!(admitted_result, Some(-i64::from(libc::EFAULT)));
+        assert_eq!(plain_result, Some(0));
+        assert_eq!(guest_stack(tid), Some(enabled));
+        drop_guest_stack(tid);
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn altstacks_belong_to_threads_and_follow_the_lifecycle() {
+        // Isolated: this test clears or fills the whole registry, which
+        // a concurrent thread-birth test also claims slots in.
+        crate::run_isolated(
+            crate::isolated_name!(altstacks_belong_to_threads_and_follow_the_lifecycle),
+            altstacks_belong_to_threads_and_follow_the_lifecycle_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn altstacks_belong_to_threads_and_follow_the_lifecycle_isolated() {
+        let _admission = lock_admission_for_test();
+        set_admitted(false);
+        let (one, two, child) = (2_100_011, 2_100_012, 2_100_013);
+        for tid in [one, two, child] {
+            drop_guest_stack(tid);
+        }
+        let first = altstack(0x80_0000, 0, MIN_STACK);
+        let second = altstack(0x90_0000, SS_AUTODISARM, MIN_STACK);
+        assert_eq!(sigaltstack_call(one, None, Some(first)).0, 0);
+        assert_eq!(sigaltstack_call(two, None, Some(second)).0, 0);
+        // Two tids don't see each other's stacks.
+        assert_eq!(
+            GuestStack::decode(sigaltstack_call(one, None, None).1),
+            first
+        );
+        assert_eq!(
+            GuestStack::decode(sigaltstack_call(two, None, None).1),
+            second
+        );
+        // A birth starts from sas_ss_reset, not the raw initial state: it
+        // reports disabled and {0, 0, 0} is ENOMEM, as on Linux (measured
+        // natively). A reused tid keeps nothing of its predecessor.
+        reset_guest_stack_for_birth(two);
+        assert_eq!(guest_stack(two), Some(DISABLED_ALTSTACK));
+        assert_eq!(
+            sigaltstack_call(two, None, Some(INITIAL_ALTSTACK)).0,
+            -i64::from(libc::ENOMEM)
+        );
+        // An exit drops one and leaves the rest.
+        drop_guest_stack(two);
+        assert_eq!(guest_stack(two), None);
+        assert_eq!(guest_stack(one), Some(first));
+        // A fork child keeps only the forking thread's stack, under the
+        // child's new tid and exactly as held; siblings don't survive.
+        assert_eq!(sigaltstack_call(two, None, Some(second)).0, 0);
+        reinit_guest_stack_after_fork(
+            &crate::guest::host::ForkChild::for_isolated_test(),
+            one,
+            child,
+        );
+        assert_eq!(guest_stack(child), Some(first));
+        assert_eq!(guest_stack(one), None);
+        assert_eq!(guest_stack(two), None);
+        // Forking again from a thread with no stack leaves none.
+        reinit_guest_stack_after_fork(
+            &crate::guest::host::ForkChild::for_isolated_test(),
+            two,
+            one,
+        );
+        assert_eq!(guest_stack(one), None);
+        assert_eq!(guest_stack(child), None);
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn a_full_altstack_registry_fails_closed() {
+        // Isolated: this test clears or fills the whole registry, which
+        // a concurrent thread-birth test also claims slots in.
+        crate::run_isolated(
+            crate::isolated_name!(a_full_altstack_registry_fails_closed),
+            a_full_altstack_registry_fails_closed_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn a_full_altstack_registry_fails_closed_isolated() {
+        let _admission = lock_admission_for_test();
+        set_admitted(false);
+        // Start from empty, whatever an earlier test left.
+        reinit_guest_stack_after_fork(
+            &crate::guest::host::ForkChild::for_isolated_test(),
+            2_100_099,
+            2_100_098,
+        );
+        let base = 3_000_000;
+        for index in 0..GUEST_STACKS.len() as i32 {
+            reset_guest_stack_for_birth(base + index);
+        }
+        // No birth can reserve a slot, which is where the host refuses
+        // the clone by name, and a set for a new thread is ENOMEM rather
+        // than a silent success or another thread's stack. Threads that
+        // hold slots keep working.
+        let extra = base + GUEST_STACKS.len() as i32;
+        assert!(reserve_guest_stack_for_birth().is_none());
+        assert_eq!(
+            sigaltstack_call(extra, None, Some(altstack(0x80_0000, 0, MIN_STACK))).0,
+            -i64::from(libc::ENOMEM)
+        );
+        assert_eq!(sigaltstack_call(base, None, None).0, 0);
+        // A promised slot isn't a free one: with one slot left and a birth
+        // in flight, a stack set for a new thread can't take it, and the
+        // newborn still claims it.
+        drop_guest_stack(base);
+        let reservation = reserve_guest_stack_for_birth().unwrap();
+        assert_eq!(
+            sigaltstack_call(extra, None, Some(altstack(0x80_0000, 0, MIN_STACK))).0,
+            -i64::from(libc::ENOMEM)
+        );
+        reservation.hand_over();
+        reset_guest_stack_for_birth(extra);
+        assert_eq!(guest_stack(extra), Some(DISABLED_ALTSTACK));
+        reinit_guest_stack_after_fork(
+            &crate::guest::host::ForkChild::for_isolated_test(),
+            2_100_099,
+            2_100_098,
+        );
+    }
+
+    #[test]
+    fn sa_onstack_and_a_usable_virtual_stack_never_coexist() {
+        // Isolated: this test clears or fills the whole registry, which
+        // a concurrent thread-birth test also claims slots in.
+        crate::run_isolated(
+            crate::isolated_name!(sa_onstack_and_a_usable_virtual_stack_never_coexist),
+            sa_onstack_and_a_usable_virtual_stack_never_coexist_isolated,
+        );
+    }
+
+    fn sa_onstack_and_a_usable_virtual_stack_never_coexist_isolated() {
+        let _admission = lock_admission_for_test();
+        let tid = 2_100_021;
+        let other = 2_100_022;
+        for each in [tid, other] {
+            drop_guest_stack(each);
+        }
+        let enabled = altstack(0x80_0000, 0, MIN_STACK);
+        set_admitted(true);
+        let mut results = Vec::new();
+        // Any thread's usable stack refuses the handler, because a
+        // delivery to that thread would have to run on it. The refusal
+        // comes before the restorer and filter checks, so a bare action
+        // still gets exactly this answer.
+        assert_eq!(sigaltstack_call(other, None, Some(enabled)).0, 0);
+        let onstack = KernelSigaction {
+            handler: 0x4000,
+            flags: (libc::SA_ONSTACK | SA_RESTORER) as u64,
+            restorer: 0,
+            mask: 0,
+        };
+        results.push(unsafe {
+            intercept(
+                &stack_policy(tid, None),
+                libc::SYS_rt_sigaction,
+                [
+                    libc::SIGALRM as u64,
+                    (&raw const onstack) as u64,
+                    0,
+                    SIGSET_SIZE,
+                    0,
+                    0,
+                ],
+            )
+        });
+        results.push(Some(i64::from(handled())));
+        // A query doesn't take the refusal.
+        let mut queried = KernelSigaction::default();
+        results.push(unsafe {
+            intercept(
+                &stack_policy(tid, None),
+                libc::SYS_rt_sigaction,
+                [
+                    libc::SIGALRM as u64,
+                    0,
+                    (&raw mut queried) as u64,
+                    SIGSET_SIZE,
+                    0,
+                    0,
+                ],
+            )
+        });
+        // No usable stack (none, disabled, or no size) reserves cleanly;
+        // the installed-guest test proves the handler then installs.
+        drop_guest_stack(other);
+        for held in [
+            None,
+            Some(DISABLED_ALTSTACK),
+            Some(altstack(0, SS_AUTODISARM, 0)),
+        ] {
+            if let Some(stack) = held {
+                store_guest_stack(other, Some(stack)).unwrap();
+            }
+            results.push(Some(i64::from(
+                reserve_onstack(libc::SA_ONSTACK as u64).is_some(),
+            )));
+            drop_guest_stack(other);
+        }
+        // While a reservation is live a set that would make a stack
+        // usable is EPERM and changes nothing, and disabling and querying
+        // stay Linux's. The installed-handler half of the same check is
+        // the delivery guest's, since a handler can't really be installed
+        // in a unit-test process other tests share.
+        let reservation = reserve_onstack(libc::SA_ONSTACK as u64).unwrap();
+        results.push(Some(sigaltstack_call(tid, None, Some(enabled)).0));
+        results.push(Some(sigaltstack_call(tid, None, Some(DISABLED_ALTSTACK)).0));
+        results.push(Some(sigaltstack_call(tid, None, None).0));
+        drop(reservation);
+        set_admitted(false);
+        assert_eq!(
+            results,
+            [
+                Some(-i64::from(libc::EPERM)),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(-i64::from(libc::EPERM)),
+                Some(0),
+                Some(0),
+            ]
+        );
+        assert_eq!(guest_stack(tid), Some(DISABLED_ALTSTACK));
+        drop_guest_stack(tid);
+    }
+
+    #[test]
+    fn delivery_saves_disarms_and_restores_the_guest_stack() {
+        let _admission = lock_admission_for_test();
+        let tid = 2_100_031;
+        drop_guest_stack(tid);
+        let enabled = altstack(0x80_0000, 0, MIN_STACK);
+        let armed = altstack(enabled.sp, SS_AUTODISARM, MIN_STACK);
+        let restorer = 0x4000;
+        // A thread that never touched its stack saves the raw initial
+        // state in the frame, {0, 0, 0}, not a disabled stack (measured
+        // natively); an unedited return changes nothing.
+        assert_eq!(take_delivery_stack(tid), INITIAL_ALTSTACK);
+        restore_delivery_stack(tid, INITIAL_ALTSTACK, restorer);
+        assert_eq!(guest_stack(tid), None);
+        // An ordinary stack saves as held and stays.
+        assert_eq!(sigaltstack_call(tid, None, Some(enabled)).0, 0);
+        assert_eq!(take_delivery_stack(tid), enabled);
+        assert_eq!(guest_stack(tid), Some(enabled));
+        restore_delivery_stack(tid, enabled, restorer);
+        assert_eq!(guest_stack(tid), Some(enabled));
+        // Every delivery disarms an autodisarm stack after the frame has
+        // saved it, and the unedited frame then re-arms it on return, as
+        // Linux's restore_altstack does (measured natively).
+        assert_eq!(sigaltstack_call(tid, None, Some(armed)).0, 0);
+        assert_eq!(take_delivery_stack(tid), armed);
+        assert_eq!(guest_stack(tid), Some(DISABLED_ALTSTACK));
+        restore_delivery_stack(tid, armed, restorer);
+        assert_eq!(guest_stack(tid), Some(armed));
+        // A handler's edited stack goes through the validator: a valid
+        // one installs, an invalid one and one that would replace an
+        // active stack are ignored while the return itself works.
+        let edited = altstack(0x90_0000, 0, MIN_STACK);
+        assert_eq!(take_delivery_stack(tid), armed);
+        restore_delivery_stack(tid, edited, restorer);
+        assert_eq!(guest_stack(tid), Some(edited));
+        assert_eq!(take_delivery_stack(tid), edited);
+        restore_delivery_stack(tid, altstack(0x8000, 0x1234, MIN_STACK), restorer);
+        assert_eq!(guest_stack(tid), Some(edited));
+        restore_delivery_stack(tid, enabled, edited.sp + 1);
+        assert_eq!(
+            guest_stack(tid),
+            Some(edited),
+            "a restorer running on the stack can't replace it"
+        );
+        drop_guest_stack(tid);
     }
 }

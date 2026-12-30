@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::env;
@@ -52,6 +60,8 @@ pub mod standalone_fixture;
 mod stats;
 mod straddler;
 mod syscall_fallback;
+#[doc(hidden)]
+pub mod r#unsafe;
 
 pub use backend::COORDINATOR_ENV;
 #[cfg(feature = "exec-private-init")]

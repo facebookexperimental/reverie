@@ -12,9 +12,15 @@ license = "BSD-2-Clause"
 keywords = ["instrumentation", "linux", "signals"]
 categories = ["development-tools::debugging", "os::linux-apis"]
 
+[features]
+default = ["frame"]
+# The x86-64 frame builder and its KVM bindings. The alternate-stack
+# rules need neither, so the in-guest runtime turns this off.
+frame = ["dep:thiserror", "dep:kvm-bindings"]
+
 [dependencies]
 libc = "0.2.186"
-thiserror = "2.0.21"
+thiserror = { version = "2.0.21", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-kvm-bindings = "0.14.2"
+kvm-bindings = { version = "0.14.2", optional = true }

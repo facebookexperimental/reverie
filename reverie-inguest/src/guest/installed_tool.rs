@@ -532,6 +532,7 @@ pub unsafe fn dispatch_saved_syscall(
         instruction_pointer: NativeIsa::instruction_pointer(context),
         result: UNSET_RESULT,
         context: context_pointer,
+        stack_pointer: Some(NativeIsa::stack_pointer(context)),
         dispatch,
         // Fallback supplies its owned genuine entry. Installed hooks still
         // need independent provenance; never borrow a stale signal's rights.
@@ -812,6 +813,7 @@ mod tests {
                     instruction_pointer: 0,
                     result: -1,
                     context: 0,
+                    stack_pointer: None,
                     dispatch: super::super::event::SyscallDispatch::InstalledHook,
                     guest_pkru: None,
                     unsupported_refusal: None,

@@ -340,6 +340,7 @@ fn event(number: i64, args: [u64; 6]) -> SyscallEvent {
         instruction_pointer: 0,
         result: -1,
         context: 0,
+        stack_pointer: None,
         dispatch: SyscallDispatch::InstalledHook,
         guest_pkru: None,
         unsupported_refusal: None,

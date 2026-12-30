@@ -35,6 +35,7 @@ rust_library(
             },
         },
     },
+    features = ["frame"],
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//os:linux",
@@ -60,6 +61,26 @@ rust_library(
     }),
 )
 
+# The crate without its frame feature: the shared alternate-stack rules,
+# for the in-guest runtime, which mustn't pull KVM bindings in.
+rust_library(
+    name = "reverie-signal-bare",
+    srcs = glob(["src/**/*.rs"]),
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_signal",
+    crate_root = "src/lib.rs",
+    features = [],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//os:linux",
+    ],
+    unittests = False,
+    visibility = ["PUBLIC"],
+    deps = [
+        "fbsource//third-party/rust:libc",
+    ],
+)
+
 # Sources + fixtures laid out as under CARGO_MANIFEST_DIR for the
 # kernel-header ABI test, which compiles its C probes at test time.
 buck_filegroup(
@@ -82,6 +103,7 @@ rust_unittest(
     },
     crate = "reverie_signal",
     crate_root = "src/lib.rs",
+    features = ["frame"],
     resources = [":signal-test-fixtures"],
     run_env = {
         "CARGO_MANIFEST_DIR": "$(location :signal-test-fixtures)",

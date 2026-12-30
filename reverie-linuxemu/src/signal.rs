@@ -547,24 +547,8 @@ impl ProcessSignalState {
     }
 }
 
-/// The alternate stack a task starts with: no address, no flags and no size.
-/// `sigaltstack` still reports SS_DISABLE for it, since `sas_ss_flags`
-/// (include/linux/sched/signal.h:605-611 at v7.1.3) answers SS_DISABLE for a
-/// stack with no size, but a request for `{0, 0, 0}` itself succeeds by
-/// `do_sigaltstack`'s no-change return (kernel/signal.c:4423-4426 at v7.1.3).
-pub(crate) const INITIAL_ALTSTACK: GuestStack = GuestStack {
-    sp: 0,
-    flags: 0,
-    size: 0,
-};
-
-/// The stack `sas_ss_reset` leaves, and an explicit SS_DISABLE stores: no
-/// address or size, with SS_DISABLE in the flags as given.
-pub(crate) const DISABLED_ALTSTACK: GuestStack = GuestStack {
-    sp: 0,
-    flags: libc::SS_DISABLE,
-    size: 0,
-};
+pub(crate) use reverie_signal::altstack::DISABLED_ALTSTACK;
+pub(crate) use reverie_signal::altstack::INITIAL_ALTSTACK;
 
 /// Signal state private to one guest thread.
 #[derive(Clone, Debug, Default)]

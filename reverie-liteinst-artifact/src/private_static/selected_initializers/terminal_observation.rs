@@ -55,6 +55,14 @@ const THREAD_PREP_PRIVATE_SOURCE: &str =
 // remains required.
 const FD_ISOLATION_PRIVATE_SOURCE: &str =
     "39555b453d62a5cd85d27e0e556b6af06371c766e6a670403d0f723b097c2b71";
+// Over the 39555b45 source, only test modules change: three event
+// constructions, one in the exec-private-successor tests and two in the
+// ordinary tests, gain `stack_pointer: None` for the
+// guest alternate signal stack. Its terminal bodies and all global_asm!
+// blocks are unchanged; every emitted role/control check below remains
+// required.
+const ALTSTACK_PRIVATE_SOURCE: &str =
+    "e0f94346e670f502ac4d7f3df6be328b8f5908afd1ddfaf5e9b146e5e74c1f56";
 
 pub(super) fn accepted_private_source(digest: &str) -> bool {
     digest == PRIVATE_SOURCE
@@ -62,6 +70,7 @@ pub(super) fn accepted_private_source(digest: &str) -> bool {
         || digest == SUCCESSOR_PRIVATE_SOURCE
         || digest == THREAD_PREP_PRIVATE_SOURCE
         || digest == FD_ISOLATION_PRIVATE_SOURCE
+        || digest == ALTSTACK_PRIVATE_SOURCE
 }
 
 /// Callback-scoped static observations only. No execution/Ready conversion.

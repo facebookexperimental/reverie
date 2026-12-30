@@ -61,6 +61,7 @@ fn event(number: i64, args: [u64; 6]) -> SyscallEvent {
         instruction_pointer: 0x2000,
         result: 0,
         context: 0,
+        stack_pointer: None,
         dispatch: SyscallDispatch::Fallback,
         guest_pkru: None,
         unsupported_refusal: None,
@@ -108,11 +109,24 @@ fn registration_routes_queries_from_no_patcher_to_the_registered_one() {
     assert_eq!(getpid.result, -i64::from(libc::ENOSYS));
     assert_eq!(OBSERVING.observed.load(Ordering::Relaxed), 2);
 
-    // A call the runtime refuses before the Tool (an alternate signal stack)
-    // never reaches the Tool or the patcher.
+    // A guest alternate stack is virtual now, so it reaches the Tool like
+    // any other call; with none installed that's ENOSYS, and the patcher
+    // sees the completed syscall.
     let mut sigaltstack = event(libc::SYS_sigaltstack, [0x1000, 0, 0, 0, 0, 0]);
-    // SAFETY: as above; the refused call runs nothing.
+    // SAFETY: as above; no Tool is installed to act on it.
     unsafe { process_tool_syscall_callback((&raw mut sigaltstack).cast()) };
-    assert_eq!(sigaltstack.result, -i64::from(libc::EPERM));
-    assert_eq!(OBSERVING.observed.load(Ordering::Relaxed), 2);
+    assert_eq!(sigaltstack.result, -i64::from(libc::ENOSYS));
+    assert_eq!(OBSERVING.observed.load(Ordering::Relaxed), 3);
+    // The control beside it: a handler install is still refused before
+    // the Tool, so it never reaches the Tool or the patcher. Without this
+    // half, deleting the whole guard would keep this test green.
+    let handler: [u64; 4] = [0x4000, 0, 0, 0];
+    let mut install = event(
+        libc::SYS_rt_sigaction,
+        [libc::SIGUSR1 as u64, handler.as_ptr() as u64, 0, 8, 0, 0],
+    );
+    // SAFETY: as above; the refused call runs nothing.
+    unsafe { process_tool_syscall_callback((&raw mut install).cast()) };
+    assert_eq!(install.result, -i64::from(libc::EPERM));
+    assert_eq!(OBSERVING.observed.load(Ordering::Relaxed), 3);
 }

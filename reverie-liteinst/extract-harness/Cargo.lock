@@ -142,6 +142,7 @@ version = "0.5.8"
 dependencies = [
  "hex",
  "libc",
+ "reverie-signal",
  "reverie-syscalls",
  "syscalls",
 ]
@@ -152,6 +153,13 @@ version = "0.5.8"
 dependencies = [
  "syscalls",
  "zerocopy",
+]
+
+[[package]]
+name = "reverie-signal"
+version = "0.5.8"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
