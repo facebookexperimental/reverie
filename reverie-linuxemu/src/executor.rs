@@ -192,7 +192,7 @@ struct OpenHow {
 
 /// Why an executor holds a pending exit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PendingExitCause {
+pub(crate) enum PendingExitCause {
     /// The task called `exit` or `exit_group`.
     Call,
     /// A fatal signal, by number.
