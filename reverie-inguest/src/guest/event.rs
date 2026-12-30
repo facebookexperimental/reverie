@@ -73,6 +73,27 @@ pub type UnsupportedRefusal = reverie::UnsupportedRefusal;
 pub type UnsupportedRefusal = core::convert::Infallible;
 
 impl SyscallEvent {
+    /// An installed-hook event for a caller outside this crate, which holds
+    /// no live guest register context. The exhaustive list stays here, so a
+    /// later field doesn't break that caller in either direction.
+    pub fn installed_hook(
+        number: i64,
+        args: [u64; 6],
+        instruction_pointer: u64,
+        context: usize,
+    ) -> Self {
+        Self {
+            number,
+            args,
+            instruction_pointer,
+            result: 0,
+            context,
+            dispatch: SyscallDispatch::InstalledHook,
+            guest_pkru: None,
+            unsupported_refusal: None,
+        }
+    }
+
     /// Forward only this guest operation. Runtime-private syscall buffers must
     /// retain caller access and continue to use the ordinary raw gate.
     ///
