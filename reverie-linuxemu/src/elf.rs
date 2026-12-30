@@ -53,9 +53,12 @@ use reverie::provider::exec::ImageKind;
 use reverie::provider::exec::ImagePlan;
 use reverie::provider::exec::MainPlacement;
 use reverie::provider::exec::RelocatedImagePlan;
+use reverie::provider::exec::StackInputs;
+use reverie::provider::exec::checked_program_headers;
 use reverie::provider::exec::finish_exec_layout;
 use reverie::provider::exec::interpreted_pie_start;
 use reverie::provider::exec::plan_image;
+use reverie::provider::exec::plan_initial_stack;
 use reverie::provider::exec::plan_main_image;
 
 use crate::Error;
@@ -63,6 +66,7 @@ use crate::GuestMemory;
 use crate::Result;
 use crate::bootstrap::BOOT_RESERVED_END;
 use crate::bootstrap::PROGRAM_HEADERS_ADDRESS;
+#[cfg(test)]
 use crate::bootstrap::VDSO_ADDRESS;
 use crate::executor::host_mount;
 use crate::memory::AllocationCursors;
@@ -80,6 +84,7 @@ fn image_error(error: ExecImageError) -> Error {
     match error {
         ExecImageError::Parse(error) => Error::ElfParse(error),
         ExecImageError::Unsupported(message) => Error::UnsupportedElf(message),
+        ExecImageError::StackTooSmall => Error::LongModeMemoryTooSmall,
     }
 }
 
@@ -237,94 +242,12 @@ pub(crate) fn initialize_regular_create_directory_policy() -> Result<RegularCrea
     }
 }
 
-const AT_NULL: u64 = 0;
-const AT_PHDR: u64 = 3;
-const AT_PHENT: u64 = 4;
-const AT_PHNUM: u64 = 5;
-const AT_PAGESZ: u64 = 6;
-const AT_BASE: u64 = 7;
-const AT_ENTRY: u64 = 9;
-const AT_UID: u64 = 11;
-const AT_EUID: u64 = 12;
-const AT_GID: u64 = 13;
-const AT_EGID: u64 = 14;
-const AT_CLKTCK: u64 = 17;
-const AT_SECURE: u64 = 23;
-const AT_RANDOM: u64 = 25;
+#[cfg(test)]
 const AT_EXECFN: u64 = 31;
-// Linux x86-64 reports USER_HZ through AT_CLKTCK. This ABI value is
-// independent of the kernel's internal CONFIG_HZ scheduler frequency.
-const CLOCK_TICKS_PER_SECOND: u64 = 100;
-// Points at the base of the in-guest vDSO ELF image. glibc's dynamic linker
-// reads the vDSO's kernel-version ELF note through this entry during startup
-// (`_dl_discover_osversion`); without it glibc falls back to a `uname(2)`
-// syscall, which diverges the guest's startup syscall stream from the native
-// (ptrace) path and breaks cross-backend syscall-count parity.
-const AT_SYSINFO_EHDR: u64 = 33;
-const AT_FLAGS: u64 = 8;
+#[cfg(test)]
+const AT_NULL: u64 = 0;
+#[cfg(test)]
 const AT_PLATFORM: u64 = 15;
-const AT_HWCAP: u64 = 16;
-const AT_HWCAP2: u64 = 26;
-/// The string `AT_PLATFORM` names: `ELF_PLATFORM` of every x86_64 kernel.
-const GUEST_PLATFORM: &[u8] = b"x86_64";
-
-/// The guest-side values of a guest's auxiliary vector.
-struct GuestAuxvValues {
-    program_headers: u64,
-    program_header_size: u64,
-    program_header_count: u64,
-    base: u64,
-    entry: u64,
-    random: u64,
-    execfn: u64,
-    platform: u64,
-}
-
-/// A guest's auxiliary vector: the entries Linux 6.3 and later give a
-/// process, in the order Linux writes them (`create_elf_tables` in
-/// fs/binfmt_elf.c, with x86_64's `ARCH_DLINFO` first). glibc's loader spends
-/// branches on every entry and reads several, so the same vector gives a KVM
-/// guest the start-up, and the virtual time, a traced guest has
-/// (<https://github.com/rrnewton/reverie/issues/947>).
-///
-/// The entries that describe the CPU or the kernel carry
-/// `reverie::canonical_auxv_value`, which reverie-ptrace also writes into a
-/// traced guest's vector, so neither depends on the host. Identity entries
-/// are the guest's own: root, not secure. `AT_FLAGS` is 0, as on every Linux
-/// kernel.
-fn guest_auxv(guest: &GuestAuxvValues) -> Vec<(u64, u64)> {
-    let canonical = |key| {
-        reverie::canonical_auxv_value(key)
-            .unwrap_or_else(|| panic!("auxv entry {key} has no canonical value"))
-    };
-    vec![
-        (AT_SYSINFO_EHDR, VDSO_ADDRESS),
-        (reverie::AT_MINSIGSTKSZ, canonical(reverie::AT_MINSIGSTKSZ)),
-        (AT_HWCAP, canonical(AT_HWCAP)),
-        (AT_PAGESZ, PAGE_SIZE),
-        (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
-        (AT_PHDR, guest.program_headers),
-        (AT_PHENT, guest.program_header_size),
-        (AT_PHNUM, guest.program_header_count),
-        (AT_BASE, guest.base),
-        (AT_FLAGS, 0),
-        (AT_ENTRY, guest.entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_SECURE, 0),
-        (AT_RANDOM, guest.random),
-        (AT_HWCAP2, canonical(AT_HWCAP2)),
-        (AT_EXECFN, guest.execfn),
-        (AT_PLATFORM, guest.platform),
-        (
-            reverie::AT_RSEQ_FEATURE_SIZE,
-            canonical(reverie::AT_RSEQ_FEATURE_SIZE),
-        ),
-        (reverie::AT_RSEQ_ALIGN, canonical(reverie::AT_RSEQ_ALIGN)),
-    ]
-}
 
 // AUTONOMOUS-BOT-IMPLEMENTED: Share deterministic file identities across fork.
 // TODO-HUMAN-REVIEW(PR-136): Review linked and anonymous object identity lifetimes.
@@ -2738,9 +2661,37 @@ fn load_executable(
         ));
     }
     let entry_point = layout.entry();
-    let at_base = layout.at_base();
-    let main_entry = layout.main().entry();
     let min_break = layout.main().end_data();
+    let program_headers_address = layout
+        .main()
+        .program_headers()
+        .unwrap_or(PROGRAM_HEADERS_ADDRESS);
+    let headers =
+        checked_program_headers(image, &elf, MAX_PROGRAM_HEADERS_SIZE).map_err(image_error)?;
+    // The host facts stay with the caller: its random draw, and the check
+    // that the canonical AT_MINSIGSTKSZ bounds this host too.
+    let random = host_random_bytes::<16>()?;
+    reverie::check_host_minsigstksz(unsafe { libc::getauxval(reverie::AT_MINSIGSTKSZ) })
+        .map_err(Error::UnsupportedHost)?;
+    // A2's extension table isn't ready, so there's no identity to copy out
+    // yet and the stack keeps today's root entries. When the table arrives,
+    // this is the seam: copy its plain IDs here, never invent a constructor
+    // or snapshot them anywhere the load keeps.
+    let identity = None;
+    let stack = plan_initial_stack(
+        &elf,
+        &layout,
+        &StackInputs {
+            execfn,
+            argv,
+            envp,
+            random,
+            identity,
+            program_headers: program_headers_address,
+            vdso: Some(reverie::vdso::CANONICAL_VDSO_ADDRESS),
+        },
+    )
+    .map_err(image_error)?;
 
     // Installation doesn't choose anything. The plan holds user addresses,
     // and each window translates its own range to the physical memory below
@@ -2779,10 +2730,6 @@ fn load_executable(
         }
     }
 
-    let program_headers_address = layout
-        .main()
-        .program_headers()
-        .unwrap_or(PROGRAM_HEADERS_ADDRESS);
     memory
         .reserve_region(
             PROGRAM_HEADERS_ADDRESS,
@@ -2790,24 +2737,20 @@ fn load_executable(
             RegionKind::ProgramHeaders,
         )?
         .commit();
-    copy_program_headers(memory, image, &elf)?;
+    memory.write_raw(PROGRAM_HEADERS_ADDRESS, &image[headers])?;
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
         memory.map_user_range(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, false)?;
     }
     memory
         .reserve_region(stack_start, STACK_LIMIT, RegionKind::Stack)?
         .commit();
-    crate::bootstrap::map_user_stack_window(memory, STACK_LIMIT)?;
-    let (stack_pointer, auxv) = build_initial_stack(
-        memory,
-        &elf,
-        execfn,
-        argv,
-        envp,
-        program_headers_address,
-        at_base,
-        main_entry,
-    )?;
+    let stack_window = crate::bootstrap::map_user_stack_window(memory, STACK_LIMIT)?;
+    // The plan's stack and the arena's window are computed in two places, so
+    // the installer is where they're tied together. A bottom a page too low
+    // would otherwise pass the fit check and fail after the old image is gone.
+    assert_eq!(stack_window, layout.stack().start);
+    write_user_stack(memory, stack.pointer(), stack.bytes())?;
+    let (stack_pointer, auxv) = (stack.pointer(), stack.auxv().to_vec());
     let stack_executable = elf.stack_executable();
     // The stack's mapping as Linux's setup_arg_pages makes it: read-write,
     // and executable for a PT_GNU_STACK with PF_X.
@@ -3240,9 +3183,6 @@ fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
     Ok((image, Arc::new(file)))
 }
 
-/// Loads `elf`'s PT_LOAD segments at physical `physical_bias + p_vaddr` and
-/// returns the physical end of the image. The caller decides the user address
-/// those pages have (the same for a non-PIE image; a window's for ld.so).
 /// Installs a checked plan, translating each user address to the physical
 /// memory that backs it. Nothing here chooses an address or checks an image.
 ///
@@ -3362,28 +3302,6 @@ fn segment_prot(p_flags: u32) -> u8 {
     prot as u8
 }
 
-fn copy_program_headers(memory: &mut GuestMemory, image: &[u8], elf: &ImagePlan) -> Result<()> {
-    let start = usize::try_from(elf.program_header_offset())
-        .map_err(|_| Error::UnsupportedElf("program-header offset is too large".to_string()))?;
-    let size = usize::from(elf.program_header_size())
-        .checked_mul(elf.program_header_count())
-        .ok_or_else(|| Error::UnsupportedElf("program-header size overflow".to_string()))?;
-    if size > MAX_PROGRAM_HEADERS_SIZE {
-        return Err(Error::UnsupportedElf(format!(
-            "the main image's program-header table of {size} bytes exceeds the one page \
-             ({MAX_PROGRAM_HEADERS_SIZE} bytes) this loader copies it to for AT_PHDR, a limit of \
-             this backend's own"
-        )));
-    }
-    let end = start
-        .checked_add(size)
-        .ok_or_else(|| Error::UnsupportedElf("program-header range overflow".to_string()))?;
-    let headers = image.get(start..end).ok_or_else(|| {
-        Error::UnsupportedElf("program-header table extends past the image".to_string())
-    })?;
-    memory.write_raw(PROGRAM_HEADERS_ADDRESS, headers)
-}
-
 #[cfg(test)]
 thread_local! {
     /// The most recent host draw on this thread, so a test can compare the
@@ -3414,119 +3332,12 @@ fn host_random_bytes<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_initial_stack(
-    memory: &mut GuestMemory,
-    elf: &ImagePlan,
-    execfn: &[u8],
-    argv: &[&str],
-    envp: &[&str],
-    program_headers_address: u64,
-    at_base: u64,
-    at_entry: u64,
-) -> Result<(u64, Vec<(libc::c_ulong, libc::c_ulong)>)> {
-    // Linux's layout (fs/exec.c, then create_elf_tables in fs/binfmt_elf.c)
-    // with address randomization off, at its addresses, so pointers the guest
-    // sees match a traced guest's: from the top of the user address space down,
-    // an 8-byte NULL, the exec filename, the envp strings and the argv strings
-    // (so argv[0] is lowest and the strings ascend argv, envp, execfn), then,
-    // below argv[0] rounded down to 16 bytes, the platform string, the
-    // AT_RANDOM bytes, and the 16-byte-aligned pointer arrays and auxv.
-    // Addresses here are user addresses in the stack window.
-    let bottom = USER_ADDRESS_END - STACK_LIMIT;
-    let mut cursor = USER_STACK_TOP - std::mem::size_of::<u64>() as u64;
-    write_user_stack(memory, cursor, &[0; 8])?;
-
-    // AT_EXECFN names the filename given to execve (bprm->filename), which
-    // for a `#!` script is the script's, not the interpreter's.
-    cursor = push_c_string(memory, cursor, execfn)?;
-    let execfn_address = cursor;
-    let mut env_addresses = vec![0; envp.len()];
-    for (index, entry) in envp.iter().enumerate().rev() {
-        cursor = push_c_string(memory, cursor, entry.as_bytes())?;
-        env_addresses[index] = cursor;
-    }
-    let mut arg_addresses = vec![0; argv.len()];
-    for (index, arg) in argv.iter().enumerate().rev() {
-        cursor = push_c_string(memory, cursor, arg.as_bytes())?;
-        arg_addresses[index] = cursor;
-    }
-
-    cursor &= !0xf;
-    cursor = push_c_string(memory, cursor, GUEST_PLATFORM)?;
-    let platform_address = cursor;
-
-    // Linux's create_elf_tables fills AT_RANDOM from get_random_bytes.
-    let random = host_random_bytes::<16>()?;
-    cursor = cursor
-        .checked_sub(random.len() as u64)
-        .ok_or(Error::LongModeMemoryTooSmall)?;
-    write_user_stack(memory, cursor, &random)?;
-    let random_address = cursor;
-
-    // Build the SysV initial stack image, low to high:
-    //   argc, argv[0..], NULL, envp[0..], NULL, auxv pairs.., AT_NULL/0
-    // The canonical AT_MINSIGSTKSZ must also bound this host, as it must for a
-    // traced guest on it.
-    reverie::check_host_minsigstksz(unsafe { libc::getauxval(reverie::AT_MINSIGSTKSZ) })
-        .map_err(Error::UnsupportedHost)?;
-    let auxv = guest_auxv(&GuestAuxvValues {
-        program_headers: program_headers_address,
-        program_header_size: u64::from(elf.program_header_size()),
-        program_header_count: elf.program_header_count() as u64,
-        base: at_base,
-        entry: at_entry,
-        random: random_address,
-        execfn: execfn_address,
-        platform: platform_address,
-    });
-
-    let mut words: Vec<u64> = Vec::new();
-    words.push(argv.len() as u64);
-    words.extend_from_slice(&arg_addresses);
-    words.push(0);
-    words.extend_from_slice(&env_addresses);
-    words.push(0);
-    for (key, value) in &auxv {
-        words.extend_from_slice(&[*key, *value]);
-    }
-    words.extend_from_slice(&[AT_NULL, 0]);
-
-    let stack_size = (words.len() * std::mem::size_of::<u64>()) as u64;
-    // The kernel enters `_start` with `%rsp` 16-byte aligned and argc at [rsp].
-    cursor = cursor
-        .checked_sub(stack_size)
-        .ok_or(Error::LongModeMemoryTooSmall)?
-        & !0xf;
-    if cursor < bottom {
-        return Err(Error::LongModeMemoryTooSmall);
-    }
-
-    let mut stack = Vec::with_capacity(stack_size as usize);
-    for word in words {
-        stack.extend_from_slice(&word.to_le_bytes());
-    }
-    write_user_stack(memory, cursor, &stack)?;
-    Ok((cursor, auxv))
-}
-
 /// Writes `bytes` at user address `address` in the stack window.
 fn write_user_stack(memory: &mut GuestMemory, address: u64, bytes: &[u8]) -> Result<()> {
     let physical = memory
         .user_range_to_guest(address, bytes.len() as u64)
         .ok_or(Error::LongModeMemoryTooSmall)?;
     memory.write_raw(physical, bytes)
-}
-
-/// Writes a NUL-terminated copy of `bytes` ending just below `cursor` and
-/// returns the guest address of the first byte (the new, lower cursor).
-fn push_c_string(memory: &mut GuestMemory, cursor: u64, bytes: &[u8]) -> Result<u64> {
-    let start = cursor
-        .checked_sub((bytes.len() + 1) as u64)
-        .ok_or(Error::LongModeMemoryTooSmall)?;
-    write_user_stack(memory, start, bytes)?;
-    write_user_stack(memory, start + bytes.len() as u64, &[0])?;
-    Ok(start)
 }
 
 fn align_up(value: u64, alignment: u64) -> Result<u64> {
@@ -4025,11 +3836,10 @@ mod tests {
         let mut bytes = [0; 2];
         memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
         assert_eq!(bytes, [0, 0]);
-        // A failure that only comes after installation -- here a
-        // program-header table past the one page this loader copies it to --
-        // still claims no byte rollback. The reservations go and the bytes
-        // the installer wrote stay, which is why an exec keeps validating in
-        // a second arena.
+        // A program-header table past the one page this loader copies it to
+        // is refused in the same plan, so it leaves nothing either. Later
+        // failures still claim no byte rollback, which is why an exec keeps
+        // validating in a second arena.
         let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
         assert!(
             load_static_elf(
@@ -4045,7 +3855,7 @@ mod tests {
         assert_eq!(memory.allocation_cursors(), None);
         let mut bytes = [0; 1];
         memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
-        assert_eq!(bytes, [0xf4]);
+        assert_eq!(bytes, [0]);
     }
 
     #[test]
@@ -4096,16 +3906,16 @@ mod tests {
     /// canonical CPU and kernel values in place of the host's.
     #[test]
     fn auxiliary_vector_has_linuxs_entries_in_linuxs_order() {
-        let auxv = guest_auxv(&GuestAuxvValues {
-            program_headers: 0x200040,
-            program_header_size: 56,
-            program_header_count: 13,
-            base: 0x1000000,
-            entry: 0x201000,
-            random: 0x3fffef00,
-            execfn: 0x3fffefe0,
-            platform: 0x3fffef10,
-        });
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let loaded = load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x0f, 0x0b]),
+            &["/prog"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        let auxv = loaded.auxv;
         let keys: Vec<u64> = auxv.iter().map(|(key, _)| *key).collect();
         assert_eq!(
             keys,
@@ -4121,7 +3931,7 @@ mod tests {
         assert_eq!(value(27), 28);
         assert_eq!(value(28), 32);
         assert_eq!(value(8), 0);
-        assert_eq!(value(15), 0x3fffef10);
+        assert_ne!(value(15), 0);
         assert_eq!(value(11), 0);
     }
 
@@ -4779,6 +4589,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The stack and the program-header page are known before the loader
+    /// writes anything. A table past one page and arguments that can't fit
+    /// the stack both leave fresh memory with no image, no window and no
+    /// stack bytes, where the old order had installed the image first.
+    #[test]
+    fn a_stack_or_header_table_that_cant_fit_leaves_nothing_behind() {
+        let wide = program_header_table_test_elf(74, 56);
+        let huge = "x".repeat(9 * 1024 * 1024);
+        let static_elf = test_static_elf(&[0x0f, 0x0b]);
+        for (name, image, argv) in [
+            ("wide table", &wide, vec!["main"]),
+            ("huge argument", &static_elf, vec!["main", huge.as_str()]),
+        ] {
+            let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+            assert!(
+                load_static_elf(
+                    &mut memory,
+                    image,
+                    &argv,
+                    &[],
+                    &std::env::current_dir().unwrap()
+                )
+                .is_err(),
+                "{name}"
+            );
+            let mut bytes = [0xff; 2];
+            memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
+            assert_eq!(bytes, [0, 0], "{name}: the image was installed");
+            assert_eq!(
+                memory.user_layout().0,
+                Vec::new(),
+                "{name}: a window was set"
+            );
+            let mut top = [0xff; 16];
+            memory
+                .read_raw(memory.guest_end() - PAGE_SIZE - 16, &mut top)
+                .unwrap();
+            assert_eq!(top, [0; 16], "{name}: stack bytes were written");
+        }
+    }
+
     /// Every image kind loads in large and in tight memory with the entry
     /// and auxiliary vector Linux's layout gives it. The existing fallback
     /// cases pin the exact limits; this one keeps the kinds side by side so
@@ -4819,8 +4670,9 @@ mod tests {
                     memory.user_range_to_guest(loaded.entry_point, 1).is_some(),
                     "{name} in {memory_size:#x}"
                 );
-                // The stack window the plan describes stops at TASK_SIZE,
-                // a page below the end of the user address space.
+                // The installed stack window stops at TASK_SIZE, a page
+                // below the end of the user address space. The installer
+                // asserts that its start is the plan's.
                 assert!(
                     memory
                         .user_layout()

@@ -18,11 +18,11 @@
 //!
 //! [`plan_main_image`] and [`finish_exec_layout`] then choose where
 //! everything goes, at user addresses, before a backend writes a byte or
-//! sets a window. How an arena backs those addresses stays with the
-//! backend, as do the initial stack and commitment. A backend that cannot
-//! yet make those last steps pure therefore keeps whatever guarantee it
-//! had — a shadow address space, for one — rather than trading it for a
-//! cleaner story.
+//! sets a window, and [`plan_initial_stack`] builds the stack those
+//! addresses hold. How an arena backs them stays with the backend, as does
+//! commitment. A backend that cannot yet make that last step pure therefore
+//! keeps whatever guarantee it had — a shadow address space, for one —
+//! rather than trading it for a cleaner story.
 
 use goblin::elf::Elf;
 use goblin::elf::header::EI_CLASS;
@@ -53,6 +53,9 @@ pub enum ExecImageError {
     /// names the exact check, as the loader's diagnostics always have.
     #[error("{0}")]
     Unsupported(String),
+    /// The initial stack can't hold the arguments, environment and tables.
+    #[error("the initial stack is too small")]
+    StackTooSmall,
 }
 
 fn unsupported(message: impl Into<String>) -> ExecImageError {
@@ -530,6 +533,14 @@ pub fn plan_main_image(
     if user_address(elf.entry()).is_none() {
         return Err(unsupported("main entry point overflow"));
     }
+    if let MainPlacement::PieWindow { window, .. } = &placement
+        && relocated
+            .segments()
+            .iter()
+            .any(|segment| segment.start() < window.start || segment.end() > window.end)
+    {
+        return Err(unsupported("the main image does not fit its PIE window"));
+    }
     Ok(PlannedMainImage {
         start_brk: align_up(relocated.image_end(), PAGE_SIZE)?,
         program_headers: elf.program_headers_vaddr().and_then(user_address),
@@ -692,6 +703,259 @@ pub fn finish_exec_layout(
         mmap,
         reserved_gap,
         stack,
+    })
+}
+
+/// The launcher identity a stack needs, as plain values copied out of
+/// whatever owns them. Core deliberately has no way to read an identity and
+/// no opinion about who may hold one: the caller that owns the run supplies
+/// these, and a run without a launcher identity passes `None`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecIdentity {
+    /// The user ID, real and effective.
+    pub user: u32,
+    /// The group ID, real and effective.
+    pub group: u32,
+    /// The supplementary groups. The auxiliary vector doesn't carry them,
+    /// and this type can't enforce that the caller installs credentials from
+    /// the same value; it only keeps the IDs in one place.
+    pub supplementary: Vec<u32>,
+}
+
+/// What a caller supplies for an initial stack, beyond the checked image and
+/// layout. The random bytes are the caller's draw, because only the caller
+/// knows its host and its determinism contract.
+pub struct StackInputs<'a> {
+    /// The filename given to execve, for `AT_EXECFN`.
+    pub execfn: &'a [u8],
+    /// The argument strings, already checked for embedded NULs.
+    pub argv: &'a [&'a str],
+    /// The environment strings, already checked for embedded NULs.
+    pub envp: &'a [&'a str],
+    /// The sixteen bytes `AT_RANDOM` names.
+    pub random: [u8; 16],
+    /// The launcher identity, when the run has one. `None` gives the guest
+    /// root's IDs, which is what a provider without a launcher identity has
+    /// always reported.
+    pub identity: Option<&'a ExecIdentity>,
+    /// Where the program headers will be, for `AT_PHDR`.
+    pub program_headers: u64,
+    /// Where the backend maps its vDSO, for `AT_SYSINFO_EHDR`, when it maps
+    /// one. The canonical image is x86_64 only, so core can't name an address
+    /// for every backend; `None` leaves the entry out, as Linux does without
+    /// a vDSO.
+    pub vdso: Option<u64>,
+}
+
+/// An initial stack that fits, as the bytes from the stack pointer to the
+/// stack's top. One construction makes the bytes and the auxiliary vector,
+/// so the tool can't be handed a different vector from the guest's.
+#[derive(Clone, Debug)]
+pub struct PlannedStack {
+    pointer: u64,
+    bytes: Vec<u8>,
+    auxv: Vec<(u64, u64)>,
+}
+
+impl PlannedStack {
+    /// The 16-byte-aligned stack pointer, with argc at it.
+    pub fn pointer(&self) -> u64 {
+        self.pointer
+    }
+
+    /// The bytes to install at [`PlannedStack::pointer`].
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The auxiliary vector in those bytes, without its `AT_NULL`.
+    pub fn auxv(&self) -> &[(u64, u64)] {
+        &self.auxv
+    }
+}
+
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
+const AT_RANDOM: u64 = 25;
+const AT_EXECFN: u64 = 31;
+// Linux x86-64 reports USER_HZ through AT_CLKTCK. This ABI value is
+// independent of the kernel's internal CONFIG_HZ scheduler frequency.
+const CLOCK_TICKS_PER_SECOND: u64 = 100;
+// Points at the base of the in-guest vDSO ELF image. glibc's dynamic linker
+// reads the vDSO's kernel-version ELF note through this entry during startup
+// (`_dl_discover_osversion`); without it glibc falls back to a `uname(2)`
+// syscall, which diverges the guest's startup syscall stream from the native
+// path and breaks cross-backend syscall-count parity.
+const AT_SYSINFO_EHDR: u64 = 33;
+const AT_FLAGS: u64 = 8;
+const AT_PLATFORM: u64 = 15;
+const AT_HWCAP: u64 = 16;
+const AT_HWCAP2: u64 = 26;
+/// The string `AT_PLATFORM` names: `ELF_PLATFORM` of every x86_64 kernel.
+const GUEST_PLATFORM: &[u8] = b"x86_64";
+
+/// The checked range of the main image's program-header table, for a loader
+/// that copies it to `limit` bytes of its own. Linux itself has no such
+/// page limit, so the limit and its diagnostic name the backend's choice.
+pub fn checked_program_headers(
+    image: &[u8],
+    elf: &ImagePlan,
+    limit: usize,
+) -> Result<std::ops::Range<usize>> {
+    let start = usize::try_from(elf.program_header_offset())
+        .map_err(|_| unsupported("program-header offset is too large"))?;
+    let size = usize::from(elf.program_header_size())
+        .checked_mul(elf.program_header_count())
+        .ok_or_else(|| unsupported("program-header size overflow"))?;
+    if size > limit {
+        return Err(unsupported(format!(
+            "the main image's program-header table of {size} bytes exceeds the one page \
+             ({limit} bytes) this loader copies it to for AT_PHDR, a limit of this \
+             backend's own"
+        )));
+    }
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| unsupported("program-header range overflow"))?;
+    if image.get(start..end).is_none() {
+        return Err(unsupported("program-header table extends past the image"));
+    }
+    Ok(start..end)
+}
+
+/// Builds Linux's initial stack for a checked layout, or refuses once when
+/// it can't fit. Sizes come first, so an oversized argument list is refused
+/// before the plan allocates its bytes.
+///
+/// The layout follows fs/exec.c and `create_elf_tables` with address
+/// randomization off: from the stack's top down, an 8-byte NULL, the exec
+/// filename, the envp and argv strings, then below argv[0] rounded down to
+/// 16 bytes the platform string, the random bytes, and the aligned pointer
+/// arrays and auxiliary vector. Entries that describe the CPU or kernel
+/// carry [`crate::canonical_auxv_value`], so they don't depend on the host.
+/// Callers run `check_host_minsigstksz` first, since the canonical
+/// `AT_MINSIGSTKSZ` here is only honest on a host that agrees with it.
+pub fn plan_initial_stack(
+    elf: &ImagePlan,
+    layout: &ExecLayout,
+    inputs: &StackInputs<'_>,
+) -> Result<PlannedStack> {
+    let stack = layout.stack();
+    let top = stack.end;
+    let string_len = |bytes: &[u8]| bytes.len() as u64 + 1;
+    let mut cursor = top.checked_sub(8).ok_or(ExecImageError::StackTooSmall)?;
+    let place = |cursor: &mut u64, bytes: &[u8]| -> Result<u64> {
+        *cursor = cursor
+            .checked_sub(string_len(bytes))
+            .ok_or(ExecImageError::StackTooSmall)?;
+        Ok(*cursor)
+    };
+    let execfn = place(&mut cursor, inputs.execfn)?;
+    let mut env = vec![0; inputs.envp.len()];
+    for (index, entry) in inputs.envp.iter().enumerate().rev() {
+        env[index] = place(&mut cursor, entry.as_bytes())?;
+    }
+    let mut args = vec![0; inputs.argv.len()];
+    for (index, arg) in inputs.argv.iter().enumerate().rev() {
+        args[index] = place(&mut cursor, arg.as_bytes())?;
+    }
+    cursor &= !0xf;
+    let platform = place(&mut cursor, GUEST_PLATFORM)?;
+    cursor = cursor
+        .checked_sub(16)
+        .ok_or(ExecImageError::StackTooSmall)?;
+    let random = cursor;
+    let (user, group) = inputs
+        .identity
+        .map(|identity| (u64::from(identity.user), u64::from(identity.group)))
+        .unwrap_or((0, 0));
+    let canonical = |key| {
+        crate::canonical_auxv_value(key)
+            .unwrap_or_else(|| panic!("auxv entry {key} has no canonical value"))
+    };
+    let mut auxv = Vec::new();
+    if let Some(vdso) = inputs.vdso {
+        auxv.push((AT_SYSINFO_EHDR, vdso));
+    }
+    auxv.extend([
+        (crate::AT_MINSIGSTKSZ, canonical(crate::AT_MINSIGSTKSZ)),
+        (AT_HWCAP, canonical(AT_HWCAP)),
+        (AT_PAGESZ, PAGE_SIZE),
+        (AT_CLKTCK, CLOCK_TICKS_PER_SECOND),
+        (AT_PHDR, inputs.program_headers),
+        (AT_PHENT, u64::from(elf.program_header_size())),
+        (AT_PHNUM, elf.program_header_count() as u64),
+        (AT_BASE, layout.at_base()),
+        (AT_FLAGS, 0),
+        (AT_ENTRY, layout.main().entry()),
+        (AT_UID, user),
+        (AT_EUID, user),
+        (AT_GID, group),
+        (AT_EGID, group),
+        (AT_SECURE, 0),
+        (AT_RANDOM, random),
+        (AT_HWCAP2, canonical(AT_HWCAP2)),
+        (AT_EXECFN, execfn),
+        (AT_PLATFORM, platform),
+        (
+            crate::AT_RSEQ_FEATURE_SIZE,
+            canonical(crate::AT_RSEQ_FEATURE_SIZE),
+        ),
+        (crate::AT_RSEQ_ALIGN, canonical(crate::AT_RSEQ_ALIGN)),
+    ]);
+    let words = 1 + args.len() + 1 + env.len() + 1 + (auxv.len() + 1) * 2;
+    cursor = cursor
+        .checked_sub(words as u64 * 8)
+        .ok_or(ExecImageError::StackTooSmall)?
+        & !0xf;
+    if cursor < stack.start {
+        return Err(ExecImageError::StackTooSmall);
+    }
+    let pointer = cursor;
+    let mut bytes = vec![0; (top - pointer) as usize];
+    let mut write = |address: u64, data: &[u8]| {
+        let start = (address - pointer) as usize;
+        bytes[start..start + data.len()].copy_from_slice(data);
+    };
+    write(execfn, inputs.execfn);
+    for (address, entry) in env.iter().zip(inputs.envp) {
+        write(*address, entry.as_bytes());
+    }
+    for (address, arg) in args.iter().zip(inputs.argv) {
+        write(*address, arg.as_bytes());
+    }
+    write(platform, GUEST_PLATFORM);
+    write(random, &inputs.random);
+    let mut words: Vec<u64> = Vec::new();
+    words.push(args.len() as u64);
+    words.extend_from_slice(&args);
+    words.push(0);
+    words.extend_from_slice(&env);
+    words.push(0);
+    for (key, value) in &auxv {
+        words.extend_from_slice(&[*key, *value]);
+    }
+    words.extend_from_slice(&[AT_NULL, 0]);
+    let mut image = Vec::with_capacity(words.len() * 8);
+    for word in words {
+        image.extend_from_slice(&word.to_le_bytes());
+    }
+    write(pointer, &image);
+    Ok(PlannedStack {
+        pointer,
+        bytes,
+        auxv,
     })
 }
 
@@ -1303,5 +1567,144 @@ mod tests {
         // The window wins over the identity end, which is the first of the
         // break limit's three sources.
         assert_eq!(layout.brk_limit(), window.end);
+    }
+
+    #[test]
+    fn a_planned_stack_matches_linuxs_bytes() {
+        let image = test_elf();
+        let elf = plan_image(&image, ImageKind::Main).unwrap();
+        let main =
+            plan_main_image(&image, &elf, MainPlacement::Identity { bias: 0 }, 0x1_0000).unwrap();
+        let layout = finish_exec_layout(
+            main,
+            None,
+            ExecSpace::Identity {
+                mmap: 0x30_2000..0x30_3000,
+            },
+            0x7fff_ff80_0000..0x7fff_ffff_f000,
+            0x1_0000,
+        )
+        .unwrap();
+        let identity = ExecIdentity {
+            user: 4321,
+            group: 8765,
+            supplementary: vec![1111, 2222],
+        };
+        let planned = |vdso| {
+            plan_initial_stack(
+                &elf,
+                &layout,
+                &StackInputs {
+                    execfn: b"/prog",
+                    argv: &["prog", "a"],
+                    envp: &["K=V"],
+                    random: [7; 16],
+                    identity: Some(&identity),
+                    program_headers: 0x200040,
+                    vdso,
+                },
+            )
+            .unwrap()
+        };
+        let stack = planned(Some(0x5a_5000));
+        assert_eq!(stack.pointer() % 16, 0);
+        assert_eq!(
+            stack.pointer() + stack.bytes().len() as u64,
+            layout.stack().end
+        );
+        let word = |index: usize| {
+            u64::from_le_bytes(stack.bytes()[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        assert_eq!(word(0), 2);
+        assert_ne!(word(1), word(2));
+        assert_eq!(word(3), 0);
+        assert_eq!(word(5), 0);
+        let text = |address: u64| {
+            let start = (address - stack.pointer()) as usize;
+            let end = stack.bytes()[start..].iter().position(|b| *b == 0).unwrap();
+            std::str::from_utf8(&stack.bytes()[start..start + end]).unwrap()
+        };
+        assert_eq!(text(word(1)), "prog");
+        assert_eq!(text(word(2)), "a");
+        assert_eq!(text(word(4)), "K=V");
+        let value = |key| stack.auxv().iter().find(|(k, _)| *k == key).unwrap().1;
+        assert_eq!(text(value(AT_EXECFN)), "/prog");
+        assert_ne!(value(AT_EXECFN), word(1));
+        assert_eq!(text(value(AT_PLATFORM)), "x86_64");
+        assert_eq!(
+            &stack.bytes()[(value(AT_RANDOM) - stack.pointer()) as usize
+                ..(value(AT_RANDOM) - stack.pointer()) as usize + 16],
+            &[7; 16]
+        );
+        assert_eq!((value(AT_UID), value(AT_EUID)), (4321, 4321));
+        assert_eq!((value(AT_GID), value(AT_EGID)), (8765, 8765));
+        assert_eq!(value(AT_SYSINFO_EHDR), 0x5a_5000);
+        let keys: Vec<u64> = stack.auxv().iter().map(|(key, _)| *key).collect();
+        assert_eq!(
+            keys,
+            [
+                33, 51, 16, 6, 17, 3, 4, 5, 7, 8, 9, 11, 12, 13, 14, 23, 25, 26, 31, 15, 27, 28
+            ]
+        );
+        // Without a vDSO the entry is absent, not zero, and nothing else
+        // changes.
+        let without = planned(None);
+        assert_eq!(without.pointer() % 16, 0);
+        assert!(
+            without
+                .auxv()
+                .iter()
+                .map(|(key, _)| *key)
+                .eq(keys[1..].iter().copied())
+        );
+        // Arguments that can't fit are refused once, by name.
+        let huge = "x".repeat(9 * 1024 * 1024);
+        assert!(matches!(
+            plan_initial_stack(
+                &elf,
+                &layout,
+                &StackInputs {
+                    execfn: b"/prog",
+                    argv: &["prog", huge.as_str()],
+                    envp: &[],
+                    random: [0; 16],
+                    identity: None,
+                    program_headers: 0x200040,
+                    vdso: None,
+                },
+            ),
+            Err(ExecImageError::StackTooSmall)
+        ));
+        // Core checks its own fit precondition now: a gap below the mmap
+        // range and an image past its PIE window are both refused.
+        let main =
+            plan_main_image(&image, &elf, MainPlacement::Identity { bias: 0 }, 0x1_0000).unwrap();
+        refused(
+            finish_exec_layout(
+                main,
+                None,
+                ExecSpace::Window {
+                    mmap: 0x7000_0000_0000..0x7000_0000_4000,
+                    identity_end: 0x400_0000,
+                },
+                layout.stack(),
+                0x1_0000,
+            ),
+            "no room for the vDSO gap",
+            "gap below the window",
+        );
+        refused(
+            plan_main_image(
+                &image,
+                &elf,
+                MainPlacement::PieWindow {
+                    start: LOAD,
+                    window: LOAD..LOAD + 0x1000,
+                },
+                0x1_0000,
+            ),
+            "the main image does not fit its PIE window",
+            "image past its window",
+        );
     }
 }
