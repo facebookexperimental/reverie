@@ -12,14 +12,23 @@
 //! so cases must not run concurrently: every JIT test here holds
 //! the one serial lock (`lock()`).
 
-use iced_x86::{Code, Decoder, DecoderOptions};
-use liteinst_jit::exec::{Executable, Outcome, ProcessMemory, RunError};
+use iced_x86::Code;
+use iced_x86::Decoder;
+use iced_x86::DecoderOptions;
+use liteinst_jit::GuestState;
+use liteinst_jit::Refuse;
+use liteinst_jit::exec::Executable;
+use liteinst_jit::exec::Outcome;
+use liteinst_jit::exec::ProcessMemory;
+use liteinst_jit::exec::RunError;
 use liteinst_jit::fixtures;
 use liteinst_jit::handler::CaptureHandler;
-use liteinst_jit::harness::{GuardedDst, MappedGuest, RETURN_SENTINEL};
+use liteinst_jit::harness::GuardedDst;
+use liteinst_jit::harness::MappedGuest;
+use liteinst_jit::harness::RETURN_SENTINEL;
 use liteinst_jit::o1::OracleOutcome;
-use liteinst_jit::types::{CountProfile, Generation};
-use liteinst_jit::{GuestState, Refuse};
+use liteinst_jit::types::CountProfile;
+use liteinst_jit::types::Generation;
 
 #[path = "common/deadline.rs"]
 mod deadline;

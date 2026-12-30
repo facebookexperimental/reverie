@@ -17,25 +17,64 @@
 //! indirect, and return terminators emit an exit stub and never
 //! execute in the cache.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 use iced_x86::Encoder;
 use liteinst_x86::ConditionCode;
 
-use crate::decode::{DecodedInsn, InsnClass, SupportedDecoder};
-use crate::pcmap::{
-    CallStage, CommonStage, ExitStage, PcMap, PcMapEntry, Phase, Recovery, StubStage,
-};
+use crate::decode::DecodedInsn;
+use crate::decode::InsnClass;
+use crate::decode::SupportedDecoder;
+use crate::pcmap::CallStage;
+use crate::pcmap::CommonStage;
+use crate::pcmap::ExitStage;
+use crate::pcmap::PcMap;
+use crate::pcmap::PcMapEntry;
+use crate::pcmap::Phase;
+use crate::pcmap::Recovery;
+use crate::pcmap::StubStage;
 use crate::refuse::Refuse;
+use crate::state::OFF_BRANCH_COUNT;
+use crate::state::OFF_BUDGET;
+use crate::state::OFF_EXIT_KIND;
+use crate::state::OFF_EXIT_NEXT;
+use crate::state::OFF_EXIT_SRC;
+use crate::state::OFF_HOST_R12;
+use crate::state::OFF_HOST_R13;
+use crate::state::OFF_HOST_R14;
+use crate::state::OFF_HOST_R15;
+use crate::state::OFF_HOST_RBP;
+use crate::state::OFF_HOST_RBX;
+use crate::state::OFF_HOST_RSP;
+use crate::state::OFF_INSTRUCTION_COUNT;
+use crate::state::OFF_POLL;
+use crate::state::OFF_SCRATCH;
+use crate::state::OFF_SPILL_FLAGS;
+use crate::state::OFF_SPILL_RAX;
+use crate::state::OFF_STATE;
 use crate::state::SCRATCH_LEN;
-use crate::state::{
-    OFF_BRANCH_COUNT, OFF_BUDGET, OFF_EXIT_KIND, OFF_EXIT_NEXT, OFF_EXIT_SRC, OFF_HOST_R12,
-    OFF_HOST_R13, OFF_HOST_R14, OFF_HOST_R15, OFF_HOST_RBP, OFF_HOST_RBX, OFF_HOST_RSP,
-    OFF_INSTRUCTION_COUNT, OFF_POLL, OFF_SCRATCH, OFF_SPILL_FLAGS, OFF_SPILL_RAX, OFF_STATE, ST_R8,
-    ST_R9, ST_R10, ST_R11, ST_R12, ST_R13, ST_R14, ST_R15, ST_RAX, ST_RBP, ST_RBX, ST_RCX, ST_RDI,
-    ST_RDX, ST_RFLAGS, ST_RSI, ST_RSP, exit_kind,
-};
-use crate::types::{CountProfile, RegionFacts};
+use crate::state::ST_R8;
+use crate::state::ST_R9;
+use crate::state::ST_R10;
+use crate::state::ST_R11;
+use crate::state::ST_R12;
+use crate::state::ST_R13;
+use crate::state::ST_R14;
+use crate::state::ST_R15;
+use crate::state::ST_RAX;
+use crate::state::ST_RBP;
+use crate::state::ST_RBX;
+use crate::state::ST_RCX;
+use crate::state::ST_RDI;
+use crate::state::ST_RDX;
+use crate::state::ST_RFLAGS;
+use crate::state::ST_RSI;
+use crate::state::ST_RSP;
+use crate::state::exit_kind;
+use crate::types::CountProfile;
+use crate::types::RegionFacts;
 
 pub const MAX_INSNS_PER_BLOCK: usize = 512;
 pub const MAX_BLOCKS: usize = 4096;
@@ -1223,7 +1262,6 @@ pub fn translate_blocks(
 mod tests {
     use super::*;
     use crate::types::Generation;
-    use liteinst_x86::{OpKind, Register};
 
     fn region(bytes: Vec<u8>) -> RegionFacts {
         RegionFacts {
@@ -1480,14 +1518,14 @@ mod tests {
                             let ins = d.instruction;
                             assert_eq!(
                                 ins.segment_prefix(),
-                                Register::None,
+                                liteinst_x86::Register::None,
                                 "{}: machinery segment override at {g:#x} ({:?})",
                                 f.name,
                                 e.phase
                             );
                             for i in 0..ins.op_count() {
                                 assert!(
-                                    !(ins.op_kind(i) == OpKind::Register
+                                    !(ins.op_kind(i) == liteinst_x86::OpKind::Register
                                         && ins.op_register(i).is_segment_register()),
                                     "{}: machinery segment register at {g:#x}",
                                     f.name

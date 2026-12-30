@@ -53,14 +53,18 @@ mod deadline;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 use liteinst_jit::Refuse;
 use liteinst_jit::exec::RunError;
 use liteinst_jit::program::DynamicSyscallPolicy;
-use liteinst_jit::remote::{ProgramOutcome, ProgramSyscallPolicy};
+use liteinst_jit::remote::ProgramOutcome;
+use liteinst_jit::remote::ProgramSyscallPolicy;
 
 static LOCK: Mutex<()> = Mutex::new(());
 

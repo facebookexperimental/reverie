@@ -11,10 +11,16 @@
 //! Classification is descriptive only; the translator decides what it
 //! can copy and refuses everything else by name.
 
-use liteinst_x86::{
-    Code, Decoder, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-    Register, decoder64,
-};
+use liteinst_x86::Code;
+use liteinst_x86::Decoder;
+use liteinst_x86::FlowControl;
+use liteinst_x86::Instruction;
+use liteinst_x86::InstructionInfoFactory;
+use liteinst_x86::Mnemonic;
+use liteinst_x86::OpAccess;
+use liteinst_x86::OpKind;
+use liteinst_x86::Register;
+use liteinst_x86::decoder64;
 
 use crate::refuse::Refuse;
 
@@ -1076,9 +1082,7 @@ fn admit_supported(
                 envelope == DecodeEnvelope::RemoteSimd && ins.mnemonic() == Mnemonic::Xtest;
             // Named system state first, so the new mnemonic refusal
             // doesn't flatten a specific reason into a generic one.
-            if !remote_xstate
-                && let Some(reason) = refused_mnemonic(ins.mnemonic())
-            {
+            if !remote_xstate && let Some(reason) = refused_mnemonic(ins.mnemonic()) {
                 return Err(Refuse::Unrelocatable { src_pc: pc, reason });
             }
             let mnemonic_ok = allowed_ordinary(ins.mnemonic())
@@ -1357,9 +1361,7 @@ mod tests {
                 None
             }
             Err(Refuse::Unrelocatable { reason, .. }) => Some(reason),
-            Err(Refuse::MnemonicNotAllowed { .. }) => {
-                Some("mnemonic outside modeled P1a envelope")
-            }
+            Err(Refuse::MnemonicNotAllowed { .. }) => Some("mnemonic outside modeled P1a envelope"),
             Err(e) => panic!("{bytes:02x?}: unexpected refusal {e:?}"),
         }
     }
@@ -1535,11 +1537,31 @@ mod tests {
             ("lfs eax, [rbx]", &[0x0f, 0xb4, 0x03], MNEMONIC),
             ("lgs eax, [rbx]", &[0x0f, 0xb5, 0x03], MNEMONIC),
             ("lss eax, [rbx]", &[0x0f, 0xb2, 0x03], MNEMONIC),
-            ("rdfsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xc0], "FS/GS base access outside P1a envelope"),
-            ("rdgsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xc8], "FS/GS base access outside P1a envelope"),
-            ("wrfsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xd0], "FS/GS base access outside P1a envelope"),
-            ("wrgsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xd8], "FS/GS base access outside P1a envelope"),
-            ("swapgs", &[0x0f, 0x01, 0xf8], "FS/GS base access outside P1a envelope"),
+            (
+                "rdfsbase rax",
+                &[0xf3, 0x48, 0x0f, 0xae, 0xc0],
+                "FS/GS base access outside P1a envelope",
+            ),
+            (
+                "rdgsbase rax",
+                &[0xf3, 0x48, 0x0f, 0xae, 0xc8],
+                "FS/GS base access outside P1a envelope",
+            ),
+            (
+                "wrfsbase rax",
+                &[0xf3, 0x48, 0x0f, 0xae, 0xd0],
+                "FS/GS base access outside P1a envelope",
+            ),
+            (
+                "wrgsbase rax",
+                &[0xf3, 0x48, 0x0f, 0xae, 0xd8],
+                "FS/GS base access outside P1a envelope",
+            ),
+            (
+                "swapgs",
+                &[0x0f, 0x01, 0xf8],
+                "FS/GS base access outside P1a envelope",
+            ),
             ("fs movsb", &[0x64, 0xa4], FS_GS_ON_STRING),
             ("gs lodsq", &[0x65, 0x48, 0xad], FS_GS_ON_STRING),
             ("fs cmpsb", &[0x64, 0xa6], FS_GS_ON_STRING),
@@ -1929,7 +1951,10 @@ mod tests {
                 decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd).is_ok(),
                 "RemoteSimd must admit {name}"
             );
-            assert!(decode_supported(bytes, 0x1000).is_err(), "P1a must refuse {name}");
+            assert!(
+                decode_supported(bytes, 0x1000).is_err(),
+                "P1a must refuse {name}"
+            );
         }
         let refused: &[(&str, &[u8])] = &[
             ("vmaskmovps", &[0xc4, 0xe2, 0x75, 0x2c, 0x06]),
@@ -1943,9 +1968,8 @@ mod tests {
             ("comisd", &[0x66, 0x0f, 0x2f, 0xc1]),
         ];
         for (name, bytes) in refused {
-            let refusal =
-                decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd)
-                    .expect_err("RemoteSimd must still refuse a neighbour");
+            let refusal = decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd)
+                .expect_err("RemoteSimd must still refuse a neighbour");
             assert!(
                 matches!(
                     refusal,
@@ -1956,12 +1980,13 @@ mod tests {
         }
         // The refusal names the instruction, so a log doesn't need the
         // guest binary to say what stopped a program.
-        let Err(Refuse::MnemonicNotAllowed { mnemonic, bytes, .. }) =
-            decode_supported_with_envelope(
-                &[0xc4, 0xe2, 0x75, 0x2c, 0x06],
-                0x1000,
-                DecodeEnvelope::RemoteSimd,
-            )
+        let Err(Refuse::MnemonicNotAllowed {
+            mnemonic, bytes, ..
+        }) = decode_supported_with_envelope(
+            &[0xc4, 0xe2, 0x75, 0x2c, 0x06],
+            0x1000,
+            DecodeEnvelope::RemoteSimd,
+        )
         else {
             panic!("vmaskmovps should refuse by mnemonic");
         };
