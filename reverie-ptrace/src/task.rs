@@ -1431,7 +1431,7 @@ impl ProcSignalState {
 /// without a stop. Probed once, with an x32 `getpid`, by a tracer thread
 /// that has no seccomp filter of its own (`keeps_sigtrap_state`): a filter
 /// written for x86-64 numbers could kill the thread for an x32 one.
-fn x32_syscalls_refused() -> bool {
+pub(crate) fn x32_syscalls_refused() -> bool {
     static REFUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *REFUSED.get_or_init(|| {
         if !cfg!(target_arch = "x86_64") {
@@ -4883,6 +4883,36 @@ impl LiteinstRootStopArmer {
     }
 }
 
+/// Whether `nr` makes a child, replaces an image or ends a thread.
+pub(crate) fn is_lifecycle_syscall(nr: Sysno) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            nr,
+            Sysno::fork
+                | Sysno::vfork
+                | Sysno::clone
+                | Sysno::clone3
+                | Sysno::execve
+                | Sysno::execveat
+                | Sysno::exit
+                | Sysno::exit_group
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        matches!(
+            nr,
+            Sysno::clone
+                | Sysno::clone3
+                | Sysno::execve
+                | Sysno::execveat
+                | Sysno::exit
+                | Sysno::exit_group
+        )
+    }
+}
+
 fn is_liteinst_mapping_syscall(nr: Sysno) -> bool {
     // TODO-HUMAN-REVIEW(PR-270): Review pkey_mprotect mapping-lifecycle classification.
     matches!(
@@ -5101,6 +5131,7 @@ pub(crate) struct FatalSession {
     native_attempts: StdMutex<Vec<Arc<native_syscall::NativeAttempt>>>,
     lifecycle_birth: AtomicU64,
     lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
+    trace_lifecycle_calls: bool,
     native_operations: StdMutex<Vec<native_syscall::NativeOperationOwner>>,
     input_generations: StdMutex<
         Vec<(
@@ -5941,12 +5972,14 @@ impl FatalSession {
         root: Pid,
         reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
         lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
+        trace_lifecycle_calls: bool,
     ) -> Self {
         let weak = Arc::downgrade(global);
         let fatal_weak = weak.clone();
         Self {
             reserved_input,
             lifecycle_observer,
+            trace_lifecycle_calls,
             root: Some(root),
             ptracer_thread: Some(std::thread::current().id()),
             reporter: Some(Box::new(move |origin| {
@@ -6774,6 +6807,7 @@ impl fmt::Debug for SyscallArgsForLog {
 pub(crate) struct TracedTaskOptions<'a> {
     pub(crate) reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
     pub(crate) lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
+    pub(crate) trace_lifecycle_calls: bool,
     pub(crate) command_bootstrap: bool,
     pub(crate) events: &'a Subscription,
     pub(crate) injected_syscall_trap: Option<InjectedSyscallTrap>,
@@ -7357,6 +7391,7 @@ impl<L: Tool> TracedTask<L> {
             tid,
             options.reserved_input.clone(),
             options.lifecycle_observer.clone(),
+            options.trace_lifecycle_calls,
         ));
         // The timer comes before the Tool's state and every other side
         // effect of construction: a refused timer fails the session here,
@@ -11993,6 +12028,22 @@ impl<L: Tool + 'static> TracedTask<L> {
     ) -> Result<Wait, Error> {
         let tid = self.tid();
         // The real arguments, because a clone's flags say what it makes.
+        let lifecycle = is_lifecycle_syscall(nr);
+        if lifecycle {
+            // As an `rt_sigreturn` the Tool doesn't see: keep a far timer
+            // event and re-request a near one at the same target. None of
+            // these calls changes the caller's mask, so the mask at the
+            // stop says whether the timer's signal can arrive after it.
+            let unblocked = blocked_signal_mask(task.pid())
+                .is_ok_and(|mask| mask & (1 << (reverie::PERF_EVENT_SIGNAL as u32 - 1)) == 0);
+            self.timer
+                .disregard_sigreturn_stop(unblocked)
+                .map_err(TraceError::from)
+                .tracee_context(tid, "keep the timer across a lifecycle call")?;
+            self.ordinary_continuation()?;
+            self.ordinary_trace_continuation()?;
+            self.timer.finalize_requests();
+        }
         let native =
             NativeCallContext::application(None).with_lifecycle(self.begin_lifecycle_call(
                 nr as u64,
@@ -12058,6 +12109,10 @@ impl<L: Tool + 'static> TracedTask<L> {
                 self.refresh_mask_records_after_stepped_syscall(&stopped, nr);
                 Ok(Wait::Stopped(stopped, Event::Signal(Signal::SIGTRAP)))
             }
+            // A lifecycle call's next stop is often its child or its
+            // exec, which the main loop owns. The record stays open in
+            // the tracer's list until that stop closes it.
+            wait @ Wait::Stopped(_, _) if lifecycle => Ok(wait),
             Wait::Stopped(_, event) => Err(Error::runtime(
                 tid,
                 "run unsubscribed internal syscall",
@@ -12132,7 +12187,8 @@ impl<L: Tool + 'static> TracedTask<L> {
             .any(|subscribed| subscribed == nr);
         if (is_liteinst_mapping_syscall(nr)
             || (self.global_state.gdb_traces_signal_state
-                && matches!(nr, Sysno::rt_sigprocmask | Sysno::rt_sigaction)))
+                && matches!(nr, Sysno::rt_sigprocmask | Sysno::rt_sigaction))
+            || (self.fatal_session().trace_lifecycle_calls && is_lifecycle_syscall(nr)))
             && !tool_subscribed
         {
             if let Some(stats) = &self.global_state.backend_stats {

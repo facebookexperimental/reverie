@@ -124,6 +124,8 @@ fn regset_guest_frame_prstatus_uses_the_frame_view() {
         TracedTaskOptions {
             reserved_input: None,
             lifecycle_observer: None,
+
+            trace_lifecycle_calls: false,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,

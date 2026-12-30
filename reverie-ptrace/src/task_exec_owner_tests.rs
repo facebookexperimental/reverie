@@ -239,6 +239,8 @@ fn ordinary_post_exec_owner_cell(force_legacy: bool, unrelated_signal: bool) {
         TracedTaskOptions {
             reserved_input: None,
             lifecycle_observer: None,
+
+            trace_lifecycle_calls: false,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,

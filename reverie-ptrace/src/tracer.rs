@@ -4352,6 +4352,7 @@ fn seccomp_filter(
     events: &Subscription,
     observes_sigreturns: bool,
     trace_signal_state: bool,
+    trace_lifecycle_calls: bool,
 ) -> Result<seccomp::Filter, Error> {
     use reverie::process::seccomp::Action;
 
@@ -4392,6 +4393,32 @@ fn seccomp_filter(
             (Sysno::rt_sigprocmask, Action::Trace(0)),
             (Sysno::rt_sigaction, Action::Trace(0)),
         ]);
+    }
+    if trace_lifecycle_calls {
+        // After the policy's Allow fill, as gdb's numbers go, so these
+        // traces replace its Allow. A subscribed call keeps its trace
+        // either way; the switch only adds stops nobody asked for.
+        #[cfg(target_arch = "x86_64")]
+        let lifecycle = [
+            Sysno::fork,
+            Sysno::vfork,
+            Sysno::clone,
+            Sysno::clone3,
+            Sysno::execve,
+            Sysno::execveat,
+            Sysno::exit,
+            Sysno::exit_group,
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        let lifecycle = [
+            Sysno::clone,
+            Sysno::clone3,
+            Sysno::execve,
+            Sysno::execveat,
+            Sysno::exit,
+            Sysno::exit_group,
+        ];
+        builder.syscalls(lifecycle.into_iter().map(|nr| (nr, Action::Trace(0))));
     }
     builder
         // The guest's rt_sigreturn is never shown to handle_syscall_event. It
@@ -4493,6 +4520,9 @@ pub struct TracerBuilder<T: Tool + 'static> {
     /// Who hears each lifecycle record open and close.
     lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
 
+    /// Whether unsubscribed lifecycle calls stop too.
+    trace_lifecycle_calls: bool,
+
     #[cfg(all(test, target_arch = "x86_64"))]
     clock_test_launcher_branches: u64,
 
@@ -4517,6 +4547,7 @@ impl<T: Tool + 'static> TracerBuilder<T> {
             injected_syscall_trap: None,
             backend_stats_request: BackendStatsRequest::DISABLED,
             lifecycle_observer: None,
+            trace_lifecycle_calls: false,
             #[cfg(all(test, target_arch = "x86_64"))]
             clock_test_launcher_branches: 0,
             #[cfg(test)]
@@ -4570,6 +4601,23 @@ impl<T: Tool + 'static> TracerBuilder<T> {
         observer: reverie::provider::lifecycle::LifecycleObserver,
     ) -> Self {
         self.lifecycle_observer = Some(observer);
+        self
+    }
+
+    /// Stops for fork, vfork, clone, clone3, execve, execveat, exit and
+    /// exit_group even when the Tool didn't subscribe to them, so each
+    /// gets a lifecycle record. Off by default, and fixed at run start.
+    ///
+    /// A call the tracer already stops for is recorded either way. With
+    /// this on, an unsubscribed lifecycle call a guest's own filter asked
+    /// to have traced no longer reaches the Tool's syscall callback; the
+    /// tracer runs it and records it instead. If the guest has blocked
+    /// the timer's signal, a near precise-timer event at one of these
+    /// stops is cancelled, as at an `rt_sigreturn` today. On x86-64 the
+    /// run refuses to start where the kernel accepts x32 calls, which
+    /// the filter can't name.
+    pub fn trace_lifecycle_calls(mut self, trace: bool) -> Self {
+        self.trace_lifecycle_calls = trace;
         self
     }
 
@@ -4738,12 +4786,23 @@ impl<T: Tool + 'static> TracerBuilder<T> {
 
         // As `GlobalState::reports_sigreturns`: the Tool's term on x86-64 and
         // aarch64, and on x86-64 also while a gdbserver is attached.
+        if self.trace_lifecycle_calls
+            && cfg!(target_arch = "x86_64")
+            && !crate::task::x32_syscalls_refused()
+        {
+            return Err(anyhow::anyhow!(
+                "trace_lifecycle_calls is refused where the kernel accepts x32 calls, \
+                 which the seccomp filter can't name"
+            )
+            .into());
+        }
         command.seccomp(seccomp_filter(
             &events,
             ((cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
                 && T::observes_sigreturns(&config))
                 || (cfg!(target_arch = "x86_64") && self.gdbserver.is_some()),
             cfg!(target_arch = "x86_64") && self.gdbserver.is_some(),
+            self.trace_lifecycle_calls,
         )?);
 
         // Command::spawn holds the launch lock from the child's first pipe
@@ -4784,6 +4843,7 @@ impl<T: Tool + 'static> TracerBuilder<T> {
             TracedTaskOptions {
                 reserved_input,
                 lifecycle_observer: self.lifecycle_observer.clone(),
+                trace_lifecycle_calls: self.trace_lifecycle_calls,
                 command_bootstrap: true,
                 events: &events,
                 injected_syscall_trap: self.injected_syscall_trap,
@@ -5029,6 +5089,7 @@ where
         (cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
             && L::observes_sigreturns(&config),
         false,
+        false,
     )?;
 
     // Read before the fork, for the child to compare with its parent.
@@ -5129,6 +5190,8 @@ where
                         .with(|slot| slot.borrow().clone()),
                     #[cfg(not(test))]
                     lifecycle_observer: None,
+
+                    trace_lifecycle_calls: false,
                     command_bootstrap: false,
                     events: &events,
                     injected_syscall_trap: None,

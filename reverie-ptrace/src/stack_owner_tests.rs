@@ -190,6 +190,8 @@ fn guest_stack_owner_cell(force_legacy: bool) {
         TracedTaskOptions {
             reserved_input: None,
             lifecycle_observer: None,
+
+            trace_lifecycle_calls: false,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,

@@ -224,6 +224,8 @@ fn run_cell() {
         TracedTaskOptions {
             reserved_input: None,
             lifecycle_observer: None,
+
+            trace_lifecycle_calls: false,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,
@@ -398,6 +400,8 @@ fn spawn_stopped(fixture: ScratchFixture) -> (Child, Stopped, TracedTask<()>) {
         TracedTaskOptions {
             reserved_input: None,
             lifecycle_observer: None,
+
+            trace_lifecycle_calls: false,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,

@@ -935,3 +935,83 @@ int main(void) {
         "{events:?}"
     );
 }
+
+/// With the switch on, a Tool that subscribes to nothing still gets
+/// records, and it still sees no syscall callback for them. The guest's
+/// witness lines are the independent check.
+#[test]
+fn the_switch_records_calls_nobody_subscribed_to() {
+    use reverie::provider::lifecycle::*;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("lifecycle_contract_tests::the_switch_records_calls_nobody_subscribed_to")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let scratch = Scratch::new("ptrace-switch");
+    let guest = compile_guest(&scratch.0);
+    let guest = guest.to_str().unwrap().to_owned();
+    let nothing = Mode::ALL.iter().position(|m| *m == Mode::Nothing).unwrap() as u8;
+    for scenario in Scenario::ALL {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut cmd = reverie::process::Command::new(&guest);
+        cmd.args([guest.as_str(), scenario.name()])
+            .stdout(reverie::process::Stdio::piped())
+            .stderr(reverie::process::Stdio::piped());
+        let (output, _) = crate::testing::run_tokio_test(async move {
+            crate::TracerBuilder::<LifecycleTool>::new(cmd)
+                .config(nothing)
+                .trace_lifecycle_calls(true)
+                .lifecycle_observer(std::sync::Arc::new(move |e| sink.lock().unwrap().push(e)))
+                .spawn()
+                .await?
+                .wait_with_output()
+                .await
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", scenario.name()));
+        let witness = parse_witness(&output.stdout);
+        assert!(!witness.is_empty(), "{}: no witness", scenario.name());
+        let events = events.lock().unwrap();
+        println!(
+            "switch {} witness={} events={events:?}",
+            scenario.name(),
+            witness.len()
+        );
+        let opened = events
+            .iter()
+            .filter(|e| matches!(e, LifecycleEvent::CallOpened { .. }))
+            .count();
+        let closed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                LifecycleEvent::Closed(ClosedRecord::Call {
+                    kind,
+                    issued,
+                    close,
+                    ..
+                }) => Some((*kind, *issued, *close)),
+                _ => None,
+            })
+            .collect();
+        assert!(opened > 0, "{}: no records", scenario.name());
+        assert_eq!(opened, closed.len(), "{}: {events:?}", scenario.name());
+        assert!(
+            !closed
+                .iter()
+                .any(|(_, _, c)| *c == CallClose::BackendFailure),
+            "{}: {closed:?}",
+            scenario.name()
+        );
+    }
+}
