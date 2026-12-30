@@ -1496,6 +1496,7 @@ pub struct LoadedStaticElf {
     pub file_retirement: FileRetirement,
     pub(crate) pipe_owners:
         std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
+    pub(crate) host_ptys: std::collections::BTreeMap<i32, std::sync::Arc<crate::r#unsafe::HostPty>>,
     /// The pidfds for guest processes (`crate::executor::GuestPidfd`), by
     /// guest descriptor. Every alias of one, from dup or fork, shares its
     /// record, which the descriptor tables that hold the pidfd hold: a task
@@ -1582,6 +1583,10 @@ pub struct LoadedStaticElf {
     /// the same syscall boundary as `signal_refusal`, as the typed refusal
     /// `UnsupportedOperation::CapabilitySets`. Never carried across fork or exec.
     pub(crate) capability_refusal: Option<&'static str>,
+    /// Whether the open just executed refused a terminal that could become
+    /// controlling (`terminal_open_refusal`). Taken at the same syscall
+    /// boundary as `signal_refusal`. Never carried across fork or exec.
+    pub(crate) terminal_refusal: bool,
     /// The descriptor this task's current `pidfd_getfd` captured, waiting
     /// for the dispatch to install it under the caller's table lock at
     /// the same syscall boundary (`CapturedGetfdInstall`). Never carried
@@ -1634,6 +1639,7 @@ impl LoadedStaticElf {
     pub fn insert_file(&mut self, fd: i32, file: std::fs::File) -> Vec<std::fs::File> {
         self.retire_native_poll(fd);
         self.pipe_owners.remove(&fd);
+        self.host_ptys.remove(&fd);
         self.guest_pidfds.remove(&fd);
         let mut retired: Vec<_> = self.files.insert(fd, file).into_iter().collect();
         if fd == libc::STDIN_FILENO {
@@ -1691,6 +1697,7 @@ impl LoadedStaticElf {
     pub(crate) fn remove_file(&mut self, fd: i32) -> Option<std::fs::File> {
         self.retire_native_poll(fd);
         self.pipe_owners.remove(&fd);
+        self.host_ptys.remove(&fd);
         self.guest_pidfds.remove(&fd);
         let file = self.files.remove(&fd);
         self.fd_entry_ids.remove(&fd);
@@ -1726,6 +1733,7 @@ impl LoadedStaticElf {
             poll_table_id,
             native_poll_fds,
             pipe_owners,
+            host_ptys,
             guest_pidfds,
             stdout_alias_fds,
             stderr_alias_fds,
@@ -1806,9 +1814,11 @@ impl LoadedStaticElf {
             file_retirement: FileRetirement::default(),
             signal_refusal: None,
             pidfd_refusal: None,
+            terminal_refusal: false,
             capability_refusal: None,
             captured_getfd_install: None,
             pipe_owners,
+            host_ptys,
             guest_pidfds: pidfd_names,
             pidfd_holds: guest_pidfds.into_values().collect(),
             fd_entry_ids,
@@ -1915,6 +1925,11 @@ impl LoadedStaticElf {
             .collect();
         let pipe_owners = previous
             .pipe_owners
+            .into_iter()
+            .filter(|(fd, _)| files.contains_key(fd))
+            .collect();
+        let host_ptys = previous
+            .host_ptys
             .into_iter()
             .filter(|(fd, _)| files.contains_key(fd))
             .collect();
@@ -2063,6 +2078,7 @@ impl LoadedStaticElf {
         self.file_retirement = previous.file_retirement;
         self.pipe_owner_process = previous.pipe_owner_process;
         self.pipe_owners = pipe_owners;
+        self.host_ptys = host_ptys;
         self.guest_pidfds = guest_pidfds;
         self.fd_entry_ids = fd_entry_ids;
         self.epoll_domain = previous.epoll_domain;
@@ -2923,9 +2939,11 @@ fn load_executable(
         file_retirement: FileRetirement::default(),
         signal_refusal: None,
         pidfd_refusal: None,
+        terminal_refusal: false,
         capability_refusal: None,
         captured_getfd_install: None,
         pipe_owners: Default::default(),
+        host_ptys: Default::default(),
         guest_pidfds: Default::default(),
         pidfd_holds: Vec::new(),
         fd_entry_ids: std::collections::BTreeMap::new(),

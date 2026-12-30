@@ -584,6 +584,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
                     signalfd_carrier,
                     native_poll: native_poll_description(state, targetfd),
                     pipe_owner: state.pipe_owners.get(&targetfd).cloned(),
+                    host_pty: state.host_ptys.get(&targetfd).cloned(),
                     guest_pidfd: guest_pidfd(state, targetfd),
                 },
                 exported_eventfd: None,
@@ -760,6 +761,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             signalfd_carrier: None,
             native_poll,
             pipe_owner: slot.and_then(|slot| slot.pipe_owner.clone()),
+            host_pty: slot.and_then(|slot| slot.host_pty.clone()),
             guest_pidfd: slot.and_then(|slot| slot.guest_pidfd.clone()),
         };
         (duplicate, source, exported_eventfd)

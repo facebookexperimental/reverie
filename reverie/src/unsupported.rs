@@ -163,6 +163,21 @@ pub enum UnsupportedOperation {
     /// is given. A backend that refuses one changed nothing; the refusal's
     /// diagnostic names the case.
     CapabilitySets,
+    /// A terminal operation a backend won't perform because its own
+    /// process isn't the guest session, because the guest didn't create the
+    /// terminal, or because the call would wait on the host in the caller's
+    /// turn: making, dropping or signalling through a controlling terminal
+    /// (`TIOCSCTTY`, `TIOCNOTTY`, `TIOCSPGRP`, opening a slave without
+    /// `O_NOCTTY`), opening or driving a terminal the guest didn't create,
+    /// the drain-waiting termios forms, and terminal ioctls the backend
+    /// doesn't implement. Several of these wouldn't have succeeded for this
+    /// caller anyway, and the refusal doesn't check every argument Linux
+    /// would, so it can answer where Linux would have said EINVAL or EIO. A
+    /// refused ioctl never reached the terminal, and a refused open gave the
+    /// guest no descriptor. That open normally never reaches the driver
+    /// either, but a path swapped after the backend's check can be opened,
+    /// never as a controlling terminal, and closed at once.
+    Terminal,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,
@@ -187,6 +202,8 @@ pub struct UnsupportedRefusal {
     /// or, for a default trait method, the operation, for the tool's
     /// diagnostics.
     pub diagnostic: &'static str,
+    /// The ioctl request, where one request caused the refusal.
+    pub request: Option<u64>,
 }
 
 impl UnsupportedRefusal {
@@ -200,6 +217,13 @@ impl UnsupportedRefusal {
             operation,
             errno,
             diagnostic,
+            request: None,
         }
+    }
+
+    /// Record the ioctl request that caused this refusal.
+    pub const fn with_request(mut self, request: u64) -> Self {
+        self.request = Some(request);
+        self
     }
 }

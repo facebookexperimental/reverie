@@ -913,3 +913,50 @@ pub(super) fn madvise_refusal(
         },
     )
 }
+
+/// Diagnostic carried by this backend's typed terminal refusals, at an open
+/// (`file.rs`) or an ioctl (`ioctl.rs`).
+pub(crate) const TERMINAL_REFUSAL: &str = "KVM drives only pseudoterminals the \
+     guest opened itself, gives it no controlling terminal and does not wait on \
+     one in the caller's turn: opening any other terminal, opening a slave \
+     without O_NOCTTY, driving an inherited terminal, TIOCSCTTY, TIOCNOTTY, \
+     TIOCSPGRP, the drain-waiting TCSETSW/TCSETSF/TCSBRK forms and \
+     unimplemented terminal ioctls are refused";
+
+/// The typed refusal, if any, that an `ioctl` result carries. The executor
+/// answers ENOSYS only for those forms, and only once the descriptor is
+/// known to be a terminal (or a pty master, for the peer), so an ENOSYS here
+/// can't be the kernel's answer for a file or a pipe. The command is read as
+/// Linux reads it, its low 32 bits.
+pub(super) fn terminal_refusal(
+    request: &SyscallRequest,
+    result: i64,
+) -> Option<reverie::UnsupportedRefusal> {
+    if request.number() != libc::SYS_ioctl as u64 || result != negative_errno(libc::ENOSYS) {
+        return None;
+    }
+    let command = u64::from(request.args()[1] as u32);
+    Some(
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Terminal,
+            reverie::Errno::ENOSYS,
+            TERMINAL_REFUSAL,
+        )
+        .with_request(command),
+    )
+}
+
+/// The typed refusal for an open the terminal guard refused with ENOSYS
+/// (`file.rs`), taken from the state's record at the same boundary.
+pub(super) fn terminal_open_refusal(
+    refused: bool,
+    result: i64,
+) -> Option<reverie::UnsupportedRefusal> {
+    (refused && result == negative_errno(libc::ENOSYS)).then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Terminal,
+            reverie::Errno::ENOSYS,
+            TERMINAL_REFUSAL,
+        )
+    })
+}

@@ -20,6 +20,7 @@ pub(super) struct FdSlot {
     pub(super) entry_id: Option<Arc<crate::elf::FdEntry>>,
     pub(super) native_poll: Option<Arc<NativePollBinding>>,
     pub(super) pipe_owner: Option<Arc<pipe_owner::PipeOwner>>,
+    pub(super) host_pty: Option<Arc<crate::r#unsafe::HostPty>>,
     pub(super) guest_pidfd: Option<Arc<GuestPidfd>>,
     pub(super) proc_inode: Option<u64>,
     pub(super) fdinfo: Option<Arc<FdinfoDescription>>,
@@ -148,6 +149,9 @@ impl FileTableState {
                     pipe_owner: state
                         .and_then(|state| state.pipe_owners.get(&fd).cloned())
                         .or_else(|| self.slots.get(&fd).and_then(|slot| slot.pipe_owner.clone())),
+                    host_pty: state
+                        .and_then(|s| s.host_ptys.get(&fd).cloned())
+                        .or_else(|| self.slots.get(&fd).and_then(|s| s.host_pty.clone())),
                     guest_pidfd: state
                         .and_then(|state| {
                             state
@@ -470,6 +474,7 @@ impl FileTableState {
                         .zip(&state.pipe_owners)
                         .all(|((fa, va), (fb, vb))| fa == *fb && Arc::ptr_eq(va, vb))
             }
+            && self.slots.iter().filter_map(|(&fd,s)| s.host_pty.as_ref().map(|o|(fd,o))).count() == state.host_ptys.len() && state.host_ptys.iter().all(|(fd,p)| self.slots.get(fd).and_then(|s| s.host_pty.as_ref()).is_some_and(|q| Arc::ptr_eq(p,q)))
             && {
                 let slot_pidfds: Vec<_> = self
                     .slots
@@ -617,6 +622,11 @@ impl FileTableState {
             .iter()
             .filter_map(|(&fd, slot)| slot.native_poll.clone().map(|b| (fd, b)))
             .collect();
+        state.host_ptys = self
+            .slots
+            .iter()
+            .filter_map(|(&fd, s)| s.host_pty.clone().map(|o| (fd, o)))
+            .collect();
         state.pipe_owners = self
             .slots
             .iter()
@@ -720,6 +730,11 @@ impl FileTableState {
                 poll_table_id: &self.poll_table_id,
                 native_poll_fds: &native_poll_fds,
                 pipe_owners: &pipe_owners,
+                host_ptys: &self
+                    .slots
+                    .iter()
+                    .filter_map(|(&fd, s)| s.host_pty.clone().map(|o| (fd, o)))
+                    .collect(),
                 guest_pidfds: &guest_pidfds,
                 stdout_alias_fds: &self.stdout_alias_fds,
                 stderr_alias_fds: &self.stderr_alias_fds,
@@ -741,6 +756,7 @@ struct ForkFacts<'a> {
     poll_table_id: &'a Arc<NativePollTable>,
     native_poll_fds: &'a std::collections::BTreeMap<i32, Arc<NativePollBinding>>,
     pipe_owners: &'a std::collections::BTreeMap<i32, Arc<pipe_owner::PipeOwner>>,
+    host_ptys: &'a std::collections::BTreeMap<i32, Arc<crate::r#unsafe::HostPty>>,
     guest_pidfds: &'a std::collections::BTreeMap<i32, Arc<GuestPidfd>>,
     stdout_alias_fds: &'a std::collections::BTreeSet<i32>,
     stderr_alias_fds: &'a std::collections::BTreeSet<i32>,
@@ -767,6 +783,7 @@ pub(crate) struct ForkDescriptors {
     pub(crate) poll_table_id: Arc<NativePollTable>,
     pub(crate) native_poll_fds: std::collections::BTreeMap<i32, Arc<NativePollBinding>>,
     pub(crate) pipe_owners: std::collections::BTreeMap<i32, Arc<pipe_owner::PipeOwner>>,
+    pub(crate) host_ptys: std::collections::BTreeMap<i32, Arc<crate::r#unsafe::HostPty>>,
     pub(crate) guest_pidfds: std::collections::BTreeMap<i32, Arc<GuestPidfd>>,
     pub(crate) stdout_alias_fds: std::collections::BTreeSet<i32>,
     pub(crate) stderr_alias_fds: std::collections::BTreeSet<i32>,
@@ -802,6 +819,7 @@ impl ForkDescriptors {
                 .map(|(&fd, binding)| (fd, binding.fork_binding()))
                 .collect(),
             pipe_owners: facts.pipe_owners.clone(),
+            host_ptys: facts.host_ptys.clone(),
             guest_pidfds: facts.guest_pidfds.clone(),
             stdout_alias_fds: facts.stdout_alias_fds.clone(),
             stderr_alias_fds: facts.stderr_alias_fds.clone(),
@@ -833,6 +851,7 @@ impl ForkDescriptors {
                 poll_table_id: &state.poll_table_id,
                 native_poll_fds: &state.native_poll_fds,
                 pipe_owners: &state.pipe_owners,
+                host_ptys: &state.host_ptys,
                 guest_pidfds: &guest_pidfds,
                 stdout_alias_fds: &state.stdout_alias_fds,
                 stderr_alias_fds: &state.stderr_alias_fds,
@@ -2241,6 +2260,7 @@ pub(super) struct DuplicateFdSource {
     pub(super) signalfd_carrier: Option<crate::signal::SignalFdCarrier>,
     pub(super) native_poll: Option<NativePollDescription>,
     pub(super) pipe_owner: Option<Arc<pipe_owner::PipeOwner>>,
+    pub(super) host_pty: Option<Arc<crate::r#unsafe::HostPty>>,
     pub(super) guest_pidfd: Option<Arc<GuestPidfd>>,
 }
 
@@ -2407,6 +2427,9 @@ pub(super) fn duplicate_fd_at_or_above(
     if let Some(owner) = source.pipe_owner {
         state.pipe_owners.insert(fd, owner);
     }
+    if let Some(pty) = source.host_pty {
+        state.host_ptys.insert(fd, pty);
+    }
     if let Some(pidfd) = source.guest_pidfd {
         state.guest_pidfds.insert(fd, Arc::downgrade(&pidfd));
     }
@@ -2477,6 +2500,7 @@ pub(super) fn duplicate_fd(
     let source_signalfd_mask = signalfd_mask(state, old_fd);
     let source_signalfd_carrier = signalfd_carrier(state, old_fd);
     let source_pipe_owner = state.pipe_owners.get(&old_fd).cloned();
+    let source_host_pty = state.host_ptys.get(&old_fd).cloned();
     let source_pidfd = guest_pidfd(state, old_fd);
     let Some(old_host_fd) = host_fd(state, old_fd) else {
         return negative_errno(libc::EBADF);
@@ -2518,6 +2542,9 @@ pub(super) fn duplicate_fd(
         let retired = state.insert_file(new_fd, file);
         if let Some(owner) = source_pipe_owner {
             state.pipe_owners.insert(new_fd, owner);
+        }
+        if let Some(pty) = source_host_pty.clone() {
+            state.host_ptys.insert(new_fd, pty);
         }
         if let Some(pidfd) = source_pidfd {
             state.guest_pidfds.insert(new_fd, Arc::downgrade(&pidfd));
@@ -2567,6 +2594,9 @@ pub(super) fn duplicate_fd(
         if new_fd >= 0 {
             if let Some(owner) = source_pipe_owner {
                 state.pipe_owners.insert(new_fd as i32, owner);
+            }
+            if let Some(pty) = source_host_pty {
+                state.host_ptys.insert(new_fd as i32, pty);
             }
             if let Some(pidfd) = source_pidfd {
                 state

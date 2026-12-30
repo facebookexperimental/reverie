@@ -489,10 +489,13 @@ fn open_file(
     // beats everything else"), so such an open creates nothing. Do this only
     // after guest path/dirfd resolution so EFAULT/ENOENT/EBADF precedence
     // remains observable.
+    // The supervisor's descriptor is always close-on-exec. The guest's own
+    // choice stays in guest_cloexec and the guest table, so no host pty (or
+    // other file) can leak into a process the supervisor execs.
     let host_flags = if path_only {
-        flags & LEGACY_O_PATH_FLAGS
+        (flags & LEGACY_O_PATH_FLAGS) | libc::O_CLOEXEC as u64
     } else {
-        flags
+        flags | (libc::O_CLOEXEC | libc::O_NOCTTY) as u64
     };
     let tmpfile = host_flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64;
     let named_create = host_flags & libc::O_CREAT as u64 != 0 && !tmpfile;
@@ -529,6 +532,20 @@ fn open_file(
     // itself does (O_EXCL implies O_NOFOLLOW), so a link to the directory
     // answers as a link: EEXIST or ELOOP. The open can then create only the
     // final name, in the spelled parent the check above covers.
+    // O_PATH refuses foreign terminals and own slaves without O_NOCTTY
+    // before the driver. Everything else takes the ordinary open, whose
+    // object finish_open_file classifies.
+    if !path_only
+        && host_flags & libc::O_DIRECTORY as u64 == 0
+        && !(named_create && host_flags & libc::O_EXCL as u64 != 0)
+        && open_host_path(host_dirfd, &path, host_flags & libc::O_NOFOLLOW as u64 != 0)
+            .ok()
+            .and_then(|o| host_stat(o.as_raw_fd()))
+            .is_some_and(|s| terminal_refused_before_open(state, &s, flags))
+    {
+        state.terminal_refusal = true;
+        return negative_errno(libc::ENOSYS);
+    }
     let target_existed = if named_create {
         let nofollow = host_flags & (libc::O_EXCL | libc::O_NOFOLLOW) as u64 != 0;
         match open_host_path(host_dirfd, &path, nofollow)
@@ -606,22 +623,73 @@ fn open_file(
         mode,
         guest_cloexec,
         admits_tool_directory,
+        flags,
     )
 }
 
+fn adopt_terminal(
+    state: &LoadedStaticElf,
+    file: &std::fs::File,
+    flags: u64,
+) -> Result<(Option<crate::r#unsafe::HostPty>, bool), i64> {
+    let Some(stat) = host_stat(file.as_raw_fd()).filter(|s| terminal_device(s.st_mode, s.st_rdev))
+    else {
+        return Ok((None, false));
+    };
+    if (libc::major(stat.st_rdev), libc::minor(stat.st_rdev)) == (5, 2) {
+        return crate::r#unsafe::HostPty::adopt_ptmx(file)
+            .map(|p| (Some(p), true))
+            .map_err(io_error);
+    }
+    Ok((
+        (flags & libc::O_NOCTTY as u64 != 0)
+            .then(|| state.host_ptys.values().find_map(|m| m.adopt_slave(file)))
+            .flatten(),
+        true,
+    ))
+}
+fn terminal_refused_before_open(state: &LoadedStaticElf, stat: &libc::stat, flags: u64) -> bool {
+    if !terminal_device(stat.st_mode, stat.st_rdev)
+        || (libc::major(stat.st_rdev), libc::minor(stat.st_rdev)) == (5, 2)
+    {
+        return false;
+    }
+    let own = state
+        .host_ptys
+        .values()
+        .any(|m| m.slave_identity() == (stat.st_dev, stat.st_ino, stat.st_rdev));
+    !own || flags & libc::O_NOCTTY as u64 == 0
+}
 /// Check the object an open reached, apply the guest's mode to a file this
 /// call created, and install the descriptor. The object is refused where a
 /// guest path may not reach it ([`ensure_path_object_allowed`]); an admitted
 /// open of the Tool's reserved directory by its exact path must reach that
 /// very directory ([`ensure_is_tool_directory`]).
-fn finish_open_file(
+pub(super) fn finish_open_file(
     state: &mut LoadedStaticElf,
     file: std::fs::File,
     created: bool,
     mode: u64,
     guest_cloexec: bool,
     admits_tool_directory: bool,
+    flags: u64,
 ) -> i64 {
+    // A path swapped after O_PATH can still reach a terminal here. The
+    // ordinary open carried host O_NOCTTY; close it by dropping the File
+    // and refuse by name before any guest descriptor exists.
+    let pty = if flags & libc::O_PATH as u64 == 0 {
+        match adopt_terminal(state, &file, flags) {
+            Ok((Some(p), _)) => Some(p),
+            Ok((None, true)) => {
+                state.terminal_refusal = true;
+                return negative_errno(libc::ENOSYS);
+            }
+            Ok((None, false)) => None,
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
     let checked = if admits_tool_directory {
         ensure_is_tool_directory(state, &file)
     } else {
@@ -637,7 +705,13 @@ fn finish_open_file(
             return io_error(std::io::Error::last_os_error());
         }
     }
-    insert_file_with_flags(state, file, guest_cloexec, None)
+    let fd = insert_file_with_flags(state, file, guest_cloexec, None);
+    if fd >= 0
+        && let Some(p) = pty
+    {
+        state.host_ptys.insert(fd as i32, std::sync::Arc::new(p));
+    }
+    fd
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
@@ -678,7 +752,7 @@ pub(super) fn guest_fd_metadata(
 pub(super) fn open_host_fd_path(source_host_fd: RawFd, flags: u64) -> Result<std::fs::File, i64> {
     let proc_path =
         CString::new(format!("/proc/self/fd/{source_host_fd}")).expect("host fd path has no NUL");
-    let host_flags = (flags | libc::O_CLOEXEC as u64) as libc::c_int;
+    let host_flags = (flags | (libc::O_CLOEXEC | libc::O_NOCTTY) as u64) as libc::c_int;
     // SAFETY: proc_path is NUL-terminated and live for the call. The source fd
     // remains owned by state, and Linux validates the requested open flags.
     let reopened = unsafe {
@@ -764,6 +838,14 @@ pub(super) fn open_guest_fd_path(
         // descriptor; ordinary access modes retain Linux's EACCES result.
         return negative_errno(libc::ENOSYS);
     }
+    if !path_only
+        && flags & (libc::O_DIRECTORY | libc::O_NOFOLLOW) as u64 == 0
+        && !create_exclusive
+        && host_stat(source_host_fd).is_some_and(|s| terminal_refused_before_open(state, &s, flags))
+    {
+        state.terminal_refusal = true;
+        return negative_errno(libc::ENOSYS);
+    }
     let source_alias = output_alias(state, guest_fd);
     if regular_proc && !path_only {
         if flags & libc::O_TRUNC as u64 != 0
@@ -794,7 +876,27 @@ pub(super) fn open_guest_fd_path(
         Ok(file) => file,
         Err(error) => return error,
     };
+    let pty = if flags & libc::O_PATH as u64 == 0 {
+        match adopt_terminal(state, &file, flags) {
+            Ok((Some(p), _)) => Some(p),
+            Ok((None, true)) => {
+                state.terminal_refusal = true;
+                return negative_errno(libc::ENOSYS);
+            }
+            Ok((None, false)) => None,
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
     let new_fd = insert_file_with_flags(state, file, close_on_exec, source_alias);
+    if new_fd >= 0
+        && let Some(p) = pty
+    {
+        state
+            .host_ptys
+            .insert(new_fd as i32, std::sync::Arc::new(p));
+    }
     if new_fd >= 0 {
         state
             .fd_object_inodes
@@ -2068,6 +2170,7 @@ pub(super) fn fcntl(
                 signalfd_carrier: source_signalfd_carrier.clone(),
                 native_poll: source_native_poll,
                 pipe_owner: source_pipe_owner,
+                host_pty: state.host_ptys.get(&guest_fd).cloned(),
                 guest_pidfd: source_pidfd,
             },
         ),
@@ -2086,6 +2189,7 @@ pub(super) fn fcntl(
                 signalfd_carrier: source_signalfd_carrier,
                 native_poll: source_native_poll,
                 pipe_owner: source_pipe_owner,
+                host_pty: state.host_ptys.get(&guest_fd).cloned(),
                 guest_pidfd: source_pidfd,
             },
         ),

@@ -783,10 +783,12 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         )),
         file_retirement: crate::elf::FileRetirement::default(),
         signal_refusal: None,
+        terminal_refusal: false,
         pidfd_refusal: None,
         capability_refusal: None,
         captured_getfd_install: None,
         pipe_owners: Default::default(),
+        host_ptys: Default::default(),
         guest_pidfds: Default::default(),
         pidfd_holds: Vec::new(),
         fd_entry_ids: std::collections::BTreeMap::new(),
@@ -843,6 +845,7 @@ mod tests {
     include!("executor/personality_tests.rs");
     include!("executor/pipe_owner_tests.rs");
     include!("executor/ioctl_nonblocking_tests.rs");
+    include!("executor/ioctl_pty_tests.rs");
     include!("executor/syncfs_tests.rs");
     include!("executor/inotify_tests.rs");
     include!("executor/shared_file_tests.rs");

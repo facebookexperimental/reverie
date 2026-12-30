@@ -2009,6 +2009,7 @@ impl ElfExecutor {
         self.state.native_poll_fds.clear();
         self.state.retired_epolls.clear();
         self.state.pipe_owners.clear();
+        self.state.host_ptys.clear();
         self.state.guest_pidfds.clear();
         self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();
@@ -2102,6 +2103,7 @@ impl ElfExecutor {
         self.state.native_poll_fds.clear();
         self.state.retired_epolls.clear();
         self.state.pipe_owners.clear();
+        self.state.host_ptys.clear();
         self.state.guest_pidfds.clear();
         self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();

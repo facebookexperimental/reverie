@@ -41,6 +41,21 @@ pub(super) fn ioctl(
             Ok(false) => {}
             Err(error) => return error,
         }
+        // A terminal's queued count is its line discipline's, so only the
+        // host terminal can answer it. Capture aliases keep the pipe path,
+        // which refuses them as the pipes they model.
+        if !(capture_output && output_alias(state, guest_fd).is_some())
+            && state.host_ptys.contains_key(&guest_fd)
+        {
+            return forward_terminal_ioctl(
+                memory,
+                state,
+                guest_fd,
+                libc::FIONREAD,
+                args[2],
+                std::mem::size_of::<libc::c_int>(),
+            );
+        }
         return pipe_fionread(
             &ProviderMemory(memory),
             state,
@@ -62,7 +77,27 @@ pub(super) fn ioctl(
         && output_alias(state, guest_fd).is_some()
         && matches!(
             command,
-            libc::TCGETS | TCGETS2 | libc::TIOCGWINSZ | libc::TIOCGPGRP
+            libc::TCGETS
+                | TCGETS2
+                | libc::TIOCGWINSZ
+                | libc::TIOCGPGRP
+                | libc::TIOCGPTN
+                | TIOCSPTLCK
+                | libc::TIOCGPTPEER
+                | libc::TCSETS
+                | TCSETS2
+                | libc::TIOCPKT
+                | TIOCGPKT
+                | libc::TIOCSWINSZ
+                | libc::TIOCSCTTY
+                | libc::TIOCNOTTY
+                | libc::TIOCSPGRP
+                | libc::TCSETSW
+                | libc::TCSETSF
+                | TCSETSW2
+                | TCSETSF2
+                | libc::TCSBRK
+                | libc::TCSBRKP
         )
     {
         return negative_errno(libc::ENOTTY);
@@ -92,31 +127,140 @@ pub(super) fn ioctl(
         // terminal, ENOTTY on a pipe/file. Nothing canonicalizes a real
         // terminal's settings before the guest sees them, so that
         // determinism gap stays open above this forwarding.
-        libc::TCGETS => {
-            forward_terminal_ioctl(memory, host_fd, libc::TCGETS, args[2], KERNEL_TERMIOS_SIZE)
-        }
+        libc::TCGETS => forward_terminal_ioctl(
+            memory,
+            state,
+            guest_fd,
+            libc::TCGETS,
+            args[2],
+            KERNEL_TERMIOS_SIZE,
+        ),
         // TCGETS2 is the probe glibc actually makes, and it fell through to
         // the ENOTTY fallback. The errno belongs to the device rather than
         // the request: the random device answers EINVAL to a request it
         // doesn't know, where a file, a pipe or /dev/null answers ENOTTY, so
         // only forwarding gets both right. A real terminal writes the whole
         // termios2, speeds included.
-        TCGETS2 => forward_terminal_ioctl(memory, host_fd, TCGETS2, args[2], KERNEL_TERMIOS2_SIZE),
+        TCGETS2 => forward_terminal_ioctl(
+            memory,
+            state,
+            guest_fd,
+            TCGETS2,
+            args[2],
+            KERNEL_TERMIOS2_SIZE,
+        ),
         libc::TIOCGWINSZ => forward_terminal_ioctl(
             memory,
-            host_fd,
+            state,
+            guest_fd,
             libc::TIOCGWINSZ,
             args[2],
             std::mem::size_of::<libc::winsize>(),
         ),
         libc::TIOCGPGRP => forward_terminal_ioctl(
             memory,
-            host_fd,
+            state,
+            guest_fd,
             libc::TIOCGPGRP,
             args[2],
             std::mem::size_of::<libc::pid_t>(),
         ),
-        _ => negative_errno(libc::ENOTTY),
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(linuxemu-pty): Review forwarding a real pty pair.
+        // A guest open of /dev/ptmx already holds a real host pty master, in
+        // whatever devpts the supervisor's namespace gives it, so the named
+        // calls below go to that terminal exactly as the queries above do.
+        // The kernel keeps every errno that belongs to the device: a slave
+        // asked for its peer answers EIO, and a file answers ENOTTY.
+        libc::TIOCGPTN | TIOCGPKT => forward_terminal_ioctl(
+            memory,
+            state,
+            guest_fd,
+            command,
+            args[2],
+            std::mem::size_of::<libc::c_int>(),
+        ),
+        TIOCSPTLCK | libc::TIOCPKT => forward_terminal_input(
+            memory,
+            state,
+            guest_fd,
+            command,
+            args[2],
+            std::mem::size_of::<libc::c_int>(),
+        ),
+        libc::TCSETS => forward_terminal_input(
+            memory,
+            state,
+            guest_fd,
+            command,
+            args[2],
+            KERNEL_TERMIOS_SIZE,
+        ),
+        TCSETS2 => forward_terminal_input(
+            memory,
+            state,
+            guest_fd,
+            command,
+            args[2],
+            KERNEL_TERMIOS2_SIZE,
+        ),
+        libc::TIOCSWINSZ => forward_terminal_input(
+            memory,
+            state,
+            guest_fd,
+            command,
+            args[2],
+            std::mem::size_of::<libc::winsize>(),
+        ),
+        libc::TIOCGPTPEER => open_pty_peer(state, guest_fd, args[2]),
+        // TCSETSW/TCSETSF wait for output to drain and TCSBRK waits out a
+        // break, so forwarding one could wait on the host in the caller's
+        // turn. They refuse by name on a terminal rather than claim it isn't
+        // one, until a design says where that wait belongs.
+        libc::TCSETSW | libc::TCSETSF | TCSETSW2 | TCSETSF2 | libc::TCSBRK | libc::TCSBRKP => {
+            match own_pty(state, guest_fd) {
+                Ok(()) => negative_errno(libc::ENOSYS),
+                Err(error) => error,
+            }
+        }
+        //
+        // The supervisor holding the pair isn't the guest session. Making a
+        // host terminal controlling for it, or naming the terminal's
+        // foreground group from guest numbers, would let host timing signal
+        // the supervisor and still not give the guest a controlling
+        // terminal. Those forms are refused by name (terminal_refusal); a
+        // descriptor that isn't a terminal keeps the kernel's own errno.
+        libc::TIOCSPGRP => match own_pty(state, guest_fd) {
+            // The kernel copies the group before it judges the call, so a
+            // bad buffer keeps its EFAULT ahead of the refusal.
+            Ok(()) => match read_guest_struct::<libc::c_int>(&ProviderMemory(memory), args[2]) {
+                Ok(_) => negative_errno(libc::ENOSYS),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        },
+        libc::TIOCSCTTY | libc::TIOCNOTTY => match own_pty(state, guest_fd) {
+            Ok(()) => negative_errno(libc::ENOSYS),
+            Err(error) => error,
+        },
+        // Linux itself gives ENOTTY for these on a pty. Everything else
+        // unimplemented on a terminal gets one named refusal carrying its
+        // request number, rather than a claim that it isn't a terminal.
+        libc::TIOCLINUX
+        | libc::TIOCGICOUNT
+        | libc::TIOCMGET
+        | libc::TIOCMSET
+        | libc::TIOCMBIC
+        | libc::TIOCMBIS
+        | libc::TIOCSSERIAL
+        | libc::TIOCGSERIAL => negative_errno(libc::ENOTTY),
+        _ if capture_output && output_alias(state, guest_fd).is_some() => {
+            negative_errno(libc::ENOTTY)
+        }
+        _ => match own_pty(state, guest_fd) {
+            Ok(()) => negative_errno(libc::ENOSYS),
+            Err(error) => error,
+        },
     }
 }
 
@@ -202,17 +346,171 @@ const KERNEL_TERMIOS2_SIZE: usize = 44;
 // ioctls to the real host descriptor.
 fn forward_terminal_ioctl(
     memory: &mut GuestMemory,
-    host_fd: RawFd,
+    state: &LoadedStaticElf,
+    guest_fd: i32,
     request: libc::c_ulong,
     out_addr: u64,
     out_len: usize,
 ) -> i64 {
     let mut buf = vec![0u8; out_len];
-    // SAFETY: `buf` is `out_len` bytes long, and each of these fixed-size
-    // terminal-query ioctls writes at most that many bytes into the buffer.
-    let ret = unsafe { libc::ioctl(host_fd, request, buf.as_mut_ptr()) };
+    let result = match state.host_ptys.get(&guest_fd) {
+        Some(pty) => pty.query(&state.files[&guest_fd], request, &mut buf),
+        None if matches!(
+            request,
+            libc::TCGETS | TCGETS2 | libc::TIOCGWINSZ | libc::TIOCGPGRP
+        ) =>
+        {
+            crate::r#unsafe::InheritedTty::query_fd(
+                host_fd(state, guest_fd).unwrap_or(-1),
+                request,
+                &mut buf,
+            )
+        }
+        None => return own_pty(state, guest_fd).unwrap_err(),
+    };
+    if let Err(error) = result {
+        return io_error(error);
+    }
+    write_bytes(&mut ProviderMemory(memory), out_addr, &buf)
+}
+
+/// `_IOW('T', 0x31, int)` and `_IOR('T', 0x38, int)`
+/// (include/uapi/asm-generic/ioctls.h), which libc doesn't name here.
+pub(super) const TIOCGPKT: libc::c_ulong = 0x8004_5438;
+pub(super) use crate::r#unsafe::TCSETS2;
+pub(super) use crate::r#unsafe::TIOCSPTLCK;
+pub(super) use crate::r#unsafe::host_stat;
+pub(super) const TCSETSW2: libc::c_ulong = 0x402c_542c;
+pub(super) const TCSETSF2: libc::c_ulong = 0x402c_542d;
+
+/// The host's terminal drivers, read once from `/proc/tty/drivers`: one line
+/// per range of device numbers, ending in the major, the minor range and the
+/// type. The supervisor's own procfs serves it, so it names the drivers that
+/// can actually answer for a descriptor here, hypervisor consoles and serial
+/// majors included.
+fn tty_drivers() -> Option<&'static str> {
+    static DRIVERS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DRIVERS
+        .get_or_init(|| std::fs::read_to_string("/proc/tty/drivers").ok())
+        .as_deref()
+}
+
+/// Whether `table` names this device, and with what type.
+fn tty_driver(table: &str, major: u32, minor: u32) -> Option<&str> {
+    table.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [.., line_major, minors, kind] = fields[..] else {
+            return None;
+        };
+        let (first, last) = minors.split_once('-').unwrap_or((minors, minors));
+        (line_major.parse::<u32>().ok()? == major
+            && (first.parse::<u32>().ok()?..=last.parse::<u32>().ok()?).contains(&minor))
+        .then_some(kind)
+    })
+}
+
+/// Whether a device number names a terminal, by the host's driver table. A
+/// probe alone can't say this, as a hung-up terminal fails TCGETS with EIO.
+/// Where the table can't be read, the devices this executor expects to meet
+/// stand in — consoles, the pty majors and the USB terminals — and an exotic
+/// terminal is then a residual rather than a claim.
+pub(super) fn terminal_device(mode: libc::mode_t, rdev: libc::dev_t) -> bool {
+    if mode & libc::S_IFMT != libc::S_IFCHR {
+        return false;
+    }
+    let (major, minor) = (libc::major(rdev), libc::minor(rdev));
+    if let Some(table) = tty_drivers() {
+        return tty_driver(table, major, minor).is_some();
+    }
+    major == 4
+        || (major == 5 && minor <= 2)
+        || (128..=143).contains(&major)
+        || matches!(major, 166 | 188)
+}
+
+/// Whether the guest descriptor is one of our own ptys. An inherited
+/// terminal gets the named refusal, and anything else gets ENOTTY.
+fn own_pty(state: &LoadedStaticElf, guest_fd: i32) -> Result<(), i64> {
+    if state.host_ptys.contains_key(&guest_fd) {
+        return Ok(());
+    }
+    // An inherited terminal isn't a pipe and isn't ours to drive.
+    let inherited = host_fd(state, guest_fd)
+        .and_then(host_stat)
+        .is_some_and(|s| terminal_device(s.st_mode, s.st_rdev));
+    Err(negative_errno(if inherited {
+        libc::ENOSYS
+    } else {
+        libc::ENOTTY
+    }))
+}
+
+/// Forward a fixed-size terminal ioctl whose argument the guest supplies.
+/// The terminal is asked first, so a descriptor that isn't one keeps the
+/// kernel's errno ahead of any fault in the guest's buffer. Within
+/// terminals only the master check is kept ahead of the copy, as the pty
+/// ioctl itself does it; other command-specific orders aren't claimed.
+fn forward_terminal_input(
+    memory: &GuestMemory,
+    state: &LoadedStaticElf,
+    guest_fd: i32,
+    request: libc::c_ulong,
+    in_addr: u64,
+    in_len: usize,
+) -> i64 {
+    if let Err(error) = own_pty(state, guest_fd) {
+        return error;
+    }
+    // The pty ioctl checks for a master before it copies the lock word, so a
+    // slave with a bad buffer hears EIO rather than EFAULT.
+    if request == TIOCSPTLCK && !state.host_ptys[&guest_fd].is_master() {
+        return negative_errno(libc::EIO);
+    }
+    let mut buf = vec![0u8; in_len];
+    if ProviderMemory(memory)
+        .read_exact(in_addr, &mut buf)
+        .is_err()
+    {
+        return negative_errno(libc::EFAULT);
+    }
+    let Some(ret) = state.host_ptys[&guest_fd].set(&state.files[&guest_fd], request, &mut buf)
+    else {
+        return negative_errno(libc::ENOTTY);
+    };
     if ret < 0 {
         return io_error(std::io::Error::last_os_error());
     }
-    write_bytes(&mut ProviderMemory(memory), out_addr, &buf)
+    0
+}
+
+/// `TIOCGPTPEER`: the kernel opens the slave end and the executor installs
+/// it as the guest's lowest free descriptor, with the close-on-exec the
+/// guest asked for also recorded in the guest table.
+///
+/// A peer opened without `O_NOCTTY` could make the host terminal controlling
+/// for the supervisor, which isn't the guest session, so that form is
+/// refused by name before the kernel is asked. Silently adding the flag
+/// would instead lie to a guest that can observe the difference. A slave
+/// answers EIO, as the kernel does.
+fn open_pty_peer(state: &mut LoadedStaticElf, guest_fd: i32, flags: u64) -> i64 {
+    if let Err(error) = own_pty(state, guest_fd) {
+        return error;
+    }
+    if flags as libc::c_int & libc::O_NOCTTY == 0 && state.host_ptys[&guest_fd].is_master() {
+        return negative_errno(libc::ENOSYS);
+    }
+    let (pty, file) = match state.host_ptys[&guest_fd].peer(&state.files[&guest_fd], flags) {
+        Ok(p) => p,
+        Err(e) => return io_error(e),
+    };
+    let fd = insert_file_with_flags(
+        state,
+        file,
+        flags as libc::c_int & libc::O_CLOEXEC != 0,
+        None,
+    );
+    if fd >= 0 {
+        state.host_ptys.insert(fd as i32, std::sync::Arc::new(pty));
+    }
+    fd
 }

@@ -1269,6 +1269,7 @@ impl ElfExecutor {
         self.state.signal_refusal = None;
         self.state.pidfd_refusal = None;
         self.state.capability_refusal = None;
+        self.state.terminal_refusal = false;
         // A `pidfd_getfd` capture belongs to the call that made it; the
         // dispatch installs it in that same call (`execute_checked`).
         debug_assert!(self.state.captured_getfd_install.is_none());
@@ -1590,6 +1591,7 @@ impl ElfExecutor {
                     .or_else(|| receive_descriptors_refusal(result))
                     .or_else(|| unwritable_record_buffer_refusal(result))
                     .or_else(|| userfaultfd_refusal(request, result))
+                    .or_else(|| terminal_refusal(request, result))
                 {
                     self.unsupported_refusal = Some(refusal);
                 }
@@ -1604,6 +1606,11 @@ impl ElfExecutor {
                 }
                 if let Some(refusal) =
                     capability_refusal_record(self.state.capability_refusal.take(), result)
+                {
+                    self.unsupported_refusal = Some(refusal);
+                }
+                if let Some(refusal) =
+                    terminal_open_refusal(std::mem::take(&mut self.state.terminal_refusal), result)
                 {
                     self.unsupported_refusal = Some(refusal);
                 }
