@@ -33,6 +33,8 @@ struct TestPage {
 
 struct TestInner {
     pages: [Option<TestPage>; TEST_PAGES],
+    cursors: Option<reverie::provider::Cursors>,
+    declared: [Option<reverie::provider::DeclaredMapping>; TEST_PAGES],
 }
 
 /// Test-only guest memory that shares through an `Arc`, so two executors can
@@ -111,6 +113,8 @@ impl TestMemory {
                 host: host as usize,
                 state: Mutex::new(TestInner {
                     pages: [None; TEST_PAGES],
+                    cursors: None,
+                    declared: [None; TEST_PAGES],
                 }),
             }),
             base,
@@ -1004,7 +1008,10 @@ fn edits_past_the_end_apply_and_report_a_hole() {
         // A range the guest sizes at 2^47 bytes: the walk stays inside the
         // space, and the mapped page still changes.
         memory.write_exact(rw + 0x10, b"discard!").unwrap();
-        assert!(memory.discard(rw, 1 << 47).unwrap().had_holes, "{who}: huge");
+        assert!(
+            memory.discard(rw, 1 << 47).unwrap().had_holes,
+            "{who}: huge"
+        );
         assert_eq!(raw(rw + 0x10, 8), [0; 8], "{who}");
     }
     let kvm = kvm_fixture();
@@ -1045,4 +1052,508 @@ fn a_read_loan_carries_the_guest_bytes() {
     reader.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"lent!");
     assert!(test.lend(TEST_BASE + 2 * PAGE_SIZE, 4).is_err());
+}
+
+impl reverie::provider::MappingRecords for TestMemory {
+    fn read_mapping_runs<T>(
+        &self,
+        read: impl FnOnce(&dyn reverie::provider::MappingRuns) -> T,
+    ) -> T {
+        struct Index(Vec<reverie::provider::UserMappingRun>);
+        impl reverie::provider::MappingRuns for Index {
+            fn meeting(&self, address: u64, length: u64) -> Vec<reverie::provider::UserMappingRun> {
+                self.0
+                    .iter()
+                    .filter(|r| r.start < address + length && address < r.end)
+                    .cloned()
+                    .collect()
+            }
+            fn before(&self, address: u64) -> Option<reverie::provider::UserMappingRun> {
+                self.0.iter().rev().find(|r| r.end <= address).cloned()
+            }
+            fn after(&self, address: u64) -> Option<reverie::provider::UserMappingRun> {
+                self.0.iter().find(|r| r.start >= address).cloned()
+            }
+            fn stack_window(&self) -> Option<reverie::provider::StackWindowRuns> {
+                None
+            }
+        }
+        read(&Index(self.user_mapping_runs().runs))
+    }
+    fn user_mapping_runs(&self) -> reverie::provider::UserMappingRuns {
+        self.user_mapping_runs_in(self.base, self.end() - self.base)
+    }
+    fn user_mapping_runs_in(
+        &self,
+        address: u64,
+        length: u64,
+    ) -> reverie::provider::UserMappingRuns {
+        let state = self.lock();
+        let mut runs: Vec<reverie::provider::UserMappingRun> = Vec::new();
+        for page in self.pages_in(address, length) {
+            let Some(mapped) = state.pages[page] else {
+                continue;
+            };
+            let start = self.base + page as u64 * PAGE_SIZE;
+            let run = reverie::provider::UserMappingRun {
+                start: start.max(address),
+                end: (start + PAGE_SIZE).min(address + length),
+                declared: state.declared[page],
+                accessible: mapped.protection != libc::PROT_NONE,
+                writable: mapped.protection & libc::PROT_WRITE != 0,
+                stack: false,
+                file_offset: None,
+                shared_anonymous: false,
+                shared_file: false,
+                identity: None,
+            };
+            match runs.last_mut() {
+                Some(last)
+                    if last.end == run.start
+                        && last.declared == run.declared
+                        && last.accessible == run.accessible
+                        && last.writable == run.writable =>
+                {
+                    last.end = run.end
+                }
+                _ => runs.push(run),
+            }
+        }
+        reverie::provider::UserMappingRuns { runs }
+    }
+    fn flagged_pages(&self, mask: u16) -> usize {
+        self.lock()
+            .declared
+            .iter()
+            .flatten()
+            .map(|d| (d.flags & mask).count_ones() as usize)
+            .sum()
+    }
+    fn edit_declared(
+        &self,
+        address: u64,
+        length: u64,
+        edit: impl Fn(reverie::provider::DeclaredMapping, bool) -> reverie::provider::DeclaredMapping,
+    ) {
+        let mut state = self.lock();
+        for page in self.pages_in(address, length) {
+            if let Some(declared) = state.declared[page] {
+                state.declared[page] = Some(edit(declared, false));
+            }
+        }
+    }
+    fn flag_range(&self, _a: u64, _l: u64, _s: u16, _c: u16) {}
+    fn stack_window_range(&self) -> Option<(u64, u64)> {
+        None
+    }
+    fn user_stack_window_pages(&self) -> Option<Vec<reverie::provider::WindowPage>> {
+        None
+    }
+    fn set_stack_lineage(&self, _a: u64, _l: u64, _n: u32) {}
+    fn shares_parent_address_space(&self) -> bool {
+        false
+    }
+    fn user_address_end(&self) -> u64 {
+        self.end()
+    }
+    fn program_break(&self) -> Option<u64> {
+        self.lock().cursors.map(|c| c.program_break.get())
+    }
+}
+
+impl reverie::provider::Mappings for TestMemory {
+    fn cursors(&self) -> Option<reverie::provider::Cursors> {
+        self.lock().cursors
+    }
+    fn set_cursors(&self, cursors: reverie::provider::Cursors) {
+        self.lock().cursors = Some(cursors);
+    }
+    fn placement(&self) -> reverie::provider::Placement {
+        // A window whose user addresses sit far from its offsets, so a
+        // physical address leaking through the trait can't look right.
+        reverie::provider::Placement {
+            window: true,
+            identity_top: reverie::provider::UserAddress::new(self.base + 2 * PAGE_SIZE),
+            reserved_end: reverie::provider::UserAddress::new(self.base),
+        }
+    }
+    fn find_free(
+        &self,
+        start: reverie::provider::UserAddress,
+        end: reverie::provider::UserAddress,
+        length: u64,
+        top_down: bool,
+    ) -> Option<reverie::provider::UserAddress> {
+        if start.get() < self.base
+            || end.get() > self.end()
+            || length == 0
+            || !length.is_multiple_of(PAGE_SIZE)
+            || !start.get().is_multiple_of(PAGE_SIZE)
+        {
+            return None;
+        }
+        let state = self.lock();
+        let pages = (length / PAGE_SIZE) as usize;
+        let first = ((start.get() - self.base) / PAGE_SIZE) as usize;
+        let past = ((end.get() - self.base) / PAGE_SIZE) as usize;
+        let free = |at: usize| {
+            at + pages <= past && state.pages[at..at + pages].iter().all(Option::is_none)
+        };
+        let found = if top_down {
+            (first..=past.saturating_sub(pages))
+                .rev()
+                .find(|&at| free(at))
+        } else {
+            (first..=past.saturating_sub(pages)).find(|&at| free(at))
+        }?;
+        Some(reverie::provider::UserAddress::new(
+            self.base + found as u64 * PAGE_SIZE,
+        ))
+    }
+    fn can_map(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        address.get() >= self.base
+            && address
+                .get()
+                .checked_add(length)
+                .is_some_and(|e| e <= self.end())
+    }
+    fn maps_anything(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        let state = self.lock();
+        self.pages_in(address.get(), length)
+            .iter()
+            .any(|&p| state.pages[p].is_some())
+    }
+    fn file_offset(&self, _address: reverie::provider::UserAddress) -> Option<u64> {
+        None
+    }
+
+    type Reservation = ();
+    fn begin_map(&self, a: reverie::provider::UserAddress, l: u64, _heap: bool) -> Option<()> {
+        self.backs(a, l).then_some(())
+    }
+    fn begin_remap(&self, a: reverie::provider::UserAddress, l: u64) -> Option<()> {
+        self.backs(a, l).then_some(())
+    }
+    fn commit_reservation(&self, _r: ()) {}
+    fn zero_backed(&self, a: reverie::provider::UserAddress, l: usize, _lazy: bool) -> bool {
+        if self.offset(a.get(), l).is_err() {
+            return false;
+        }
+        self.fill(a.get(), 0, l);
+        true
+    }
+    fn write_backed(&self, a: reverie::provider::UserAddress, b: &[u8]) -> bool {
+        if self.offset(a.get(), b.len()).is_err() {
+            return false;
+        }
+        let _s = self.lock();
+        self.copy_out(a.get(), b);
+        true
+    }
+    fn read_backed(&self, a: reverie::provider::UserAddress, b: &mut [u8]) -> bool {
+        if self.offset(a.get(), b.len()).is_err() {
+            return false;
+        }
+        let _s = self.lock();
+        self.copy_in(a.get(), b);
+        true
+    }
+    fn map_protection(&self, a: reverie::provider::UserAddress, l: u64, prot: u8) -> bool {
+        if !self.backs(a, l) {
+            return false;
+        }
+        let mut s = self.lock();
+        for p in self.pages_in(a.get(), l) {
+            s.pages[p] = Some(TestPage {
+                protection: libc::c_int::from(prot),
+                guard: false,
+            });
+            s.declared[p] = Some(reverie::provider::DeclaredMapping {
+                prot,
+                ..Default::default()
+            });
+        }
+        true
+    }
+    fn record_backing(
+        &self,
+        _a: reverie::provider::UserAddress,
+        _l: u64,
+        _o: Option<u64>,
+        _s: bool,
+    ) {
+    }
+    fn describe_backed(
+        &self,
+        a: reverie::provider::UserAddress,
+        l: u64,
+        prot: Option<u8>,
+        flags: u16,
+        _i: Option<reverie::provider::MappingIdentity>,
+    ) {
+        let mut s = self.lock();
+        for p in self.pages_in(a.get(), l) {
+            if let Some(d) = &mut s.declared[p] {
+                d.flags = flags;
+                if let Some(prot) = prot {
+                    d.prot = prot;
+                }
+            }
+        }
+    }
+    fn unmap_backed(&self, a: reverie::provider::UserAddress, l: u64) -> bool {
+        if !self.backs(a, l) {
+            return false;
+        }
+        let mut s = self.lock();
+        for p in self.pages_in(a.get(), l) {
+            s.pages[p] = None;
+            s.declared[p] = None;
+        }
+        true
+    }
+    fn remap_backed(
+        &self,
+        old: reverie::provider::UserAddress,
+        ol: u64,
+        new: reverie::provider::UserAddress,
+        nl: u64,
+    ) -> bool {
+        if !self.is_mapped(old, ol) || !self.backs(new, nl) {
+            return false;
+        }
+        let mut s = self.lock();
+        let pages: Vec<_> = self
+            .pages_in(old.get(), ol)
+            .iter()
+            .map(|&p| (s.pages[p], s.declared[p]))
+            .collect();
+        for p in self.pages_in(old.get(), ol) {
+            s.pages[p] = None;
+            s.declared[p] = None;
+        }
+        for (i, p) in self.pages_in(new.get(), nl).into_iter().enumerate() {
+            if let Some((page, declared)) = pages.get(i).or(pages.last()) {
+                s.pages[p] = *page;
+                s.declared[p] = *declared;
+            }
+        }
+        true
+    }
+    fn identities_in(
+        &self,
+        _a: reverie::provider::UserAddress,
+        _l: u64,
+    ) -> Vec<reverie::provider::MappingIdentity> {
+        Vec::new()
+    }
+    fn contains_retained_shared(&self, _a: reverie::provider::UserAddress, _l: usize) -> bool {
+        false
+    }
+    fn is_mapped(&self, a: reverie::provider::UserAddress, l: u64) -> bool {
+        self.backs(a, l) && {
+            let s = self.lock();
+            self.pages_in(a.get(), l)
+                .iter()
+                .all(|&p| s.pages[p].is_some())
+        }
+    }
+    fn backs(&self, a: reverie::provider::UserAddress, l: u64) -> bool {
+        a.get() >= self.base && a.get().checked_add(l).is_some_and(|e| e <= self.end())
+    }
+}
+
+#[test]
+fn placement_speaks_user_addresses_on_the_test_memory() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    // The test window: its user base is nowhere near its offsets, so a
+    // physical answer would land outside the space and fail here.
+    let memory = TestMemory::new();
+    memory.map(TEST_BASE + 3 * PAGE_SIZE, PAGE_SIZE, libc::PROT_READ);
+    let cursors = reverie::provider::Cursors {
+        program_break: UserAddress::new(TEST_BASE + PAGE_SIZE),
+        mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+        mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+        mmap_limit: UserAddress::new(memory.end()),
+    };
+    memory.set_cursors(cursors);
+    assert_eq!(memory.cursors(), Some(cursors));
+    assert!(memory.placement().window);
+    assert_eq!(
+        memory.find_free(cursors.mmap_base, cursors.mmap_limit, PAGE_SIZE, false),
+        Some(UserAddress::new(TEST_BASE + 2 * PAGE_SIZE))
+    );
+    assert_eq!(
+        memory.find_free(cursors.mmap_base, cursors.mmap_limit, PAGE_SIZE, true),
+        Some(UserAddress::new(memory.end() - PAGE_SIZE))
+    );
+    // Vacancy isn't can_map's answer: Linux checks it first.
+    assert!(memory.can_map(UserAddress::new(TEST_BASE + 3 * PAGE_SIZE), PAGE_SIZE));
+    assert!(memory.maps_anything(UserAddress::new(TEST_BASE + 3 * PAGE_SIZE), PAGE_SIZE));
+    assert!(!memory.can_map(UserAddress::new(memory.end()), PAGE_SIZE));
+    assert_eq!(
+        memory.find_free(UserAddress::new(0), cursors.mmap_limit, PAGE_SIZE, false),
+        None,
+        "a range the space can't back whole holds no free range"
+    );
+}
+
+/// KVM in a real windowed layout, where the identity end starts the mmap
+/// window and the mapping limit may start the stack.
+#[test]
+fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
+    use reverie::provider::Mappings;
+    const MIB: u64 = 1024 * 1024;
+    let mut memory = GuestMemory::new(0, (128 * MIB) as usize).unwrap();
+    let layout = crate::elf::establish_linux_layout(
+        &mut memory,
+        BOOT_RESERVED_END + PAGE_SIZE,
+        MIB,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    crate::elf::reserve_vdso_gap(&mut memory, layout.mmap_end).unwrap();
+    edit_cursors(&memory, |v| {
+        v.mmap_base = layout.identity_end;
+        v.mmap_next = layout.identity_end;
+        v.mmap_limit = layout.mmap_end;
+    });
+    memory.enable_user_access();
+    let view = ProviderMemory(&memory);
+    assert_eq!(
+        view.placement().identity_top.get(),
+        layout.identity_end,
+        "the identity end is already a user address"
+    );
+    let cursors = view.cursors().unwrap();
+    assert_eq!(
+        cursors.mmap_limit.get() - cursors.mmap_base.get(),
+        layout.mmap_end - layout.identity_end
+    );
+    assert!(
+        view.find_free(cursors.mmap_base, cursors.mmap_limit, PAGE_SIZE, true)
+            .is_some()
+    );
+    assert!(
+        view.find_free(
+            view.placement().reserved_end,
+            view.placement().identity_top,
+            PAGE_SIZE,
+            true
+        )
+        .is_some(),
+        "identity fallback stays reachable"
+    );
+    view.set_cursors(cursors);
+    assert_eq!(view.cursors(), Some(cursors));
+}
+
+/// The converted handler itself, not just the trait, over a memory whose
+/// user addresses sit far from its offsets.
+#[test]
+fn brk_runs_on_the_test_memory() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    state.mm.min_break = TEST_BASE;
+    state.mm.heap_base = TEST_BASE;
+    state.mm.brk_limit = TEST_BASE + 4 * PAGE_SIZE;
+    let memory = TestMemory::new();
+    memory.set_cursors(reverie::provider::Cursors {
+        program_break: UserAddress::new(TEST_BASE),
+        mmap_base: UserAddress::new(TEST_BASE + 4 * PAGE_SIZE),
+        mmap_next: UserAddress::new(TEST_BASE + 4 * PAGE_SIZE),
+        mmap_limit: UserAddress::new(memory.end()),
+    });
+    assert_eq!(super::mm::brk(&memory, &mut state, 0), TEST_BASE as i64);
+    assert_eq!(
+        super::mm::brk(&memory, &mut state, TEST_BASE + 2 * PAGE_SIZE),
+        (TEST_BASE + 2 * PAGE_SIZE) as i64
+    );
+    assert!(memory.is_mapped(UserAddress::new(TEST_BASE), 2 * PAGE_SIZE));
+    // A mapping in the way refuses growth, as on KVM.
+    memory.map(TEST_BASE + 3 * PAGE_SIZE, PAGE_SIZE, libc::PROT_READ);
+    assert_eq!(
+        super::mm::brk(&memory, &mut state, TEST_BASE + 3 * PAGE_SIZE),
+        (TEST_BASE + 2 * PAGE_SIZE) as i64
+    );
+}
+
+/// The converted handlers over the test memory, whose user addresses sit far
+/// from its offsets.
+#[test]
+fn mapping_handlers_run_on_the_test_memory() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    state.mm.min_break = TEST_BASE;
+    state.mm.heap_base = TEST_BASE;
+    state.mm.brk_limit = TEST_BASE + 2 * PAGE_SIZE;
+    let memory = TestMemory::new();
+    memory.set_cursors(reverie::provider::Cursors {
+        program_break: UserAddress::new(TEST_BASE),
+        mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+        mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+        mmap_limit: UserAddress::new(memory.end()),
+    });
+    let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+    let anon = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
+    let mapped = super::mm::mmap(&memory, &mut state, &[0, PAGE_SIZE, rw, anon, u64::MAX, 0]);
+    assert!(mapped > 0, "{mapped}");
+    let mapped = mapped as u64;
+    assert!((TEST_BASE..memory.end()).contains(&mapped));
+    assert!(memory.is_mapped(UserAddress::new(mapped), PAGE_SIZE));
+    let outcome = super::mm::mprotect(
+        &memory,
+        &[mapped, PAGE_SIZE, libc::PROT_READ as u64, 0, 0, 0],
+    );
+    assert_eq!(outcome.result, 0);
+    let grown = super::mm::mremap(
+        &memory,
+        &mut state,
+        &[mapped, PAGE_SIZE, PAGE_SIZE, 0, 0, 0],
+    );
+    assert_eq!(grown, mapped as i64);
+}
+
+/// Placement over many layouts: the user answer always backs whole, sits in
+/// the range asked for, and never overlaps what's mapped.
+#[test]
+fn placement_holds_over_many_layouts() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..200 {
+        let memory = TestMemory::new();
+        let mut mapped = Vec::new();
+        for page in 0..TEST_PAGES {
+            if next() % 3 == 0 {
+                let at = TEST_BASE + page as u64 * PAGE_SIZE;
+                memory.map(at, PAGE_SIZE, libc::PROT_READ);
+                mapped.push(at);
+            }
+        }
+        let length = (next() % 3 + 1) * PAGE_SIZE;
+        for top_down in [false, true] {
+            if let Some(found) = memory.find_free(
+                UserAddress::new(TEST_BASE),
+                UserAddress::new(memory.end()),
+                length,
+                top_down,
+            ) {
+                assert!(memory.backs(found, length));
+                assert!(!memory.maps_anything(found, length), "{found:?} {mapped:?}");
+            }
+        }
+    }
 }

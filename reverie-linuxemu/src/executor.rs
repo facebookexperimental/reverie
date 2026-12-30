@@ -33,6 +33,8 @@ use futures::FutureExt;
 use reverie::ExitStatus;
 use reverie::Signal;
 use reverie::provider::MappingRecords;
+use reverie::provider::Mappings;
+use reverie::provider::UserAddress;
 use reverie::provider::lifecycle::CallRecord;
 use reverie::provider::lifecycle::LifecycleObserver;
 use reverie::provider::lifecycle::TaskRecord;
@@ -56,6 +58,7 @@ use crate::elf::load_static_elf_image_of;
 use crate::error::ErrorExt;
 use crate::memory::AllocationCursors;
 use crate::memory::MMAP_BASE;
+#[cfg(test)]
 use crate::memory::RegionKind;
 use crate::provider_memory::Access;
 use crate::provider_memory::AddressSpace;
@@ -689,6 +692,33 @@ fn cursors(memory: &GuestMemory) -> AllocationCursors {
     panic!("a memory with no allocation cursors was never loaded")
 }
 
+/// A memory's cursors in user addresses, with the fixture fallback.
+fn user_cursors(memory: &impl Mappings) -> reverie::provider::Cursors {
+    if let Some(cursors) = memory.cursors() {
+        return cursors;
+    }
+    #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
+    {
+        let cursors = reverie::provider::Cursors {
+            program_break: UserAddress::new(BOOT_RESERVED_END),
+            mmap_base: UserAddress::new(BOOT_RESERVED_END + PAGE_SIZE),
+            mmap_next: UserAddress::new(BOOT_RESERVED_END + PAGE_SIZE),
+            mmap_limit: UserAddress::new(BOOT_RESERVED_END + 2 * PAGE_SIZE),
+        };
+        memory.set_cursors(cursors);
+        cursors
+    }
+    #[cfg(not(any(test, feature = "test-support", feature = "native-test-support")))]
+    panic!("a memory with no allocation cursors was never loaded")
+}
+
+fn edit_user_cursors(memory: &impl Mappings, edit: impl FnOnce(&mut reverie::provider::Cursors)) {
+    let mut values = user_cursors(memory);
+    edit(&mut values);
+    memory.set_cursors(values);
+}
+
+#[cfg(test)]
 fn edit_cursors(memory: &GuestMemory, edit: impl FnOnce(&mut AllocationCursors)) {
     let mut values = cursors(memory);
     edit(&mut values);

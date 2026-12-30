@@ -1,0 +1,1 @@
+- `reverie::provider` now carries `Mappings`, `UserAddress`, `Placement` and `Cursors`, so a provider places mappings in user addresses while the memory keeps its own storage.

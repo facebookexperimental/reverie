@@ -547,6 +547,246 @@ impl reverie::provider::MappingRecords for ProviderMemory<'_> {
     }
 }
 
+impl ProviderMemory<'_> {
+    /// A physical address as the user address a provider sees. An end that
+    /// sits past the last page translates by that page, since the end itself
+    /// belongs to no page.
+    fn user(&self, physical: u64) -> reverie::provider::UserAddress {
+        reverie::provider::UserAddress::new(
+            self.0
+                .physical_to_user(physical)
+                .expect("a backed start has a user address"),
+        )
+    }
+    /// The physical start of a user range this arena backs whole.
+    fn physical(&self, address: reverie::provider::UserAddress, length: u64) -> Option<u64> {
+        self.0.user_range_to_guest(address.get(), length)
+    }
+}
+
+impl reverie::provider::Mappings for ProviderMemory<'_> {
+    fn cursors(&self) -> Option<reverie::provider::Cursors> {
+        // The break is stored as a user address and the mapping cursors as
+        // physical ones. The mapping range is one region, so its base
+        // translates once and the same offset carries next and the limit,
+        // whose ends may start another window entirely.
+        let cursors = self.0.allocation_cursors()?;
+        let base = self.user(cursors.mmap_base).get();
+        let at = |physical: u64| {
+            reverie::provider::UserAddress::new(
+                base.wrapping_add(physical.wrapping_sub(cursors.mmap_base)),
+            )
+        };
+        Some(reverie::provider::Cursors {
+            program_break: reverie::provider::UserAddress::new(cursors.program_break),
+            mmap_base: reverie::provider::UserAddress::new(base),
+            mmap_next: at(cursors.mmap_next),
+            mmap_limit: at(cursors.mmap_limit),
+        })
+    }
+    fn set_cursors(&self, cursors: reverie::provider::Cursors) {
+        let base = self
+            .physical(cursors.mmap_base, PAGE_SIZE)
+            .expect("the mapping base is backed");
+        let at = |user: reverie::provider::UserAddress| {
+            base.wrapping_add(user.get().wrapping_sub(cursors.mmap_base.get()))
+        };
+        self.0
+            .set_allocation_cursors(crate::memory::AllocationCursors {
+                program_break: cursors.program_break.get(),
+                mmap_base: base,
+                mmap_next: at(cursors.mmap_next),
+                mmap_limit: at(cursors.mmap_limit),
+            });
+    }
+    fn placement(&self) -> reverie::provider::Placement {
+        let window = self.0.has_mmap_window();
+        let identity_top = if window {
+            self.0.user_layout().1
+        } else {
+            self.0
+                .allocation_cursors()
+                .map_or(0, |cursors| cursors.mmap_base)
+        };
+        reverie::provider::Placement {
+            window,
+            identity_top: reverie::provider::UserAddress::new(if window {
+                identity_top
+            } else {
+                self.user(identity_top).get()
+            }),
+            reserved_end: reverie::provider::UserAddress::new(crate::bootstrap::BOOT_RESERVED_END),
+        }
+    }
+    fn find_free(
+        &self,
+        start: reverie::provider::UserAddress,
+        end: reverie::provider::UserAddress,
+        length: u64,
+        top_down: bool,
+    ) -> Option<reverie::provider::UserAddress> {
+        let span = end.get().checked_sub(start.get())?;
+        let physical = self.physical(start, span)?;
+        let found = if top_down {
+            self.0
+                .find_unmapped_user_range_topdown(physical, physical + span, length)
+        } else {
+            self.0
+                .find_unmapped_user_range(physical, physical + span, length)
+        }?;
+        Some(self.user(found))
+    }
+    fn can_map(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        let Some(physical) = self.physical(address, length) else {
+            return false;
+        };
+        physical >= crate::bootstrap::BOOT_RESERVED_END
+            && self.0.allocation_cursors().is_some_and(|cursors| {
+                physical
+                    .checked_add(length)
+                    .is_some_and(|end| end <= cursors.mmap_limit)
+            })
+    }
+    fn maps_anything(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        self.0.user_range_reaches_mapping(address.get(), length)
+    }
+    fn file_offset(&self, address: reverie::provider::UserAddress) -> Option<u64> {
+        self.0.file_offset(self.physical(address, PAGE_SIZE)?)
+    }
+
+    type Reservation = crate::memory::PendingReservation;
+    fn begin_map(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: u64,
+        heap: bool,
+    ) -> Option<Self::Reservation> {
+        self.0
+            .reserve_region(
+                self.physical(address, length)?,
+                length,
+                if heap {
+                    crate::memory::RegionKind::Heap
+                } else {
+                    crate::memory::RegionKind::Mmap
+                },
+            )
+            .ok()
+    }
+    fn begin_remap(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: u64,
+    ) -> Option<Self::Reservation> {
+        self.0
+            .reserve_remap_region(self.physical(address, length)?, length)
+            .ok()
+    }
+    fn commit_reservation(&self, reservation: Self::Reservation) {
+        reservation.commit();
+    }
+    fn zero_backed(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: usize,
+        lazy: bool,
+    ) -> bool {
+        let Some(p) = self.physical(address, length as u64) else {
+            return false;
+        };
+        if lazy {
+            self.0.zero_lazily(p, length).is_ok()
+        } else {
+            self.0.zero_raw(p, length).is_ok()
+        }
+    }
+    fn write_backed(&self, address: reverie::provider::UserAddress, bytes: &[u8]) -> bool {
+        self.physical(address, bytes.len() as u64)
+            .is_some_and(|p| self.0.write_raw(p, bytes).is_ok())
+    }
+    fn read_backed(&self, address: reverie::provider::UserAddress, bytes: &mut [u8]) -> bool {
+        self.physical(address, bytes.len() as u64)
+            .is_some_and(|p| self.0.read_raw(p, bytes).is_ok())
+    }
+    fn map_protection(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: u64,
+        prot: u8,
+    ) -> bool {
+        self.physical(address, length)
+            .is_some_and(|p| self.0.map_user_protection(p, length, prot).is_ok())
+    }
+    fn record_backing(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: u64,
+        offset: Option<u64>,
+        shared_anonymous: bool,
+    ) {
+        if let Some(p) = self.physical(address, length) {
+            self.0
+                .record_page_backing(p, length, offset, shared_anonymous);
+        }
+    }
+    fn describe_backed(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: u64,
+        prot: Option<u8>,
+        flags: u16,
+        identity: Option<reverie::provider::MappingIdentity>,
+    ) {
+        if let Some(p) = self.physical(address, length) {
+            self.0.describe_mapping(p, length, prot, flags, identity);
+        }
+    }
+    fn unmap_backed(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        self.physical(address, length)
+            .is_some_and(|p| self.0.unmap_user_range(p, length).is_ok())
+    }
+    fn remap_backed(
+        &self,
+        old: reverie::provider::UserAddress,
+        old_length: u64,
+        new: reverie::provider::UserAddress,
+        new_length: u64,
+    ) -> bool {
+        let (Some(o), Some(n)) = (
+            self.physical(old, old_length),
+            self.physical(new, new_length),
+        ) else {
+            return false;
+        };
+        self.0
+            .remap_user_range(o, old_length, n, new_length)
+            .is_ok()
+    }
+    fn identities_in(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: u64,
+    ) -> Vec<reverie::provider::MappingIdentity> {
+        self.physical(address, length)
+            .map_or_else(Vec::new, |p| self.0.mapping_identities_in(p, length))
+    }
+    fn contains_retained_shared(
+        &self,
+        address: reverie::provider::UserAddress,
+        length: usize,
+    ) -> bool {
+        self.physical(address, length as u64)
+            .is_some_and(|p| self.0.range_contains_retained_shared(p, length))
+    }
+    fn is_mapped(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        self.physical(address, length)
+            .is_some_and(|p| self.0.user_range_is_mapped(p, length))
+    }
+    fn backs(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
+        self.physical(address, length).is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

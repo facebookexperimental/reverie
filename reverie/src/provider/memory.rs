@@ -576,3 +576,139 @@ pub trait MappingRecords {
     /// The program break the memory holds, once a loader set it.
     fn program_break(&self) -> Option<u64>;
 }
+
+/// A guest user address. The placement interface takes and returns only
+/// these, so an implementation's own addresses can't reach a provider by
+/// accident: converting one is a deliberate, visible act.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct UserAddress(u64);
+
+impl UserAddress {
+    /// The user address `value`.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+    /// The address as a syscall would carry it.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+    /// This address moved by `length` bytes, saturating.
+    pub const fn saturating_add(self, length: u64) -> Self {
+        Self(self.0.saturating_add(length))
+    }
+}
+
+/// Where a space's allocator stands, in user addresses throughout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cursors {
+    /// The program break.
+    pub program_break: UserAddress,
+    /// The start of the range mappings are placed in.
+    pub mmap_base: UserAddress,
+    /// Where the bottom-up allocator looks first.
+    pub mmap_next: UserAddress,
+    /// The end of the range mappings are placed in.
+    pub mmap_limit: UserAddress,
+}
+
+/// Which ranges a space can back, for a provider that keeps Linux's
+/// placement rules itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Placement {
+    /// Whether mappings go in a window placed as Linux lays one out, rather
+    /// than bottom-up above the break.
+    pub window: bool,
+    /// The top of the low memory a mapping may fall back to.
+    pub identity_top: UserAddress,
+    /// User addresses below this are the implementation's own.
+    pub reserved_end: UserAddress,
+}
+
+/// Placement mechanism for new mappings. Linux's rules stay with the
+/// provider: hint rounding, large-page alignment, top-down order and
+/// `MAP_32BIT` are its policy, while the memory says which ranges exist and
+/// finds a free gap in one.
+pub trait Mappings: MappingRecords {
+    /// The allocator's cursors, once a loader set them.
+    fn cursors(&self) -> Option<Cursors>;
+    /// Replaces the allocator's cursors.
+    fn set_cursors(&self, cursors: Cursors);
+    /// Which ranges this space can back.
+    fn placement(&self) -> Placement;
+    /// A free range of `length` bytes inside `[start, end)`, the lowest or
+    /// the highest as `top_down` says. A range the space can't back whole
+    /// holds no free range.
+    fn find_free(
+        &self,
+        start: UserAddress,
+        end: UserAddress,
+        length: u64,
+        top_down: bool,
+    ) -> Option<UserAddress>;
+    /// Whether the space can back a new mapping over the whole range, within
+    /// its own limits. Vacancy isn't part of the answer, since Linux checks
+    /// that first for `MAP_FIXED_NOREPLACE`.
+    fn can_map(&self, address: UserAddress, length: u64) -> bool;
+    /// Whether anything is mapped in the range, pages the implementation
+    /// reserves for itself included. Runs leave those out, so this can
+    /// answer yes where no run does.
+    fn maps_anything(&self, address: UserAddress, length: u64) -> bool;
+    /// The file offset of the page at `address`, where it maps a file.
+    fn file_offset(&self, address: UserAddress) -> Option<u64>;
+    /// A mapping in progress. Dropping it restores only the reservation;
+    /// bytes and records already changed stay changed. Committing publishes it. Abandoning is the provider's:
+    /// it commits, zeroes and unmaps, since a failed mapping must leave the
+    /// range intact or unmapped, never accessible with changed bytes.
+    type Reservation;
+    /// Reserves a range for a new mapping, or for the heap.
+    fn begin_map(&self, address: UserAddress, length: u64, heap: bool)
+    -> Option<Self::Reservation>;
+    /// Reserves a remap's extension, which may grow over pages a new mapping
+    /// couldn't take.
+    fn begin_remap(&self, address: UserAddress, length: u64) -> Option<Self::Reservation>;
+    /// Publishes a reservation.
+    fn commit_reservation(&self, reservation: Self::Reservation);
+    /// Zeroes a backed range, lazily where the memory can.
+    fn zero_backed(&self, address: UserAddress, length: usize, lazy: bool) -> bool;
+    /// Writes bytes into a backed range whatever its protection says.
+    fn write_backed(&self, address: UserAddress, bytes: &[u8]) -> bool;
+    /// Reads a backed range whatever its protection says.
+    fn read_backed(&self, address: UserAddress, bytes: &mut [u8]) -> bool;
+    /// Maps a range with a protection, declaring it.
+    fn map_protection(&self, address: UserAddress, length: u64, prot: u8) -> bool;
+    /// Records what a new mapping maps.
+    fn record_backing(
+        &self,
+        address: UserAddress,
+        length: u64,
+        offset: Option<u64>,
+        shared_anonymous: bool,
+    );
+    /// Describes a mapping for the list of mappings.
+    fn describe_backed(
+        &self,
+        address: UserAddress,
+        length: u64,
+        prot: Option<u8>,
+        flags: u16,
+        identity: Option<MappingIdentity>,
+    );
+    /// Unmaps a backed range.
+    fn unmap_backed(&self, address: UserAddress, length: u64) -> bool;
+    /// Moves a mapping's records, keeping what a move keeps.
+    fn remap_backed(
+        &self,
+        old: UserAddress,
+        old_length: u64,
+        new: UserAddress,
+        new_length: u64,
+    ) -> bool;
+    /// The identities of the mappings in a range, each once.
+    fn identities_in(&self, address: UserAddress, length: u64) -> Vec<MappingIdentity>;
+    /// Whether a range holds a shared view only publication can retire.
+    fn contains_retained_shared(&self, address: UserAddress, length: usize) -> bool;
+    /// Whether every page of a range is mapped.
+    fn is_mapped(&self, address: UserAddress, length: u64) -> bool;
+    /// Whether the space backs the range whole, as one run of user addresses.
+    fn backs(&self, address: UserAddress, length: u64) -> bool;
+}

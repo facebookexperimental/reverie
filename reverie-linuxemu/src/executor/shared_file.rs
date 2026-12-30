@@ -170,7 +170,7 @@ pub(super) fn mmap_with_shared_files(
     if !ordinary_shared && !replaces_file {
         // This branch cannot zero an outgoing file view. Keep the existing
         // private/anonymous personality, including its flag and errno rules.
-        let result = mmap(memory, state, args);
+        let result = mmap(&ProviderMemory(memory), state, args);
 
         drop(allocation);
         return Ok(result);

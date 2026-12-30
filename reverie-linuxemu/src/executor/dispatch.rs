@@ -1034,8 +1034,8 @@ fn execute_basic_syscall_inner(
             // TODO-HUMAN-REVIEW(PR-227): Review deterministic xattr removal result.
             removexattr(&ProviderMemory(memory), state, number, args)
         }
-        _ if number == libc::SYS_brk as u64 => brk(memory, state, args[0]),
-        _ if number == libc::SYS_mmap as u64 => mmap(memory, state, args),
+        _ if number == libc::SYS_brk as u64 => brk(&ProviderMemory(memory), state, args[0]),
+        _ if number == libc::SYS_mmap as u64 => mmap(&ProviderMemory(memory), state, args),
         _ if number == libc::SYS_munmap as u64 => {
             munmap(&mut ProviderMemory(memory), args[0], args[1])
         }
@@ -1043,7 +1043,7 @@ fn execute_basic_syscall_inner(
             Ok(result) => result,
             Err(error) => return SyscallAction::Failure(error),
         },
-        _ if number == libc::SYS_mremap as u64 => mremap(memory, state, args),
+        _ if number == libc::SYS_mremap as u64 => mremap(&ProviderMemory(memory), state, args),
         _ if number == libc::SYS_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let outcome = mprotect(&ProviderMemory(memory), args);

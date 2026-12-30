@@ -10,15 +10,22 @@
 
 use super::*;
 
-pub(super) fn brk(memory: &mut GuestMemory, state: &mut LoadedStaticElf, requested: u64) -> i64 {
+pub(super) fn brk(memory: &impl Mappings, state: &mut LoadedStaticElf, requested: u64) -> i64 {
     if requested == 0 {
-        return cursors(memory).program_break as i64;
+        return user_cursors(memory).program_break.get() as i64;
     }
     // Linux refuses a break below the image's data (end_data).
-    if requested < BOOT_RESERVED_END.max(state.mm.min_break) || requested >= state.mm.brk_limit {
-        return cursors(memory).program_break as i64;
+    if requested
+        < memory
+            .placement()
+            .reserved_end
+            .get()
+            .max(state.mm.min_break)
+        || requested >= state.mm.brk_limit
+    {
+        return user_cursors(memory).program_break.get() as i64;
     }
-    let previous = cursors(memory).program_break;
+    let previous = user_cursors(memory).program_break.get();
     if requested > previous {
         // As on Linux, growth adds only the whole pages from the old break's
         // page end to the new break's; the page holding the old break stays
@@ -27,7 +34,7 @@ pub(super) fn brk(memory: &mut GuestMemory, state: &mut LoadedStaticElf, request
             align_up(previous, PAGE_SIZE),
             align_up(requested, PAGE_SIZE),
         ) else {
-            return cursors(memory).program_break as i64;
+            return user_cursors(memory).program_break.get() as i64;
         };
         if end > first {
             // Like Linux, refuse growth that reaches a mapping or the page
@@ -35,70 +42,70 @@ pub(super) fn brk(memory: &mut GuestMemory, state: &mut LoadedStaticElf, request
             // mapping), before anything changes. The check stops where the
             // identity addresses above the break end: at the window, or at
             // the end of the mapping range without one.
-            let identity_top = if memory.has_mmap_window() {
+            let identity_top = if memory.placement().window {
                 state.mm.brk_limit
             } else {
-                cursors(memory).mmap_limit
+                user_cursors(memory).mmap_limit.get()
             };
             let guarded = end.saturating_add(PAGE_SIZE).min(identity_top.max(end));
-            // The break is a user address (in a PIE window, not physical);
-            // the bookkeeping below is by physical address.
-            let Some(physical) = memory.user_range_to_guest(first, guarded - first) else {
-                return cursors(memory).program_break as i64;
-            };
-            if memory.find_unmapped_user_range(
-                physical,
-                physical + (guarded - first),
-                guarded - first,
-            ) != Some(physical)
+            if !memory.backs(UserAddress::new(first), guarded - first)
+                || memory.find_free(
+                    UserAddress::new(first),
+                    UserAddress::new(guarded),
+                    guarded - first,
+                    false,
+                ) != Some(UserAddress::new(first))
             {
-                return cursors(memory).program_break as i64;
+                return user_cursors(memory).program_break.get() as i64;
             }
             let Ok(length) = usize::try_from(end - first) else {
-                return cursors(memory).program_break as i64;
+                return user_cursors(memory).program_break.get() as i64;
             };
-            let Ok(reservation) = memory.reserve_region(physical, end - first, RegionKind::Heap)
+            let Some(reservation) = memory.begin_map(UserAddress::new(first), end - first, true)
             else {
-                return cursors(memory).program_break as i64;
+                return user_cursors(memory).program_break.get() as i64;
             };
             let prot = (libc::PROT_READ | libc::PROT_WRITE) as u8;
-            if memory.zero_raw(physical, length).is_err()
-                || memory
-                    .map_user_protection(physical, end - first, prot)
-                    .is_err()
+            if !memory.zero_backed(UserAddress::new(first), length, false)
+                || !memory.map_protection(UserAddress::new(first), end - first, prot)
             {
-                return cursors(memory).program_break as i64;
+                return user_cursors(memory).program_break.get() as i64;
             }
-            reservation.commit();
-            memory.record_file_pages(physical, end - first, None);
+            memory.commit_reservation(reservation);
+            memory.record_backing(UserAddress::new(first), end - first, None, false);
             // `do_brk_flags` charges what it maps (`VM_ACCOUNT`).
-            memory.describe_mapping(physical, end - first, None, FLAG_ACCOUNT, None);
+            memory.describe_backed(
+                UserAddress::new(first),
+                end - first,
+                None,
+                FLAG_ACCOUNT,
+                None,
+            );
         }
     } else if requested < previous {
         let Some(unmap_start) = align_up(requested, PAGE_SIZE) else {
-            return cursors(memory).program_break as i64;
+            return user_cursors(memory).program_break.get() as i64;
         };
         let Some(unmap_end) = align_up(previous, PAGE_SIZE) else {
-            return cursors(memory).program_break as i64;
+            return user_cursors(memory).program_break.get() as i64;
         };
         if unmap_end > unmap_start {
-            let Some(physical) = memory.user_range_to_guest(unmap_start, unmap_end - unmap_start)
-            else {
-                return cursors(memory).program_break as i64;
-            };
+            if !memory.backs(UserAddress::new(unmap_start), unmap_end - unmap_start) {
+                return user_cursors(memory).program_break.get() as i64;
+            }
             // Linux (mm/mmap.c, brk) releases the pages only when a mapping
             // intersects them; with none (the program unmapped its heap) it
             // returns the old break unchanged.
-            if !memory.user_range_has_mapping(physical, unmap_end - unmap_start)
-                || memory
-                    .unmap_user_range(physical, unmap_end - unmap_start)
-                    .is_err()
+            if !memory.maps_anything(UserAddress::new(unmap_start), unmap_end - unmap_start)
+                || !memory.unmap_backed(UserAddress::new(unmap_start), unmap_end - unmap_start)
             {
-                return cursors(memory).program_break as i64;
+                return user_cursors(memory).program_break.get() as i64;
             }
         }
     }
-    edit_cursors(memory, |values| values.program_break = requested);
+    edit_user_cursors(memory, |values| {
+        values.program_break = UserAddress::new(requested)
+    });
     requested as i64
 }
 
@@ -108,7 +115,7 @@ pub(crate) fn test_brk(
     state: &mut LoadedStaticElf,
     requested: u64,
 ) -> i64 {
-    brk(memory, state, requested)
+    brk(&ProviderMemory(memory), state, requested)
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review deterministic hole-first mmap allocation.
@@ -116,25 +123,32 @@ pub(crate) fn test_brk(
 /// window: the lowest hole below the cursor, else the lowest range from the
 /// cursor up, else (a hole that the cursor splits) the lowest range anywhere.
 fn legacy_placement(
-    memory: &GuestMemory,
+    memory: &impl Mappings,
     _state: &LoadedStaticElf,
     length: u64,
     limit: u64,
 ) -> Option<u64> {
-    let next = cursors(memory).mmap_next.clamp(
-        cursors(memory).mmap_base,
-        limit.max(cursors(memory).mmap_base),
-    );
-    memory
-        .find_unmapped_user_range(cursors(memory).mmap_base, next, length)
-        .or_else(|| memory.find_unmapped_user_range(next, limit, length))
-        .or_else(|| memory.find_unmapped_user_range(cursors(memory).mmap_base, limit, length))
+    let values = user_cursors(memory);
+    let base = values.mmap_base.get();
+    let next = values.mmap_next.get().clamp(base, limit.max(base));
+    let free = |start, end| {
+        memory.find_free(
+            UserAddress::new(start),
+            UserAddress::new(end),
+            length,
+            false,
+        )
+    };
+    free(base, next)
+        .or_else(|| free(next, limit))
+        .or_else(|| free(base, limit))
+        .map(|a| a.get())
 }
 
 /// Where mremap moves the mapping at physical `old_address`: as Linux does,
 /// by the mapping's kind, a regular file keeping its file offset.
 fn find_mremap_destination(
-    memory: &GuestMemory,
+    memory: &impl Mappings,
     state: &LoadedStaticElf,
     old_address: u64,
     length: u64,
@@ -143,13 +157,14 @@ fn find_mremap_destination(
     // overlayfs mapping is the underlying file (`ovl_mmap`'s `vma_set_file`);
     // the page record keeps no filesystem, so a moved file mapping keeps the
     // large-page rule it had before filesystems were told apart.
-    let kind = memory
-        .file_offset(old_address)
-        .map_or(MappingKind::Anonymous, |offset| MappingKind::RegularFile {
+    let kind = memory.file_offset(UserAddress::new(old_address)).map_or(
+        MappingKind::Anonymous,
+        |offset| MappingKind::RegularFile {
             offset,
             alignment: FileAlignment::LargePage,
-        });
-    place_mapping(memory, state, length, 0, kind, false)
+        },
+    );
+    place_mapping_user(memory, state, length, 0, kind, false)
 }
 
 /// What a mapping without MAP_FIXED maps, which decides Linux's alignment.
@@ -266,8 +281,8 @@ pub(super) const MAP_32BIT_END: u64 = 0x8000_0000;
 /// filesystem that places its files so ([`FileAlignment`]). A MAP_32BIT
 /// mapping stays below 2 GiB. A memory a loader never laid out keeps the
 /// bottom-up allocator.
-pub(crate) fn place_mapping(
-    memory: &GuestMemory,
+pub(crate) fn place_mapping_user(
+    memory: &impl Mappings,
     state: &LoadedStaticElf,
     length: u64,
     hint: u64,
@@ -281,22 +296,20 @@ pub(crate) fn place_mapping(
         hint => hint.max(MMAP_MIN_ADDR),
     };
     let free_hint = |hint: u64| {
-        let physical = memory.user_range_to_guest(hint, length)?;
-        (physical >= BOOT_RESERVED_END
-            && physical.checked_add(length)? <= cursors(memory).mmap_limit
-            && memory.find_unmapped_user_range(physical, physical + length, length)
-                == Some(physical))
-        .then_some(physical)
+        (memory.can_map(UserAddress::new(hint), length)
+            && memory.find_free(
+                UserAddress::new(hint),
+                UserAddress::new(hint + length),
+                length,
+                false,
+            ) == Some(UserAddress::new(hint)))
+        .then_some(hint)
     };
-    let window = memory.has_mmap_window();
+    let window = memory.placement().window;
     // The top of the identity memory a mapping may fall back to: the identity
     // end (below a PIE window, if any) in a laid-out memory, the mapping
     // range's start without a window.
-    let identity_top = if window {
-        memory.user_layout().1
-    } else {
-        cursors(memory).mmap_base
-    };
+    let identity_top = memory.placement().identity_top.get();
     if map_32bit {
         // Linux takes a free hint that ends below 2 GiB, else the lowest free
         // range in [1 GiB, 2 GiB). KVM's guests back little or no memory
@@ -307,30 +320,33 @@ pub(crate) fn place_mapping(
             && hint
                 .checked_add(length)
                 .is_some_and(|end| end <= MAP_32BIT_END)
-            && let Some(physical) = free_hint(hint)
+            && let Some(address) = free_hint(hint)
         {
-            return Some(physical);
+            return Some(address);
         }
-        let low_limit = cursors(memory).mmap_limit.min(MAP_32BIT_END);
+        let low_limit = user_cursors(memory).mmap_limit.get().min(MAP_32BIT_END);
         if !window
-            && cursors(memory).mmap_base < low_limit
+            && user_cursors(memory).mmap_base.get() < low_limit
             && let Some(found) = legacy_placement(memory, state, length, low_limit)
         {
             return Some(found);
         }
-        return memory.find_unmapped_user_range_topdown(
-            BOOT_RESERVED_END,
-            identity_top.min(MAP_32BIT_END),
-            length,
-        );
+        return memory
+            .find_free(
+                UserAddress::new(memory.placement().reserved_end.get()),
+                UserAddress::new(identity_top.min(MAP_32BIT_END)),
+                length,
+                true,
+            )
+            .map(|a| a.get());
     }
     if !window {
-        return legacy_placement(memory, state, length, cursors(memory).mmap_limit);
+        return legacy_placement(memory, state, length, user_cursors(memory).mmap_limit.get());
     }
     if hint != 0
-        && let Some(physical) = free_hint(hint)
+        && let Some(address) = free_hint(hint)
     {
-        return Some(physical);
+        return Some(address);
     }
     // Linux maps at a free hint wherever it is. A low hint KVM cannot back
     // exactly (memory exists only below the identity end and in the windows)
@@ -339,21 +355,27 @@ pub(crate) fn place_mapping(
     // A hint KVM can back but is occupied is ignored, as Linux ignores it.
     if hint != 0
         && hint < MMAP_BASE / 2
-        && memory.user_range_to_guest(hint, length).is_none()
-        && let Some(found) = memory.find_unmapped_user_range_topdown(
-            BOOT_RESERVED_END,
-            hint.min(identity_top),
-            length,
-        )
+        && !memory.backs(UserAddress::new(hint), length)
+        && let Some(found) = memory
+            .find_free(
+                UserAddress::new(memory.placement().reserved_end.get()),
+                UserAddress::new(hint.min(identity_top)),
+                length,
+                true,
+            )
+            .map(|a| a.get())
     {
         return Some(found);
     }
     let top_down = |length| {
-        memory.find_unmapped_user_range_topdown(
-            cursors(memory).mmap_base,
-            cursors(memory).mmap_limit,
-            length,
-        )
+        memory
+            .find_free(
+                UserAddress::new(user_cursors(memory).mmap_base.get()),
+                UserAddress::new(user_cursors(memory).mmap_limit.get()),
+                length,
+                true,
+            )
+            .map(|a| a.get())
     };
     let offset = match kind {
         // Linux aligns an anonymous mapping only when it has no hint.
@@ -373,7 +395,7 @@ pub(crate) fn place_mapping(
         && let Some(padded) = length.checked_add(LARGE_PAGE)
         && let Some(found) = top_down(padded)
     {
-        let user = memory.physical_to_user(found)?;
+        let user = found;
         let shift = offset.wrapping_sub(user) & (LARGE_PAGE - 1);
         return Some(found + if shift == 0 { LARGE_PAGE } else { shift });
     }
@@ -381,8 +403,36 @@ pub(crate) fn place_mapping(
     // (at addresses Linux would not choose), as all of memory did before the
     // window existed.
     top_down(length).or_else(|| {
-        memory.find_unmapped_user_range_topdown(BOOT_RESERVED_END, identity_top, length)
+        memory
+            .find_free(
+                memory.placement().reserved_end,
+                UserAddress::new(identity_top),
+                length,
+                true,
+            )
+            .map(|a| a.get())
     })
+}
+
+/// The physical address of [`place_mapping_user`]'s answer, for the
+/// shared-file paths that still work in KVM's arena (M2d).
+pub(crate) fn place_mapping(
+    memory: &GuestMemory,
+    state: &LoadedStaticElf,
+    length: u64,
+    hint: u64,
+    kind: MappingKind,
+    map_32bit: bool,
+) -> Option<u64> {
+    let user = place_mapping_user(
+        &ProviderMemory(memory),
+        state,
+        length,
+        hint,
+        kind,
+        map_32bit,
+    )?;
+    memory.user_range_to_guest(user, length)
 }
 
 /// Linux x86-64's TASK_SIZE with four-level paging: the end of the user
@@ -409,8 +459,8 @@ pub(crate) fn fixed_mapping_address_error(fixed: bool, address: u64, length: u64
 /// EEXIST), a stack page above the mapping range included; then
 /// MAP_SHARED_VALIDATE, which refuses MAP_FIXED_NOREPLACE as a flag outside
 /// `LEGACY_MAP_MASK` (EOPNOTSUPP).
-pub(crate) fn noreplace_error(
-    memory: &GuestMemory,
+pub(crate) fn noreplace_error_user(
+    memory: &impl Mappings,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     address: u64,
@@ -424,14 +474,37 @@ pub(crate) fn noreplace_error(
             return Some(libc::EBADF);
         }
     }
-    if memory.find_unmapped_user_range(address, end, end - address) != Some(address) {
+    if memory.find_free(
+        UserAddress::new(address),
+        UserAddress::new(end),
+        end - address,
+        false,
+    ) != Some(UserAddress::new(address))
+    {
         return Some(libc::EEXIST);
     }
     (args[3] & libc::MAP_TYPE as u64 == libc::MAP_SHARED_VALIDATE as u64)
         .then_some(libc::EOPNOTSUPP)
 }
 
-pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(crate) fn noreplace_error(
+    memory: &GuestMemory,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+    address: u64,
+    end: u64,
+) -> Option<i32> {
+    let user = memory.physical_to_user(address).unwrap_or(address);
+    noreplace_error_user(
+        &ProviderMemory(memory),
+        state,
+        args,
+        user,
+        user + (end - address),
+    )
+}
+
+pub(super) fn mmap<M: Mappings>(memory: &M, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // x86-64's sys_mmap refuses an unaligned offset before anything else,
     // for an anonymous mapping too.
     if !args[5].is_multiple_of(PAGE_SIZE) {
@@ -473,13 +546,14 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
     // A MAP_FIXED address is a user address; the bookkeeping below is by
     // physical address, and the result is the user address.
     let address = if fixed {
-        let Some(address) = memory.user_range_to_guest(args[0], length) else {
+        if !memory.backs(UserAddress::new(args[0]), length) {
             return negative_errno(libc::ENOMEM);
-        };
-        address
+        }
+        args[0]
     } else {
         let map_32bit = flags & libc::MAP_32BIT as u64 != 0;
-        let Some(address) = place_mapping(memory, state, length, args[0], kind, map_32bit) else {
+        let Some(address) = place_mapping_user(memory, state, length, args[0], kind, map_32bit)
+        else {
             return negative_errno(libc::ENOMEM);
         };
         address
@@ -487,10 +561,10 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
     let Some(end) = address.checked_add(length) else {
         return negative_errno(libc::ENOMEM);
     };
-    if noreplace && let Some(errno) = noreplace_error(memory, state, args, address, end) {
+    if noreplace && let Some(errno) = noreplace_error_user(memory, state, args, address, end) {
         return negative_errno(errno);
     }
-    if address < BOOT_RESERVED_END || end > cursors(memory).mmap_limit {
+    if !memory.can_map(UserAddress::new(address), length) {
         return negative_errno(libc::ENOMEM);
     }
     // do_mmap refuses an unknown mapping type only after placement. For an
@@ -572,20 +646,19 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
             )
         })
     } else if is_shared {
-        super::mapping_list::MappedObject::shared_anonymous(
-            memory.physical_to_user(address).unwrap_or(address),
-        )
+        super::mapping_list::MappedObject::shared_anonymous(address)
     } else {
         None
     };
-    let Ok(reservation) = memory.reserve_region(address, length as u64, RegionKind::Mmap) else {
+    let Some(reservation) = memory.begin_map(UserAddress::new(address), length as u64, false)
+    else {
         return negative_errno(libc::ENOMEM);
     };
-    if memory.zero_lazily(address, length).is_err() {
+    if !memory.zero_backed(UserAddress::new(address), length, true) {
         return negative_errno(libc::ENOMEM);
     }
     if let Some((file, first, reached_end)) = file_bytes {
-        if memory.write_raw(address, &first).is_err() {
+        if !memory.write_backed(UserAddress::new(address), &first) {
             return abandon_mapping(
                 memory,
                 reservation,
@@ -620,9 +693,8 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
                     }
                 };
                 if read != 0
-                    && memory
-                        .write_raw(address + done as u64, &buffer[..read])
-                        .is_err()
+                    && !memory
+                        .write_backed(UserAddress::new(address + done as u64), &buffer[..read])
                 {
                     return abandon_mapping(
                         memory,
@@ -640,10 +712,7 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
         }
     }
     // The protection bits were validated above, so they fit a byte.
-    if memory
-        .map_user_protection(address, length as u64, prot as u8)
-        .is_err()
-    {
+    if !memory.map_protection(UserAddress::new(address), length as u64, prot as u8) {
         return abandon_mapping(
             memory,
             reservation,
@@ -653,26 +722,26 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
         );
     }
 
-    reservation.commit();
-    memory.record_page_backing(
-        address,
+    memory.commit_reservation(reservation);
+    memory.record_backing(
+        UserAddress::new(address),
         length as u64,
         kind.file_offset(),
         is_anonymous && is_shared,
     );
-    memory.describe_mapping(
-        address,
+    memory.describe_backed(
+        UserAddress::new(address),
         length as u64,
         None,
         new_mapping_flags(flags, prot, &state.host_vm_facts),
         identity,
     );
     if !fixed {
-        edit_cursors(memory, |values| {
-            values.mmap_next = values.mmap_next.max(end)
+        edit_user_cursors(memory, |values| {
+            values.mmap_next = values.mmap_next.max(UserAddress::new(end))
         });
     }
-    memory.physical_to_user(address).unwrap_or(address) as i64
+    address as i64
 }
 
 /// The protection bits mmap honours; it ignores every other bit (Linux's
@@ -821,16 +890,16 @@ pub(crate) fn non_regular_mmap_early_refusal(
 /// a failed mmap leaves the old mapping intact or unmapped. So the range is
 /// committed and then unmapped, as munmap leaves it
 /// (https://github.com/rrnewton/reverie/pull/1066).
-fn abandon_mapping(
-    memory: &GuestMemory,
-    reservation: crate::memory::PendingReservation,
+fn abandon_mapping<M: Mappings>(
+    memory: &M,
+    reservation: M::Reservation,
     address: u64,
     length: usize,
     result: i64,
 ) -> i64 {
-    reservation.commit();
-    let _ = memory.zero_lazily(address, length);
-    let _ = memory.unmap_user_range(address, length as u64);
+    memory.commit_reservation(reservation);
+    let _ = memory.zero_backed(UserAddress::new(address), length, true);
+    let _ = memory.unmap_backed(UserAddress::new(address), length as u64);
     result
 }
 
@@ -957,7 +1026,7 @@ impl MprotectOutcome {
 }
 
 // TODO-HUMAN-REVIEW(PR-132): Review KVM mprotect user-copy enforcement.
-pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> MprotectOutcome {
+pub(super) fn mprotect<M: Mappings + AddressSpace>(memory: &M, args: &[u64; 6]) -> MprotectOutcome {
     let address = args[0];
     let requested_length = args[1];
     let grows_down = libc::PROT_GROWSDOWN as u64;
@@ -995,7 +1064,7 @@ pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> Mprotect
         } else {
             PAGE_SIZE
         };
-        let found = memory.0.user_range_reaches_mapping(address, searched);
+        let found = memory.maps_anything(UserAddress::new(address), searched);
         return MprotectOutcome::nothing(negative_errno(if found {
             libc::EINVAL
         } else {
@@ -1025,11 +1094,7 @@ pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> Mprotect
     }
 }
 
-pub(super) fn mremap(
-    memory: &mut GuestMemory,
-    state: &mut LoadedStaticElf,
-    args: &[u64; 6],
-) -> i64 {
+pub(super) fn mremap(memory: &impl Mappings, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     // The source and a MREMAP_FIXED destination are user addresses (a window's,
     // in Linux's layout); the bookkeeping below is by physical address, and the
     // result is the user address of wherever the mapping ends up.
@@ -1050,10 +1115,10 @@ pub(super) fn mremap(
     {
         return negative_errno(libc::EINVAL);
     }
-    let Some(old_address) = memory.user_range_to_guest(user_address, old_length) else {
-        return negative_errno(libc::EINVAL);
-    };
-    if !memory.user_range_is_mapped(old_address, old_length) {
+    let old_address = user_address;
+    if !memory.backs(UserAddress::new(old_address), old_length)
+        || !memory.is_mapped(UserAddress::new(old_address), old_length)
+    {
         return negative_errno(libc::EINVAL);
     }
 
@@ -1063,14 +1128,16 @@ pub(super) fn mremap(
             let Ok(length) = usize::try_from(old_length - new_length) else {
                 return negative_errno(libc::ENOMEM);
             };
-            if memory.zero_raw(tail, length).is_err() {
+            if !memory.zero_backed(UserAddress::new(tail), length, false) {
                 return negative_errno(libc::EFAULT);
             }
         }
-        if memory
-            .remap_user_range(old_address, old_length, old_address, new_length)
-            .is_err()
-        {
+        if !memory.remap_backed(
+            UserAddress::new(old_address),
+            old_length,
+            UserAddress::new(old_address),
+            new_length,
+        ) {
             return negative_errno(libc::EFAULT);
         }
         return user_address as i64;
@@ -1085,28 +1152,36 @@ pub(super) fn mremap(
         // The grown range must stay one run of user addresses: growing across
         // the identity end or a window's end would reach pages with no user
         // address.
-        if new_end <= cursors(memory).mmap_limit
-            && memory.user_range_to_guest(user_address, new_length) == Some(old_address)
-            && memory.find_unmapped_user_range(old_end, new_end, extension_length) == Some(old_end)
+        if new_end <= user_cursors(memory).mmap_limit.get()
+            && memory.backs(UserAddress::new(user_address), new_length)
+            && memory.find_free(
+                UserAddress::new(old_end),
+                UserAddress::new(new_end),
+                extension_length,
+                false,
+            ) == Some(UserAddress::new(old_end))
         {
             let Ok(extension) = usize::try_from(new_length - old_length) else {
                 return negative_errno(libc::ENOMEM);
             };
-            let Ok(reservation) = memory.reserve_remap_region(old_end, extension as u64) else {
+            let Some(reservation) = memory.begin_remap(UserAddress::new(old_end), extension as u64)
+            else {
                 return negative_errno(libc::ENOMEM);
             };
-            if memory.zero_raw(old_end, extension).is_err() {
+            if !memory.zero_backed(UserAddress::new(old_end), extension, false) {
                 return negative_errno(libc::ENOMEM);
             }
-            if memory
-                .remap_user_range(old_address, old_length, old_address, new_length)
-                .is_err()
-            {
+            if !memory.remap_backed(
+                UserAddress::new(old_address),
+                old_length,
+                UserAddress::new(old_address),
+                new_length,
+            ) {
                 return negative_errno(libc::ENOMEM);
             }
-            reservation.commit();
-            edit_cursors(memory, |values| {
-                values.mmap_next = values.mmap_next.max(new_end)
+            memory.commit_reservation(reservation);
+            edit_user_cursors(memory, |values| {
+                values.mmap_next = values.mmap_next.max(UserAddress::new(new_end))
             });
             return user_address as i64;
         }
@@ -1116,10 +1191,10 @@ pub(super) fn mremap(
         return negative_errno(libc::ENOMEM);
     }
     let destination = if flags & libc::MREMAP_FIXED as u64 != 0 {
-        let Some(destination) = memory.user_range_to_guest(args[4], new_length) else {
+        if !memory.backs(UserAddress::new(args[4]), new_length) {
             return negative_errno(libc::EINVAL);
-        };
-        destination
+        }
+        args[4]
     } else {
         let Some(destination) = find_mremap_destination(memory, state, old_address, new_length)
         else {
@@ -1130,9 +1205,9 @@ pub(super) fn mremap(
     let Some(destination_end) = destination.checked_add(new_length) else {
         return negative_errno(libc::ENOMEM);
     };
-    if destination < BOOT_RESERVED_END
+    if destination < memory.placement().reserved_end.get()
         || !destination.is_multiple_of(PAGE_SIZE)
-        || destination_end > cursors(memory).mmap_limit
+        || destination_end > user_cursors(memory).mmap_limit.get()
         || destination < old_end && old_address < destination_end
     {
         return negative_errno(libc::EINVAL);
@@ -1150,36 +1225,40 @@ pub(super) fn mremap(
     };
     // Refuse a destination the remap below would refuse, before any byte is
     // copied or zeroed.
-    if memory.range_contains_retained_shared(destination, new_length_usize) {
+    if memory.contains_retained_shared(UserAddress::new(destination), new_length_usize) {
         return negative_errno(libc::EFAULT);
     }
-    let Ok(reservation) = memory.reserve_region(destination, new_length, RegionKind::Mmap) else {
+    let Some(reservation) = memory.begin_map(UserAddress::new(destination), new_length, false)
+    else {
         return negative_errno(libc::EFAULT);
     };
     // A shared anonymous mapping that moves keeps its offsets in its object
     // on Linux; the list of mappings reckons them from where it was made, so
     // it no longer knows them (`mapping_list::MappedObject::SharedAnonymous`).
-    for identity in memory.mapping_identities_in(old_address, old_length) {
+    for identity in memory.identities_in(UserAddress::new(old_address), old_length) {
         super::mapping_list::MappedObject::note_moved(&identity);
     }
     let mut bytes = vec![0; copy_length];
-    if memory.read_raw(old_address, &mut bytes).is_err()
-        || memory.zero_raw(destination, new_length_usize).is_err()
-        || memory.write_raw(destination, &bytes).is_err()
-        || memory.zero_raw(old_address, old_length_usize).is_err()
-        || memory
-            .remap_user_range(old_address, old_length, destination, new_length)
-            .is_err()
+    if !memory.read_backed(UserAddress::new(old_address), &mut bytes)
+        || !memory.zero_backed(UserAddress::new(destination), new_length_usize, false)
+        || !memory.write_backed(UserAddress::new(destination), &bytes)
+        || !memory.zero_backed(UserAddress::new(old_address), old_length_usize, false)
+        || !memory.remap_backed(
+            UserAddress::new(old_address),
+            old_length,
+            UserAddress::new(destination),
+            new_length,
+        )
     {
         return negative_errno(libc::EFAULT);
     }
-    reservation.commit();
+    memory.commit_reservation(reservation);
     if flags & libc::MREMAP_FIXED as u64 == 0 {
-        edit_cursors(memory, |values| {
-            values.mmap_next = values.mmap_next.max(destination_end)
+        edit_user_cursors(memory, |values| {
+            values.mmap_next = values.mmap_next.max(UserAddress::new(destination_end))
         });
     }
-    memory.physical_to_user(destination).unwrap_or(destination) as i64
+    destination as i64
 }
 
 /// `MADV_GUARD_INSTALL` (Linux 6.13, include/uapi/asm-generic/mman-common.h),
