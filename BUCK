@@ -2319,6 +2319,57 @@ rust_library(
     ],
 )
 
+# :reverie-inguest-liteinst with Cargo's `fixed-syscall-gates` added, as an
+# embedder that enables reverie-liteinst's feature of that name unifies it:
+# the runtime's syscall gates and signal restorers sit on one page at a
+# fixed address in every program image, and a seccomp filter the process
+# inherited stays beneath the runtime's. A separate variant rather than a
+# feature on the shared target, because Reverie's own preload links that
+# one and its Cargo build doesn't ask for fixed gates. One final image must
+# hold one reverie_inguest, so consumers pick exactly one variant.
+rust_library(
+    name = "reverie-inguest-liteinst-fixed-gates",
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
+    autocargo = {"ignore_rule": True},
+    compatible_with = [
+        "ovr_config//os:linux-arm64",
+        "ovr_config//os:linux-x86_64",
+    ],
+    crate = "reverie_inguest",
+    crate_root = "reverie-inguest/src/lib.rs",
+    features = [
+        "coordinator-rpc",
+        "fixed-syscall-gates",
+        "launcher",
+        "rcb-clock",
+    ],
+    named_deps = {"reverie": ":reverie"},
+    # The generic entry and installed-callback symbols are hidden per-image
+    # contracts (guest/tool_region_constructor.rs), so a shared object of this
+    # library cannot provide them; link it statically into each final image.
+    preferred_linkage = "static",
+    rustc_flags = select({
+        "DEFAULT": [],
+        LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        ":reverie-rpc-transport",
+        ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
+    ],
+)
+
 # :reverie-inguest-liteinst with Cargo's `allocator-fixture` feature (D2
 # prep): the diagnostic exports the allocator/stack fixture images carry
 # (for example ConstructorStackRecord and its query). Only
@@ -2340,6 +2391,55 @@ rust_library(
     features = [
         "allocator-fixture",
         "coordinator-rpc",
+        "launcher",
+        "rcb-clock",
+    ],
+    # GATED OFF (see header): excluded from CI selection and incompatible
+    # on every platform until D1c qualification and D2 bundle wiring.
+    labels = [ci.skip_target()],
+    named_deps = {"reverie": ":reverie"},
+    # The generic entry and installed-callback symbols are hidden per-image
+    # contracts (guest/tool_region_constructor.rs), so a shared object of this
+    # library cannot provide them; link it statically into each final image.
+    preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+        "ovr_config//os:macos",
+    ],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        ":reverie-rpc-transport",
+        ":reverie-syscalls",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
+    ],
+)
+
+# :reverie-inguest-liteinst-allocator-fixture with `fixed-syscall-gates`
+# added, for the fixture preload of an embedder whose Cargo manifest enables
+# that feature unconditionally: Cargo gives its fixture build fixed gates
+# too, so Buck must be able to say the same thing. GATED OFF exactly as the
+# variant above it is, with the same reason and the same way out.
+rust_library(
+    name = "reverie-inguest-liteinst-allocator-fixture-fixed-gates",
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_inguest",
+    crate_root = "reverie-inguest/src/lib.rs",
+    features = [
+        "allocator-fixture",
+        "coordinator-rpc",
+        "fixed-syscall-gates",
         "launcher",
         "rcb-clock",
     ],
@@ -3494,6 +3594,49 @@ rust_library(
     ],
 )
 
+# :reverie-liteinst-sitepatch with Cargo's `fixed-syscall-gates` added, over
+# :reverie-inguest-liteinst-fixed-gates, as Cargo's forwarding
+# (`fixed-syscall-gates = ["reverie-inguest/fixed-syscall-gates"]`) unifies
+# them. An embedder whose Cargo manifest enables that feature links this
+# variant; :reverie-liteinst-preload keeps the shared one, because its
+# manifest doesn't. One final image must hold one reverie_liteinst.
+rust_library(
+    name = "reverie-liteinst-sitepatch-fixed-gates",
+    srcs = glob(["reverie-liteinst/src/**/*.rs"]),
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_liteinst",
+    crate_root = "reverie-liteinst/src/lib.rs",
+    features = [
+        "fixed-syscall-gates",
+        "liteinst",
+    ],
+    # As :reverie-liteinst: selected_backing() needs the final image's link.
+    preferred_linkage = "static",
+    rustc_flags = select({
+        "DEFAULT": [],
+        LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        ":reverie",
+        ":reverie-inguest-liteinst-fixed-gates",  # @manual name:reverie_inguest
+        ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst",
+    ],
+)
+
 # :reverie-liteinst-sitepatch with Cargo's `allocator-fixture` feature
 # (D2 prep), over :reverie-inguest-liteinst-allocator-fixture, as Cargo's
 # forwarding (`allocator-fixture = ["reverie-inguest/allocator-fixture"]`)
@@ -3533,6 +3676,48 @@ rust_library(
         "fbsource//third-party/rust:tracing",
         ":reverie",
         ":reverie-inguest-liteinst-allocator-fixture",  # @manual name:reverie_inguest
+        ":reverie-rpc-transport",
+        "//hermetic_infra/reverie/liteinst:liteinst",
+    ],
+)
+
+# :reverie-liteinst-sitepatch-allocator-fixture with `fixed-syscall-gates`
+# added, over the fixed-gate inguest fixture variant, as Cargo's forwarding
+# unifies them. Reverie's own fixture preload keeps the shared variant.
+# GATED OFF exactly as the variant above it is.
+rust_library(
+    name = "reverie-liteinst-sitepatch-allocator-fixture-fixed-gates",
+    srcs = glob(["reverie-liteinst/src/**/*.rs"]),
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_liteinst",
+    crate_root = "reverie-liteinst/src/lib.rs",
+    features = [
+        "allocator-fixture",
+        "fixed-syscall-gates",
+        "liteinst",
+    ],
+    # GATED OFF (see header): excluded from CI selection and incompatible
+    # on every platform until D1c qualification and D2 bundle wiring.
+    labels = [ci.skip_target()],
+    # As :reverie-liteinst: selected_backing() needs the final image's link.
+    preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+        "ovr_config//os:macos",
+    ],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        ":reverie",
+        ":reverie-inguest-liteinst-allocator-fixture-fixed-gates",  # @manual name:reverie_inguest
         ":reverie-rpc-transport",
         "//hermetic_infra/reverie/liteinst:liteinst",
     ],

@@ -155,7 +155,24 @@ unsafe fn install_in_process_trap(config: &RuntimeConfig, backing: StackBacking)
     // the raw gate, so that no Tool callback has to.
     #[cfg(feature = "coordinator-rpc")]
     crate::guest::pidfd_self::initialize_before_runtime_filter();
-    unsafe { filter.install() }?;
+    // A filter the process inherited can answer the seccomp call itself,
+    // errno 0 included, and the install below would trust that 0. Count
+    // first, then prove the runtime's filter is there
+    // (`trap::inherited_filter::prove_runtime_filter`).
+    let filters_before = crate::r#unsafe::seccomp_filter_count();
+    if filters_before.is_none() {
+        return Err(io::Error::other(
+            "the runtime can't read this process's seccomp filter count, so it \
+             can't prove its own filter is installed",
+        ));
+    }
+    unsafe { filter.install() }.map_err(|error| {
+        io::Error::other(format!(
+            "the runtime couldn't install its seccomp filter: {}",
+            crate::guest::support::describe_io_error(&error)
+        ))
+    })?;
+    trap::inherited_filter::prove_runtime_filter(filters_before).map_err(io::Error::other)?;
     if config.restrict_signal_return {
         trap::set_signal_return_restricted();
     }

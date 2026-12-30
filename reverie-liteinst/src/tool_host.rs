@@ -155,7 +155,9 @@ impl HostRuntime for LiteinstRuntime {
 /// Install a concrete Reverie tool in this guest and connect it to its coordinator.
 ///
 /// The caller is normally a tool-specific preload DSO. It must invoke this
-/// before application threads start and before any seccomp filter is active.
+/// before application threads start. A seccomp filter the process inherited
+/// may already be active: the runtime's filter stacks on it, and the
+/// installer names one that traps a syscall the runtime itself makes.
 /// Use [`crate::declare_fixed_tool_allocator!`] in a true preload root, after
 /// authenticated fixed-region startup, or an explicit legacy allocator
 /// declaration for an embedded Tool. Missing or duplicate per-image backing
@@ -1523,17 +1525,6 @@ where
     // admission below; private-initial installs adopt their page instead.
     #[cfg(feature = "fixed-syscall-gates")]
     let mut fixed_install = FixedGateInstallation { complete: false };
-    // SAFETY: the installing thread, before application threads; the count
-    // issues raw syscalls through the trusted gate.
-    #[cfg(feature = "fixed-syscall-gates")]
-    if !private_initial
-        && unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() } != Some(0)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-        ));
-    }
     install_try!(crate::syscall_fallback::initialize());
     #[cfg(feature = "exec-private-init")]
     let mut restored_tool = None;
@@ -1653,19 +1644,17 @@ where
     install_try!(runtime::preflight_instruction_faulting(
         instruction_subscriptions
     ));
-    // Publish only after faulting admission, re-checking the filter state
-    // Tool code in the window could have changed. Still before vDSO
-    // patching, signal-state preparation and every runtime signal action
-    // or filter, which must select this page.
+    // Publish only after faulting admission. Still before vDSO patching,
+    // signal-state preparation and every runtime signal action or filter,
+    // which must select this page. This branch doesn't run today: every
+    // caller passes an initial image, and ordinary installation goes
+    // through the shared installer, which stacks on an inherited filter
+    // and names what it can't serve. A private install adopts its page
+    // under a qualified filter instead, and it ends a failure with no
+    // diagnostic on purpose, because neither standard error nor the Tool
+    // socket can be trusted inside that authenticated interval.
     #[cfg(feature = "fixed-syscall-gates")]
     if !private_initial {
-        // SAFETY: as the early check above, on the installing thread.
-        if unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() } != Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "fixed syscall gates refuse an inherited or unreadable seccomp filter state",
-            ));
-        }
         install_try!(unsafe { reverie_inguest::trap::prepare_fixed_gates() });
     }
     // A launcher that sends tool data puts the selection in the bootstrap,
@@ -1838,8 +1827,10 @@ impl Drop for FixedGateInstallation {
     fn drop(&mut self) {
         if !self.complete && reverie_inguest::trap::fixed_gates_published() {
             unsafe {
-                // Even stderr may be a full blocking pipe. Publication has
-                // made returning unsafe, so diagnostics cannot precede exit.
+                // This guard serves private installs, whose authenticated
+                // interval can't trust standard error or the Tool socket, so
+                // the exit carries no reason. The shared installer's guard
+                // does name its reason, through a write that never waits.
                 raw_syscall6(libc::SYS_exit_group, [127, 0, 0, 0, 0, 0]);
                 core::arch::asm!("ud2", options(noreturn));
             }
@@ -1962,13 +1953,14 @@ mod mapped_successor_binding_tests {
 
     #[test]
     fn mapped_digests_from_verified_state_are_faithful() {
+        use std::io::Read;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
         use reverie_rpc_transport::BlockingRpcClient;
         use reverie_rpc_transport::initial_image::config_digest;
         use reverie_rpc_transport::successor::ExpectedSuccessor;
         use reverie_rpc_transport::successor::SuccessorRequest;
-        use std::io::Read;
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
 
         let config = reverie_rpc_transport::codec::encode(&73_u64).unwrap();
         let state_bytes: &[u8] = b"selected-state-bytes";

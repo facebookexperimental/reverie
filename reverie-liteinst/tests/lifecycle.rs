@@ -127,13 +127,22 @@ async fn run_shared_handler_control(
     (result, global, peers)
 }
 
-fn assert_shared_handler_owner(result: &std::process::Output, global: &SharedHandlerGlobal) {
+/// `stderr` is the run's whole expected standard error.
+fn assert_shared_handler_owner(
+    result: &std::process::Output,
+    global: &SharedHandlerGlobal,
+    stderr: &str,
+) {
     assert_eq!(
         result.stdout,
         b"shared handler: callbacks=2 owner=stable LI=2 shared=2 wrong-global=4 reentry=2 outer=1\n",
         "{result:?}",
     );
-    assert!(result.stderr.is_empty(), "{result:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr),
+        stderr,
+        "{result:?}"
+    );
     let requests = global.requests.lock().unwrap();
     assert_eq!(
         requests.len(),
@@ -153,7 +162,7 @@ fn assert_shared_handler_owner(result: &std::process::Output, global: &SharedHan
 async fn installed_shared_and_liteinst_accessors_retain_the_real_tool_and_rpc_owner() {
     let (result, global, peers) = run_shared_handler_control("shared-handler-owner").await;
     assert_eq!(result.status.code(), Some(0), "{result:?}");
-    assert_shared_handler_owner(&result, &global);
+    assert_shared_handler_owner(&result, &global, "");
     let source = global.requests.lock().unwrap()[0].0;
     assert_eq!(
         peers,
@@ -167,7 +176,14 @@ async fn installed_shared_and_liteinst_accessors_retain_the_real_tool_and_rpc_ow
 async fn whole_fixed_install_duplicate_is_terminal_after_actual_first_owner_observations() {
     let (result, global, peers) = run_shared_handler_control("shared-handler-duplicate").await;
     assert_eq!(result.status.code(), Some(127), "{result:?}");
-    assert_shared_handler_owner(&result, &global);
+    // The duplicate's failure, in a process whose fixed page the first
+    // installation published, is named as it ends the process.
+    assert_shared_handler_owner(
+        &result,
+        &global,
+        "reverie-inguest: installation failed after the fixed syscall gates were published, \
+         so the process ends: coordinator FD reserved twice\n",
+    );
     let source = global.requests.lock().unwrap()[0].0;
     assert_eq!(peers.first(), Some(&source));
     // A later duplicate attempt may connect before its terminal refusal.

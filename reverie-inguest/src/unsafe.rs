@@ -257,9 +257,386 @@ pub(crate) fn paused_signal_restorer_return_ip() -> u64 {
 }
 
 /// This process's seccomp filter count, if it can be read.
-#[cfg(feature = "coordinator-rpc")]
 pub(crate) fn seccomp_filter_count() -> Option<u64> {
     // SAFETY: the scan issues raw syscalls through the trusted gate and
     // touches only its own buffers.
     unsafe { crate::guest::sigalrm::seccomp_filter_count() }
+}
+
+// ---------------------------------------------------------------------------
+// Inherited seccomp filters and the terminal report
+// (`trap::inherited_filter`).
+//
+// Every operation below is one fixed syscall through the trusted gate, one
+// read of a kernel siginfo, or the installation reporter's own signal
+// action. No caller chooses a syscall number, a handler or a pointer the
+// kernel writes through: buffers live here, byte slices are lent for exactly
+// their length, and descriptor numbers are numbers the kernel validates
+// itself, so no safe call can make the kernel touch Rust memory beyond what
+// the slice already names. The logical hazards stay with the caller and are
+// said in each doc comment, because blocking signals or replacing the
+// SIGSYS action at the wrong moment ends or deafens the process without
+// ever being unsound.
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+use std::io;
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+use crate::guest::support::KernelSigaction;
+use crate::trap::inherited_filter::SeccompTrap;
+use crate::trap::raw_syscall6;
+
+/// Blocks every signal of the calling thread, for good.
+///
+/// The terminal report wants this so a SIGPIPE from a reader that is gone
+/// cannot end the process before its caller does. Nothing here restores the
+/// mask, so calling it outside the way to ending the process leaves the
+/// thread deaf.
+pub(crate) fn block_every_signal() {
+    let every = u64::MAX;
+    // SAFETY: rt_sigprocmask reads the 8-byte set named here, which lives
+    // across the call, and writes nothing (no old mask is asked for). The
+    // call returns through its original stack, as raw_syscall6 requires.
+    let _ = unsafe {
+        raw_syscall6(
+            libc::SYS_rt_sigprocmask,
+            [
+                libc::SIG_BLOCK as u64,
+                (&raw const every) as u64,
+                0,
+                core::mem::size_of::<u64>() as u64,
+                0,
+                0,
+            ],
+        )
+    };
+}
+
+/// One plain `write` of `bytes` to descriptor `fd`, with the kernel's result.
+///
+/// A regular file or block device waits for storage here, never for a
+/// reader; choosing which descriptors may get this form is
+/// `trap::inherited_filter::write_without_waiting`'s job.
+pub(crate) fn terminal_write(fd: libc::c_int, bytes: &[u8]) -> i64 {
+    // SAFETY: the kernel reads at most bytes.len() bytes from the slice,
+    // which stays live and unaliased across the call, and it validates the
+    // descriptor number itself.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_write,
+            [
+                fd as u64,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// One `pwritev2(RWF_NOWAIT)` of `bytes` on `fd` at its current position,
+/// with the kernel's result.
+///
+/// Behind `terminal_write`'s contract, plus the one-element vector, which
+/// lives here. The offset -1 writes at the current position, as write(2)
+/// does (fs/read_write.c, pwritev2 with pos -1).
+pub(crate) fn terminal_write_nowait(fd: libc::c_int, bytes: &[u8]) -> i64 {
+    let vector = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: the vector names exactly the slice and both stay live across
+    // the call; the kernel validates the descriptor number itself.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_pwritev2,
+            [
+                fd as u64,
+                (&raw const vector) as u64,
+                1,
+                u64::MAX,
+                0,
+                libc::RWF_NOWAIT as u64,
+            ],
+        )
+    }
+}
+
+/// The 256-byte `struct statx` Linux wrote for `fd`, when
+/// `statx(AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE)` answered 0.
+///
+/// The buffer is this function's own, aligned as the kernel struct is
+/// (include/uapi/linux/stat.h), and a failure returns nothing rather than a
+/// buffer the kernel may have left half written. What the mask and mode in
+/// it may be trusted to say is the caller's reading, in
+/// `trap::inherited_filter::file_kind`.
+pub(crate) fn terminal_statx(fd: libc::c_int) -> Option<[u8; 256]> {
+    #[repr(C, align(8))]
+    struct Statx([u8; 256]);
+    let mut statx = Statx([0; 256]);
+    // SAFETY: the kernel writes the whole 256-byte statx into the buffer
+    // named here and nothing else; the empty path is a static
+    // NUL-terminated string, and the descriptor number is the kernel's to
+    // validate.
+    let answered = unsafe {
+        raw_syscall6(
+            libc::SYS_statx,
+            [
+                fd as u64,
+                c"".as_ptr() as u64,
+                (libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC) as u64,
+                u64::from(libc::STATX_TYPE),
+                (&raw mut statx) as u64,
+                0,
+            ],
+        )
+    } == 0;
+    answered.then_some(statx.0)
+}
+
+/// `fcntl(fd, F_GETPIPE_SZ)`, with the kernel's result: only a pipe or FIFO
+/// answers it with a size, from memory.
+pub(crate) fn terminal_pipe_size(fd: libc::c_int) -> i64 {
+    // SAFETY: numeric operands only, so the kernel touches no Rust memory,
+    // and it validates the descriptor number itself.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_GETPIPE_SZ as u64, 0, 0, 0, 0],
+        )
+    }
+}
+
+/// The `SO_TYPE` of `fd`, when `getsockopt` answered 0: only a socket
+/// answers it, from memory. A zero type comes back as written, because a
+/// policy that answers with errno 0 fills in nothing and the caller is the
+/// one that knows zero isn't an answer.
+pub(crate) fn terminal_socket_type(fd: libc::c_int) -> Option<libc::c_int> {
+    let mut socket_type: libc::c_int = 0;
+    let mut length = core::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most the length named here into
+    // socket_type and the length itself into length, both this function's
+    // own, and it validates the descriptor number itself.
+    let answered = unsafe {
+        raw_syscall6(
+            libc::SYS_getsockopt,
+            [
+                fd as u64,
+                libc::SOL_SOCKET as u64,
+                libc::SO_TYPE as u64,
+                (&raw mut socket_type) as u64,
+                (&raw mut length) as u64,
+                0,
+            ],
+        )
+    } == 0;
+    answered.then_some(socket_type)
+}
+
+/// Opens `path` write-only and non-blocking, with the kernel's result.
+///
+/// `path` must end in a NUL and hold no earlier one, which this checks
+/// rather than trusting, so the kernel's read of the name can't run past
+/// the slice: a path that doesn't qualify gets -EINVAL and no call is made.
+pub(crate) fn terminal_open_nonblocking(path: &[u8]) -> i64 {
+    let Some((&0, name)) = path.split_last() else {
+        return -i64::from(libc::EINVAL);
+    };
+    if name.contains(&0) {
+        return -i64::from(libc::EINVAL);
+    }
+    // SAFETY: the check above puts the name's only NUL at the slice's last
+    // byte, so the kernel reads the name inside the slice, and openat
+    // writes no Rust memory.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_openat,
+            [
+                libc::AT_FDCWD as u64,
+                path.as_ptr() as u64,
+                (libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC) as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Closes descriptor `fd`, ignoring the result.
+///
+/// Closing a number the process still needs is the caller's logical hazard;
+/// the terminal report closes only the description it just opened.
+pub(crate) fn terminal_close(fd: libc::c_int) {
+    // SAFETY: a numeric operand only, and the kernel validates the number.
+    let _ = unsafe { raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+}
+
+/// One `sendto(MSG_DONTWAIT | MSG_NOSIGNAL)` of `bytes` on `socket`, with
+/// the kernel's result: a full socket answers EAGAIN, and one whose reader
+/// is gone EPIPE, without SIGPIPE.
+pub(crate) fn terminal_send_nowait(socket: libc::c_int, bytes: &[u8]) -> i64 {
+    // SAFETY: the kernel reads at most bytes.len() bytes from the slice,
+    // which stays live across the call, and it validates the descriptor
+    // number itself.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_sendto,
+            [
+                socket as u64,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u64,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Ends the process at once with `code`, through the trusted gate. No
+/// destructor runs, and signal context is fine.
+pub(crate) fn exit_process(code: i32) -> ! {
+    // SAFETY: exit_group takes a numeric status and doesn't return; the
+    // helper spins rather than falling through if the kernel ever answered.
+    unsafe { crate::trap::exit_now(code) }
+}
+
+// Offsets of the SIGSYS fields of a 64-bit Linux `siginfo_t`
+// (include/uapi/asm-generic/siginfo.h): `si_errno` at 4, then the union at
+// 16, whose `_sigsys` member is `_call_addr`, `_syscall` and `_arch`. For a
+// seccomp trap Linux sets `si_errno` to the filter's SECCOMP_RET_DATA and
+// `_call_addr` to the address after the syscall instruction
+// (kernel/signal.c `force_sig_seccomp`).
+const SIGINFO_ERRNO: usize = 4;
+const SIGINFO_CALL_ADDR: usize = 16;
+const SIGINFO_SYSCALL: usize = 24;
+
+/// The SIGSYS fields of `info`, read as a seccomp trap's.
+///
+/// This stays unsafe where the operations above didn't, because no check
+/// here can tell a kernel siginfo from any other address. Its production
+/// callers are the runtime's own SIGSYS handlers, in the unsafe block that
+/// already reads `si_code` from the same frame.
+///
+/// # Safety
+/// `info` must point to a readable kernel `siginfo_t` that stays live and
+/// unmutated for the call. The fields are only meaningful for a seccomp
+/// SIGSYS (`si_code` `SYS_SECCOMP`); reading them from another siginfo is
+/// sound and says nothing.
+pub(crate) unsafe fn seccomp_trap(info: *const libc::siginfo_t) -> SeccompTrap {
+    let base = info.cast::<u8>();
+    // SAFETY: the caller guarantees a readable siginfo_t, every offset is
+    // inside its 128 bytes, and the reads are unaligned, so the frame's
+    // alignment isn't assumed either.
+    unsafe {
+        SeccompTrap {
+            call_address: base.add(SIGINFO_CALL_ADDR).cast::<u64>().read_unaligned(),
+            number: i64::from(base.add(SIGINFO_SYSCALL).cast::<i32>().read_unaligned()),
+            data: base.add(SIGINFO_ERRNO).cast::<u32>().read_unaligned(),
+        }
+    }
+}
+
+/// The SIGSYS action the kernel reported when the installation reporter
+/// replaced it. Opaque on purpose: only
+/// [`install_installation_reporter`] can fill one in, and its default is
+/// the zeroed action, so safe code can't hand
+/// [`restore_sigsys_action`] a handler or restorer of its choosing.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+#[derive(Default)]
+pub(crate) struct RecordedSigsysAction(KernelSigaction);
+
+/// Installs the installation reporter as the SIGSYS action, every signal
+/// blocked while it runs, and hands back the action it replaced when
+/// `previous` asks for one.
+///
+/// The handler is fixed here rather than chosen by the caller, which is
+/// what makes this safe to call: it reads only the frame the kernel gives
+/// it, writes through the terminal report and ends the process, so no
+/// signal it takes can reach Rust state it doesn't own. Replacing a SIGSYS
+/// action the runtime still needs would end the process at the next trap
+/// instead of serving it, and the shared installer's ordering is what
+/// keeps that from happening.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn install_installation_reporter(
+    previous: Option<&mut RecordedSigsysAction>,
+) -> io::Result<()> {
+    let action = KernelSigaction {
+        handler: report_installation_trap as *const () as u64,
+        flags: (libc::SA_SIGINFO | crate::signal::SA_RESTORER) as u64,
+        // The handler never returns, so its restorer is never reached; the
+        // runtime's private one is named because Linux requires a restorer
+        // with SA_RESTORER, not because anything returns through it.
+        restorer: crate::signal::signal_restorer(),
+        mask: u64::MAX,
+    };
+    // SAFETY: the action and the previous-action buffer are this call's own
+    // or the caller's exclusive reference, and the handler it names is the
+    // one argued above.
+    unsafe {
+        crate::signal::raw_sigaction(
+            libc::SIGSYS,
+            Some(&action),
+            previous.map(|recorded| &mut recorded.0),
+        )
+    }
+    .map_err(io::Error::from_raw_os_error)
+}
+
+/// Lets SIGSYS through to the calling thread again.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn unblock_sigsys() -> io::Result<()> {
+    let sigsys = 1_u64 << (libc::SIGSYS - 1);
+    // SAFETY: the 8-byte set lives across the call and no old mask is
+    // asked for, so the kernel writes no Rust memory.
+    unsafe { crate::signal::raw_sigprocmask(libc::SIG_UNBLOCK, Some(&sigsys), None) }
+        .map_err(io::Error::from_raw_os_error)
+}
+
+/// Puts `previous` back as the SIGSYS action, but only while the
+/// installation reporter is still the action in place. Once the runtime's
+/// own handler has replaced it, this does nothing.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn restore_sigsys_action(previous: &RecordedSigsysAction) {
+    let mut current = KernelSigaction::default();
+    // SAFETY: a query into this function's own buffer, then at most the
+    // caller's recorded earlier action, which the kernel itself wrote when
+    // the reporter replaced it.
+    unsafe {
+        if crate::signal::raw_sigaction(libc::SIGSYS, None, Some(&mut current)).is_ok()
+            && current.handler == report_installation_trap as *const () as u64
+        {
+            let _ = crate::signal::raw_sigaction(libc::SIGSYS, Some(&previous.0), None);
+        }
+    }
+}
+
+/// The installation reporter's SIGSYS handler.
+///
+/// # Safety
+/// Only the kernel calls this, on a real SIGSYS, with the frame it made.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+unsafe extern "C" fn report_installation_trap(
+    signal_number: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _context: *mut libc::c_void,
+) {
+    if signal_number != libc::SIGSYS || info.is_null() {
+        exit_process(126);
+    }
+    // SAFETY: the kernel made this frame for this signal and keeps it live
+    // while the handler runs, and the null case ended above.
+    let (code, trap) = unsafe { ((*info).si_code, seccomp_trap(info)) };
+    if code != crate::trap::SYS_SECCOMP_CODE {
+        // A SIGSYS another process sent: ended as the runtime's own handler
+        // ends it.
+        exit_process(126);
+    }
+    crate::trap::inherited_filter::refuse_trapped_runtime_call(
+        &trap,
+        crate::trap::inherited_filter::TrapPhase::Installing,
+    )
 }

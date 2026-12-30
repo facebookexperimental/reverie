@@ -50,6 +50,7 @@ pub mod frame;
 #[cfg(not(target_arch = "x86_64"))]
 #[path = "trap/frame_aarch64.rs"]
 pub mod frame;
+pub(crate) mod inherited_filter;
 mod panic_report;
 #[cfg(target_arch = "x86_64")]
 mod pkru;
@@ -152,9 +153,11 @@ pub fn is_runtime_text(addr: u64) -> bool {
 ///
 /// # Safety
 /// The owner must call at its single FullTool installation boundary, before
-/// any kernel-visible runtime signal action or filter is installed and
-/// before any patched site can be reached, while no other thread can
-/// prepare or alter the mapping. No inherited/foreign filter is admitted.
+/// any kernel-visible runtime signal action that can return or filter is
+/// installed and before any patched site can be reached, while no other
+/// thread can prepare or alter the mapping. A filter the process inherited
+/// may lie beneath: the runtime's filter, installed over it, admits only the
+/// page's gates (`inherited_filter`).
 /// Later installation failure must terminate through the selected gate; the
 /// page must never be unmapped or reverted after successful publication.
 pub unsafe fn prepare_fixed_gates() -> io::Result<()> {
@@ -197,7 +200,7 @@ pub(crate) fn prepare_private_signal_features() -> io::Result<bool> {
     frame::initialize()?;
     Ok(false)
 }
-const SYS_SECCOMP_CODE: libc::c_int = 1;
+pub(crate) const SYS_SECCOMP_CODE: libc::c_int = 1;
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
@@ -1298,7 +1301,7 @@ pub fn dispatch_direct(number: i64, args: [u64; 6], instruction_pointer: u64) ->
     }
 }
 
-unsafe fn exit_now(code: i32) -> ! {
+pub(crate) unsafe fn exit_now(code: i32) -> ! {
     let _ = unsafe { raw_syscall6(libc::SYS_exit_group, [code as u64, 0, 0, 0, 0, 0]) };
     loop {
         core::hint::spin_loop();
@@ -1373,17 +1376,30 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 ) {
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-133): Review fail-closed SIGSYS provenance validation.
-    if signal_number != libc::SIGSYS
-        || info.is_null()
-        || context.is_null()
-        || unsafe { (*info).si_code } != SYS_SECCOMP_CODE
-    {
-        unsafe { exit_now(126) };
-    }
+    // Read the trap's fields with the code that proves it is one, from the
+    // frame the kernel made for this signal. They aren't acted on until the
+    // inherited-filter check below, and a siginfo that isn't a seccomp trap
+    // ends the process here without anyone believing them.
+    let trap = if signal_number == libc::SIGSYS && !info.is_null() && !context.is_null() {
+        let (code, trap) = unsafe { ((*info).si_code, crate::r#unsafe::seccomp_trap(info)) };
+        (code == SYS_SECCOMP_CODE).then_some(trap)
+    } else {
+        None
+    };
+    let Some(trap) = trap else {
+        unsafe { exit_now(126) }
+    };
 
     #[cfg(feature = "exec-private-init")]
     if unsafe { crate::guest::exec_private::relay_private_signal(signal_number, info, context) } {
         return;
+    }
+
+    // A filter the process inherited trapped a syscall the runtime made
+    // through its own gate or restorer, which the runtime cannot go on
+    // without (`inherited_filter`).
+    if inherited_filter::trapped_runtime_call(&trap) {
+        inherited_filter::refuse_trapped_runtime_call(&trap, inherited_filter::TrapPhase::Running);
     }
 
     // Reentrancy guard: a trapped syscall inside the handler is a bug (the
@@ -2000,12 +2016,24 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
 ) {
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-133): Review fail-closed SIGSYS provenance validation.
-    if signal_number != libc::SIGSYS
-        || info.is_null()
-        || context.is_null()
-        || unsafe { (*info).si_code } != SYS_SECCOMP_CODE
-    {
-        unsafe { exit_now(126) };
+    // Read the trap's fields with the code that proves it is one, from the
+    // frame the kernel made for this signal. They aren't acted on until the
+    // inherited-filter check below, and a siginfo that isn't a seccomp trap
+    // ends the process here without anyone believing them.
+    let trap = if signal_number == libc::SIGSYS && !info.is_null() && !context.is_null() {
+        let (code, trap) = unsafe { ((*info).si_code, crate::r#unsafe::seccomp_trap(info)) };
+        (code == SYS_SECCOMP_CODE).then_some(trap)
+    } else {
+        None
+    };
+    let Some(trap) = trap else {
+        unsafe { exit_now(126) }
+    };
+
+    // As on x86-64: a filter the process inherited trapped the runtime's own
+    // syscall (`inherited_filter`).
+    if inherited_filter::trapped_runtime_call(&trap) {
+        inherited_filter::refuse_trapped_runtime_call(&trap, inherited_filter::TrapPhase::Running);
     }
 
     // Reentrancy guard: a trapped syscall inside the handler is a bug (the

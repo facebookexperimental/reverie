@@ -2187,20 +2187,8 @@ fn sigalrm_inherited_filter_guest(path: &Path) {
         )
     };
     assert_eq!(added, 0);
-    if cfg!(feature = "fixed-syscall-gates") {
-        // Fixed gates refuse installation under any inherited filter,
-        // before the gate page or a dispatcher is published.
-        let error = unsafe { reverie_liteinst::install_tool::<CounterTool>(path) }.unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-        assert_eq!(
-            error.to_string(),
-            "fixed syscall gates refuse an inherited or unreadable seccomp filter state"
-        );
-        assert!(!reverie_inguest::trap::fixed_gates_published());
-        assert!(!reverie_inguest::trap::has_dispatcher());
-        println!("sigalrm-inherited-filter-ok");
-        return;
-    }
+    // With fixed gates as without: installation stacks on the inherited
+    // filter, and handlers stay unadmitted.
     unsafe { reverie_liteinst::install_tool::<CounterTool>(path) }.unwrap();
     assert!(!reverie_inguest::guest::sigalrm::admitted());
     assert_eq!(
@@ -3670,7 +3658,28 @@ pub fn main() {
         Some("fixed-gates") => fixed_gates_guest::run(Path::new(&path)),
         Some("fixed-gate-collision") => fixed_gates_guest::collision(Path::new(&path)),
         Some("fixed-gate-inherited-filter") => {
-            fixed_gates_guest::inherited_filter(Path::new(&path))
+            fixed_gates_guest::inherited_filter(Path::new(&path), false)
+        }
+        Some("fixed-gate-inherited-trap-filter") => {
+            fixed_gates_guest::inherited_trap_filter(Path::new(&path))
+        }
+        Some("fixed-gate-inherited-late-trap-filter") => {
+            fixed_gates_guest::inherited_late_trap_filter(Path::new(&path))
+        }
+        Some("fixed-gate-inherited-rearm-trap-filter") => {
+            fixed_gates_guest::inherited_rearm_trap_filter(Path::new(&path))
+        }
+        Some("fixed-gate-inherited-faked-seccomp-filter") => {
+            fixed_gates_guest::inherited_faked_seccomp_filter(Path::new(&path))
+        }
+        Some("fixed-gate-inherited-refused-seccomp-filter") => {
+            fixed_gates_guest::inherited_refused_seccomp_filter(Path::new(&path))
+        }
+        Some("fixed-gate-inherited-filter-patching") => {
+            fixed_gates_guest::inherited_filter(Path::new(&path), true)
+        }
+        Some("fixed-gate-inherited-exact-clock") => {
+            fixed_gates_guest::inherited_exact_clock(Path::new(&path))
         }
         Some("fixed-gate-invalid-site-patching") => {
             fixed_gates_guest::invalid_site_patching(Path::new(&path))
@@ -3679,6 +3688,17 @@ pub fn main() {
             fixed_gates_guest::invalid_straddler_ticks(Path::new(&path))
         }
         Some("fixed-gate-install-failure") => fixed_gates_guest::install_failure(Path::new(&path)),
+        Some("fixed-gate-install-failure-tool-output") => {
+            fixed_gates_guest::install_failure_with_tool_output(
+                Path::new(&path),
+                args.next()
+                    .expect("Tool output socket")
+                    .to_str()
+                    .expect("UTF-8 descriptor number")
+                    .parse()
+                    .expect("descriptor number"),
+            )
+        }
         Some("fixed-gate-connect-failure") => fixed_gates_guest::connect_failure(Path::new(&path)),
         Some("guest") => guest(Path::new(&path)),
         Some("same-tool") => same_tool_guest::run(

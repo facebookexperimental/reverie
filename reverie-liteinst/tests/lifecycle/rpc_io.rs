@@ -86,7 +86,7 @@ async fn outside_callback_accessor_is_terminal_without_wire_or_handler(mode: &st
     // A valid matching-global probe follows these five completed exchanges.
     // No issue after a normal joined drain excludes a partial extra frame;
     // this exact request list also excludes a complete additional request.
-    assert_shared_handler_owner(&output, &global);
+    assert_shared_handler_owner(&output, &global, "");
     let source = global.requests.lock().unwrap()[0].0;
     assert_eq!(*admission.peers.lock().unwrap(), [source]);
 }

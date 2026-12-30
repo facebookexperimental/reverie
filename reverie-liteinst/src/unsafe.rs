@@ -436,3 +436,80 @@ impl ClockCounter {
         }
     }
 }
+
+/// Guest fixture helpers for the fixed-gate inherited-filter cases. Each is
+/// one fixed call whose buffers live here or in the caller's exclusive
+/// slice, so safe code can't make the kernel touch Rust memory beyond what
+/// the argument already names.
+#[doc(hidden)]
+pub mod guest_fixed_gates {
+    /// Keeps Linux from dumping this process's core if it dies by a signal:
+    /// a core limit of 1 aborts even a piped core_pattern (fs/coredump.c
+    /// `coredump_pipe`). `PR_SET_DUMPABLE` 0 would not do, because it makes
+    /// the process's own `/proc/self/auxv` unreadable to it.
+    pub fn refuse_core_dumps() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the kernel fills this live local and touches nothing else.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) },
+            0
+        );
+        // Only the soft limit moves, and never above the hard one: a host
+        // whose hard limit is 0 refuses an unprivileged raise. A soft limit
+        // of 0 still reaches a piped core_pattern, so that host may dump a
+        // core anyway; refusing to run there would be worse.
+        limit.rlim_cur = limit.rlim_max.min(1);
+        // SAFETY: the kernel reads this live local and writes nothing.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }, 0);
+    }
+
+    /// Loads `program` as a seccomp filter of the process's own, after
+    /// `PR_SET_NO_NEW_PRIVS`, as an unprivileged sandbox does. The filter is
+    /// irreversible, which is the fixture's point; it isn't unsound, since
+    /// the kernel copies the program before returning.
+    pub fn load_filter(program: &mut [libc::sock_filter]) {
+        let filter = libc::sock_fprog {
+            len: u16::try_from(program.len()).expect("seccomp program fits the kernel's length"),
+            filter: program.as_mut_ptr(),
+        };
+        // SAFETY: numeric prctl, then the kernel reads the live program
+        // named by this local descriptor and nothing else.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &filter),
+                0
+            );
+        }
+    }
+
+    /// This process's seccomp filter count, if it can be read.
+    pub fn seccomp_filter_count() -> Option<u64> {
+        // SAFETY: the scan issues raw syscalls through the trusted gate and
+        // touches only its own buffers.
+        unsafe { reverie_inguest::guest::sigalrm::seccomp_filter_count() }
+    }
+
+    /// The runtime's own getpid, through its trusted gate.
+    pub fn runtime_getpid() -> i64 {
+        // SAFETY: no operands, so the kernel touches no Rust memory, and
+        // the call returns through its original stack.
+        unsafe { reverie_inguest::trap::raw_syscall6(libc::SYS_getpid, [0; 6]) }
+    }
+
+    /// One guest `mkdir`, with the kernel's result.
+    pub fn mkdir(name: &std::ffi::CString) -> libc::c_int {
+        // SAFETY: a CString holds its only NUL at the end, so the kernel
+        // reads the name inside it.
+        unsafe { libc::mkdir(name.as_ptr(), 0o700) }
+    }
+
+    /// One guest `getppid`, through libc as guest code makes it.
+    pub fn guest_getppid() -> i64 {
+        // SAFETY: no memory operands.
+        unsafe { libc::syscall(libc::SYS_getppid) }
+    }
+}

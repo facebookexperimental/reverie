@@ -616,6 +616,23 @@ pub fn is_runtime_owned_fd(fd: libc::c_int) -> bool {
 /// reader that keeps reading always receives the whole message, even when a
 /// forked child still holds the socket open and no end-of-file comes.
 ///
+/// The runtime itself may send one more message on the socket: its terminal
+/// line (`trap::inherited_filter::report_terminal_reason`). When the runtime
+/// ends the process for a reason of its own (a failed installation after its
+/// fixed gates were published, or a syscall of its own that an inherited
+/// seccomp filter traps) and standard error did not take that line whole, it
+/// sends the same line here once, with `MSG_DONTWAIT | MSG_NOSIGNAL`, right
+/// before the process exits with status 127.
+/// - Format: one line of text that starts with `reverie-inguest: `, is at
+///   most 512 bytes long and ends in one newline. It carries no tag and no
+///   framing of the Tool's own; a reader tells it from the Tool's records by
+///   that prefix.
+/// - On a `SOCK_SEQPACKET` or `SOCK_DGRAM` socket it is one message. On a
+///   `SOCK_STREAM` socket a send cut short by a full buffer leaves part of
+///   the line, without its newline, as the stream's last bytes; a reader
+///   should treat a final line without its newline as cut short.
+/// - The send does not wait: on a socket without room the line is lost.
+///
 /// Only a socket is accepted (`InvalidInput` otherwise, leaving `fd` open), as
 /// for the coordinator connection: the guest can reach a regular file, pipe or
 /// FIFO through other names, such as `/proc/self/fd/<n>`, and truncate, map or
