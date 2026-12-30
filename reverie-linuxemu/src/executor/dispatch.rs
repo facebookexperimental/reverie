@@ -1195,6 +1195,54 @@ impl ElfExecutor {
         }
     }
 
+    /// Opens a callback's record for this call, before admission, so a
+    /// refusal is recorded too. An ordinary call gets a place with no
+    /// record, so it still shields the calls underneath it.
+    pub fn begin_lifecycle_call(
+        &mut self,
+        request: &SyscallRequest,
+        memory: &GuestMemory,
+    ) -> Option<LifecycleGuard> {
+        let cell = self.lifecycle_kind(request, memory).map(|kind| {
+            let key = reverie::provider::lifecycle::CallKey {
+                task: self.lifecycle_task_key(),
+                call: self.lifecycle_calls,
+            };
+            self.lifecycle_calls += 1;
+            // Open first, so the observer never runs under the cell lock.
+            let record = CallRecord::open(key, kind, self.lifecycle_observer.clone());
+            let cell = LifecycleCell::default();
+            *cell.0.lock().unwrap() = Some((record, None));
+            cell
+        });
+        Some(self.push_lifecycle(cell))
+    }
+
+    fn push_lifecycle(&mut self, cell: Option<LifecycleCell>) -> LifecycleGuard {
+        let id = self.lifecycle_stack_ids;
+        self.lifecycle_stack_ids += 1;
+        self.lifecycle_stack.push(id, cell.clone());
+        LifecycleGuard {
+            stack: self.lifecycle_stack.clone(),
+            id,
+            cell,
+        }
+    }
+
+    /// A place with no record, for a call that gets none of its own.
+    /// The synthetic first exec is that call: a hook injecting it mustn't
+    /// name endings on whatever sits underneath.
+    pub fn begin_unrecorded_call(&mut self) -> Option<LifecycleGuard> {
+        Some(self.push_lifecycle(None))
+    }
+
+    /// Names how the current callback's call ends if it never runs.
+    pub fn set_lifecycle_ending(&self, ending: reverie::provider::lifecycle::CallClose) {
+        if let Some(Some(cell)) = self.lifecycle_stack.current() {
+            cell.set_ending(ending);
+        }
+    }
+
     /// Installs the observer tests read lifecycle records through.
     pub fn set_lifecycle_observer(
         &mut self,
@@ -1236,19 +1284,27 @@ impl ElfExecutor {
         // This function owns the call record from issue until a staged
         // action or the pending exit takes it. A run error drops the local
         // record, which closes it as backend failure on every route.
-        let mut lifecycle = self.lifecycle_kind(request, memory).map(|kind| {
-            let key = reverie::provider::lifecycle::CallKey {
-                task: reverie::provider::lifecycle::TaskKey::Minted {
-                    tid: reverie::Pid::from_raw(self.state.tid),
-                    birth: self.task_generation,
-                },
-                call: self.lifecycle_calls,
-            };
-            self.lifecycle_calls += 1;
-            let mut record = CallRecord::open(key, kind, self.lifecycle_observer.clone());
+        // A callback's record comes out of its cell here, which is what
+        // issuing means. Routes with no callback open their own, so an
+        // unsubscribed call and a run with no Tool record the same way.
+        // Only the innermost call's record can be this call's, and an
+        // ordinary innermost call proves there isn't one. Opening our
+        // own happens solely with no callback on the stack.
+        let mut lifecycle = match self.lifecycle_stack.current() {
+            Some(Some(cell)) => cell.take(),
+            Some(None) => None,
+            None => self.lifecycle_kind(request, memory).map(|kind| {
+                let key = reverie::provider::lifecycle::CallKey {
+                    task: self.lifecycle_task_key(),
+                    call: self.lifecycle_calls,
+                };
+                self.lifecycle_calls += 1;
+                CallRecord::open(key, kind, self.lifecycle_observer.clone())
+            }),
+        };
+        if let Some(record) = &mut lifecycle {
             record.issue();
-            record
-        });
+        }
         let staged_before = self.process_action.is_some();
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)

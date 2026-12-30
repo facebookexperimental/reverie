@@ -473,3 +473,140 @@ fn lifecycle_completion_needs_the_key_of_the_call_that_staged_the_action() {
         ]
     );
 }
+
+#[test]
+fn lifecycle_a_call_that_never_runs_closes_with_its_named_ending() {
+    use reverie::provider::lifecycle::RefusalReason;
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let events = lifecycle_observer(&mut executor);
+    let task = lifecycle_task(&executor);
+    let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
+
+    // Dropped while it waited, with nobody naming an ending.
+    drop(executor.begin_lifecycle_call(&fork, &memory));
+    // A refusal keeps its own ending when parking names another.
+    let guard = executor.begin_lifecycle_call(&fork, &memory).unwrap();
+    executor.set_lifecycle_ending(CallClose::Refused(RefusalReason::NotAllowedInCallback));
+    executor.set_lifecycle_ending(CallClose::BackendFailure);
+    drop(guard);
+    // An ordinary call opens no record, but it still holds a place, so
+    // an ending named now can't reach a call underneath it.
+    let ordinary = executor.begin_lifecycle_call(
+        &SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]),
+        &memory,
+    );
+    assert!(ordinary.is_some());
+    executor.set_lifecycle_ending(CallClose::BackendFailure);
+    drop(ordinary);
+    drop(executor);
+    let closed = |call, close| {
+        LifecycleEvent::Closed(ClosedRecord::Call {
+            key: CallKey { task, call },
+            kind: CallKind::Fork,
+            issued: false,
+            close,
+        })
+    };
+    assert_eq!(
+        lifecycle_events(&events),
+        vec![
+            lifecycle_opened(task),
+            lifecycle_call(task, 0, CallKind::Fork),
+            closed(0, CallClose::Abandoned),
+            lifecycle_call(task, 1, CallKind::Fork),
+            closed(1, CallClose::Refused(RefusalReason::NotAllowedInCallback)),
+            lifecycle_task_closed(task, TaskClose::Dropped),
+        ]
+    );
+}
+
+#[test]
+fn lifecycle_the_executor_issues_the_callbacks_record_rather_than_a_second() {
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let events = lifecycle_observer(&mut executor);
+    let task = lifecycle_task(&executor);
+    let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
+
+    let guard = executor.begin_lifecycle_call(&fork, &memory);
+    assert!(executor.execute_checked(&fork, &memory).unwrap() > 0);
+    // The guard holds nothing now, so dropping it closes nothing.
+    drop(guard);
+    assert_eq!(
+        lifecycle_events(&events),
+        vec![
+            lifecycle_opened(task),
+            lifecycle_call(task, 0, CallKind::Fork)
+        ]
+    );
+    assert_eq!(executor.staged_call_key(), Some(CallKey { task, call: 0 }));
+}
+
+/// A hook that injects while an outer call waits can't orphan it. The
+/// inner call pushes its own place, even when it's ordinary, and the
+/// executor still issues the outer call's own record rather than a
+/// second, false one.
+#[test]
+fn lifecycle_a_hook_injection_keeps_the_outer_record() {
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let events = lifecycle_observer(&mut executor);
+    let task = lifecycle_task(&executor);
+    let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
+    let getpid = SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
+
+    let outer = executor.begin_lifecycle_call(&fork, &memory);
+    // The hook's ordinary call, refused or run, holds the stack's top.
+    let inner = executor.begin_lifecycle_call(&getpid, &memory);
+    executor.set_lifecycle_ending(CallClose::BackendFailure);
+    drop(inner);
+    // The outer call is innermost again, with no ending named on it.
+    assert!(executor.execute_checked(&fork, &memory).unwrap() > 0);
+    drop(outer);
+    assert_eq!(
+        lifecycle_events(&events),
+        vec![
+            lifecycle_opened(task),
+            lifecycle_call(task, 0, CallKind::Fork)
+        ]
+    );
+    assert_eq!(executor.staged_call_key(), Some(CallKey { task, call: 0 }));
+}
+
+/// An inner lifecycle call closes with its own ending, and the outer
+/// one keeps the ending named after the hook returns.
+#[test]
+fn lifecycle_inner_and_outer_endings_stay_apart() {
+    use reverie::provider::lifecycle::RefusalReason;
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let events = lifecycle_observer(&mut executor);
+    let fork = SyscallRequest::new(libc::SYS_fork as u64, [0; 6]);
+    let outer = executor.begin_lifecycle_call(&fork, &memory);
+    let inner = executor.begin_lifecycle_call(&fork, &memory);
+    executor.set_lifecycle_ending(CallClose::Refused(RefusalReason::NotAllowedInCallback));
+    drop(inner);
+    executor.set_lifecycle_ending(CallClose::Refused(RefusalReason::AlreadyEnding));
+    drop(outer);
+    let closes: Vec<_> = lifecycle_events(&events)
+        .iter()
+        .filter_map(|event| match event {
+            LifecycleEvent::Closed(ClosedRecord::Call { key, close, .. }) => {
+                Some((key.call, *close))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closes,
+        vec![
+            (1, CallClose::Refused(RefusalReason::NotAllowedInCallback)),
+            (0, CallClose::Refused(RefusalReason::AlreadyEnding)),
+        ]
+    );
+}

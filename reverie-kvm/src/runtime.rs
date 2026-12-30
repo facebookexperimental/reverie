@@ -950,6 +950,20 @@ trait GuestSyscallExecutor<T: Tool>:
         true
     }
 
+    /// Opens this callback's lifecycle record before admission. An
+    /// adapter that records nothing, such as a caller-supplied executor,
+    /// answers `None`. An ordinary call still gets a place.
+    fn begin_lifecycle_call(
+        &mut self,
+        _request: &SyscallRequest,
+        _memory: &GuestMemory,
+    ) -> Option<crate::executor::LifecycleGuard> {
+        None
+    }
+
+    /// Names how the innermost call ends if it never runs.
+    fn set_lifecycle_ending(&self, _ending: reverie::provider::lifecycle::CallClose) {}
+
     fn complete_injection<'a>(
         &'a mut self,
         _context: ToolContext<'a, T>,
@@ -1447,6 +1461,11 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         // describes that syscall, not this one.
         let _stale = self.executor.take_unsupported_refusal();
         if !self.signal_injection_allowed(request) {
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                ));
+
             // KvmGuest performs the same check before dispatch. Keep the
             // production executor fail-closed as well: a future Guest caller
             // must not execute an irreversible transition and only then learn
@@ -1479,6 +1498,11 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
             return Ok(ProviderOutcome::Return(result));
         }
         if !self.process_context.injected_signal_allowed(request) {
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                ));
+
             // A successful injected self-signal would become pending, but a
             // lifecycle callback has no transported userspace context in which
             // to run the structured hook or build a signal frame. Refuse before
@@ -1508,6 +1532,10 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
             return Ok(ProviderOutcome::Return(0));
         }
         if self.thread_ended_by_its_group() {
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::AlreadyEnding,
+                ));
             // Linux kills every other thread of a group that is exiting or
             // execing, and a syscall such a thread makes after that point never
             // returns to the caller. Answer the same for a call made after the
@@ -2041,6 +2069,28 @@ where
 
     fn ordinary_guard(&self) -> bool {
         *self.signal_guard.lock().unwrap() == SignalGuard::Ordinary
+    }
+
+    fn begin_lifecycle_call(
+        &mut self,
+        request: &SyscallRequest,
+        memory: &GuestMemory,
+    ) -> Option<crate::executor::LifecycleGuard> {
+        // The synthetic first exec gets no call record, because the
+        // root's task record says "start of run". It still needs a
+        // place, or a hook injecting it names endings underneath.
+        if matches!(
+            &self.process_context,
+            ProcessExecutionContext::InitialExec(expected)
+                if matches_initial_exec(expected, request)
+        ) {
+            return self.executor.begin_unrecorded_call();
+        }
+        self.executor.begin_lifecycle_call(request, memory)
+    }
+
+    fn set_lifecycle_ending(&self, ending: reverie::provider::lifecycle::CallClose) {
+        self.executor.set_lifecycle_ending(ending);
     }
 
     fn leftover(&self) -> Option<InjectionLeftover> {
@@ -2589,9 +2639,209 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
         };
         let _ = self.finish_injection(raw, plan).await;
     }
+    async fn inject_guarded<S: SyscallInfo>(
+        &mut self,
+        syscall: S,
+        opened: Option<crate::executor::LifecycleGuard>,
+    ) -> std::result::Result<i64, Errno> {
+        let request = SyscallRequest::from_syscall(syscall);
+        // The record opens before admission, so a call this callback
+        // refuses, or one the Tool drops while it waits to be admitted,
+        // is recorded too. A tail injection already opened its own.
+        let _lifecycle = match opened {
+            Some(guard) => Some(guard),
+            None => {
+                let guard = self.executor.begin_lifecycle_call(&request, &self.memory);
+                if self.timer_refusal_recorded {
+                    self.executor.set_lifecycle_ending(
+                        reverie::provider::lifecycle::CallClose::Refused(
+                            reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                        ),
+                    );
+                }
+                guard
+            }
+        };
+        if self
+            .committing_exec
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // `Tool::handle_exec_commit` may not inject: its exec can no
+            // longer fail, and a call made now would run between the exec's
+            // last fallible step and the image's replacement.
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                ));
+            self.signal_handler(HandlerSignal::RuntimeError(Error::ExecCommitInjection(
+                request.number(),
+            )));
+            return std::future::pending().await;
+        }
+        self.hold_timer_refusal().await;
+        self.admit_ordinary_operation().await;
+        self.executor.invalidate_polled_read_attempt();
+        self.unsupported_refusal = None;
+        self.injected_syscalls += 1;
+        if !self.executor.ordinary_injection_allowed(&request) {
+            if let Some(error) = self.executor.terminal_injection_refusal(&request) {
+                self.record_timer_refusal(error);
+                return std::future::pending().await;
+            }
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                ));
+            return Err(Errno::ENOSYS);
+        }
+        if injection_can_be_nonreturning(&request)
+            && self
+                .pending_child_starts
+                .lock()
+                .expect("KVM child-start lock poisoned")
+                .iter()
+                .any(PendingChildStart::is_pending)
+        {
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::AnotherChildStarting,
+                ));
+            return Err(Errno::ENOSYS);
+        }
+        // Admission comes first. A call this callback refuses, above all
+        // one a signal-dequeue hook makes, mustn't run a staged fork on
+        // its way to ENOSYS: finishing flushes signal effects, so the
+        // hook would be called again with the same effect still at the
+        // front. A leftover only finishes under the ordinary guard, so a
+        // nested observation hook can't run a staged fork in the middle of
+        // parked-signal selection.
+        if self.executor.ordinary_guard() {
+            self.finish_leftover().await;
+            // Finishing can start the child admission was judging, so the
+            // checks whose inputs it changes run again.
+            if injection_can_be_nonreturning(&request)
+                && self
+                    .pending_child_starts
+                    .lock()
+                    .expect("KVM child-start lock poisoned")
+                    .iter()
+                    .any(PendingChildStart::is_pending)
+            {
+                self.executor.set_lifecycle_ending(
+                    reverie::provider::lifecycle::CallClose::Refused(
+                        reverie::provider::lifecycle::RefusalReason::AnotherChildStarting,
+                    ),
+                );
+                return Err(Errno::ENOSYS);
+            }
+        }
+        if let Err(errno) = self.executor.prepare_signal_effects() {
+            let error = self
+                .executor
+                .with_signal_effects(Error::Reverie(errno.into()), None);
+            self.signal_handler(HandlerSignal::RuntimeError(error));
+            return std::future::pending().await;
+        }
+        self.admit_ordinary_operation().await;
+        // The syscall itself goes only through the run's Linux provider. Its
+        // `execute` future is awaited at once; today's providers never await
+        // inside it, so it completes on its first poll.
+        let provider: &mut dyn LinuxProvider<Context = GuestMemory, Plan = StagedProcessAction, Error = Error> =
+            &mut *self.executor;
+        let outcome = provider
+            .execute(self.tid, request.as_provider(), &mut self.memory)
+            .await;
+        let (raw, plan) = match outcome {
+            Ok(ProviderOutcome::Return(raw)) => {
+                self.unsupported_refusal = provider.take_unsupported_refusal();
+                (raw, None)
+            }
+            Ok(ProviderOutcome::Process { result, plan }) => {
+                self.unsupported_refusal = provider.take_unsupported_refusal();
+                if raw_to_result(result).is_err() {
+                    // The provider contract: a process action accompanies
+                    // only a successful result. The static-ELF adapter hands
+                    // one over only then, so this is a broken invariant.
+                    self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
+                        format!("KVM provider returned a process action with result {result}"),
+                    )));
+                    return std::future::pending().await;
+                }
+                (result, Some(plan))
+            }
+            Ok(ProviderOutcome::SegmentBase {
+                result,
+                register,
+                base,
+            }) => {
+                self.unsupported_refusal = provider.take_unsupported_refusal();
+                if raw_to_result(result).is_err() {
+                    // The provider contract: a segment base accompanies only a
+                    // successful result. The static-ELF adapter reports one
+                    // only then, so this is a broken invariant.
+                    self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
+                        format!("KVM provider returned a segment base with result {result}"),
+                    )));
+                    return std::future::pending().await;
+                }
+                if let Err(error) = self.executor.stage_segment(register.into(), base) {
+                    self.signal_handler(HandlerSignal::RuntimeError(error));
+                    return std::future::pending().await;
+                }
+                (result, None)
+            }
+            Ok(ProviderOutcome::ThreadGroupExited { status }) => {
+                // The group exit is already committed, not a request to cancel
+                // an ordinary callback. Preserve its status across owned future
+                // destruction and terminal signal-boundary settlement.
+                self.signal_handler(HandlerSignal::GroupExit(status));
+                return std::future::pending().await;
+            }
+
+            Ok(ProviderOutcome::Interrupted) => {
+                // Only a provider whose kernel is the host kernel can report
+                // a call that a signal stopped before it ran. KVM's provider
+                // runs every call itself and never reports one, so this is a
+                // broken invariant.
+                self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
+                    "KVM provider reported an interrupted call".to_owned(),
+                )));
+                return std::future::pending().await;
+            }
+            Ok(ProviderOutcome::Cancelled) => {
+                // Reuse the existing nonreturning cancellation disposition,
+                // including parked/dequeue ownership. No syscall result or
+                // signal-effect wrapper may be manufactured for this call: a
+                // cancelled blocking read, or any call made after this
+                // thread's group exited or this thread was cancelled.
+                match self.cancel_current_thread().await {}
+            }
+            Err(error) => {
+                // The provider makes two of a timer callback's refusals
+                // itself: a signal, and a mask change that would make a
+                // pending signal deliverable.
+                let timer_refusal =
+                    matches!(error, Error::TimerCallbackInjectionUnsupported { .. });
+                let error = self.executor.with_signal_effects(error, None);
+                if timer_refusal {
+                    self.record_timer_refusal(error);
+                } else {
+                    self.signal_handler(HandlerSignal::RuntimeError(error));
+                }
+                return std::future::pending().await;
+            }
+        };
+        self.finish_injection(raw, plan).await
+    }
+
     /// Preserve a previously selected nonlocal disposition. Its outer owner
     /// folds the sticky private cause after settling the selected effects.
     fn signal_ordinary_failure(&self, error: Error) {
+        // Admission failure is the backend ending the run, so a call
+        // still on the stack says that rather than abandoned. An
+        // earlier refusal keeps its ending, since the first wins.
+        self.executor
+            .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::BackendFailure);
         if self.timer_refusal_recorded {
             return;
         }
@@ -2642,6 +2892,28 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
     }
 
     fn signal_handler(&self, signal: HandlerSignal) {
+        // A call still in its cell never ran. Cancellation and a group
+        // exit mean its task or group is already ending; anything else
+        // that parks the callback is the backend ending the run by name.
+        // A tail injection that completed has no record left to close.
+        {
+            use reverie::provider::lifecycle::CallClose;
+            use reverie::provider::lifecycle::RefusalReason;
+            self.executor.set_lifecycle_ending(match signal {
+                HandlerSignal::ParkedCancelled(_)
+                | HandlerSignal::ThreadCancelled
+                | HandlerSignal::GroupExit(_) => CallClose::Refused(RefusalReason::AlreadyEnding),
+                HandlerSignal::ParkedFatal(_) => CallClose::CallerGone,
+                HandlerSignal::ParkedRetired(_)
+                | HandlerSignal::ThreadRetired
+                | HandlerSignal::RuntimeError(_) => CallClose::BackendFailure,
+                // A leftover exit or exec ends the callback before this
+                // call runs, so its task was already ending.
+                HandlerSignal::TailInjected { .. } => {
+                    CallClose::Refused(RefusalReason::AlreadyEnding)
+                }
+            });
+        }
         if self.timer_refusal_recorded {
             return;
         }
@@ -2662,6 +2934,10 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
     /// stack, through handles it already holds, are not held back: a named
     /// limit in `preemption_timer.rs`.
     fn record_timer_refusal(&mut self, error: Error) {
+        self.executor
+            .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+            ));
         self.signal_handler(HandlerSignal::RuntimeError(error));
         self.timer_refusal_recorded = true;
     }
@@ -3010,179 +3286,44 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
     }
 
     async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> std::result::Result<i64, Errno> {
-        if self
-            .committing_exec
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            // `Tool::handle_exec_commit` may not inject: its exec can no
-            // longer fail, and a call made now would run between the exec's
-            // last fallible step and the image's replacement.
-            let number = SyscallRequest::from_syscall(syscall).number();
-            self.signal_handler(HandlerSignal::RuntimeError(Error::ExecCommitInjection(
-                number,
-            )));
-            return std::future::pending().await;
-        }
-        self.hold_timer_refusal().await;
-        self.admit_ordinary_operation().await;
-        self.executor.invalidate_polled_read_attempt();
-        self.unsupported_refusal = None;
-        self.injected_syscalls += 1;
-        let request = SyscallRequest::from_syscall(syscall);
-        if !self.executor.ordinary_injection_allowed(&request) {
-            if let Some(error) = self.executor.terminal_injection_refusal(&request) {
-                self.record_timer_refusal(error);
-                return std::future::pending().await;
-            }
-            return Err(Errno::ENOSYS);
-        }
-        if injection_can_be_nonreturning(&request)
-            && self
-                .pending_child_starts
-                .lock()
-                .expect("KVM child-start lock poisoned")
-                .iter()
-                .any(PendingChildStart::is_pending)
-        {
-            return Err(Errno::ENOSYS);
-        }
-        // Admission comes first. A call this callback refuses, above all
-        // one a signal-dequeue hook makes, mustn't run a staged fork on
-        // its way to ENOSYS: finishing flushes signal effects, so the
-        // hook would be called again with the same effect still at the
-        // front. A leftover only finishes under the ordinary guard, so a
-        // nested observation hook can't run a staged fork in the middle of
-        // parked-signal selection.
-        if self.executor.ordinary_guard() {
-            self.finish_leftover().await;
-            // Finishing can start the child admission was judging, so the
-            // checks whose inputs it changes run again.
-            if injection_can_be_nonreturning(&request)
-                && self
-                    .pending_child_starts
-                    .lock()
-                    .expect("KVM child-start lock poisoned")
-                    .iter()
-                    .any(PendingChildStart::is_pending)
-            {
-                return Err(Errno::ENOSYS);
-            }
-        }
-        if let Err(errno) = self.executor.prepare_signal_effects() {
-            let error = self
-                .executor
-                .with_signal_effects(Error::Reverie(errno.into()), None);
-            self.signal_handler(HandlerSignal::RuntimeError(error));
-            return std::future::pending().await;
-        }
-        self.admit_ordinary_operation().await;
-        // The syscall itself goes only through the run's Linux provider. Its
-        // `execute` future is awaited at once; today's providers never await
-        // inside it, so it completes on its first poll.
-        let provider: &mut dyn LinuxProvider<Context = GuestMemory, Plan = StagedProcessAction, Error = Error> =
-            &mut *self.executor;
-        let outcome = provider
-            .execute(self.tid, request.as_provider(), &mut self.memory)
-            .await;
-        let (raw, plan) = match outcome {
-            Ok(ProviderOutcome::Return(raw)) => {
-                self.unsupported_refusal = provider.take_unsupported_refusal();
-                (raw, None)
-            }
-            Ok(ProviderOutcome::Process { result, plan }) => {
-                self.unsupported_refusal = provider.take_unsupported_refusal();
-                if raw_to_result(result).is_err() {
-                    // The provider contract: a process action accompanies
-                    // only a successful result. The static-ELF adapter hands
-                    // one over only then, so this is a broken invariant.
-                    self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
-                        format!("KVM provider returned a process action with result {result}"),
-                    )));
-                    return std::future::pending().await;
-                }
-                (result, Some(plan))
-            }
-            Ok(ProviderOutcome::SegmentBase {
-                result,
-                register,
-                base,
-            }) => {
-                self.unsupported_refusal = provider.take_unsupported_refusal();
-                if raw_to_result(result).is_err() {
-                    // The provider contract: a segment base accompanies only a
-                    // successful result. The static-ELF adapter reports one
-                    // only then, so this is a broken invariant.
-                    self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
-                        format!("KVM provider returned a segment base with result {result}"),
-                    )));
-                    return std::future::pending().await;
-                }
-                if let Err(error) = self.executor.stage_segment(register.into(), base) {
-                    self.signal_handler(HandlerSignal::RuntimeError(error));
-                    return std::future::pending().await;
-                }
-                (result, None)
-            }
-            Ok(ProviderOutcome::ThreadGroupExited { status }) => {
-                // The group exit is already committed, not a request to cancel
-                // an ordinary callback. Preserve its status across owned future
-                // destruction and terminal signal-boundary settlement.
-                self.signal_handler(HandlerSignal::GroupExit(status));
-                return std::future::pending().await;
-            }
-
-            Ok(ProviderOutcome::Interrupted) => {
-                // Only a provider whose kernel is the host kernel can report
-                // a call that a signal stopped before it ran. KVM's provider
-                // runs every call itself and never reports one, so this is a
-                // broken invariant.
-                self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
-                    "KVM provider reported an interrupted call".to_owned(),
-                )));
-                return std::future::pending().await;
-            }
-            Ok(ProviderOutcome::Cancelled) => {
-                // Reuse the existing nonreturning cancellation disposition,
-                // including parked/dequeue ownership. No syscall result or
-                // signal-effect wrapper may be manufactured for this call: a
-                // cancelled blocking read, or any call made after this
-                // thread's group exited or this thread was cancelled.
-                match self.cancel_current_thread().await {}
-            }
-            Err(error) => {
-                // The provider makes two of a timer callback's refusals
-                // itself: a signal, and a mask change that would make a
-                // pending signal deliverable.
-                let timer_refusal =
-                    matches!(error, Error::TimerCallbackInjectionUnsupported { .. });
-                let error = self.executor.with_signal_effects(error, None);
-                if timer_refusal {
-                    self.record_timer_refusal(error);
-                } else {
-                    self.signal_handler(HandlerSignal::RuntimeError(error));
-                }
-                return std::future::pending().await;
-            }
-        };
-        self.finish_injection(raw, plan).await
+        self.inject_guarded(syscall, None).await
     }
+
     async fn tail_inject<S: SyscallInfo>(&mut self, syscall: S) -> Never {
+        let request = SyscallRequest::from_syscall(syscall);
+        // One record per request, and the guard stays in this future.
+        // Parking before the inner injection therefore closes it on
+        // drop instead of stranding it in the guest for a later call.
+        let guard = self.executor.begin_lifecycle_call(&request, &self.memory);
+        if self.timer_refusal_recorded {
+            self.executor
+                .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
+                    reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                ));
+        }
         self.hold_timer_refusal().await;
         self.admit_ordinary_operation().await;
         self.executor.invalidate_polled_read_attempt();
-        let request = SyscallRequest::from_syscall(syscall);
         if !self.executor.tail_injection_allowed(&request) {
             // Refuse before executing any syscall so write/fd/process/address-
             // space/pending/exit state cannot change before the hook errors.
             match self.executor.terminal_injection_refusal(&request) {
                 Some(error) => self.record_timer_refusal(error),
-                None => self.signal_handler(HandlerSignal::RuntimeError(Error::Reverie(
-                    Errno::ENOSYS.into(),
-                ))),
+                None => {
+                    self.executor.set_lifecycle_ending(
+                        reverie::provider::lifecycle::CallClose::Refused(
+                            reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
+                        ),
+                    );
+                    self.signal_handler(HandlerSignal::RuntimeError(Error::Reverie(
+                        Errno::ENOSYS.into(),
+                    )))
+                }
             }
+            drop(guard);
             return std::future::pending().await;
         }
-        let result = self.inject(syscall).await;
+        let result = self.inject_guarded(syscall, guard).await;
         self.signal_handler(HandlerSignal::TailInjected {
             result,
             image_replaced: false,

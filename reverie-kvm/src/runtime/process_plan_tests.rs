@@ -530,3 +530,108 @@ fn a_taken_call_ends_a_signal_hook_too() {
         "{error}"
     );
 }
+
+/// A fork refused in a timer callback still gets a record, and it closes
+/// as refused for that reason rather than as a backend failure when the
+/// refusal parks the callback.
+#[test]
+fn a_fork_refused_in_a_timer_callback_is_recorded() {
+    use reverie::provider::lifecycle::CallClose;
+    use reverie::provider::lifecycle::CallKind;
+    use reverie::provider::lifecycle::ClosedRecord;
+    use reverie::provider::lifecycle::LifecycleEvent;
+    use reverie::provider::lifecycle::RefusalReason;
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    executor.set_lifecycle_observer(Arc::new(move |event| sink.lock().unwrap().push(event)));
+    let outcome = run_handler(
+        &mut backend,
+        &mut executor,
+        ProcessExecutionContext::Timer,
+        |guest| Box::pin(async move { guest.inject(fork().into_syscall().unwrap()).await }),
+    );
+    assert!(matches!(outcome, HandlerOutcome::RuntimeError(_)));
+    let closed: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            LifecycleEvent::Closed(ClosedRecord::Call {
+                kind,
+                issued,
+                close,
+                ..
+            }) => Some((*kind, *issued, *close)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closed,
+        vec![(
+            CallKind::Fork,
+            false,
+            CallClose::Refused(RefusalReason::NotAllowedInCallback)
+        )]
+    );
+    assert!(!executor.has_process_action());
+}
+
+/// A fork after a dropped exit gets a record of its own, closed as
+/// already ending. The plain close case couldn't show this, because a
+/// close opens no record.
+#[test]
+fn a_fork_after_a_dropped_exit_is_recorded_as_already_ending() {
+    use reverie::provider::lifecycle::CallClose;
+    use reverie::provider::lifecycle::CallKind;
+    use reverie::provider::lifecycle::ClosedRecord;
+    use reverie::provider::lifecycle::LifecycleEvent;
+    use reverie::provider::lifecycle::RefusalReason;
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    executor.set_lifecycle_observer(Arc::new(move |event| sink.lock().unwrap().push(event)));
+    let outcome = run_handler(
+        &mut backend,
+        &mut executor,
+        ProcessExecutionContext::Lifecycle,
+        |guest| {
+            Box::pin(async move {
+                let exit = SyscallRequest::new(libc::SYS_exit_group as u64, [7, 0, 0, 0, 0, 0]);
+                let _ = guest.inject(exit.into_syscall().unwrap()).now_or_never();
+                guest.inject(fork().into_syscall().unwrap()).await
+            })
+        },
+    );
+    assert!(
+        matches!(
+            outcome,
+            HandlerOutcome::TailInjected {
+                process_exited: true,
+                ..
+            }
+        ),
+        "the dropped exit must end the callback"
+    );
+    assert!(!executor.has_process_action(), "the fork must not run");
+    let fork_closes: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            LifecycleEvent::Closed(ClosedRecord::Call {
+                kind: CallKind::Fork,
+                issued,
+                close,
+                ..
+            }) => Some((*issued, *close)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fork_closes,
+        vec![(false, CallClose::Refused(RefusalReason::AlreadyEnding))]
+    );
+}

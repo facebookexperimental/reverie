@@ -474,6 +474,79 @@ pub struct StagedKeyMismatch {
     pub asked: Option<reverie::provider::lifecycle::CallKey>,
 }
 
+/// A call's record and the ending a site named for it.
+type HeldCall = (CallRecord, Option<reverie::provider::lifecycle::CallClose>);
+
+/// The cell a callback and the executor share for one lifecycle call.
+///
+/// The callback opens the record into it before admission, and the
+/// executor takes the record out when it issues the call. Whatever is
+/// still in the cell was never issued, so the guard closes it with the
+/// ending a refusal or parking site named, or as abandoned when nobody
+/// named one. A parking site added later is covered without its author
+/// knowing about records.
+#[derive(Clone, Default)]
+pub struct LifecycleCell(Arc<Mutex<Option<HeldCall>>>);
+
+impl LifecycleCell {
+    /// Names how this call ends if it never runs. The first ending wins,
+    /// so a timer refusal keeps its own when it then parks the callback.
+    pub fn set_ending(&self, ending: reverie::provider::lifecycle::CallClose) {
+        if let Some((_, slot)) = self.0.lock().unwrap().as_mut() {
+            slot.get_or_insert(ending);
+        }
+    }
+
+    fn take(&self) -> Option<CallRecord> {
+        self.0.lock().unwrap().take().map(|(record, _)| record)
+    }
+}
+
+/// One callback's place in the stack.
+type StackPlace = (u64, Option<LifecycleCell>);
+
+/// The calls a callback holds open, innermost last. A hook can inject
+/// while an outer call waits, so one cell isn't enough: the inner call
+/// pushes its own, even when it's ordinary and holds no record, and the
+/// outer one is still there underneath.
+#[derive(Clone, Default)]
+pub struct LifecycleStack(Arc<Mutex<Vec<StackPlace>>>);
+
+impl LifecycleStack {
+    fn push(&self, id: u64, cell: Option<LifecycleCell>) {
+        self.0.lock().unwrap().push((id, cell));
+    }
+    fn current(&self) -> Option<Option<LifecycleCell>> {
+        self.0.lock().unwrap().last().map(|(_, cell)| cell.clone())
+    }
+}
+
+/// One callback's hold on its place in a [`LifecycleStack`]. Dropping it
+/// removes that place, wherever it sits, and closes a record that was
+/// never issued. The observer runs with no lock held.
+pub struct LifecycleGuard {
+    stack: LifecycleStack,
+    id: u64,
+    cell: Option<LifecycleCell>,
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        self.stack
+            .0
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != self.id);
+        let taken = self
+            .cell
+            .as_ref()
+            .and_then(|cell| cell.0.lock().unwrap().take());
+        if let Some((record, ending)) = taken {
+            record.close(ending.unwrap_or(reverie::provider::lifecycle::CallClose::Abandoned));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessExit {
     pub status: ExitStatus,
@@ -561,6 +634,10 @@ pub struct ElfExecutor {
     /// Why the pending exit is pending. Only the sites that set an exit
     /// name it, so the commit doesn't have to guess from the status.
     exit_cause: Option<PendingExitCause>,
+    /// The current callback's lifecycle cell, when a callback made the
+    /// call. Routes with no callback have none and open their own record.
+    lifecycle_stack: LifecycleStack,
+    lifecycle_stack_ids: u64,
     pending_segment: Option<(SegmentBase, u64)>,
     current_user_stack_pointer: Option<u64>,
     exit_status: Option<ExitStatus>,
