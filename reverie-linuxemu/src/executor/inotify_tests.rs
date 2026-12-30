@@ -275,10 +275,7 @@ mod inotify_tests {
             0
         );
         assert_ne!(fd_status_flags(host).unwrap() & libc::O_NONBLOCK, 0);
-        assert_eq!(
-            write_struct(&ProviderMemory(&memory), BUFFER, &0_i32),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), BUFFER, &0_i32), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -324,10 +321,7 @@ mod inotify_tests {
             ),
             0
         );
-        assert_eq!(
-            write_struct(&ProviderMemory(&memory), BUFFER, &1_i32),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), BUFFER, &1_i32), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,

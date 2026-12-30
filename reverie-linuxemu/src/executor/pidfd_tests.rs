@@ -8376,10 +8376,7 @@ fn a_batch_that_loses_rights_after_delivering_a_message_ends_the_run() {
         iov_base: SECOND_BYTE as usize as *mut libc::c_void,
         iov_len: 1,
     };
-    assert_eq!(
-        write_struct(&ProviderMemory(&memory), SECOND_IOV, &iov),
-        0
-    );
+    assert_eq!(write_struct(&ProviderMemory(&memory), SECOND_IOV, &iov), 0);
     // SAFETY: mmsghdr is plain data; a zeroed one names nothing.
     let mut second = unsafe { std::mem::zeroed::<libc::mmsghdr>() };
     second.msg_hdr.msg_iov = SECOND_IOV as usize as *mut libc::iovec;
@@ -8998,10 +8995,7 @@ fn reviewer_faulting_datagram_receive_preserves_so_peek_off() {
                 let (mut parent, _child, fd, link, sender, receiver) =
                     pidfd_test_queued_epoll(&root, &memory, kind | libc::SOCK_NONBLOCK);
                 let starting: libc::c_int = if peek { 0 } else { 1 };
-                assert_eq!(
-                    write_struct(&ProviderMemory(&memory), OPTION, &starting),
-                    0
-                );
+                assert_eq!(write_struct(&ProviderMemory(&memory), OPTION, &starting), 0);
                 assert_eq!(
                     pidfd_test_call(
                         &mut parent,
@@ -9997,10 +9991,7 @@ fn pidfd_test_set_peek_offset(
     offset: libc::c_int,
 ) {
     const OPTION: u64 = 0xe00;
-    assert_eq!(
-        write_struct(&ProviderMemory(memory), OPTION, &offset),
-        0
-    );
+    assert_eq!(write_struct(&ProviderMemory(memory), OPTION, &offset), 0);
     assert_eq!(
         pidfd_test_call(
             executor,

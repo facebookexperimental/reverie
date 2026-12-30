@@ -2037,7 +2037,8 @@ fn the_loader_runs_on_the_test_memory() {
         Reserved::Bootstrap
     );
     let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
-    let elf = reverie::provider::exec::plan_image(&image, reverie::provider::exec::ImageKind::Main).unwrap();
+    let elf = reverie::provider::exec::plan_image(&image, reverie::provider::exec::ImageKind::Main)
+        .unwrap();
     let main = reverie::provider::exec::plan_main_image(
         &image,
         &elf,
@@ -2070,7 +2071,10 @@ fn the_loader_runs_on_the_test_memory() {
     let layout = crate::elf::establish_linux_layout(&memory, base + 0x20_2000, 1024 * 1024, None)
         .unwrap()
         .unwrap();
-    assert_eq!(layout.identity_end, memory.backing_base() + 38 * 1024 * 1024);
+    assert_eq!(
+        layout.identity_end,
+        memory.backing_base() + 38 * 1024 * 1024
+    );
     assert_eq!(layout.mmap_end, 0xb7ff000);
     let windows = memory.lock().windows.clone();
     assert_eq!(windows.len(), 1);

@@ -597,9 +597,19 @@ mod shared_file_dispatch_tests {
                 edit_cursors(&memory, |values| values.mmap_next = moved);
             }
         });
-        let replaced = syscall_result(&mut f.memory, &mut f.state, libc::SYS_mmap,
-            [view, PAGE_SIZE, (libc::PROT_READ|libc::PROT_WRITE) as u64,
-             (libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED) as u64, u64::MAX, 0]);
+        let replaced = syscall_result(
+            &mut f.memory,
+            &mut f.state,
+            libc::SYS_mmap,
+            [
+                view,
+                PAGE_SIZE,
+                (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64,
+                u64::MAX,
+                0,
+            ],
+        );
         drop(hook);
         assert_eq!(replaced, view as i64);
         assert_eq!(cursors(&f.memory).mmap_next, moved);
@@ -2689,10 +2699,13 @@ mod shared_file_dispatch_tests {
                 &f.memory,
             )
             .unwrap_err();
-        assert!(matches!(error.primary(), crate::Error::SharedFileCopy {
+        assert!(
+            matches!(error.primary(), crate::Error::SharedFileCopy {
             operation: "write", address: actual, requested: 390,
             transferred: 195, prior_transferred: 0, source,
-        } if *actual == output && source.raw_os_error() == Some(libc::EFAULT)), "{error:?}");
+        } if *actual == output && source.raw_os_error() == Some(libc::EFAULT)),
+            "{error:?}"
+        );
         let mut expected = f.expected[..PAGE_SIZE as usize].to_vec();
         expected[PAGE_SIZE as usize - 195..].copy_from_slice(&default_utsname()[..195]);
         assert_eq!(std::fs::read(&f.path).unwrap(), expected);

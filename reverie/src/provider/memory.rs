@@ -836,7 +836,8 @@ pub trait Arena: Mappings {
     /// headers stay out of guest mappings for good; image, stack and gap
     /// pages may still be replaced, as Linux lets a guest replace its own.
     /// A permanent kind may overwrite anything, a reservation over a
-    /// permanent page is refused whole, and overlapping segments are fine.
+    /// permanent page is refused whole where the new kind isn't permanent.
+    /// Overlapping segments are fine.
     fn reserve_backing(&self, start: u64, length: u64, what: Reserved) -> Result<(), Self::Error>;
     /// Writes backing by offset. The loader plans in offsets because a
     /// window may not exist yet for the boot area, and where one does the
