@@ -219,9 +219,19 @@ mod test {
 
     const NO_ARGS: &[&str] = &[];
 
+    /// A small program Buck builds beside these tests. The host's
+    /// `/bin/ls` isn't usable here: on some hosts it has no `main` symbol
+    /// to stop at, and it loads the system's `/lib64/libgcc_s.so.1`, which
+    /// crashes GDB 9 because it has probes but no `.data` section.
+    fn test_program() -> PathBuf {
+        std::env::var_os("REVERIE_GDB_TEST_PROGRAM")
+            .expect("REVERIE_GDB_TEST_PROGRAM names the program to debug")
+            .into()
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn debug_ls_b_main_detach() {
-        let session = RemoteGdbSession::new("gdb", "/bin/ls", NO_ARGS);
+    async fn debug_b_main_detach() {
+        let session = RemoteGdbSession::new("gdb", test_program(), NO_ARGS);
         assert!(
             session
                 .run([], &["b main", "c", "detach"])
@@ -233,8 +243,8 @@ mod test {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn debug_ls_with_b_main_kill() {
-        let session = RemoteGdbSession::new("gdb", "/bin/ls", NO_ARGS);
+    async fn debug_b_main_kill() {
+        let session = RemoteGdbSession::new("gdb", test_program(), NO_ARGS);
         assert_eq!(
             session
                 .run([], &["b main", "c", "kill inferiors 1"])
@@ -247,8 +257,8 @@ mod test {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn debug_ls_with_b_main_continue() {
-        let session = RemoteGdbSession::new("gdb", "/bin/ls", NO_ARGS);
+    async fn debug_b_main_continue() {
+        let session = RemoteGdbSession::new("gdb", test_program(), NO_ARGS);
         assert!(
             session
                 .run([], &["b main", "c", "c"])
