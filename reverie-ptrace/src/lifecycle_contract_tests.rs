@@ -1013,5 +1013,36 @@ fn the_switch_records_calls_nobody_subscribed_to() {
             "{}: {closed:?}",
             scenario.name()
         );
+        // The scenario's own call, by ending. Counts alone can't see a
+        // fork that closed as dropped.
+        let want = match scenario {
+            Scenario::Fork => (CallKind::Fork, "took effect"),
+            Scenario::Vfork => (CallKind::Vfork, "took effect"),
+            Scenario::ForkExec | Scenario::ExecRoot => (CallKind::Exec, "image replaced"),
+            Scenario::ExecFailed => (CallKind::Exec, "failed -2"),
+            Scenario::Exit => (CallKind::Exit, "exited"),
+        };
+        assert!(
+            closed.iter().any(|(kind, issued, close)| *kind == want.0
+                && *issued
+                && match want.1 {
+                    "took effect" => matches!(close, CallClose::TookEffect(_)),
+                    "image replaced" => *close == CallClose::ImageReplaced,
+                    "failed -2" => *close == CallClose::Failed(-2),
+                    _ => matches!(close, CallClose::Exited(_)),
+                }),
+            "{}: wanted {want:?} in {closed:?}",
+            scenario.name()
+        );
+        if scenario == Scenario::ForkExec {
+            assert!(
+                closed
+                    .iter()
+                    .any(|(kind, issued, close)| *kind == CallKind::Fork
+                        && *issued
+                        && matches!(close, CallClose::TookEffect(_))),
+                "fork-exec's fork took effect too: {closed:?}"
+            );
+        }
     }
 }
