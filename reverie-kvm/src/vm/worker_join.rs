@@ -905,6 +905,7 @@ mod join_spawn_hook {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests may make threads freely")]
 mod terminal_tests {
     use std::cell::Cell;
     use std::sync::mpsc::channel;
@@ -928,10 +929,8 @@ mod terminal_tests {
         crate::supervisor_thread::builder().spawn(job).unwrap()
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "force OS refusal by increasing the test joiner's stack to an impossible size"
-    )]
+    // An impossible stack size is how these tests force the operating
+    // system to refuse the joiner's spawn.
     pub(super) fn builder(builder: std::thread::Builder) -> std::thread::Builder {
         if REFUSE.replace(false) {
             builder.stack_size(usize::MAX / 2)
