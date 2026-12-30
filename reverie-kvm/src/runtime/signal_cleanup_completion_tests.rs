@@ -263,8 +263,14 @@ fn pending_cleanup_cancellation_catches_destruction_and_rejects_children() {
         crate::executor::native_loaded_state(std::path::Path::new(".")),
         false,
     );
-    let error = finish_signal_cleanup(&mut backend, &mut executor, completion, &starts, None)
-        .expect_err("child-start violation passed production signal cleanup");
+    let error = futures::executor::block_on(finish_signal_cleanup(
+        &mut backend,
+        &mut executor,
+        completion,
+        &starts,
+        None,
+    ))
+    .expect_err("child-start violation passed production signal cleanup");
     assert!(starts.lock().unwrap().is_empty());
     assert!(gate.is_cancelled());
     assert_eq!(
@@ -337,8 +343,14 @@ fn poisoned_signal_cleanup_child_state_becomes_a_typed_invariant_error() {
         output: Some(HandlerOutcome::Returned(Ok::<(), Error>(()))),
         panics: Vec::new(),
     };
-    let error = finish_signal_cleanup(&mut backend, &mut executor, completion, &starts, None)
-        .expect_err("poisoned child-start state passed the production invariant");
+    let error = futures::executor::block_on(finish_signal_cleanup(
+        &mut backend,
+        &mut executor,
+        completion,
+        &starts,
+        None,
+    ))
+    .expect_err("poisoned child-start state passed the production invariant");
     assert!(!starts.is_poisoned());
     assert!(starts.lock().unwrap().is_empty());
     assert!(
@@ -421,13 +433,13 @@ fn signal_cleanup_publishes_effects_before_cancelling_and_joining_registered_chi
         panics: Vec::new(),
     };
 
-    let error = finish_signal_cleanup(
+    let error = futures::executor::block_on(finish_signal_cleanup(
         &mut backend,
         &mut executor,
         completion,
         &starts,
         Some(-i64::from(libc::EFAULT)),
-    )
+    ))
     .expect_err("impossible registered child start passed signal cleanup");
 
     assert!(observed_publication.load(Ordering::Acquire));

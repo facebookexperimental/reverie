@@ -4250,23 +4250,31 @@ where
             HandlerOutcome::Returned(Ok(())) => return Ok(CallbackOutcome::Completed(())),
             HandlerOutcome::Returned(Err(error)) => return Err(Error::PostExec(error)),
             HandlerOutcome::GroupExit(status) => {
-                backend.prepare_wait_group_exit(executor, status, &pending_child_starts)?;
+                backend
+                    .prepare_wait_group_exit(executor, status, &pending_child_starts)
+                    .await?;
                 return Ok(CallbackOutcome::GroupExit(status));
             }
             HandlerOutcome::ThreadCancelled => {
-                backend.start_pending_tool_children(executor, &pending_child_starts)?;
+                backend
+                    .start_pending_tool_children(executor, &pending_child_starts)
+                    .await?;
                 return Ok(CallbackOutcome::ThreadCancelled);
             }
             HandlerOutcome::ThreadRetired => {
-                backend.start_pending_tool_children(executor, &pending_child_starts)?;
+                backend
+                    .start_pending_tool_children(executor, &pending_child_starts)
+                    .await?;
                 return Ok(CallbackOutcome::ThreadRetired);
             }
             HandlerOutcome::RunFailed => {
-                return Err(backend.cleanup_unstarted_tool_children_after_error(
-                    executor,
-                    &pending_child_starts,
-                    Error::RunAborted,
-                ));
+                return Err(backend
+                    .cleanup_unstarted_tool_children_after_error(
+                        executor,
+                        &pending_child_starts,
+                        Error::RunAborted,
+                    )
+                    .await);
             }
             HandlerOutcome::ParkedFatal(_)
             | HandlerOutcome::ParkedCancelled(_)
@@ -4438,22 +4446,30 @@ where
             "initial exec handler tail-injected without completing exec".to_owned(),
         )),
         HandlerOutcome::GroupExit(status) => {
-            backend.prepare_wait_group_exit(executor, status, &pending_child_starts)?;
+            backend
+                .prepare_wait_group_exit(executor, status, &pending_child_starts)
+                .await?;
             Ok(CallbackOutcome::GroupExit(status))
         }
         HandlerOutcome::ThreadCancelled => {
-            backend.start_pending_tool_children(executor, &pending_child_starts)?;
+            backend
+                .start_pending_tool_children(executor, &pending_child_starts)
+                .await?;
             Ok(CallbackOutcome::ThreadCancelled)
         }
         HandlerOutcome::ThreadRetired => {
-            backend.start_pending_tool_children(executor, &pending_child_starts)?;
+            backend
+                .start_pending_tool_children(executor, &pending_child_starts)
+                .await?;
             Ok(CallbackOutcome::ThreadRetired)
         }
-        HandlerOutcome::RunFailed => Err(backend.cleanup_unstarted_tool_children_after_error(
-            executor,
-            &pending_child_starts,
-            Error::RunAborted,
-        )),
+        HandlerOutcome::RunFailed => Err(backend
+            .cleanup_unstarted_tool_children_after_error(
+                executor,
+                &pending_child_starts,
+                Error::RunAborted,
+            )
+            .await),
         HandlerOutcome::ParkedFatal(_)
         | HandlerOutcome::ParkedCancelled(_)
         | HandlerOutcome::ParkedRetired(_) => Err(Error::UnexpectedVcpuExit(
@@ -5644,17 +5660,21 @@ impl KvmBackend {
             .map_err(|errno| Error::Reverie(errno.into()))
     }
 
-    fn prepare_wait_group_exit(
+    async fn prepare_wait_group_exit(
         &mut self,
         executor: &mut ElfExecutor,
         status: ExitStatus,
         starts: &SharedChildStarts,
     ) -> Result<()> {
-        executor.validate_child_wait_group_exit(status)?;
+        if let Err(error) = executor.validate_child_wait_group_exit(status) {
+            return Err(self
+                .cleanup_unstarted_tool_children_after_error(executor, starts, error)
+                .await);
+        }
         // Keep the existing nonlocal callback child-start settlement, but make
         // the committed group cancellation visible before releasing any gate.
         self.request_guest_thread_group_exit(status);
-        self.start_pending_tool_children(executor, starts)
+        self.start_pending_tool_children(executor, starts).await
     }
 
     fn wait_group_exit_status(
@@ -5838,26 +5858,21 @@ impl KvmBackend {
             .map_err(|error| self.report_tool_failure("thread retirement entry cleanup", error));
         let cancelled_exit = cancelled_exit
             .filter(|_| is_peer_cancelled_tool_worker(identity, start_permitted, &outcome));
-        if outcome.is_err() && cancelled_exit.is_none() {
-            // A failed worker must interrupt live siblings before a leader's
-            // natural join can block on an earlier handle. Cancellation does
-            // not supply a guest group-exit status; the original error remains.
-            if pid == tid {
-                self.cancel_guest_threads_after_failure();
+        let failed = outcome.is_err() && cancelled_exit.is_none();
+        let workers = if pid == tid {
+            let exit = if failed {
+                crate::vm::WorkerExit::Failed
+            } else if natural_exit {
+                crate::vm::WorkerExit::Natural
             } else {
+                crate::vm::WorkerExit::Cancel
+            };
+            self.finish_guest_workers(exit, exec_worker_failure).await
+        } else {
+            if failed {
                 self.record_guest_worker_failure(tid.as_raw());
             }
-        } else if pid == tid {
-            if natural_exit {
-                self.join_guest_threads();
-            } else {
-                self.cancel_guest_threads();
-            }
-        }
-        let workers = if exec_worker_failure {
             Ok(())
-        } else {
-            self.guest_worker_teardown_result()
         };
         let outcome = if pid == tid {
             // A vfork child that did not exec ends its window with its
@@ -5946,11 +5961,13 @@ impl KvmBackend {
         status: ExitStatus,
     ) -> Result<()> {
         let (pid, tid) = identity;
-        if pid == tid {
-            // This also covers a terminal lifecycle-hook error, whose caller
-            // may not already have joined the workers.
-            self.cancel_guest_threads();
-        }
+        let workers = if pid == tid {
+            // Lifecycle hook failure can arrive here before worker collection.
+            self.finish_guest_workers(crate::vm::WorkerExit::Cancel, false)
+                .await
+        } else {
+            Ok(())
+        };
         // No guest execution or Tool callback can use this backend's transport
         // or scratch page after a terminal exit has been observed. Release it
         // before on_exit_thread can wake and admit another guest thread.
@@ -5974,7 +5991,7 @@ impl KvmBackend {
         // Run the owner's consuming hooks even when an earlier worker failed.
         // Intermediate joins retain errors, so no earlier caller can silently
         // turn the final process result into success.
-        match (result, self.guest_worker_teardown_result()) {
+        match (result, workers) {
             (Ok(()), workers) => workers,
             (Err(error), Ok(())) => Err(error),
             (Err(error), Err(workers)) => Err(error.with_cleanup(vec![workers])),
@@ -6818,7 +6835,8 @@ impl KvmBackend {
             }
             HandlerOutcome::GroupExit(status) => {
                 hidden?;
-                self.prepare_wait_group_exit(executor, status, &pending_child_starts)?;
+                self.prepare_wait_group_exit(executor, status, &pending_child_starts)
+                    .await?;
                 return Ok(InstructionCallback::Finished(
                     self.wait_group_exit_status(executor, status)?,
                 ));
@@ -7389,72 +7407,78 @@ impl KvmBackend {
         self.restore_entry_origin();
         executor.bind_address_space(&self.memory);
 
-        let outcome = self
+        let outcome = match self
             .finish_entry_handler_completion(
                 outcome,
                 hide_tool_scratch(memory, tool_stack_top),
                 |error| Error::Reverie(error.into()),
                 &callback_watch,
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => HandlerOutcome::RuntimeError(
+                self.route_entry_outcome::<()>(Err(error))
+                    .await
+                    .unwrap_err(),
+            ),
+        };
+        // Every failure here still owns this signal callback's exact gates.
+        // Its caller has a separate batch for the interrupted syscall.
         let replacement = match outcome {
-            HandlerOutcome::Returned(Ok(replacement)) => replacement,
-            HandlerOutcome::Returned(Err(errno)) => {
-                let error = self.cleanup_unstarted_tool_children_after_error(
-                    executor,
-                    &pending_child_starts,
-                    Error::Reverie(errno.into()),
-                );
-                return Err(error);
+            HandlerOutcome::Returned(result) => {
+                result.map_err(|errno| Error::Reverie(errno.into()))
             }
             HandlerOutcome::ParkedRetired(context) => {
-                executor.validate_signal_retirement(Some(context))?;
-                self.start_pending_tool_children(executor, &pending_child_starts)?;
-                return Ok(CallbackOutcome::ThreadRetired);
+                match executor.validate_signal_retirement(Some(context)) {
+                    Ok(()) => {
+                        self.start_pending_tool_children(executor, &pending_child_starts)
+                            .await?;
+                        return Ok(CallbackOutcome::ThreadRetired);
+                    }
+                    Err(error) => Err(error),
+                }
             }
             HandlerOutcome::GroupExit(status) => {
-                self.prepare_wait_group_exit(executor, status, &pending_child_starts)?;
+                self.prepare_wait_group_exit(executor, status, &pending_child_starts)
+                    .await?;
                 return Ok(CallbackOutcome::GroupExit(status));
             }
             HandlerOutcome::ThreadCancelled => {
-                self.start_pending_tool_children(executor, &pending_child_starts)?;
+                self.start_pending_tool_children(executor, &pending_child_starts)
+                    .await?;
                 return Ok(CallbackOutcome::ThreadCancelled);
             }
             HandlerOutcome::ThreadRetired => {
-                self.start_pending_tool_children(executor, &pending_child_starts)?;
+                self.start_pending_tool_children(executor, &pending_child_starts)
+                    .await?;
                 return Ok(CallbackOutcome::ThreadRetired);
             }
-            HandlerOutcome::RunFailed => {
-                return Err(self.cleanup_unstarted_tool_children_after_error(
-                    executor,
-                    &pending_child_starts,
-                    Error::RunAborted,
-                ));
-            }
+            HandlerOutcome::RunFailed => Err(Error::RunAborted),
             HandlerOutcome::ParkedFatal(_) | HandlerOutcome::ParkedCancelled(_) => {
-                return Err(Error::UnexpectedVcpuExit(
+                Err(Error::UnexpectedVcpuExit(
                     "parked outcome outside its original syscall callback".to_owned(),
-                ));
+                ))
             }
-            HandlerOutcome::RuntimeError(error) => {
-                return Err(self.cleanup_unstarted_tool_children_after_error(
-                    executor,
-                    &pending_child_starts,
-                    error,
-                ));
-            }
-            HandlerOutcome::TailInjected { .. } => {
-                let error = Error::UnexpectedVcpuExit(
-                    "tail injection from a KVM signal hook is unsupported".to_owned(),
-                );
-                return Err(self.cleanup_unstarted_tool_children_after_error(
-                    executor,
-                    &pending_child_starts,
-                    error,
-                ));
+            HandlerOutcome::RuntimeError(error) => Err(error),
+            HandlerOutcome::TailInjected { .. } => Err(Error::UnexpectedVcpuExit(
+                "tail injection from a KVM signal hook is unsupported".to_owned(),
+            )),
+        };
+        let replacement = match replacement {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                return Err(self
+                    .cleanup_unstarted_tool_children_after_error(
+                        executor,
+                        &pending_child_starts,
+                        error,
+                    )
+                    .await);
             }
         };
-        self.start_pending_tool_children(executor, &pending_child_starts)?;
+        self.start_pending_tool_children(executor, &pending_child_starts)
+            .await?;
         if executor.take_process_action().is_some() {
             return Err(Error::UnexpectedVcpuExit(
                 "process action from a KVM signal hook is unsupported".to_owned(),
@@ -7557,6 +7581,10 @@ impl KvmBackend {
 
         let handler_signal = Arc::new(Mutex::new(None));
         let pending_child_starts = Arc::new(Mutex::new(Vec::new()));
+        // Keep a syscall or direct action's exact batch outside the execution
+        // future. A failed boundary, early return or unwind can bypass the
+        // normal start and leave gates here for the final error path.
+        let mut active_starts = None;
         let mut _process_completed = false;
         let execution = async {
             // Host cleanup capability must be genuinely ready before the first
@@ -7636,15 +7664,18 @@ impl KvmBackend {
                 .await?;
             match start_outcome {
                 HandlerOutcome::GroupExit(status) => {
-                    self.prepare_wait_group_exit(executor, status, &pending_child_starts)?;
+                    self.prepare_wait_group_exit(executor, status, &pending_child_starts)
+                        .await?;
                     return self.wait_group_exit_status(executor, status);
                 }
                 HandlerOutcome::ThreadCancelled => {
-                    self.start_pending_tool_children(executor, &pending_child_starts)?;
+                    self.start_pending_tool_children(executor, &pending_child_starts)
+                        .await?;
                     return Ok(self.cancelled_tool_thread_status(executor));
                 }
                 HandlerOutcome::ThreadRetired => {
-                    self.start_pending_tool_children(executor, &pending_child_starts)?;
+                    self.start_pending_tool_children(executor, &pending_child_starts)
+                        .await?;
                     return self.retired_tool_thread_status(executor);
                 }
                 HandlerOutcome::Returned(result) => result.map_err(Error::Reverie)?,
@@ -8413,7 +8444,8 @@ impl KvmBackend {
                         // another. A callback run again after a restart class
                         // is the syscall's event again.
                         self.vcpu.cancel_timer();
-                        let (handler_signal, pending_child_starts) = callback_context.begin();
+                        let (handler_signal, starts) = callback_context.begin();
+                        let pending_child_starts = active_starts.insert(starts);
                         self.check_entry_owner()?;
                         expose_tool_scratch(&memory, tool_stack_top)?;
                         let boundary = {
@@ -8526,9 +8558,10 @@ impl KvmBackend {
                                         return Err(self
                                             .cleanup_unstarted_tool_children_after_error(
                                                 executor,
-                                                &pending_child_starts,
+                                                pending_child_starts,
                                                 error,
-                                            ));
+                                            )
+                                            .await);
                                     }
                                 };
                                 match classified {
@@ -8556,9 +8589,14 @@ impl KvmBackend {
                                     {
                                         self.start_pending_tool_children(
                                             executor,
-                                            &pending_child_starts,
-                                        )?;
-                                        callback_context.keep_child_starts(pending_child_starts);
+                                            pending_child_starts,
+                                        )
+                                        .await?;
+                                        callback_context.keep_child_starts(
+                                            active_starts
+                                                .take()
+                                                .expect("missing syscall child starts"),
+                                        );
                                         continue;
                                     }
                                     // ERESTART_RESTARTBLOCK with no signal: the
@@ -8589,19 +8627,30 @@ impl KvmBackend {
                                 self.prepare_wait_group_exit(
                                     executor,
                                     status,
-                                    &pending_child_starts,
-                                )?;
+                                    pending_child_starts,
+                                )
+                                .await?;
                                 return self.wait_group_exit_status(executor, status);
                             }
                             HandlerOutcome::ThreadCancelled => {
-                                self.start_pending_tool_children(executor, &pending_child_starts)?;
+                                self.start_pending_tool_children(executor, pending_child_starts)
+                                    .await?;
                                 return Ok(self.cancelled_tool_thread_status(executor));
                             }
                             HandlerOutcome::ThreadRetired => {
-                                self.start_pending_tool_children(executor, &pending_child_starts)?;
+                                self.start_pending_tool_children(executor, pending_child_starts)
+                                    .await?;
                                 return self.retired_tool_thread_status(executor);
                             }
-                            HandlerOutcome::RunFailed => return Err(Error::RunAborted),
+                            HandlerOutcome::RunFailed => {
+                                return Err(self
+                                    .cleanup_unstarted_tool_children_after_error(
+                                        executor,
+                                        pending_child_starts,
+                                        Error::RunAborted,
+                                    )
+                                    .await);
+                            }
                             HandlerOutcome::ParkedFatal(selection) => {
                                 if !executor.prepared_signal_is_fatal(selection) {
                                     return Err(Error::UnexpectedVcpuExit(
@@ -8637,7 +8686,8 @@ impl KvmBackend {
                             }
                             HandlerOutcome::ParkedRetired(context) => {
                                 executor.validate_signal_retirement(Some(context))?;
-                                self.start_pending_tool_children(executor, &pending_child_starts)?;
+                                self.start_pending_tool_children(executor, pending_child_starts)
+                                    .await?;
                                 return self.retired_tool_thread_status(executor);
                             }
                             HandlerOutcome::ParkedCancelled(context) => {
@@ -8649,16 +8699,21 @@ impl KvmBackend {
                                 return Err(executor.with_signal_effects(Error::RunAborted, None));
                             }
                             HandlerOutcome::RuntimeError(error) => {
-                                let error = self.cleanup_unstarted_tool_children_after_error(
-                                    executor,
-                                    &pending_child_starts,
-                                    error,
-                                );
+                                let error = self
+                                    .cleanup_unstarted_tool_children_after_error(
+                                        executor,
+                                        pending_child_starts,
+                                        error,
+                                    )
+                                    .await;
                                 return Err(error);
                             }
                         };
-                        self.start_pending_tool_children(executor, &pending_child_starts)?;
-                        callback_context.keep_child_starts(pending_child_starts);
+                        self.start_pending_tool_children(executor, pending_child_starts)
+                            .await?;
+                        callback_context.keep_child_starts(
+                            active_starts.take().expect("missing syscall child starts"),
+                        );
                         break classified;
                     }
                 } else {
@@ -8776,7 +8831,8 @@ impl KvmBackend {
                     let Some(continuation) = continuation else {
                         return Ok(self.cancelled_tool_thread_status(executor));
                     };
-                    let pending_child_starts = Arc::new(Mutex::new(Vec::new()));
+                    let pending_child_starts =
+                        active_starts.insert(Arc::new(Mutex::new(Vec::new())));
                     let context: ToolContext<'_, T> = ToolContext {
                         pid,
                         tid,
@@ -8819,7 +8875,9 @@ impl KvmBackend {
                         returned_registers = Some(returned);
                     }
                     replaced_image |= outcome.image_replaced;
-                    self.start_pending_tool_children(executor, &pending_child_starts)?;
+                    self.start_pending_tool_children(executor, pending_child_starts)
+                        .await?;
+                    active_starts = None;
                 }
                 if replaced_image {
                     self.finish_signal_boundary(
@@ -9149,9 +9207,15 @@ impl KvmBackend {
         self.restore_entry_origin();
         executor.bind_address_space(&self.memory);
         let outcome = self.route_entry_outcome(outcome).await;
-        let outcome = outcome.map_err(|error| {
-            self.cleanup_unstarted_tool_children_after_error(executor, &pending_child_starts, error)
-        });
+        let outcome = match outcome {
+            Ok(exit) => Ok(exit),
+            Err(error) => {
+                let starts = active_starts.as_ref().unwrap_or(&pending_child_starts);
+                Err(self
+                    .cleanup_unstarted_tool_children_after_error(executor, starts, error)
+                    .await)
+            }
+        };
         self.finish_tool_process(
             executor,
             tool,

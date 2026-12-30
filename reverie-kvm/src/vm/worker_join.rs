@@ -43,6 +43,12 @@ pub(super) struct JoinLedger {
     stopping: bool,
     reaping: bool,
     draining: Option<ThreadId>,
+    #[cfg(test)]
+    forbid_wait: bool,
+    // One entry per outstanding JoinOwner. Several operations may be
+    // launched by the same thread and can finish in either order.
+    in_flight: Vec<ThreadId>,
+    abandoned: Vec<ChildThread>,
     failure: Option<Arc<Error>>,
     errors: Vec<Arc<Error>>,
     // These payloads are never dropped on the callback, helper, or join stack.
@@ -105,6 +111,11 @@ impl WorkerJoins {
     }
 
     fn wait<'a>(&self, state: MutexGuard<'a, JoinLedger>) -> MutexGuard<'a, JoinLedger> {
+        #[cfg(test)]
+        assert!(
+            !state.forbid_wait,
+            "unexpected wait for the originating thread"
+        );
         self.changed
             .wait(state)
             .unwrap_or_else(|error| error.into_inner())
@@ -207,6 +218,164 @@ impl Drop for Drain<'_> {
     fn drop(&mut self) {
         self.0.lock().draining = None;
         self.0.notify();
+    }
+}
+
+// A physical join may depend on progress made by the executor polling the
+// owner's future. The job owns the joinable pthread throughout a suspension.
+// Before launch it reserves space in the ledger for an infallible handoff
+// on unwind or cancellation. Only the independent reaper joins that list.
+struct JoinOwner<'a> {
+    ledger: &'a WorkerJoins,
+    caller: ThreadId,
+    thread: Option<ChildThread>,
+}
+
+impl<'a> JoinOwner<'a> {
+    fn reserve(ledger: &'a WorkerJoins) -> Self {
+        let mut state = ledger.lock();
+        let needed = state.in_flight.len() + 1;
+        state.abandoned.reserve(needed);
+        Self::register(ledger, &mut state)
+    }
+
+    fn register(ledger: &'a WorkerJoins, state: &mut JoinLedger) -> Self {
+        let caller = std::thread::current().id();
+        state.in_flight.push(caller);
+        Self {
+            ledger,
+            caller,
+            thread: None,
+        }
+    }
+}
+
+impl Drop for JoinOwner<'_> {
+    fn drop(&mut self) {
+        let mut state = self.ledger.lock();
+        let index = state
+            .in_flight
+            .iter()
+            .position(|&id| id == self.caller)
+            .expect("join owner registered until drop");
+        state.in_flight.swap_remove(index);
+        if let Some(thread) = self.thread.take() {
+            state.abandoned.push(thread);
+        }
+        self.ledger.changed.notify_all();
+    }
+}
+
+impl GuestThreadGroup {
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // Never queue a cancelled child behind a job joining its own creator.
+    // Both forms use the same publication and abandonment protocol.
+    async fn run_join(
+        self: &Arc<Self>,
+        terminal: bool,
+        work: impl FnOnce(&Self, ThreadId) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let mut owner = JoinOwner::reserve(&self.worker_joins);
+        // The reaper is never itself a guest worker. Self-dependency
+        // checks must follow the caller that launched the operation,
+        // even if a later poll or drop runs on a different thread.
+        let caller = owner.caller;
+        let (start, ready) = std::sync::mpsc::channel();
+        let builder = crate::supervisor_thread::builder().name("reverie-kvm-reap".into());
+        #[cfg(test)]
+        let builder = terminal_tests::builder(builder);
+        let spawned = ChildThread::spawn_owned(builder, self.clone(), move |group| {
+            // No handle or worker is claimed until the owner is installed.
+            if ready.recv().is_err() {
+                return Err(Error::RunAborted);
+            }
+            work(&group, caller)
+        });
+        match spawned {
+            Ok(thread) => owner.thread = Some(thread),
+            Err((error, _)) => {
+                // Only a terminal drain may cancel the group here. An exact
+                // discard exists because siblings are still live, so a
+                // refused reaper returns its named error and leaves them
+                // running; the cancelled child stays registered for the
+                // later drain.
+                if terminal {
+                    self.cancel_workers();
+                }
+                return Err(Error::from(error).cleanup("worker reaper spawn"));
+            }
+        }
+        #[cfg(test)]
+        terminal_tests::after_install();
+        let _ = start.send(());
+        let thread = owner.thread.as_mut().expect("join owner installed");
+        let result = std::future::poll_fn(|cx| thread.poll_reap(cx)).await;
+        owner.thread.take();
+        match result {
+            Ok(result) => result,
+            Err(payload) => {
+                self.worker_joins.lock().payloads.push(payload);
+                Err(Error::GuestWorkerPanic.cleanup("worker reaper"))
+            }
+        }
+    }
+
+    pub(super) async fn discard_unstarted_worker_suspending(
+        self: &Arc<Self>,
+        tid: i32,
+        registered: bool,
+    ) -> Result<()> {
+        self.run_join(false, move |group, caller| {
+            if group.discard_unstarted_worker_from(tid, caller)? || registered {
+                Ok(())
+            } else {
+                Err(Error::UnexpectedVcpuExit(format!(
+                    "unstarted KVM guest thread {tid} was not registered"
+                )))
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn drain_suspending(self: &Arc<Self>) -> Result<()> {
+        if !self.has_unjoined_workers() {
+            return Ok(());
+        }
+        self.run_join(true, |group, caller| {
+            group.drain_workers(caller);
+            Ok(())
+        })
+        .await
+    }
+
+    fn reap_abandoned_joins(&self) {
+        loop {
+            let mut state = self.worker_joins.lock();
+            if state.abandoned.is_empty() {
+                if state.in_flight.is_empty() {
+                    return;
+                }
+                drop(self.worker_joins.wait(state));
+                continue;
+            }
+            // Popping the handle frees its slot for a handoff on unwind.
+            let mut owner = JoinOwner::register(&self.worker_joins, &mut state);
+            owner.thread = state.abandoned.pop();
+            drop(state);
+            let joined = owner.thread.as_mut().unwrap().join_blocking();
+            owner.thread.take();
+            let mut state = self.worker_joins.lock();
+            match joined {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => state.errors.push(Arc::new(error)),
+                Err(payload) => {
+                    state
+                        .errors
+                        .push(Arc::new(Error::GuestWorkerPanic.cleanup("worker reaper")));
+                    state.payloads.push(payload);
+                }
+            }
+        }
     }
 }
 
@@ -469,9 +638,14 @@ impl GuestThreadGroup {
         Ok((false, returning))
     }
 
+    #[cfg(test)]
+    pub(super) fn discard_unstarted_worker(&self, tid: i32) -> Result<bool> {
+        self.discard_unstarted_worker_from(tid, std::thread::current().id())
+    }
+
     /// Claim only this registered cancelled child. Another direct/helper join
     /// retains it if it has already moved; the caller verifies the exact gate.
-    pub(super) fn discard_unstarted_worker(&self, tid: i32) -> Result<bool> {
+    fn discard_unstarted_worker_from(&self, tid: i32, caller: ThreadId) -> Result<bool> {
         let worker = {
             let mut state = self.worker_joins.lock();
             let mut handles = self
@@ -488,7 +662,7 @@ impl GuestThreadGroup {
                 return Ok(false);
             };
             let joiner = std::thread::current().id();
-            if handles[index].handle.thread().id() == joiner {
+            if handles[index].handle.thread().id() == caller {
                 return Err(Error::UnexpectedVcpuExit(
                     "worker cannot discard itself".into(),
                 ));
@@ -503,7 +677,13 @@ impl GuestThreadGroup {
             );
             worker
         };
+        #[cfg(test)]
+        let target = worker.handle.thread().id();
+        #[cfg(test)]
+        crate::entry::driver::test_observation::join(target, false, false);
         let result = worker.handle.join();
+        #[cfg(test)]
+        crate::entry::driver::test_observation::join(target, false, true);
         self.collect_worker_join(tid, result, false)?;
         Ok(true)
     }
@@ -520,18 +700,47 @@ impl GuestThreadGroup {
         !handles.is_empty()
             || !state.active.is_empty()
             || state.job.is_some()
+            || !state.in_flight.is_empty()
+            || !state.abandoned.is_empty()
+            || state.draining.is_some()
+            || state.reaping
             || state.launching
             || state.handle.is_some()
     }
 
     /// Terminal boundary only: the callback has ended and the caller has
     /// published any failure before waiting for physical worker/helper exit.
+    /// A polling executor must finish its outstanding joins for this
+    /// group before entering synchronous teardown, or drop them and cancel
+    /// the group's workers: a dropped join's reaper can still be draining a
+    /// worker that needs that executor, and `reap_abandoned_joins` below
+    /// would wait for it.
     pub(crate) fn join_workers(&self) {
+        let caller = std::thread::current().id();
+        {
+            let mut state = self.worker_joins.lock();
+            if state.in_flight.contains(&caller) {
+                WorkerJoins::fail(
+                    &mut state,
+                    Error::UnexpectedVcpuExit(
+                        "blocking join on its own pending worker operation".into(),
+                    ),
+                );
+                return;
+            }
+        }
+        self.reap_abandoned_joins();
+        self.drain_workers(caller);
+        // A worker itself can have dropped a pending exact-child future.
+        self.reap_abandoned_joins();
+    }
+
+    fn drain_workers(&self, caller: ThreadId) {
         let current = std::thread::current().id();
         {
             let mut state = self.worker_joins.lock();
             while let Some(owner) = state.draining {
-                if owner == current {
+                if owner == current || owner == caller {
                     WorkerJoins::fail(
                         &mut state,
                         Error::UnexpectedVcpuExit("recursive worker drain".into()),
@@ -561,7 +770,7 @@ impl GuestThreadGroup {
                 handles.push(worker);
             }
             if let Some(worker) = handles.first() {
-                if worker.handle.thread().id() == current {
+                if worker.handle.thread().id() == caller {
                     WorkerJoins::fail(
                         &mut state,
                         Error::UnexpectedVcpuExit("worker cannot drain itself".into()),
@@ -601,7 +810,7 @@ impl GuestThreadGroup {
                 if state
                     .active
                     .values()
-                    .any(|flight| flight.target == current || flight.joiner == current)
+                    .any(|flight| flight.target == caller || flight.joiner == caller)
                 {
                     WorkerJoins::fail(
                         &mut state,
@@ -692,5 +901,471 @@ mod join_spawn_hook {
         let snapshot: Vec<ParentHook> =
             HOOKS.with(|hooks| hooks.borrow().iter().map(Rc::clone).collect());
         snapshot.iter().map(|hook| hook()).collect()
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use std::cell::Cell;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    use futures::executor::block_on;
+
+    use super::*;
+    use crate::failure::FailureContext;
+    use crate::failure::RunFailure;
+    use crate::failure::references_shared_error;
+
+    thread_local! {
+        static REFUSE: Cell<bool> = const { Cell::new(false) };
+        static UNWIND: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn spawn(
+        job: impl FnOnce() -> GuestWorkerResult + Send + 'static,
+    ) -> std::thread::JoinHandle<GuestWorkerResult> {
+        crate::supervisor_thread::builder().spawn(job).unwrap()
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "force OS refusal by increasing the test joiner's stack to an impossible size"
+    )]
+    pub(super) fn builder(builder: std::thread::Builder) -> std::thread::Builder {
+        if REFUSE.replace(false) {
+            builder.stack_size(usize::MAX / 2)
+        } else {
+            builder
+        }
+    }
+
+    pub(super) fn after_install() {
+        assert!(!UNWIND.replace(false), "test publication unwind");
+    }
+
+    // Hand off after the first poll so even a broken reaper that joins its
+    // caller can finish. The identity under test is the one at launch.
+    fn self_join(exact: bool) {
+        let group = Arc::new(GuestThreadGroup::default());
+        let caller = group.clone();
+        let (start, command) = channel();
+        let gate = ChildStartGate::new(start);
+        let (send, receive) = channel();
+        let worker = spawn(move || {
+            assert_eq!(
+                command.recv().unwrap(),
+                ChildStartCommand::CancelAfterFailure
+            );
+            let mut job = Box::pin(async move {
+                if exact {
+                    caller.discard_unstarted_worker_suspending(2, false).await
+                } else {
+                    caller.drain_suspending().await
+                }
+            });
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            let first = job.as_mut().poll(&mut cx);
+            send.send((first, job)).unwrap();
+            Ok((ExitStatus::SUCCESS, vec![], vec![]))
+        });
+        group.add_unstarted_worker(2, gate.clone(), worker);
+        gate.cancel_after_failure();
+        let (first, job) = receive.recv().unwrap();
+        let result = match first {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => block_on(job),
+        };
+        if exact {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("worker cannot discard itself")
+            );
+            group.teardown_result().unwrap();
+        } else {
+            result.unwrap();
+            assert!(
+                group
+                    .teardown_result()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("worker cannot drain itself")
+            );
+        }
+        assert_eq!(group.worker_handles.lock().unwrap()[0].tid, 2);
+        group.join_workers();
+        assert!(!group.has_unjoined_workers());
+    }
+
+    #[test]
+    fn exact_join_rejects_the_originating_worker() {
+        self_join(true);
+    }
+
+    #[test]
+    fn terminal_join_rejects_the_originating_worker() {
+        self_join(false);
+    }
+
+    fn active_self_join(as_target: bool) {
+        let group = Arc::new(GuestThreadGroup::default());
+        let other = spawn(|| Ok((ExitStatus::SUCCESS, vec![], vec![])));
+        let here = std::thread::current().id();
+        let there = other.thread().id();
+        other.join().unwrap().unwrap();
+        let flight = WorkerFlight {
+            target: if as_target { here } else { there },
+            joiner: if as_target { there } else { here },
+        };
+        {
+            let mut state = group.worker_joins.lock();
+            state.forbid_wait = true;
+            state.active.insert(2, flight);
+        }
+        block_on(group.drain_suspending()).unwrap();
+        assert!(
+            group
+                .teardown_result()
+                .unwrap_err()
+                .to_string()
+                .contains("worker drain depends on itself")
+        );
+        assert!(group.worker_joins.lock().active.remove(&2).is_some());
+        assert!(!group.has_unjoined_workers());
+    }
+
+    #[test]
+    fn active_claim_rejects_the_originating_target() {
+        active_self_join(true);
+    }
+
+    #[test]
+    fn active_claim_rejects_the_originating_joiner() {
+        active_self_join(false);
+    }
+
+    #[test]
+    fn blocking_join_rejects_its_pending_owner() {
+        let group = GuestThreadGroup::default();
+        group.worker_joins.lock().forbid_wait = true;
+        let first = JoinOwner::reserve(&group.worker_joins);
+        let second = JoinOwner::reserve(&group.worker_joins);
+        drop(first);
+        group.join_workers();
+        assert!(
+            group
+                .teardown_result()
+                .unwrap_err()
+                .to_string()
+                .contains("blocking join on its own pending worker operation")
+        );
+        assert!(group.has_unjoined_workers());
+        drop(second);
+        assert!(!group.has_unjoined_workers());
+    }
+
+    #[test]
+    fn empty_group_skips_spawn_and_keeps_admission() {
+        let group = Arc::new(GuestThreadGroup::default());
+        let runs = Arc::new(Mutex::new(AbandonedRuns::default()));
+        let admission = RunAdmission::begin(&runs).unwrap();
+        REFUSE.set(true);
+        block_on(group.finish_workers(WorkerExit::Natural)).unwrap();
+        assert!(REFUSE.replace(false));
+        admission.finish(&*group);
+        AbandonedRuns::admit(&runs).unwrap();
+        assert!(!group.has_unjoined_workers());
+    }
+
+    #[test]
+    fn a_published_result_still_waits_for_joiner_destructors() {
+        struct Hold(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+            }
+        }
+        thread_local! { static HOLD: Cell<Option<Hold>> = const { Cell::new(None) }; }
+        let group = Arc::new(GuestThreadGroup::default());
+        let (entered, destructing) = channel();
+        let (release, held) = channel();
+        let mut job = Box::pin(group.run_join(true, move |_, _| {
+            HOLD.set(Some(Hold(entered, held)));
+            Ok(())
+        }));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        destructing.recv().unwrap();
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        assert!(group.has_unjoined_workers());
+        release.send(()).unwrap();
+        block_on(job).unwrap();
+        assert!(!group.has_unjoined_workers());
+    }
+
+    #[test]
+    fn a_reaper_panic_keeps_its_payload_and_leaves_no_unjoined_handle() {
+        let group = Arc::new(GuestThreadGroup::default());
+        let error = block_on(group.run_join(true, |_, _| panic!("join body"))).unwrap_err();
+        assert!(error.to_string().contains("worker reaper"));
+        assert!(!group.has_unjoined_workers());
+        let state = group.worker_joins.lock();
+        assert_eq!(state.payloads.len(), 1);
+        assert_eq!(state.payloads[0].downcast_ref::<&str>(), Some(&"join body"));
+    }
+
+    #[test]
+    fn dropped_poll_retires_a_live_joiner_before_readmission() {
+        let group = Arc::new(GuestThreadGroup::default());
+        let runs = Arc::new(Mutex::new(AbandonedRuns::default()));
+        let admission = RunAdmission::begin(&runs).unwrap();
+        let (release, held) = channel();
+        let (entered, drained) = channel();
+        let mut job = Box::pin(group.run_join(true, move |_, _| {
+            entered.send(()).unwrap();
+            held.recv().unwrap();
+            Err(Error::GuestClock("abandoned secondary".into()))
+        }));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        drained.recv().unwrap();
+        assert!(group.has_unjoined_workers());
+        drop(job);
+        assert_eq!(group.worker_joins.lock().abandoned.len(), 1);
+        admission.finish(&*group);
+        assert!(matches!(
+            AbandonedRuns::admit(&runs),
+            Err(Error::AbandonedRunNotRetired)
+        ));
+        assert!(AbandonedRuns::retire(&runs, &group));
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        while group.has_unjoined_workers() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        assert_eq!(group.worker_joins.errors().len(), 1);
+        assert!(
+            group
+                .teardown_result()
+                .unwrap_err()
+                .to_string()
+                .contains("abandoned secondary")
+        );
+    }
+
+    #[test]
+    fn publication_unwind_keeps_joiner_and_original_worker() {
+        let group = Arc::new(GuestThreadGroup::default());
+        group.add_worker_handle(2, spawn(|| Ok((ExitStatus::SUCCESS, vec![], vec![]))));
+        UNWIND.set(true);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(group.finish_workers(WorkerExit::Natural))
+            }))
+            .is_err()
+        );
+        assert_eq!(group.worker_handles.lock().unwrap().len(), 1);
+        assert_eq!(group.worker_joins.lock().abandoned.len(), 1);
+        group.join_workers();
+        assert!(!group.has_unjoined_workers());
+        assert!(matches!(
+            &*group.worker_joins.errors()[0],
+            Error::RunAborted
+        ));
+    }
+
+    fn refuse_spawn(worker_first: bool) {
+        let mut backend = KvmBackend::new(0x10000).expect("this control requires KVM");
+        let group = backend.thread_group.clone();
+        let global = Arc::new(());
+        let run = RunFailure::new(&global);
+        let ctx = FailureContext::new(run.clone(), Pid::from_raw(1), Pid::from_raw(1));
+        backend.set_tool_failure(Some(ctx.clone()));
+        let worker = ctx.for_thread(Pid::from_raw(2));
+        let (publish, ready) = channel();
+        let (published, acknowledged) = channel();
+        let (start, command) = channel();
+        let gate = ChildStartGate::new(start);
+        let cause = Arc::new(Error::GuestClock("worker failed".into()));
+        let original = cause.clone();
+        group.add_unstarted_worker(
+            2,
+            gate.clone(),
+            spawn(move || {
+                ready.recv().unwrap();
+                let error = worker.publish("worker", Error::SharedFailure(original));
+                published.send(()).unwrap();
+                assert_eq!(command.recv().unwrap(), ChildStartCommand::Cancel);
+                Err(error)
+            }),
+        );
+        if worker_first {
+            publish.send(()).unwrap();
+            acknowledged.recv().unwrap();
+        }
+        let admission = RunAdmission::begin(&backend.abandoned_runs).unwrap();
+        REFUSE.set(true);
+        let error = block_on(backend.finish_guest_workers(WorkerExit::Natural, true)).unwrap_err();
+        assert!(error.to_string().contains("worker reaper spawn"));
+        assert!(gate.is_cancelled());
+        assert_eq!(group.worker_handles.lock().unwrap().len(), 1);
+        let primary = run.published_primary().unwrap();
+        assert_eq!(references_shared_error(&primary, &cause), worker_first);
+        if !worker_first {
+            publish.send(()).unwrap();
+            acknowledged.recv().unwrap();
+        }
+        assert!(Arc::ptr_eq(&primary, &run.published_primary().unwrap()));
+        admission.finish(&*group);
+        assert!(AbandonedRuns::admit(&backend.abandoned_runs).is_err());
+        drop(backend);
+        let start = std::time::Instant::now();
+        while group.has_unjoined_workers() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        assert_eq!(group.worker_errors.lock().unwrap()[&2].len(), 1);
+        assert!(references_shared_error(
+            &group.teardown_result().unwrap_err(),
+            &cause
+        ));
+    }
+
+    #[test]
+    fn worker_failure_before_reaper_spawn_refusal() {
+        refuse_spawn(true);
+    }
+
+    #[test]
+    fn worker_failure_after_reaper_spawn_refusal() {
+        refuse_spawn(false);
+    }
+
+    #[test]
+    fn exact_discard_spawn_refusal_leaves_live_sibling_running() {
+        let group = Arc::new(GuestThreadGroup::default());
+        let (start, command) = channel();
+        let gate = ChildStartGate::new(start);
+        group.add_unstarted_worker(
+            2,
+            gate.clone(),
+            spawn(move || {
+                assert_eq!(command.recv().unwrap(), ChildStartCommand::Cancel);
+                Ok((ExitStatus::SUCCESS, vec![], vec![]))
+            }),
+        );
+        gate.cancel();
+        let (release, held) = channel();
+        group.add_worker_handle(
+            3,
+            spawn(move || {
+                held.recv().unwrap();
+                Ok((ExitStatus::SUCCESS, vec![], vec![]))
+            }),
+        );
+        REFUSE.set(true);
+        let error = block_on(group.discard_unstarted_worker_suspending(2, true)).unwrap_err();
+        assert!(error.to_string().contains("worker reaper spawn"));
+        assert!(
+            !group.cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "a refused exact discard cancelled the live group"
+        );
+        assert_eq!(group.worker_handles.lock().unwrap().len(), 2);
+        release.send(()).unwrap();
+        group.join_workers();
+        assert!(!group.has_unjoined_workers());
+    }
+
+    #[derive(Clone, Copy)]
+    enum Winner {
+        Exact,
+        Drain,
+        Helper,
+    }
+
+    fn cancelled_error_owner(winner: Winner) {
+        let group = Arc::new(GuestThreadGroup::default());
+        let (start, command) = channel();
+        let gate = ChildStartGate::new(start);
+        let cause = Arc::new(Error::GuestClock("cancelled hook".into()));
+        let original = cause.clone();
+        let (ready, done) = channel();
+        group.add_unstarted_worker(
+            2,
+            gate.clone(),
+            spawn(move || {
+                assert_eq!(
+                    command.recv().unwrap(),
+                    ChildStartCommand::CancelAfterFailure
+                );
+                ready.send(()).unwrap();
+                Err(Error::SharedFailure(original))
+            }),
+        );
+        gate.cancel_after_failure();
+        done.recv().unwrap();
+        let (release, held) = channel();
+        match winner {
+            Winner::Exact => {
+                group.add_worker_handle(
+                    3,
+                    spawn(move || {
+                        held.recv().unwrap();
+                        Ok((ExitStatus::SUCCESS, vec![], vec![]))
+                    }),
+                );
+                let error =
+                    block_on(group.discard_unstarted_worker_suspending(2, true)).unwrap_err();
+                assert!(references_shared_error(&error, &cause));
+                assert_eq!(group.worker_handles.lock().unwrap()[0].tid, 3);
+                release.send(()).unwrap();
+            }
+            Winner::Drain => {
+                block_on(group.finish_workers(WorkerExit::Natural)).unwrap();
+            }
+            Winner::Helper => {
+                let start = std::time::Instant::now();
+                while !group.worker_handles.lock().unwrap().is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(60));
+                    group.advance_worker_joins_for_exec().unwrap();
+                    std::thread::yield_now();
+                }
+                assert!(group.worker_join_helper_state().0.is_some());
+            }
+        }
+        if !matches!(winner, Winner::Exact) {
+            block_on(group.discard_unstarted_worker_suspending(2, true)).unwrap();
+        }
+        group.join_workers();
+        assert!(!group.has_unjoined_workers());
+        assert!(group.worker_start_gates.lock().unwrap().is_empty());
+        if matches!(winner, Winner::Exact) {
+            group.teardown_result().unwrap();
+        } else {
+            assert_eq!(group.worker_errors.lock().unwrap()[&2].len(), 1);
+            assert!(references_shared_error(
+                &group.teardown_result().unwrap_err(),
+                &cause
+            ));
+        }
+    }
+
+    #[test]
+    fn exact_claim_reports_secondary_without_waiting_for_unrelated_sibling() {
+        cancelled_error_owner(Winner::Exact);
+    }
+
+    #[test]
+    fn terminal_claim_reports_secondary_at_teardown_only() {
+        cancelled_error_owner(Winner::Drain);
+    }
+
+    #[test]
+    fn helper_claim_reports_secondary_at_teardown_only() {
+        cancelled_error_owner(Winner::Helper);
     }
 }

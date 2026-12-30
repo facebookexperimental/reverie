@@ -715,9 +715,10 @@ pub(crate) mod entry_action_tests {
                     log.events.lock().unwrap().is_empty(),
                     "child started before caller completion"
                 );
-                backend
-                    .start_pending_tool_children(&mut executor, &starts)
-                    .unwrap();
+                futures::executor::block_on(
+                    backend.start_pending_tool_children(&mut executor, &starts),
+                )
+                .unwrap();
             }
             backend.join_guest_threads();
             backend.guest_worker_teardown_result().unwrap();

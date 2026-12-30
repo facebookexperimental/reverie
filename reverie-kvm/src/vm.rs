@@ -808,6 +808,13 @@ fn resume_worker_panic_record(
     std::panic::resume_unwind(payload)
 }
 
+/// What committed the leader to collecting its workers.
+pub(crate) enum WorkerExit {
+    Natural,
+    Cancel,
+    Failed,
+}
+
 impl GuestThreadGroup {
     /// Subscribe before rechecking the caller's existing cancellation and exit
     /// predicates. Readiness only requests another recheck; it grants no entry
@@ -866,6 +873,18 @@ impl GuestThreadGroup {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .reportable_errors
             .remove(&tid)
+    }
+
+    async fn finish_workers(self: &Arc<Self>, exit: WorkerExit) -> Result<()> {
+        match exit {
+            WorkerExit::Natural => self.begin_natural_join(),
+            WorkerExit::Cancel => self.cancel_workers(),
+            WorkerExit::Failed => {
+                self.cancelled_after_failure.store(true, Ordering::Release);
+                self.cancel_workers();
+            }
+        }
+        self.drain_suspending().await
     }
 
     fn begin_natural_join(&self) {
@@ -4521,7 +4540,7 @@ impl KvmBackend {
         starts: &SharedChildStarts,
     ) -> Result<()> {
         let children = self.cancel_unstarted_tool_children(starts, false);
-        self.discard_cancelled_tool_children(executor, children, false)
+        futures::executor::block_on(self.discard_cancelled_tool_children(executor, children, false))
     }
 
     fn cancel_unstarted_tool_children(
@@ -4556,13 +4575,13 @@ impl KvmBackend {
             .collect()
     }
 
-    fn discard_cancelled_tool_children(
+    async fn discard_cancelled_tool_children(
         &mut self,
         executor: &mut ElfExecutor,
         children: Vec<(PendingChildCancellation, bool)>,
         cancelled_after_failure: bool,
     ) -> Result<()> {
-        let mut first_error = None;
+        let mut errors = Vec::new();
         for (child, registered_thread) in children {
             let PendingChildCancellation::NewlyCancelled {
                 child,
@@ -4572,15 +4591,14 @@ impl KvmBackend {
                 continue;
             };
             if delivery_failed {
-                first_error.get_or_insert_with(|| {
-                    Error::UnexpectedVcpuExit(
-                        "unstarted KVM child lost its parent cancellation gate".to_owned(),
-                    )
-                });
+                errors.push(Error::UnexpectedVcpuExit(
+                    "unstarted KVM child lost its parent cancellation gate".to_owned(),
+                ));
             }
             let result = match child {
                 PendingChildKind::ForkProcess(pid) => executor
-                    .discard_unstarted_child_process(pid)
+                    .discard_unstarted_child_process_suspending(pid)
+                    .await
                     .and_then(|found| {
                         found.then_some(()).ok_or_else(|| {
                             Error::UnexpectedVcpuExit(format!(
@@ -4588,16 +4606,11 @@ impl KvmBackend {
                             ))
                         })
                     }),
-                PendingChildKind::ToolThread(tid) => self
-                    .thread_group
-                    .discard_unstarted_worker(tid)
-                    .and_then(|found| {
-                        (found || registered_thread).then_some(()).ok_or_else(|| {
-                            Error::UnexpectedVcpuExit(format!(
-                                "unstarted KVM guest thread {tid} was not registered"
-                            ))
-                        })
-                    }),
+                PendingChildKind::ToolThread(tid) => {
+                    self.thread_group
+                        .discard_unstarted_worker_suspending(tid, registered_thread)
+                        .await
+                }
             };
             if let Err(error) = result {
                 // The parent already retains the fatal action error. A child
@@ -4608,10 +4621,10 @@ impl KvmBackend {
                 if cancelled_after_failure && matches!(error, Error::RunAborted) {
                     continue;
                 }
-                first_error.get_or_insert(error);
+                errors.push(error);
             }
         }
-        first_error.map_or(Ok(()), Err)
+        Error::combine(errors)
     }
 
     /// Finish the action while its parent callback still owns borrowed state.
@@ -4625,7 +4638,7 @@ impl KvmBackend {
         continuation.finish(self, action_result)
     }
 
-    fn finish_tool_process_action_at_boundary(
+    async fn finish_tool_process_action_at_boundary(
         &mut self,
         executor: &mut ElfExecutor,
         starts: &SharedChildStarts,
@@ -4634,22 +4647,30 @@ impl KvmBackend {
     ) -> Result<ProcessActionOutcome> {
         match self.finish_injected_tool_process_action_at_boundary(continuation, action_result) {
             Ok(outcome) => Ok(outcome),
-            Err(action_error) => Err(self.cleanup_unstarted_tool_children_after_error(
-                executor,
-                starts,
-                action_error,
-            )),
+            Err(action_error) => Err(self
+                .cleanup_unstarted_tool_children_after_error(executor, starts, action_error)
+                .await),
         }
     }
 
-    pub(crate) fn start_pending_tool_children(
+    pub(crate) async fn start_pending_tool_children(
         &mut self,
         executor: &mut ElfExecutor,
         starts: &SharedChildStarts,
     ) -> Result<()> {
-        self.check_entry_owner()?;
-        if let Err(error) = crate::runtime::start_pending_children(starts) {
-            return Err(self.cleanup_unstarted_tool_children_after_error(executor, starts, error));
+        // A rejected owner still owns every start left by this callback.
+        // Route an entry failure before publishing it or waiting for a child.
+        if let Err(error) = self
+            .check_entry_owner()
+            .and_then(|()| crate::runtime::start_pending_children(starts))
+        {
+            let error = self
+                .route_entry_outcome::<()>(Err(error))
+                .await
+                .unwrap_err();
+            return Err(self
+                .cleanup_unstarted_tool_children_after_error(executor, starts, error)
+                .await);
         }
         Ok(())
     }
@@ -4657,7 +4678,7 @@ impl KvmBackend {
     /// Preserves the action/handler failure as the primary diagnostic while
     /// still reporting a secondary failure to cancel or join an unstarted
     /// child created during the same callback.
-    pub(crate) fn cleanup_unstarted_tool_children_after_error(
+    pub(crate) async fn cleanup_unstarted_tool_children_after_error(
         &mut self,
         executor: &mut ElfExecutor,
         starts: &SharedChildStarts,
@@ -4670,7 +4691,10 @@ impl KvmBackend {
             primary => (false, primary),
         };
         let primary = self.report_tool_failure("Tool callback", primary);
-        let result = match self.settle_unstarted_tool_children_after_failure(executor, starts) {
+        let result = match self
+            .settle_unstarted_tool_children_after_failure(executor, starts)
+            .await
+        {
             Ok(()) => primary,
             Err(cleanup) => {
                 primary.with_cleanup(vec![cleanup.cleanup("unstarted-child cleanup also failed")])
@@ -4686,13 +4710,14 @@ impl KvmBackend {
     /// Cancel and join an impossible child-start batch without publishing by
     /// itself. The caller must publish its terminal parent failure first:
     /// `CancelAfterFailure` lets child cleanup consume that transition.
-    pub(crate) fn settle_unstarted_tool_children_after_failure(
+    pub(crate) async fn settle_unstarted_tool_children_after_failure(
         &mut self,
         executor: &mut ElfExecutor,
         starts: &SharedChildStarts,
     ) -> Result<()> {
         let children = self.cancel_unstarted_tool_children(starts, true);
         self.discard_cancelled_tool_children(executor, children, true)
+            .await
     }
 
     /// Runs one process action and restores the completed syscall transport
@@ -5502,6 +5527,7 @@ impl KvmBackend {
             continuation,
             action_result,
         )
+        .await
     }
 
     pub(crate) async fn run_process_action_with_tool_from_fault<T>(
@@ -6778,7 +6804,11 @@ impl KvmBackend {
         let loaded = self.static_elf.take().ok_or(Error::StaticElfNotInstalled)?;
         // A new root executor starts with an empty segment slot.
         self.clear_pending_segment();
-        let mut executor = ElfExecutor::with_output_and_system_identity(loaded, None, self.system_identity.clone());
+        let mut executor = ElfExecutor::with_output_and_system_identity(
+            loaded,
+            None,
+            self.system_identity.clone(),
+        );
         let result = self.run_static_elf_process(&mut executor);
         let (status, _, _) = result.map_err(|error| self.finish_direct_process_error(error))?;
         Ok(conventional_exit_code(status))
@@ -7441,6 +7471,27 @@ impl KvmBackend {
             if complete {
                 return Ok(());
             }
+        }
+    }
+
+    /// A sibling can still need the executor to commit its own exit.
+    pub(crate) async fn finish_guest_workers(
+        &mut self,
+        exit: WorkerExit,
+        already_reported: bool,
+    ) -> Result<()> {
+        let drain = self
+            .thread_group
+            .finish_workers(exit)
+            .await
+            .map_err(|error| self.report_tool_failure("worker reaper", error));
+        if already_reported {
+            return drain;
+        }
+        match (drain, self.guest_worker_teardown_result()) {
+            (Ok(()), cached) => cached,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cached)) => Err(error.with_cleanup(vec![cached])),
         }
     }
 
@@ -12191,14 +12242,13 @@ mod tests {
 
         let mut boundary = CompletedSyscallBoundary::for_test();
         boundary.frame_address = backend.memory.guest_end();
-        let error = backend
-            .finish_tool_process_action_at_boundary(
-                &mut executor,
-                &starts,
-                ProcessActionContinuation::Restore(Box::new(boundary)),
-                Ok(ProcessActionOutcome::returned(42)),
-            )
-            .unwrap_err();
+        let error = futures::executor::block_on(backend.finish_tool_process_action_at_boundary(
+            &mut executor,
+            &starts,
+            ProcessActionContinuation::Restore(Box::new(boundary)),
+            Ok(ProcessActionOutcome::returned(42)),
+        ))
+        .unwrap_err();
         assert!(matches!(
             error,
             Error::InvalidGuestAddress { address, length, .. }
@@ -12329,8 +12379,9 @@ mod tests {
             assert!(backend.thread_group.has_worker_handles());
 
             drop(callback);
-            let error =
-                backend.cleanup_unstarted_tool_children_after_error(&mut executor, &starts, error);
+            let error = futures::executor::block_on(
+                backend.cleanup_unstarted_tool_children_after_error(&mut executor, &starts, error),
+            );
             let inner = match (&error, exec_failure) {
                 (Error::ExecWorkerTeardown(inner), true) => inner.as_ref(),
                 (error, false) => error,
@@ -12352,8 +12403,9 @@ mod tests {
             assert!(starts.lock().unwrap().is_empty());
             assert!(!executor.has_pending_child_process(41));
             assert!(!backend.thread_group.has_worker_handles());
-            let error =
-                backend.cleanup_unstarted_tool_children_after_error(&mut executor, &starts, error);
+            let error = futures::executor::block_on(
+                backend.cleanup_unstarted_tool_children_after_error(&mut executor, &starts, error),
+            );
             assert!(error.retains_primary(&action_cause));
             assert_eq!(log.failures.lock().unwrap().len(), 1);
             assert_eq!(consumed[0].load(Ordering::SeqCst), 1);
@@ -12589,10 +12641,12 @@ mod tests {
                         failure.subscribe().now_or_never().is_none(),
                         "local wake escaped the Tool hook"
                     );
-                    let result = cleanup.backend.cleanup_unstarted_tool_children_after_error(
-                        &mut cleanup.executor,
-                        &starts,
-                        Error::RunAborted,
+                    let result = futures::executor::block_on(
+                        cleanup.backend.cleanup_unstarted_tool_children_after_error(
+                            &mut cleanup.executor,
+                            &starts,
+                            Error::RunAborted,
+                        ),
                     );
                     assert!(
                         failure.published_primary().is_none(),
@@ -13213,8 +13267,7 @@ mod tests {
         let starts = Arc::new(Mutex::new(vec![PendingChildStart::fork_process(
             41, first_gate,
         )]));
-        backend
-            .start_pending_tool_children(&mut leader, &starts)
+        futures::executor::block_on(backend.start_pending_tool_children(&mut leader, &starts))
             .unwrap();
         assert!(starts.lock().unwrap().is_empty());
         assert_eq!(first_receiver.recv().unwrap(), ChildStartCommand::Start);
@@ -13296,9 +13349,10 @@ mod tests {
             .unwrap()
             .push(PendingChildStart::tool_thread(53, later_gate));
 
-        let error = backend
-            .start_pending_tool_children(&mut executor, &starts)
-            .unwrap_err();
+        let error = futures::executor::block_on(
+            backend.start_pending_tool_children(&mut executor, &starts),
+        )
+        .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("registered KVM child lost its parent start gate"));
         assert!(message.contains("cleanup also failed"));
@@ -13375,8 +13429,9 @@ mod tests {
                             .push(PendingChildStart::tool_thread(42, gate));
                     }
                     let children = backend.cancel_unstarted_tool_children(&starts, failed);
-                    let result =
-                        backend.discard_cancelled_tool_children(&mut executor, children, failed);
+                    let result = futures::executor::block_on(
+                        backend.discard_cancelled_tool_children(&mut executor, children, failed),
+                    );
                     assert!(consumed.load(Ordering::Acquire));
                     assert!(starts.lock().unwrap().is_empty());
                     assert!(!executor.has_pending_child_process(41));
@@ -13437,10 +13492,12 @@ mod tests {
                 } else {
                     primary
                 };
-                let error = backend.cleanup_unstarted_tool_children_after_error(
-                    &mut executor,
-                    &starts,
-                    primary,
+                let error = futures::executor::block_on(
+                    backend.cleanup_unstarted_tool_children_after_error(
+                        &mut executor,
+                        &starts,
+                        primary,
+                    ),
                 );
                 assert_eq!(matches!(error, Error::ExecWorkerTeardown(_)), exec_teardown);
                 let message = error.to_string();
@@ -14226,6 +14283,140 @@ mod tests {
         assert!(sibling_finished.load(Ordering::Acquire));
     }
 
+    // A blocking join of this child on the polling thread would deadlock.
+    // Let the observation itself rescue that case so it fails by identity.
+    #[derive(Clone, Copy)]
+    enum JoinCase {
+        Natural,
+        Cancel,
+        Failure,
+        Worker,
+        Fork,
+    }
+
+    fn check_terminal_poll(case: JoinCase) {
+        use std::sync::mpsc::channel;
+
+        use crate::entry::driver::test_observation::Event;
+        use crate::entry::driver::test_observation::Guard;
+
+        let group = Arc::new(GuestThreadGroup::default());
+        let mut executor = test_executor();
+        let polling = std::thread::current().id();
+        let (ready, observe) = channel();
+        let (release, resume) = channel();
+        let rescue = release.clone();
+        let (send, joins) = channel();
+        let (start, command) = channel();
+        let gate = ChildStartGate::new(start);
+        let run = move || {
+            let guard = Guard::current(Arc::new(move |event| {
+                if let Event::JoinStarted { joiner, .. } = event {
+                    send.send(joiner).unwrap();
+                    if joiner == polling {
+                        let _ = rescue.send(());
+                    }
+                }
+            }));
+            ready.send(guard).unwrap();
+            if matches!(case, JoinCase::Fork | JoinCase::Worker) {
+                assert_eq!(
+                    command.recv().unwrap(),
+                    ChildStartCommand::CancelAfterFailure
+                );
+            }
+            resume.recv().unwrap();
+        };
+        if matches!(case, JoinCase::Fork) {
+            executor.register_child_process_with_gate(
+                42,
+                gate.clone(),
+                Arc::new(ChildCompletionSlot::default()),
+                ChildThread::spawn(move || {
+                    run();
+                    Ok(())
+                }),
+            );
+            gate.cancel_after_failure();
+        } else {
+            let handle = std::thread::spawn(move || {
+                run();
+                Ok((ExitStatus::SUCCESS, Vec::new(), Vec::new()))
+            });
+            if matches!(case, JoinCase::Worker) {
+                group.add_unstarted_worker(42, gate.clone(), handle);
+                gate.cancel_after_failure();
+            } else {
+                group.add_worker_handle(42, handle);
+            }
+        }
+        let _guard = observe.recv().unwrap();
+        let mut work = std::pin::pin!(async {
+            match case {
+                JoinCase::Fork => assert!(
+                    executor
+                        .discard_unstarted_child_process_suspending(42)
+                        .await
+                        .unwrap()
+                ),
+                JoinCase::Worker => group
+                    .discard_unstarted_worker_suspending(42, false)
+                    .await
+                    .unwrap(),
+                _ => {
+                    let exit = match case {
+                        JoinCase::Natural => WorkerExit::Natural,
+                        JoinCase::Failure => WorkerExit::Failed,
+                        JoinCase::Cancel => WorkerExit::Cancel,
+                        _ => unreachable!(),
+                    };
+                    group.finish_workers(exit).await.unwrap();
+                }
+            }
+        });
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        let pending = std::future::Future::poll(work.as_mut(), &mut cx).is_pending();
+        if pending {
+            // This is the next task on the very same executor.
+            release.send(()).unwrap();
+            futures::executor::block_on(work);
+        }
+        assert!(pending, "the first poll waited for a dependent child");
+        let joiner = joins.try_recv().unwrap();
+        // A fork's tryjoin is legal here only after the child was released.
+        if !matches!(case, JoinCase::Fork) {
+            assert_ne!(joiner, polling);
+        }
+        assert!(joins.try_recv().is_err());
+        assert!(!group.has_unjoined_workers());
+        group.teardown_result().unwrap();
+    }
+
+    #[test]
+    fn natural_exit_yields_to_dependent_worker() {
+        check_terminal_poll(JoinCase::Natural);
+    }
+
+    #[test]
+    fn group_exit_yields_to_dependent_worker() {
+        check_terminal_poll(JoinCase::Cancel);
+    }
+
+    #[test]
+    fn failed_exit_yields_to_dependent_worker() {
+        check_terminal_poll(JoinCase::Failure);
+    }
+
+    #[test]
+    fn discarded_start_yields_to_dependent_worker() {
+        check_terminal_poll(JoinCase::Worker);
+    }
+
+    #[test]
+    fn discarded_start_yields_to_dependent_process() {
+        check_terminal_poll(JoinCase::Fork);
+    }
+
     fn failure_and_join_order(failure_first: bool) {
         let group = Arc::new(GuestThreadGroup::default());
         let worker_group = group.clone();
@@ -14371,8 +14562,9 @@ mod tests {
         }
         let primary = Error::Reverie(reverie::syscalls::Errno::EIO.into());
         let original = primary.to_string();
-        let error =
-            backend.cleanup_unstarted_tool_children_after_error(&mut executor, &starts, primary);
+        let error = futures::executor::block_on(
+            backend.cleanup_unstarted_tool_children_after_error(&mut executor, &starts, primary),
+        );
         assert!(!joining.is_finished());
         release_sender.send(()).unwrap();
         joining.join().unwrap();
@@ -14428,19 +14620,24 @@ mod tests {
                 assert!(group.worker_start_gates.lock().unwrap().is_empty());
                 let primary = Error::Reverie(reverie::syscalls::Errno::EIO.into());
                 let original = primary.to_string();
-                let error = backend.cleanup_unstarted_tool_children_after_error(
-                    &mut executor,
-                    &starts,
-                    primary,
+                let error = futures::executor::block_on(
+                    backend.cleanup_unstarted_tool_children_after_error(
+                        &mut executor,
+                        &starts,
+                        primary,
+                    ),
                 );
                 assert_eq!(error.to_string(), original);
             } else {
                 let children = backend.cancel_unstarted_tool_children(&starts, false);
                 joining.join().unwrap();
                 assert!(group.worker_start_gates.lock().unwrap().is_empty());
-                backend
-                    .discard_cancelled_tool_children(&mut executor, children, false)
-                    .unwrap();
+                futures::executor::block_on(backend.discard_cancelled_tool_children(
+                    &mut executor,
+                    children,
+                    false,
+                ))
+                .unwrap();
             }
             let error = group.teardown_result().unwrap_err().to_string();
             assert_eq!(

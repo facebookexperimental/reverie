@@ -298,7 +298,7 @@ fn signal_cleanup_child_start_violation(pending_children: &SharedChildStarts) ->
     ))
 }
 
-fn finish_signal_cleanup<T>(
+async fn finish_signal_cleanup<T>(
     backend: &mut KvmBackend,
     executor: &mut ElfExecutor,
     completion: crate::failure::owned_future::CaughtFuture<HandlerOutcome<Result<T>>>,
@@ -335,13 +335,15 @@ fn finish_signal_cleanup<T>(
     };
     let error = executor.with_signal_effects(error, raw);
     let error = backend.report_tool_failure("Tool callback", error);
-    let error =
-        match backend.settle_unstarted_tool_children_after_failure(executor, pending_children) {
-            Ok(()) => error,
-            Err(cleanup) => error.with_cleanup(vec![
-                cleanup.cleanup("signal-cleanup child retirement failed"),
-            ]),
-        };
+    let error = match backend
+        .settle_unstarted_tool_children_after_failure(executor, pending_children)
+        .await
+    {
+        Ok(()) => error,
+        Err(cleanup) => error.with_cleanup(vec![
+            cleanup.cleanup("signal-cleanup child retirement failed"),
+        ]),
+    };
     Err(error)
 }
 
@@ -427,6 +429,7 @@ where
         &pending_children_after_cleanup,
         raw,
     )
+    .await
 }
 
 #[cfg(test)]

@@ -318,7 +318,7 @@ impl ChildThread {
 
     /// Waits for full thread termination. Only owners that no embedder
     /// scheduler depends on may block here.
-    pub(crate) fn join_blocking(&mut self) -> std::thread::Result<crate::Result<()>> {
+    pub fn join_blocking(&mut self) -> std::thread::Result<crate::Result<()>> {
         let pthread = self.pthread.expect("KVM child process thread joined twice");
         self.observe_join(false);
         #[cfg(any(test, feature = "test-support"))]
@@ -336,7 +336,7 @@ impl ChildThread {
     /// wake covers the wait for its return; teardown after that is polled,
     /// yielding to the executor between attempts, because a thread-local
     /// destructor may itself need a turn from a scheduler this executor runs.
-    pub(crate) fn poll_reap(
+    pub fn poll_reap(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::thread::Result<crate::Result<()>>> {
@@ -1847,7 +1847,22 @@ impl ElfExecutor {
     /// execution. Used when parent boundary restoration fails after the child
     /// was constructed but before the Tool can register it.
     pub fn discard_unstarted_child_process(&mut self, pid: i32) -> crate::Result<bool> {
-        let Some(process) = self.pending_processes.get(&pid) else {
+        self.discard_child(pid, ChildJoin::Blocking)
+            .now_or_never()
+            .expect("a blocking KVM child join never suspends")
+    }
+
+    /// Cancels and reaps only the unstarted child, yielding to its scheduler.
+    /// The executor retains the pending process if this future is dropped.
+    pub async fn discard_unstarted_child_process_suspending(
+        &mut self,
+        pid: i32,
+    ) -> crate::Result<bool> {
+        self.discard_child(pid, ChildJoin::Suspending).await
+    }
+
+    async fn discard_child(&mut self, pid: i32, how: ChildJoin) -> crate::Result<bool> {
+        let Some(process) = self.pending_processes.get_mut(&pid) else {
             return Ok(false);
         };
         let delivery_failed = match process.start.cancel() {
@@ -1855,11 +1870,12 @@ impl ElfExecutor {
             ChildStartCancellation::AlreadyCancelled => false,
             ChildStartCancellation::AlreadyStarted => return Ok(false),
         };
+        let joined = how.reap(&mut process.handle.thread).await;
         let process = self
             .pending_processes
             .remove(&pid)
             .expect("checked unstarted KVM child disappeared");
-        process.handle.join(|| {
+        ChildProcessHandle::resolve(joined, process.handle.panic_owner, || {
             crate::Error::UnexpectedVcpuExit(format!("unstarted KVM child process {pid} panicked"))
         })?;
         if delivery_failed {
@@ -3510,4 +3526,85 @@ pub(super) fn read_clone3<M: GuestMemoryAccess<Error = crate::Error>>(
         child_tid: (field(16) != 0).then(|| field(16)),
         tls: (flags & libc::CLONE_SETTLS as u64 != 0).then(|| field(56)),
     })
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::task::Context;
+    use std::task::Wake;
+    use std::task::Waker;
+
+    use super::ChildThread;
+
+    fn reap(child: &mut ChildThread) {
+        futures::executor::block_on(std::future::poll_fn(|cx| child.poll_reap(cx)))
+            .expect("child panicked")
+            .expect("child failed");
+        assert!(child.pthread.is_none());
+        assert!(child.exit.result.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn reap_after_publication_without_a_registered_waker() {
+        let mut child = ChildThread::spawn(|| Ok(()));
+        // The publisher drops its Arc after publishing the result and waking.
+        while Arc::strong_count(&child.exit) != 1 {
+            std::thread::yield_now();
+        }
+        assert!(child.exit.result.lock().unwrap().is_some());
+        reap(&mut child);
+    }
+
+    #[test]
+    fn reap_yields_until_the_child_can_finish() {
+        let (release, wait) = mpsc::channel();
+        let mut child = ChildThread::spawn(move || {
+            wait.recv().unwrap();
+            Ok(())
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..1024 {
+            assert!(child.poll_reap(&mut cx).is_pending());
+            assert!(child.pthread.is_some());
+        }
+        release.send(()).unwrap();
+        reap(&mut child);
+    }
+
+    #[test]
+    fn reap_when_the_child_is_released_during_waker_registration() {
+        // Replacing the retained waker releases the child inside register().
+        // The second poll must see the result or arrange another wake.
+        struct Release(mpsc::Sender<()>);
+        impl Wake for Release {
+            fn wake(self: Arc<Self>) {
+                panic!("child completed before release");
+            }
+        }
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (release, wait) = mpsc::channel();
+        let mut child = ChildThread::spawn(move || {
+            wait.recv().unwrap();
+            Ok(())
+        });
+        let trigger = Arc::new(Release(release));
+        let registered = Arc::downgrade(&trigger);
+        let waker = Waker::from(trigger);
+        assert!(
+            child
+                .poll_reap(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        assert!(registered.upgrade().is_some());
+        reap(&mut child);
+        assert!(registered.upgrade().is_none());
+    }
 }
