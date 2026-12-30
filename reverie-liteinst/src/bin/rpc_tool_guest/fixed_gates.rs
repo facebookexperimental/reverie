@@ -69,6 +69,9 @@ fn fixed_addresses() {
     assert_eq!(scalar.return_ip, BASE + 0x82);
     assert_eq!(guest.syscall_ip, BASE + 0x200);
     assert_eq!(guest.return_ip, BASE + 0x202);
+    // This Tool never opts into the exact clock, so the plain restorer
+    // stands; accepting the paused one would hide a broken default-off.
+    assert!(!reverie_inguest::trap::paused_clock());
     assert_eq!(reverie_inguest::signal::signal_restorer(), BASE + 0x300);
     assert_eq!(
         reverie_inguest::signal::signal_restorer_return_ip(),

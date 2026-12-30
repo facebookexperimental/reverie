@@ -339,6 +339,7 @@ where
     // The raw syscall, not libc's interposable getpid.
     let pid = Pid::from_raw(unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as i32);
     let configuration = ToolConfiguration::<T>::select(rpc.shared_config());
+    let exact_clock = configuration.exact_guest_clock();
     let subscriptions = configuration.subscriptions();
     // Read once, inside select() above: this query's contract is one
     // evaluation when the runtime starts in a process, so consume the
@@ -352,6 +353,30 @@ where
         rdtsc: subscriptions.has_rdtsc(),
     };
     crate::guest::instruction::preflight_instruction_faulting(instruction_subscriptions)?;
+    // Only an exact-clock request moves this query earlier; every other
+    // install keeps today's order exactly.
+    let early_patching = if exact_clock {
+        Some(host.site_patching()?)
+    } else {
+        None
+    };
+    let site_patching = early_patching.unwrap_or(false);
+    // A Tool that asked for exact deltas gets them or a refusal by name.
+    // Decide and bind before the fixed page is published, where the guard
+    // exits silently, for the same reason faulting admission runs here.
+    if exact_clock && !paused_clock_route(site_patching, delivers) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the exact guest clock needs the paused route: x86-64, site patching off, and no signal-delivery gate or private route",
+        ));
+    }
+    let paused = exact_clock && crate::guest::clock::pause_rcb_clock_for_installation();
+    if exact_clock && !paused {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the exact guest clock couldn't bind a paused counter (no usable PMU, or an inherited seccomp filter whose ioctl answers can't be trusted)",
+        ));
+    }
     // Publish fixed gates only after faulting admission, so an Unsupported
     // refusal in a fresh process returns by name instead of through the
     // guard's silent exit. Still before signal-state preparation, Tool
@@ -368,7 +393,10 @@ where
         }
         crate::trap::prepare_fixed_gates()?;
     }
-    let site_patching = host.site_patching()?;
+    let site_patching = match early_patching {
+        Some(patching) => patching,
+        None => host.site_patching()?,
+    };
     let vdso_sites = NativeIsa::patch_current_vdso(subscriptions, site_patching)
         .map_err(|error| io::Error::other(crate::guest::host::describe_reverie_error(&error)))?;
     let _signal_state =
@@ -402,6 +430,13 @@ where
             "in-guest signal delivery refuses a runtime with site patching on",
         ));
     }
+    if paused {
+        // The counter was paused before publication; installation resumes
+        // it as its last act, so the guest clock starts at a fixed offset.
+        // Chosen before any runtime signal action or filter exists.
+        #[cfg(target_arch = "x86_64")]
+        crate::trap::select_paused_clock();
+    }
     // SAFETY: the one installing thread publishes the one host, before any
     // dispatch or controller activation.
     unsafe { installed_tool::publish_tool(tool_host)? };
@@ -434,6 +469,13 @@ where
                 io::ErrorKind::Unsupported,
                 "in-guest signal delivery refuses a runtime with a signal routing handler",
             ))
+        } else if paused && crate::guest::signal::routed_signal() != 0 {
+            // A routing handler's entry does not pause the counter, so the
+            // clock would count the runtime's branches inside it.
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the paused guest clock refuses a runtime with a signal routing handler",
+            ))
         } else {
             Ok(())
         }
@@ -442,7 +484,54 @@ where
     {
         fixed_install.complete = result.is_ok();
     }
+    if paused && result.is_ok() {
+        // Installation's own state goes first, so as little runtime code as
+        // possible runs after the counter resumes. What still runs before the
+        // guest's own code is counted as the guest's: this function's
+        // epilogue, its callers' returns, and the caller's code after
+        // installation (a constructor's tail, then the byte-pinned
+        // constructor entry's return, `tool_region_constructor.rs`). This is
+        // the last point every installer reaches; the constructor entry and
+        // bodies are pinned by layout elsewhere, so the start is not moved
+        // into them. The lifecycle tests require that offset to be the same
+        // in every run (`paused_guest_clock_starts_at_the_same_count_in_every_run`).
+        drop(vdso_sites);
+        drop(_signal_state);
+        drop(_private_allocations);
+        #[cfg(target_arch = "x86_64")]
+        crate::r#unsafe::start_paused_clock();
+    }
     result
+}
+
+/// Whether installation runs the paused guest clock
+/// (`crate::trap::paused_clock`): on x86-64; where fixed gates are compiled,
+/// once they are published (the stubs' gate and the restorer every runtime
+/// action then names, `trap::FIXED_PAUSED_SIGNAL_RESTORER_ENTRY`, are on the
+/// page); site patching off (no patched site jumps between guest code and the
+/// runtime outside a signal frame) and without the signal-delivery gate
+/// (which delivers guest signals to guest handlers through frames the runtime
+/// does not mark). Thread admission is off on these routes, and a thread
+/// birth refuses under the paused clock (`trap::thread_clone`). Every other
+/// route keeps the sampled clock, which subtracts each callback's branches.
+#[cfg(feature = "exec-private-init")]
+fn private_route() -> bool {
+    crate::guest::exec_private::active()
+}
+#[cfg(not(feature = "exec-private-init"))]
+fn private_route() -> bool {
+    false
+}
+
+fn paused_clock_route(site_patching: bool, delivers: bool) -> bool {
+    // Decided before publication; selection still waits until the page the
+    // stubs name actually exists.
+    cfg!(target_arch = "x86_64")
+        && !site_patching
+        && !delivers
+        // The private routes install their own SIGSEGV and restorer, neither
+        // of which pauses or resumes, so they keep the sampled clock.
+        && !private_route()
 }
 
 /// The runtime's activation once the Tool is published: option selection,

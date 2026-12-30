@@ -84,7 +84,6 @@ pub use stats::guest_stats_enabled;
 pub mod rpc;
 mod runtime;
 mod tool_host;
-
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-252): Review shared reverie-inguest built-in re-exports.
 #[doc(hidden)]

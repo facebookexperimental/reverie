@@ -10,6 +10,14 @@
 //! performance counter read in-process, with the branches retired inside Tool
 //! callbacks subtracted, so a Tool reads the guest's own progress. A forked or
 //! cloned thread binds a fresh counter on first use.
+//!
+//! With the paused guest clock (`crate::trap::paused_clock`) nothing is
+//! subtracted: the counter counts only while guest code runs, because every
+//! runtime signal entry pauses it before any conditional branch and the
+//! restorer resumes it only on the way back to guest code. The clock is then
+//! the paused counter's own cumulative value, read with one trusted syscall,
+//! less its origin, plus a restored offset; the handler accounting below keeps
+//! only its depth.
 
 use core::cell::Cell;
 use core::ptr;
@@ -56,10 +64,101 @@ pub struct RcbClockSnapshot {
 /// Install the current thread's in-guest RCB clock before seccomp is active.
 /// A host without a usable branch counter leaves the clock unavailable, which
 /// is not an error; [`read_guest_rcb_clock`] then reports `Unsupported`.
+///
+/// With the paused guest clock (a fork child binding its own clock) the
+/// counter is created paused, at zero: the restorer's resume on the child's
+/// first return to guest code starts it.
 pub fn initialize_rcb_clock() -> io::Result<()> {
     initialize_rcb_clock_with(
-        || unsafe { reverie::InGuestRcbCounter::current_thread_with_syscall_gate(raw_syscall6) },
+        || unsafe {
+            if paused() {
+                reverie::InGuestRcbCounter::current_thread_disabled_with_syscall_gate(raw_syscall6)
+            } else {
+                reverie::InGuestRcbCounter::current_thread_with_syscall_gate(raw_syscall6)
+            }
+        },
         true,
+    )
+}
+
+/// Whether this process runs the paused guest clock.
+fn paused() -> bool {
+    crate::trap::paused_clock()
+}
+
+/// Bounded retries of a paused read whose metadata page changed under it
+/// (EAGAIN). Nothing counts while the counter is paused, so a retry reads
+/// the same count.
+const PAUSED_READ_ATTEMPTS: u32 = 8;
+
+/// The paused counter's cumulative count, through its trusted gate; an error
+/// for good once a read before a resume found the counter unable to count.
+fn read_paused(clock: &reverie::InGuestRcbCounter) -> io::Result<u64> {
+    if crate::trap::paused_clock_lost() {
+        return Err(lost_clock());
+    }
+    let mut attempts = 0;
+    loop {
+        match crate::r#unsafe::read_paused_once(clock) {
+            Err(error) if error == reverie::Errno::EAGAIN && attempts < PAUSED_READ_ATTEMPTS => {
+                attempts += 1;
+            }
+            result => {
+                return result.map_err(|error| io::Error::from_raw_os_error(error.into_raw()));
+            }
+        }
+    }
+}
+
+/// Switches the installing thread's clock to the paused guest clock: pauses
+/// the bound counter (an ioctl on its own descriptor, which no guest event
+/// shares), takes the count reached as the clock's origin, so the guest clock
+/// starts at zero when installation resumes counting, and records the
+/// descriptor for the paused boundaries (`crate::trap::PAUSED_CLOCK_FD`).
+///
+/// This only reports the outcome, and the installer decides what it means:
+/// a Tool that asked for exact deltas is refused by name when no counter can
+/// be paused and read here. The counter is then left open and unbound, and
+/// the boundaries control no descriptor.
+///
+/// Once, on the installing thread, after [`initialize_rcb_clock`] and before
+/// the paused clock is selected (`crate::trap::select_paused_clock`), with
+/// no Tool callback active.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn pause_rcb_clock_for_installation() -> bool {
+    // An inherited filter's answers can't be trusted, in every build: it can
+    // fake an ioctl's success as easily as errno it.
+    if crate::r#unsafe::seccomp_filter_count() != Some(0) {
+        return false;
+    }
+    crate::trap::set_paused_clock_descriptor(-1);
+    let Ok(Some(clock)) = rcb_clock() else {
+        return false;
+    };
+    let paused = crate::r#unsafe::pause_counter(clock.descriptor());
+    let origin = if paused == 0 {
+        read_paused(clock).ok()
+    } else {
+        None
+    };
+    let Some(origin) = origin else {
+        // Unbound, not freed: its descriptor stays recorded as the runtime's.
+        RCB_CLOCK.set(ptr::null_mut());
+        RCB_CLOCK_AVAILABILITY.set(ClockAvailability::Unavailable);
+        return false;
+    };
+    RCB_COUNTER_ORIGIN.set(origin);
+    RCB_HANDLER_ENTRY.set(0);
+    RCB_HANDLER_DEDUCTION.set(0);
+    crate::trap::set_paused_clock_descriptor(clock.descriptor());
+    true
+}
+
+/// The error every read of a paused clock returns once its counter was found
+/// unable to count (`crate::trap::paused_clock_lost`).
+fn lost_clock() -> io::Error {
+    io::Error::other(
+        "the paused RCB clock is lost: a guest seccomp filter, or a counter the PMU could not schedule, so guest branches are missing",
     )
 }
 
@@ -153,6 +252,20 @@ fn initialize_rcb_clock_with(
     RCB_COUNTER_ORIGIN.set(0);
     RCB_CLOCK_OFFSET.set(0);
     RCB_CLOCK_RESTORED.set(false);
+    if paused() {
+        // A fork child binding its own counter: until it is bound the
+        // boundaries control nothing (the fork already cleared the word), and
+        // a loss its parent recorded is not this counter's.
+        crate::trap::set_paused_clock_descriptor(-1);
+        // A filter survives fork, so a loss it caused survives too.
+        #[cfg(feature = "coordinator-rpc")]
+        let filter = crate::guest::host::guest_filter_admitted();
+        #[cfg(not(feature = "coordinator-rpc"))]
+        let filter = false;
+        if !filter {
+            crate::trap::clear_paused_clock_lost();
+        }
+    }
     let mut clock = match create() {
         Ok(clock) => clock,
         // The in-guest clock is optional. CPU discovery, perf-event setup,
@@ -188,13 +301,19 @@ fn initialize_rcb_clock_with(
     } else {
         crate::guest::protect::record_runtime_fd(clock.descriptor())?;
     }
-    let active_entry = if active_depth == 0 {
+    // The paused clock subtracts nothing, so it records no entry sample.
+    let active_entry = if active_depth == 0 || paused() {
         0
     } else {
         clock
             .read()
             .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?
     };
+    if paused() {
+        // Created paused: the restorer's resume on this thread's next return
+        // to guest code starts it, through this descriptor.
+        crate::trap::set_paused_clock_descriptor(clock.descriptor());
+    }
     RCB_CLOCK.set(Box::into_raw(Box::new(clock)));
     RCB_CLOCK_OWNER.set(owner);
     RCB_CLOCK_AVAILABILITY.set(ClockAvailability::Available);
@@ -238,6 +357,12 @@ pub fn relocate_rcb_counter(fd: libc::c_int) -> io::Result<Option<libc::c_int>> 
     if moved == fd {
         return Err(io::Error::from_raw_os_error(libc::EMFILE));
     }
+    if paused() {
+        // Before the caller lets signals in again: the old number is about to
+        // be the guest's, and the boundaries must control the counter, never
+        // whatever the guest puts there.
+        crate::trap::set_paused_clock_descriptor(moved);
+    }
     crate::guest::protect::replace_recorded_fd(fd, moved)?;
     Ok(Some(moved))
 }
@@ -268,12 +393,16 @@ pub fn restore_rcb_clock(snapshot: RcbClockSnapshot) -> io::Result<()> {
             "LiteInst RCB clock was already restored for this binding",
         ));
     }
-    let sample = clock
-        .read()
-        .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;
+    let sample = if paused() {
+        read_paused(clock)?
+    } else {
+        clock
+            .read()
+            .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?
+    };
     RCB_COUNTER_ORIGIN.set(sample);
     RCB_CLOCK_OFFSET.set(snapshot.guest_count);
-    RCB_HANDLER_ENTRY.set(if RCB_HANDLER_DEPTH.get() == 0 {
+    RCB_HANDLER_ENTRY.set(if RCB_HANDLER_DEPTH.get() == 0 || paused() {
         0
     } else {
         sample
@@ -342,6 +471,11 @@ pub fn enter_rcb_handler() -> io::Result<()> {
         RCB_HANDLER_DEPTH.set(RCB_HANDLER_DEPTH.get().saturating_add(1));
         return Ok(());
     };
+    if paused() {
+        // The paused counter already excludes the callback.
+        RCB_HANDLER_DEPTH.set(RCB_HANDLER_DEPTH.get().saturating_add(1));
+        return Ok(());
+    }
     let sample = clock
         .read()
         .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;
@@ -362,9 +496,14 @@ pub fn leave_rcb_handler() -> io::Result<()> {
     if depth != 1 {
         return Ok(());
     }
+    // Still looked up with the paused clock: in a fork child this is where
+    // the child binds its own counter before it first runs guest code.
     let Some(clock) = rcb_clock()? else {
         return Ok(());
     };
+    if paused() {
+        return Ok(());
+    }
     let sample = clock
         .read()
         .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;
@@ -383,6 +522,12 @@ pub fn read_guest_rcb_clock() -> io::Result<u64> {
     let Some(clock) = rcb_clock()? else {
         return Err(unavailable_clock());
     };
+    if paused() {
+        return read_paused(clock)?
+            .saturating_sub(RCB_COUNTER_ORIGIN.get())
+            .checked_add(RCB_CLOCK_OFFSET.get())
+            .ok_or_else(|| io::Error::other("LiteInst continued RCB clock overflow"));
+    }
     let sample = clock
         .read()
         .map_err(|error| io::Error::from_raw_os_error(error.into_raw()))?;

@@ -188,6 +188,7 @@ impl SavedState {
 /// Exclusive access to one genuine kernel frame, valid only during its handler.
 pub struct SignalFrame<'signal> {
     context: *mut u8,
+    info: *mut libc::siginfo_t,
     fp: *mut u8,
     kind: FpKind,
     layout: &'static Layout,
@@ -296,11 +297,17 @@ impl<'signal> SignalFrame<'signal> {
         }
         Ok(Self {
             context,
+            info: info.cast_mut(),
             fp,
             kind,
             layout,
             _borrow: PhantomData,
         })
+    }
+
+    /// This frame's siginfo, for the paused clock's resume word.
+    pub(crate) fn info(&self) -> *mut libc::siginfo_t {
+        self.info
     }
 
     // Additional ownership check for an already genuine parsed frame. This
@@ -681,6 +688,7 @@ mod tests {
                 features: 0x203,
                 present: 3,
             },
+            info: core::ptr::null_mut(),
             layout,
             _borrow: PhantomData,
         };
@@ -723,6 +731,7 @@ mod tests {
             context: core::ptr::null_mut(),
             fp: core::ptr::null_mut(),
             kind: FpKind::Absent,
+            info: core::ptr::null_mut(),
             layout,
             _borrow: PhantomData,
         };
@@ -741,6 +750,7 @@ mod tests {
             context: core::ptr::null_mut(),
             fp: core::ptr::null_mut(),
             kind: FpKind::Absent,
+            info: core::ptr::null_mut(),
             layout,
             _borrow: PhantomData,
         };

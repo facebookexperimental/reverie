@@ -1003,6 +1003,19 @@ pub trait Tool: Send + Sync + Default {
         Subscription::all_syscalls()
     }
 
+    /// Whether this Tool reads exact guest clock deltas. Off by default: an
+    /// in-guest backend that can pause its counter around runtime code does
+    /// so only for a Tool that asks, because the boundaries cost ioctls on
+    /// every entry. A Tool that doesn't ask keeps the sampled clock, whose
+    /// deltas include the runtime's own branches (about 2,750 a trapped call
+    /// when this was written).
+    /// An in-guest route that can't pause its counter refuses a Tool that
+    /// does ask, by name; thread births refuse while it's selected, and a
+    /// guest seccomp filter fails the clock for good.
+    fn exact_guest_clock(_cfg: &<Self::GlobalState as GlobalTool>::Config) -> bool {
+        false
+    }
+
     /// What this tool needs from whichever cell runs it: unmonitored
     /// window tolerance, instruction classes beyond
     /// [`Tool::subscriptions`], lifecycle guarantees, placement, debugger

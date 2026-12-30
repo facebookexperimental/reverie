@@ -18,11 +18,11 @@
 # an `external-root` line; a new one needs a justify-external-root line, since
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
-total 7464
+total 7489
 total-allow 16
 total-test-only 0
 total-unreached 389
-total-outside 7419
+total-outside 7415
 total-external-root 0
 experimental/nostd-print/src/unsafe.rs 1
 experimental/reverie-rpc-macros/src/expand.rs 2
@@ -312,7 +312,7 @@ reverie-inguest/src/trap/frame.rs 41
 reverie-inguest/src/trap/frame_aarch64.rs 25
 reverie-inguest/src/trap/panic_report.rs 9
 reverie-inguest/src/trap/pkru.rs 6
-reverie-inguest/src/unsafe.rs 4
+reverie-inguest/src/unsafe.rs 15
 reverie-kvm-core/src/entry.rs 2
 reverie-kvm-core/src/entry/signal.rs 13
 reverie-kvm-core/src/entry/vcpu_run.rs 14
@@ -396,7 +396,7 @@ reverie-liteinst/src/bin/lifecycle_guest/shared_handler/memory_io.rs 7
 reverie-liteinst/src/bin/lifecycle_guest/shared_handler/rpc_io.rs 3
 reverie-liteinst/src/bin/lifecycle_guest/shared_handler/tool_syscall.rs 6
 reverie-liteinst/src/bin/real_bodies/fork_guest.rs 22
-reverie-liteinst/src/bin/real_bodies/lifecycle_guest.rs 193
+reverie-liteinst/src/bin/real_bodies/lifecycle_guest.rs 189
 reverie-liteinst/src/bin/real_bodies/rpc_tool_guest.rs 267
 reverie-liteinst/src/bin/real_bodies/trap_count_guest.rs 16
 reverie-liteinst/src/bin/rpc_tool_guest/facility_admission.rs 5
@@ -426,7 +426,7 @@ reverie-liteinst/src/stack_fixture.rs 10
 reverie-liteinst/src/standalone_fixture.rs 10
 reverie-liteinst/src/syscall_fallback.rs 7
 reverie-liteinst/src/tool_host.rs 71
-reverie-liteinst/src/unsafe.rs 3
+reverie-liteinst/src/unsafe.rs 21
 reverie-memory/src/addr.rs 19
 reverie-memory/src/lib.rs 17
 reverie-memory/src/local.rs 6
@@ -609,7 +609,7 @@ outside reverie-inguest 2061
 outside reverie-kvm 103
 outside reverie-kvm-core 87
 outside reverie-linuxemu 770
-outside reverie-liteinst 1342
+outside reverie-liteinst 1338
 outside reverie-liteinst-artifact 13
 outside reverie-liteinst-preload 40
 outside reverie-liteinst/extract-harness 44
@@ -620,9 +620,9 @@ outside reverie-rpc-transport 226
 outside safeptrace 83
 justify experimental/nostd-print/src/unsafe.rs 1 P2 moves nostd-print's one unsafe operation, the raw write(2) system call to a standard stream, from src/lib.rs into src/unsafe.rs behind the safe sys_write; the crate's outside count falls from 1 to 0
 justify liteinst/jit/src/unsafe.rs 10 moves liteinst-jit plain-data byte views (JitData, libc::siginfo_t) from src/remote.rs and new x86-64 architectural reads (xgetbv(0) gated by xsave detection, rdtsc, rdtscp) for DynamicElfExecutable into src/unsafe.rs behind safe crate-internal wrappers; package outside count falls from 134 to 133
-justify reverie-inguest/src/unsafe.rs 4 descriptor_is_open fixes fcntl F_GETFD, which takes only numbers and touches no Rust memory, so the sealed bootstrap can refuse a lifecycle descriptor that isn't open; the guest alternate signal stack adds two safe wrappers: force_unlock_after_fork requires the ForkChild token that proves one thread and no guard to drop, and current_tid is a raw gettid with no operands so a signal trampoline doesn't run libc; the package's outside count doesn't rise
+justify reverie-inguest/src/unsafe.rs 15 descriptor_is_open fixes fcntl F_GETFD, which takes only numbers and touches no Rust memory, so the sealed bootstrap can refuse a lifecycle descriptor that isn't open; the guest alternate signal stack adds two safe wrappers: force_unlock_after_fork requires the ForkChild token that proves one thread and no guard to drop, and current_tid is a raw gettid with no operands so a signal trampoline doesn't run libc; the paused clock's counter, frame and signal-entry operations sit behind safe APIs in the same module, and the package's outside count doesn't rise
 justify reverie-linuxemu/src/unsafe.rs 7 host_fadvise64 takes no pointers behind its safe wrapper; HostPty verifies 5:2 and exact slave identity before driving a terminal or sending a setter, while InheritedTty sends only four read-only queries to inherited character devices, and the package outside count falls
-justify reverie-liteinst/src/unsafe.rs 3 the alternate-stack delivery case's guest helpers sit in the package's new unsafe module behind safe APIs: sigaltstack over owned 24-byte buffers, an all-zero sigaction, and a marker getppid with no memory operands; the package's outside count doesn't rise
+justify reverie-liteinst/src/unsafe.rs 21 the alternate-stack delivery case's guest helpers sit in the package's unsafe module behind safe APIs: sigaltstack over owned 24-byte buffers, an all-zero sigaction, and a marker getppid with no memory operands; the lifecycle guest's counted loops and raw calls joined them behind safe APIs, and the package's outside count doesn't rise
 justify reverie-memory/src/unsafe.rs 4 auxv_page_size reads AT_PAGESZ with three raw syscalls into a stack buffer it owns because libc can run guest code in-guest, and madvise_populate_write fixes the syscall number and advice so the kernel decides every address a caller can name; no other syscall is reachable, and the package's outside count doesn't rise
 justify reverie-signal/src/unsafe.rs 1 P1 moves reverie-signal's one unsafe operation, the _fxsave64 that saves the legacy FPU image, from src/frame.rs into src/unsafe.rs behind the safe save(); the crate's outside count falls from 1 to 0
 justify reverie-syscalls/src/unsafe.rs 15 R2 moves the crate's remaining production unsafe operations into the module, each with the justification it had before the move, including the unchecked guest reads that zerocopy's bounds left without a checked path; the crate's outside count falls to 0, and converting statx field by field then removed two more

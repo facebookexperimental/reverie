@@ -25,6 +25,7 @@ pub struct ToolConfiguration<T: Tool> {
     config: Arc<<T::GlobalState as GlobalTool>::Config>,
     subscriptions: Subscription,
     requirements: EffectiveRequirements,
+    exact_guest_clock: bool,
     tool: PhantomData<fn() -> T>,
 }
 
@@ -65,11 +66,17 @@ impl<T: Tool> ToolConfiguration<T> {
             },
         );
         Self {
+            exact_guest_clock: T::exact_guest_clock(&config),
             config,
             subscriptions,
             requirements,
             tool: PhantomData,
         }
+    }
+
+    /// Whether the Tool asked for exact guest clock deltas.
+    pub fn exact_guest_clock(&self) -> bool {
+        self.exact_guest_clock
     }
 
     /// The retained configuration, without cloning its value.
@@ -111,6 +118,7 @@ impl<T: Tool> Clone for ToolConfiguration<T> {
             config: Arc::clone(&self.config),
             subscriptions: self.subscriptions.clone(),
             requirements: self.requirements.clone(),
+            exact_guest_clock: self.exact_guest_clock,
             tool: PhantomData,
         }
     }
