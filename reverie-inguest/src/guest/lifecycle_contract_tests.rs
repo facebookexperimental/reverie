@@ -310,7 +310,8 @@ fn host(mode: Mode, watched: bool) -> (ToolHost<LifecycleTool, Runtime>, UnixStr
     let (client, mut peer) = UnixStream::pair().unwrap();
     let config = Mode::ALL.iter().position(|m| *m == mode).unwrap() as u8;
     let config = reverie_rpc_transport::codec::encode(&config).unwrap();
-    peer.write_all(&(config.len() as u32).to_be_bytes()).unwrap();
+    peer.write_all(&(config.len() as u32).to_be_bytes())
+        .unwrap();
     peer.write_all(&config).unwrap();
     let tid = raw_pid(libc::SYS_gettid);
     let client = reverie_rpc_transport::BlockingRpcClient::from_connected_stream(
@@ -377,7 +378,11 @@ fn dispatch(host: &ToolHost<LifecycleTool, Runtime>, number: i64, args: [u64; 6]
 fn exec_args(
     path: &CString,
     token: Option<&CString>,
-) -> ([u64; 6], Box<[*const libc::c_char; 4]>, Box<[*const libc::c_char; 1]>) {
+) -> (
+    [u64; 6],
+    Box<[*const libc::c_char; 4]>,
+    Box<[*const libc::c_char; 1]>,
+) {
     // Boxed, because the args hold pointers to these arrays and a move
     // would leave those pointers naming the old copy.
     let argv = Box::new([
@@ -535,13 +540,23 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
                 "an unwatched exec is refused before the provider, so a missing path reads EOPNOTSUPP, not ENOENT",
                 "in-guest lifecycle records",
             )),
-            row: row(0, 0, 0, true, &["root", "exec-failed"], &[(0, 0), (-95, 0)], 10),
+            row: row(
+                0,
+                0,
+                0,
+                true,
+                &["root", "exec-failed"],
+                &[(0, 0), (-95, 0)],
+                10,
+            ),
         },
         Scenario::ExecFailed => {
             let asked = usize::from(mode != Mode::Nothing);
             Expected {
-                gap: (mode == Mode::Nothing)
-                    .then_some(("an unsubscribed watched exec forwards unasked", "in-guest lifecycle records")),
+                gap: (mode == Mode::Nothing).then_some((
+                    "an unsubscribed watched exec forwards unasked",
+                    "in-guest lifecycle records",
+                )),
                 row: row(
                     asked,
                     0,
@@ -572,18 +587,32 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
             let asked = usize::from(mode != Mode::Nothing);
             Expected {
                 gap: Some(if mode == Mode::Nothing {
-                    ("an unsubscribed watched exec forwards unasked", "in-guest lifecycle records")
+                    (
+                        "an unsubscribed watched exec forwards unasked",
+                        "in-guest lifecycle records",
+                    )
                 } else {
                     (
                         "a successful exec never closes: the image that would report it is gone",
                         "in-guest lifecycle records",
                     )
                 }),
-                row: row(asked, 1, 0, true, &["root", "exec-root"], &[(0, 0), (0, 0)], 14),
+                row: row(
+                    asked,
+                    1,
+                    0,
+                    true,
+                    &["root", "exec-root"],
+                    &[(0, 0), (0, 0)],
+                    14,
+                ),
             }
         }
         Scenario::Exit => Expected {
-            gap: Some(("exit ends the process through the host, unasked", "in-guest lifecycle records")),
+            gap: Some((
+                "exit ends the process through the host, unasked",
+                "in-guest lifecycle records",
+            )),
             row: row(0, 1, 1, true, &["root"], &[(0, 0)], 14),
         },
     }
@@ -679,8 +708,8 @@ fn lifecycle_contract_inguest() {
         let code = status.code().unwrap_or_else(|| {
             panic!("in-guest {label}: ended as {status:?}, witness={witness:?}")
         });
-        let stderr = std::fs::read_to_string(scratch.0.join(format!("{label}.stderr")))
-            .unwrap_or_default();
+        let stderr =
+            std::fs::read_to_string(scratch.0.join(format!("{label}.stderr"))).unwrap_or_default();
         if !stderr.is_empty() {
             eprintln!("in-guest {label} subprocess stderr:\n{stderr}");
         }

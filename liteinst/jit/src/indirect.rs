@@ -247,11 +247,23 @@ mod tests {
         // `3e ff e0`: CET `notrack jmp *%rax` (flat DS prefix)
         let notrack = decode_one(&[0x3e, 0xff, 0xe0], 0x1000).unwrap();
         assert_eq!(
-            resolve(&notrack.instruction, notrack.pc, notrack.len, &s, &mut no_mem),
+            resolve(
+                &notrack.instruction,
+                notrack.pc,
+                notrack.len,
+                &s,
+                &mut no_mem
+            ),
             Err(ResolveError::Unsupported)
         );
         assert_eq!(
-            resolve_program(&notrack.instruction, notrack.pc, notrack.len, &s, &mut no_mem),
+            resolve_program(
+                &notrack.instruction,
+                notrack.pc,
+                notrack.len,
+                &s,
+                &mut no_mem
+            ),
             Ok(Resolved {
                 kind: IndirectKind::Jump,
                 target: 0x7f00_1234,

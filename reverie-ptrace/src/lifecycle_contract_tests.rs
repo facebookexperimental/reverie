@@ -33,13 +33,12 @@
 pub(crate) mod lifecycle;
 #[path = "../../reverie-test-support/src/lifecycle_recorder.rs"]
 mod lifecycle_recorder;
-use lifecycle_recorder::*;
-
 use lifecycle::*;
+use lifecycle_recorder::*;
 use reverie::Error;
 use reverie::ExitStatus;
-use reverie::GlobalTool;
 use reverie::GlobalRPC;
+use reverie::GlobalTool;
 use reverie::Guest;
 use reverie::Pid;
 use reverie::Subscription;
@@ -151,7 +150,10 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             "the kernel filter lets an unsubscribed lifecycle call through unasked",
             "opt-in ptrace early stops",
         )),
-        Mode::Tail => Some(("a tail-injected lifecycle call bypasses the provider", "opt-in ptrace early stops")),
+        Mode::Tail => Some((
+            "a tail-injected lifecycle call bypasses the provider",
+            "opt-in ptrace early stops",
+        )),
         Mode::Inject => None,
     };
     match scenario {
@@ -217,7 +219,15 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
                 ),
                 _ => unasked.unwrap(),
             }),
-            row: row(asked, 1, 0, true, &["root", "exec-root"], &[(0, 0), (0, 0)], 14),
+            row: row(
+                asked,
+                1,
+                0,
+                true,
+                &["root", "exec-root"],
+                &[(0, 0), (0, 0)],
+                14,
+            ),
         },
         Scenario::Exit => Expected {
             gap: unasked,
@@ -240,7 +250,10 @@ fn lifecycle_contract_ptrace() {
             .output()
             .expect("run the isolated lifecycle contract check");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        eprintln!("lifecycle subprocess stdout:\n{stdout}\nstderr:\n{}", String::from_utf8_lossy(&output.stderr));
+        eprintln!(
+            "lifecycle subprocess stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(
             output.status.success() && stdout.contains("1 passed"),
             "isolated lifecycle contract check failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
@@ -263,9 +276,7 @@ fn lifecycle_contract_ptrace() {
                 &[&guest, scenario.name()],
                 index as u8,
             )
-            .unwrap_or_else(|error| {
-                panic!("ptrace {} {}: {error}", mode.name(), scenario.name())
-            });
+            .unwrap_or_else(|error| panic!("ptrace {} {}: {error}", mode.name(), scenario.name()));
             let observations = take();
             let witness = parse_witness(&output.stdout);
             let ExitStatus::Exited(code) = output.status else {
@@ -278,7 +289,15 @@ fn lifecycle_contract_ptrace() {
             };
             let expected = expected(mode, scenario);
             let actual = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                check("ptrace", mode, scenario, &observations, &witness, code, &expected)
+                check(
+                    "ptrace",
+                    mode,
+                    scenario,
+                    &observations,
+                    &witness,
+                    code,
+                    &expected,
+                )
             })) {
                 Ok(actual) => actual,
                 Err(_) => {

@@ -394,13 +394,12 @@ impl DynamicElfExecutable {
         let site = PatchSite::capture(&guard.tracee)?;
         let mut jit = JitEngine::new(envelope);
         for (c_lo, c_hi) in clusters {
-            let live_maps =
-                HostProc
-                    .maps(pid)
-                    .map_err(|Errno(errno)| Refuse::RemoteSubstrate {
-                        operation: "dynamic elf spawn: refresh maps",
-                        errno,
-                    })?;
+            let live_maps = HostProc
+                .maps(pid)
+                .map_err(|Errno(errno)| Refuse::RemoteSubstrate {
+                    operation: "dynamic elf spawn: refresh maps",
+                    errno,
+                })?;
             let at = choose_arena_addr(&live_maps, c_lo, c_hi, PROGRAM_ARENA_LEN as u64)?;
             place_program_arena(&guard.tracee, &site, &mut jit, at)?;
         }
@@ -445,7 +444,11 @@ impl DynamicElfExecutable {
 
     fn read_jit_data(&self, arena_idx: usize) -> Result<JitData, Refuse> {
         let mut buf = vec![0u8; core::mem::size_of::<JitData>()];
-        read_mem(&self.guard.tracee, self.jit.arenas()[arena_idx].data_addr, &mut buf)?;
+        read_mem(
+            &self.guard.tracee,
+            self.jit.arenas()[arena_idx].data_addr,
+            &mut buf,
+        )?;
         Ok(crate::r#unsafe::jit_data_from_bytes(&buf))
     }
 
@@ -504,16 +507,17 @@ impl DynamicElfExecutable {
             return Ok(loc);
         }
         let region_base = self.ensure_region(src_pc)?;
-        self.jit.translate_block(region_base, src_pc, |addr, bytes| {
-            self.guard
-                .tracee
-                .write_code(addr, bytes)
-                .map_err(|Errno(errno)| Refuse::CodeInstall {
-                    src_pc,
-                    reason: "program block write_code",
-                    errno,
-                })
-        })
+        self.jit
+            .translate_block(region_base, src_pc, |addr, bytes| {
+                self.guard
+                    .tracee
+                    .write_code(addr, bytes)
+                    .map_err(|Errno(errno)| Refuse::CodeInstall {
+                        src_pc,
+                        reason: "program block write_code",
+                        errno,
+                    })
+            })
     }
 
     fn step_normal_syscall(
@@ -716,21 +720,18 @@ impl DynamicElfExecutable {
                     // dead code and the edge isn't patched.
                     let epoch = self.jit.cache_epoch();
                     self.ensure_block(target_pc)?;
-                    let patched = self.jit.link_edge(
-                        arena_idx,
-                        epoch,
-                        disp_addr,
-                        target_pc,
-                        |addr, d| {
-                            self.guard.tracee.write_code(addr, d).map_err(|Errno(errno)| {
-                                Refuse::CodeInstall {
-                                    src_pc: target_pc,
-                                    reason: "program direct-edge rel32 patch",
-                                    errno,
-                                }
-                            })
-                        },
-                    )?;
+                    let patched =
+                        self.jit
+                            .link_edge(arena_idx, epoch, disp_addr, target_pc, |addr, d| {
+                                self.guard
+                                    .tracee
+                                    .write_code(addr, d)
+                                    .map_err(|Errno(errno)| Refuse::CodeInstall {
+                                        src_pc: target_pc,
+                                        reason: "program direct-edge rel32 patch",
+                                        errno,
+                                    })
+                            })?;
                     counts.edges_patched += u64::from(patched);
                     state.rip = target_pc;
                 }
@@ -871,10 +872,7 @@ impl DynamicElfExecutable {
                     let src = data.exit_src;
                     let next = data.exit_next;
                     state.rip = src;
-                    let mnemonic = self
-                        .jit
-                        .terminator(src)
-                        .map(|t| t.instruction.mnemonic());
+                    let mnemonic = self.jit.terminator(src).map(|t| t.instruction.mnemonic());
                     match mnemonic {
                         Some(Mnemonic::Syscall) => {}
                         Some(Mnemonic::Sysenter) => {
@@ -916,9 +914,7 @@ impl DynamicElfExecutable {
                     // `rt_sigaction` reaches the kernel whether it queries,
                     // ignores or installs a handler. Delivery is where the
                     // runner stops; see `signal_delivery_refusal`.
-                    if nr == libc::SYS_prctl as u32
-                        && !PRCTL_ALLOWED_OPTIONS.contains(&state.rdi)
-                    {
+                    if nr == libc::SYS_prctl as u32 && !PRCTL_ALLOWED_OPTIONS.contains(&state.rdi) {
                         return Err(Refuse::SyscallArgumentNotAllowed {
                             src_pc: src,
                             nr,

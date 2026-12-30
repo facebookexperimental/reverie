@@ -50,11 +50,7 @@ pub enum Refuse {
     /// calls are a family rather than a capability, `prctl` above all,
     /// so the runner admits named options and refuses the rest here
     /// rather than pretending it doesn't know the call.
-    SyscallArgumentNotAllowed {
-        src_pc: u64,
-        nr: u32,
-        argument: u64,
-    },
+    SyscallArgumentNotAllowed { src_pc: u64, nr: u32, argument: u64 },
     /// The instruction cannot be copied with proven equivalence.
     Unrelocatable { src_pc: u64, reason: &'static str },
     /// A control target lands mid-instruction in the decoded stream.

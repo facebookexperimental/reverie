@@ -70,4 +70,3 @@ pub fn take() -> Vec<Observation> {
         .take()
         .expect("lifecycle recorder was not armed")
 }
-

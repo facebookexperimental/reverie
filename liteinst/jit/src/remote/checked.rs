@@ -195,7 +195,8 @@ impl<T: Tracee> Tracee for Checked<T> {
         self.call(Kind::Resume, |t| t.cont(sig))
     }
     fn cont_syscall(&self, sig: i32) -> Result<(), Errno> {
-        self.cont_syscall_calls.set(self.cont_syscall_calls.get() + 1);
+        self.cont_syscall_calls
+            .set(self.cont_syscall_calls.get() + 1);
         self.call(Kind::Resume, |t| t.cont_syscall(sig))
     }
     fn single_step(&self, sig: i32) -> Result<(), Errno> {

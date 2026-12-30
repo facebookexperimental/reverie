@@ -236,16 +236,29 @@ impl HeldInjectionSignal {
         if number < 1 || number > 64 {
             return None;
         }
-        Some(Self { number, generation, siginfo, backend_own })
+        Some(Self {
+            number,
+            generation,
+            siginfo,
+            backend_own,
+        })
     }
     /// The signal's number, 1 to 64.
-    pub const fn number(&self) -> i32 { self.number }
+    pub const fn number(&self) -> i32 {
+        self.number
+    }
     /// This thread's hold generation, monotonic across holds.
-    pub const fn generation(&self) -> u64 { self.generation }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
     /// The Linux `siginfo_t` bytes it arrived with, when recorded.
-    pub const fn siginfo(&self) -> Option<[u8; SIGNAL_INFO_SIZE]> { self.siginfo }
+    pub const fn siginfo(&self) -> Option<[u8; SIGNAL_INFO_SIZE]> {
+        self.siginfo
+    }
     /// Whether the backend proved this signal is its own mechanism's.
-    pub const fn backend_own(&self) -> bool { self.backend_own }
+    pub const fn backend_own(&self) -> bool {
+        self.backend_own
+    }
 }
 
 /// What the backend could read of the frame words a guest `rt_sigreturn`

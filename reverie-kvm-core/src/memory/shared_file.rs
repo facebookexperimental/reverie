@@ -2037,7 +2037,10 @@ mod tests {
         install(&memory, &file, BASE + P, 1, 0);
         assert!(matches!(
             ProviderMemory(&memory).protect(BASE, 2 * P, libc::PROT_READ | libc::PROT_EXEC),
-            Err(ProtectError { applied: 0, error: MapError::NotMapped })
+            Err(ProtectError {
+                applied: 0,
+                error: MapError::NotMapped
+            })
         ));
         assert!(memory.entry_gate().pending_failure().is_none());
     }

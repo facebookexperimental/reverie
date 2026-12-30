@@ -766,7 +766,10 @@ async fn resume_to_site_or_end(remote: &mut Remote, after: u64) -> String {
     loop {
         let stop = remote.resume().await;
         seen.push(stop.clone());
-        assert!(seen.len() <= 20, "the guest never reached the site or its end: {seen:?}");
+        assert!(
+            seen.len() <= 20,
+            "the guest never reached the site or its end: {seen:?}"
+        );
         if stop.contains("swbreak")
             || (stop.starts_with("T05") && !stop.contains("create:") && stop_rip(&stop) == after)
             || ((stop.starts_with('W') || stop.starts_with('X'))
@@ -801,7 +804,9 @@ async fn a_child_notice_past_a_breakpoint_site_is_not_the_breakpoint() {
         "notice-past-breakpoint",
         false,
         |mut remote| async move {
-            remote.supported("multiprocess+;swbreak+;hwbreak+;vContSupported+").await;
+            remote
+                .supported("multiprocess+;swbreak+;hwbreak+;vContSupported+")
+                .await;
             remote.insert(site).await;
             assert_eq!(guest_bytes(remote.pid, site, 1), [0xcc]);
             // SIGCHLD and the SIGUSR1 whose frame the guest rewrites.

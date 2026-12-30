@@ -721,11 +721,7 @@ fn setup_step(status: i32) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn write_mem(
-    t: &(impl Tracee + ?Sized),
-    addr: u64,
-    buf: &[u8],
-) -> Result<(), Refuse> {
+pub(crate) fn write_mem(t: &(impl Tracee + ?Sized), addr: u64, buf: &[u8]) -> Result<(), Refuse> {
     #[cfg(feature = "test-seams")]
     TRACER_WRITES
         .lock()
@@ -4760,11 +4756,7 @@ impl<T: Tracee> RemoteExecutable<T> {
     /// `return_sentinel`, a named refusal, or a fault — the
     /// remote mirror of the in-process dispatcher loop, with
     /// pass-through stepping in place of handler emulation.
-    pub fn run(
-        &mut self,
-        state: GuestState,
-        return_sentinel: u64,
-    ) -> Result<Outcome, RunError> {
+    pub fn run(&mut self, state: GuestState, return_sentinel: u64) -> Result<Outcome, RunError> {
         self.run_inner(state, return_sentinel, None)
     }
 
@@ -5294,9 +5286,7 @@ impl<T: Tracee> RemoteExecutable<T> {
                                 self.translation = Some(next);
                                 self.roots = roots;
                                 self.retranslations += 1;
-                                if target_was_untranslated
-                                    && let Some(es) = elf.as_deref_mut()
-                                {
+                                if target_was_untranslated && let Some(es) = elf.as_deref_mut() {
                                     es.counts.discovered_indirect_targets.push(r.target);
                                 }
                             }
@@ -6084,10 +6074,12 @@ impl ElfExecutable {
             set_regs(&guard.tracee, &regs)?;
         }
         let entry_rip = regs.rip;
-        let maps = HostProc.maps(pid).map_err(|Errno(errno)| Refuse::RemoteSubstrate {
-            operation: "elf spawn: read /proc maps",
-            errno,
-        })?;
+        let maps = HostProc
+            .maps(pid)
+            .map_err(|Errno(errno)| Refuse::RemoteSubstrate {
+                operation: "elf spawn: read /proc maps",
+                errno,
+            })?;
         let mut found = None;
         for line in maps.lines() {
             let m = parse_maps_line(line)?;
@@ -6162,7 +6154,12 @@ impl ElfExecutable {
         };
         registry.set_mask(read_sigblk(pid)?);
         let mut inner = RemoteExecutable::with_custody(guard, info, registry);
-        inner.prepare_placed_arena(&region, entry_rip, CountProfile::BranchesAndInstructions, false)?;
+        inner.prepare_placed_arena(
+            &region,
+            entry_rip,
+            CountProfile::BranchesAndInstructions,
+            false,
+        )?;
         Ok(ElfExecutable {
             inner,
             initial_state: regs_to_state(&site.regs),
@@ -6217,7 +6214,11 @@ impl ElfExecutable {
             }
             buf
         });
-        let initial_blocks_translated = self.inner.translation.as_ref().map_or(0, |t| t.blocks.len());
+        let initial_blocks_translated = self
+            .inner
+            .translation
+            .as_ref()
+            .map_or(0, |t| t.blocks.len());
         let counts = ExitCounts {
             initial_blocks_translated,
             ..Default::default()
@@ -7677,9 +7678,13 @@ mod custody_tests {
 555555555000-555555556000 r-xp 00001000 00:20 2 /tmp/hello_pie
 555555556000-555555557000 rw-p 00002000 00:20 2 /tmp/hello_pie
 ";
-        let at_pie =
-            choose_arena_addr(pie_maps, 0x5555_5555_5000, 0x5555_5555_6000, ARENA_LEN as u64)
-                .unwrap();
+        let at_pie = choose_arena_addr(
+            pie_maps,
+            0x5555_5555_5000,
+            0x5555_5555_6000,
+            ARENA_LEN as u64,
+        )
+        .unwrap();
         assert_eq!(at_pie % (PAGE as u64), 0);
         assert!(at_pie.abs_diff(0x5555_5555_5000) < 0x4000_0000);
     }

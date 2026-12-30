@@ -399,10 +399,7 @@ mod launcher {
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 option_env!("CARGO_BIN_EXE_successor-eviction-oracle-driver").map(|built| {
-                    super::build_paths::absolute_build_path(
-                        built.into(),
-                        "main-thread T2 driver",
-                    )
+                    super::build_paths::absolute_build_path(built.into(), "main-thread T2 driver")
                 })
             })
             .expect("main-thread T2 fixture binary must be built; never skip a cohort");

@@ -37,9 +37,8 @@
 pub(crate) mod lifecycle;
 #[path = "../../reverie-test-support/src/lifecycle_recorder.rs"]
 mod lifecycle_recorder;
-use lifecycle_recorder::*;
-
 use lifecycle::*;
+use lifecycle_recorder::*;
 use reverie::Error;
 use reverie::ExitStatus;
 use reverie::GlobalRPC;
@@ -232,7 +231,15 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
         },
         Scenario::ExecRoot => Expected {
             gap: gap(unbound),
-            row: row(asked, 1, 1, true, &["root", "exec-root"], &[(0, 0), (0, 0)], 14),
+            row: row(
+                asked,
+                1,
+                1,
+                true,
+                &["root", "exec-root"],
+                &[(0, 0), (0, 0)],
+                14,
+            ),
         },
         Scenario::Exit => Expected {
             gap: gap((

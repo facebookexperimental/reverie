@@ -60,8 +60,8 @@ mod source_guard;
 pub mod state;
 pub mod tracee;
 pub mod translate;
-mod r#unsafe;
 pub mod types;
+mod r#unsafe;
 
 pub use cache::{CacheIndex, CacheRecord};
 pub use exec::{

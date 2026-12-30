@@ -9681,10 +9681,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_root_perf_timer_ends_the_run_by_name() {
-        let (root, refused) = perf_timer_refusal::<()>(0, || {
-            panic!("the guest ran without its clock and timer")
-        })
-        .await;
+        let (root, refused) =
+            perf_timer_refusal::<()>(0, || panic!("the guest ran without its clock and timer"))
+                .await;
         assert_eq!((refused.pid, refused.tid), (root.as_raw(), root.as_raw()));
     }
 

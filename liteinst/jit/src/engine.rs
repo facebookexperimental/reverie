@@ -191,11 +191,12 @@ impl BlockEmitter {
 
     fn patch_rel32(&mut self, disp_off: usize, target_pc: u64) -> Result<(), Refuse> {
         let next = self.gen_base.wrapping_add(disp_off as u64).wrapping_add(4);
-        let d =
-            i32::try_from(target_pc.wrapping_sub(next) as i64).map_err(|_| Refuse::Unrelocatable {
+        let d = i32::try_from(target_pc.wrapping_sub(next) as i64).map_err(|_| {
+            Refuse::Unrelocatable {
                 src_pc: 0,
                 reason: "program local fixup out of rel32 reach",
-            })?;
+            }
+        })?;
         self.buf[disp_off..disp_off + 4].copy_from_slice(&d.to_le_bytes());
         Ok(())
     }
@@ -584,7 +585,9 @@ impl JitEngine {
             })?;
         let block = decode_single_block(&self.regions[&region_base], src_pc, self.envelope)?;
         let (mut gen_base, mut bytes) = self.emit_block(arena_idx, region_base, &block)?;
-        if self.arenas[arena_idx].cursor.checked_add(bytes.len())
+        if self.arenas[arena_idx]
+            .cursor
+            .checked_add(bytes.len())
             .is_none_or(|c| c > self.code_cap)
         {
             // The cache is a cache: drop everything and emit this block
@@ -842,7 +845,8 @@ impl JitEngine {
         if !had_overlap {
             return;
         }
-        self.regions.retain(|_, r| !(r.base < end && start < r.end()));
+        self.regions
+            .retain(|_, r| !(r.base < end && start < r.end()));
         self.generation = self.generation.next();
         self.clear_blocks();
     }
@@ -876,7 +880,10 @@ mod tests {
             self.writes
                 .iter()
                 .rev()
-                .find_map(|(at, b)| b.get(usize::try_from(addr.checked_sub(*at)?).ok()?).copied())
+                .find_map(|(at, b)| {
+                    b.get(usize::try_from(addr.checked_sub(*at)?).ok()?)
+                        .copied()
+                })
                 .expect("address was written")
         }
 
@@ -930,7 +937,9 @@ mod tests {
         let mut jit = engine(&mut image);
         let mut end = jit.arenas()[0].code_base + jit.arenas()[0].reset_cursor as u64;
         for src in [SRC, SRC + 3, SRC + 6] {
-            let loc = jit.translate_block(SRC, src, |a, b| image.put(a, b)).unwrap();
+            let loc = jit
+                .translate_block(SRC, src, |a, b| image.put(a, b))
+                .unwrap();
             let (at, bytes) = image.writes.last().unwrap();
             assert_eq!((loc.arena, loc.pc, *at), (0, end, end));
             end += bytes.len() as u64;
@@ -950,17 +959,22 @@ mod tests {
     fn a_direct_edge_is_linked_to_its_block() {
         let mut image = Image::default();
         let mut jit = engine(&mut image);
-        jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        jit.translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         let disp = lazy_edge(&image);
         assert_eq!(
-            jit.link_edge(0, jit.cache_epoch(), disp, SRC + 3, |_, _| panic!("linked to no block")),
+            jit.link_edge(0, jit.cache_epoch(), disp, SRC + 3, |_, _| panic!(
+                "linked to no block"
+            )),
             Ok(false)
         );
         let to = jit
             .translate_block(SRC, SRC + 3, |a, b| image.put(a, b))
             .unwrap();
         assert_eq!(
-            jit.link_edge(0, jit.cache_epoch(), 0, SRC + 3, |_, _| panic!("patched address 0")),
+            jit.link_edge(0, jit.cache_epoch(), 0, SRC + 3, |_, _| panic!(
+                "patched address 0"
+            )),
             Ok(false)
         );
         assert_ne!(image.jump_target(disp), to.pc, "still on its exit stub");
@@ -978,14 +992,17 @@ mod tests {
         let mut jit = engine(&mut image);
         jit.add_arena(FAR_ARENA, |a, b| image.put(a, b)).unwrap();
         jit.admit_region(region(FAR_SRC, CHAIN, jit.generation()));
-        jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        jit.translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         let disp = lazy_edge(&image);
         let far = jit
             .translate_block(FAR_SRC, FAR_SRC, |a, b| image.put(a, b))
             .unwrap();
         assert_eq!(far.arena, 1, "each region uses the arena in its reach");
         assert_eq!(
-            jit.link_edge(0, jit.cache_epoch(), disp, FAR_SRC, |_, _| panic!("patched across arenas")),
+            jit.link_edge(0, jit.cache_epoch(), disp, FAR_SRC, |_, _| panic!(
+                "patched across arenas"
+            )),
             Ok(false)
         );
     }
@@ -1008,7 +1025,9 @@ mod tests {
         assert_eq!((jit.block(SRC + 6), jit.block_count()), (None, 0));
         assert!(jit.terminator(SRC + 6).is_none());
         assert_eq!(jit.arenas()[0].cursor, before);
-        let loc = jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        let loc = jit
+            .translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         assert_eq!(loc.pc, ARENA + before as u64, "the space is reused");
     }
 
@@ -1063,7 +1082,11 @@ mod tests {
         jit.translate_block(mid, mid, |a, b| image.put(a, b))
             .unwrap();
         jit.admit_region(region(low, &page.repeat(3), jit.generation()));
-        assert_eq!(jit.find_region_base(high), None, "the nested region hides it");
+        assert_eq!(
+            jit.find_region_base(high),
+            None,
+            "the nested region hides it"
+        );
         assert!(
             jit.translate_block(low, high, |a, b| image.put(a, b))
                 .is_ok()
@@ -1108,24 +1131,32 @@ mod tests {
         assert!(jit.block_count() < jit.translations());
         assert_eq!((jit.region_count(), jit.generation()), (1, Generation(1)));
         assert!(
-            image.writes.iter().all(|(a, b)| a + b.len() as u64 <= ARENA + 8192),
+            image
+                .writes
+                .iter()
+                .all(|(a, b)| a + b.len() as u64 <= ARENA + 8192),
             "nothing past the cache end, where JitData lives"
         );
 
         // An exact fit still fits without flushing.
         let mut image = Image::default();
         let mut jit = engine(&mut image);
-        jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        jit.translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         let size = image.writes.last().unwrap().1.len();
         jit.arenas[0].cursor = PROGRAM_CODE_CAP - size;
-        assert!(jit.translate_block(SRC, SRC + 3, |a, b| image.put(a, b)).is_ok());
+        assert!(
+            jit.translate_block(SRC, SRC + 3, |a, b| image.put(a, b))
+                .is_ok()
+        );
         assert_eq!(jit.arenas()[0].cursor, PROGRAM_CODE_CAP);
         assert_eq!(jit.cache_flushes(), 0);
 
         // One byte more evicts, and the block lands at the reset cursor.
         let mut image = Image::default();
         let mut jit = engine(&mut image);
-        jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        jit.translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         let epoch = jit.cache_epoch();
         jit.arenas[0].cursor = PROGRAM_CODE_CAP - size + 1;
         let loc = jit
@@ -1136,9 +1167,12 @@ mod tests {
         assert_eq!(jit.translations(), 2);
         assert!(jit.cache_epoch() > epoch, "the epoch advanced");
         assert_eq!((jit.region_count(), jit.generation()), (1, Generation(1)));
-        assert!(image.writes.iter().all(|(a, b)| {
-            a + b.len() as u64 <= ARENA + PROGRAM_CODE_CAP as u64
-        }));
+        assert!(
+            image
+                .writes
+                .iter()
+                .all(|(a, b)| { a + b.len() as u64 <= ARENA + PROGRAM_CODE_CAP as u64 })
+        );
 
         // A failed write after a flush indexes nothing.
         jit.arenas[0].cursor = PROGRAM_CODE_CAP;
@@ -1151,7 +1185,11 @@ mod tests {
             jit.translate_block(SRC, SRC + 6, |_, _| Err(refusal.clone())),
             Err(refusal)
         );
-        assert_eq!(jit.block_count(), 0, "the flush happened, the install didn't");
+        assert_eq!(
+            jit.block_count(),
+            0,
+            "the flush happened, the install didn't"
+        );
         assert_eq!(jit.arenas()[0].cursor, jit.arenas()[0].reset_cursor);
         assert_eq!(jit.translations(), 2, "only installs count");
 
@@ -1169,7 +1207,8 @@ mod tests {
     fn a_pending_edge_dies_with_its_epoch() {
         let mut image = Image::default();
         let mut jit = engine(&mut image);
-        jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        jit.translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         let stale_disp = lazy_edge(&image);
         let stale_epoch = jit.cache_epoch();
         // Translating the target is what flushes, exactly as it would
@@ -1208,7 +1247,9 @@ mod tests {
         let code = [0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00, 0x0f, 0x05];
         jit.admit_region(region(SRC, &code, jit.generation()));
         jit.arenas[0].cursor = PROGRAM_CODE_CAP;
-        let loc = jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        let loc = jit
+            .translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         assert_eq!(jit.cache_flushes(), 1);
         assert_eq!(loc.pc, ARENA + jit.arenas()[0].reset_cursor as u64);
         let (at, bytes) = image.writes.last().unwrap();
@@ -1229,7 +1270,8 @@ mod tests {
             .unwrap();
         jit.arenas[0].cursor = PROGRAM_CODE_CAP;
         // SRC jumps to the cached SRC+3, but the flush deletes it first.
-        jit.translate_block(SRC, SRC, |a, b| image.put(a, b)).unwrap();
+        jit.translate_block(SRC, SRC, |a, b| image.put(a, b))
+            .unwrap();
         assert_eq!(jit.block(SRC + 3), None);
         let disp = lazy_edge(&image);
         assert!(

@@ -4437,7 +4437,12 @@ mod memory_map_tests {
         assert!(mapped > 0, "{mapped}");
         let mapped = mapped as u64;
         assert_eq!(
-            change(&mut executor, &memory, libc::SYS_munmap, [mapped + page, page, 0]),
+            change(
+                &mut executor,
+                &memory,
+                libc::SYS_munmap,
+                [mapped + page, page, 0]
+            ),
             0
         );
         // Made writable before the hole: charged; after it, untouched.

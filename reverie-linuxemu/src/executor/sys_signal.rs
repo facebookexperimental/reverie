@@ -2514,8 +2514,7 @@ impl ElfExecutor {
             let committed_group = lifecycle
                 .live_task_group_exit_status(self.admitted_signal_identity())
                 .is_some();
-            let exec_froze =
-                lifecycle.exec_froze_live_task(self.admitted_signal_identity());
+            let exec_froze = lifecycle.exec_froze_live_task(self.admitted_signal_identity());
             if group
                 && !matches!(status, ExitStatus::Signaled(reverie::Signal::SIGKILL, _))
                 && exec_froze
@@ -2631,22 +2630,22 @@ impl ElfExecutor {
         }
         if let Some(record) = self.task_record.take() {
             use reverie::provider::lifecycle::TaskClose;
-            let close = if committed_group || group && self.exit_cause == Some(PendingExitCause::Call)
-            {
-                TaskClose::GroupExit(status)
-            } else if exec_froze && !group {
-                TaskClose::AnotherThreadsExec
-            } else {
-                match self.exit_cause.take() {
-                    Some(PendingExitCause::Call) if group => TaskClose::GroupExit(status),
-                    Some(PendingExitCause::Call) => TaskClose::OwnExit(status),
-                    Some(PendingExitCause::Signal(signal)) => TaskClose::Signal(signal),
-                    Some(PendingExitCause::Retired) => TaskClose::Retired,
-                    // No site set a cause for this status, so the record
-                    // can't say how the task ended.
-                    None => TaskClose::NotSeen(Some(status)),
-                }
-            };
+            let close =
+                if committed_group || group && self.exit_cause == Some(PendingExitCause::Call) {
+                    TaskClose::GroupExit(status)
+                } else if exec_froze && !group {
+                    TaskClose::AnotherThreadsExec
+                } else {
+                    match self.exit_cause.take() {
+                        Some(PendingExitCause::Call) if group => TaskClose::GroupExit(status),
+                        Some(PendingExitCause::Call) => TaskClose::OwnExit(status),
+                        Some(PendingExitCause::Signal(signal)) => TaskClose::Signal(signal),
+                        Some(PendingExitCause::Retired) => TaskClose::Retired,
+                        // No site set a cause for this status, so the record
+                        // can't say how the task ended.
+                        None => TaskClose::NotSeen(Some(status)),
+                    }
+                };
             self.exit_cause = None;
             record.close(close);
         } else {

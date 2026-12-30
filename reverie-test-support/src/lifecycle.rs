@@ -140,7 +140,6 @@ impl Mode {
             Mode::Tail => "tail",
         }
     }
-
 }
 
 /// A lifecycle event, as the guest issued it by raw syscall number.
@@ -446,10 +445,8 @@ impl Scratch {
     /// Creates a directory named for the test and this process, so parallel
     /// test binaries can't collide.
     pub fn new(name: &str) -> Scratch {
-        let path = std::env::temp_dir().join(format!(
-            "reverie-lifecycle-{name}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("reverie-lifecycle-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Scratch(path)
@@ -609,7 +606,10 @@ mod tests {
     fn an_effect_before_the_ask_breaks_order() {
         let actual = evaluate(
             Scenario::Fork,
-            &[obs(0, Kind::Fork, Leg::Effect), obs(1, Kind::Fork, Leg::Asked)],
+            &[
+                obs(0, Kind::Fork, Leg::Effect),
+                obs(1, Kind::Fork, Leg::Asked),
+            ],
             &fork_witness(),
             10,
         );

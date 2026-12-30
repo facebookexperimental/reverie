@@ -92,12 +92,12 @@ pub use native_entry::NativeSignalResult;
 #[path = "native_exit.rs"]
 mod native_exit;
 pub use native_exit::NativeExitRpc;
-#[cfg(test)]
-#[path = "native_entry_tests.rs"]
-mod native_entry_tests;
 #[cfg(all(test, target_arch = "x86_64"))]
 #[path = "lifecycle_contract_tests.rs"]
 mod lifecycle_contract_tests;
+#[cfg(test)]
+#[path = "native_entry_tests.rs"]
+mod native_entry_tests;
 
 #[cfg(feature = "exec-private-init")]
 #[path = "image_guest.rs"]
@@ -2113,8 +2113,7 @@ where
                 args,
             );
             #[cfg(all(test, target_arch = "x86_64"))]
-            let lifecycle_effect =
-                lifecycle_contract_tests::exec_forwarding(number, tid.as_raw());
+            let lifecycle_effect = lifecycle_contract_tests::exec_forwarding(number, tid.as_raw());
             match stripped_signal_mask(&self.runtime, number, args) {
                 Err(error) => guest.event.result = -i64::from(error.into_raw()),
                 Ok(None) => guest.event.result = unsafe { guest.event.forward() },

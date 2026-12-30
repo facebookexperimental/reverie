@@ -3892,8 +3892,8 @@ fn notices_linux_holds(
     let mut notices = Vec::new();
     let mut uid_map: Option<Option<String>> = None;
     let translate = |notice: ChildNotice, uid_map: &mut Option<Option<String>>| {
-        let map = uid_map
-            .get_or_insert_with(|| read_status(format!("/proc/{receiver}/uid_map")).ok());
+        let map =
+            uid_map.get_or_insert_with(|| read_status(format!("/proc/{receiver}/uid_map")).ok());
         map.as_deref().and_then(|map| translate_notice(notice, map))
     };
     if let Some(bytes) = queued_sigtrap(task, true).map_err(|error| format!("{error:?}"))? {
@@ -3995,10 +3995,7 @@ fn stopped_receiver_threads(
         if entry.tid == task.pid() || entry.pid.as_raw() != receiver {
             continue;
         }
-        match receiver_thread(
-            read_status(format!("/proc/{}/status", entry.tid)),
-            receiver,
-        ) {
+        match receiver_thread(read_status(format!("/proc/{}/status", entry.tid)), receiver) {
             Ok(ReceiverThread::Stopped) => stopped.push(entry.waits.stopped()),
             Ok(ReceiverThread::Gone) => {}
             Ok(ReceiverThread::Unknown) => return Ok(None),
@@ -4023,12 +4020,10 @@ fn stopped_child_notice(task: &Stopped) -> Result<Option<ChildNotice>, TraceErro
         return Ok(None);
     };
     let regs = task.getregs()?;
-    Ok((!trap_siginfo_names_stop(
-        &info,
-        regs.ip(),
-        !cfg!(target_arch = "x86_64"),
-    ))
-    .then_some(notice))
+    Ok(
+        (!trap_siginfo_names_stop(&info, regs.ip(), !cfg!(target_arch = "x86_64")))
+            .then_some(notice),
+    )
 }
 
 /// The stop caller's diagnostics for a queue it couldn't use, one
@@ -4138,9 +4133,11 @@ fn reconcile_child_exits_with(
     };
     #[cfg(test)]
     if let Some(hold) = &state.stop_hold
-        && hold.parked.lock().unwrap().is_some_and(|(parked, parked_tid)| {
-            parked == receiver && parked_tid != _tid
-        })
+        && hold
+            .parked
+            .lock()
+            .unwrap()
+            .is_some_and(|(parked, parked_tid)| parked == receiver && parked_tid != _tid)
     {
         hold.reconciled.store(true, Ordering::SeqCst);
     }
@@ -4625,9 +4622,7 @@ fn executed_breakpoint(
     registered: impl Fn(u64) -> bool,
     byte_at: impl Fn(u64) -> Option<u8>,
 ) -> Option<u64> {
-    if !cfg!(target_arch = "x86_64")
-        || info.si_signo != libc::SIGTRAP
-        || info.si_code != SI_KERNEL
+    if !cfg!(target_arch = "x86_64") || info.si_signo != libc::SIGTRAP || info.si_code != SI_KERNEL
     {
         return None;
     }
@@ -11434,10 +11429,7 @@ impl<L: Tool + 'static> TracedTask<L> {
     // handle ptrace exec event
     async fn handle_exec_event(&mut self, task: Stopped) -> Result<Wait, TraceError> {
         #[cfg(all(test, target_arch = "x86_64"))]
-        crate::lifecycle_contract_tests::effect_exec(
-            task.pid().as_raw(),
-            self.command_bootstrap,
-        );
+        crate::lifecycle_contract_tests::effect_exec(task.pid().as_raw(), self.command_bootstrap);
         // Successful exec replaced the old scratch memory. Its callback can
         // still own guards until the injected exec unwinds; those retain the
         // old Arc, so their Drop cannot release a frame of this new image.
@@ -22371,8 +22363,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 if *self.lifted_breakpoint.lock().unwrap() == Some(site) {
                     return Some(INT3);
                 }
-                task.read_value(Addr::<u8>::from_raw(site as usize)?)
-                    .ok()
+                task.read_value(Addr::<u8>::from_raw(site as usize)?).ok()
             },
         )
     }
@@ -23268,14 +23259,20 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
         let Some(signal) = self.pending_signal else {
             return reverie::InjectionHeldSignal::None;
         };
-        let taken = self.pending_signal_taken.as_ref().filter(|t| t.signal == signal);
+        let taken = self
+            .pending_signal_taken
+            .as_ref()
+            .filter(|t| t.signal == signal);
         reverie::HeldInjectionSignal::new(
             signal.raw(),
             self.pending_signal_generation,
             taken.map(|taken| taken.bytes),
             taken.is_some_and(|taken| self.timer.owns_signal(&taken.siginfo.0)),
         )
-        .map_or(reverie::InjectionHeldSignal::None, reverie::InjectionHeldSignal::Held)
+        .map_or(
+            reverie::InjectionHeldSignal::None,
+            reverie::InjectionHeldSignal::Held,
+        )
     }
 
     /// Returns `EINTR` or `ERESTARTSYS` from a syscall that ran while a
@@ -23722,7 +23719,11 @@ mod sender_coded_sigtrap_tests {
         let mut state = SigtrapChildExits::default();
         state.record(4242, death(100));
         state.record(4243, death(100));
-        state.reconcile(100, &[notice(4242)], state.candidates(100, &[(4243, death(100))]));
+        state.reconcile(
+            100,
+            &[notice(4242)],
+            state.candidates(100, &[(4243, death(100))]),
+        );
         assert_eq!(state.deaths.len(), 1);
         assert!(!state.admit(100, notice(4243), &[death(100)]));
         state.reconcile(100, &[notice(4242)], state.candidates(100, &[]));
@@ -23928,20 +23929,45 @@ mod sender_coded_sigtrap_tests {
         let site = 0x40_1000u64;
         let registered = |addr| addr == site;
         let planted = |_| Some(0xcc);
-        for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED, libc::TRAP_TRACE, libc::TRAP_BRKPT, libc::SI_USER, libc::SI_TKILL] {
+        for code in [
+            libc::CLD_EXITED,
+            libc::CLD_KILLED,
+            libc::CLD_DUMPED,
+            libc::TRAP_TRACE,
+            libc::TRAP_BRKPT,
+            libc::SI_USER,
+            libc::SI_TKILL,
+        ] {
             assert_eq!(
-                executed_breakpoint(&siginfo(libc::SIGTRAP, code, 4242), site + 1, registered, planted),
+                executed_breakpoint(
+                    &siginfo(libc::SIGTRAP, code, 4242),
+                    site + 1,
+                    registered,
+                    planted
+                ),
                 None,
                 "code {code} past a live site"
             );
         }
         let trap = siginfo(libc::SIGTRAP, 0x80, 0);
         if cfg!(target_arch = "x86_64") {
-            assert_eq!(executed_breakpoint(&trap, site + 1, registered, planted), Some(site));
+            assert_eq!(
+                executed_breakpoint(&trap, site + 1, registered, planted),
+                Some(site)
+            );
         }
-        assert_eq!(executed_breakpoint(&trap, site + 1, |_| false, planted), None);
-        assert_eq!(executed_breakpoint(&trap, site + 1, registered, |_| Some(0x90)), None);
-        assert_eq!(executed_breakpoint(&trap, site + 1, registered, |_| None), None);
+        assert_eq!(
+            executed_breakpoint(&trap, site + 1, |_| false, planted),
+            None
+        );
+        assert_eq!(
+            executed_breakpoint(&trap, site + 1, registered, |_| Some(0x90)),
+            None
+        );
+        assert_eq!(
+            executed_breakpoint(&trap, site + 1, registered, |_| None),
+            None
+        );
         assert_eq!(executed_breakpoint(&trap, 0, registered, planted), None);
         // A site a shared-memory step-over has temporarily lifted
         // still claims a concurrent hit, and the guard clears it.
@@ -23957,7 +23983,10 @@ mod sender_coded_sigtrap_tests {
                         Some(0x90)
                     }
                 };
-                assert_eq!(executed_breakpoint(&trap, site + 1, registered, byte), Some(site));
+                assert_eq!(
+                    executed_breakpoint(&trap, site + 1, registered, byte),
+                    Some(site)
+                );
             }
         }
         assert_eq!(*lifted.lock().unwrap(), None);
@@ -24386,16 +24415,17 @@ mod sender_coded_sigtrap_tests {
         state.record(4242, child_death(100));
         let world = std::cell::RefCell::new(FakeWorld::default());
         for _ in 0..2 {
-            drive_reconciliation(&mut state, &world, || false, || {
-                Ok(HeldNotices::Incomplete)
-            });
+            drive_reconciliation(&mut state, &world, || false, || Ok(HeldNotices::Incomplete));
         }
         assert_eq!(state.deaths.get(&4242), Some(&child_death(100)));
         assert!(state.spent.is_empty());
         assert_eq!(world.borrow().warnings, [QueueUnread::ThreadsRunning]);
-        drive_reconciliation(&mut state, &world, || false, || {
-            Ok(HeldNotices::Notices(Vec::new()))
-        });
+        drive_reconciliation(
+            &mut state,
+            &world,
+            || false,
+            || Ok(HeldNotices::Notices(Vec::new())),
+        );
         assert!(state.deaths.is_empty(), "the same world stopped expires");
     }
 
@@ -24407,9 +24437,7 @@ mod sender_coded_sigtrap_tests {
         state.note_child(4242, Some(100), Some(1000));
         state.record(4242, child_death(100));
         let world = std::cell::RefCell::new(FakeWorld::default());
-        drive_reconciliation(&mut state, &world, || false, || {
-            Err("EMFILE".to_owned())
-        });
+        drive_reconciliation(&mut state, &world, || false, || Err("EMFILE".to_owned()));
         assert_eq!(state.deaths.get(&4242), Some(&child_death(100)));
         assert!(state.spent.is_empty());
         assert_eq!(world.borrow().warnings, [QueueUnread::ReadFailed]);
@@ -24420,20 +24448,34 @@ mod sender_coded_sigtrap_tests {
     #[test]
     fn receiver_threads_are_classified_from_procfs() {
         use super::ReceiverThread;
-        let status =
-            |state: &str, tgid: i32| Ok(format!("State:\t{state}\nTgid:\t{tgid}\n"));
+        let status = |state: &str, tgid: i32| Ok(format!("State:\t{state}\nTgid:\t{tgid}\n"));
         let err = |code| Err(std::io::Error::from_raw_os_error(code));
-        assert_eq!(super::receiver_thread(err(libc::ENOENT), 100), Ok(ReceiverThread::Gone));
+        assert_eq!(
+            super::receiver_thread(err(libc::ENOENT), 100),
+            Ok(ReceiverThread::Gone)
+        );
         assert!(super::receiver_thread(err(libc::EMFILE), 100).is_err());
         assert!(super::receiver_thread(Ok("State:\tt\n".to_owned()), 100).is_err());
         assert_eq!(
             super::receiver_thread(status("t (tracing stop)", 100), 100),
             Ok(ReceiverThread::Stopped)
         );
-        assert_eq!(super::receiver_thread(status("R (running)", 100), 100), Ok(ReceiverThread::Unknown));
-        assert_eq!(super::receiver_thread(status("S (sleeping)", 100), 100), Ok(ReceiverThread::Unknown));
-        assert_eq!(super::receiver_thread(status("Z (zombie)", 100), 100), Ok(ReceiverThread::Gone));
-        assert_eq!(super::receiver_thread(status("X (dead)", 100), 100), Ok(ReceiverThread::Gone));
+        assert_eq!(
+            super::receiver_thread(status("R (running)", 100), 100),
+            Ok(ReceiverThread::Unknown)
+        );
+        assert_eq!(
+            super::receiver_thread(status("S (sleeping)", 100), 100),
+            Ok(ReceiverThread::Unknown)
+        );
+        assert_eq!(
+            super::receiver_thread(status("Z (zombie)", 100), 100),
+            Ok(ReceiverThread::Gone)
+        );
+        assert_eq!(
+            super::receiver_thread(status("X (dead)", 100), 100),
+            Ok(ReceiverThread::Gone)
+        );
     }
 
     /// The refusals and diagnostics around the classifier: an

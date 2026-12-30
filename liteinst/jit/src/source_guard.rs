@@ -1143,7 +1143,10 @@ fn outside(code: &[Sym], word: &str, allowed: &[String]) -> usize {
         .collect();
     let whole = |i: usize| {
         !code[..i].chars().next_back().is_some_and(ident_char)
-            && !code[i + word.len()..].chars().next().is_some_and(ident_char)
+            && !code[i + word.len()..]
+                .chars()
+                .next()
+                .is_some_and(ident_char)
     };
     let covered = |i: usize| {
         allowed.iter().any(|text| {
@@ -1300,14 +1303,20 @@ mod tests {
             ("pub(in crate::remote) fn g() {}", "crate"),
             ("use super::{tracee::PtraceTracee};", "super"),
             ("fn g(p: i32) { super::procfs::HostProc.maps(p); }", "super"),
-            ("fn g() { super::program::DynamicElfExecutable::spawn(); }", "super"),
+            (
+                "fn g() { super::program::DynamicElfExecutable::spawn(); }",
+                "super",
+            ),
             ("use super::*;", "super"),
             ("use self::super::inject;", "super"),
             ("fn g() { std::fs::read(\"/proc/1/maps\"); }", "std"),
             ("use std::{process, collections::BTreeSet};", "std"),
             ("use std as s;", "std"),
             ("fn g() { unsafe { libc::process_vm_writev() }; }", "libc"),
-            (concat!("use liteinst", "_jit::tracee;"), concat!("liteinst", "_jit")),
+            (
+                concat!("use liteinst", "_jit::tracee;"),
+                concat!("liteinst", "_jit"),
+            ),
         ] {
             assert_eq!(
                 run(planted),

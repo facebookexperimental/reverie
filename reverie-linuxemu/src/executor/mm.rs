@@ -990,9 +990,11 @@ pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> Mprotect
             PAGE_SIZE
         };
         let found = memory.0.user_range_reaches_mapping(address, searched);
-        return MprotectOutcome::nothing(negative_errno(
-            if found { libc::EINVAL } else { libc::ENOMEM },
-        ));
+        return MprotectOutcome::nothing(negative_errno(if found {
+            libc::EINVAL
+        } else {
+            libc::ENOMEM
+        }));
     }
     // PROT_SEM changes no mapping on x86-64: calc_vm_prot_bits drops it.
     let protection = protection & MMAP_PROT_BITS;

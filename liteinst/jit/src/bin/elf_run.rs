@@ -82,8 +82,8 @@ fn rcb_event() -> Result<u64, String> {
         // Hybrid models and model 0x86 are refused by name.
         (0x756e_6547, 0x4965_6e69, 0x6c65_746e) if family == 0x06 => match model {
             0x1A | 0x1E | 0x2E | 0x25 | 0x2C | 0x2F | 0x2A | 0x2D | 0x3E | 0x3A | 0x3C | 0x3F
-            | 0x45 | 0x46 | 0x3D | 0x47 | 0x4F | 0x56 | 0x4E | 0x55 | 0x5E | 0x8E | 0x9E
-            | 0xA5 | 0xA6 => Ok(0x5101c4),
+            | 0x45 | 0x46 | 0x3D | 0x47 | 0x4F | 0x56 | 0x4E | 0x55 | 0x5E | 0x8E | 0x9E | 0xA5
+            | 0xA6 => Ok(0x5101c4),
             0x6A | 0x6C | 0x7D | 0x7E | 0x8D | 0x8F | 0xCF => Ok(0x5111c4),
             _ => Err(format!(
                 "unsupported Intel CPU model {model:#x} (no validated RCB PMU profile)"
@@ -199,9 +199,15 @@ fn main() -> ExitCode {
             }
         };
         let pmu_fd = perf_open(elf.pid());
-        let before = pmu_fd.as_ref().map_err(Clone::clone).and_then(|&fd| perf_read(fd));
+        let before = pmu_fd
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|&fd| perf_read(fd));
         let res = elf.run(DynamicSyscallPolicy::GlibcSingleThreaded);
-        let after = pmu_fd.as_ref().map_err(Clone::clone).and_then(|&fd| perf_read(fd));
+        let after = pmu_fd
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|&fd| perf_read(fd));
         perf_close(pmu_fd);
         let delta = perf_delta(before, after);
         match res {
@@ -220,9 +226,15 @@ fn main() -> ExitCode {
             }
         };
         let pmu_fd = perf_open(elf.pid());
-        let before = pmu_fd.as_ref().map_err(Clone::clone).and_then(|&fd| perf_read(fd));
+        let before = pmu_fd
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|&fd| perf_read(fd));
         let res = elf.run(ProgramSyscallPolicy::StaticMinimal);
-        let after = pmu_fd.as_ref().map_err(Clone::clone).and_then(|&fd| perf_read(fd));
+        let after = pmu_fd
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|&fd| perf_read(fd));
         perf_close(pmu_fd);
         let delta = perf_delta(before, after);
         match res {

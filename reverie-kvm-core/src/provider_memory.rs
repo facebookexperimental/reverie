@@ -688,7 +688,10 @@ mod tests {
 
         assert!(matches!(
             ProviderMemory(&memory).protect(UNMAPPED, PAGE_SIZE, libc::PROT_READ),
-            Err(ProtectError { error: MapError::NotMapped, .. })
+            Err(ProtectError {
+                error: MapError::NotMapped,
+                ..
+            })
         ));
         ProviderMemory(&memory)
             .protect(RO, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE)
@@ -961,7 +964,9 @@ mod tests {
     fn protect_applies_before_a_hole_and_stops_there() {
         let memory = GuestMemory::new(RW, 6 * PAGE).unwrap();
         let read_write = (libc::PROT_READ | libc::PROT_WRITE) as u8;
-        memory.map_user_protection(RW, 2 * PAGE_SIZE, read_write).unwrap();
+        memory
+            .map_user_protection(RW, 2 * PAGE_SIZE, read_write)
+            .unwrap();
         memory
             .map_user_protection(RW + 3 * PAGE_SIZE, PAGE_SIZE, read_write)
             .unwrap();
@@ -988,7 +993,10 @@ mod tests {
         );
         assert!(matches!(
             view.protect(RW + 2 * PAGE_SIZE, 2 * PAGE_SIZE, libc::PROT_READ),
-            Err(ProtectError { error: MapError::NotMapped, .. })
+            Err(ProtectError {
+                error: MapError::NotMapped,
+                ..
+            })
         ));
         assert!(writable(&memory, RW + 3 * PAGE_SIZE));
     }
@@ -1007,7 +1015,9 @@ mod tests {
             .unwrap()
             .commit();
         let read_write = (libc::PROT_READ | libc::PROT_WRITE) as u8;
-        memory.map_user_protection(8 * MIB, 8 * MIB, read_write).unwrap();
+        memory
+            .map_user_protection(8 * MIB, 8 * MIB, read_write)
+            .unwrap();
         memory.enable_user_access();
         memory.watch_user_stack_window();
         let view = ProviderMemory(&memory);
@@ -1015,7 +1025,10 @@ mod tests {
         view.unmap(hole, PAGE_SIZE).unwrap();
         assert!(matches!(
             view.protect(hole - 2 * PAGE_SIZE, 4 * PAGE_SIZE, libc::PROT_READ),
-            Err(ProtectError { error: MapError::NotMapped, .. })
+            Err(ProtectError {
+                error: MapError::NotMapped,
+                ..
+            })
         ));
         let pages = memory
             .user_stack_window_pages()
@@ -1039,7 +1052,10 @@ mod tests {
                 2 * PAGE_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
             ),
-            Err(ProtectError { error: MapError::Unaddressable, .. })
+            Err(ProtectError {
+                error: MapError::Unaddressable,
+                ..
+            })
         ));
         let pages = memory
             .user_stack_window_pages()

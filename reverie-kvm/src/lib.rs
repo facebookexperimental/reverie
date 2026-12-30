@@ -77,6 +77,8 @@ use reverie_kvm_core::memory;
 use reverie_kvm_core::supervisor_thread;
 use reverie_kvm_core::syscall;
 use reverie_linuxemu::elf;
+pub use reverie_linuxemu::elf::InvalidSystemIdentity;
+pub use reverie_linuxemu::elf::SystemIdentity;
 use reverie_linuxemu::executor;
 pub use reverie_linuxemu::native_exit_broker;
 use reverie_linuxemu::provider;
@@ -105,8 +107,6 @@ pub use tools::StraceEntry;
 pub use tools::StraceLog;
 pub use tools::StraceTool;
 pub use tools::SyscallCounter;
-pub use reverie_linuxemu::elf::InvalidSystemIdentity;
-pub use reverie_linuxemu::elf::SystemIdentity;
 pub use vm::KvmBackend;
 pub use vm::VMCALL_SYSCALL_TRANSPORT;
 

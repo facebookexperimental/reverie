@@ -1110,9 +1110,7 @@ fn admit_supported(
                     reason: "privileged instruction outside P1a envelope",
                 });
             }
-            if !remote_xstate
-                && let Some(reason) = refused_mnemonic(ins.mnemonic())
-            {
+            if !remote_xstate && let Some(reason) = refused_mnemonic(ins.mnemonic()) {
                 return Err(Refuse::Unrelocatable { src_pc: pc, reason });
             }
             if let Some(reason) = refused_segment_register_operand(ins) {
@@ -1832,17 +1830,17 @@ mod tests {
     #[test]
     fn remote_simd_admits_vector_data_ops_and_keeps_system_state_refused() {
         let admitted: &[(&str, &[u8])] = &[
-            ("movdqu", &[0xf3, 0x0f, 0x6f, 0x06]),          // movdqu (%rsi), %xmm0
-            ("movaps", &[0x0f, 0x28, 0xc1]),                // movaps %xmm1, %xmm0
-            ("pxor", &[0x66, 0x0f, 0xef, 0xc0]),            // pxor %xmm0, %xmm0
-            ("vpxor", &[0xc5, 0xf9, 0xef, 0xc0]),           // vpxor %xmm0, %xmm0, %xmm0
-            ("vzeroupper", &[0xc5, 0xf8, 0x77]),            // vzeroupper
-            ("kmovq", &[0xc4, 0xe1, 0xfb, 0x93, 0xc1]),     // kmovq %k1, %rax
-            ("rdsspq", &[0xf3, 0x48, 0x0f, 0x1e, 0xc8]),    // rdsspq %rax (CET hint-NOP when SHSTK off)
-            ("xtest", &[0x0f, 0x01, 0xd6]),                 // xtest (glibc *_rtm IFUNC epilogue check)
-            ("xsavec", &[0x0f, 0xc7, 0x64, 0x24, 0x40]),    // xsavec 0x40(%rsp) (ld.so PLT resolver)
-            ("xrstor", &[0x0f, 0xae, 0x6c, 0x24, 0x40]),    // xrstor 0x40(%rsp) (ld.so PLT resolver)
-            ("shld", &[0x48, 0x0f, 0xa4, 0xd8, 0x04]),      // shld $4, %rbx, %rax
+            ("movdqu", &[0xf3, 0x0f, 0x6f, 0x06]), // movdqu (%rsi), %xmm0
+            ("movaps", &[0x0f, 0x28, 0xc1]),       // movaps %xmm1, %xmm0
+            ("pxor", &[0x66, 0x0f, 0xef, 0xc0]),   // pxor %xmm0, %xmm0
+            ("vpxor", &[0xc5, 0xf9, 0xef, 0xc0]),  // vpxor %xmm0, %xmm0, %xmm0
+            ("vzeroupper", &[0xc5, 0xf8, 0x77]),   // vzeroupper
+            ("kmovq", &[0xc4, 0xe1, 0xfb, 0x93, 0xc1]), // kmovq %k1, %rax
+            ("rdsspq", &[0xf3, 0x48, 0x0f, 0x1e, 0xc8]), // rdsspq %rax (CET hint-NOP when SHSTK off)
+            ("xtest", &[0x0f, 0x01, 0xd6]),              // xtest (glibc *_rtm IFUNC epilogue check)
+            ("xsavec", &[0x0f, 0xc7, 0x64, 0x24, 0x40]), // xsavec 0x40(%rsp) (ld.so PLT resolver)
+            ("xrstor", &[0x0f, 0xae, 0x6c, 0x24, 0x40]), // xrstor 0x40(%rsp) (ld.so PLT resolver)
+            ("shld", &[0x48, 0x0f, 0xa4, 0xd8, 0x04]),   // shld $4, %rbx, %rax
         ];
         for (name, bytes) in admitted {
             assert!(

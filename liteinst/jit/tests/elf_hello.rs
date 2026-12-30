@@ -78,10 +78,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "minijit-elf-{tag}-{}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("minijit-elf-{tag}-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         TempDir(dir)
     }
@@ -98,8 +96,8 @@ impl Drop for TempDir {
 }
 
 fn run_tool(mut cmd: Command, what: &str) {
-    let status = deadline::command_status(&mut cmd)
-        .unwrap_or_else(|e| panic!("failed to run {what}: {e}"));
+    let status =
+        deadline::command_status(&mut cmd).unwrap_or_else(|e| panic!("failed to run {what}: {e}"));
     assert!(status.success(), "{what} failed ({status})");
 }
 
@@ -416,8 +414,8 @@ fn rcb_event() -> Result<u64, String> {
         // Hybrid models and model 0x86 are refused by name.
         (0x756e_6547, 0x4965_6e69, 0x6c65_746e) if family == 0x06 => match model {
             0x1A | 0x1E | 0x2E | 0x25 | 0x2C | 0x2F | 0x2A | 0x2D | 0x3E | 0x3A | 0x3C | 0x3F
-            | 0x45 | 0x46 | 0x3D | 0x47 | 0x4F | 0x56 | 0x4E | 0x55 | 0x5E | 0x8E | 0x9E
-            | 0xA5 | 0xA6 => Ok(0x5101c4),
+            | 0x45 | 0x46 | 0x3D | 0x47 | 0x4F | 0x56 | 0x4E | 0x55 | 0x5E | 0x8E | 0x9E | 0xA5
+            | 0xA6 => Ok(0x5101c4),
             0x6A | 0x6C | 0x7D | 0x7E | 0x8D | 0x8F | 0xCF => Ok(0x5111c4),
             _ => Err(format!(
                 "unsupported Intel CPU model {model:#x} (no validated RCB PMU profile)"
@@ -925,12 +923,8 @@ fn verify_witness(
             ec.returns, ec.indirects, ec.retranslations, ec.syscalls
         ));
     }
-    let sum = ec.returns
-        + ec.indirects
-        + ec.syscalls
-        + ec.nondets
-        + ec.polls
-        + ec.untranslated_edges;
+    let sum =
+        ec.returns + ec.indirects + ec.syscalls + ec.nondets + ec.polls + ec.untranslated_edges;
     if sum != jit.exits {
         errs.push(format!(
             "{label}: exit_counts sum={sum} != total exits={}",
@@ -1305,7 +1299,11 @@ fn assert_loop_class_run(driver: &str, c: &LoopClass, o1: &O1ElfOutcome, jit: &P
 /// Run `f` with the RCB counter open on `pid`, returning its delta over `f`.
 fn with_rcb_pmu<T>(pid: i32, f: impl FnOnce() -> T) -> (T, Result<u64, String>) {
     let fd = perf_open(pid);
-    let read = || fd.as_ref().map_err(Clone::clone).and_then(|&fd| perf_read(fd));
+    let read = || {
+        fd.as_ref()
+            .map_err(Clone::clone)
+            .and_then(|&fd| perf_read(fd))
+    };
     let before = read();
     let out = f();
     let delta = perf_delta(before, read());
@@ -1472,7 +1470,11 @@ fn elf_loop_class_addr32_forms_refuse_by_name() {
                 "{} ({driver} driver): expected the named refusal, got {res:?}",
                 c.name
             );
-            assert!(out.is_empty(), "{} ({driver} driver): wrote {out:?}", c.name);
+            assert!(
+                out.is_empty(),
+                "{} ({driver} driver): wrote {out:?}",
+                c.name
+            );
         }
     }
 }
@@ -1595,10 +1597,7 @@ fn verify_dynamic_witness(
         ));
     }
     if ec.arenas_placed < 2 {
-        errs.push(format!(
-            "{label}: arenas_placed={} < 2",
-            ec.arenas_placed
-        ));
+        errs.push(format!("{label}: arenas_placed={} < 2", ec.arenas_placed));
     }
     if ec.blocks_translated < 50 || ec.blocks_translated <= ec.initial_blocks_translated {
         errs.push(format!(
@@ -1607,9 +1606,7 @@ fn verify_dynamic_witness(
         ));
     }
     if ec.discovered_indirect_targets.is_empty() {
-        errs.push(format!(
-            "{label}: no runtime indirect targets discovered"
-        ));
+        errs.push(format!("{label}: no runtime indirect targets discovered"));
     }
     if ec.poll_entries <= ec.blocks_translated as u64 {
         errs.push(format!(
@@ -1642,12 +1639,8 @@ fn verify_dynamic_witness(
             ec.syscall_nrs
         ));
     }
-    let sum = ec.returns
-        + ec.indirects
-        + ec.syscalls
-        + ec.nondets
-        + ec.polls
-        + ec.untranslated_edges;
+    let sum =
+        ec.returns + ec.indirects + ec.syscalls + ec.nondets + ec.polls + ec.untranslated_edges;
     if sum != jit.exits {
         errs.push(format!(
             "{label}: exit_counts sum={sum} != total exits={}",
@@ -1831,8 +1824,7 @@ fn elf_hello_ordinary_glibc_controls_c1_c2_c3() {
         .map_err(Clone::clone)
         .and_then(|&fd| perf_read(fd));
     perf_close(pmu_fd);
-    let native_pmu =
-        perf_delta(before, after).expect("C1 dynamic requires live measured RCB PMU");
+    let native_pmu = perf_delta(before, after).expect("C1 dynamic requires live measured RCB PMU");
 
     assert_eq!(bypassed.stdout, b"hello from minijit (ordinary glibc)\n");
     assert_eq!(bypassed.exit_status, 0);
@@ -1913,8 +1905,7 @@ fn elf_hello_ordinary_glibc_controls_c1_c2_c3() {
 
     // C2: DenyWriteForControl refuses SYS_write to fd 1 with 0 stdout bytes.
     let (elf2, _deadline2) = deadline::dynamic_elf_spawn(&bin, &[]).expect("spawn C2 dynamic");
-    let (res2, stdout2, _stderr2) =
-        elf2.run_with_output(DynamicSyscallPolicy::DenyWriteForControl);
+    let (res2, stdout2, _stderr2) = elf2.run_with_output(DynamicSyscallPolicy::DenyWriteForControl);
     assert!(
         matches!(res2, Err(RunError::Refuse(Refuse::NoHandler { .. }))),
         "C2 dynamic expected Refuse::NoHandler on SYS_write, got {res2:?}"
@@ -2109,7 +2100,9 @@ fn elf_query_syscalls_match_native() {
     let native = run_native_elf(&bin, &[]);
     assert_eq!(native.0, 0, "native run: {native:?}");
     assert!(
-        native.1.starts_with(b"dup\nppid=1 pgrp=1 dup=1 dup_write=4 statfs=0 "),
+        native
+            .1
+            .starts_with(b"dup\nppid=1 pgrp=1 dup=1 dup_write=4 statfs=0 "),
         "the guest really made the calls: {:?}",
         String::from_utf8_lossy(&native.1)
     );
@@ -2136,8 +2129,7 @@ fn elf_prctl_runs_named_option_and_refuses_the_rest() {
     let (elf, _deadline) =
         deadline::dynamic_elf_spawn(&bin, &["dumpable"]).expect("spawn prctl dynamic elf");
     let (res, stdout, _stderr) = elf.run_with_output(DynamicSyscallPolicy::GlibcSingleThreaded);
-    let Err(RunError::Refuse(Refuse::SyscallArgumentNotAllowed { nr, argument, .. })) = res
-    else {
+    let Err(RunError::Refuse(Refuse::SyscallArgumentNotAllowed { nr, argument, .. })) = res else {
         panic!("expected Refuse::SyscallArgumentNotAllowed on PR_SET_DUMPABLE, got {res:?}");
     };
     assert_eq!(nr, libc::SYS_prctl as u32);
@@ -2254,7 +2246,10 @@ fn elf_handler_installs_but_delivery_refuses() {
         panic!("expected Refuse::SignalOwnership on SIGSEGV delivery, got {res:?}");
     };
     assert_eq!(signum, libc::SIGSEGV);
-    assert_eq!(stdout, b"before\n", "no handler marker, nothing past the fault");
+    assert_eq!(
+        stdout, b"before\n",
+        "no handler marker, nothing past the fault"
+    );
     assert!(stderr.is_empty(), "guest stderr: {stderr:?}");
 }
 
@@ -2286,7 +2281,10 @@ fn elf_cache_eviction_cycles_and_matches_pmu() {
         ec.blocks_live,
         ec.discovered_indirect_targets.len()
     );
-    assert!(ec.cache_flushes >= 2, "the small cache had to evict repeatedly: {ec:?}");
+    assert!(
+        ec.cache_flushes >= 2,
+        "the small cache had to evict repeatedly: {ec:?}"
+    );
     assert!(
         ec.blocks_translated > ec.blocks_live,
         "cumulative translations exceed the live cache: {ec:?}"
