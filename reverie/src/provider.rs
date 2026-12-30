@@ -109,6 +109,7 @@ pub use memory::PrivatePlan;
 pub use memory::ProtectError;
 pub use memory::Provenance;
 pub use memory::RangeState;
+pub use memory::Reserved;
 pub use memory::SharedFilePlan;
 pub use memory::StackWindowRuns;
 pub use memory::UserAddress;

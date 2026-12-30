@@ -925,6 +925,51 @@ impl reverie::provider::Arena for ProviderMemory<'_> {
     fn clear_layout(&self) {
         self.0.clear_user_layout();
     }
+    fn reserve_backing(
+        &self,
+        start: u64,
+        length: u64,
+        what: reverie::provider::Reserved,
+    ) -> std::result::Result<(), crate::Error> {
+        use reverie::provider::Reserved;
+        let kind = match what {
+            Reserved::Bootstrap => crate::memory::RegionKind::Bootstrap,
+            Reserved::ToolScratch => crate::memory::RegionKind::ToolScratch,
+            Reserved::Image => crate::memory::RegionKind::Elf,
+            Reserved::ProgramHeaders => crate::memory::RegionKind::ProgramHeaders,
+            Reserved::Stack => crate::memory::RegionKind::Stack,
+            Reserved::Gap => crate::memory::RegionKind::Mmap,
+        };
+        self.0.reserve_region(start, length, kind)?.commit();
+        Ok(())
+    }
+    fn write_storage(&self, s: u64, b: &[u8]) -> std::result::Result<(), crate::Error> {
+        self.0.write_raw(s, b)
+    }
+    fn zero_storage(&self, s: u64, l: usize) -> std::result::Result<(), crate::Error> {
+        self.0.zero_raw(s, l)
+    }
+    fn map_storage(
+        &self,
+        s: u64,
+        l: u64,
+        p: reverie::provider::Permissions,
+    ) -> std::result::Result<(), crate::Error> {
+        self.0.map_user_permissions(s, l, p.readable, p.writable)
+    }
+    fn record_storage_file(&self, s: u64, l: u64, o: Option<u64>) {
+        self.0.record_file_pages(s, l, o);
+    }
+    fn describe_storage(
+        &self,
+        s: u64,
+        l: u64,
+        p: Option<u8>,
+        f: u16,
+        i: Option<reverie::provider::MappingIdentity>,
+    ) {
+        self.0.describe_mapping(s, l, p, f, i);
+    }
 }
 
 #[cfg(test)]

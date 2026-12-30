@@ -37,6 +37,17 @@ struct TestInner {
     declared: [Option<reverie::provider::DeclaredMapping>; TEST_PAGES],
     shared: [bool; TEST_PAGES],
     shared_file: [bool; TEST_PAGES],
+    arena: std::collections::HashMap<u64, Vec<u8>>,
+    kinds: std::collections::HashMap<u64, reverie::provider::Reserved>,
+    access: std::collections::HashMap<u64, reverie::provider::Permissions>,
+    files: std::collections::HashMap<u64, Option<u64>>,
+    windows: Vec<(u64, u64, u64, u64)>,
+    watched: bool,
+    described: std::collections::HashMap<
+        u64,
+        (Option<u8>, u16, Option<reverie::provider::MappingIdentity>),
+    >,
+    identity_end: u64,
 }
 
 /// Test-only guest memory that shares through an `Arc`, so two executors can
@@ -119,6 +130,14 @@ impl TestMemory {
                     declared: [None; TEST_PAGES],
                     shared: [false; TEST_PAGES],
                     shared_file: [false; TEST_PAGES],
+                    arena: Default::default(),
+                    kinds: Default::default(),
+                    access: Default::default(),
+                    files: Default::default(),
+                    windows: Vec::new(),
+                    watched: false,
+                    described: Default::default(),
+                    identity_end: 0,
                 }),
             }),
             base,
@@ -1553,7 +1572,7 @@ fn placement_speaks_user_addresses_on_the_test_memory() {
 fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
     use reverie::provider::Mappings;
     const MIB: u64 = 1024 * 1024;
-    let mut memory = GuestMemory::new(0, (128 * MIB) as usize).unwrap();
+    let memory = GuestMemory::new(0, (128 * MIB) as usize).unwrap();
     let layout = crate::elf::establish_linux_layout(
         &ProviderMemory(&memory),
         BOOT_RESERVED_END + PAGE_SIZE,
@@ -1562,7 +1581,7 @@ fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
     )
     .unwrap()
     .unwrap();
-    crate::elf::reserve_vdso_gap(&mut memory, layout.mmap_end).unwrap();
+    crate::elf::reserve_vdso_gap(&ProviderMemory(&memory), layout.mmap_end).unwrap();
     edit_cursors(&memory, |v| {
         v.mmap_base = layout.identity_end;
         v.mmap_next = layout.identity_end;
@@ -1607,26 +1626,109 @@ impl reverie::provider::Arena for TestMemory {
     }
     fn establish_window(
         &self,
-        _a: u64,
-        _b: u64,
-        _c: reverie::provider::UserAddress,
-        _d: reverie::provider::UserAddress,
+        a: u64,
+        b: u64,
+        c: reverie::provider::UserAddress,
+        d: reverie::provider::UserAddress,
     ) -> Result<(), crate::Error> {
+        self.lock().windows.push((a, b, c.get(), d.get()));
         Ok(())
     }
-    fn set_identity_end(&self, _b: u64) {}
-    fn map_stack_window(&self, _l: u64) -> Result<reverie::provider::UserAddress, crate::Error> {
-        Ok(reverie::provider::UserAddress::new(self.base))
+    fn set_identity_end(&self, b: u64) {
+        self.lock().identity_end = b;
     }
-    fn watch_stack_window(&self) {}
-    fn detach_stack_window_watch(&self) {}
+    fn map_stack_window(&self, l: u64) -> Result<reverie::provider::UserAddress, crate::Error> {
+        Ok(reverie::provider::UserAddress::new(self.backing_end() - l))
+    }
+    fn watch_stack_window(&self) {
+        self.lock().watched = true;
+    }
+    fn detach_stack_window_watch(&self) {
+        self.lock().watched = false;
+    }
     fn clear_access(&self) {
         let mut s = self.lock();
         s.pages = [None; TEST_PAGES];
         s.declared = [None; TEST_PAGES];
         s.cursors = None;
+        s.access.clear();
+        s.kinds.clear();
+        s.files.clear();
+        s.described.clear();
     }
-    fn clear_layout(&self) {}
+    fn clear_layout(&self) {
+        self.lock().windows.clear();
+    }
+    fn reserve_backing(
+        &self,
+        s: u64,
+        l: u64,
+        w: reverie::provider::Reserved,
+    ) -> Result<(), crate::Error> {
+        if s < self.backing_base() || s.checked_add(l).is_none_or(|e| e > self.backing_end()) {
+            return Err(self.invalid(s, l as usize));
+        }
+        let mut st = self.lock();
+        let mut p = s & !(PAGE_SIZE - 1);
+        while p < s + l {
+            st.kinds.insert(p, w);
+            p += PAGE_SIZE;
+        }
+        Ok(())
+    }
+    fn write_storage(&self, s: u64, b: &[u8]) -> Result<(), crate::Error> {
+        let mut st = self.lock();
+        for (i, &byte) in b.iter().enumerate() {
+            let a = s + i as u64;
+            st.arena
+                .entry(a & !(PAGE_SIZE - 1))
+                .or_insert_with(|| vec![0; PAGE_SIZE as usize])[(a % PAGE_SIZE) as usize] = byte;
+        }
+        Ok(())
+    }
+    fn zero_storage(&self, s: u64, l: usize) -> Result<(), crate::Error> {
+        self.write_storage(s, &vec![0; l])
+    }
+    fn map_storage(
+        &self,
+        s: u64,
+        l: u64,
+        p: reverie::provider::Permissions,
+    ) -> Result<(), crate::Error> {
+        let mut st = self.lock();
+        let mut a = s & !(PAGE_SIZE - 1);
+        while a < s + l {
+            st.access.insert(a, p);
+            a += PAGE_SIZE;
+        }
+        Ok(())
+    }
+    fn record_storage_file(&self, s: u64, l: u64, o: Option<u64>) {
+        let mut st = self.lock();
+        let mut a = s & !(PAGE_SIZE - 1);
+        while a < s.saturating_add(l) {
+            st.files.insert(a, o.map(|o| o + (a - s)));
+            a += PAGE_SIZE;
+        }
+    }
+    fn describe_storage(
+        &self,
+        s: u64,
+        l: u64,
+        p: Option<u8>,
+        f: u16,
+        i: Option<reverie::provider::MappingIdentity>,
+    ) {
+        let mut st = self.lock();
+        let mut a = s & !(PAGE_SIZE - 1);
+        while a < s.saturating_add(l) {
+            if st.access.contains_key(&a) {
+                let old = st.described.get(&a).map(|d| d.1).unwrap_or(0);
+                st.described.insert(a, (p, old | f, i.clone()));
+            }
+            a += PAGE_SIZE;
+        }
+    }
 }
 
 /// The converted handler itself, not just the trait, over a memory whose
@@ -1906,4 +2008,79 @@ fn the_layout_wrapper_runs_on_the_test_memory() {
         },
     );
     assert!(reached && matches!(action, SyscallAction::Continue { .. }));
+}
+
+/// The loader over a memory with a nonzero backing base: bytes, access and
+/// kinds all read back where the loader put them.
+#[test]
+fn the_loader_runs_on_the_test_memory() {
+    use reverie::provider::Arena;
+    use reverie::provider::Reserved;
+    let memory = TestMemory::new();
+    assert!(memory.backing_base() > 0);
+    crate::elf::begin_image(
+        &memory,
+        &crate::elf::BootMap {
+            reserved_end: memory.backing_base() + 4 * PAGE_SIZE,
+            scratch: [
+                (
+                    memory.backing_base() + PAGE_SIZE,
+                    memory.backing_base() + 2 * PAGE_SIZE,
+                ),
+                (0, 0),
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        memory.lock().kinds[&memory.backing_base()],
+        Reserved::Bootstrap
+    );
+    let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
+    let elf = reverie::provider::exec::plan_image(&image, reverie::provider::exec::ImageKind::Main).unwrap();
+    let main = reverie::provider::exec::plan_main_image(
+        &image,
+        &elf,
+        reverie::provider::exec::MainPlacement::Identity { bias: 0 },
+        0x10_0000,
+    )
+    .unwrap();
+    assert!(main.relocated().image_end() > 0x20_0000);
+    // The plan speaks user addresses; this memory's backing starts far
+    // above them, so installation translates by the base.
+    let base = memory.backing_base();
+    crate::elf::install_segments(&memory, &image, main.relocated(), &|user| user + base, None)
+        .unwrap();
+    let at = base + 0x20_0000;
+    {
+        let s = memory.lock();
+        assert_eq!(s.kinds[&at], Reserved::Image);
+        assert!(s.access[&at].readable);
+        assert_eq!(s.files[&at], Some(0x1000));
+        assert_eq!(&s.arena[&at][..2], &[0x90, 0xf4]);
+        assert!(
+            s.arena[&(at + PAGE_SIZE)].iter().all(|&b| b == 0),
+            "bss zeroed"
+        );
+    }
+    assert!(memory.lock().described.contains_key(&at));
+    // A 128 MiB base over 64 MiB, so a quarter of the size and a quarter of
+    // the end land large pages apart; the window ends pin which one the
+    // planner used.
+    let layout = crate::elf::establish_linux_layout(&memory, base + 0x20_2000, 1024 * 1024, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(layout.identity_end, memory.backing_base() + 38 * 1024 * 1024);
+    assert_eq!(layout.mmap_end, 0xb7ff000);
+    let windows = memory.lock().windows.clone();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].0, layout.mmap_start);
+    assert_eq!(windows[0].1, layout.mmap_end);
+    crate::elf::reserve_vdso_gap(&memory, memory.backing_end() - PAGE_SIZE).unwrap();
+    let gap = memory.backing_end() - PAGE_SIZE - crate::elf::VDSO_GAP;
+    {
+        let s = memory.lock();
+        assert_eq!(s.kinds[&gap], Reserved::Gap);
+        assert!(!s.access[&gap].readable && !s.access[&gap].writable);
+    }
 }

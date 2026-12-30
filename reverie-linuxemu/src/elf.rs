@@ -47,7 +47,7 @@ use goblin::elf::program_header::PT_INTERP;
 #[cfg(any(test, feature = "test-support"))]
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
-use reverie::provider::Arena as _;
+use reverie::provider::Arena;
 use reverie::provider::exec::ExecImageError;
 use reverie::provider::exec::ExecSpace;
 use reverie::provider::exec::ImageKind;
@@ -73,6 +73,7 @@ use crate::executor::host_mount;
 use crate::memory::AllocationCursors;
 use crate::memory::MMAP_BASE;
 use crate::memory::MappingIdentity;
+#[cfg(test)]
 use crate::memory::RegionKind;
 use crate::memory::USER_ADDRESS_END;
 use crate::memory::USER_STACK_TOP;
@@ -122,7 +123,7 @@ const _: () = assert!(BOOT_RESERVED_END <= MAIN_LOAD_BIAS);
 /// in place, as do the other backends that run on the host kernel, so they
 /// occupy the address space. KVM reserves the same range, inaccessible, so its
 /// mappings land at the same addresses.
-const VDSO_GAP: u64 = 0x8000;
+pub(crate) const VDSO_GAP: u64 = 0x8000;
 const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 /// The least program-break growth the layout leaves above a main image: 1 MiB
 /// for a static program and 4 MiB for one with an interpreter, as before the
@@ -2397,37 +2398,55 @@ fn resolve_load(
 // Construction is serialized with allocation but does not promise byte
 // rollback. Initial-install errors release tentative ownership. Exec invokes
 // this only after its existing fatal point of no return.
-fn begin_image(memory: &GuestMemory) -> Result<()> {
-    memory.clear_user_access();
+/// The ranges a memory's own boot map reserves, passed in by the concrete
+/// orchestration so the generic loader doesn't embed one backend's map.
+fn kvm_boot_map() -> BootMap {
+    BootMap {
+        reserved_end: BOOT_RESERVED_END,
+        scratch: [
+            (
+                crate::bootstrap::TOOL_STACK_TOP - crate::bootstrap::TOOL_STACK_SIZE,
+                crate::bootstrap::TOOL_STACK_TOP,
+            ),
+            (
+                crate::bootstrap::THREAD_TOOL_STACK_AREA_START,
+                BOOT_RESERVED_END,
+            ),
+        ],
+    }
+}
+pub(crate) struct BootMap {
+    pub(crate) reserved_end: u64,
+    pub(crate) scratch: [(u64, u64); 2],
+}
+pub(crate) fn begin_image(
+    memory: &impl reverie::provider::Arena<Error = Error>,
+    boot: &BootMap,
+) -> Result<()> {
+    // The new image is a new address space. A vfork child that shares its
+    // parent's stack-window record
+    // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
+    // first, so clearing the old image here, which counts a change, leaves
+    // the parent's list, as Linux leaves the parent's mappings when the
+    // child execs.
+    memory.detach_stack_window_watch();
+    memory.clear_access();
     // The new image's layout replaces the old one whole: its identity end and
     // windows may differ (a larger image raises the identity end).
-    memory.clear_user_layout();
-    let end = memory.guest_end().min(BOOT_RESERVED_END);
-    if end > memory.guest_base() {
-        memory
-            .reserve_region(
-                memory.guest_base(),
-                end - memory.guest_base(),
-                RegionKind::Bootstrap,
-            )?
-            .commit();
+    memory.clear_layout();
+    let end = memory.backing_end().min(boot.reserved_end);
+    if end > memory.backing_base() {
+        memory.reserve_backing(
+            memory.backing_base(),
+            end - memory.backing_base(),
+            reverie::provider::Reserved::Bootstrap,
+        )?;
     }
-    for (start, end) in [
-        (
-            crate::bootstrap::TOOL_STACK_TOP - crate::bootstrap::TOOL_STACK_SIZE,
-            crate::bootstrap::TOOL_STACK_TOP,
-        ),
-        (
-            crate::bootstrap::THREAD_TOOL_STACK_AREA_START,
-            BOOT_RESERVED_END,
-        ),
-    ] {
-        let start = start.max(memory.guest_base());
-        let end = end.min(memory.guest_end());
+    for (start, end) in boot.scratch {
+        let start = start.max(memory.backing_base());
+        let end = end.min(memory.backing_end());
         if start < end {
-            memory
-                .reserve_region(start, end - start, RegionKind::ToolScratch)?
-                .commit();
+            memory.reserve_backing(start, end - start, reverie::provider::Reserved::ToolScratch)?;
         }
     }
     Ok(())
@@ -2774,18 +2793,21 @@ fn load_executable(
     // Installation doesn't choose anything. The plan holds user addresses,
     // and each window translates its own range to the physical memory below
     // it; identity addresses are already physical.
-    begin_image(memory)?;
+    begin_image(
+        &crate::provider_memory::ProviderMemory(memory),
+        &kvm_boot_map(),
+    )?;
     install_arena(&crate::provider_memory::ProviderMemory(memory), &arena)?;
     match &pie_window {
         Some(window) => install_segments(
-            memory,
+            &crate::provider_memory::ProviderMemory(memory),
             image,
             layout.main().relocated(),
             &|user| user - window.user_start + window.physical_start,
             image_identity.as_ref(),
         )?,
         None => install_segments(
-            memory,
+            &crate::provider_memory::ProviderMemory(memory),
             image,
             layout.main().relocated(),
             &|user| user,
@@ -2796,7 +2818,7 @@ fn load_executable(
         let mmap_window = arena.windows[0];
         if let Some(interpreter) = layout.interpreter() {
             install_segments(
-                memory,
+                &crate::provider_memory::ProviderMemory(memory),
                 interpreter_image.unwrap_or_default(),
                 interpreter,
                 &|user| mmap_window.physical(user),
@@ -2804,29 +2826,34 @@ fn load_executable(
             )?;
         }
         if let Some(gap) = layout.reserved_gap() {
-            reserve_vdso_gap(memory, mmap_window.physical(gap.end))?;
+            reserve_vdso_gap(
+                &crate::provider_memory::ProviderMemory(memory),
+                mmap_window.physical(gap.end),
+            )?;
         }
     }
 
-    memory
-        .reserve_region(
-            PROGRAM_HEADERS_ADDRESS,
-            PAGE_SIZE,
-            RegionKind::ProgramHeaders,
-        )?
-        .commit();
-    memory.write_raw(PROGRAM_HEADERS_ADDRESS, &image[headers])?;
+    crate::provider_memory::ProviderMemory(memory).reserve_backing(
+        PROGRAM_HEADERS_ADDRESS,
+        PAGE_SIZE,
+        reverie::provider::Reserved::ProgramHeaders,
+    )?;
+    crate::provider_memory::ProviderMemory(memory)
+        .write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers])?;
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
         memory.map_user_range(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, false)?;
     }
-    memory
-        .reserve_region(stack_start, STACK_LIMIT, RegionKind::Stack)?
-        .commit();
-    let stack_window = crate::bootstrap::map_user_stack_window(memory, STACK_LIMIT)?;
+    crate::provider_memory::ProviderMemory(memory).reserve_backing(
+        stack_start,
+        STACK_LIMIT,
+        reverie::provider::Reserved::Stack,
+    )?;
+    let stack_window =
+        crate::provider_memory::ProviderMemory(memory).map_stack_window(STACK_LIMIT)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.
-    assert_eq!(stack_window, layout.stack().start);
+    assert_eq!(stack_window.get(), layout.stack().start);
     write_user_stack(
         &crate::provider_memory::ProviderMemory(memory),
         stack.pointer(),
@@ -2845,7 +2872,9 @@ fn load_executable(
     )?;
     // The window as this image starts with it: from here on, every change to
     // it is counted (`GuestMemory::user_stack_window_pages`).
-    memory.watch_user_stack_window();
+    reverie::provider::Arena::watch_stack_window(
+        &reverie_kvm_core::provider_memory::ProviderMemory(memory),
+    );
     let program_break = layout.main().start_brk();
     // The cursors keep physical addresses, as the memory does: the mmap
     // window's own range, or the identity range the plan chose.
@@ -3252,8 +3281,8 @@ fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
 /// segment's protection, and the anonymous pages past its file contents as
 /// `vm_brk_flags` maps them, read-write and executable for an executable
 /// segment.
-fn install_segments(
-    memory: &mut GuestMemory,
+pub(crate) fn install_segments(
+    memory: &impl reverie::provider::Arena<Error = Error>,
     image: &[u8],
     placed: &RelocatedImagePlan,
     translate: &dyn Fn(u64) -> u64,
@@ -3266,34 +3295,34 @@ fn install_segments(
         let contents = &image[segment.file_range()];
         let reserved_start = segment_start & !(PAGE_SIZE - 1);
         let reserved_end = align_up(segment_end, PAGE_SIZE)?;
-        memory
-            .reserve_region(
-                reserved_start,
-                reserved_end - reserved_start,
-                RegionKind::Elf,
-            )?
-            .commit();
-        memory.write_raw(segment_start, contents)?;
+        memory.reserve_backing(
+            reserved_start,
+            reserved_end - reserved_start,
+            reverie::provider::Reserved::Image,
+        )?;
+        memory.write_storage(segment_start, contents)?;
         let zero_start = segment_start + header.p_filesz;
-        memory.zero_raw(zero_start, segment.zero_len())?;
+        memory.zero_storage(zero_start, segment.zero_len())?;
         let mapped_start = segment_start & !(PAGE_SIZE - 1);
         let mapped_end = align_up(segment_end, PAGE_SIZE)?;
         let file_end = align_up(zero_start, PAGE_SIZE)?;
         if header.p_filesz != 0 {
-            memory.map_user_permissions(
+            memory.map_storage(
                 mapped_start,
                 file_end - mapped_start,
-                true,
-                header.p_flags & PF_W != 0,
+                reverie::provider::Permissions {
+                    readable: true,
+                    writable: header.p_flags & PF_W != 0,
+                },
             )?;
             // The file-backed pages map the image file from the segment's
             // page-aligned offset, as Linux maps them.
-            memory.record_file_pages(
+            memory.record_storage_file(
                 mapped_start,
                 file_end - mapped_start,
                 Some(header.p_offset & !(PAGE_SIZE - 1)),
             );
-            memory.describe_mapping(
+            memory.describe_storage(
                 mapped_start,
                 file_end - mapped_start,
                 Some(segment_prot(header.p_flags)),
@@ -3313,13 +3342,20 @@ fn install_segments(
             } else {
                 file_end
             };
-            memory.map_user_range(anonymous_start, mapped_end - anonymous_start, false)?;
+            memory.map_storage(
+                anonymous_start,
+                mapped_end - anonymous_start,
+                reverie::provider::Permissions {
+                    readable: true,
+                    writable: true,
+                },
+            )?;
             let exec = if header.p_flags & PF_X != 0 {
                 libc::PROT_EXEC
             } else {
                 0
             };
-            memory.describe_mapping(
+            memory.describe_storage(
                 anonymous_start,
                 mapped_end - anonymous_start,
                 Some((libc::PROT_READ | libc::PROT_WRITE | exec) as u8),
@@ -3630,17 +3666,25 @@ fn plan_pie_window(
 
 /// Reserves the host vDSO pages' range ([`VDSO_GAP`]) just below physical
 /// `below`, inaccessible, so mappings are placed around it as on the host.
-pub(crate) fn reserve_vdso_gap(memory: &mut GuestMemory, below: u64) -> Result<()> {
+pub(crate) fn reserve_vdso_gap(
+    memory: &impl reverie::provider::Arena<Error = Error>,
+    below: u64,
+) -> Result<()> {
     let start = below
         .checked_sub(VDSO_GAP)
         .ok_or(Error::LongModeMemoryTooSmall)?;
-    memory
-        .reserve_region(start, VDSO_GAP, RegionKind::Mmap)?
-        .commit();
-    memory.map_user_permissions(start, VDSO_GAP, false, false)?;
+    memory.reserve_backing(start, VDSO_GAP, reverie::provider::Reserved::Gap)?;
+    memory.map_storage(
+        start,
+        VDSO_GAP,
+        reverie::provider::Permissions {
+            readable: false,
+            writable: false,
+        },
+    )?;
     // Not the guest's mapping: the list of mappings leaves it out.
-    memory.record_file_pages(start, VDSO_GAP, None);
-    memory.describe_mapping(
+    memory.record_storage_file(start, VDSO_GAP, None);
+    memory.describe_storage(
         start,
         VDSO_GAP,
         None,
@@ -3854,6 +3898,11 @@ mod tests {
         assert_eq!(
             memory.reservation_kind(memory.guest_end() - PAGE_SIZE),
             Some(RegionKind::Stack)
+        );
+        assert_eq!(memory.reservation_kind(0), Some(RegionKind::Bootstrap));
+        assert_eq!(
+            memory.reservation_kind(crate::bootstrap::TOOL_STACK_TOP - PAGE_SIZE),
+            Some(RegionKind::ToolScratch)
         );
         assert_eq!(
             memory.reserved_pages() as u64,

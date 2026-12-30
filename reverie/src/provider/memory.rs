@@ -22,8 +22,9 @@
 //!
 //! Common rules for every method:
 //!
-//! - Addresses and lengths are guest user values, exactly as a syscall
-//!   received them. Nothing here takes or returns a host address except the
+//! - Addresses and lengths are guest user values, except the loader's
+//!   `Arena`, which plans in the memory's backing offsets.
+//!   Nothing here takes or returns a host address except the
 //!   lent operands, which exist to hand a guest range to a host syscall.
 //! - Methods are called on the issuing task's host thread while that task's
 //!   syscall is in progress. Callers must not assume that no other guest
@@ -830,4 +831,59 @@ pub trait Arena: Mappings {
     fn clear_access(&self);
     /// Clears the windows, so a new image can lay the space out again.
     fn clear_layout(&self);
+    /// Reserves backing for the loader, committing at once with no rollback.
+    /// Boot area, tool scratch and program
+    /// headers stay out of guest mappings for good; image, stack and gap
+    /// pages may still be replaced, as Linux lets a guest replace its own.
+    /// A permanent kind may overwrite anything, a reservation over a
+    /// permanent page is refused whole, and overlapping segments are fine.
+    fn reserve_backing(&self, start: u64, length: u64, what: Reserved) -> Result<(), Self::Error>;
+    /// Writes backing by offset. The loader plans in offsets because a
+    /// window may not exist yet for the boot area, and where one does the
+    /// offset is what its layout arithmetic already holds; the memory
+    /// translates user addresses everywhere else.
+    fn write_storage(&self, start: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+    /// Zeroes backing directly.
+    fn zero_storage(&self, start: u64, length: usize) -> Result<(), Self::Error>;
+    /// Maps backing with these permissions. Readable means accessible, so
+    /// an execute-only segment is readable here and its description carries
+    /// the protection the guest sees.
+    fn map_storage(
+        &self,
+        start: u64,
+        length: u64,
+        permissions: Permissions,
+    ) -> Result<(), Self::Error>;
+    /// Records the file pages of backing, silently doing nothing where
+    /// the range doesn't check out.
+    fn record_storage_file(&self, start: u64, length: u64, offset: Option<u64>);
+    /// Describes backing for the list of mappings: unmapped pages are
+    /// skipped, flags join what's there, the protection re-derives access,
+    /// and a range that doesn't check out changes nothing. With an
+    /// identity, the range must hold every page it describes.
+    fn describe_storage(
+        &self,
+        start: u64,
+        length: u64,
+        prot: Option<u8>,
+        flags: u16,
+        identity: Option<MappingIdentity>,
+    );
+}
+
+/// What a loader reserves backing for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reserved {
+    /// The boot area.
+    Bootstrap,
+    /// A tool's own scratch.
+    ToolScratch,
+    /// An image's segments.
+    Image,
+    /// The copied program headers.
+    ProgramHeaders,
+    /// The stack.
+    Stack,
+    /// A gap the loader reserves; a guest may still replace it.
+    Gap,
 }

@@ -37526,7 +37526,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(layout.identity_end, 86 * MIB);
-        crate::elf::reserve_vdso_gap(&mut memory, layout.mmap_end).unwrap();
+        crate::elf::reserve_vdso_gap(&ProviderMemory(&memory), layout.mmap_end).unwrap();
         edit_cursors(&memory, |values| values.mmap_base = layout.identity_end);
         edit_cursors(&memory, |values| values.mmap_next = layout.identity_end);
         edit_cursors(&memory, |values| values.mmap_limit = layout.mmap_end);
@@ -37642,7 +37642,7 @@ mod tests {
         size: u64,
     ) -> (GuestMemory, LoadedStaticElf, crate::elf::LinuxLayout) {
         let mut state = test_state(&root.0);
-        let mut memory = GuestMemory::new(0, size as usize).unwrap();
+        let memory = GuestMemory::new(0, size as usize).unwrap();
         let layout = crate::elf::establish_linux_layout(
             &crate::provider_memory::ProviderMemory(&memory),
             BOOT_RESERVED_END + PAGE_SIZE,
@@ -37651,7 +37651,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        crate::elf::reserve_vdso_gap(&mut memory, layout.mmap_end).unwrap();
+        crate::elf::reserve_vdso_gap(&ProviderMemory(&memory), layout.mmap_end).unwrap();
         edit_cursors(&memory, |values| values.mmap_base = layout.identity_end);
         edit_cursors(&memory, |values| values.mmap_next = layout.identity_end);
         edit_cursors(&memory, |values| values.mmap_limit = layout.mmap_end);
