@@ -26,7 +26,9 @@
 //! Only per-task metadata files are read — never `cmdline` or
 //! `environ`. Process names are anonymized before writing (length
 //! and separator classes preserved, letters/digits replaced), so no
-//! host's process names land in the checked-in corpus, and the
+//! host's process names land in the checked-in corpus. Status
+//! Uid, Gid and Groups are masked by decimal width, so the corpus
+//! keeps each id's shape without recording its value, and the
 //! MANIFEST records only the kernel version number, not any local
 //! build suffix. Fixtures use the `.bytes` extension because their
 //! tabs and trailing spaces are kernel data, not text to lint.
@@ -112,6 +114,31 @@ fn anonymize_printed_name(name: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Synthetic id of the same decimal width. Zero stays zero, since
+/// root is a shape rather than a person's account, and ids of one
+/// width coalesce, which the shape buckets rely on.
+fn mask_id(id: u32) -> u32 {
+    if id == 0 {
+        return 0;
+    }
+    let width = id.to_string().len();
+    "1234567891"[..width].parse().expect("width representative")
+}
+
+fn anonymize_status_ids(status: &mut reverie_proc_grammar::Status) {
+    for label in [StatusLabel::Uid, StatusLabel::Gid] {
+        if let Some(StatusValue::Ids(ids)) = status.get(label).cloned() {
+            status.set(label, StatusValue::Ids(ids.map(mask_id)));
+        }
+    }
+    if let Some(StatusValue::Groups(groups)) = status.get(StatusLabel::Groups).cloned() {
+        status.set(
+            StatusLabel::Groups,
+            StatusValue::Groups(groups.into_iter().map(mask_id).collect()),
+        );
+    }
+}
+
 fn comm_shape(comm: &[u8]) -> String {
     let mut flags = Vec::new();
     if comm.contains(&b' ') {
@@ -190,6 +217,7 @@ fn main() {
                             StatusValue::Name(anonymize_printed_name(&printed)),
                         );
                     }
+                    anonymize_status_ids(&mut status);
                     (labels.join(","), render_status(&status), true)
                 }
                 Err(_) => ("refused".to_string(), bytes, false),
@@ -312,4 +340,42 @@ fn main() {
         "kept {kept} fixtures from {} pids; refused {refused} files (see MANIFEST)",
         pids.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_mask_by_width_and_zero_stays_zero() {
+        assert_eq!(mask_id(0), 0);
+        assert_eq!(mask_id(7), 1);
+        assert_eq!(mask_id(1000), 1234);
+        assert_eq!(mask_id(654321), 123456);
+        assert_eq!(mask_id(654322), mask_id(654321));
+    }
+
+    #[test]
+    fn status_ids_and_groups_are_masked() {
+        let mut status = parse_status(
+            b"Name:\tx\nUid:\t654321\t654321\t0\t0\nGid:\t1000\t1000\t1000\t1000\nGroups:\t654321 1000 \n",
+        )
+        .expect("status parses");
+        anonymize_status_ids(&mut status);
+        let rendered = String::from_utf8(render_status(&status)).unwrap();
+        assert!(rendered.contains("123456"), "{rendered}");
+        assert!(!rendered.contains("654321"), "{rendered}");
+        assert!(!rendered.contains("\t1000"), "{rendered}");
+    }
+
+    #[test]
+    fn empty_groups_stay_empty() {
+        let mut status = parse_status(b"Name:\tx\nGroups:\t \n").expect("status parses");
+        anonymize_status_ids(&mut status);
+        assert_eq!(
+            status.get(StatusLabel::Groups),
+            Some(&StatusValue::Groups(Vec::new()))
+        );
+        assert!(render_status(&status).ends_with(b"Groups:\t \n"));
+    }
 }

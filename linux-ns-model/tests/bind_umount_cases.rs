@@ -611,7 +611,7 @@ fn render_mounts_merges_options_like_the_kernel() {
     let user = model.add_namespace(NsKind::User, None, None, &mut ids);
     let ns = model.add_namespace(NsKind::Mount, None, Some(user), &mut ids);
     let mut facts = tmpfs_facts();
-    facts.super_options = b"rw,uid=212630,gid=100,inode64".to_vec();
+    facts.super_options = b"rw,uid=123456,gid=100,inode64".to_vec();
     model
         .seed_mounts(
             ns,
@@ -642,7 +642,7 @@ fn render_mounts_merges_options_like_the_kernel() {
     );
     assert_eq!(
         text,
-        b"tmpfs / tmpfs rw,relatime,uid=212630,gid=100,inode64 0 0\n".to_vec()
+        b"tmpfs / tmpfs rw,relatime,uid=123456,gid=100,inode64 0 0\n".to_vec()
     );
 }
 
