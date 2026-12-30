@@ -47,7 +47,34 @@ const PRELOAD_BOOTSTRAP_HEADER_BYTES_V2: usize = PRELOAD_BOOTSTRAP_MAGIC_V2.len(
 /// lengths: 0 unset, 1 on, 2 off. Its statistics path may be empty (none).
 const PRELOAD_BOOTSTRAP_MAGIC_V3: &[u8; 16] = b"REVERIE-LI-V3\0\0\0";
 const PRELOAD_BOOTSTRAP_HEADER_BYTES_V3: usize = PRELOAD_BOOTSTRAP_MAGIC_V3.len() + 7;
+/// Version 4 adds nine lifecycle bytes after the site-patching byte:
+/// presence (0 absent, 1 root, 2 child), then table and pipe descriptors.
+const PRELOAD_BOOTSTRAP_MAGIC_V4: &[u8; 16] = b"REVERIE-LI-V4\0\0\0";
+const PRELOAD_BOOTSTRAP_HEADER_BYTES_V4: usize = PRELOAD_BOOTSTRAP_HEADER_BYTES_V3 + 9;
 const PRELOAD_BOOTSTRAP_MAX_BYTES: usize = 4096;
+
+/// Lifecycle recording the launcher prepared for this guest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LifecycleBootstrap {
+    /// Shared table descriptor, mapped by the guest and kept by the launcher.
+    pub table_fd: i32,
+    /// Pipe descriptor the guest records through.
+    pub pipe_fd: i32,
+    /// Whether this guest claims task 0.
+    pub root: bool,
+}
+
+impl LifecycleBootstrap {
+    fn validate(self) -> io::Result<Self> {
+        if self.table_fd <= 2 || self.pipe_fd <= 2 || self.table_fd == self.pipe_fd {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid lifecycle bootstrap descriptors",
+            ));
+        }
+        Ok(self)
+    }
+}
 
 /// The statistics coordinator named by the bootstrap this process image took.
 static BOOTSTRAP_STATS_COORDINATOR: OnceLock<PathBuf> = OnceLock::new();
@@ -82,6 +109,8 @@ pub struct PreloadBootstrap {
     pub stats_coordinator: Option<PathBuf>,
     /// The launcher's site-patching selection, when it made one.
     pub site_patching: Option<bool>,
+    /// Lifecycle recording, when the launcher prepared it.
+    pub lifecycle: Option<LifecycleBootstrap>,
 }
 
 // TODO-HUMAN-REVIEW(PR-139): Review the public inherited preload bootstrap consumer.
@@ -116,6 +145,12 @@ pub unsafe fn take_preload_bootstrap() -> io::Result<Option<PreloadBootstrap>> {
             let (_fd, bootstrap) = found.pop().unwrap();
             if let Some(stats) = &bootstrap.stats_coordinator {
                 let _ = BOOTSTRAP_STATS_COORDINATOR.set(stats.clone());
+            }
+            if bootstrap.lifecycle.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "lifecycle bootstrap has no guest install yet",
+                ));
             }
             if let Some(site_patching) = bootstrap.site_patching {
                 let _ = BOOTSTRAP_SITE_PATCHING.set(site_patching);
@@ -189,6 +224,9 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
     } else if magic == Some(PRELOAD_BOOTSTRAP_MAGIC_V3) && size >= PRELOAD_BOOTSTRAP_HEADER_BYTES_V3
     {
         (PRELOAD_BOOTSTRAP_HEADER_BYTES_V3, 3)
+    } else if magic == Some(PRELOAD_BOOTSTRAP_MAGIC_V4) && size >= PRELOAD_BOOTSTRAP_HEADER_BYTES_V4
+    {
+        (PRELOAD_BOOTSTRAP_HEADER_BYTES_V4, 4)
     } else {
         return Ok(None);
     };
@@ -209,9 +247,9 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
         )
     };
     let site_patching = match (version, lengths.get(6)) {
-        (3, Some(0)) | (1 | 2, None) => None,
-        (3, Some(1)) => Some(true),
-        (3, Some(2)) => Some(false),
+        (3 | 4, Some(0)) | (1 | 2, None) => None,
+        (3 | 4, Some(1)) => Some(true),
+        (3 | 4, Some(2)) => Some(false),
         _ => return Err(invalid()),
     };
     if packet.len() != header + path_len + stats_len + data_len
@@ -219,6 +257,34 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
         || (version == 2 && stats_len == 0)
     {
         return Err(invalid());
+    }
+    let lifecycle = match (version, lengths.get(7)) {
+        (1..=3, None) => None,
+        (4, Some(presence @ (1 | 2))) => Some(
+            LifecycleBootstrap {
+                table_fd: i32::from_le_bytes(lengths[8..12].try_into().unwrap()),
+                pipe_fd: i32::from_le_bytes(lengths[12..16].try_into().unwrap()),
+                root: *presence == 1,
+            }
+            .validate()?,
+        ),
+        _ => return Err(invalid()),
+    };
+    if let Some(lifecycle) = lifecycle {
+        if lifecycle.table_fd == fd || lifecycle.pipe_fd == fd {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lifecycle bootstrap names the packet descriptor itself",
+            ));
+        }
+        for fd in [lifecycle.table_fd, lifecycle.pipe_fd] {
+            if !crate::r#unsafe::descriptor_is_open(fd) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "lifecycle bootstrap names a descriptor that isn't open",
+                ));
+            }
+        }
     }
     let path_end = header + path_len;
     let stats_end = path_end + stats_len;
@@ -228,6 +294,7 @@ pub(crate) fn read_preload_bootstrap(fd: libc::c_int) -> io::Result<Option<Prelo
         stats_coordinator: (stats_len > 0)
             .then(|| PathBuf::from(OsString::from_vec(packet[path_end..stats_end].to_vec()))),
         site_patching,
+        lifecycle,
     }))
 }
 
@@ -239,6 +306,7 @@ pub(crate) fn create_preload_bootstrap(
     coordinator: &Path,
     stats: Option<&Path>,
     site_patching: Option<bool>,
+    lifecycle: Option<LifecycleBootstrap>,
     tool_data: &[u8],
 ) -> io::Result<OwnedFd> {
     let path = coordinator.as_os_str().as_bytes();
@@ -261,8 +329,47 @@ pub(crate) fn create_preload_bootstrap(
             + stats.map_or(0, <[u8]>::len)
             + tool_data.len(),
     );
-    match (stats, site_patching) {
-        (stats, Some(site_patching)) => {
+    if let Some(lifecycle) = lifecycle {
+        lifecycle.validate().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid lifecycle bootstrap descriptors",
+            )
+        })?;
+        for fd in [lifecycle.table_fd, lifecycle.pipe_fd] {
+            if !crate::r#unsafe::descriptor_is_open(fd) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lifecycle bootstrap names a descriptor that isn't open",
+                ));
+            }
+        }
+    }
+    match (stats, site_patching, lifecycle) {
+        (stats, site_patching, Some(lifecycle)) => {
+            let stats = stats.unwrap_or_default();
+            let stats_len = u16::try_from(stats.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "LiteInst statistics coordinator path exceeds the bootstrap limit",
+                )
+            })?;
+            packet.extend_from_slice(PRELOAD_BOOTSTRAP_MAGIC_V4);
+            packet.extend_from_slice(&path_len.to_le_bytes());
+            packet.extend_from_slice(&stats_len.to_le_bytes());
+            packet.extend_from_slice(&data_len.to_le_bytes());
+            packet.push(match site_patching {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            });
+            packet.push(if lifecycle.root { 1 } else { 2 });
+            packet.extend_from_slice(&lifecycle.table_fd.to_le_bytes());
+            packet.extend_from_slice(&lifecycle.pipe_fd.to_le_bytes());
+            packet.extend_from_slice(path);
+            packet.extend_from_slice(stats);
+        }
+        (stats, Some(site_patching), None) => {
             let stats = stats.unwrap_or_default();
             let stats_len = u16::try_from(stats.len()).map_err(|_| {
                 io::Error::new(
@@ -278,7 +385,7 @@ pub(crate) fn create_preload_bootstrap(
             packet.extend_from_slice(path);
             packet.extend_from_slice(stats);
         }
-        (Some(stats), None) => {
+        (Some(stats), None, None) => {
             let stats_len = u16::try_from(stats.len())
                 .ok()
                 .filter(|length| *length > 0)
@@ -295,7 +402,7 @@ pub(crate) fn create_preload_bootstrap(
             packet.extend_from_slice(path);
             packet.extend_from_slice(stats);
         }
-        (None, None) => {
+        (None, None, None) => {
             packet.extend_from_slice(PRELOAD_BOOTSTRAP_MAGIC);
             packet.extend_from_slice(&path_len.to_le_bytes());
             packet.extend_from_slice(&data_len.to_le_bytes());

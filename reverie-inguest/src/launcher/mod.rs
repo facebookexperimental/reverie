@@ -1599,6 +1599,7 @@ where
                 &socket,
                 stats_socket.as_deref(),
                 site_patching,
+                None,
                 &tool_data,
             )?;
             let bootstrap_fd = bootstrap.as_raw_fd();
@@ -3096,7 +3097,7 @@ mod tests {
         let expected = b"REVERIE-LI-V1\0\0\0\x0f\0\x03\0/tmp/raw-\xff.sock\0\xff*";
         let coordinator = PathBuf::from(OsString::from_vec(b"/tmp/raw-\xff.sock".to_vec()));
         let data = b"\0\xff*";
-        let fd = create_preload_bootstrap(&coordinator, None, None, data).unwrap();
+        let fd = create_preload_bootstrap(&coordinator, None, None, None, data).unwrap();
         let mut actual = [0u8; 128];
         let count =
             unsafe { libc::pread(fd.as_raw_fd(), actual.as_mut_ptr().cast(), actual.len(), 0) };
@@ -3112,7 +3113,7 @@ mod tests {
         let expected_v2 =
             b"REVERIE-LI-V2\0\0\0\x0f\0\x0b\0\x03\0/tmp/raw-\xff.sock/tmp/s.sock\0\xff*";
         let stats = PathBuf::from("/tmp/s.sock");
-        let fd = create_preload_bootstrap(&coordinator, Some(&stats), None, data).unwrap();
+        let fd = create_preload_bootstrap(&coordinator, Some(&stats), None, None, data).unwrap();
         let count =
             unsafe { libc::pread(fd.as_raw_fd(), actual.as_mut_ptr().cast(), actual.len(), 0) };
         assert_eq!(count, expected_v2.len() as isize);
@@ -3126,7 +3127,7 @@ mod tests {
         // Version 3 adds the site-patching selection (2: off) after the
         // lengths; its statistics path may be empty.
         let expected_v3 = b"REVERIE-LI-V3\0\0\0\x0f\0\0\0\x03\0\x02/tmp/raw-\xff.sock\0\xff*";
-        let fd = create_preload_bootstrap(&coordinator, None, Some(false), data).unwrap();
+        let fd = create_preload_bootstrap(&coordinator, None, Some(false), None, data).unwrap();
         let count =
             unsafe { libc::pread(fd.as_raw_fd(), actual.as_mut_ptr().cast(), actual.len(), 0) };
         assert_eq!(count, expected_v3.len() as isize);
@@ -3136,8 +3137,9 @@ mod tests {
         assert_eq!(decoded.stats_coordinator, None);
         assert_eq!(decoded.site_patching, Some(false));
         assert_eq!(decoded.tool_data, data);
-        let fd = create_preload_bootstrap(&coordinator, Some(Path::new("/s")), Some(true), data)
-            .unwrap();
+        let fd =
+            create_preload_bootstrap(&coordinator, Some(Path::new("/s")), Some(true), None, data)
+                .unwrap();
         let decoded = read_preload_bootstrap(fd.as_raw_fd()).unwrap().unwrap();
         assert_eq!(decoded.stats_coordinator.as_deref(), Some(Path::new("/s")));
         assert_eq!(decoded.site_patching, Some(true));
@@ -3165,7 +3167,79 @@ mod tests {
             error.to_string(),
             "invalid LiteInst preload bootstrap lengths"
         );
-        let oversized = create_preload_bootstrap(&coordinator, None, None, &[0; 4096])
+        // Version 4 names lifecycle descriptors that must be open.
+        let table = File::open("/dev/null").unwrap();
+        let (pipe_read, pipe_write) = std::os::unix::net::UnixStream::pair().unwrap();
+        let lifecycle = crate::bootstrap::LifecycleBootstrap {
+            table_fd: table.as_raw_fd(),
+            pipe_fd: pipe_write.as_raw_fd(),
+            root: true,
+        };
+        let fd = create_preload_bootstrap(&coordinator, None, None, Some(lifecycle), data).unwrap();
+        let mut golden = b"REVERIE-LI-V4\0\0\0\x0f\0\0\0\x03\0\0\x01".to_vec();
+        golden.extend_from_slice(&lifecycle.table_fd.to_le_bytes());
+        golden.extend_from_slice(&lifecycle.pipe_fd.to_le_bytes());
+        golden.extend_from_slice(b"/tmp/raw-\xff.sock\0\xff*");
+        let count =
+            unsafe { libc::pread(fd.as_raw_fd(), actual.as_mut_ptr().cast(), actual.len(), 0) };
+        assert_eq!(&actual[..count as usize], golden);
+        assert_eq!(
+            read_preload_bootstrap(fd.as_raw_fd())
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            Some(lifecycle)
+        );
+        // Hand-built hostile packets: the creator can't produce every shape.
+        let sealed = |bytes: Vec<u8>| fixture(&bytes, true);
+        for presence in [0u8, 3] {
+            let mut bytes = golden.clone();
+            bytes[23] = presence;
+            assert!(read_preload_bootstrap(sealed(bytes).as_raw_fd()).is_err());
+        }
+        let mut missing = golden.clone();
+        missing[24..28].copy_from_slice(&9999i32.to_le_bytes());
+        assert_eq!(
+            read_preload_bootstrap(sealed(missing).as_raw_fd())
+                .err()
+                .unwrap()
+                .to_string(),
+            "lifecycle bootstrap names a descriptor that isn't open"
+        );
+        // Put the packet at a chosen number, then name that number.
+        let mut alias = golden.clone();
+        alias[24..28].copy_from_slice(&97i32.to_le_bytes());
+        let source = fixture(&alias, true);
+        assert_eq!(unsafe { libc::dup2(source.as_raw_fd(), 97) }, 97);
+        let alias_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(97) };
+        assert_eq!(
+            read_preload_bootstrap(alias_fd.as_raw_fd())
+                .err()
+                .unwrap()
+                .to_string(),
+            "lifecycle bootstrap names the packet descriptor itself"
+        );
+        for bad in [
+            crate::bootstrap::LifecycleBootstrap {
+                table_fd: 1,
+                pipe_fd: 9,
+                root: true,
+            },
+            crate::bootstrap::LifecycleBootstrap {
+                table_fd: 9,
+                pipe_fd: 9,
+                root: true,
+            },
+            crate::bootstrap::LifecycleBootstrap {
+                table_fd: 9999,
+                pipe_fd: 9998,
+                root: false,
+            },
+        ] {
+            assert!(create_preload_bootstrap(&coordinator, None, None, Some(bad), data).is_err());
+        }
+        drop(pipe_read);
+        let oversized = create_preload_bootstrap(&coordinator, None, None, None, &[0; 4096])
             .err()
             .unwrap();
         assert_eq!(oversized.kind(), io::ErrorKind::InvalidInput);
@@ -3188,7 +3262,8 @@ mod tests {
             ),
         ];
         for (coordinator, tool_data) in &expected {
-            let bootstrap = create_preload_bootstrap(coordinator, None, None, tool_data).unwrap();
+            let bootstrap =
+                create_preload_bootstrap(coordinator, None, None, None, tool_data).unwrap();
             std::mem::forget(bootstrap);
         }
         let open = open_test_bootstraps().unwrap();

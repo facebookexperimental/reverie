@@ -73,3 +73,15 @@ pub(crate) fn current_tid() -> i32 {
     // SAFETY: gettid takes no operands and touches no memory.
     (unsafe { crate::trap::raw_syscall6(libc::SYS_gettid, [0; 6]) }) as i32
 }
+
+/// Whether a descriptor number is open, through a raw syscall because the
+/// guest checks this before its runtime exists.
+pub(crate) fn descriptor_is_open(fd: i32) -> bool {
+    // SAFETY: fcntl F_GETFD takes only numbers and touches no Rust memory.
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_GETFD as u64, 0, 0, 0, 0],
+        ) >= 0
+    }
+}
