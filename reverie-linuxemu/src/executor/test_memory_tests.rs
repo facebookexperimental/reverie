@@ -1,0 +1,1048 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// A second guest memory for tests, and the handler cases that run over it
+// and KVM's arena alike.
+//
+// [`TestMemory`] is one memfd with a page table: no entry gate, no arena
+// geometry and no shared-file refusal. Its guest base sits away from zero,
+// so a guest address never equals a host address or an offset and mixing
+// them up can't pass. Writable loans alias the memfd the way KVM's do, with
+// only writable pages mapped, because a host syscall must fault on a
+// read-only page exactly where Linux's copy would.
+
+use std::os::fd::OwnedFd;
+use std::sync::MutexGuard;
+
+use reverie::provider::ProtectError;
+use reverie::provider::UserLayout;
+
+const TEST_BASE: u64 = 0x4000_0000;
+const TEST_PAGES: usize = 8;
+
+#[derive(Clone, Copy)]
+struct TestPage {
+    protection: libc::c_int,
+    guard: bool,
+}
+
+struct TestInner {
+    pages: [Option<TestPage>; TEST_PAGES],
+}
+
+/// Test-only guest memory that shares through an `Arc`, so two executors can
+/// hold the same space the way a sharing child will.
+#[derive(Clone)]
+struct TestMemory {
+    inner: Arc<TestShared>,
+    base: u64,
+}
+
+struct TestShared {
+    file: OwnedFd,
+    host: usize,
+    state: Mutex<TestInner>,
+}
+
+// SAFETY: the host mapping is owned here and Rust copies run under the
+// state lock, as a writable loan does for its whole life. A read loan holds
+// no lock, and the trait allows its address only as a host syscall argument,
+// never as something Rust dereferences.
+unsafe impl Send for TestShared {}
+// SAFETY: as above.
+unsafe impl Sync for TestShared {}
+
+impl Drop for TestShared {
+    fn drop(&mut self) {
+        // SAFETY: this exact mapping is solely owned here.
+        unsafe {
+            libc::munmap(
+                self.host as *mut libc::c_void,
+                TEST_PAGES * PAGE_SIZE as usize,
+            )
+        };
+    }
+}
+
+impl TestMemory {
+    fn new() -> Self {
+        Self::at(TEST_BASE)
+    }
+
+    fn at(base: u64) -> Self {
+        let length = TEST_PAGES * PAGE_SIZE as usize;
+        // SAFETY: a plain memfd with no name anyone else can reach.
+        let raw = unsafe { libc::memfd_create(c"reverie-test-memory".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(
+            raw >= 0,
+            "memfd_create: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the descriptor is fresh and owned here.
+        let file = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert_eq!(
+            // SAFETY: the descriptor is live.
+            unsafe { libc::ftruncate(file.as_raw_fd(), length as libc::off_t) },
+            0
+        );
+        // SAFETY: a shared mapping of the whole memfd. It stays read-write
+        // whatever the guest protections say, since `write_exact` stores to
+        // read-only pages; guest protections live in the page table, and
+        // writable loans build their own protected alias.
+        let host = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(host, libc::MAP_FAILED);
+        Self {
+            inner: Arc::new(TestShared {
+                file,
+                host: host as usize,
+                state: Mutex::new(TestInner {
+                    pages: [None; TEST_PAGES],
+                }),
+            }),
+            base,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.base + (TEST_PAGES as u64) * PAGE_SIZE
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TestInner> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn invalid(&self, address: u64, length: usize) -> crate::Error {
+        crate::Error::InvalidGuestAddress {
+            address,
+            length,
+            guest_base: self.base,
+            guest_end: self.end(),
+        }
+    }
+
+    fn denied(address: u64, length: usize) -> crate::Error {
+        crate::Error::GuestMemoryAccessDenied { address, length }
+    }
+
+    /// The offset of `address`, when `[address, address + length)` lies in
+    /// this space. An empty range at the end counts, as it does on KVM.
+    fn offset(&self, address: u64, length: usize) -> Result<usize, crate::Error> {
+        let end = address
+            .checked_add(length as u64)
+            .filter(|end| address >= self.base && *end <= self.end())
+            .filter(|_| length != 0 || address <= self.end())
+            .ok_or_else(|| self.invalid(address, length))?;
+        let _ = end;
+        Ok((address - self.base) as usize)
+    }
+
+    fn page(&self, address: u64) -> Option<usize> {
+        let offset = address.checked_sub(self.base)?;
+        let page = (offset / PAGE_SIZE) as usize;
+        (page < TEST_PAGES).then_some(page)
+    }
+
+    /// Map pages directly, as a loader would. Tests set their layout up
+    /// through this rather than through a syscall.
+    fn map(&self, address: u64, length: u64, protection: libc::c_int) {
+        let mut state = self.lock();
+        for page in self.pages_in(address, length) {
+            state.pages[page] = Some(TestPage {
+                protection,
+                guard: false,
+            });
+        }
+    }
+
+    fn pages_in(&self, address: u64, length: u64) -> Vec<usize> {
+        if length == 0 {
+            return Vec::new();
+        }
+        // Clip to the space first: the guest chooses the length, and a walk
+        // over pages that can't exist would hold the lock for as long as it
+        // asked. `touched` keeps the arithmetic that decides the holes.
+        let first = (address & !(PAGE_SIZE - 1)).max(self.base);
+        let end = address.saturating_add(length).min(self.end());
+        let mut pages = Vec::new();
+        let mut cursor = first;
+        while cursor < end {
+            if let Some(page) = self.page(cursor) {
+                pages.push(page);
+            }
+            let Some(next) = cursor.checked_add(PAGE_SIZE) else {
+                break;
+            };
+            cursor = next;
+        }
+        pages
+    }
+
+    /// Pages a range touches, counting those outside the space. A discard
+    /// reports the outside ones as holes rather than refusing, as Linux's
+    /// madvise does and KVM's does.
+    fn touched(&self, address: u64, length: u64) -> u64 {
+        if length == 0 {
+            return 0;
+        }
+        let first = address & !(PAGE_SIZE - 1);
+        let end = address.saturating_add(length);
+        end.saturating_sub(first).div_ceil(PAGE_SIZE)
+    }
+
+    /// Raw bytes, bypassing protections, so a test can see what a faulting
+    /// copy left behind.
+    fn bytes(&self, address: u64, length: usize) -> Vec<u8> {
+        let _state = self.lock();
+        let offset = self.offset(address, length).unwrap();
+        // SAFETY: the range lies in the owned mapping and the lock is held.
+        unsafe { std::slice::from_raw_parts((self.inner.host + offset) as *const u8, length) }
+            .to_vec()
+    }
+
+    fn fill(&self, address: u64, byte: u8, length: usize) {
+        let _state = self.lock();
+        let offset = self.offset(address, length).unwrap();
+        // SAFETY: as above, and the mapping stays writable here.
+        unsafe { std::ptr::write_bytes((self.inner.host + offset) as *mut u8, byte, length) };
+    }
+
+    /// Longest prefix whose pages all allow `access`. A guard page allows
+    /// nothing through a copy, whatever its protection says.
+    fn prefix(&self, state: &TestInner, address: u64, length: usize, write: bool) -> usize {
+        let mut done = 0;
+        while done < length {
+            let cursor = address + done as u64;
+            let Some(page) = self.page(cursor).and_then(|page| state.pages[page]) else {
+                break;
+            };
+            let allowed = !page.guard
+                && page.protection != libc::PROT_NONE
+                && (!write || page.protection & libc::PROT_WRITE != 0);
+            if !allowed {
+                break;
+            }
+            done = (done + (PAGE_SIZE - cursor % PAGE_SIZE) as usize).min(length);
+        }
+        done
+    }
+
+    fn copy_in(&self, address: u64, destination: &mut [u8]) {
+        let offset = (address - self.base) as usize;
+        // SAFETY: the caller checked the range and holds the lock.
+        destination.copy_from_slice(unsafe {
+            std::slice::from_raw_parts((self.inner.host + offset) as *const u8, destination.len())
+        });
+    }
+
+    fn copy_out(&self, address: u64, source: &[u8]) {
+        let offset = (address - self.base) as usize;
+        // SAFETY: as above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                source.as_ptr(),
+                (self.inner.host + offset) as *mut u8,
+                source.len(),
+            )
+        };
+    }
+
+    fn store_whole(&self, address: u64, source: &[u8]) -> Result<(), crate::Error> {
+        let state = self.lock();
+        self.offset(address, 1)?;
+        if self.prefix(&state, address, source.len(), true) != source.len() {
+            return Err(Self::denied(address, source.len()));
+        }
+        self.copy_out(address, source);
+        Ok(())
+    }
+}
+
+struct TestLent {
+    address: usize,
+    _memory: TestMemory,
+}
+
+impl LentOperand for TestLent {
+    fn host_address(&self) -> usize {
+        self.address
+    }
+}
+
+struct TestLentMut<'a> {
+    mapping: usize,
+    mapping_length: usize,
+    offset: usize,
+    _guard: MutexGuard<'a, TestInner>,
+}
+
+impl LentOperandMut for TestLentMut<'_> {
+    type Error = crate::Error;
+
+    fn host_pointer(&self) -> *mut libc::c_void {
+        if self.mapping_length == 0 {
+            // A sentinel nobody may access, as the trait allows.
+            return (PAGE_SIZE as usize + self.offset) as *mut libc::c_void;
+        }
+        (self.mapping + self.offset) as *mut libc::c_void
+    }
+
+    fn finish(self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+}
+
+impl Drop for TestLentMut<'_> {
+    fn drop(&mut self) {
+        if self.mapping_length != 0 {
+            // SAFETY: this alias is solely owned here.
+            unsafe { libc::munmap(self.mapping as *mut libc::c_void, self.mapping_length) };
+        }
+    }
+}
+
+impl GuestMemoryAccess for TestMemory {
+    type Error = crate::Error;
+    type Lent = TestLent;
+    type LentMut<'a>
+        = TestLentMut<'a>
+    where
+        Self: 'a;
+
+    fn read_exact(&self, address: u64, destination: &mut [u8]) -> Result<(), crate::Error> {
+        let state = self.lock();
+        self.offset(address, destination.len())?;
+        if self.prefix(&state, address, destination.len(), false) != destination.len() {
+            return Err(Self::denied(address, destination.len()));
+        }
+        self.copy_in(address, destination);
+        Ok(())
+    }
+
+    fn copy_from_user_prefix(
+        &self,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<usize, crate::Error> {
+        if destination.is_empty() {
+            return Ok(0);
+        }
+        let state = self.lock();
+        self.offset(address, 1)?;
+        if address.checked_add(destination.len() as u64).is_none() {
+            return Err(Self::denied(address, destination.len()));
+        }
+        let length = self.prefix(&state, address, destination.len(), false);
+        self.copy_in(address, &mut destination[..length]);
+        Ok(length)
+    }
+
+    /// KVM's documented deviation, kept here on purpose: a mapped, accessible
+    /// page accepts the store even when it isn't writable.
+    fn write_exact(&self, address: u64, source: &[u8]) -> Result<(), crate::Error> {
+        let state = self.lock();
+        self.offset(address, source.len())?;
+        if self.prefix(&state, address, source.len(), false) != source.len() {
+            return Err(Self::denied(address, source.len()));
+        }
+        self.copy_out(address, source);
+        Ok(())
+    }
+
+    fn copy_to_user(&self, address: u64, source: &[u8]) -> Result<(), crate::Error> {
+        if self.copy_to_user_prefix(address, source)? != source.len() {
+            return Err(Self::denied(address, source.len()));
+        }
+        Ok(())
+    }
+
+    fn copy_to_user_prefix(&self, address: u64, source: &[u8]) -> Result<usize, crate::Error> {
+        if source.is_empty() {
+            return Ok(0);
+        }
+        let state = self.lock();
+        self.offset(address, 1)?;
+        if address.checked_add(source.len() as u64).is_none() {
+            return Err(Self::denied(address, source.len()));
+        }
+        let length = self.prefix(&state, address, source.len(), true);
+        self.copy_out(address, &source[..length]);
+        Ok(length)
+    }
+
+    fn put_user_i16(&self, address: u64, value: i16) -> Result<(), crate::Error> {
+        self.store_whole(address, &value.to_ne_bytes())
+    }
+
+    fn put_user_i32(&self, address: u64, value: i32) -> Result<(), crate::Error> {
+        self.store_whole(address, &value.to_ne_bytes())
+    }
+
+    fn put_user_u64(&self, address: u64, value: u64) -> Result<(), crate::Error> {
+        self.store_whole(address, &value.to_ne_bytes())
+    }
+
+    /// Nothing here refuses a scalar store for a non-fault reason, so a wait
+    /// never preflights.
+    fn atomic_store_may_refuse(&self, _address: u64, _length: usize) -> bool {
+        false
+    }
+
+    fn preflight_atomic_store(&self, address: u64, length: usize) -> Result<(), crate::Error> {
+        let state = self.lock();
+        self.offset(address, length)?;
+        if self.prefix(&state, address, length, true) != length {
+            return Err(Self::denied(address, length));
+        }
+        Ok(())
+    }
+
+    fn accessible_prefix(
+        &self,
+        address: u64,
+        length: usize,
+        access: Access,
+    ) -> Result<usize, crate::Error> {
+        if length == 0 {
+            return Ok(0);
+        }
+        let state = self.lock();
+        self.offset(address, 1)?;
+        Ok(self.prefix(&state, address, length, access == Access::Write))
+    }
+
+    fn compare_exchange_u32(
+        &self,
+        address: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<u32, crate::Error> {
+        if !address.is_multiple_of(4) {
+            return Err(Self::denied(address, 4));
+        }
+        let state = self.lock();
+        self.offset(address, 4)?;
+        if self.prefix(&state, address, 4, true) != 4 {
+            return Err(Self::denied(address, 4));
+        }
+        let offset = (address - self.base) as usize;
+        // SAFETY: an aligned word in the owned mapping, under the lock. The
+        // guest's other threads don't exist here, so the lock is the whole
+        // atomicity story; the atomic form keeps that true if they arrive.
+        let word = unsafe { &*((self.inner.host + offset) as *const std::sync::atomic::AtomicU32) };
+        Ok(word
+            .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
+            .unwrap_or_else(|held| held))
+    }
+
+    fn lend(&self, address: u64, length: usize) -> Result<TestLent, crate::Error> {
+        let mut probe = vec![0; length];
+        self.read_exact(address, &mut probe)?;
+        Ok(TestLent {
+            address: self.inner.host + (address - self.base) as usize,
+            _memory: self.clone(),
+        })
+    }
+
+    /// A protected alias of the memfd: only writable pages are mapped, so a
+    /// host syscall faults where Linux's copy would. The state lock stays
+    /// held, which keeps mappings still for the loan's life.
+    fn lend_mut(&self, address: u64, length: usize) -> Result<TestLentMut<'_>, crate::Error> {
+        let guard = self.lock();
+        let offset = (address % PAGE_SIZE) as usize;
+        if length == 0 {
+            return Ok(TestLentMut {
+                mapping: 0,
+                mapping_length: 0,
+                offset,
+                _guard: guard,
+            });
+        }
+        let mapping_length = offset
+            .checked_add(length)
+            .and_then(|size| size.checked_add(PAGE_SIZE as usize - 1))
+            .map(|size| size & !(PAGE_SIZE as usize - 1))
+            .ok_or_else(|| Self::denied(address, length))?;
+        // SAFETY: a fresh inaccessible reservation owned by the loan.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mapping_length,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        let loan = TestLentMut {
+            mapping: mapping as usize,
+            mapping_length,
+            offset,
+            _guard: guard,
+        };
+        let first = address - offset as u64;
+        for alias_offset in (0..mapping_length).step_by(PAGE_SIZE as usize) {
+            let Some(page_address) = first.checked_add(alias_offset as u64) else {
+                break;
+            };
+            let Some(page) = self.page(page_address).filter(|page| {
+                loan._guard.pages[*page]
+                    .is_some_and(|state| !state.guard && state.protection & libc::PROT_WRITE != 0)
+            }) else {
+                continue;
+            };
+            // SAFETY: replacing one page of the loan's own reservation with
+            // the matching memfd page, shared so the kernel's bytes land in
+            // guest memory.
+            let mapped = unsafe {
+                libc::mmap(
+                    (loan.mapping + alias_offset) as *mut libc::c_void,
+                    PAGE_SIZE as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    self.inner.file.as_raw_fd(),
+                    (page * PAGE_SIZE as usize) as libc::off_t,
+                )
+            };
+            assert_ne!(mapped, libc::MAP_FAILED);
+        }
+        Ok(loan)
+    }
+
+    fn user_address_limit(&self) -> reverie::UserAddressLimit {
+        reverie::UserAddressLimit {
+            max_end: X86_64_GUEST_USER_LIMIT,
+            caps_single_vector: true,
+        }
+    }
+}
+
+impl TestMemory {
+    fn zero_pages(&self, pages: &[usize]) {
+        for page in pages {
+            // SAFETY: an owned page, under the caller's lock.
+            unsafe {
+                std::ptr::write_bytes(
+                    (self.inner.host + page * PAGE_SIZE as usize) as *mut u8,
+                    0,
+                    PAGE_SIZE as usize,
+                )
+            };
+        }
+    }
+
+    fn change_guards(
+        &self,
+        address: u64,
+        length: u64,
+        install: bool,
+    ) -> std::result::Result<Discarded, MapError> {
+        let mut state = self.lock();
+        let pages = self.pages_in(address, length);
+        let had_holes = (pages.len() as u64) < self.touched(address, length)
+            || pages.iter().any(|page| state.pages[*page].is_none());
+        let mapped: Vec<usize> = pages
+            .into_iter()
+            .filter(|page| state.pages[*page].is_some())
+            .collect();
+        if install {
+            // A guard discards contents, as Linux's does.
+            self.zero_pages(&mapped);
+        }
+        for page in mapped {
+            if let Some(page) = &mut state.pages[page] {
+                page.guard = install;
+            }
+        }
+        Ok(Discarded { had_holes })
+    }
+}
+
+impl AddressSpace for TestMemory {
+    fn layout(&self) -> UserLayout {
+        UserLayout {
+            reserved_end: self.base,
+        }
+    }
+
+    fn is_addressable(&self, address: u64, length: u64) -> bool {
+        address >= self.base
+            && address
+                .checked_add(length)
+                .is_some_and(|end| end <= self.end())
+    }
+
+    fn query(&self, address: u64, length: u64) -> RangeState {
+        if !self.is_addressable(address, length) {
+            return RangeState::Unaddressable;
+        }
+        let state = self.lock();
+        let pages = self.pages_in(address, length);
+        if !pages.is_empty() && pages.iter().all(|page| state.pages[*page].is_some()) {
+            RangeState::Mapped
+        } else if pages.iter().any(|page| state.pages[*page].is_some()) {
+            RangeState::Mixed
+        } else {
+            RangeState::Unmapped
+        }
+    }
+
+    /// One page at a time in address order, keeping what was applied where
+    /// a hole stops the call, as Linux's `mprotect` does.
+    fn protect(
+        &self,
+        address: u64,
+        length: u64,
+        protection: libc::c_int,
+    ) -> std::result::Result<(), ProtectError> {
+        if length == 0 {
+            return Ok(());
+        }
+        let mut state = self.lock();
+        let end = address.saturating_add(length);
+        let mut cursor = address & !(PAGE_SIZE - 1);
+        while cursor < end {
+            let Some(page) = self.page(cursor) else {
+                return Err(ProtectError {
+                    applied: cursor.saturating_sub(address).min(length),
+                    error: MapError::Unaddressable,
+                });
+            };
+            let Some(mapped) = &mut state.pages[page] else {
+                return Err(ProtectError {
+                    applied: cursor.saturating_sub(address).min(length),
+                    error: MapError::NotMapped,
+                });
+            };
+            mapped.protection = protection;
+            cursor += PAGE_SIZE;
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, address: u64, length: u64) -> std::result::Result<(), MapError> {
+        if !self.is_addressable(address, length) {
+            return Err(MapError::Unaddressable);
+        }
+        let mut state = self.lock();
+        let pages = self.pages_in(address, length);
+        self.zero_pages(&pages);
+        for page in pages {
+            state.pages[page] = None;
+        }
+        Ok(())
+    }
+
+    fn discard(&self, address: u64, length: u64) -> std::result::Result<Discarded, MapError> {
+        let state = self.lock();
+        let pages = self.pages_in(address, length);
+        let had_holes = (pages.len() as u64) < self.touched(address, length)
+            || pages.iter().any(|page| state.pages[*page].is_none());
+        let mapped: Vec<usize> = pages
+            .into_iter()
+            .filter(|page| state.pages[*page].is_some())
+            .collect();
+        self.zero_pages(&mapped);
+        Ok(Discarded { had_holes })
+    }
+
+    fn guard_install(&self, address: u64, length: u64) -> std::result::Result<Discarded, MapError> {
+        self.change_guards(address, length, true)
+    }
+
+    fn guard_remove(&self, address: u64, length: u64) -> std::result::Result<Discarded, MapError> {
+        self.change_guards(address, length, false)
+    }
+}
+
+/// Three pages at `TEST_BASE`: read-write, read-only, then unmapped, every
+/// byte `0xa5`. Both memories get exactly this layout.
+fn kvm_fixture() -> GuestMemory {
+    let memory = GuestMemory::new(TEST_BASE, TEST_PAGES * PAGE_SIZE as usize).unwrap();
+    memory
+        .write_raw(TEST_BASE, &vec![0xa5; TEST_PAGES * PAGE_SIZE as usize])
+        .unwrap();
+    memory
+        .map_user_permissions(TEST_BASE, PAGE_SIZE, true, true)
+        .unwrap();
+    memory
+        .map_user_permissions(TEST_BASE + PAGE_SIZE, PAGE_SIZE, true, false)
+        .unwrap();
+    memory.enable_user_access();
+    memory
+}
+
+fn test_fixture() -> TestMemory {
+    let memory = TestMemory::new();
+    memory.fill(TEST_BASE, 0xa5, TEST_PAGES * PAGE_SIZE as usize);
+    memory.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    memory.map(TEST_BASE + PAGE_SIZE, PAGE_SIZE, libc::PROT_READ);
+    memory
+}
+
+/// The copy contract, stated once. `raw` reads backing bytes without
+/// granting access, so a faulting copy's leavings stay visible.
+fn copy_cases<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &M,
+    raw: impl Fn(u64, usize) -> Vec<u8>,
+    who: &str,
+) {
+    let (rw, ro, hole) = (TEST_BASE, TEST_BASE + PAGE_SIZE, TEST_BASE + 2 * PAGE_SIZE);
+    // A copy that faults partway keeps its prefix and nothing more.
+    assert!(memory.copy_to_user(ro - 4, b"12345678").is_err(), "{who}");
+    assert_eq!(
+        raw(ro - 4, 8),
+        [b'1', b'2', b'3', b'4', 0xa5, 0xa5, 0xa5, 0xa5],
+        "{who}"
+    );
+    assert_eq!(
+        memory.copy_to_user_prefix(ro - 2, b"abcd").unwrap(),
+        2,
+        "{who}"
+    );
+    let mut buffer = [0; 8];
+    assert_eq!(
+        memory.copy_from_user_prefix(hole - 3, &mut buffer).unwrap(),
+        3,
+        "{who}"
+    );
+    assert_eq!(buffer, [0xa5, 0xa5, 0xa5, 0, 0, 0, 0, 0], "{who}");
+    memory.read_exact(rw + 0x80, &mut buffer).unwrap();
+    assert_eq!(buffer, [0xa5; 8], "{who}");
+    // Wholesale copies are all or nothing, and write_exact keeps KVM's
+    // deviation: a read-only page accepts it.
+    assert!(memory.read_exact(hole - 2, &mut buffer).is_err(), "{who}");
+    memory.write_exact(ro, b"ro").unwrap();
+    assert_eq!(raw(ro, 2), b"ro", "{who}");
+    assert!(memory.write_exact(hole - 2, b"wxyz").is_err(), "{who}");
+    assert_eq!(raw(hole - 2, 2), [0xa5; 2], "{who}");
+    // Scalars store whole or not at all, and the preflight agrees.
+    assert!(!memory.atomic_store_may_refuse(rw, 4), "{who}");
+    memory.preflight_atomic_store(rw, 4).unwrap();
+    for address in [ro - 2, ro, hole] {
+        assert!(
+            matches!(
+                memory.preflight_atomic_store(address, 4),
+                Err(crate::Error::GuestMemoryAccessDenied { .. })
+            ),
+            "{who} {address:#x}"
+        );
+        assert!(memory.put_user_i32(address, 0).is_err(), "{who}");
+    }
+    memory.put_user_i32(rw, 0x0102_0304).unwrap();
+    assert_eq!(
+        memory.compare_exchange_u32(rw, 0x0102_0304, 7).unwrap(),
+        0x0102_0304,
+        "{who}"
+    );
+    assert_eq!(
+        memory.compare_exchange_u32(rw, 0x0102_0304, 9).unwrap(),
+        7,
+        "{who}"
+    );
+    // Past the user limit, and empty ranges at a bad address.
+    assert!(
+        matches!(
+            memory.read_exact(X86_64_GUEST_USER_LIMIT, &mut buffer[..1]),
+            Err(crate::Error::InvalidGuestAddress { .. })
+        ),
+        "{who}"
+    );
+    assert_eq!(
+        memory.copy_to_user_prefix(u64::MAX - 3, b"").unwrap(),
+        0,
+        "{who}"
+    );
+    assert_eq!(
+        memory.copy_from_user_prefix(u64::MAX - 3, &mut []).unwrap(),
+        0,
+        "{who}"
+    );
+    assert_eq!(
+        memory
+            .accessible_prefix(u64::MAX - 3, 0, Access::Write)
+            .unwrap(),
+        0,
+        "{who}"
+    );
+    assert_eq!(
+        memory.accessible_prefix(ro - 4, 16, Access::Write).unwrap(),
+        4,
+        "{who}"
+    );
+    assert_eq!(
+        memory.accessible_prefix(ro - 4, 16, Access::Read).unwrap(),
+        16,
+        "{who}"
+    );
+    // Guards fault copies whatever the protection says, then give it back.
+    assert_eq!(memory.query(rw, 3 * PAGE_SIZE), RangeState::Mixed, "{who}");
+    assert!(
+        !memory.guard_install(rw, PAGE_SIZE).unwrap().had_holes,
+        "{who}"
+    );
+    assert!(memory.read_exact(rw, &mut buffer).is_err(), "{who}");
+    assert!(
+        !memory.guard_remove(rw, PAGE_SIZE).unwrap().had_holes,
+        "{who}"
+    );
+    memory.read_exact(rw, &mut buffer).unwrap();
+    assert_eq!(
+        buffer, [0; 8],
+        "{who}: the guard discarded, removal gave it back"
+    );
+    memory.write_exact(rw + 0x20, b"discard!").unwrap();
+    memory.write_exact(ro + 0x20, b"discard!").unwrap();
+    assert!(
+        memory.discard(rw, 3 * PAGE_SIZE).unwrap().had_holes,
+        "{who}"
+    );
+    assert_eq!(raw(rw + 0x20, 8), [0; 8], "{who}: discard zeroed it");
+    assert_eq!(raw(ro + 0x20, 8), [0; 8], "{who}");
+    // A mapped PROT_NONE page is inaccessible, which isn't the same as a hole.
+    memory.protect(rw, PAGE_SIZE, libc::PROT_NONE).unwrap();
+    assert_eq!(memory.query(rw, PAGE_SIZE), RangeState::Mapped, "{who}");
+    assert!(memory.read_exact(rw, &mut buffer).is_err(), "{who}");
+    memory
+        .protect(rw, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE)
+        .unwrap();
+    // Protect keeps its applied prefix where a hole stops it.
+    let error = memory
+        .protect(rw, 3 * PAGE_SIZE, libc::PROT_READ)
+        .unwrap_err();
+    assert_eq!(error.applied, 2 * PAGE_SIZE, "{who}");
+    assert!(matches!(error.error, MapError::NotMapped), "{who}");
+    assert_eq!(
+        memory.accessible_prefix(rw, 16, Access::Write).unwrap(),
+        0,
+        "{who}: the applied prefix really lost writability"
+    );
+    assert!(memory.copy_to_user(rw, b"x").is_err(), "{who}");
+    memory.unmap(rw, PAGE_SIZE).unwrap();
+    assert_eq!(
+        memory.query(rw, 0),
+        RangeState::Unmapped,
+        "{who}: empty query"
+    );
+    assert_eq!(memory.query(rw, PAGE_SIZE), RangeState::Unmapped, "{who}");
+}
+
+#[test]
+fn both_memories_keep_the_copy_contract() {
+    let kvm = kvm_fixture();
+    copy_cases(
+        &ProviderMemory(&kvm),
+        |address, length| {
+            let mut bytes = vec![0; length];
+            kvm.read_raw(address, &mut bytes).unwrap();
+            bytes
+        },
+        "kvm",
+    );
+    let test = test_fixture();
+    copy_cases(&test, |address, length| test.bytes(address, length), "test");
+}
+
+/// A real handler over both memories: getcwd faulting on a read-only page
+/// leaves exactly the writable prefix, whichever memory serves it.
+#[test]
+fn getcwd_keeps_its_prefix_on_both_memories() {
+    fn case<M: GuestMemoryAccess<Error = crate::Error>>(
+        memory: &mut M,
+        raw: impl Fn(u64, usize) -> Vec<u8>,
+        who: &str,
+    ) {
+        let root = TestDir::new();
+        let state = test_state(&root.0);
+        let path = std::fs::canonicalize(&root.0).unwrap();
+        let path = path.as_os_str().as_bytes();
+        let ro = TEST_BASE + PAGE_SIZE;
+        assert_eq!(
+            getcwd(memory, &state, &[ro - 4, path.len() as u64 + 1, 0, 0, 0, 0]),
+            negative_errno(libc::EFAULT),
+            "{who}"
+        );
+        let mut expected = vec![0xa5; 8];
+        expected[..4].copy_from_slice(&path[..4]);
+        assert_eq!(raw(ro - 4, 8), expected, "{who}: only the writable prefix");
+        // And a buffer that fits succeeds whole.
+        assert_eq!(
+            getcwd(
+                memory,
+                &state,
+                &[TEST_BASE + 0x100, path.len() as u64 + 1, 0, 0, 0, 0]
+            ),
+            path.len() as i64 + 1,
+            "{who}"
+        );
+        assert_eq!(&raw(TEST_BASE + 0x100, path.len()), path, "{who}");
+    }
+    let kvm = kvm_fixture();
+    case(
+        &mut ProviderMemory(&kvm),
+        |address, length| {
+            let mut bytes = vec![0; length];
+            kvm.read_raw(address, &mut bytes).unwrap();
+            bytes
+        },
+        "kvm",
+    );
+    let test = test_fixture();
+    case(
+        &mut test.clone(),
+        |address, length| test.bytes(address, length),
+        "test",
+    );
+}
+
+/// The kernel writes through a writable loan, and a read-only page in the
+/// loan isn't mapped at all, so the kernel faults there instead of storing.
+#[test]
+fn a_writable_loan_aliases_only_writable_pages() {
+    let test = test_fixture();
+    let ro = TEST_BASE + PAGE_SIZE;
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(b"12345678").unwrap();
+    drop(writer);
+    let alias = test.lend_mut(ro - 4, 8).unwrap();
+    // SAFETY: a live descriptor and the loan's own buffer; the kernel checks
+    // the protected pages itself.
+    let count = unsafe { libc::read(reader.as_raw_fd(), alias.host_pointer(), 8) };
+    assert_eq!(count, -1, "the kernel faults partway");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EFAULT)
+    );
+    alias.finish().unwrap();
+    assert_eq!(
+        test.bytes(ro, 4),
+        [0xa5; 4],
+        "nothing reached the read-only page"
+    );
+    assert_eq!(
+        test.bytes(ro - 4, 4),
+        b"1234",
+        "the writable prefix landed before the fault"
+    );
+    // A wholly writable loan lands the kernel's bytes in guest memory.
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(b"hello").unwrap();
+    drop(writer);
+    let alias = test.lend_mut(TEST_BASE + 0x40, 5).unwrap();
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { libc::read(reader.as_raw_fd(), alias.host_pointer(), 5) },
+        5
+    );
+    alias.finish().unwrap();
+    assert_eq!(test.bytes(TEST_BASE + 0x40, 5), b"hello");
+    assert!(
+        test.lend_mut(u64::MAX - 3, 0).is_ok(),
+        "an empty loan is a sentinel"
+    );
+}
+
+/// A discard or guard that runs past the end of the space still applies to
+/// the mapped pages and reports a hole, which is how the madvise handler
+/// reaches `ENOMEM` rather than `EFAULT`.
+#[test]
+fn edits_past_the_end_apply_and_report_a_hole() {
+    fn case<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+        memory: &M,
+        raw: impl Fn(u64, usize) -> Vec<u8>,
+        who: &str,
+    ) {
+        let (rw, ro) = (TEST_BASE, TEST_BASE + PAGE_SIZE);
+        let past = TEST_BASE + (TEST_PAGES as u64) * PAGE_SIZE;
+        memory.write_exact(ro + 0x10, b"discard!").unwrap();
+        assert!(
+            memory
+                .discard(ro, past - ro + 2 * PAGE_SIZE)
+                .unwrap()
+                .had_holes,
+            "{who}"
+        );
+        assert_eq!(raw(ro + 0x10, 8), [0; 8], "{who}: the mapped page changed");
+        assert!(
+            memory
+                .guard_install(rw, past - rw + PAGE_SIZE)
+                .unwrap()
+                .had_holes,
+            "{who}"
+        );
+        let mut buffer = [0; 4];
+        assert!(
+            memory.read_exact(rw, &mut buffer).is_err(),
+            "{who}: guarded"
+        );
+        assert!(
+            memory.guard_remove(0, past + PAGE_SIZE).unwrap().had_holes,
+            "{who}: from zero, too"
+        );
+        memory.read_exact(rw, &mut buffer).unwrap();
+        assert!(
+            !memory.discard(u64::MAX - 3, 0).unwrap().had_holes,
+            "{who}: empty"
+        );
+        // A range the guest sizes at 2^47 bytes: the walk stays inside the
+        // space, and the mapped page still changes.
+        memory.write_exact(rw + 0x10, b"discard!").unwrap();
+        assert!(memory.discard(rw, 1 << 47).unwrap().had_holes, "{who}: huge");
+        assert_eq!(raw(rw + 0x10, 8), [0; 8], "{who}");
+    }
+    let kvm = kvm_fixture();
+    case(
+        &ProviderMemory(&kvm),
+        |address, length| {
+            let mut bytes = vec![0; length];
+            kvm.read_raw(address, &mut bytes).unwrap();
+            bytes
+        },
+        "kvm",
+    );
+    let test = test_fixture();
+    case(&test, |address, length| test.bytes(address, length), "test");
+}
+
+/// A read loan hands the kernel the guest's own bytes, and a hole has none
+/// to lend.
+#[test]
+fn a_read_loan_carries_the_guest_bytes() {
+    let test = test_fixture();
+    test.write_exact(TEST_BASE + 0x30, b"lent!").unwrap();
+    let loan = test.lend(TEST_BASE + 0x30, 5).unwrap();
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    // SAFETY: a live descriptor and the loan's own readable buffer.
+    assert_eq!(
+        unsafe {
+            libc::write(
+                writer.as_raw_fd(),
+                loan.host_address() as *const libc::c_void,
+                5,
+            )
+        },
+        5
+    );
+    drop(writer);
+    let mut bytes = [0; 5];
+    reader.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"lent!");
+    assert!(test.lend(TEST_BASE + 2 * PAGE_SIZE, 4).is_err());
+}
