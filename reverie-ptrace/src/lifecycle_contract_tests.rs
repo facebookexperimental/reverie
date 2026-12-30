@@ -45,6 +45,13 @@ use reverie::Subscription;
 use reverie::Tool;
 use reverie::syscalls::Syscall;
 
+/// Notes a lifecycle syscall by number, ignoring every other call.
+fn note_syscall(number: i64, leg: Leg, task: i32, detail: i64, initial: bool) {
+    if let Ok(kind) = Kind::try_from(number) {
+        note(kind, leg, task, 0, detail, initial);
+    }
+}
+
 /// Notes the provider being asked about a lifecycle call.
 pub(crate) fn provider_asked(number: i64, task: i32, initial: bool) {
     note_syscall(number, Leg::Asked, task, 0, initial);

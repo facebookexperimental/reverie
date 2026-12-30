@@ -155,7 +155,9 @@ pub enum Kind {
     Exit,
 }
 
-impl Kind {
+impl TryFrom<i64> for Kind {
+    type Error = i64;
+
     /// The kind a raw x86-64 syscall number names, or `None` for a call
     /// this test doesn't observe. The guest issues lifecycle calls by
     /// number and nothing else in a scenario makes these calls, so a
@@ -165,13 +167,13 @@ impl Kind {
     /// all. `clone` is deliberately absent, since no scenario makes one
     /// and a backend that turns a fork into one internally still has to
     /// answer for the fork it was asked about.
-    pub fn from_syscall(number: i64) -> Option<Kind> {
+    fn try_from(number: i64) -> Result<Kind, i64> {
         match number {
-            57 => Some(Kind::Fork),
-            58 => Some(Kind::Vfork),
-            59 => Some(Kind::Exec),
-            60 | 231 => Some(Kind::Exit),
-            _ => None,
+            57 => Ok(Kind::Fork),
+            58 => Ok(Kind::Vfork),
+            59 => Ok(Kind::Exec),
+            60 | 231 => Ok(Kind::Exit),
+            _ => Err(number),
         }
     }
 }

@@ -1430,16 +1430,6 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         request: &ProviderRequest,
         memory: &mut GuestMemory,
     ) -> Result<ProviderOutcome> {
-        #[cfg(test)]
-        crate::lifecycle_contract_tests::provider_asked(
-            request.number() as i64,
-            task.as_raw(),
-            matches!(
-                self.process_context,
-                ProcessExecutionContext::InitialExec(_)
-                    | ProcessExecutionContext::InitialExecCompleted
-            ),
-        );
         // This adapter is bound to one task's executor, so a call for any
         // other task is a broken backend invariant, never a syscall result.
         // Every KvmGuest is built with the tid its executor was created with
@@ -1596,17 +1586,6 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
                 plan: StagedProcessAction::staged(self.executor.staged_call_key()),
             });
         }
-        #[cfg(test)]
-        crate::lifecycle_contract_tests::provider_closed(
-            request.number() as i64,
-            task.as_raw(),
-            result,
-            matches!(
-                self.process_context,
-                ProcessExecutionContext::InitialExec(_)
-                    | ProcessExecutionContext::InitialExecCompleted
-            ),
-        );
         Ok(ProviderOutcome::Return(result))
     }
 
@@ -6902,11 +6881,15 @@ impl KvmBackend {
         let failure = RunFailure::new(&global_state);
         self.set_tool_failure(Some(FailureContext::new(failure.clone(), pid, pid)));
         let entry_scope = self.start_entry_driver();
-        let executor = ElfExecutor::with_output_and_system_identity(
+        let mut executor = ElfExecutor::with_output_and_system_identity(
             loaded,
             capture_owner.clone(),
             self.system_identity.clone(),
         );
+        if let Some(observer) = &self.lifecycle_observer {
+            executor.set_lifecycle_observer(observer.clone());
+        }
+        let executor = executor;
         // Atomic run-level installation precedes Tool/thread construction and
         // the first handle_thread_start. No capability is inferred from a PID.
         // A Tool that requires the control and declines it is refused here,

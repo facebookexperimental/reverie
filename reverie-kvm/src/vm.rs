@@ -2178,6 +2178,9 @@ pub struct KvmBackend {
     // One optional collector is shared by every fork and thread backend in the
     // guest tree. `None` is the allocation-free, update-free default.
     pub(crate) exit_collector: Option<Arc<KvmExitCollector>>,
+    // Installed on each run's root executor; children inherit it there,
+    // so child backends need nothing of their own.
+    pub(crate) lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
     // Public runs that never returned, with every child host thread their
     // roots still own. Once one exists, no run or image is admitted.
     pub(crate) abandoned_runs: Arc<Mutex<AbandonedRuns>>,
@@ -2617,6 +2620,7 @@ impl KvmBackend {
             system_identity: SystemIdentity::default(),
             signal_xsave_reservation: XSAVE_SIGNAL_SIZE,
             exit_collector: None,
+            lifecycle_observer: None,
             abandoned_runs: Arc::default(),
             pending_segment: None,
             trampoline_return: None,
@@ -2660,6 +2664,21 @@ impl KvmBackend {
         let ended = self.release_vfork_mm(executor)?;
         self.release_vfork_parent();
         Ok(ended)
+    }
+
+    /// Installs the lifecycle observer each run's root executor records
+    /// through. Children inherit it from the executor.
+    ///
+    /// Crate-private on purpose: `take_exit` closes records under the
+    /// process signal transaction, so an observer runs under that lock.
+    /// Only tests install one, and a production observer needs those
+    /// closes deferred first.
+    #[cfg(test)]
+    pub(crate) fn set_lifecycle_observer(
+        &mut self,
+        observer: reverie::provider::lifecycle::LifecycleObserver,
+    ) {
+        self.lifecycle_observer = Some(observer);
     }
 
     /// Enables or disables completed-process-tree KVM exit statistics.
@@ -5489,15 +5508,9 @@ impl KvmBackend {
         T::GlobalState: 'static,
         <T::GlobalState as GlobalTool>::Config: 'static,
     {
-        #[cfg(test)]
-        let lifecycle_kind = crate::lifecycle_contract_tests::action_kind(&action);
         let action_result = self
             .run_process_action_with_tool_inner(executor, action, true, context, None)
             .await;
-        #[cfg(test)]
-        if action_result.is_ok() {
-            crate::lifecycle_contract_tests::action_closed(lifecycle_kind, executor.task_tid());
-        }
         self.finish_injected_tool_process_action_at_boundary(continuation, action_result)
     }
 
@@ -5517,15 +5530,9 @@ impl KvmBackend {
         <T::GlobalState as GlobalTool>::Config: 'static,
     {
         let pending_child_starts = context.pending_child_starts.clone();
-        #[cfg(test)]
-        let lifecycle_kind = crate::lifecycle_contract_tests::action_kind(&action);
         let action_result = self
             .run_process_action_with_tool_inner(executor, action, true, context, None)
             .await;
-        #[cfg(test)]
-        if action_result.is_ok() {
-            crate::lifecycle_contract_tests::action_closed(lifecycle_kind, executor.task_tid());
-        }
         self.finish_tool_process_action_at_boundary(
             executor,
             &pending_child_starts,
@@ -6814,6 +6821,9 @@ impl KvmBackend {
             None,
             self.system_identity.clone(),
         );
+        if let Some(observer) = &self.lifecycle_observer {
+            executor.set_lifecycle_observer(observer.clone());
+        }
         let result = self.run_static_elf_process(&mut executor);
         let (status, _, _) = result.map_err(|error| self.finish_direct_process_error(error))?;
         Ok(conventional_exit_code(status))
@@ -6840,6 +6850,9 @@ impl KvmBackend {
             capture_owner.clone(),
             self.system_identity.clone(),
         );
+        if let Some(observer) = &self.lifecycle_observer {
+            executor.set_lifecycle_observer(observer.clone());
+        }
         let result = self.run_static_elf_process(&mut executor);
         let (status, stdout, stderr) =
             result.map_err(|error| self.finish_direct_process_error(error))?;

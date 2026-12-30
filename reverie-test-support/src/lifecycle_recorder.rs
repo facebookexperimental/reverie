@@ -55,13 +55,6 @@ pub fn note(kind: Kind, leg: Leg, task: i32, other: i32, detail: i64, initial: b
     }
 }
 
-/// Notes a lifecycle syscall by number, ignoring every other call.
-pub fn note_syscall(number: i64, leg: Leg, task: i32, detail: i64, initial: bool) {
-    if let Some(kind) = Kind::from_syscall(number) {
-        note(kind, leg, task, 0, detail, initial);
-    }
-}
-
 /// Ends the armed run and returns its notes in sequence order.
 pub fn take() -> Vec<Observation> {
     RECORDER

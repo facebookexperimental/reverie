@@ -6,28 +6,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The lifecycle contract on KVM: which forks, vforks, execs and exits
-//! happen without the provider being asked first.
+//! The lifecycle contract on KVM, read from the records themselves.
 //!
-//! A test-only note at the start of the provider's `execute` says whether
-//! the provider was asked. Notes where the backend prepares a forked
-//! process and where it replaces an image say when the event really
-//! happened, reusing the sites `entry_action_tests` already marks but not
-//! its storage: that recorder keeps thread-local counts, and a forked
-//! child's events run on spawned host threads, so they'd vanish and read
-//! as gaps that aren't real. The action wrappers note the close, and the
-//! tool's exit hook reports a death, which is the one completion report an
-//! exit gets today. The guest's own lines adjudicate all of it.
+//! Asked and closed come from a record opening and closing. Effect notes
+//! stay where the backend prepares a forked process and where it replaces
+//! an image, and they never read a record, because that's what keeps the
+//! witness independent. The guest's own lines adjudicate both, and each
+//! row asserts every closed record in the run by kind, ending and linkage.
 //!
-//! What the runs show: an unsubscribed call runs
-//! on the executor directly and never crosses the provider trait, while
-//! both subscribed modes cross it, because tail injection goes through
-//! injection here. Counts alone can't show the central KVM gap, though. A
-//! staged action has no key, so a later call can take an earlier call's
-//! action, and a well-behaved guest never leaves one staged. The
-//! dropped-callback probe in `runtime/process_plan_tests.rs` records that
-//! by name; these rows carry it as their gap until the backend binds actions to the
-//! call that staged them.
+//! Two limits stay named in the table rather than in this comment alone.
+//! An unsubscribed call runs on the executor and never crosses
+//! `LinuxProvider`, so nothing here witnesses that boundary. An exit's
+//! effect is noted at the reporting hook, after `take_exit` has closed
+//! the record, which is why that row isn't ordered. A real dequeue or
+//! exec-commit hook injecting during leftover finishing isn't driven
+//! either; these scenarios are well-behaved guests.
 //!
 //! The test reruns itself in a subprocess that runs nothing else, because
 //! synthetic task numbers repeat across parallel KVM runs and process
@@ -50,22 +43,6 @@ use reverie::Tool;
 use reverie::syscalls::Syscall;
 
 use crate::KvmBackend;
-use crate::executor::ProcessAction;
-
-/// Notes the provider being asked about a lifecycle call.
-pub(crate) fn provider_asked(number: i64, task: i32, initial: bool) {
-    note_syscall(number, Leg::Asked, task, 0, initial);
-}
-
-/// Notes the provider returning an outcome directly, as a failed exec
-/// does. A staged process action still closes in its wrapper.
-pub(crate) fn provider_closed(number: i64, task: i32, detail: i64, initial: bool) {
-    // An exit also returns here, but its completion report is the exit
-    // hook; counting both would invent a double close.
-    if Kind::from_syscall(number) != Some(Kind::Exit) {
-        note_syscall(number, Leg::Closed, task, detail, initial);
-    }
-}
 
 /// Notes the backend preparing a forked or vforked process.
 pub(crate) fn effect_fork(share_address_space: bool, task: i32, child: i32) {
@@ -83,27 +60,96 @@ pub(crate) fn effect_exec(task: i32) {
     note(Kind::Exec, Leg::Effect, task, 0, 0, false);
 }
 
-/// The lifecycle kind a staged action carries, or `None` for a thread,
-/// which this test doesn't observe.
-pub(crate) fn action_kind(action: &ProcessAction) -> Option<Kind> {
-    match action {
-        ProcessAction::Fork {
-            share_address_space,
-            ..
-        } => Some(if *share_address_space {
-            Kind::Vfork
-        } else {
-            Kind::Fork
-        }),
-        ProcessAction::Exec { .. } => Some(Kind::Exec),
-        ProcessAction::Thread { .. } => None,
-    }
+/// The records supply asked and closed. Effect notes stay where the
+/// backend acts and never read a record.
+fn record_observer(
+    closed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> reverie::provider::lifecycle::LifecycleObserver {
+    use reverie::provider::lifecycle::*;
+    let kind = |kind: CallKind| match kind {
+        CallKind::Fork => Some(Kind::Fork),
+        CallKind::Vfork => Some(Kind::Vfork),
+        CallKind::Exec => Some(Kind::Exec),
+        CallKind::Exit => Some(Kind::Exit),
+        CallKind::Thread => None,
+    };
+    let task = |key: TaskKey| match key {
+        TaskKey::Minted { tid, .. } => tid.as_raw(),
+        TaskKey::Slot(slot) => slot as i32,
+    };
+    // Synthetic task numbers repeat, so tasks keep the order this run
+    // first saw them in. That keeps linkage without flaky numbers.
+    let seen = std::sync::Mutex::new(Vec::<i32>::new());
+    let name = move |key: TaskKey, seen: &std::sync::Mutex<Vec<i32>>| {
+        let tid = task(key);
+        let mut seen = seen.lock().unwrap();
+        match seen.iter().position(|t| *t == tid) {
+            Some(index) => index,
+            None => {
+                seen.push(tid);
+                seen.len() - 1
+            }
+        }
+    };
+    std::sync::Arc::new(move |event| match event {
+        LifecycleEvent::CallOpened { key, kind: k } => {
+            if let Some(k) = kind(k) {
+                note(k, Leg::Asked, task(key.task), 0, 0, false);
+            }
+        }
+        LifecycleEvent::TaskOpened { key, .. } => {
+            name(key, &seen);
+        }
+        LifecycleEvent::Closed(record) => {
+            if let ClosedRecord::Call { key, kind: k, .. } = record
+                && let Some(k) = kind(k)
+            {
+                note(k, Leg::Closed, task(key.task), 0, 0, false);
+            }
+            let rendered = render_closed(record, &|k| name(k, &seen));
+            closed.lock().unwrap().push(rendered);
+        }
+    })
 }
 
-/// Notes an action wrapper reporting the action's completion.
-pub(crate) fn action_closed(kind: Option<Kind>, task: i32) {
-    if let Some(kind) = kind {
-        note(kind, Leg::Closed, task, 0, 0, false);
+fn render_closed(
+    record: reverie::provider::lifecycle::ClosedRecord,
+    name: &dyn Fn(reverie::provider::lifecycle::TaskKey) -> usize,
+) -> String {
+    use reverie::provider::lifecycle::*;
+    match record {
+        ClosedRecord::Call {
+            key,
+            kind,
+            issued,
+            close,
+        } => {
+            let close = match close {
+                CallClose::TookEffect(ChildIdentity::Known(child)) => {
+                    format!("took effect, child task {}", name(child))
+                }
+                CallClose::TookEffect(ChildIdentity::Untracked(_)) => {
+                    "took effect, untracked".into()
+                }
+                CallClose::ImageReplaced => "image replaced".into(),
+                CallClose::Exited(status) => format!("exited {status:?}"),
+                CallClose::Failed(errno) => format!("failed {errno}"),
+                other => format!("{other:?}"),
+            };
+            format!(
+                "task {} call {} {kind:?} issued={issued}: {close}",
+                name(key.task),
+                key.call
+            )
+        }
+        ClosedRecord::Task { key, origin, close } => {
+            let origin = match origin {
+                TaskOrigin::StartOfRun => "start of run".into(),
+                TaskOrigin::Call(call) => format!("task {} call {}", name(call.task), call.call),
+                TaskOrigin::FirstSeen => "first seen".into(),
+            };
+            format!("task {} from {origin}: {close:?}", name(key))
+        }
     }
 }
 
@@ -155,8 +201,9 @@ impl Tool for LifecycleTool {
         _global_state: &G,
         _exit_status: ExitStatus,
     ) -> Result<(), Error> {
+        // The effect only. The record supplies the close, so this hook
+        // mustn't read one or the witness stops being independent.
         note(Kind::Exit, Leg::Effect, pid.as_raw(), 0, 0, false);
-        note(Kind::Exit, Leg::Closed, pid.as_raw(), 0, 0, false);
         Ok(())
     }
 }
@@ -164,27 +211,19 @@ impl Tool for LifecycleTool {
 /// Today's KVM table. The guest behaves the same in every mode; only the
 /// asked leg moves, plus the gaps counts can't show.
 fn expected(mode: Mode, scenario: Scenario) -> Expected {
-    let asked = usize::from(mode != Mode::Nothing);
-    let unasked = (
-        "an unsubscribed lifecycle call runs on the executor without crossing the provider",
-        "keyed KVM process actions",
-    );
-    let unbound = (
-        "the staged action has no key, so a later call can take it; see the dropped-callback probe",
-        "keyed KVM process actions",
-    );
-    let gap = |subscribed: (&'static str, &'static str)| {
-        Some(if mode == Mode::Nothing {
-            unasked
-        } else {
-            subscribed
-        })
-    };
+    // Every mode records the call now, because the executor is the
+    // provider here. That isn't the trait boundary, so an unsubscribed
+    // row keeps its gap: the record opening is the asked leg now, and
+    // nothing witnesses LinuxProvider being crossed.
+    let unsubscribed = (mode == Mode::Nothing).then_some((
+        "an unsubscribed call runs on the executor and never crosses LinuxProvider",
+        "L5 common provider types",
+    ));
     match scenario {
         Scenario::Fork => Expected {
-            gap: gap(unbound),
+            gap: unsubscribed,
             row: row(
-                asked,
+                1,
                 1,
                 1,
                 true,
@@ -194,9 +233,9 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::Vfork => Expected {
-            gap: gap(unbound),
+            gap: unsubscribed,
             row: row(
-                asked,
+                1,
                 1,
                 1,
                 true,
@@ -206,9 +245,9 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::ForkExec => Expected {
-            gap: gap(unbound),
+            gap: unsubscribed,
             row: row(
-                asked,
+                1,
                 1,
                 1,
                 true,
@@ -218,11 +257,11 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::ExecFailed => Expected {
-            gap: (mode == Mode::Nothing).then_some(unasked),
+            gap: unsubscribed,
             row: row(
-                asked,
+                1,
                 0,
-                asked,
+                1,
                 true,
                 &["root", "exec-failed"],
                 &[(0, 0), (-2, 0)],
@@ -230,23 +269,16 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::ExecRoot => Expected {
-            gap: gap(unbound),
-            row: row(
-                asked,
-                1,
-                1,
-                true,
-                &["root", "exec-root"],
-                &[(0, 0), (0, 0)],
-                14,
-            ),
+            gap: unsubscribed,
+            row: row(1, 1, 1, true, &["root", "exec-root"], &[(0, 0), (0, 0)], 14),
         },
         Scenario::Exit => Expected {
-            gap: gap((
-                "exit is taken separately from the provider outcome at many call sites",
-                "keyed KVM process actions",
+            gap: Some((
+                "the exit effect is noted at the reporting hook, after take_exit closes the record, and an exit is still taken separately from the provider outcome",
+                "L5 common provider types",
             )),
-            row: row(asked, 1, 1, true, &["root"], &[(0, 0)], 14),
+            // The record closes at take_exit, before the hook notes the effect.
+            row: row(1, 1, 1, false, &["root"], &[(0, 0)], 14),
         },
     }
 }
@@ -298,6 +330,8 @@ fn lifecycle_contract_kvm() {
                     &scratch.0,
                 )
                 .unwrap();
+            let closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            backend.set_lifecycle_observer(record_observer(closed.clone()));
             arm();
             let (_, code, stdout, stderr) = futures::executor::block_on(
                 backend.run_static_elf_with_tool::<LifecycleTool>(index as u8, true),
@@ -321,6 +355,15 @@ fn lifecycle_contract_kvm() {
                 code,
                 &expected(mode, scenario),
             );
+            let mut records = closed.lock().unwrap().clone();
+            records.sort();
+            assert_eq!(
+                records,
+                expected_records(scenario),
+                "KVM {} {} closed records",
+                mode.name(),
+                scenario.name()
+            );
             println!(
                 "KVM {:8} {:12} asked={} effect={} closed={} ordered={} witness={} exit={}",
                 mode.name(),
@@ -334,4 +377,54 @@ fn lifecycle_contract_kvm() {
             );
         }
     }
+}
+
+/// Every closed record in a healthy run, sorted because order across
+/// tasks isn't promised. Task numbers are the order this run first saw
+/// each task in, so a fork's child and that child's origin still have
+/// to name each other.
+fn expected_records(scenario: Scenario) -> Vec<String> {
+    let mut records: Vec<String> = match scenario {
+        Scenario::Fork => vec![
+            "task 0 call 0 Fork issued=true: took effect, child task 1",
+            "task 0 call 1 Exit issued=true: exited Exited(10)",
+            "task 0 from start of run: OwnExit(Exited(10))",
+            "task 1 call 0 Exit issued=true: exited Exited(11)",
+            "task 1 from task 0 call 0: OwnExit(Exited(11))",
+        ],
+        Scenario::Vfork => vec![
+            "task 0 call 0 Vfork issued=true: took effect, child task 1",
+            "task 0 call 1 Exit issued=true: exited Exited(10)",
+            "task 0 from start of run: OwnExit(Exited(10))",
+            "task 1 call 0 Exit issued=true: exited Exited(12)",
+            "task 1 from task 0 call 0: OwnExit(Exited(12))",
+        ],
+        Scenario::ForkExec => vec![
+            "task 0 call 0 Fork issued=true: took effect, child task 1",
+            "task 0 call 1 Exit issued=true: exited Exited(10)",
+            "task 0 from start of run: OwnExit(Exited(10))",
+            "task 1 call 0 Exec issued=true: image replaced",
+            "task 1 call 1 Exit issued=true: exited Exited(13)",
+            "task 1 from task 0 call 0: OwnExit(Exited(13))",
+        ],
+        Scenario::ExecFailed => vec![
+            "task 0 call 0 Exec issued=true: failed -2",
+            "task 0 call 1 Exit issued=true: exited Exited(10)",
+            "task 0 from start of run: OwnExit(Exited(10))",
+        ],
+        Scenario::ExecRoot => vec![
+            "task 0 call 0 Exec issued=true: image replaced",
+            "task 0 call 1 Exit issued=true: exited Exited(14)",
+            "task 0 from start of run: OwnExit(Exited(14))",
+        ],
+        Scenario::Exit => vec![
+            "task 0 call 0 Exit issued=true: exited Exited(14)",
+            "task 0 from start of run: OwnExit(Exited(14))",
+        ],
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    records.sort();
+    records
 }

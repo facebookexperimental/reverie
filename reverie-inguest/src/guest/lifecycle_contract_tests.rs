@@ -117,7 +117,7 @@ fn shared_note(
 /// itself, so the effect goes in first and `provider_closed` takes it back
 /// out when the call returns. Returns the effect slot to retract.
 pub(crate) fn provider_asked(number: i64, task: i32) -> Option<usize> {
-    let kind = Kind::from_syscall(number)?;
+    let kind = Kind::try_from(number).ok()?;
     shared_note(kind, Leg::Asked, task, 0, 0, false);
     (kind == Kind::Exec)
         .then(|| shared_note(kind, Leg::Effect, task, 0, 0, false))
@@ -130,7 +130,7 @@ pub(crate) fn provider_closed(number: i64, task: i32, detail: i64, effect: Optio
     if let Some(index) = effect {
         slot(index)[0].store(0, Ordering::SeqCst);
     }
-    if let Some(kind) = Kind::from_syscall(number) {
+    if let Ok(kind) = Kind::try_from(number) {
         shared_note(kind, Leg::Closed, task, 0, detail, false);
     }
 }
@@ -138,7 +138,7 @@ pub(crate) fn provider_closed(number: i64, task: i32, detail: i64, effect: Optio
 /// Notes an unsubscribed exec about to forward to the kernel, tentatively,
 /// as `provider_asked` does for a subscribed one.
 pub(crate) fn exec_forwarding(number: i64, task: i32) -> Option<usize> {
-    (Kind::from_syscall(number) == Some(Kind::Exec))
+    (Kind::try_from(number) == Ok(Kind::Exec))
         .then(|| shared_note(Kind::Exec, Leg::Effect, task, 0, 0, false))
         .flatten()
 }
@@ -155,7 +155,7 @@ pub(crate) fn exec_returned(effect: Option<usize>) {
 /// the only completion report the event gets.
 pub(crate) fn effect_fork(number: i64, result: i64) {
     if result > 0
-        && let Some(kind) = Kind::from_syscall(number)
+        && let Ok(kind) = Kind::try_from(number)
     {
         let task = raw_pid(libc::SYS_getpid).as_raw();
         shared_note(kind, Leg::Effect, task, result as i32, 0, false);
