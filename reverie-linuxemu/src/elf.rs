@@ -2339,6 +2339,48 @@ pub fn load_static_elf_file_with_execfn(
     Ok(loaded)
 }
 
+/// A load's resolved paths: everything the filesystem had to answer before
+/// installation could start.
+struct ResolvedLoad {
+    cwd_fd: File,
+    executable_path: PathBuf,
+    thread_name: [u8; TASK_COMM_LEN],
+}
+
+/// Resolves the working directory, the executable's path and the task's
+/// name. A task's directory is duplicated by handle, never reopened by its
+/// recorded path, and an exec names its image by the file it opened rather
+/// than by a host search for argv[0].
+fn resolve_load(
+    cwd: CwdSource<'_>,
+    executable_file: Option<&Arc<File>>,
+    argv0: &str,
+    envp: &[&str],
+    execfn: &[u8],
+) -> Result<ResolvedLoad> {
+    let cwd_fd = match cwd {
+        CwdSource::HostPath(path) => OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(path)?,
+        CwdSource::Task(fs_context) => fs_context.cwd_fd.try_clone()?,
+    };
+    let executable_path = if let Some(file) = executable_file {
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+    } else if let CwdSource::HostPath(path) = cwd {
+        resolve_executable_path(argv0, envp, path).unwrap_or_else(|_| PathBuf::from(argv0))
+    } else {
+        PathBuf::from(argv0)
+    };
+    // Named by the filename the image was exec'd by, as given: a `#!`
+    // script's, not its interpreter's, and a symlink's, not its target's.
+    Ok(ResolvedLoad {
+        cwd_fd,
+        executable_path,
+        thread_name: initial_thread_name(Path::new(std::ffi::OsStr::from_bytes(execfn))),
+    })
+}
+
 // Construction is serialized with allocation but does not promise byte
 // rollback. Initial-install errors release tentative ownership. Exec invokes
 // this only after its existing fatal point of no return.
@@ -2692,6 +2734,16 @@ fn load_executable(
         },
     )
     .map_err(image_error)?;
+    // Resolution comes after the script chain and the whole plan, so the
+    // final interpreter's file is the one named and image refusals keep
+    // their order. Its handles live in one value, which is what closes them
+    // on any later refusal.
+    let resolved = resolve_load(cwd, executable_file.as_ref(), argv0, envp, execfn)?;
+    let (cwd_fd, executable_path, thread_name) = (
+        resolved.cwd_fd,
+        resolved.executable_path,
+        resolved.thread_name,
+    );
 
     // Installation doesn't choose anything. The plan holds user addresses,
     // and each window translates its own range to the physical memory below
@@ -2773,26 +2825,6 @@ fn load_executable(
     };
     let brk_limit = layout.brk_limit();
 
-    let cwd_fd = match cwd {
-        CwdSource::HostPath(path) => OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(path)?,
-        CwdSource::Task(fs_context) => fs_context.cwd_fd.try_clone()?,
-    };
-
-    let executable_path = if let Some(file) = executable_file.as_ref() {
-        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
-    } else if let CwdSource::HostPath(path) = cwd {
-        resolve_executable_path(argv0, envp, path).unwrap_or_else(|_| PathBuf::from(argv0))
-    } else {
-        // An exec names its image by the file it opened, never by a host
-        // search for argv[0].
-        PathBuf::from(argv0)
-    };
-    // Named by the filename the image was exec'd by, as given: a `#!`
-    // script's, not its interpreter's, and a symlink's, not its target's.
-    let thread_name = initial_thread_name(Path::new(std::ffi::OsStr::from_bytes(execfn)));
     let argv0 = argv0.as_bytes().to_vec();
 
     // The guest starts with what a child of this process has after exec. An
@@ -4857,6 +4889,46 @@ mod tests {
             "{windows} windows, {identity} identity, {refused} refused, {pies} PIE, \
              {fallbacks} fallbacks"
         );
+    }
+
+    /// The working directory and executable path resolve before anything
+    /// installs. A directory that can't be opened leaves fresh memory with
+    /// no image or window, where the old order had written everything first.
+    #[test]
+    fn an_unopenable_working_directory_leaves_nothing_behind() {
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x0f, 0x0b]),
+            &["main"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        let layout = memory.user_layout();
+        assert!(!layout.0.is_empty());
+        let missing =
+            std::env::temp_dir().join(format!("reverie-no-such-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let error = load_static_elf(
+            &mut memory,
+            &test_static_elf(&[0x90, 0xc3]),
+            &["main"],
+            &[],
+            &missing,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::HostIo(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        // The old image's layout outlives the refusal, which fresh memory
+        // couldn't show: begin_image clears that layout, so this fails if it
+        // moves back above resolution.
+        assert_eq!(memory.user_layout(), layout);
+        let mut bytes = [0xff; 2];
+        memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x0f, 0x0b], "the new image was installed");
     }
 
     /// The whole layout is known before the loader writes a byte or sets a
