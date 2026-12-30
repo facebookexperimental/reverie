@@ -48,9 +48,15 @@ use goblin::elf::program_header::PT_INTERP;
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
 use reverie::provider::exec::ExecImageError;
+use reverie::provider::exec::ExecSpace;
 use reverie::provider::exec::ImageKind;
 use reverie::provider::exec::ImagePlan;
+use reverie::provider::exec::MainPlacement;
+use reverie::provider::exec::RelocatedImagePlan;
+use reverie::provider::exec::finish_exec_layout;
+use reverie::provider::exec::interpreted_pie_start;
 use reverie::provider::exec::plan_image;
+use reverie::provider::exec::plan_main_image;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -118,6 +124,7 @@ const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 const STATIC_BRK_HEADROOM: u64 = 1024 * 1024;
 /// Where Linux loads an interpreted PIE main image with address randomization
 /// off (x86-64 ELF_ET_DYN_BASE), before rounding to the image's alignment.
+#[cfg(test)]
 const PIE_BASE: u64 = 0x5555_5555_4000;
 const INTERPRETED_BRK_HEADROOM: u64 = 4 * 1024 * 1024;
 const PROC_SUPER_MAGIC: libc::c_long = 0x9fa0;
@@ -2312,7 +2319,6 @@ fn load_image_of(
     // TODO-HUMAN-REVIEW(PR-132): Review ELF user-map construction.
     let owner = memory.clone();
     let _transaction = owner.allocation_guard();
-    begin_image(memory)?;
     let script_name = execfn.map(|execfn| String::from_utf8_lossy(execfn).into_owned());
     let result = load_executable(
         memory,
@@ -2379,7 +2385,6 @@ pub fn load_static_elf_file_with_execfn(
     };
     let owner = memory.clone();
     let _transaction = owner.allocation_guard();
-    begin_image(memory)?;
     let script_name = execfn.map(|execfn| String::from_utf8_lossy(execfn).into_owned());
     let result = load_executable(
         memory,
@@ -2415,13 +2420,6 @@ pub fn load_static_elf_file_with_execfn(
 // rollback. Initial-install errors release tentative ownership. Exec invokes
 // this only after its existing fatal point of no return.
 fn begin_image(memory: &GuestMemory) -> Result<()> {
-    // The new image is a new address space. A vfork child that shares its
-    // parent's stack-window record
-    // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
-    // first, so clearing the old image here, which counts a change, leaves
-    // the parent's list, as Linux leaves the parent's mappings when the
-    // child execs.
-    memory.detach_user_stack_window_watch();
     memory.clear_user_access();
     // The new image's layout replaces the old one whole: its identity end and
     // windows may differ (a larger image raises the identity end).
@@ -2492,6 +2490,15 @@ fn load_executable(
     executable_file: Option<Arc<File>>,
     interpreter_source: InterpreterSource<'_>,
 ) -> Result<LoadedStaticElf> {
+    // A vfork child that shares its parent's stack-window record
+    // (`GuestMemory::snapshot_sharing_address_space`) takes one of its own
+    // before anything can fail. Planning refuses an image before the loader
+    // writes a byte, and both callers clear user access when it does, which
+    // counts a change in whatever record is installed. Detaching here, rather
+    // than in `begin_image` after planning, is what keeps a refused exec out
+    // of the parent's list, as Linux leaves the parent's mappings alone when
+    // its child's exec fails.
+    memory.detach_user_stack_window_watch();
     let argv0 = *argv
         .first()
         .ok_or_else(|| Error::UnsupportedElf("argv must contain at least argv[0]".to_string()))?;
@@ -2636,126 +2643,145 @@ fn load_executable(
     // ET_DYN image without an interpreter (a static PIE, which Linux places
     // through mmap instead; not modelled), or a PIE in memory too small for its
     // window loads in identity memory (an ET_DYN at MAIN_LOAD_BIAS), and the
-    // layout follows it.
+    // layout follows it. Every choice here is arithmetic on the memory's size
+    // and the checked images: no window is set and no byte is written until
+    // the whole layout is known.
+    let memory_end = memory.guest_end();
     let mut pie_window = None;
-    let mut layout = None;
+    let mut linux = None;
+    let mut arena = ArenaPlan::default();
     let mut pie_start = 0;
     if elf.is_position_independent()
         && interpreter.is_some()
-        && let Some(mut pie_layout) =
-            establish_linux_layout(memory, BOOT_RESERVED_END, 0, interpreter_span)?
+        && let Some(planned) = plan_arena(memory_end, BOOT_RESERVED_END, 0, interpreter_span)?
     {
         let (first, end) = elf.load_span().map_err(image_error)?;
-        pie_start = interpreted_pie_start(&elf)?;
-        pie_window = establish_pie_window(
-            memory,
-            &mut pie_layout,
-            pie_start,
-            end - first,
-            brk_headroom,
-        )?;
-        if pie_window.is_some() {
-            layout = Some(pie_layout);
-        } else {
-            memory.clear_user_layout();
+        pie_start = interpreted_pie_start(&elf).map_err(image_error)?;
+        let layout = planned.layout.expect("a planned window has its layout");
+        if let Some((window, user_window)) =
+            plan_pie_window(memory_end, &layout, pie_start, end - first, brk_headroom)?
+        {
+            arena = planned.arena;
+            arena.windows.push(user_window);
+            arena.identity_end = Some(window.physical_start);
+            linux = Some(LinuxLayout {
+                identity_end: window.physical_start,
+                ..layout
+            });
+            pie_window = Some(window);
         }
+        // Without its window the first try is thrown away whole, its identity
+        // end included, and the layout below starts from the image's real end
+        // with the full break headroom. An error from the first try has
+        // already returned above; only a window that doesn't fit falls back.
     }
-    // A PIE's image is relocated relative to its first loaded page, which
-    // lands at user `pie_start`; an image linked above that moves down, so
-    // its user bias may wrap (it is only ever added to linked addresses).
-    let (main_first, _) = elf.load_span().map_err(image_error)?;
-    let (main_bias, main_end) = match &pie_window {
-        Some(window) => {
-            let physical_start = window.physical_start + (pie_start - window.user_start);
-            let physical_end = load_segments_relocated(
-                memory,
-                image,
-                &elf,
-                &|address| address.checked_sub(main_first)?.checked_add(physical_start),
-                image_identity.as_ref(),
-            )?;
-            (
-                pie_start.wrapping_sub(main_first),
-                pie_start + (physical_end - physical_start),
-            )
-        }
-        None => {
-            let bias = if elf.is_position_independent() {
+    let placement = match &pie_window {
+        Some(window) => MainPlacement::PieWindow {
+            start: pie_start,
+            window: window.user_start..window.user_end(),
+        },
+        None => MainPlacement::Identity {
+            bias: if elf.is_position_independent() {
                 MAIN_LOAD_BIAS
             } else {
                 0
-            };
-            (
-                bias,
-                load_segments(memory, image, &elf, bias, image_identity.as_ref())?,
-            )
-        }
+            },
+        },
     };
-    // The user address of a linked address in the main image.
-    let user_address = |address: u64| {
-        if pie_window.is_some() {
-            Some(main_bias.wrapping_add(address))
-        } else {
-            main_bias.checked_add(address)
-        }
+    let main = plan_main_image(image, &elf, placement, BOOT_RESERVED_END).map_err(image_error)?;
+    let main_end = main.relocated().image_end();
+    if linux.is_none()
+        && let Some(planned) = plan_arena(memory_end, main_end, brk_headroom, interpreter_span)?
+    {
+        linux = planned.layout;
+        arena = planned.arena;
+    }
+    let stack_start = memory_end
+        .checked_sub(STACK_LIMIT)
+        .ok_or(Error::LongModeMemoryTooSmall)?;
+    let space = match &linux {
+        Some(layout) => ExecSpace::Window {
+            mmap: layout.mmap_user_end - (layout.mmap_end - layout.mmap_start)
+                ..layout.mmap_user_end,
+            identity_end: layout.identity_end,
+        },
+        // A static program in memory too small for a window keeps the old
+        // layout: mappings grow up from the image's end plus its headroom,
+        // below the stack, and the break's limit is where they start.
+        None => ExecSpace::Identity {
+            mmap: align_up(
+                main_end.checked_add(STATIC_BRK_HEADROOM).ok_or_else(|| {
+                    Error::UnsupportedElf("program break headroom overflow".to_string())
+                })?,
+                PAGE_SIZE,
+            )?..stack_start,
+        },
     };
-    // Linux's end_data: the highest end of a PT_LOAD segment's file contents.
-    let min_break = elf
-        .loads()
-        .map(|header| {
-            user_address(header.p_vaddr)
-                .and_then(|start| start.checked_add(header.p_filesz))
-                .ok_or_else(|| Error::UnsupportedElf("PT_LOAD address overflow".to_string()))
-        })
-        .try_fold(BOOT_RESERVED_END, |end, segment| {
-            Ok::<_, Error>(end.max(segment?))
-        })?;
-    let main_entry = user_address(elf.entry())
-        .ok_or_else(|| Error::UnsupportedElf("main entry point overflow".to_string()))?;
-    let layout = match layout {
-        Some(layout) => Some(layout),
-        None => establish_linux_layout(memory, main_end, brk_headroom, interpreter_span)?,
-    };
+    let layout = finish_exec_layout(
+        main,
+        interpreter
+            .as_ref()
+            .map(|(elf, _, _)| (interpreter_image.unwrap_or_default(), elf)),
+        space,
+        USER_ADDRESS_END - STACK_LIMIT..USER_STACK_TOP,
+        BOOT_RESERVED_END,
+    )
+    .map_err(image_error)?;
+    // The arena's own limit, still before any write: its window can bias an
+    // interpreter down only to the physical memory it holds, whatever the
+    // user addresses allowed.
+    if let (Some((_, first, span)), Some(linux)) = (&interpreter, &linux)
+        && *first > linux.mmap_end - span
+    {
+        return Err(Error::UnsupportedElf(
+            "interpreter segments lie above the mmap window".to_string(),
+        ));
+    }
+    let entry_point = layout.entry();
+    let at_base = layout.at_base();
+    let main_entry = layout.main().entry();
+    let min_break = layout.main().end_data();
 
-    let (entry_point, at_base) = match (&interpreter, &layout) {
-        (Some((interpreter, first, span)), Some(layout)) => {
-            // Linux maps the interpreter (ld.so) first, top-down below
-            // mmap_base, so it sits at the top of the mmap window whatever the
-            // main image's size. Its first segment may lie at any address the
-            // window can be biased down to.
-            let bias_error = || {
-                Error::UnsupportedElf("interpreter segments lie above the mmap window".to_string())
-            };
-            let user_bias = (layout.mmap_user_end - span)
-                .checked_sub(*first)
-                .ok_or_else(bias_error)?;
-            let physical_start = layout.mmap_end - span;
-            let physical_bias = physical_start.checked_sub(*first).ok_or_else(bias_error)?;
-            load_segments(
+    // Installation doesn't choose anything. The plan holds user addresses,
+    // and each window translates its own range to the physical memory below
+    // it; identity addresses are already physical.
+    begin_image(memory)?;
+    install_arena(memory, &arena)?;
+    match &pie_window {
+        Some(window) => install_segments(
+            memory,
+            image,
+            layout.main().relocated(),
+            &|user| user - window.user_start + window.physical_start,
+            image_identity.as_ref(),
+        )?,
+        None => install_segments(
+            memory,
+            image,
+            layout.main().relocated(),
+            &|user| user,
+            image_identity.as_ref(),
+        )?,
+    }
+    if linux.is_some() {
+        let mmap_window = arena.windows[0];
+        if let Some(interpreter) = layout.interpreter() {
+            install_segments(
                 memory,
                 interpreter_image.unwrap_or_default(),
                 interpreter,
-                physical_bias,
+                &|user| mmap_window.physical(user),
                 interpreter_identity.as_ref(),
             )?;
-            reserve_vdso_gap(memory, physical_start)?;
-            let interpreter_entry =
-                user_bias.checked_add(interpreter.entry()).ok_or_else(|| {
-                    Error::UnsupportedElf("interpreter entry point overflow".to_string())
-                })?;
-            (interpreter_entry, user_bias)
         }
-        (None, Some(layout)) => {
-            reserve_vdso_gap(memory, layout.mmap_end)?;
-            (main_entry, 0)
+        if let Some(gap) = layout.reserved_gap() {
+            reserve_vdso_gap(memory, mmap_window.physical(gap.end))?;
         }
-        (None, None) => (main_entry, 0),
-        (Some(_), None) => unreachable!("a dynamic program always gets a window"),
-    };
+    }
 
-    let program_headers_address = elf
-        .program_headers_vaddr()
-        .and_then(user_address)
+    let program_headers_address = layout
+        .main()
+        .program_headers()
         .unwrap_or(PROGRAM_HEADERS_ADDRESS);
     memory
         .reserve_region(
@@ -2768,10 +2794,6 @@ fn load_executable(
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
         memory.map_user_range(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, false)?;
     }
-    let stack_start = memory
-        .guest_end()
-        .checked_sub(STACK_LIMIT)
-        .ok_or(Error::LongModeMemoryTooSmall)?;
     memory
         .reserve_region(stack_start, STACK_LIMIT, RegionKind::Stack)?
         .commit();
@@ -2799,31 +2821,14 @@ fn load_executable(
     // The window as this image starts with it: from here on, every change to
     // it is counted (`GuestMemory::user_stack_window_pages`).
     memory.watch_user_stack_window();
-    let program_break = align_up(main_end, PAGE_SIZE)?;
-    // Mappings are placed top-down in the mmap window, [mmap_base, mmap_limit)
-    // physically; the program break grows up to the end of the identity
-    // addresses, below the window. Without a window (a static program in
-    // memory too small for one) mappings are placed bottom-up above the
-    // program break's headroom, below the stack, as before the window existed.
-    let (mmap_next, mmap_limit) = match &layout {
-        Some(layout) => (layout.mmap_start, layout.mmap_end),
-        None => (
-            align_up(
-                main_end.checked_add(STATIC_BRK_HEADROOM).ok_or_else(|| {
-                    Error::UnsupportedElf("program break headroom overflow".to_string())
-                })?,
-                PAGE_SIZE,
-            )?,
-            stack_start,
-        ),
+    let program_break = layout.main().start_brk();
+    // The cursors keep physical addresses, as the memory does: the mmap
+    // window's own range, or the identity range the plan chose.
+    let (mmap_next, mmap_limit) = match &linux {
+        Some(linux) => (linux.mmap_start, linux.mmap_end),
+        None => (layout.mmap().start, layout.mmap().end),
     };
-    // The program break grows to the end of the identity addresses, or of the
-    // PIE window.
-    let brk_limit = match (&pie_window, &layout) {
-        (Some(window), _) => window.user_end(),
-        (None, Some(layout)) => layout.identity_end,
-        (None, None) => mmap_next,
-    };
+    let brk_limit = layout.brk_limit();
 
     let cwd_fd = match cwd {
         CwdSource::HostPath(path) => OpenOptions::new()
@@ -3238,26 +3243,8 @@ fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
 /// Loads `elf`'s PT_LOAD segments at physical `physical_bias + p_vaddr` and
 /// returns the physical end of the image. The caller decides the user address
 /// those pages have (the same for a non-PIE image; a window's for ld.so).
-fn load_segments(
-    memory: &mut GuestMemory,
-    image: &[u8],
-    elf: &ImagePlan,
-    physical_bias: u64,
-    identity: Option<&MappingIdentity>,
-) -> Result<u64> {
-    load_segments_relocated(
-        memory,
-        image,
-        elf,
-        &|address| physical_bias.checked_add(address),
-        identity,
-    )
-}
-
-/// [`load_segments`], placing each linked address where `relocate` puts it
-/// (`None` refuses it). A PIE window's image relocates relative to its first
-/// segment, so an image linked above where it lands moves down without
-/// wrapping arithmetic.
+/// Installs a checked plan, translating each user address to the physical
+/// memory that backs it. Nothing here chooses an address or checks an image.
 ///
 /// `identity` names the file the image was read from, which Linux's mappings
 /// of the segments map (`elf_map` in `fs/binfmt_elf.c`), for the list of
@@ -3265,23 +3252,17 @@ fn load_segments(
 /// segment's protection, and the anonymous pages past its file contents as
 /// `vm_brk_flags` maps them, read-write and executable for an executable
 /// segment.
-fn load_segments_relocated(
+fn install_segments(
     memory: &mut GuestMemory,
     image: &[u8],
-    elf: &ImagePlan,
-    relocate: &dyn Fn(u64) -> Option<u64>,
+    placed: &RelocatedImagePlan,
+    translate: &dyn Fn(u64) -> u64,
     identity: Option<&MappingIdentity>,
-) -> Result<u64> {
-    // Every segment check runs in the shared plan before this function
-    // writes a byte, so a malformed second segment can't leave the first
-    // one installed in an address space the caller still owns.
-    let placed = elf
-        .relocate(image, relocate, BOOT_RESERVED_END)
-        .map_err(image_error)?;
+) -> Result<()> {
     for segment in placed.segments() {
         let header = segment.header();
-        let segment_start = segment.start();
-        let segment_end = segment.end();
+        let segment_start = translate(segment.start());
+        let segment_end = translate(segment.end());
         let contents = &image[segment.file_range()];
         let reserved_start = segment_start & !(PAGE_SIZE - 1);
         let reserved_end = align_up(segment_end, PAGE_SIZE)?;
@@ -3348,7 +3329,7 @@ fn load_segments_relocated(
             );
         }
     }
-    Ok(placed.image_end())
+    Ok(())
 }
 
 /// The shapes Linux maps `elf`'s file-backed `PT_LOAD` segments with, which
@@ -3556,7 +3537,7 @@ fn align_up(value: u64, alignment: u64) -> Result<u64> {
 }
 
 /// The physical layout of a loaded guest (see the K2 design note).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinuxLayout {
     /// The end of the identity user addresses (boot area, a non-PIE image, the
     /// program break).
@@ -3593,8 +3574,39 @@ pub fn establish_linux_layout(
     brk_headroom: u64,
     interpreter_span: Option<u64>,
 ) -> Result<Option<LinuxLayout>> {
-    let stack_start = memory
-        .guest_end()
+    let Some(plan) = plan_arena(memory.guest_end(), main_end, brk_headroom, interpreter_span)?
+    else {
+        return Ok(None);
+    };
+    install_arena(memory, &plan.arena)?;
+    Ok(plan.layout)
+}
+
+/// How KVM's arena backs an exec's user addresses: its windows and the end
+/// of its identity addresses. Nothing here has touched a memory yet.
+#[derive(Clone, Debug, Default)]
+struct ArenaPlan {
+    windows: Vec<UserWindow>,
+    identity_end: Option<u64>,
+}
+
+/// A planned mmap window, with the layout facts its installer and the
+/// loader read from it.
+#[derive(Debug)]
+struct PlannedLinuxLayout {
+    layout: Option<LinuxLayout>,
+    arena: ArenaPlan,
+}
+
+/// [`establish_linux_layout`]'s arithmetic, taking a size and never a
+/// memory, so the compiler keeps it pure.
+fn plan_arena(
+    memory_end: u64,
+    main_end: u64,
+    brk_headroom: u64,
+    interpreter_span: Option<u64>,
+) -> Result<Option<PlannedLinuxLayout>> {
+    let stack_start = memory_end
         .checked_sub(STACK_LIMIT)
         .ok_or(Error::LongModeMemoryTooSmall)?;
     let heap_end = align_up(
@@ -3623,28 +3635,44 @@ pub fn establish_linux_layout(
         _ => return Err(Error::LongModeMemoryTooSmall),
     };
     let mmap_user_end = MMAP_BASE - (MMAP_BASE - mmap_end) % LARGE_PAGE_SIZE;
-    let window = (memory.guest_end() / 4).max(needed);
+    let window = (memory_end / 4).max(needed);
     let identity_end =
         (mmap_end.saturating_sub(window) / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE).max(floor);
-    memory.establish_user_window(UserWindow {
-        physical_start: identity_end,
-        physical_end: mmap_end,
-        user_start: mmap_user_end - (mmap_end - identity_end),
-        user_end: mmap_user_end,
-    })?;
-    memory.set_user_identity_end(identity_end);
-    Ok(Some(LinuxLayout {
-        identity_end,
-        mmap_start: identity_end,
-        mmap_end,
-        mmap_user_end,
+    Ok(Some(PlannedLinuxLayout {
+        layout: Some(LinuxLayout {
+            identity_end,
+            mmap_start: identity_end,
+            mmap_end,
+            mmap_user_end,
+        }),
+        arena: ArenaPlan {
+            windows: vec![UserWindow {
+                physical_start: identity_end,
+                physical_end: mmap_end,
+                user_start: mmap_user_end - (mmap_end - identity_end),
+                user_end: mmap_user_end,
+            }],
+            identity_end: Some(identity_end),
+        },
     }))
+}
+
+/// Sets a planned arena's windows and identity end. Installing doesn't
+/// choose anything; a window the memory can't hold is still its refusal.
+fn install_arena(memory: &GuestMemory, plan: &ArenaPlan) -> Result<()> {
+    for window in &plan.windows {
+        memory.establish_user_window(*window)?;
+    }
+    if let Some(end) = plan.identity_end {
+        memory.set_user_identity_end(end);
+    }
+    Ok(())
 }
 
 /// A PIE main image's window: physical memory just below the mmap window,
 /// mapped at `user_start` (the large page holding the image's start), holding
 /// the image and its program break.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PieWindow {
     pub(crate) physical_start: u64,
     pub(crate) physical_end: u64,
@@ -3657,31 +3685,6 @@ impl PieWindow {
     }
 }
 
-/// The user address of an interpreted PIE's first loaded page, as Linux's
-/// load_elf_binary picks it with randomization off: ELF_ET_DYN_BASE rounded
-/// down to the largest power-of-two PT_LOAD alignment (maximum_alignment, at
-/// least a page), less the first PT_LOAD's address, page-aligned down; plus
-/// that segment's page.
-fn interpreted_pie_start(elf: &ImagePlan) -> Result<u64> {
-    let loads = || elf.loads();
-    let alignment = loads()
-        .map(|header| header.p_align)
-        .filter(|align| align.is_power_of_two())
-        .max()
-        .unwrap_or(0)
-        .max(PAGE_SIZE);
-    let base = PIE_BASE & !(alignment - 1);
-    let first = loads()
-        .next()
-        .ok_or_else(|| Error::UnsupportedElf("ELF has no PT_LOAD segment".to_string()))?
-        .p_vaddr;
-    // The bias wraps for an image linked above the base; adding the first
-    // page back undoes the wrap. establish_pie_window bounds the result.
-    let bias = base.wrapping_sub(first) & !(PAGE_SIZE - 1);
-    let (first_page, _) = elf.load_span().map_err(image_error)?;
-    Ok(bias.wrapping_add(first_page))
-}
-
 /// Carves the PIE window for an image of `span` bytes starting at user
 /// `image_start` out of the top of the identity memory `layout` left below
 /// the mmap window, and ends the identity addresses at its start. The window
@@ -3691,13 +3694,13 @@ fn interpreted_pie_start(elf: &ImagePlan) -> Result<u64> {
 /// the window maps with large pages. `None` when even that does not fit above
 /// the first large page; the image then loads in identity memory, as before
 /// the window existed.
-pub(crate) fn establish_pie_window(
-    memory: &mut GuestMemory,
-    layout: &mut LinuxLayout,
+fn plan_pie_window(
+    memory_end: u64,
+    layout: &LinuxLayout,
     image_start: u64,
     span: u64,
     brk_headroom: u64,
-) -> Result<Option<PieWindow>> {
+) -> Result<Option<(PieWindow, UserWindow)>> {
     let user_start = image_start & !(LARGE_PAGE_SIZE - 1);
     let image = (image_start - user_start)
         .checked_add(span)
@@ -3709,7 +3712,7 @@ pub(crate) fn establish_pie_window(
             .and_then(|size| align_up(size, LARGE_PAGE_SIZE))
     };
     let end = layout.mmap_start / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE;
-    let preferred = size((memory.guest_end() / 4).max(brk_headroom))?;
+    let preferred = size((memory_end / 4).max(brk_headroom))?;
     let least = size(brk_headroom)?;
     let start = end.saturating_sub(preferred).max(LARGE_PAGE_SIZE);
     if end < start
@@ -3720,19 +3723,19 @@ pub(crate) fn establish_pie_window(
     {
         return Ok(None);
     }
-    memory.establish_user_window(UserWindow {
-        physical_start: start,
-        physical_end: end,
-        user_start,
-        user_end: user_start + (end - start),
-    })?;
-    memory.set_user_identity_end(start);
-    layout.identity_end = start;
-    Ok(Some(PieWindow {
-        physical_start: start,
-        physical_end: end,
-        user_start,
-    }))
+    Ok(Some((
+        PieWindow {
+            physical_start: start,
+            physical_end: end,
+            user_start,
+        },
+        UserWindow {
+            physical_start: start,
+            physical_end: end,
+            user_start,
+            user_end: user_start + (end - start),
+        },
+    )))
 }
 
 /// Reserves the host vDSO pages' range ([`VDSO_GAP`]) just below physical
@@ -4774,6 +4777,300 @@ mod tests {
             "{error:?}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every image kind loads in large and in tight memory with the entry
+    /// and auxiliary vector Linux's layout gives it. The existing fallback
+    /// cases pin the exact limits; this one keeps the kinds side by side so
+    /// a plan that only handles some of them can't pass.
+    #[test]
+    fn every_image_kind_loads_in_large_and_tight_memory() {
+        const MIB: u64 = 1024 * 1024;
+        let (pie_dir, pie) = interpreted_pie("kinds", 0, 0x3000, PAGE_SIZE);
+        let (fixed_dir, fixed) = dynamic_program("kinds", 0, 0x2000);
+        let kinds: Vec<(&str, Vec<u8>)> = vec![
+            ("static", test_static_elf(&[0x0f, 0x0b])),
+            (
+                "static PIE",
+                test_elf(ET_DYN, 0, 0x3000, None, &[0x0f, 0x0b]),
+            ),
+            ("interpreted PIE", pie),
+            ("interpreted fixed", fixed),
+        ];
+        for (name, image) in &kinds {
+            for memory_size in [256 * MIB, 16 * MIB] {
+                let mut memory = GuestMemory::new(0, memory_size as usize).unwrap();
+                let loaded = load(&mut memory, image)
+                    .unwrap_or_else(|error| panic!("{name} in {memory_size:#x}: {error}"));
+                let aux = |key: u64| loaded.auxv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+                assert!(aux(libc::AT_ENTRY).is_some(), "{name}");
+                assert!(loaded.mm.brk_limit > loaded.mm.program_break, "{name}");
+                assert!(loaded.mm.mmap_limit > loaded.mm.mmap_base, "{name}");
+                if name.contains("interpreted") {
+                    assert_ne!(loaded.entry_point, aux(libc::AT_ENTRY).unwrap(), "{name}");
+                    assert_ne!(aux(libc::AT_BASE), Some(0), "{name}");
+                } else {
+                    assert_eq!(loaded.entry_point, aux(libc::AT_ENTRY).unwrap(), "{name}");
+                    assert_eq!(aux(libc::AT_BASE), Some(0), "{name}");
+                }
+                // The entry the guest starts at is a user address the memory
+                // can actually reach, never a physical one.
+                assert!(
+                    memory.user_range_to_guest(loaded.entry_point, 1).is_some(),
+                    "{name} in {memory_size:#x}"
+                );
+                // The stack window the plan describes stops at TASK_SIZE,
+                // a page below the end of the user address space.
+                assert!(
+                    memory
+                        .user_layout()
+                        .0
+                        .iter()
+                        .any(|window| window.user_end == USER_STACK_TOP),
+                    "{name} in {memory_size:#x}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&pie_dir).unwrap();
+        std::fs::remove_dir_all(&fixed_dir).unwrap();
+    }
+
+    /// The arena arithmetic as it stood when it set windows itself, kept
+    /// until X5 so the pure plan can't drift from it. The comparison runs
+    /// over deterministic pseudo-random sizes, spans and headroom, because
+    /// the fallbacks live at boundaries a handful of examples won't find.
+    #[test]
+    fn the_pure_arena_plan_matches_the_old_arithmetic() {
+        fn old_layout(
+            memory_end: u64,
+            main_end: u64,
+            brk_headroom: u64,
+            interpreter_span: Option<u64>,
+        ) -> Result<Option<(LinuxLayout, UserWindow)>> {
+            let stack_start = memory_end
+                .checked_sub(STACK_LIMIT)
+                .ok_or(Error::LongModeMemoryTooSmall)?;
+            let heap_end = align_up(
+                main_end.checked_add(brk_headroom).ok_or_else(|| {
+                    Error::UnsupportedElf("program break headroom overflow".to_string())
+                })?,
+                PAGE_SIZE,
+            )?;
+            let needed = interpreter_span
+                .unwrap_or(0)
+                .checked_add(VDSO_GAP + PAGE_SIZE)
+                .ok_or_else(|| Error::UnsupportedElf("interpreter span overflow".to_string()))?;
+            let floor = heap_end.max(LARGE_PAGE_SIZE);
+            let fits = |end: u64| floor.checked_add(needed).is_some_and(|need| need <= end);
+            let candidate =
+                stack_start / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE + MMAP_BASE % LARGE_PAGE_SIZE;
+            let preferred = if candidate <= stack_start {
+                Some(candidate)
+            } else {
+                candidate.checked_sub(LARGE_PAGE_SIZE)
+            };
+            let mmap_end = match preferred {
+                Some(end) if fits(end) => end,
+                _ if fits(stack_start) => stack_start,
+                _ if interpreter_span.is_none() && heap_end < stack_start => return Ok(None),
+                _ => return Err(Error::LongModeMemoryTooSmall),
+            };
+            let mmap_user_end = MMAP_BASE - (MMAP_BASE - mmap_end) % LARGE_PAGE_SIZE;
+            let window = (memory_end / 4).max(needed);
+            let identity_end =
+                (mmap_end.saturating_sub(window) / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE).max(floor);
+            Ok(Some((
+                LinuxLayout {
+                    identity_end,
+                    mmap_start: identity_end,
+                    mmap_end,
+                    mmap_user_end,
+                },
+                UserWindow {
+                    physical_start: identity_end,
+                    physical_end: mmap_end,
+                    user_start: mmap_user_end - (mmap_end - identity_end),
+                    user_end: mmap_user_end,
+                },
+            )))
+        }
+        fn old_pie(
+            memory_end: u64,
+            layout: &LinuxLayout,
+            image_start: u64,
+            span: u64,
+            brk_headroom: u64,
+        ) -> Result<Option<(PieWindow, UserWindow)>> {
+            let user_start = image_start & !(LARGE_PAGE_SIZE - 1);
+            let image = (image_start - user_start)
+                .checked_add(span)
+                .ok_or_else(|| Error::UnsupportedElf("PIE span overflow".to_string()))?;
+            let size = |headroom: u64| {
+                image
+                    .checked_add(headroom)
+                    .ok_or_else(|| Error::UnsupportedElf("PIE span overflow".to_string()))
+                    .and_then(|size| align_up(size, LARGE_PAGE_SIZE))
+            };
+            let end = layout.mmap_start / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE;
+            let preferred = size((memory_end / 4).max(brk_headroom))?;
+            let least = size(brk_headroom)?;
+            let start = end.saturating_sub(preferred).max(LARGE_PAGE_SIZE);
+            if end < start
+                || end - start < least
+                || user_start
+                    .checked_add(end - start)
+                    .is_none_or(|end| end > MMAP_BASE)
+            {
+                return Ok(None);
+            }
+            Ok(Some((
+                PieWindow {
+                    physical_start: start,
+                    physical_end: end,
+                    user_start,
+                },
+                UserWindow {
+                    physical_start: start,
+                    physical_end: end,
+                    user_start,
+                    user_end: user_start + (end - start),
+                },
+            )))
+        }
+        let mut state = 0x243f_6a88_85a3_08d3_u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 16) % bound
+        };
+        let (mut windows, mut identity, mut refused, mut pies, mut fallbacks) = (0, 0, 0, 0, 0);
+        for case in 0..4000 {
+            let mib = 1024 * 1024;
+            // A quarter of the cases sit just below the stack, where a static
+            // program's headroom leaves no room for a window and its vDSO
+            // gap. Uniform draws almost never find that boundary, which the
+            // coverage assertion below caught.
+            let (memory_end, main_end, headroom, span) = if case % 4 == 0 {
+                let memory_end = (12 + next(3 * 1024 - 12)) * mib + next(64) * PAGE_SIZE;
+                let stack_start = memory_end - STACK_LIMIT;
+                (
+                    memory_end,
+                    stack_start - STATIC_BRK_HEADROOM - (1 + next(8)) * PAGE_SIZE,
+                    STATIC_BRK_HEADROOM,
+                    None,
+                )
+            } else {
+                let memory_end = (8 + next(3 * 1024 - 8)) * mib + next(64) * PAGE_SIZE;
+                (
+                    memory_end,
+                    next(memory_end / PAGE_SIZE) * PAGE_SIZE + next(PAGE_SIZE),
+                    [0, STATIC_BRK_HEADROOM, INTERPRETED_BRK_HEADROOM][next(3) as usize],
+                    (next(2) == 0).then(|| next(256 * mib / PAGE_SIZE) * PAGE_SIZE),
+                )
+            };
+            let old = old_layout(memory_end, main_end, headroom, span);
+            let new = plan_arena(memory_end, main_end, headroom, span);
+            match (&old, &new) {
+                (Ok(None), Ok(None)) => identity += 1,
+                (Err(old), Err(new)) => {
+                    assert_eq!(format!("{old}"), format!("{new}"));
+                    refused += 1;
+                }
+                (Ok(Some((layout, window))), Ok(Some(planned))) => {
+                    windows += 1;
+                    assert_eq!(planned.layout.as_ref(), Some(layout));
+                    assert_eq!(planned.arena.windows, [*window]);
+                    assert_eq!(planned.arena.identity_end, Some(layout.identity_end));
+                    let start = PIE_BASE + next(16) * PAGE_SIZE;
+                    let span = next(128 * mib / PAGE_SIZE) * PAGE_SIZE;
+                    let old_pie = old_pie(memory_end, layout, start, span, headroom);
+                    let new_pie = plan_pie_window(memory_end, layout, start, span, headroom);
+                    match (&old_pie, &new_pie) {
+                        (Ok(None), Ok(None)) => fallbacks += 1,
+                        (Ok(Some(old)), Ok(Some(new))) => {
+                            assert_eq!(old, new);
+                            pies += 1;
+                        }
+                        (Err(old), Err(new)) => assert_eq!(format!("{old}"), format!("{new}")),
+                        _ => panic!("PIE plan drifted: {old_pie:?} against {new_pie:?}"),
+                    }
+                }
+                _ => panic!("arena plan drifted at {memory_end:#x}: {old:?} against {new:?}"),
+            }
+        }
+        // The sweep has to reach every branch it claims to compare.
+        assert!(
+            windows > 0 && identity > 0 && refused > 0 && pies > 0 && fallbacks > 0,
+            "{windows} windows, {identity} identity, {refused} refused, {pies} PIE, \
+             {fallbacks} fallbacks"
+        );
+    }
+
+    /// The whole layout is known before the loader writes a byte or sets a
+    /// window. An interpreter whose segment lies past its image, and one the
+    /// mmap window can't hold at its linked address, both leave fresh memory
+    /// exactly as they found it: no main image, no windows and no identity
+    /// end beyond fresh memory's own. The first program's diagnostic still names the interpreter's own
+    /// fault, even though the main image would have been installed first
+    /// under the old order.
+    #[test]
+    fn a_refused_interpreter_leaves_no_image_or_window_behind() {
+        const MIB: u64 = 1024 * 1024;
+        // The interpreter's sole segment claims file contents past its image.
+        let dir =
+            std::env::temp_dir().join(format!("reverie-kvm-interp-past-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ld.so");
+        let mut interpreter = test_elf(ET_DYN, 0, 0x2000, None, &[0x0f, 0x0b]);
+        interpreter[72..80].copy_from_slice(&0x9000_u64.to_le_bytes());
+        std::fs::write(&path, interpreter).unwrap();
+        let malformed = test_elf(
+            ET_EXEC,
+            TEST_LOAD_ADDRESS,
+            0x2000,
+            Some(&path),
+            &[0x0f, 0x0b],
+        );
+        let (high_dir, high) = dynamic_program("high-untouched", 0x4000_0000, 0x2000);
+        for (name, image, expected) in [
+            (
+                "past the image",
+                &malformed,
+                "PT_LOAD extends past the ELF image",
+            ),
+            (
+                "above the window",
+                &high,
+                "interpreter segments lie above the mmap window",
+            ),
+        ] {
+            let mut memory = GuestMemory::new(0, (64 * MIB) as usize).unwrap();
+            let error = load_static_elf(
+                &mut memory,
+                image,
+                &["initial"],
+                &[],
+                &std::env::current_dir().unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, Error::UnsupportedElf(reason) if reason == expected),
+                "{name}: {error:?}"
+            );
+            let mut bytes = [0xff; 2];
+            memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
+            assert_eq!(bytes, [0, 0], "{name}: the main image was installed");
+            assert_eq!(
+                memory.user_layout(),
+                (Vec::new(), 64 * MIB),
+                "{name}: a window or identity end was set"
+            );
+            assert_eq!(memory.reserved_pages(), 0, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&high_dir).unwrap();
     }
 
     /// A static program in memory too small for the mmap window keeps the
@@ -5830,5 +6127,89 @@ mod tests {
             script_line(format!("#!/{}\n", "a".repeat(300)).as_bytes()),
             Err(())
         );
+    }
+
+    /// A vfork child's failed exec leaves its parent's stack-window record
+    /// certain, as Linux leaves the parent's mappings when the child's exec
+    /// fails: the child takes a record of its own before the loader clears
+    /// anything, even when the load is refused before it writes a byte.
+    #[test]
+    fn a_vfork_childs_failed_exec_leaves_the_parents_stack_window_record() {
+        const MIB: u64 = 1024 * 1024;
+        let parent = GuestMemory::new(0, (16 * MIB) as usize).unwrap();
+        parent.establish_user_stack_window(8 * MIB).unwrap();
+        parent
+            .reserve_region(8 * MIB, 8 * MIB, RegionKind::Stack)
+            .unwrap()
+            .commit();
+        parent
+            .map_user_protection(8 * MIB, 8 * MIB, (libc::PROT_READ | libc::PROT_WRITE) as u8)
+            .unwrap();
+        parent.watch_user_stack_window();
+        let before = parent.user_stack_window_pages();
+        assert!(before.is_some(), "the parent's record starts certain");
+
+        let mut child = parent.snapshot_sharing_address_space().unwrap();
+        // An embedded NUL in argv is refused before the layout is installed.
+        let result = load_static_elf(
+            &mut child,
+            &test_static_elf(&[0x90, 0xc3]),
+            &["bad\0argv"],
+            &[],
+            &std::env::current_dir().unwrap(),
+        );
+        assert!(result.is_err(), "the child's exec is refused");
+        let after = parent.user_stack_window_pages();
+        assert!(
+            after == before,
+            "the child's failed exec changed the parent's stack-window record (certain after: {})",
+            after.is_some()
+        );
+
+        // Every refusal planning can make reaches the same clear, so each
+        // one gets a child of its own rather than trusting the NUL case to
+        // stand for them.
+        let cwd = std::env::current_dir().unwrap();
+        let layout = {
+            // A static image linked past what this memory can hold.
+            let mut image = test_static_elf(&[0x90, 0xc3]);
+            image[80..88].copy_from_slice(&(15 * MIB).to_le_bytes());
+            image[88..96].copy_from_slice(&(15 * MIB).to_le_bytes());
+            image[24..32].copy_from_slice(&(15 * MIB).to_le_bytes());
+            image
+        };
+        for (name, image, argv, expected) in [
+            (
+                "malformed",
+                b"not an elf".to_vec(),
+                vec!["prog"],
+                "failed to parse ELF image",
+            ),
+            (
+                "layout",
+                layout,
+                vec!["prog"],
+                "guest memory is too small for the long-mode bootstrap",
+            ),
+            (
+                "empty argv",
+                test_static_elf(&[0x90, 0xc3]),
+                Vec::new(),
+                "argv must contain at least argv[0]",
+            ),
+        ] {
+            let mut child = parent.snapshot_sharing_address_space().unwrap();
+            let error = load_static_elf(&mut child, &image, &argv, &[], &cwd)
+                .expect_err(&format!("{name} is refused"));
+            assert!(
+                error.to_string().contains(expected),
+                "{name} refused for its own reason, not {error}"
+            );
+            assert_eq!(
+                parent.user_stack_window_pages(),
+                before,
+                "a {name} refusal changed the parent's record"
+            );
+        }
     }
 }

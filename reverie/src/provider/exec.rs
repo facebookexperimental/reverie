@@ -16,12 +16,13 @@
 //! and neither copies segment contents: the caller still owns the pinned
 //! image and installs the checked ranges from it.
 //!
-//! The guarantee is per image, not per exec. A dynamic program's
-//! interpreter is checked when the loader reaches it, which is after the
-//! main image has been installed, and layout, the initial stack and
-//! commitment still differ by backend. A backend that cannot yet make those
-//! steps pure therefore keeps whatever guarantee it had — a shadow address
-//! space, for one — rather than trading it for a cleaner story.
+//! [`plan_main_image`] and [`finish_exec_layout`] then choose where
+//! everything goes, at user addresses, before a backend writes a byte or
+//! sets a window. How an arena backs those addresses stays with the
+//! backend, as do the initial stack and commitment. A backend that cannot
+//! yet make those last steps pure therefore keeps whatever guarantee it
+//! had — a shadow address space, for one — rather than trading it for a
+//! cleaner story.
 
 use goblin::elf::Elf;
 use goblin::elf::header::EI_CLASS;
@@ -228,10 +229,9 @@ impl ImagePlan {
     /// file ranges in the answer are checked against it.
     ///
     /// The addresses in the answer live in whatever space `relocate`
-    /// returns, and `reserved_end` has to be in that same space. A loader
-    /// that installs into a guest arena passes physical addresses today, so
-    /// the entry point in the answer isn't necessarily the address the
-    /// guest starts at; whoever chooses the layout owns that translation.
+    /// returns, and `reserved_end` has to be in that same space. The layout
+    /// functions below use user addresses; a backend whose arena sits
+    /// elsewhere translates when it installs.
     pub fn relocate(
         &self,
         image: &[u8],
@@ -367,6 +367,332 @@ impl RelocatedImagePlan {
     pub fn segments(&self) -> &[PlannedSegment] {
         &self.segments
     }
+}
+
+/// Where Linux loads an interpreted PIE with randomization off (x86-64
+/// `ELF_ET_DYN_BASE`), before rounding to the image's alignment.
+const PIE_BASE: u64 = 0x5555_5555_4000;
+/// The host kernel's vDSO pages, which Linux maps top-down below the
+/// interpreter at exec. A provider that doesn't map them still leaves the
+/// range out of its mappings, so they land where Linux puts them.
+const VDSO_GAP: u64 = 0x8000;
+
+/// The user address of an interpreted PIE's first loaded page, as Linux's
+/// `load_elf_binary` picks it with randomization off: `ELF_ET_DYN_BASE`
+/// rounded down to the largest power-of-two `PT_LOAD` alignment (at least a
+/// page), less the first `PT_LOAD`'s address, page-aligned down, plus that
+/// segment's page. The bias may wrap, because an image linked above the
+/// base moves down.
+pub fn interpreted_pie_start(elf: &ImagePlan) -> Result<u64> {
+    let alignment = elf
+        .loads()
+        .map(|header| header.p_align)
+        .filter(|align| align.is_power_of_two())
+        .max()
+        .unwrap_or(0)
+        .max(PAGE_SIZE);
+    let base = PIE_BASE & !(alignment - 1);
+    let first = elf
+        .loads()
+        .next()
+        .ok_or_else(|| unsupported("ELF has no PT_LOAD segment"))?
+        .p_vaddr;
+    let bias = base.wrapping_sub(first) & !(PAGE_SIZE - 1);
+    let (first_page, _) = elf.load_span()?;
+    Ok(bias.wrapping_add(first_page))
+}
+
+/// Where a backend can put the main image. The choice itself is the
+/// backend's — only it knows what its arena holds — while everything Linux
+/// derives from the choice lives here.
+#[derive(Clone, Debug)]
+pub enum MainPlacement {
+    /// An interpreted PIE in a window of its own, its first loaded page at
+    /// `start` and its program break bounded by `window`.
+    PieWindow {
+        /// The user address of the image's first loaded page.
+        start: u64,
+        /// The user range holding the image and its program break.
+        window: std::ops::Range<u64>,
+    },
+    /// Identity memory, every linked address moved by `bias`. A fixed
+    /// program's bias is zero; a position-independent one a backend can't
+    /// window gets whatever bias that backend has always used.
+    Identity {
+        /// The bias added to every linked address. It may not wrap.
+        bias: u64,
+    },
+}
+
+/// The main image checked at its user addresses, with the facts Linux
+/// derives from that placement.
+#[derive(Clone, Debug)]
+pub struct PlannedMainImage {
+    relocated: RelocatedImagePlan,
+    placement: MainPlacement,
+    bias: u64,
+    end_data: u64,
+    start_brk: u64,
+    program_headers: Option<u64>,
+}
+
+impl PlannedMainImage {
+    /// The checked segments, at user addresses.
+    pub fn relocated(&self) -> &RelocatedImagePlan {
+        &self.relocated
+    }
+
+    /// The bias from a linked address to its user address. For a PIE window
+    /// it may have wrapped, so it's only ever added with wrapping.
+    pub fn bias(&self) -> u64 {
+        self.bias
+    }
+
+    /// The user address of a linked address, or `None` where an identity
+    /// placement would overflow. A PIE window's bias wraps by design.
+    pub fn user_address(&self, address: u64) -> Option<u64> {
+        match self.placement {
+            MainPlacement::PieWindow { .. } => Some(self.bias.wrapping_add(address)),
+            MainPlacement::Identity { .. } => self.bias.checked_add(address),
+        }
+    }
+
+    /// `AT_ENTRY`: the main image's entry point, at its user address.
+    pub fn entry(&self) -> u64 {
+        self.relocated.entry()
+    }
+
+    /// Linux's `end_data`, the highest end of a segment's file contents and
+    /// the lowest break it accepts.
+    pub fn end_data(&self) -> u64 {
+        self.end_data
+    }
+
+    /// Where the program break starts: the image's end, page-aligned.
+    pub fn start_brk(&self) -> u64 {
+        self.start_brk
+    }
+
+    /// The user address of the `PT_PHDR` segment, when the image has one
+    /// that the placement can reach.
+    pub fn program_headers(&self) -> Option<u64> {
+        self.program_headers
+    }
+}
+
+/// Checks the main image at the user addresses `placement` gives it.
+///
+/// `reserved_end` bounds the identity addresses a runtime owns, as in
+/// [`ImagePlan::relocate`], and it also floors `end_data`. The entry point
+/// check keeps its own diagnostic: a segment can fit while the entry
+/// address a caller derives from the bias doesn't.
+pub fn plan_main_image(
+    image: &[u8],
+    elf: &ImagePlan,
+    placement: MainPlacement,
+    reserved_end: u64,
+) -> Result<PlannedMainImage> {
+    let (first, _) = elf.load_span()?;
+    let (bias, relocated) = match &placement {
+        MainPlacement::PieWindow { start, .. } => {
+            let start = *start;
+            (
+                start.wrapping_sub(first),
+                elf.relocate(
+                    image,
+                    &|address| address.checked_sub(first)?.checked_add(start),
+                    reserved_end,
+                )?,
+            )
+        }
+        MainPlacement::Identity { bias } => {
+            let bias = *bias;
+            (
+                bias,
+                elf.relocate(image, &|address| bias.checked_add(address), reserved_end)?,
+            )
+        }
+    };
+    let user_address = |address: u64| match placement {
+        MainPlacement::PieWindow { .. } => Some(bias.wrapping_add(address)),
+        MainPlacement::Identity { .. } => bias.checked_add(address),
+    };
+    let mut end_data = reserved_end;
+    for header in elf.loads() {
+        let end = user_address(header.p_vaddr)
+            .and_then(|start| start.checked_add(header.p_filesz))
+            .ok_or_else(|| unsupported("PT_LOAD address overflow"))?;
+        end_data = end_data.max(end);
+    }
+    // The relocated entry already passed the executable-segment check. An
+    // identity bias that reaches the segments reaches the entry too, so
+    // this keeps the loader's diagnostic without inventing a second answer.
+    if user_address(elf.entry()).is_none() {
+        return Err(unsupported("main entry point overflow"));
+    }
+    Ok(PlannedMainImage {
+        start_brk: align_up(relocated.image_end(), PAGE_SIZE)?,
+        program_headers: elf.program_headers_vaddr().and_then(user_address),
+        relocated,
+        placement,
+        bias,
+        end_data,
+    })
+}
+
+/// The user address space a backend's arena can back, beyond the main
+/// image. Every address is a user address; how an arena reaches them is
+/// the backend's own plan.
+#[derive(Clone, Debug)]
+pub enum ExecSpace {
+    /// A mmap window, with identity addresses ending at `identity_end`.
+    Window {
+        /// Where mappings go, top-down from its end.
+        mmap: std::ops::Range<u64>,
+        /// The end of the identity user addresses.
+        identity_end: u64,
+    },
+    /// No window fits, so mappings go bottom-up in identity memory.
+    Identity {
+        /// Where mappings go, from the break's headroom to the stack.
+        mmap: std::ops::Range<u64>,
+    },
+}
+
+/// Where everything in an exec goes, before anything is written. Every
+/// address is a user address, which is what lets a provider with no arena
+/// windows use the same plan as one that translates it on installation.
+#[derive(Clone, Debug)]
+pub struct ExecLayout {
+    main: PlannedMainImage,
+    interpreter: Option<RelocatedImagePlan>,
+    entry: u64,
+    at_base: u64,
+    brk_limit: u64,
+    mmap: std::ops::Range<u64>,
+    reserved_gap: Option<std::ops::Range<u64>>,
+    stack: std::ops::Range<u64>,
+}
+
+impl ExecLayout {
+    /// The main image and the facts Linux derives from it.
+    pub fn main(&self) -> &PlannedMainImage {
+        &self.main
+    }
+
+    /// The interpreter's checked segments, when the program has one.
+    pub fn interpreter(&self) -> Option<&RelocatedImagePlan> {
+        self.interpreter.as_ref()
+    }
+
+    /// Where the guest starts: the interpreter's entry, or the main image's.
+    pub fn entry(&self) -> u64 {
+        self.entry
+    }
+
+    /// `AT_BASE`, the interpreter's bias rather than its start address, or
+    /// zero without an interpreter.
+    pub fn at_base(&self) -> u64 {
+        self.at_base
+    }
+
+    /// The highest break Linux accepts, from the PIE window, the identity
+    /// end, or the start of the mmap range, in that order.
+    pub fn brk_limit(&self) -> u64 {
+        self.brk_limit
+    }
+
+    /// Where mappings go.
+    pub fn mmap(&self) -> std::ops::Range<u64> {
+        self.mmap.clone()
+    }
+
+    /// The vDSO pages' range, below the interpreter or at the top of the
+    /// mmap window. Identity memory without a window leaves no gap.
+    pub fn reserved_gap(&self) -> Option<std::ops::Range<u64>> {
+        self.reserved_gap.clone()
+    }
+
+    /// The initial stack's user range.
+    pub fn stack(&self) -> std::ops::Range<u64> {
+        self.stack.clone()
+    }
+}
+
+/// Finishes an exec's layout: the interpreter at the top of the mmap
+/// window, the vDSO gap below it, and the break's limit.
+///
+/// Linux maps the interpreter first, top-down below `mmap_base`, so it sits
+/// at the window's top whatever the main image's size. One linked above
+/// where the window can bias it is refused by name rather than loaded at a
+/// wrapped address. A dynamic program always gets a window from any arena
+/// that can run it, so an interpreter with [`ExecSpace::Identity`] is a
+/// caller error and is refused the same way.
+pub fn finish_exec_layout(
+    main: PlannedMainImage,
+    interpreter: Option<(&[u8], &ImagePlan)>,
+    space: ExecSpace,
+    stack: std::ops::Range<u64>,
+    reserved_end: u64,
+) -> Result<ExecLayout> {
+    let (mmap, identity_end) = match &space {
+        ExecSpace::Window { mmap, identity_end } => (mmap.clone(), Some(*identity_end)),
+        ExecSpace::Identity { mmap } => (mmap.clone(), None),
+    };
+    let mut entry = main.entry();
+    let mut at_base = 0;
+    let mut reserved_gap = None;
+    let mut placed = None;
+    if identity_end.is_some() {
+        let below = match interpreter {
+            Some((image, elf)) => {
+                let (first, end) = elf.load_span()?;
+                let span = end - first;
+                let bias_error = || unsupported("interpreter segments lie above the mmap window");
+                let start = mmap.end.checked_sub(span).ok_or_else(bias_error)?;
+                // The window is the caller's to size, so one too small for
+                // the interpreter refuses here rather than placing ld.so
+                // over the memory below it.
+                if start < mmap.start {
+                    return Err(bias_error());
+                }
+                let bias = start.checked_sub(first).ok_or_else(bias_error)?;
+                let relocated =
+                    elf.relocate(image, &|address| bias.checked_add(address), reserved_end)?;
+                entry = bias
+                    .checked_add(elf.entry())
+                    .ok_or_else(|| unsupported("interpreter entry point overflow"))?;
+                at_base = bias;
+                placed = Some(relocated);
+                start
+            }
+            None => mmap.end,
+        };
+        let gap_start = below
+            .checked_sub(VDSO_GAP)
+            .filter(|gap| *gap >= mmap.start)
+            .ok_or_else(|| unsupported("no room for the vDSO gap"))?;
+        reserved_gap = Some(gap_start..below);
+    } else if interpreter.is_some() {
+        return Err(unsupported(
+            "interpreter segments lie above the mmap window",
+        ));
+    }
+    let brk_limit = match (&main.placement, identity_end) {
+        (MainPlacement::PieWindow { window, .. }, _) => window.end,
+        (_, Some(identity_end)) => identity_end,
+        (_, None) => mmap.start,
+    };
+    Ok(ExecLayout {
+        main,
+        interpreter: placed,
+        entry,
+        at_base,
+        brk_limit,
+        mmap,
+        reserved_gap,
+        stack,
+    })
 }
 
 fn align_up(value: u64, alignment: u64) -> Result<u64> {
@@ -791,5 +1117,191 @@ mod tests {
         let placed = plan.relocate(&image, &|a| Some(a), 0x1_0000).unwrap();
         assert_eq!(placed.segments().len(), 2);
         assert_eq!(placed.image_end(), LOAD + 0x2000);
+    }
+
+    fn dyn_image(vaddr: u64) -> Vec<u8> {
+        let mut image = test_elf();
+        put16(&mut image, 16, ET_DYN);
+        put64(&mut image, 24, vaddr);
+        put64(&mut image, 80, vaddr);
+        put64(&mut image, 88, vaddr);
+        image
+    }
+
+    #[test]
+    fn a_layout_holds_only_user_addresses() {
+        const MMAP: std::ops::Range<u64> = 0x7000_0000_0000..0x7000_1000_0000;
+        const STACK: std::ops::Range<u64> = 0x7fff_ff80_0000..0x7fff_ffff_f000;
+        let image = test_elf();
+        let elf = plan_image(&image, ImageKind::Main).unwrap();
+        let main = || {
+            plan_main_image(&image, &elf, MainPlacement::Identity { bias: 0 }, 0x1_0000).unwrap()
+        };
+        assert_eq!(main().end_data(), LOAD + 1);
+        assert_eq!(main().start_brk(), LOAD + 0x2000);
+
+        // An interpreter linked above zero sits at the window's top, and
+        // AT_BASE is its bias rather than where it starts.
+        let interpreter = dyn_image(0x1_0000);
+        let interpreter_elf = plan_image(&interpreter, ImageKind::Interpreter).unwrap();
+        let layout = finish_exec_layout(
+            main(),
+            Some((&interpreter, &interpreter_elf)),
+            ExecSpace::Window {
+                mmap: MMAP,
+                identity_end: 0x400_0000,
+            },
+            STACK,
+            0x1_0000,
+        )
+        .unwrap();
+        assert_eq!(layout.entry(), MMAP.end - 0x2000);
+        assert_eq!(layout.at_base(), MMAP.end - 0x2000 - 0x1_0000);
+        assert_eq!(
+            layout.interpreter().unwrap().segments()[0].start(),
+            MMAP.end - 0x2000
+        );
+        assert_eq!(
+            layout.reserved_gap(),
+            Some(MMAP.end - 0x2000 - VDSO_GAP..MMAP.end - 0x2000)
+        );
+        assert_eq!(layout.brk_limit(), 0x400_0000);
+        assert_eq!(layout.stack(), STACK);
+
+        // Without an interpreter the gap takes the window's top instead.
+        let layout = finish_exec_layout(
+            main(),
+            None,
+            ExecSpace::Window {
+                mmap: MMAP,
+                identity_end: 0x400_0000,
+            },
+            STACK,
+            0x1_0000,
+        )
+        .unwrap();
+        assert_eq!(layout.entry(), LOAD);
+        assert_eq!(layout.at_base(), 0);
+        assert_eq!(layout.reserved_gap(), Some(MMAP.end - VDSO_GAP..MMAP.end));
+
+        // Identity memory without a window leaves no gap, and the break
+        // stops where mappings start.
+        let layout = finish_exec_layout(
+            main(),
+            None,
+            ExecSpace::Identity {
+                mmap: 0x30_2000..0x30_3000,
+            },
+            STACK,
+            0x1_0000,
+        )
+        .unwrap();
+        assert_eq!(layout.reserved_gap(), None);
+        assert_eq!(layout.brk_limit(), 0x30_2000);
+
+        // One linked above where the window can bias it is refused by name.
+        let high = dyn_image(0x7000_1000_0000);
+        let high_elf = plan_image(&high, ImageKind::Interpreter).unwrap();
+        refused(
+            finish_exec_layout(
+                main(),
+                Some((&high, &high_elf)),
+                ExecSpace::Window {
+                    mmap: MMAP,
+                    identity_end: 0x400_0000,
+                },
+                STACK,
+                0x1_0000,
+            ),
+            "interpreter segments lie above the mmap window",
+            "interpreter above the window",
+        );
+
+        // A window too small for the interpreter, or for the gap below it,
+        // refuses instead of placing either over the memory below it. The
+        // caller sizes the window, so this function can't trust its size.
+        for (window, expected, name) in [
+            (
+                0x7000_0000_0000..0x7000_0000_1000,
+                "interpreter segments lie above the mmap window",
+                "interpreter wider than the window",
+            ),
+            (
+                0x7000_0000_0000..0x7000_0000_4000,
+                "no room for the vDSO gap",
+                "gap below the window",
+            ),
+        ] {
+            refused(
+                finish_exec_layout(
+                    main(),
+                    Some((&interpreter, &interpreter_elf)),
+                    ExecSpace::Window {
+                        mmap: window,
+                        identity_end: 0x400_0000,
+                    },
+                    STACK,
+                    0x1_0000,
+                ),
+                expected,
+                name,
+            );
+        }
+        // Without an interpreter, a window narrower than the gap refuses
+        // the same way.
+        refused(
+            finish_exec_layout(
+                main(),
+                None,
+                ExecSpace::Window {
+                    mmap: 0x7000_0000_0000..0x7000_0000_4000,
+                    identity_end: 0x400_0000,
+                },
+                STACK,
+                0x1_0000,
+            ),
+            "no room for the vDSO gap",
+            "gap wider than the window",
+        );
+    }
+
+    #[test]
+    fn a_pie_window_bounds_the_break_and_may_wrap_its_bias() {
+        // Linux rounds the base down to the largest alignment, and an image
+        // linked above it moves down to the base.
+        let mut aligned = dyn_image(0x1000);
+        put64(&mut aligned, 112, 0x20_0000);
+        let elf = plan_image(&aligned, ImageKind::Main).unwrap();
+        assert_eq!(interpreted_pie_start(&elf).unwrap(), 0x5555_5540_0000);
+        let image = dyn_image(0x6000_0000_0000);
+        let elf = plan_image(&image, ImageKind::Main).unwrap();
+        assert_eq!(interpreted_pie_start(&elf).unwrap(), PIE_BASE);
+        let window = (PIE_BASE & !0x1f_ffff)..(PIE_BASE & !0x1f_ffff) + 0x100_0000;
+        let main = plan_main_image(
+            &image,
+            &elf,
+            MainPlacement::PieWindow {
+                start: PIE_BASE,
+                window: window.clone(),
+            },
+            0x1_0000,
+        )
+        .unwrap();
+        assert_eq!(main.entry(), PIE_BASE);
+        assert_eq!(main.relocated().segments()[0].start(), PIE_BASE);
+        let layout = finish_exec_layout(
+            main,
+            None,
+            ExecSpace::Window {
+                mmap: 0x7000_0000_0000..0x7000_1000_0000,
+                identity_end: 0x400_0000,
+            },
+            0x7fff_ff80_0000..0x7fff_ffff_f000,
+            0x1_0000,
+        )
+        .unwrap();
+        // The window wins over the identity end, which is the first of the
+        // break limit's three sources.
+        assert_eq!(layout.brk_limit(), window.end);
     }
 }
