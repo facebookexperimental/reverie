@@ -14,15 +14,15 @@ use super::*;
 // descriptor registration. The anonymous file's contents are guest-controlled
 // and its guest fd is allocated deterministically, so the result carries no host
 // pid/address/time; the host kernel validates flags and the name length.
-pub(super) fn memfd_create(
-    memory: &GuestMemory,
+pub(super) fn memfd_create<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
     // The kernel bounds the name at 249 bytes (excluding NUL) and prepends
     // "memfd:"; read a little past that so an over-long name reaches the host,
     // which returns EINVAL just as a native call would.
-    let name = match read_c_string(&ProviderMemory(memory), args[0], 256) {
+    let name = match read_c_string(memory, args[0], 256) {
         Ok(name) => name,
         Err(error) => return read_c_string_errno(error),
     };
@@ -128,12 +128,16 @@ pub(super) fn ftruncate(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review held-descriptor path truncate delegation.
-pub(super) fn truncate(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn truncate<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let length = args[1] as libc::off_t;
     if length < 0 {
         return negative_errno(libc::EINVAL);
     }
-    let path = match read_c_string(&ProviderMemory(memory), args[0], 4096) {
+    let path = match read_c_string(memory, args[0], 4096) {
         Ok(path) if !path.is_empty() => path,
         Ok(_) => return negative_errno(libc::ENOENT),
         Err(error) => return read_c_string_errno(error),
@@ -337,11 +341,19 @@ pub(super) fn sync_file_range(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
     }
 }
 
-pub(super) fn open(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn open<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     open_file(memory, state, libc::AT_FDCWD, args[0], args[1], args[2])
 }
 
-pub(super) fn openat(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn openat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     open_file(
         memory,
         state,
@@ -360,13 +372,17 @@ pub(super) fn openat(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[
 // previously fell through to `ENOSYS`. Delegating to `open_file` reuses the
 // existing create/procfs/umask handling so the behavior matches the equivalent
 // `open`/`openat` call exactly.
-pub(super) fn creat(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn creat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let flags = (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64;
     open_file(memory, state, libc::AT_FDCWD, args[0], flags, args[1])
 }
 
-fn open_file(
-    memory: &GuestMemory,
+fn open_file<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -388,7 +404,7 @@ fn open_file(
     {
         return negative_errno(libc::EINVAL);
     }
-    let path = match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+    let path = match read_c_string(memory, path_address, 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
@@ -1275,15 +1291,14 @@ fn ensure_mutation_dirfd_not_synthetic_procfs(
     Ok(())
 }
 
-pub(super) fn read_path_at(
-    memory: &GuestMemory,
+pub(super) fn read_path_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     address: u64,
     allow_empty: bool,
 ) -> Result<(RawFd, CString), i64> {
-    let path =
-        read_c_string(&ProviderMemory(memory), address, 4096).map_err(read_c_string_errno)?;
+    let path = read_c_string(memory, address, 4096).map_err(read_c_string_errno)?;
     if path.is_empty() && !allow_empty {
         return Err(negative_errno(libc::ENOENT));
     }
@@ -1293,8 +1308,8 @@ pub(super) fn read_path_at(
     Ok((host_dirfd, path))
 }
 
-pub(super) fn mkdir_at(
-    memory: &GuestMemory,
+pub(super) fn mkdir_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -1315,8 +1330,8 @@ pub(super) fn mkdir_at(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review last-link identity downgrade semantics.
-pub(super) fn unlink_at(
-    memory: &GuestMemory,
+pub(super) fn unlink_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -1357,8 +1372,8 @@ pub(super) fn unlink_at(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review rename-replacement identity downgrade semantics.
-pub(super) fn rename_at(
-    memory: &GuestMemory,
+pub(super) fn rename_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     old_guest_dirfd: libc::c_int,
     old_path_address: u64,
@@ -1430,8 +1445,8 @@ pub(super) fn rename_at(
     }
 }
 
-pub(super) fn link_at(
-    memory: &GuestMemory,
+pub(super) fn link_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     old_guest_dirfd: libc::c_int,
     old_path_address: u64,
@@ -1491,14 +1506,14 @@ pub(super) fn link_at(
     zero_or_errno(result)
 }
 
-pub(super) fn symlink_at(
-    memory: &GuestMemory,
+pub(super) fn symlink_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     target_address: u64,
     new_guest_dirfd: libc::c_int,
     new_path_address: u64,
 ) -> i64 {
-    let target = match read_c_string(&ProviderMemory(memory), target_address, 4096) {
+    let target = match read_c_string(memory, target_address, 4096) {
         Ok(target) => match CString::new(target) {
             Ok(target) => target,
             Err(_) => return negative_errno(libc::EINVAL),
@@ -1561,8 +1576,8 @@ fn mode_locked_carrier(state: &LoadedStaticElf, guest_fd: libc::c_int) -> bool {
             .is_some_and(|identity| identity.timestamps == IdentityTimestamps::ProcSnapshot)
 }
 
-pub(super) fn fchmodat(
-    memory: &GuestMemory,
+pub(super) fn fchmodat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -1585,7 +1600,7 @@ pub(super) fn fchmodat(
     // EACCES. A run with the setting off keeps the EACCES it always had.
     if allow_empty && state.host_metadata_timestamps && state.proc_files.contains_key(&guest_dirfd)
     {
-        match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+        match read_c_string(memory, path_address, 4096) {
             Ok(path) if path.is_empty() => return negative_errno(libc::EPERM),
             Ok(_) => {}
             Err(error) => return read_c_string_errno(error),
@@ -1659,8 +1674,8 @@ pub(super) fn fchmodat(
     zero_or_errno(result as libc::c_int)
 }
 
-pub(super) fn mknod_at(
-    memory: &GuestMemory,
+pub(super) fn mknod_at<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -1692,7 +1707,11 @@ pub(super) fn mknod_at(
 // filesystems while remaining independent of host wall time.
 pub(super) const DETERMINISTIC_METADATA_SECONDS: libc::time_t = 1_640_995_199;
 
-pub(super) fn utimensat(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn utimensat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let raw_flags = args[3] as libc::c_int;
     let allowed_flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
     if raw_flags & !allowed_flags != 0 {
@@ -1701,7 +1720,7 @@ pub(super) fn utimensat(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u
     let requested_times = if args[2] == 0 {
         None
     } else {
-        match read_guest_struct::<[libc::timespec; 2]>(&ProviderMemory(memory), args[2]) {
+        match read_guest_struct::<[libc::timespec; 2]>(memory, args[2]) {
             Ok(times) => Some(times),
             Err(error) => return error,
         }
@@ -1820,7 +1839,11 @@ pub(super) fn utimensat(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u
 /// same walk; it marks a removed directory, Linux's d_unlinked test, with a
 /// " (deleted)" suffix, and a zero link count tells that from a directory
 /// really named that way.
-pub(super) fn getcwd(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn getcwd<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let fd = state.fs_context.cwd_fd.as_raw_fd();
     let path = canonical_fd_path(fd);
     let maybe_removed = match &path {
@@ -1852,7 +1875,7 @@ pub(super) fn getcwd(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
     terminated.push(0);
     // copy_to_user: respects guest write permissions and keeps the copied
     // prefix when a later page faults.
-    match memory.user().copy_to_user(args[0], &terminated) {
+    match memory.copy_to_user(args[0], &terminated) {
         Ok(()) => required as i64,
         Err(_) => negative_errno(libc::EFAULT),
     }
@@ -1867,8 +1890,12 @@ pub(super) fn getcwd(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
 // `getcwd` walks that handle at each call; `state.fs_context.cwd` keeps the path at the
 // last change for the synthetic /proc/self/cwd. An exec looks up a relative name
 // through the handle, never by that path (read_write.rs `exec_lookup`).
-pub(super) fn chdir(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
-    let path = match read_c_string(&ProviderMemory(memory), args[0], 4096) {
+pub(super) fn chdir<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
+    let path = match read_c_string(memory, args[0], 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
@@ -2126,8 +2153,8 @@ fn refuse_o_path_descriptor(host_fd: RawFd) -> Result<(), i64> {
     }
 }
 
-pub(super) fn fcntl(
-    memory: &GuestMemory,
+pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     output: Option<&CapturedOutput>,
@@ -2298,8 +2325,7 @@ pub(super) fn fcntl(
             if let Err(error) = refuse_o_path_descriptor(host_fd) {
                 return error;
             }
-            let mut lock = match read_guest_struct::<libc::flock>(&ProviderMemory(memory), args[2])
-            {
+            let mut lock = match read_guest_struct::<libc::flock>(memory, args[2]) {
                 Ok(lock) => lock,
                 Err(error) => return error,
             };
@@ -2332,8 +2358,7 @@ pub(super) fn fcntl(
             if let Err(error) = refuse_o_path_descriptor(host_fd) {
                 return error;
             }
-            let mut lock = match read_guest_struct::<libc::flock>(&ProviderMemory(memory), args[2])
-            {
+            let mut lock = match read_guest_struct::<libc::flock>(memory, args[2]) {
                 Ok(lock) => lock,
                 Err(error) => return error,
             };
@@ -2352,11 +2377,7 @@ pub(super) fn fcntl(
             // Through the GuestFlock mirror: libc::flock has hidden
             // padding the kernel does not write, so a raw copy would
             // carry this stack frame's padding bytes to the guest.
-            write_struct(
-                &mut ProviderMemory(memory),
-                args[2],
-                &GuestFlock::from(&lock),
-            )
+            write_struct(memory, args[2], &GuestFlock::from(&lock))
         }
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(rrnewton/reverie#318): Review KVM guest pipe-capacity
@@ -2584,15 +2605,20 @@ pub(super) fn close_range(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
     0
 }
 
-pub(super) fn arch_prctl(
-    memory: &mut GuestMemory,
+/// `low_address_end` is the end of the low range whose bases the backend
+/// has always accepted outright, which dispatch supplies because only it
+/// still knows the concrete memory. Linux accepts any user address here;
+/// keeping today's narrower answer is deliberate, and widening it is its
+/// own fix with its own test.
+pub(super) fn arch_prctl<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
+    low_address_end: u64,
 ) -> SyscallAction {
     match args[0] {
         ARCH_SET_FS | ARCH_SET_GS
-            if args[1] < memory.guest_end()
-                || range_is_valid(&ProviderMemory(memory), args[1], 1) =>
+            if args[1] < low_address_end || range_is_valid(memory, args[1], 1) =>
         {
             let (base, segment) = if args[0] == ARCH_SET_FS {
                 state.fs_base = args[1];
@@ -2607,28 +2633,24 @@ pub(super) fn arch_prctl(
             }
         }
         ARCH_SET_FS | ARCH_SET_GS => continue_with(negative_errno(libc::EPERM)),
-        ARCH_GET_FS => continue_with(write_u64(
-            &mut ProviderMemory(memory),
-            args[1],
-            state.fs_base,
-        )),
-        ARCH_GET_GS => continue_with(write_u64(
-            &mut ProviderMemory(memory),
-            args[1],
-            state.gs_base,
-        )),
+        ARCH_GET_FS => continue_with(write_u64(memory, args[1], state.fs_base)),
+        ARCH_GET_GS => continue_with(write_u64(memory, args[1], state.gs_base)),
         _ => continue_with(negative_errno(libc::EINVAL)),
     }
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review shared readlink guest path handling.
-pub(super) fn readlink(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn readlink<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     readlink_at_impl(memory, state, libc::AT_FDCWD, args[0], args[1], args[2])
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review readlinkat guest-dirfd and procfd semantics.
-pub(super) fn readlinkat(
-    memory: &mut GuestMemory,
+pub(super) fn readlinkat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -2668,15 +2690,15 @@ pub(super) fn readlinkat(
 // https://github.com/rrnewton/hermit/issues/4564). Following `/proc/self/exe`
 // (stat, and exec of the retained image, via
 // `crate::proc_mechanics::classify_exe_path`) is not a readlink and stays.
-pub(super) fn readlink_at_impl(
-    memory: &mut GuestMemory,
+pub(super) fn readlink_at_impl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
     output_address: u64,
     raw_capacity: u64,
 ) -> i64 {
-    let path = match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+    let path = match read_c_string(memory, path_address, 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
@@ -2730,7 +2752,7 @@ pub(super) fn readlink_at_impl(
         return io_error(std::io::Error::last_os_error());
     }
     let count = count as usize;
-    match memory.user().write(output_address, &bytes[..count]) {
+    match memory.write_exact(output_address, &bytes[..count]) {
         Ok(()) => count as i64,
         Err(_) => negative_errno(libc::EFAULT),
     }

@@ -1521,10 +1521,7 @@ mod tests {
                 iov_base: 0x400_usize as *mut libc::c_void,
                 iov_len: 128,
             };
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), 0x200, &vector),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), 0x200, &vector), 0);
             let mut guest_message: libc::msghdr = unsafe { std::mem::zeroed() };
             guest_message.msg_iov = 0x200_usize as *mut libc::iovec;
             guest_message.msg_iovlen = 1;
@@ -1532,7 +1529,7 @@ mod tests {
             guest_message.msg_controllen = 128;
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     0x100,
                     &GuestMsghdr::from(&guest_message)
                 ),
@@ -1773,7 +1770,7 @@ mod tests {
             };
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(memory),
+                    &ProviderMemory(memory),
                     address + (index * std::mem::size_of::<libc::iovec>()) as u64,
                     &entry
                 ),
@@ -5877,7 +5874,7 @@ mod tests {
         state.files.insert(4, dst_off);
 
         const OFF: u64 = 0x100;
-        write_struct(&mut ProviderMemory(&memory), OFF, &2i64);
+        write_struct(&ProviderMemory(&memory), OFF, &2i64);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -5948,7 +5945,7 @@ mod tests {
                 .unwrap(),
         );
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        write_struct(&mut ProviderMemory(&memory), OFFSET, &0i64);
+        write_struct(&ProviderMemory(&memory), OFFSET, &0i64);
 
         // Exercise each sendfile descriptor decoder independently while using
         // the same ordinary regular-file routing as an unadorned syscall.
@@ -6369,7 +6366,7 @@ mod tests {
                     .unwrap()
                     .seek(std::io::SeekFrom::Start(1))
                     .unwrap();
-                write_struct(&mut ProviderMemory(&memory), 0x100, &2_i64);
+                write_struct(&ProviderMemory(&memory), 0x100, &2_i64);
                 let result = syscall_result(
                     &mut memory,
                     &mut state,
@@ -6436,7 +6433,7 @@ mod tests {
                 ("null", 0, 2, 2, libc::EBADF),
                 ("null zero count", 0, 2, 0, libc::EBADF),
             ] {
-                write_struct(&mut ProviderMemory(&memory), OFFSET, &offset);
+                write_struct(&ProviderMemory(&memory), OFFSET, &offset);
                 let result = syscall_result(
                     &mut memory,
                     &mut state,
@@ -6598,7 +6595,7 @@ mod tests {
                     ("null signed count bit", 0, 2, 1_u64 << 63, libc::EINVAL),
                     ("null unsigned count maximum", 0, 2, u64::MAX, libc::EINVAL),
                 ] {
-                    write_struct(&mut ProviderMemory(&memory), OFFSET, &offset);
+                    write_struct(&ProviderMemory(&memory), OFFSET, &offset);
                     let result = syscall_result(
                         &mut memory,
                         &mut state,
@@ -6667,7 +6664,7 @@ mod tests {
                 for (offset, count) in
                     [(-1_i64, 2), (i64::MIN, 2), (i64::MAX, 1), (i64::MAX - 1, 2)]
                 {
-                    write_struct(&mut ProviderMemory(&memory), 0x100, &offset);
+                    write_struct(&ProviderMemory(&memory), 0x100, &offset);
                     assert_eq!(
                         syscall_result(
                             &mut memory,
@@ -6818,7 +6815,7 @@ mod tests {
                                     .write_all(&[sentinel])
                                     .unwrap();
                             }
-                            write_struct(&mut ProviderMemory(&memory), OFFSET, &offset);
+                            write_struct(&ProviderMemory(&memory), OFFSET, &offset);
                             let result = syscall_result(
                                 &mut memory,
                                 &mut state,
@@ -6944,7 +6941,7 @@ mod tests {
                 (INACCESSIBLE, 2, 2, libc::EFAULT),
                 (INACCESSIBLE, 2, 0, libc::EFAULT),
             ] {
-                write_struct(&mut ProviderMemory(&memory), OFFSET, &offset);
+                write_struct(&ProviderMemory(&memory), OFFSET, &offset);
                 assert_eq!(
                     syscall_result(
                         &mut memory,
@@ -7121,7 +7118,7 @@ mod tests {
                                 .write_all(&[sentinel])
                                 .unwrap();
                         }
-                        write_struct(&mut ProviderMemory(&memory), OFFSET, &offset);
+                        write_struct(&ProviderMemory(&memory), OFFSET, &offset);
                         let expected = if pointer == INACCESSIBLE {
                             libc::EFAULT
                         } else if backing == "pipe read end" && pointer != 0 {
@@ -7235,7 +7232,7 @@ mod tests {
                     (0, 2, u64::MAX, libc::EBADF),
                     (0xffff_ffff_ffff_f000, 2, 0, libc::EFAULT),
                 ] {
-                    write_struct(&mut ProviderMemory(&memory), 0x200, &offset);
+                    write_struct(&ProviderMemory(&memory), 0x200, &offset);
                     assert_eq!(
                         syscall_result(
                             &mut memory,
@@ -7284,7 +7281,7 @@ mod tests {
                 state.stdin.as_ref().unwrap().as_raw_fd(),
                 libc::STDIN_FILENO
             );
-            let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+            let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             let mut output = CapturedOutput::default();
             for raw_stdin in [0x5a5a_5a5a_0000_0000, 0xffff_ffff_0000_0000] {
                 state
@@ -7293,11 +7290,11 @@ mod tests {
                     .unwrap()
                     .seek(std::io::SeekFrom::Start(1))
                     .unwrap();
-                write_struct(&mut ProviderMemory(&memory), 0x100, &2_i64);
+                write_struct(&ProviderMemory(&memory), 0x100, &2_i64);
                 for (offset, count) in [(0x100, 3), (0, 2)] {
                     assert_eq!(
                         sendfile(
-                            &mut memory,
+                            &mut ProviderMemory(&memory),
                             &state,
                             &[raw_stdin, 3, offset, count, 0, 0],
                             capture.then_some(&mut output),
@@ -7524,7 +7521,7 @@ mod tests {
             l_pid: 1234,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LOCK, &GuestFlock::from(&lock)),
+            write_struct(&ProviderMemory(&memory), LOCK, &GuestFlock::from(&lock)),
             0
         );
         assert_eq!(
@@ -7538,7 +7535,7 @@ mod tests {
         );
         lock.l_pid = 0;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LOCK, &GuestFlock::from(&lock)),
+            write_struct(&ProviderMemory(&memory), LOCK, &GuestFlock::from(&lock)),
             0
         );
         let conflict = syscall_result(
@@ -7554,7 +7551,7 @@ mod tests {
 
         lock.l_type = libc::F_UNLCK as libc::c_short;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LOCK, &GuestFlock::from(&lock)),
+            write_struct(&ProviderMemory(&memory), LOCK, &GuestFlock::from(&lock)),
             0
         );
         assert_eq!(
@@ -7607,7 +7604,7 @@ mod tests {
         };
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 LOCK,
                 &GuestFlock::from(&lock(libc::F_WRLCK, 0, 100, 0))
             ),
@@ -7618,7 +7615,7 @@ mod tests {
         // Outside the locked range: Linux answers F_UNLCK and leaves the rest.
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 LOCK,
                 &GuestFlock::from(&lock(libc::F_WRLCK, 200, 50, 1234))
             ),
@@ -7632,7 +7629,7 @@ mod tests {
         // with l_pid -1 (an OFD holder), never a host pid.
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 LOCK,
                 &GuestFlock::from(&lock(libc::F_RDLCK, 50, 10, 0))
             ),
@@ -7653,7 +7650,7 @@ mod tests {
         // The holder's own description does not conflict with itself.
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 LOCK,
                 &GuestFlock::from(&lock(libc::F_WRLCK, 50, 10, 0))
             ),
@@ -7699,8 +7696,8 @@ mod tests {
         memory.write(BUF_A, b"foo").unwrap();
         memory.write(BUF_B, b"barbaz").unwrap();
         const IOV: u64 = 0x300;
-        write_struct(&mut ProviderMemory(&memory), IOV, &[BUF_A, 3u64]);
-        write_struct(&mut ProviderMemory(&memory), IOV + 16, &[BUF_B, 6u64]);
+        write_struct(&ProviderMemory(&memory), IOV, &[BUF_A, 3u64]);
+        write_struct(&ProviderMemory(&memory), IOV + 16, &[BUF_B, 6u64]);
 
         // writev gathers both iovecs into the pipe.
         assert_eq!(
@@ -7717,8 +7714,8 @@ mod tests {
         const RBUF_A: u64 = 0x400;
         const RBUF_B: u64 = 0x410;
         const RIOV: u64 = 0x500;
-        write_struct(&mut ProviderMemory(&memory), RIOV, &[RBUF_A, 4u64]);
-        write_struct(&mut ProviderMemory(&memory), RIOV + 16, &[RBUF_B, 5u64]);
+        write_struct(&ProviderMemory(&memory), RIOV, &[RBUF_A, 4u64]);
+        write_struct(&ProviderMemory(&memory), RIOV + 16, &[RBUF_B, 5u64]);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -9360,7 +9357,8 @@ mod tests {
         // address validation. The independent 16 MiB supervisor bound then
         // retains that prefix without inventing EINVAL.
         write_guest_iovecs(&mut memory, IOV, &[(DATA, isize::MAX as usize)]);
-        let (bounded, total, kernel_total) = decode_guest_iovecs(&memory, IOV, 1).unwrap();
+        let (bounded, total, kernel_total) =
+            decode_guest_iovecs(&ProviderMemory(&memory), IOV, 1).unwrap();
         assert_eq!(total, MAX_HOST_IO);
         assert_eq!(kernel_total, MAX_RW_COUNT);
         assert_eq!(
@@ -9373,7 +9371,7 @@ mod tests {
         // The same original buffer range is invalid in a multi-entry import.
         write_guest_iovecs(&mut memory, IOV, &[(DATA, isize::MAX as usize), (DATA, 1)]);
         assert_eq!(
-            decode_guest_iovecs(&memory, IOV, 2).err(),
+            decode_guest_iovecs(&ProviderMemory(&memory), IOV, 2).err(),
             Some(negative_errno(libc::EFAULT))
         );
 
@@ -9384,7 +9382,8 @@ mod tests {
             IOV,
             &[(DATA, MAX_HOST_IO), (DATA, 1), (X86_64_GUEST_USER_LIMIT, 0)],
         );
-        let (bounded, total, kernel_total) = decode_guest_iovecs(&memory, IOV, 3).unwrap();
+        let (bounded, total, kernel_total) =
+            decode_guest_iovecs(&ProviderMemory(&memory), IOV, 3).unwrap();
         assert_eq!(total, MAX_HOST_IO);
         assert_eq!(kernel_total, MAX_HOST_IO + 1);
         assert_eq!(bounded.len(), 3);
@@ -13049,10 +13048,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -13067,7 +13063,7 @@ mod tests {
         assert_eq!(poll_fd.revents, 0);
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 POLL_TIMEOUT,
                 &libc::timespec {
                     tv_sec: 0,
@@ -13100,10 +13096,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -13116,10 +13109,7 @@ mod tests {
         let poll_fd: libc::pollfd = read_struct(&memory, POLL_FD);
         assert_eq!(poll_fd.fd, pipe_fds[0]);
         assert_eq!(poll_fd.revents, libc::POLLIN);
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -13240,7 +13230,7 @@ mod tests {
                     .write_raw(0, &vec![0xa5; PAGE_SIZE as usize])
                     .unwrap();
                 assert_eq!(
-                    write_struct(&mut ProviderMemory(&memory), TIMEOUT, &[0_i64; 2]),
+                    write_struct(&ProviderMemory(&memory), TIMEOUT, &[0_i64; 2]),
                     0
                 );
                 let descriptors = [
@@ -13262,7 +13252,7 @@ mod tests {
                     },
                 ];
                 assert_eq!(
-                    write_struct(&mut ProviderMemory(&memory), POLL_FDS, &descriptors),
+                    write_struct(&ProviderMemory(&memory), POLL_FDS, &descriptors),
                     0
                 );
                 let mut original = vec![0; PAGE_SIZE as usize];
@@ -13351,12 +13341,12 @@ mod tests {
                     .write_raw(0, &vec![0xa5; (2 * PAGE_SIZE) as usize])
                     .unwrap();
                 assert_eq!(
-                    write_struct(&mut ProviderMemory(&memory), TIMEOUT, &[0_i64; 2]),
+                    write_struct(&ProviderMemory(&memory), TIMEOUT, &[0_i64; 2]),
                     0
                 );
                 assert_eq!(
                     write_struct(
-                        &mut ProviderMemory(&memory),
+                        &ProviderMemory(&memory),
                         POLL_FD,
                         &libc::pollfd {
                             fd: READY_FD,
@@ -13572,14 +13562,14 @@ mod tests {
             tv_nsec: 0,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_TIMEOUT, &long_timeout),
+            write_struct(&ProviderMemory(&memory), POLL_TIMEOUT, &long_timeout),
             0
         );
 
         // Masked ppoll on a ready descriptor returns the ready count. Before this
         // fix the masked branch returned ENOSYS unconditionally.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -13609,7 +13599,7 @@ mod tests {
         // the call would return 1, so this assertion fails closed and pins the
         // EFAULT path in place.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -13631,7 +13621,7 @@ mod tests {
 
         // A wrong sigset size is rejected before any polling.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -13657,11 +13647,11 @@ mod tests {
             tv_nsec: 1_000_000_000,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_TIMEOUT, &bad_timeout),
+            write_struct(&ProviderMemory(&memory), POLL_TIMEOUT, &bad_timeout),
             0
         );
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -13700,13 +13690,13 @@ mod tests {
             tv_nsec: 1_000_000,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_TIMEOUT, &short_timeout),
+            write_struct(&ProviderMemory(&memory), POLL_TIMEOUT, &short_timeout),
             0
         );
 
         // Masked ppoll that would block fails closed with ENOSYS.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -13729,7 +13719,7 @@ mod tests {
         // The unmasked path on the same empty descriptor times out (0), never
         // ENOSYS -- only the masked path fails closed.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -13809,7 +13799,7 @@ mod tests {
             tv_nsec: 1_000_000_000,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), TIMEOUT, &malformed_timeout),
+            write_struct(&ProviderMemory(&memory), TIMEOUT, &malformed_timeout),
             0
         );
 
@@ -13843,10 +13833,7 @@ mod tests {
             sigmask: SIGNAL_MASK,
             sigsetsize: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OUTER, &bad_size),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), OUTER, &bad_size), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -13863,7 +13850,7 @@ mod tests {
             sigsetsize: KERNEL_SIGSET_SIZE as u64,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OUTER, &inaccessible_mask),
+            write_struct(&ProviderMemory(&memory), OUTER, &inaccessible_mask),
             0
         );
         assert_eq!(
@@ -13877,7 +13864,7 @@ mod tests {
         );
 
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), TIMEOUT, &valid_timeout),
+            write_struct(&ProviderMemory(&memory), TIMEOUT, &valid_timeout),
             0
         );
         let wrong_size_and_inaccessible = Pselect6SigmaskArg {
@@ -13886,7 +13873,7 @@ mod tests {
         };
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 OUTER,
                 &wrong_size_and_inaccessible
             ),
@@ -13902,7 +13889,7 @@ mod tests {
             negative_errno(libc::EINVAL)
         );
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OUTER, &inaccessible_mask),
+            write_struct(&ProviderMemory(&memory), OUTER, &inaccessible_mask),
             0
         );
         assert_eq!(
@@ -13922,7 +13909,7 @@ mod tests {
             sigsetsize: u64::MAX,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OUTER, &null_mask_bad_size),
+            write_struct(&ProviderMemory(&memory), OUTER, &null_mask_bad_size),
             0
         );
         assert_eq!(
@@ -14017,7 +14004,7 @@ mod tests {
             sigsetsize: KERNEL_SIGSET_SIZE as u64,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OUTER, &valid_mask),
+            write_struct(&ProviderMemory(&memory), OUTER, &valid_mask),
             0
         );
         assert_result_without_mutation(
@@ -14030,7 +14017,7 @@ mod tests {
         assert_refused_without_mutation(&mut memory, &mut state, [0, 0, 0, 0, 0, 0]);
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMEOUT,
                 &libc::timespec {
                     tv_sec: 0,
@@ -14425,7 +14412,7 @@ mod tests {
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMEOUT,
                 &libc::timespec {
                     tv_sec: 0,
@@ -14934,7 +14921,7 @@ mod tests {
         memory.write(MASK, &mask.to_bytes()).unwrap();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMEOUT,
                 &libc::timespec {
                     tv_sec: 0,
@@ -15057,7 +15044,7 @@ mod tests {
                 let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
                 assert_eq!(
                     write_struct(
-                        &mut ProviderMemory(&memory),
+                        &ProviderMemory(&memory),
                         TIMEOUT,
                         &libc::timespec {
                             tv_sec: 0,
@@ -15152,10 +15139,7 @@ mod tests {
 
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), ADDRESS, &address),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), ADDRESS, &address), 0);
         let server = syscall_result(
             &mut memory,
             &mut state,
@@ -15230,10 +15214,7 @@ mod tests {
             sun_path: [0; 108],
         };
         let request_length = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), ADDRESS, &request),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), ADDRESS, &request), 0);
 
         for socket_type in [libc::SOCK_STREAM, libc::SOCK_DGRAM, libc::SOCK_SEQPACKET] {
             let fd = syscall_result(
@@ -15257,7 +15238,7 @@ mod tests {
 
             let capacity = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
             assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), OBSERVED_LEN, &capacity),
+                write_struct(&ProviderMemory(&memory), OBSERVED_LEN, &capacity),
                 0
             );
             assert_eq!(
@@ -15398,14 +15379,14 @@ mod tests {
             iov_base: RECEIVED as usize as *mut libc::c_void,
             iov_len: 8,
         };
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), IOV, &iov), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOV, &iov), 0);
         // SAFETY: an all-zero msghdr is valid; its pointers name guest addresses.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
         message.msg_iov = IOV as usize as *mut libc::iovec;
         message.msg_iovlen = 1;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 MESSAGE,
                 &GuestMsghdr::from(&message)
             ),
@@ -15585,10 +15566,7 @@ mod tests {
             iov_base: BYTE as usize as *mut libc::c_void,
             iov_len: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), EMPTY_IOV, &empty),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), EMPTY_IOV, &empty), 0);
         for kind in [libc::SOCK_SEQPACKET, libc::SOCK_DGRAM, libc::SOCK_STREAM] {
             assert_eq!(
                 syscall_result(
@@ -15817,7 +15795,7 @@ mod tests {
                                     iov_base: buffer as usize as *mut libc::c_void,
                                     iov_len: 2,
                                 };
-                                assert_eq!(write_struct(&mut ProviderMemory(memory), IOV, &iov), 0);
+                                assert_eq!(write_struct(&ProviderMemory(memory), IOV, &iov), 0);
                                 // SAFETY: an all-zero msghdr is valid; its
                                 // pointers name guest addresses.
                                 let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -15825,7 +15803,7 @@ mod tests {
                                 message.msg_iovlen = 1;
                                 assert_eq!(
                                     write_struct(
-                                        &mut ProviderMemory(memory),
+                                        &ProviderMemory(memory),
                                         MESSAGE,
                                         &GuestMsghdr::from(&message)
                                     ),
@@ -16001,10 +15979,7 @@ mod tests {
                 iov_base: BYTES as usize as *mut libc::c_void,
                 iov_len: 8,
             };
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), IOV, &sent_iov),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), IOV, &sent_iov), 0);
             // SAFETY: an all-zero msghdr is valid; its pointers name guest
             // addresses.
             let mut sent: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -16012,11 +15987,7 @@ mod tests {
             sent.msg_iov = IOV as usize as *mut libc::iovec;
             sent.msg_iovlen = 1;
             assert_eq!(
-                write_struct(
-                    &mut ProviderMemory(&memory),
-                    MESSAGE,
-                    &GuestMsghdr::from(&sent)
-                ),
+                write_struct(&ProviderMemory(&memory), MESSAGE, &GuestMsghdr::from(&sent)),
                 0
             );
             assert_eq!(
@@ -16034,7 +16005,7 @@ mod tests {
                 iov_base: name_field as usize as *mut libc::c_void,
                 iov_len: 8,
             };
-            assert_eq!(write_struct(&mut ProviderMemory(&memory), IOV, &iov), 0);
+            assert_eq!(write_struct(&ProviderMemory(&memory), IOV, &iov), 0);
             // SAFETY: an all-zero mmsghdr is valid; its pointers name guest
             // addresses.
             let mut entry: libc::mmsghdr = unsafe { std::mem::zeroed() };
@@ -16043,7 +16014,7 @@ mod tests {
             entry.msg_hdr.msg_iovlen = 1;
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     MESSAGE,
                     &GuestMmsghdr::from(&entry)
                 ),
@@ -16245,7 +16216,7 @@ mod tests {
                 iov_base: PAYLOAD as usize as *mut libc::c_void,
                 iov_len: 8,
             };
-            assert_eq!(write_struct(&mut ProviderMemory(&memory), IOV, &iov), 0);
+            assert_eq!(write_struct(&ProviderMemory(&memory), IOV, &iov), 0);
             // SAFETY: an all-zero mmsghdr is valid; its pointers name guest
             // addresses, and its control buffer is its own header.
             let mut entry: libc::mmsghdr = unsafe { std::mem::zeroed() };
@@ -16255,7 +16226,7 @@ mod tests {
             entry.msg_hdr.msg_controllen = std::mem::size_of::<libc::msghdr>();
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     MESSAGE,
                     &GuestMmsghdr::from(&entry)
                 ),
@@ -16323,10 +16294,7 @@ mod tests {
         let address_length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
 
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), ADDRESS, &address),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), ADDRESS, &address), 0);
         let mut executor = ElfExecutor::new(test_state(&root.0), false);
         let server = executor.execute(
             &SyscallRequest::new(
@@ -16425,11 +16393,11 @@ mod tests {
             sin_zero: [0; 8],
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), BIND_ADDRESS, &address),
+            write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &address),
             0
         );
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), REUSE_ADDRESS, &1_i32),
+            write_struct(&ProviderMemory(&memory), REUSE_ADDRESS, &1_i32),
             0
         );
 
@@ -16507,7 +16475,7 @@ mod tests {
         );
         let address_length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &address_length),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &address_length),
             0
         );
         assert_eq!(
@@ -16584,12 +16552,12 @@ mod tests {
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         if domain == libc::AF_INET {
             assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), BIND_ADDRESS, &loopback_v4),
+                write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &loopback_v4),
                 0
             );
         } else {
             assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), BIND_ADDRESS, &loopback_v6),
+                write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &loopback_v6),
                 0
             );
         }
@@ -16625,7 +16593,7 @@ mod tests {
         // (network byte order) port for the client's connect target.
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 NAME_LENGTH,
                 &(sockaddr_len as libc::socklen_t)
             ),
@@ -16649,11 +16617,7 @@ mod tests {
                 ..loopback_v4
             };
             assert_eq!(
-                write_struct(
-                    &mut ProviderMemory(&memory),
-                    CONNECT_ADDRESS,
-                    &connect_address
-                ),
+                write_struct(&ProviderMemory(&memory), CONNECT_ADDRESS, &connect_address),
                 0
             );
         } else {
@@ -16664,11 +16628,7 @@ mod tests {
                 ..loopback_v6
             };
             assert_eq!(
-                write_struct(
-                    &mut ProviderMemory(&memory),
-                    CONNECT_ADDRESS,
-                    &connect_address
-                ),
+                write_struct(&ProviderMemory(&memory), CONNECT_ADDRESS, &connect_address),
                 0
             );
         }
@@ -16702,7 +16662,7 @@ mod tests {
 
         // Move one datagram to prove the accepted connection is live.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), PAYLOAD, b"ping\0"),
+            write_struct(&ProviderMemory(&memory), PAYLOAD, b"ping\0"),
             0
         );
         assert_eq!(
@@ -16815,7 +16775,7 @@ mod tests {
         let root = TestDir::new();
         let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), BIND_ADDRESS, &loopback),
+            write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &loopback),
             0
         );
         let mut executor = ElfExecutor::new(test_state(&root.0), false);
@@ -16850,7 +16810,7 @@ mod tests {
         );
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 NAME_LENGTH,
                 &(sockaddr_len as libc::socklen_t)
             ),
@@ -16873,11 +16833,7 @@ mod tests {
             ..loopback
         };
         assert_eq!(
-            write_struct(
-                &mut ProviderMemory(&memory),
-                CONNECT_ADDRESS,
-                &connect_address
-            ),
+            write_struct(&ProviderMemory(&memory), CONNECT_ADDRESS, &connect_address),
             0
         );
         let client = executor.execute(
@@ -16909,7 +16865,7 @@ mod tests {
         let info_size = std::mem::size_of::<libc::tcp_info>();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 INFO_LENGTH,
                 &(info_size as libc::socklen_t)
             ),
@@ -17005,7 +16961,7 @@ mod tests {
         address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         address.nl_pid = PORT_ID;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), BIND_ADDRESS, &address),
+            write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &address),
             0
         );
 
@@ -17042,7 +16998,7 @@ mod tests {
 
         let result_length = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &result_length),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &result_length),
             0
         );
         assert_eq!(
@@ -17077,7 +17033,7 @@ mod tests {
         assert_eq!(socket_fd, 3);
 
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &0_u32),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &0_u32),
             0
         );
         assert_eq!(
@@ -17101,7 +17057,7 @@ mod tests {
         for capacity in 1_u32..=3 {
             memory.write(RESULT, &[0xa5; 8]).unwrap();
             assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &capacity),
+                write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &capacity),
                 0
             );
             assert_eq!(
@@ -17136,7 +17092,7 @@ mod tests {
 
         let full_length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &full_length),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &full_length),
             0
         );
         assert_eq!(
@@ -17166,7 +17122,7 @@ mod tests {
 
         memory.write(RESULT, &[0xa5; 8]).unwrap();
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &8_u32),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &8_u32),
             0
         );
         assert_eq!(
@@ -17193,7 +17149,7 @@ mod tests {
 
         let invalid_length = u32::MAX;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &invalid_length),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &invalid_length),
             0
         );
         assert_eq!(
@@ -17244,14 +17200,11 @@ mod tests {
             option: libc::c_int,
         ) -> libc::c_int {
             assert_eq!(
-                write_struct(&mut ProviderMemory(memory), VALUE, &0x5a5a_5a5a_i32),
+                write_struct(&ProviderMemory(memory), VALUE, &0x5a5a_5a5a_i32),
                 0
             );
             let length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            assert_eq!(
-                write_struct(&mut ProviderMemory(memory), LENGTH, &length),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(memory), LENGTH, &length), 0);
             assert_eq!(
                 syscall_result(
                     memory,
@@ -17285,7 +17238,7 @@ mod tests {
             value: libc::c_int,
             raw_length: u64,
         ) {
-            assert_eq!(write_struct(&mut ProviderMemory(memory), VALUE, &value), 0);
+            assert_eq!(write_struct(&ProviderMemory(memory), VALUE, &value), 0);
             assert_eq!(
                 syscall_result(
                     memory,
@@ -17479,7 +17432,7 @@ mod tests {
             1
         );
 
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), VALUE, &4_u32), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &4_u32), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -17528,14 +17481,8 @@ mod tests {
 
             let sentinel = 0x5a5a_5a5a_i32;
             let length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), VALUE, &sentinel),
-                0
-            );
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), LENGTH, &length),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &sentinel), 0);
+            assert_eq!(write_struct(&ProviderMemory(&memory), LENGTH, &length), 0);
             assert_eq!(
                 syscall_result(
                     &mut memory,
@@ -17599,7 +17546,7 @@ mod tests {
 
         let full_length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LENGTH, &full_length),
+            write_struct(&ProviderMemory(&memory), LENGTH, &full_length),
             0
         );
         assert_eq!(
@@ -17921,10 +17868,7 @@ mod tests {
             option: libc::c_int,
             capacity: libc::socklen_t,
         ) -> i64 {
-            assert_eq!(
-                write_struct(&mut ProviderMemory(memory), LENGTH, &capacity),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(memory), LENGTH, &capacity), 0);
             syscall_result(
                 memory,
                 state,
@@ -18394,10 +18338,7 @@ mod tests {
             l_onoff: 1,
             l_linger: 5,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), VALUE, &linger),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &linger), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -18571,10 +18512,7 @@ mod tests {
             // The host really does answer this option.
             let _host_value = host_int_option(tcp_host, level, option);
             let sentinel = 0x5a5a_5a5a_i32;
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), VALUE, &sentinel),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &sentinel), 0);
             assert_eq!(
                 guest_option(&mut memory, &mut state, tcp_fd, level, option, 4),
                 negative_errno(libc::ENOPROTOOPT),
@@ -18590,7 +18528,7 @@ mod tests {
         // faults before the family refusal.
         let sentinel_pair = [-7_i32, -8];
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), PAIR, &sentinel_pair),
+            write_struct(&ProviderMemory(&memory), PAIR, &sentinel_pair),
             0
         );
         assert_eq!(
@@ -18705,7 +18643,7 @@ mod tests {
             memory.write(VALUE, input).unwrap();
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(memory),
+                    &ProviderMemory(memory),
                     LENGTH,
                     &(input.len() as libc::socklen_t),
                 ),
@@ -18918,11 +18856,8 @@ mod tests {
         ) {
             for number in CALLS {
                 memory.write(VALUE, &[0xa5; 128]).unwrap();
-                assert_eq!(write_struct(&mut ProviderMemory(memory), VALUE, &1_i32), 0);
-                assert_eq!(
-                    write_struct(&mut ProviderMemory(memory), LENGTH, &128_u32),
-                    0
-                );
+                assert_eq!(write_struct(&ProviderMemory(memory), VALUE, &1_i32), 0);
+                assert_eq!(write_struct(&ProviderMemory(memory), LENGTH, &128_u32), 0);
                 let args = arguments(number, fd, VALUE, LENGTH);
                 let result = if let Some(output) = output.as_deref_mut() {
                     syscall_result_with_output(memory, state, output, number, args)
@@ -18964,7 +18899,7 @@ mod tests {
             // The same labelled descriptor is a real socket without capture.
             // This prevents an ambient pipe from making the refusal pass.
             assert_real_socket(&mut memory, &mut state, None, HIGH_WORD | fd as u64);
-            assert_eq!(write_struct(&mut ProviderMemory(&memory), VALUE, &0_i32), 0);
+            assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &0_i32), 0);
             assert_eq!(
                 syscall_result(
                     &mut memory,
@@ -19001,11 +18936,8 @@ mod tests {
                         (VALUE, u64::MAX),
                     ] {
                         memory.write(VALUE, &[0xa5; 0x200]).unwrap();
-                        assert_eq!(write_struct(&mut ProviderMemory(&memory), VALUE, &1_i32), 0);
-                        assert_eq!(
-                            write_struct(&mut ProviderMemory(&memory), LENGTH, &128_u32),
-                            0
-                        );
+                        assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &1_i32), 0);
+                        assert_eq!(write_struct(&ProviderMemory(&memory), LENGTH, &128_u32), 0);
                         let mut before = [0; 0x200];
                         memory.read(VALUE, &mut before).unwrap();
                         assert_eq!(
@@ -19109,10 +19041,7 @@ mod tests {
         let unnamed_length = std::mem::size_of::<libc::sa_family_t>() as libc::socklen_t;
 
         for number in [libc::SYS_getsockname, libc::SYS_getpeername] {
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), LENGTH, &0_u32),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), LENGTH, &0_u32), 0);
             assert_eq!(
                 syscall_result(
                     &mut memory,
@@ -19128,10 +19057,7 @@ mod tests {
             );
 
             memory.write(ADDRESS, &[0xa5; 8]).unwrap();
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), LENGTH, &1_u32),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), LENGTH, &1_u32), 0);
             assert_eq!(
                 syscall_result(
                     &mut memory,
@@ -19150,10 +19076,7 @@ mod tests {
                 unnamed_length
             );
 
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), OVERLAP, &4_u32),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), OVERLAP, &4_u32), 0);
             assert_eq!(
                 syscall_result(
                     &mut memory,
@@ -19170,7 +19093,7 @@ mod tests {
             );
 
             assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), LENGTH, &(i32::MAX as u32)),
+                write_struct(&ProviderMemory(&memory), LENGTH, &(i32::MAX as u32)),
                 0
             );
             assert_eq!(
@@ -19189,7 +19112,7 @@ mod tests {
 
             for invalid_length in [0x8000_0000_u32, u32::MAX] {
                 assert_eq!(
-                    write_struct(&mut ProviderMemory(&memory), LENGTH, &invalid_length),
+                    write_struct(&ProviderMemory(&memory), LENGTH, &invalid_length),
                     0
                 );
                 assert_eq!(
@@ -19205,10 +19128,7 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LENGTH, &4_u32),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), LENGTH, &4_u32), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -19267,7 +19187,7 @@ mod tests {
         );
 
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LENGTH, &unnamed_length),
+            write_struct(&ProviderMemory(&memory), LENGTH, &unnamed_length),
             0
         );
         assert_eq!(
@@ -19297,7 +19217,7 @@ mod tests {
         let client = insert_file_with_flags(&mut state, client, false, None) as i32;
         let inet_length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LENGTH, &inet_length),
+            write_struct(&ProviderMemory(&memory), LENGTH, &inet_length),
             0
         );
         assert_eq!(
@@ -19310,7 +19230,7 @@ mod tests {
             0
         );
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), LENGTH, &inet_length),
+            write_struct(&ProviderMemory(&memory), LENGTH, &inet_length),
             0
         );
         assert_eq!(
@@ -20206,12 +20126,12 @@ mod tests {
 
         // Pre-load a sentinel, which the host's answer replaces.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT, &0x5a5a_5a5a_i32),
+            write_struct(&ProviderMemory(&memory), RESULT, &0x5a5a_5a5a_i32),
             0
         );
         let full_length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RESULT_LENGTH, &full_length),
+            write_struct(&ProviderMemory(&memory), RESULT_LENGTH, &full_length),
             0
         );
         assert_eq!(
@@ -20292,7 +20212,7 @@ mod tests {
         };
         let address_length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), BIND_ADDRESS, &loopback),
+            write_struct(&ProviderMemory(&memory), BIND_ADDRESS, &loopback),
             0
         );
 
@@ -20323,7 +20243,7 @@ mod tests {
 
         // Recover the kernel-assigned port so the sender can target it.
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), NAME_LENGTH, &address_length),
+            write_struct(&ProviderMemory(&memory), NAME_LENGTH, &address_length),
             0
         );
         assert_eq!(
@@ -20348,7 +20268,7 @@ mod tests {
             sin_zero: [0; 8],
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), DEST_ADDRESS, &destination),
+            write_struct(&ProviderMemory(&memory), DEST_ADDRESS, &destination),
             0
         );
 
@@ -20393,11 +20313,11 @@ mod tests {
         // The host's answer for the receiver passes through.
         let cpu_length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OPT_RESULT, &0x5a5a_5a5a_i32),
+            write_struct(&ProviderMemory(&memory), OPT_RESULT, &0x5a5a_5a5a_i32),
             0
         );
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OPT_LENGTH, &cpu_length),
+            write_struct(&ProviderMemory(&memory), OPT_LENGTH, &cpu_length),
             0
         );
         assert_eq!(
@@ -20482,7 +20402,7 @@ mod tests {
         fn cookie(memory: &mut GuestMemory, state: &mut LoadedStaticElf, fd: libc::c_int) -> u64 {
             let full_length = std::mem::size_of::<u64>() as libc::socklen_t;
             assert_eq!(
-                write_struct(&mut ProviderMemory(memory), RESULT_LENGTH, &full_length),
+                write_struct(&ProviderMemory(memory), RESULT_LENGTH, &full_length),
                 0
             );
             assert_eq!(
@@ -20555,7 +20475,7 @@ mod tests {
         fn cookie(memory: &mut GuestMemory, state: &mut LoadedStaticElf, fd: libc::c_int) -> u64 {
             let full_length = std::mem::size_of::<u64>() as libc::socklen_t;
             assert_eq!(
-                write_struct(&mut ProviderMemory(memory), RESULT_LENGTH, &full_length),
+                write_struct(&ProviderMemory(memory), RESULT_LENGTH, &full_length),
                 0
             );
             assert_eq!(
@@ -20729,7 +20649,7 @@ mod tests {
         memory.write(READ_SET, &read_bit.to_ne_bytes()).unwrap();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMEOUT,
                 &libc::timeval {
                     tv_sec: 5,
@@ -20856,7 +20776,7 @@ mod tests {
                         iov_len: 6,
                     };
                     assert_eq!(
-                        write_struct(&mut ProviderMemory(&memory), SEND_IOV, &send_iov),
+                        write_struct(&ProviderMemory(&memory), SEND_IOV, &send_iov),
                         0
                     );
                     let control = rights_control(&pipes);
@@ -20869,11 +20789,7 @@ mod tests {
                         send.msg_controllen = control.len();
                     }
                     assert_eq!(
-                        write_struct(
-                            &mut ProviderMemory(&memory),
-                            SEND,
-                            &GuestMsghdr::from(&send)
-                        ),
+                        write_struct(&ProviderMemory(&memory), SEND, &GuestMsghdr::from(&send)),
                         0
                     );
                     assert_eq!(
@@ -20903,10 +20819,7 @@ mod tests {
                             iov_base: (OUTPUT + index * 0x80) as usize as *mut _,
                             iov_len: if index == 0 && short_payload { 3 } else { 8 },
                         };
-                        assert_eq!(
-                            write_struct(&mut ProviderMemory(&memory), iov_address, &iov),
-                            0
-                        );
+                        assert_eq!(write_struct(&ProviderMemory(&memory), iov_address, &iov), 0);
                         let mut message: libc::mmsghdr = unsafe { std::mem::zeroed() };
                         message.msg_hdr.msg_iov = iov_address as usize as *mut _;
                         message.msg_hdr.msg_iovlen = 1;
@@ -20925,7 +20838,7 @@ mod tests {
                             MESSAGES + index * std::mem::size_of::<libc::mmsghdr>() as u64;
                         assert_eq!(
                             write_struct(
-                                &mut ProviderMemory(&memory),
+                                &ProviderMemory(&memory),
                                 address,
                                 &GuestMmsghdr::from(&message)
                             ),
@@ -21180,10 +21093,7 @@ mod tests {
                 iov_base: buffer_address as usize as *mut libc::c_void,
                 iov_len: 32,
             };
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), iov_address, &iov),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), iov_address, &iov), 0);
             let mut message = unsafe { std::mem::zeroed::<libc::mmsghdr>() };
             message.msg_hdr.msg_iov = iov_address as usize as *mut libc::iovec;
             message.msg_hdr.msg_iovlen = 1;
@@ -21193,7 +21103,7 @@ mod tests {
             }
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     MESSAGES + (index * std::mem::size_of::<libc::mmsghdr>()) as u64,
                     &GuestMmsghdr::from(&message),
                 ),
@@ -21323,7 +21233,7 @@ mod tests {
         for (index, iov) in send_iovs.iter().enumerate() {
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     SEND_IOV + (index * std::mem::size_of::<libc::iovec>()) as u64,
                     iov,
                 ),
@@ -21339,7 +21249,7 @@ mod tests {
         send_msg.msg_controllen = send_control.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 SEND_MSG,
                 &GuestMsghdr::from(&send_msg)
             ),
@@ -21371,7 +21281,7 @@ mod tests {
         for (index, iov) in recv_iovs.iter().enumerate() {
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     RECV_IOV + (index * std::mem::size_of::<libc::iovec>()) as u64,
                     iov,
                 ),
@@ -21386,7 +21296,7 @@ mod tests {
         recv_msg.msg_controllen = 64;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 RECV_MSG,
                 &GuestMsghdr::from(&recv_msg)
             ),
@@ -21530,7 +21440,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), SEND_IOV, &send_iov),
+            write_struct(&ProviderMemory(&memory), SEND_IOV, &send_iov),
             0
         );
         let mut send_message = unsafe { std::mem::zeroed::<libc::msghdr>() };
@@ -21543,7 +21453,7 @@ mod tests {
         send_message.msg_controllen = invalid_right.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 SEND_MSG,
                 &GuestMsghdr::from(&send_message)
             ),
@@ -21564,7 +21474,7 @@ mod tests {
         send_message.msg_controllen = malformed_right.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 SEND_MSG,
                 &GuestMsghdr::from(&send_message)
             ),
@@ -21589,7 +21499,7 @@ mod tests {
         send_message.msg_controllen = credentials.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 SEND_MSG,
                 &GuestMsghdr::from(&send_message)
             ),
@@ -21633,7 +21543,7 @@ mod tests {
             send_message.msg_controllen = control.len();
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     SEND_MSG,
                     &GuestMsghdr::from(&send_message)
                 ),
@@ -21675,7 +21585,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RECV_IOV, &recv_iov),
+            write_struct(&ProviderMemory(&memory), RECV_IOV, &recv_iov),
             0
         );
         let mut recv_message = unsafe { std::mem::zeroed::<libc::msghdr>() };
@@ -21683,7 +21593,7 @@ mod tests {
         recv_message.msg_iovlen = 1;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 RECV_MSG,
                 &GuestMsghdr::from(&recv_message)
             ),
@@ -21821,7 +21731,7 @@ mod tests {
             0
         );
         let socket_fds: [libc::c_int; 2] = read_struct(&memory, PAIR_FDS);
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), ONE, &1_i32), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), ONE, &1_i32), 0);
         for option in [libc::SO_PASSCRED, libc::SO_TIMESTAMPNS] {
             assert_eq!(
                 syscall_result(
@@ -21856,7 +21766,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RECV_IOV, &recv_iov),
+            write_struct(&ProviderMemory(&memory), RECV_IOV, &recv_iov),
             0
         );
         memory.write(RECV_CONTROL, &[0xa5; 256]).unwrap();
@@ -21867,7 +21777,7 @@ mod tests {
         recv_message.msg_controllen = 256;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 RECV_MSG,
                 &GuestMsghdr::from(&recv_message)
             ),
@@ -21959,7 +21869,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), SEND_IOV, &send_iov),
+            write_struct(&ProviderMemory(&memory), SEND_IOV, &send_iov),
             0
         );
         let send_control = rights_control(&pipe_fds);
@@ -21971,7 +21881,7 @@ mod tests {
         send_message.msg_controllen = send_control.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 SEND_MSG,
                 &GuestMsghdr::from(&send_message)
             ),
@@ -21992,7 +21902,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RECV_IOV, &recv_iov),
+            write_struct(&ProviderMemory(&memory), RECV_IOV, &recv_iov),
             0
         );
         let mut recv_message = unsafe { std::mem::zeroed::<libc::msghdr>() };
@@ -22004,7 +21914,7 @@ mod tests {
             + std::mem::size_of::<libc::c_int>();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 RECV_MSG,
                 &GuestMsghdr::from(&recv_message)
             ),
@@ -22069,10 +21979,7 @@ mod tests {
             events: libc::EPOLLIN as u32,
             u64: event_fd as u64,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), EVENTS, &event),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), EVENTS, &event), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -22107,10 +22014,7 @@ mod tests {
             events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
             u64: 99,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), EVENTS, &modified),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), EVENTS, &modified), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -23310,7 +23214,7 @@ mod tests {
         assert!(ep >= 3 && event > ep);
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&f.memory),
+                &ProviderMemory(&f.memory),
                 0x200,
                 &libc::epoll_event {
                     events: libc::EPOLLIN as u32,
@@ -23697,7 +23601,7 @@ mod tests {
             f.memory.write(0x600, b"x").unwrap();
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&f.memory),
+                    &ProviderMemory(&f.memory),
                     0x700,
                     &libc::iovec {
                         iov_base: 0x600_usize as *mut libc::c_void,
@@ -23713,7 +23617,7 @@ mod tests {
             message.msg_controllen = control.len();
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&f.memory),
+                    &ProviderMemory(&f.memory),
                     0x800,
                     &GuestMsghdr::from(&message)
                 ),
@@ -23778,7 +23682,7 @@ mod tests {
         let other = epoll_create1(&mut f.executor.state, 0);
         assert_eq!(
             epoll_ctl(
-                &f.memory,
+                &ProviderMemory(&f.memory),
                 &f.executor.state,
                 &[
                     other as u64,
@@ -23802,7 +23706,7 @@ mod tests {
         let nested = epoll_create1(&mut f.executor.state, 0);
         assert_eq!(
             epoll_ctl(
-                &f.memory,
+                &ProviderMemory(&f.memory),
                 &f.executor.state,
                 &[
                     nested as u64,
@@ -24243,7 +24147,7 @@ mod tests {
         memory.write(0x100, &[0; 16]).unwrap();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 0x200,
                 &libc::epoll_event {
                     events: libc::EPOLLIN as u32,
@@ -24260,7 +24164,7 @@ mod tests {
             assert!(event >= 3);
             assert_eq!(
                 epoll_ctl(
-                    &memory,
+                    &ProviderMemory(&memory),
                     &state,
                     &[
                         ep as u64,
@@ -24449,7 +24353,7 @@ mod tests {
                 u64: 71,
             };
             assert_eq!(
-                write_struct(&mut ProviderMemory(&f.memory), PAGE_SIZE, &event),
+                write_struct(&ProviderMemory(&f.memory), PAGE_SIZE, &event),
                 0
             );
             assert_eq!(
@@ -24474,7 +24378,7 @@ mod tests {
                 u64: 72,
             };
             assert_eq!(
-                write_struct(&mut ProviderMemory(&f.memory), PAGE_SIZE, &modified),
+                write_struct(&ProviderMemory(&f.memory), PAGE_SIZE, &modified),
                 0
             );
             // execute() installs the shared table before epoll_ctl reaches the
@@ -24540,7 +24444,7 @@ mod tests {
                 0
             );
             assert_eq!(
-                write_struct(&mut ProviderMemory(&f.memory), PAGE_SIZE, &modified),
+                write_struct(&ProviderMemory(&f.memory), PAGE_SIZE, &modified),
                 0
             );
             assert_eq!(
@@ -25064,10 +24968,7 @@ mod tests {
                 *destination = *source as libc::c_char;
             }
             let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&f.memory), 0x100, &address),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&f.memory), 0x100, &address), 0);
             let server = f.call(
                 libc::SYS_socket,
                 [libc::AF_UNIX as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
@@ -25449,7 +25350,7 @@ mod tests {
             u64: 71,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&f.memory), PAGE_SIZE, &registration),
+            write_struct(&ProviderMemory(&f.memory), PAGE_SIZE, &registration),
             0
         );
         assert_eq!(
@@ -26571,7 +26472,7 @@ mod tests {
         write_c_string(&mut memory, EMPTY_ADDRESS, "");
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMES_ADDRESS,
                 &[
                     libc::timespec {
@@ -27061,7 +26962,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), SEND_IOV, &send_iov),
+            write_struct(&ProviderMemory(&memory), SEND_IOV, &send_iov),
             0
         );
         let send_control = rights_control(&[carrier]);
@@ -27074,7 +26975,7 @@ mod tests {
         send_msg.msg_controllen = send_control.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 SEND_MSG,
                 &GuestMsghdr::from(&send_msg)
             ),
@@ -27115,7 +27016,7 @@ mod tests {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), RECV_IOV, &recv_iov),
+            write_struct(&ProviderMemory(&memory), RECV_IOV, &recv_iov),
             0
         );
         memory.write(RECV_CONTROL, &[0_u8; 64]).unwrap();
@@ -27127,7 +27028,7 @@ mod tests {
         recv_msg.msg_controllen = 64;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 RECV_MSG,
                 &GuestMsghdr::from(&recv_msg)
             ),
@@ -27220,10 +27121,7 @@ mod tests {
             iov_base: RIGHTS_SEGMENT as usize as *mut libc::c_void,
             iov_len: 1,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(memory), RIGHTS_IOV, &iov),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(memory), RIGHTS_IOV, &iov), 0);
         let control = rights_control(fds);
         assert!(control.len() <= RIGHTS_CONTROL_CAPACITY);
         memory.write(RIGHTS_CONTROL, &control).unwrap();
@@ -27235,7 +27133,7 @@ mod tests {
         message.msg_controllen = control.len();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(memory),
+                &ProviderMemory(memory),
                 RIGHTS_MSG,
                 &GuestMsghdr::from(&message)
             ),
@@ -27263,10 +27161,7 @@ mod tests {
             iov_base: RIGHTS_SEGMENT as usize as *mut libc::c_void,
             iov_len: 1,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(memory), RIGHTS_IOV, &iov),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(memory), RIGHTS_IOV, &iov), 0);
         memory
             .write(RIGHTS_CONTROL, &[0_u8; RIGHTS_CONTROL_CAPACITY])
             .unwrap();
@@ -27280,7 +27175,7 @@ mod tests {
         message.msg_controllen = capacity;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(memory),
+                &ProviderMemory(memory),
                 RIGHTS_MSG,
                 &GuestMsghdr::from(&message)
             ),
@@ -30317,28 +30212,47 @@ mod tests {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         writer.write_all(b"hello\n").unwrap();
         drop(writer);
-        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
 
         assert_eq!(
-            host_read(&mut memory, reader.as_raw_fd(), u64::MAX, 1),
+            host_read(
+                &mut ProviderMemory(&memory),
+                reader.as_raw_fd(),
+                u64::MAX,
+                1
+            ),
             negative_errno(libc::EFAULT)
         );
         assert_eq!(
-            host_read(&mut memory, reader.as_raw_fd(), u64::MAX, 0),
+            host_read(
+                &mut ProviderMemory(&memory),
+                reader.as_raw_fd(),
+                u64::MAX,
+                0
+            ),
             negative_errno(libc::EFAULT)
         );
-        assert_eq!(host_read(&mut memory, reader.as_raw_fd(), 0x100, 32), 6);
+        assert_eq!(
+            host_read(&mut ProviderMemory(&memory), reader.as_raw_fd(), 0x100, 32),
+            6
+        );
         let mut actual = [0; 6];
         memory.read(0x100, &mut actual).unwrap();
         assert_eq!(&actual, b"hello\n");
-        assert_eq!(host_read(&mut memory, reader.as_raw_fd(), 0x200, 32), 0);
+        assert_eq!(
+            host_read(&mut ProviderMemory(&memory), reader.as_raw_fd(), 0x200, 32),
+            0
+        );
 
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let delayed_writer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(20));
             writer.write_all(b"hi").unwrap();
         });
-        assert_eq!(host_read(&mut memory, reader.as_raw_fd(), 0x300, 32), 2);
+        assert_eq!(
+            host_read(&mut ProviderMemory(&memory), reader.as_raw_fd(), 0x300, 32),
+            2
+        );
         delayed_writer.join().unwrap();
         let mut delayed = [0; 2];
         memory.read(0x300, &mut delayed).unwrap();
@@ -31640,10 +31554,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -31731,7 +31642,7 @@ mod tests {
                 tv_nsec: 1,
             },
         };
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), TIMER, &timer), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), TIMER, &timer), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -31754,10 +31665,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         // The one-shot timerfd was armed with an absolute expiration in the past
         // (`it_value` one nanosecond after the monotonic epoch), so
         // `timerfd_settime` marks it expired and the timer *will* fire. The
@@ -31882,10 +31790,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -31905,10 +31810,7 @@ mod tests {
             ),
             0
         );
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -31946,10 +31848,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -31985,7 +31884,7 @@ mod tests {
             iov_base: DATA as *mut libc::c_void,
             iov_len: 1,
         };
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), IOV, &iov), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOV, &iov), 0);
         test_block_signal(&mut state, libc::SIGPIPE);
         let signal_fd = syscall_result(
             &mut memory,
@@ -32383,9 +32282,9 @@ mod tests {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            write_struct(&mut ProviderMemory(memory), POLL_FDS, &first_poll);
+            write_struct(&ProviderMemory(memory), POLL_FDS, &first_poll);
             write_struct(
-                &mut ProviderMemory(memory),
+                &ProviderMemory(memory),
                 POLL_FDS + std::mem::size_of::<libc::pollfd>() as u64,
                 &second_poll,
             );
@@ -32546,7 +32445,7 @@ mod tests {
                 };
                 assert_eq!(
                     write_struct(
-                        &mut ProviderMemory(memory),
+                        &ProviderMemory(memory),
                         POLL_FDS + index as u64 * std::mem::size_of::<libc::pollfd>() as u64,
                         &descriptor,
                     ),
@@ -32682,10 +32581,7 @@ mod tests {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
             let ready = executor.execute(
                 &SyscallRequest::new(libc::SYS_poll as u64, [POLL_FD, 1, 0, 0, 0, 0]),
                 &memory,
@@ -32902,11 +32798,7 @@ mod tests {
         .enumerate()
         {
             assert_eq!(
-                write_struct(
-                    &mut ProviderMemory(&memory),
-                    IOVEC + index as u64 * 16,
-                    &vector
-                ),
+                write_struct(&ProviderMemory(&memory), IOVEC + index as u64 * 16, &vector),
                 0
             );
         }
@@ -32940,7 +32832,7 @@ mod tests {
             iov_base: OUTPUT as *mut _,
             iov_len: 128,
         };
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), IOVEC, &one), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOVEC, &one), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33091,10 +32983,7 @@ mod tests {
                 iov_base: OUTPUT as *mut _,
                 iov_len: SIGNALFD_RECORD_SIZE,
             };
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&memory), IOVEC, &vector),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&memory), IOVEC, &vector), 0);
             let pid = state.pid;
             assert_eq!(
                 result_of(kill_signal(
@@ -33237,7 +33126,7 @@ mod tests {
             iov_base: OUTPUT as *mut _,
             iov_len: 127,
         };
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), IOVEC, &short), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOVEC, &short), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33294,10 +33183,7 @@ mod tests {
             iov_base: boundary as *mut _,
             iov_len: 256,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), IOVEC, &crossing),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOVEC, &crossing), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33323,7 +33209,7 @@ mod tests {
             iov_len: SIGNALFD_RECORD_SIZE,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), IOVEC, &outside_guest_mapping),
+            write_struct(&ProviderMemory(&memory), IOVEC, &outside_guest_mapping),
             0
         );
         assert_eq!(
@@ -33351,7 +33237,7 @@ mod tests {
             iov_len: SIGNALFD_RECORD_SIZE,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), IOVEC, &outside_user_range),
+            write_struct(&ProviderMemory(&memory), IOVEC, &outside_user_range),
             0
         );
         assert_eq!(
@@ -33522,7 +33408,7 @@ mod tests {
         let host = host_fd(&state, signal_fd as libc::c_int).unwrap();
         assert_ne!(fd_status_flags(host).unwrap() & libc::O_NONBLOCK, 0);
         // FIONBIO through another alias makes every alias nonblocking again.
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), VALUE, &1_i32), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &1_i32), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33607,13 +33493,10 @@ mod tests {
             tv_nsec: 30_000_000,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &untouched),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &untouched),
             0
         );
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), TIMEOUT, &short),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), TIMEOUT, &short), 0);
         let started = std::time::Instant::now();
         assert_eq!(
             syscall_result(
@@ -33635,17 +33518,14 @@ mod tests {
             tv_nsec: 0,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), TIMEOUT, &zero_timeout),
+            write_struct(&ProviderMemory(&memory), TIMEOUT, &zero_timeout),
             0
         );
         let empty = libc::pollfd {
             revents: 0,
             ..untouched
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &empty),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &empty), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33666,10 +33546,7 @@ mod tests {
             )),
             0,
         );
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &empty),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &empty), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33682,10 +33559,7 @@ mod tests {
         let ready: libc::pollfd = read_struct(&memory, POLL_FD);
         assert_eq!(ready.fd, alias as libc::c_int);
         assert_ne!(ready.revents & libc::POLLIN, 0);
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &empty),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &empty), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -33710,7 +33584,7 @@ mod tests {
             u64: 0x1234,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), EPOLL_EVENT, &event),
+            write_struct(&ProviderMemory(&memory), EPOLL_EVENT, &event),
             0
         );
         for target in [signal_fd, alias] {
@@ -33786,17 +33660,14 @@ mod tests {
                 revents: 0,
             };
             assert_eq!(
-                write_struct(&mut ProviderMemory(&waiting), POLL_FD, &poll_fd),
+                write_struct(&ProviderMemory(&waiting), POLL_FD, &poll_fd),
                 0
             );
             let long = libc::timespec {
                 tv_sec: 20,
                 tv_nsec: 0,
             };
-            assert_eq!(
-                write_struct(&mut ProviderMemory(&waiting), TIMEOUT, &long),
-                0
-            );
+            assert_eq!(write_struct(&ProviderMemory(&waiting), TIMEOUT, &long), 0);
             let started = std::time::Instant::now();
             let ready = worker.execute(
                 &SyscallRequest::new(libc::SYS_ppoll as u64, [POLL_FD, 1, TIMEOUT, 0, 0, 0]),
@@ -33907,7 +33778,7 @@ mod tests {
             events: libc::EPOLLIN as u32,
             u64: 1,
         };
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), EVENT, &event), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), EVENT, &event), 0);
         assert_eq!(
             refused(
                 libc::SYS_epoll_ctl,
@@ -34006,7 +33877,7 @@ mod tests {
         for (index, vector) in vectors.iter().enumerate() {
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(&memory),
+                    &ProviderMemory(&memory),
                     IOVEC + (index * std::mem::size_of::<libc::iovec>()) as u64,
                     vector,
                 ),
@@ -34066,10 +33937,7 @@ mod tests {
             events: libc::POLLIN,
             revents: libc::POLLPRI,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &pollin),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &pollin), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -34098,10 +33966,7 @@ mod tests {
             events: libc::POLLOUT,
             revents: libc::POLLPRI,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &pollout),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &pollout), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -34122,7 +33987,7 @@ mod tests {
             tv_usec: 0,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), TIMEVAL, &zero_timeval),
+            write_struct(&ProviderMemory(&memory), TIMEVAL, &zero_timeval),
             0
         );
         assert_eq!(
@@ -34143,13 +34008,10 @@ mod tests {
             tv_nsec: 30_000_000,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), TIMESPEC, &short_timeout),
+            write_struct(&ProviderMemory(&memory), TIMESPEC, &short_timeout),
             0
         );
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &pollout),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &pollout), 0);
         let started = std::time::Instant::now();
         assert_eq!(
             syscall_result(
@@ -34176,10 +34038,7 @@ mod tests {
             0,
         );
         // A pending signal does not end a wait that asks only for POLLOUT.
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &pollout),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &pollout), 0);
         let started = std::time::Instant::now();
         assert_eq!(
             syscall_result(
@@ -34197,7 +34056,7 @@ mod tests {
             revents: 0,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &readable),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &readable),
             0
         );
         assert_eq!(
@@ -34234,7 +34093,7 @@ mod tests {
             revents: 0,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &event_pollout),
+            write_struct(&ProviderMemory(&memory), POLL_FD, &event_pollout),
             0
         );
         assert_eq!(
@@ -34367,10 +34226,7 @@ mod tests {
             iov_base: boundary as *mut libc::c_void,
             iov_len: 128,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), IOVEC, &crossing),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOVEC, &crossing), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -34394,10 +34250,7 @@ mod tests {
             iov_base: VALID_INFO as *mut libc::c_void,
             iov_len: 64,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), IOVEC, &truncated),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), IOVEC, &truncated), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -34666,7 +34519,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut state,
                 &[
                     libc::SIGUSR1 as u64,
@@ -34719,10 +34572,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -34734,7 +34584,7 @@ mod tests {
         );
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut ready_state,
                 &[
                     libc::SIGUSR1 as u64,
@@ -34747,10 +34597,7 @@ mod tests {
             ),
             0,
         );
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), POLL_FD, &poll_fd),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), POLL_FD, &poll_fd), 0);
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -34806,7 +34653,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut leader.state,
                 &[signal as u64, ACTION, 0, KERNEL_SIGSET_SIZE as u64, 0, 0,],
             ),
@@ -34829,7 +34676,7 @@ mod tests {
         );
         assert_eq!(
             rt_sigpending(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &worker.state,
                 &[PENDING, KERNEL_SIGSET_SIZE as u64, 0, 0, 0, 0],
             ),
@@ -34842,7 +34689,7 @@ mod tests {
         );
         assert_eq!(
             rt_sigtimedwait(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut worker.state,
                 &[SET, 0, 0, KERNEL_SIGSET_SIZE as u64, 0, 0],
             ),
@@ -34860,7 +34707,7 @@ mod tests {
         queue_signal_event(&mut worker.state, marked_event(0x22), false).unwrap();
         assert_eq!(
             rt_sigpending(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &worker.state,
                 &[PENDING, KERNEL_SIGSET_SIZE as u64, 0, 0, 0, 0],
             ),
@@ -34874,7 +34721,7 @@ mod tests {
         memory.write(ACTION, &custom_action(0x5000)).unwrap();
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut leader.state,
                 &[signal as u64, ACTION, 0, KERNEL_SIGSET_SIZE as u64, 0, 0,],
             ),
@@ -34915,7 +34762,7 @@ mod tests {
         }
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut leader.state,
                 &[signal as u64, ACTION, 0, KERNEL_SIGSET_SIZE as u64, 0, 0,],
             ),
@@ -34954,7 +34801,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut state,
                 &[signal as u64, ACTION, 0, KERNEL_SIGSET_SIZE as u64, 0, 0,],
             ),
@@ -35240,7 +35087,7 @@ mod tests {
         test_catch_signal(&state, libc::SIGUSR1);
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMEOUT,
                 &libc::timespec {
                     tv_sec: 0,
@@ -35251,7 +35098,7 @@ mod tests {
         );
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 OUTER,
                 &Pselect6SigmaskArg {
                     sigmask: MASK,
@@ -35321,7 +35168,7 @@ mod tests {
         test_catch_signal(&state, libc::SIGUSR1);
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 TIMEOUT,
                 &libc::timespec {
                     tv_sec: 0,
@@ -35386,7 +35233,7 @@ mod tests {
         let set_timeout = |memory: &GuestMemory, nanoseconds: i64| {
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(memory),
+                    &ProviderMemory(memory),
                     TIMEOUT,
                     &libc::timespec {
                         tv_sec: 0,
@@ -38568,7 +38415,7 @@ mod tests {
         let request = |memory: &GuestMemory, tv_sec, tv_nsec| {
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(memory),
+                    &ProviderMemory(memory),
                     REQUEST,
                     &libc::timespec { tv_sec, tv_nsec },
                 ),
@@ -38909,13 +38756,10 @@ mod tests {
             tv_sec: 0,
             tv_nsec: libc::UTIME_OMIT,
         };
-        assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), OMIT_TIMES, &omit),
-            0
-        );
+        assert_eq!(write_struct(&ProviderMemory(&memory), OMIT_TIMES, &omit), 0);
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 OMIT_TIMES + std::mem::size_of::<libc::timespec>() as u64,
                 &omit,
             ),
@@ -39431,16 +39275,36 @@ mod tests {
 
         for (address, value) in cases {
             write_c_string(&mut memory, address, value);
-            let (_, path) = read_path_at(&memory, &state, libc::AT_FDCWD, address, false)
-                .unwrap_or_else(|error| panic!("{value:?} failed with {error}"));
+            let (_, path) = read_path_at(
+                &ProviderMemory(&memory),
+                &state,
+                libc::AT_FDCWD,
+                address,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{value:?} failed with {error}"));
             assert_eq!(path.to_bytes(), value.as_bytes(), "{value:?}");
         }
 
         write_c_string(&mut memory, EMPTY, "");
-        let (_, empty) = read_path_at(&memory, &state, libc::AT_FDCWD, EMPTY, true).unwrap();
+        let (_, empty) = read_path_at(
+            &ProviderMemory(&memory),
+            &state,
+            libc::AT_FDCWD,
+            EMPTY,
+            true,
+        )
+        .unwrap();
         assert!(empty.to_bytes().is_empty());
         assert_eq!(
-            read_path_at(&memory, &state, libc::AT_FDCWD, EMPTY, false).unwrap_err(),
+            read_path_at(
+                &ProviderMemory(&memory),
+                &state,
+                libc::AT_FDCWD,
+                EMPTY,
+                false
+            )
+            .unwrap_err(),
             negative_errno(libc::ENOENT)
         );
     }
@@ -40454,7 +40318,7 @@ mod tests {
             size: libc::MINSIGSTKSZ as u64,
         };
         assert_eq!(
-            write_bytes(&mut ProviderMemory(&memory), ALT_STACK, &stack.encode()),
+            write_bytes(&ProviderMemory(&memory), ALT_STACK, &stack.encode()),
             0
         );
         assert_eq!(
@@ -40476,7 +40340,7 @@ mod tests {
             size: u64::MAX,
         };
         assert_eq!(
-            write_bytes(&mut ProviderMemory(&memory), ALT_STACK, &disabled.encode()),
+            write_bytes(&ProviderMemory(&memory), ALT_STACK, &disabled.encode()),
             0
         );
         assert_eq!(
@@ -40607,7 +40471,7 @@ mod tests {
         for (current, on_stack) in [(stack.sp, false), (stack.sp + 1, true), (top, true)] {
             assert_eq!(
                 sigaltstack(
-                    &mut memory,
+                    &mut ProviderMemory(&memory),
                     &mut state,
                     Some(current),
                     &[0, OLD, 0, 0, 0, 0]
@@ -40632,7 +40496,7 @@ mod tests {
         for current in [stack.sp + 1, top] {
             assert_eq!(
                 sigaltstack(
-                    &mut memory,
+                    &mut ProviderMemory(&memory),
                     &mut state,
                     Some(current),
                     &[REQUEST, 0, 0, 0, 0, 0],
@@ -40643,7 +40507,7 @@ mod tests {
         }
         assert_eq!(
             sigaltstack(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut state,
                 Some(stack.sp),
                 &[REQUEST, 0, 0, 0, 0, 0],
@@ -40669,7 +40533,7 @@ mod tests {
         memory.write(REQUEST, &overflowing.encode()).unwrap();
         assert_eq!(
             sigaltstack(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut state,
                 Some(0x4000),
                 &[REQUEST, OLD, 0, 0, 0, 0],
@@ -40687,7 +40551,7 @@ mod tests {
         );
         assert_eq!(
             sigaltstack(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut state,
                 Some(u64::MAX),
                 &[0, OLD, 0, 0, 0, 0],
@@ -40918,14 +40782,19 @@ mod tests {
         for flags in [0, SS_AUTODISARM] {
             let root = TestDir::new();
             let mut state = test_state(&root.0);
-            let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+            let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
             state.thread_signals.lock().altstack = Some(GuestStack {
                 sp: 0,
                 flags,
                 size: 0,
             });
             assert_eq!(
-                sigaltstack(&mut memory, &mut state, Some(0x4000), &[0, OLD, 0, 0, 0, 0]),
+                sigaltstack(
+                    &mut ProviderMemory(&memory),
+                    &mut state,
+                    Some(0x4000),
+                    &[0, OLD, 0, 0, 0, 0]
+                ),
                 0,
             );
             assert_eq!(
@@ -40968,7 +40837,7 @@ mod tests {
             }
             let request = if requested.is_some() { REQUEST } else { 0 };
             let result = sigaltstack(
-                memory,
+                &mut ProviderMemory(memory),
                 state,
                 Some(stack_pointer),
                 &[request, OLD, 0, 0, 0, 0],
@@ -41980,7 +41849,7 @@ mod tests {
                     "{label} mask was not preserved across exec {exec_depth}",
                 );
                 assert_eq!(
-                    executor.lifecycle_signal_mask_preflight(&request, &memory),
+                    executor.lifecycle_signal_mask_preflight(&request, &ProviderMemory(&memory)),
                     Some(negative_errno(libc::ENOSYS)),
                     "{label} pending signal became eligible after exec {exec_depth}",
                 );
@@ -43136,7 +43005,7 @@ mod tests {
         let mut parent = ElfExecutor::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
         let mut thread = parent.thread_child(3).unwrap();
-        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
 
         assert_eq!(
             set_robust_list(
@@ -43150,7 +43019,7 @@ mod tests {
         // reports a null head and the fixed robust-list header size.
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[2, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43171,7 +43040,7 @@ mod tests {
         );
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[2, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43190,7 +43059,7 @@ mod tests {
         );
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &thread.state,
                 &[1, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43199,7 +43068,7 @@ mod tests {
         assert_eq!(read_struct::<u64>(&memory, HEAD_OUTPUT), PARENT_HEAD);
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &thread.state,
                 &[0, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43209,7 +43078,7 @@ mod tests {
 
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[99, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43230,7 +43099,7 @@ mod tests {
         let root = TestDir::new();
         let parent = ElfExecutor::new(test_state(&root.0), false);
         let mut child = parent.fork_child(2, false, false).unwrap();
-        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
 
         assert_eq!(
             set_robust_list(
@@ -43252,7 +43121,7 @@ mod tests {
         child.replace_after_exec(test_state(&root.0)).unwrap();
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[2, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43284,7 +43153,7 @@ mod tests {
         assert!(child.take_exit().is_some());
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[2, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43296,7 +43165,7 @@ mod tests {
         drop(child);
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[2, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43339,7 +43208,7 @@ mod tests {
         parent.state.credentials.capability_effective &= !(1_u64 << CAP_SYS_PTRACE);
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[2, HEAD_OUTPUT, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43361,7 +43230,7 @@ mod tests {
         // length written, while a bad len_ptr leaves head_ptr untouched.
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[0, INVALID, LENGTH_OUTPUT, 0, 0, 0],
             ),
@@ -43377,7 +43246,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             get_robust_list(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &parent.state,
                 &[0, HEAD_OUTPUT, INVALID, 0, 0, 0],
             ),
@@ -43387,7 +43256,11 @@ mod tests {
 
         // Target resolution precedes copyout validation.
         assert_eq!(
-            get_robust_list(&mut memory, &parent.state, &[99, INVALID, INVALID, 0, 0, 0],),
+            get_robust_list(
+                &mut ProviderMemory(&memory),
+                &parent.state,
+                &[99, INVALID, INVALID, 0, 0, 0],
+            ),
             negative_errno(libc::ESRCH)
         );
 
@@ -44037,7 +43910,7 @@ mod tests {
 
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut state,
                 &[
                     libc::SIGCHLD as u64,
@@ -45956,7 +45829,7 @@ mod tests {
         memory.write(action_address, &custom_action(1)).unwrap();
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut leader.state,
                 &[
                     libc::SIGUSR1 as u64,
@@ -45994,7 +45867,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rt_sigaction(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut leader.state,
                 &[
                     libc::SIGUSR1 as u64,
@@ -46296,7 +46169,14 @@ mod tests {
             write_c_string(&mut memory, 0x100, &path);
             memory.write(0x1000, &[0xa5; 64]).unwrap();
             assert_eq!(
-                readlink_at_impl(&mut memory, &state, libc::AT_FDCWD, 0x100, 0x1000, 64),
+                readlink_at_impl(
+                    &mut ProviderMemory(&memory),
+                    &state,
+                    libc::AT_FDCWD,
+                    0x100,
+                    0x1000,
+                    64
+                ),
                 negative_errno(libc::EACCES),
                 "{path}"
             );
@@ -46337,7 +46217,14 @@ mod tests {
                 write_c_string(&mut memory, 0x100, path);
                 memory.write(0x1000, &[0xa5; 4096]).unwrap();
                 assert_eq!(
-                    readlink_at_impl(&mut memory, &state, libc::AT_FDCWD, 0x100, 0x1000, 4096),
+                    readlink_at_impl(
+                        &mut ProviderMemory(&memory),
+                        &state,
+                        libc::AT_FDCWD,
+                        0x100,
+                        0x1000,
+                        4096
+                    ),
                     negative_errno(libc::EACCES),
                     "{path} with_file={with_file}"
                 );

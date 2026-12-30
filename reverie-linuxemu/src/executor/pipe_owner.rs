@@ -138,8 +138,8 @@ fn owner_pointer_valid(address: u64) -> bool {
 /// https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/fs/fcntl.c
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-910): Review creator-incarnation and permanent shared pipe guards.
-pub(super) fn fcntl(
-    memory: &GuestMemory,
+pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_fd: i32,
     host_fd: RawFd,
@@ -165,7 +165,7 @@ pub(super) fn fcntl(
         }
         LINUX_F_SETOWN_EX => {
             let mut bytes = [0; 8];
-            if !owner_pointer_valid(argument) || memory.user().read(argument, &mut bytes).is_err() {
+            if !owner_pointer_valid(argument) || memory.read_exact(argument, &mut bytes).is_err() {
                 return negative_errno(libc::EFAULT);
             }
             let kind = i32::from_ne_bytes(bytes[..4].try_into().expect("owner type"));
@@ -222,9 +222,7 @@ pub(super) fn fcntl(
             bytes[..4].copy_from_slice(&configuration.owner_type.to_ne_bytes());
             bytes[4..].copy_from_slice(&configuration.owner_pid.to_ne_bytes());
             drop(configuration);
-            if !owner_pointer_valid(argument)
-                || memory.user().copy_to_user(argument, &bytes).is_err()
-            {
+            if !owner_pointer_valid(argument) || memory.copy_to_user(argument, &bytes).is_err() {
                 negative_errno(libc::EFAULT)
             } else {
                 0

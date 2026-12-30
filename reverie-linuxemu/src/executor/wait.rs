@@ -44,12 +44,12 @@ fn parent_terminated_wait(state: &LoadedStaticElf) -> crate::Result<i64> {
     })
 }
 
-/// Shared-file scalar copyout has no fault-contained atomic host primitive.
-/// Refuse that capability before consuming a child. Ordinary permission faults
+/// A scalar copyout whose backing has no fault-contained atomic store
+/// refuses that capability before consuming a child. Ordinary permission faults
 /// retain Linux's existing consume-then-copyout behavior: they are NOT moved
 /// ahead of selection, and earlier faulting fields still win over later ones.
-pub(super) fn preflight_wait_shared_outputs(
-    memory: &GuestMemory,
+pub(super) fn preflight_wait_scalar_outputs<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     args: &[u64; 6],
     waitid_call: bool,
 ) -> crate::Result<()> {
@@ -65,7 +65,7 @@ pub(super) fn preflight_wait_shared_outputs(
     if !offsets.iter().any(|offset| {
         address
             .checked_add(*offset)
-            .is_some_and(|address| memory.user_range_contains_shared_file(address, 4))
+            .is_some_and(|address| memory.atomic_store_may_refuse(address, 4))
     }) {
         return Ok(());
     }
@@ -76,7 +76,7 @@ pub(super) fn preflight_wait_shared_outputs(
         if waitid_call && field + 4 > X86_64_GUEST_USER_LIMIT {
             return Ok(());
         }
-        match memory.user().preflight_atomic_store(field, 4) {
+        match memory.preflight_atomic_store(field, 4) {
             Ok(()) => {}
             Err(
                 crate::Error::InvalidGuestAddress { .. }
@@ -101,8 +101,8 @@ fn release_reaped_capabilities(
     }
 }
 
-pub(super) fn wait4_result(
-    memory: &GuestMemory,
+pub(super) fn wait4_result<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> crate::Result<i64> {
@@ -113,10 +113,10 @@ pub(super) fn wait4_result(
         return Ok(negative_errno(libc::EINVAL));
     }
     let nonblocking = args[2] as libc::c_int & libc::WNOHANG != 0;
-    if args[1] != 0 && memory.user_range_contains_shared_file(args[1], 4) {
+    if args[1] != 0 && memory.atomic_store_may_refuse(args[1], 4) {
         // This observation never consumes a ready child. A no-result return
         // does not attempt a status store, so its native ECHILD/zero result
-        // precedes the shared scalar capability check. A ready or potentially
+        // precedes the scalar capability check. A ready or potentially
         // blocking result still refuses before any consuming selection.
         match state
             .children
@@ -128,7 +128,7 @@ pub(super) fn wait4_result(
             ChildWaitSelection::Pending | ChildWaitSelection::Ready(_) => {}
         }
     }
-    preflight_wait_shared_outputs(memory, args, false)?;
+    preflight_wait_scalar_outputs(memory, args, false)?;
     let selected =
         match state
             .children
@@ -145,12 +145,11 @@ pub(super) fn wait4_result(
     // through either output fault: status is nonpartial and precedes bulk usage.
     release_reaped_capabilities(state, &selected);
     state.consumed_child_wait = selected.receipt;
-    if args[1] != 0 && memory.user().put_user_i32(args[1], status).is_err() {
+    if args[1] != 0 && memory.put_user_i32(args[1], status).is_err() {
         return Ok(negative_errno(libc::EFAULT));
     }
     if args[3] != 0
         && memory
-            .user()
             .copy_to_user(args[3], &[0; std::mem::size_of::<libc::rusage>()])
             .is_err()
     {
@@ -161,7 +160,8 @@ pub(super) fn wait4_result(
 
 #[cfg(test)]
 pub(super) fn wait4(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
-    wait4_result(memory, state, args).expect("raw wait4 fixture has a coherent family ledger")
+    wait4_result(&ProviderMemory(memory), state, args)
+        .expect("raw wait4 fixture has a coherent family ledger")
 }
 
 #[repr(C)]
@@ -210,7 +210,7 @@ pub(super) fn finish_waitid<M: GuestMemoryAccess<Error = crate::Error>>(
     }
     // x86-64 Linux's constant-size access_ok does not validate a full siginfo
     // span. Only the six scalar fields are accessed. The architectural guard
-    // page still faults even if a synthetic GuestMemory arena maps beyond it.
+    // page still faults even if a synthetic guest memory maps beyond it.
     if args[2] >= X86_64_GUEST_USER_LIMIT {
         return negative_errno(libc::EFAULT);
     }
@@ -279,14 +279,14 @@ pub(super) fn pidfd_wait_target(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-227): Review serialized-child waitid ABI emulation.
-pub(super) fn waitid_result(
-    memory: &GuestMemory,
+pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> crate::Result<i64> {
     if !waitid_options_supported(args[3]) {
         return Ok(finish_waitid(
-            &ProviderMemory(memory),
+            memory,
             args,
             None,
             negative_errno(libc::EINVAL),
@@ -298,7 +298,7 @@ pub(super) fn waitid_result(
             Ok(pid) => Some(pid),
             Err(_) => {
                 return Ok(finish_waitid(
-                    &ProviderMemory(memory),
+                    memory,
                     args,
                     None,
                     negative_errno(libc::ECHILD),
@@ -313,24 +313,19 @@ pub(super) fn waitid_result(
                 Some(pid)
             }
             Err(errno) => {
-                return Ok(finish_waitid(
-                    &ProviderMemory(memory),
-                    args,
-                    None,
-                    negative_errno(errno),
-                ));
+                return Ok(finish_waitid(memory, args, None, negative_errno(errno)));
             }
         },
         _ => {
             return Ok(finish_waitid(
-                &ProviderMemory(memory),
+                memory,
                 args,
                 None,
                 negative_errno(libc::EINVAL),
             ));
         }
     };
-    preflight_wait_shared_outputs(memory, args, true)?;
+    preflight_wait_scalar_outputs(memory, args, true)?;
     let wnohang = args[3] as libc::c_int & libc::WNOHANG != 0;
     let selected = match state.children.select(
         requested,
@@ -344,18 +339,18 @@ pub(super) fn waitid_result(
         // kernel/exit.c).
         ChildWaitSelection::Pending if pidfd_nonblocking && !wnohang => {
             return Ok(finish_waitid(
-                &ProviderMemory(memory),
+                memory,
                 args,
                 None,
                 negative_errno(libc::EAGAIN),
             ));
         }
         ChildWaitSelection::Pending => {
-            return Ok(finish_waitid(&ProviderMemory(memory), args, None, 0));
+            return Ok(finish_waitid(memory, args, None, 0));
         }
         ChildWaitSelection::NoChild => {
             return Ok(finish_waitid(
-                &ProviderMemory(memory),
+                memory,
                 args,
                 None,
                 negative_errno(libc::ECHILD),
@@ -386,7 +381,7 @@ pub(super) fn waitid_result(
         _si_stime: 0,
         _padding: [0; std::mem::size_of::<libc::siginfo_t>() - 48],
     };
-    Ok(finish_waitid(&ProviderMemory(memory), args, Some(&info), 0))
+    Ok(finish_waitid(memory, args, Some(&info), 0))
 }
 
 #[cfg(test)]
@@ -395,5 +390,6 @@ pub(super) fn waitid(
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
-    waitid_result(memory, state, args).expect("raw waitid fixture has a coherent family ledger")
+    waitid_result(&ProviderMemory(memory), state, args)
+        .expect("raw waitid fixture has a coherent family ledger")
 }

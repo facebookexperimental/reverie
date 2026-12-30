@@ -2636,8 +2636,8 @@ pub(super) fn duplicate_fd(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#54): Confirm guest-fd ownership and pipe2 flag boundaries.
 // TODO-HUMAN-REVIEW(PR-136): Review pipe object-identity allocation and cleanup.
-pub(super) fn pipe2(
-    memory: &mut GuestMemory,
+pub(super) fn pipe2<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     address: u64,
     raw_flags: u64,
@@ -2671,8 +2671,8 @@ pub(super) fn pipe2(
 }
 
 // TODO-HUMAN-REVIEW(PR-205): Review paired guest-descriptor rollback and identity cleanup.
-pub(super) fn insert_file_pair(
-    memory: &mut GuestMemory,
+pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     address: u64,
     files: [std::fs::File; 2],
@@ -2706,7 +2706,7 @@ pub(super) fn insert_file_pair(
     let mut bytes = [0; std::mem::size_of::<[libc::c_int; 2]>()];
     bytes[..std::mem::size_of::<libc::c_int>()].copy_from_slice(&fds[0].to_ne_bytes());
     bytes[std::mem::size_of::<libc::c_int>()..].copy_from_slice(&fds[1].to_ne_bytes());
-    if memory.user().write(address, &bytes).is_err() {
+    if memory.write_exact(address, &bytes).is_err() {
         for fd in fds {
             remove_inserted_file(state, fd);
         }

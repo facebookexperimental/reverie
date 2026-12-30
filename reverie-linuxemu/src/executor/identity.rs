@@ -92,8 +92,8 @@ pub(super) fn fchown(state: &LoadedStaticElf, raw_fd: u64) -> i64 {
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn fchownat(
-    memory: &GuestMemory,
+pub(super) fn fchownat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -103,7 +103,7 @@ pub(super) fn fchownat(
     if flags & !allowed != 0 {
         return negative_errno(libc::EINVAL);
     }
-    let path = match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+    let path = match read_c_string(memory, path_address, 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
@@ -127,13 +127,13 @@ pub(super) fn fchownat(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review the deterministic no-xattr KVM filesystem view.
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn path_xattr_list(
+pub(super) fn path_xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
     state: &LoadedStaticElf,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     args: &[u64; 6],
     no_follow: bool,
 ) -> i64 {
-    let path = match read_c_string(&ProviderMemory(memory), args[0], 4096) {
+    let path = match read_c_string(memory, args[0], 4096) {
         Ok(path) if !path.is_empty() => path,
         Ok(_) => return negative_errno(libc::ENOENT),
         Err(error) => return read_c_string_errno(error),
@@ -148,8 +148,8 @@ pub(super) fn path_xattr_list(
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn fd_xattr_list(
-    memory: &mut GuestMemory,
+pub(super) fn fd_xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {

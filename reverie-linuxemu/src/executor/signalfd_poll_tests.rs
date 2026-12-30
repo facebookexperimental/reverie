@@ -103,7 +103,7 @@ fn sigfd_ppoll(worker: &mut ElfExecutor, fds: &[i64]) -> (i64, Vec<i16>) {
         };
         let address = POLL_FDS + (index * std::mem::size_of::<libc::pollfd>()) as u64;
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), address, &poll_fd),
+            write_struct(&ProviderMemory(&memory), address, &poll_fd),
             0
         );
     }
@@ -112,7 +112,7 @@ fn sigfd_ppoll(worker: &mut ElfExecutor, fds: &[i64]) -> (i64, Vec<i16>) {
         tv_nsec: 0,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), TIMEOUT, &long),
+        write_struct(&ProviderMemory(&memory), TIMEOUT, &long),
         0
     );
     let started = std::time::Instant::now();

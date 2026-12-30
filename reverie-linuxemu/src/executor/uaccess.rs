@@ -11,7 +11,7 @@
 use super::*;
 
 pub(super) fn write_u64<M: GuestMemoryAccess<Error = crate::Error>>(
-    memory: &mut M,
+    memory: &M,
     address: u64,
     value: u64,
 ) -> i64 {
@@ -19,7 +19,7 @@ pub(super) fn write_u64<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 pub(super) fn write_bytes<M: GuestMemoryAccess<Error = crate::Error>>(
-    memory: &mut M,
+    memory: &M,
     address: u64,
     bytes: &[u8],
 ) -> i64 {
@@ -334,7 +334,7 @@ const _: () = {
 };
 
 pub(super) fn write_struct<T: GuestOut>(
-    memory: &mut impl GuestMemoryAccess<Error = crate::Error>,
+    memory: &impl GuestMemoryAccess<Error = crate::Error>,
     address: u64,
     value: &T,
 ) -> i64 {

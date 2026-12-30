@@ -783,8 +783,8 @@ fn read_capability_probe(file: &std::fs::File) -> Result<(), i64> {
     }
 }
 
-pub(super) fn write(
-    memory: &GuestMemory,
+pub(super) fn write<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     output: Option<&mut CapturedOutput>,
@@ -871,7 +871,7 @@ pub(super) fn write(
     }
 
     let mut bytes = vec![0; length];
-    if memory.user().read(args[1], &mut bytes).is_err() {
+    if memory.read_exact(args[1], &mut bytes).is_err() {
         return negative_errno(libc::EFAULT);
     }
 
@@ -928,14 +928,14 @@ impl StagedWrite {
 /// shape it had in the guest, and the kernel decides the result for its
 /// object (a short count for a random device, EFAULT for some filesystems and
 /// for a pipe, for example), as for vectored writes.
-fn stage_guest_write(
-    memory: &GuestMemory,
+fn stage_guest_write<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     host_fd: RawFd,
     address: u64,
     length: usize,
 ) -> Result<StagedWrite, i64> {
     let mut bytes = vec![0; length];
-    let prefix = match memory.user().copy_from_user_prefix(address, &mut bytes) {
+    let prefix = match memory.copy_from_user_prefix(address, &mut bytes) {
         Ok(prefix) => prefix,
         Err(
             crate::Error::InvalidGuestAddress { .. } | crate::Error::GuestMemoryAccessDenied { .. },
@@ -1390,8 +1390,13 @@ fn host_read_zero(fd: RawFd, address: u64) -> i64 {
     }
 }
 
-pub(super) fn host_read(memory: &mut GuestMemory, fd: RawFd, address: u64, length: usize) -> i64 {
-    let mut bytes = match prepare_host_read(&ProviderMemory(memory), address, length) {
+pub(super) fn host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &mut M,
+    fd: RawFd,
+    address: u64,
+    length: usize,
+) -> i64 {
+    let mut bytes = match prepare_host_read(memory, address, length) {
         Ok(bytes) => bytes,
         Err(error) => return error,
     };
@@ -1449,8 +1454,8 @@ pub(super) fn host_read(memory: &mut GuestMemory, fd: RawFd, address: u64, lengt
 /// (`receive_discarding_rights`), whatever is in flight when it starts: a
 /// read can wait for a message that another process sends meanwhile
 /// (`is_unix_socket`).
-fn guest_host_read(
-    memory: &mut GuestMemory,
+fn guest_host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     fd: RawFd,
     address: u64,
@@ -1460,7 +1465,7 @@ fn guest_host_read(
     if !(socket && is_unix_socket(fd)) {
         return host_read(memory, fd, address, length);
     }
-    let mut bytes = match prepare_host_read(&ProviderMemory(memory), address, length) {
+    let mut bytes = match prepare_host_read(memory, address, length) {
         Ok(bytes) => bytes,
         Err(error) => return error,
     };
@@ -1471,7 +1476,7 @@ fn guest_host_read(
     match receive_discarding_rights(state, fd, std::slice::from_mut(&mut iov), 0, None, false) {
         Ok(0) => 0,
         // The bytes were accessible when the read began (`prepare_host_read`).
-        Ok(count) => match memory.user().write(address, &bytes[..count]) {
+        Ok(count) => match memory.write_exact(address, &bytes[..count]) {
             Ok(()) => count as i64,
             Err(_) => end_run_for_late_receive_fault("read", address),
         },
@@ -1479,12 +1484,17 @@ fn guest_host_read(
     }
 }
 
-fn finish_host_read(memory: &mut GuestMemory, address: u64, bytes: &[u8], count: isize) -> i64 {
+fn finish_host_read<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    address: u64,
+    bytes: &[u8],
+    count: isize,
+) -> i64 {
     let count = count as usize;
     if count == 0 {
         return 0;
     }
-    match memory.user().write(address, &bytes[..count]) {
+    match memory.write_exact(address, &bytes[..count]) {
         Ok(()) => count as i64,
         Err(_) => negative_errno(libc::EFAULT),
     }
@@ -1532,8 +1542,8 @@ impl Drop for ReadEndpoint<'_> {
     }
 }
 
-pub(super) fn read(
-    memory: &mut GuestMemory,
+pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     request: &SyscallRequest,
     terminal_read: Option<(
@@ -1545,7 +1555,7 @@ pub(super) fn read(
     // Linux consumes only the low 32-bit descriptor word.
     let fd = args[0] as libc::c_int;
     if let Some(description) = state.fdinfo_files.get(&fd).cloned() {
-        return Ok(description.read(&mut ProviderMemory(memory), args, false));
+        return Ok(description.read(memory, args, false));
     }
     let Ok(requested_length) = usize::try_from(args[2]) else {
         return Ok(negative_errno(libc::EINVAL));
@@ -1589,7 +1599,7 @@ pub(super) fn read(
         if let Err(error) = ensure_read_capable(stdin) {
             return Ok(error);
         }
-        if !range_is_valid(&ProviderMemory(memory), args[1], args[2]) {
+        if !range_is_valid(memory, args[1], args[2]) {
             return Ok(negative_errno(libc::EFAULT));
         }
         return Ok(guest_host_read(
@@ -1650,7 +1660,7 @@ pub(super) fn read(
     if let Some(result) = signalfd_read(memory, state, fd, args[1], requested_length) {
         return Ok(result);
     }
-    if !range_is_valid(&ProviderMemory(memory), args[1], args[2]) {
+    if !range_is_valid(memory, args[1], args[2]) {
         return Ok(negative_errno(libc::EFAULT));
     }
     if requested_length == 0 {
@@ -1664,7 +1674,7 @@ pub(super) fn read(
         Ok(true) => {
             refuse_blocking_inotify_read(host_fd, fd)?;
             return Ok(staged_vectored_transfer(
-                &mut ProviderMemory(memory),
+                memory,
                 state,
                 libc::SYS_readv,
                 host_fd,
@@ -1774,7 +1784,11 @@ pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
     }
 }
 
-pub(super) fn pwrite64(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn pwrite64<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     if (args[3] as libc::off_t) < 0 {
         return negative_errno(libc::EINVAL);
     }
@@ -2210,8 +2224,8 @@ pub(super) fn validate_guest_iovec_address(address: u64, length: usize) -> Resul
     }
 }
 
-pub(super) fn decode_guest_iovecs(
-    memory: &GuestMemory,
+pub(super) fn decode_guest_iovecs<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     address: u64,
     raw_count: u64,
 ) -> Result<(Vec<GuestIoVec>, usize, usize), i64> {
@@ -2235,7 +2249,7 @@ pub(super) fn decode_guest_iovecs(
         else {
             return Err(negative_errno(libc::EFAULT));
         };
-        let entry: libc::iovec = read_guest_struct(&ProviderMemory(memory), entry_address)?;
+        let entry: libc::iovec = read_guest_struct(memory, entry_address)?;
         // Reject each signed-length overflow as soon as its structure has
         // been copied, before reading the next structure. Data addresses are
         // checked only after all structures and signed lengths are imported.
@@ -2420,8 +2434,8 @@ fn invoke_vectored_read(
     }
 }
 
-fn capture_vectored_write(
-    memory: &GuestMemory,
+fn capture_vectored_write<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     iovecs: &[GuestIoVec],
     destination: OutputAlias,
     output: &CapturedOutput,
@@ -2436,7 +2450,7 @@ fn capture_vectored_write(
             return negative_errno(libc::EINVAL);
         };
         bytes.resize(end, 0);
-        if memory.user().read(iovec.base, &mut bytes[start..]).is_err() {
+        if memory.read_exact(iovec.base, &mut bytes[start..]).is_err() {
             return negative_errno(libc::EFAULT);
         }
     }
@@ -2451,8 +2465,8 @@ fn capture_vectored_write(
 // mediation, including aggregate host calls, bounded staging, virtual signalfd
 // routing, direct-I/O alignment, partial guest-memory faults, captured output,
 // and SIGPIPE containment.
-pub(super) fn vectored_io(
-    memory: &mut GuestMemory,
+pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     number: libc::c_long,
@@ -2635,18 +2649,10 @@ pub(super) fn vectored_io(
             return negative_errno(libc::EOPNOTSUPP);
         }
     }
-    staged_vectored_transfer(
-        &mut ProviderMemory(memory),
-        state,
-        number,
-        host_fd,
-        &guest_iovecs,
-        args,
-        reading,
-    )
+    staged_vectored_transfer(memory, state, number, host_fd, &guest_iovecs, args, reading)
 }
 
-fn staged_vectored_transfer<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+fn staged_vectored_transfer<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &mut M,
     state: &LoadedStaticElf,
     number: libc::c_long,
@@ -2904,14 +2910,16 @@ fn resolve_sendfile_input(
     Ok(in_file)
 }
 
-fn read_sendfile_offset(memory: &GuestMemory, offset_ptr: u64) -> Result<libc::off_t, i64> {
-    if !range_is_valid(&ProviderMemory(memory), offset_ptr, 8) {
+fn read_sendfile_offset<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &M,
+    offset_ptr: u64,
+) -> Result<libc::off_t, i64> {
+    if !range_is_valid(memory, offset_ptr, 8) {
         return Err(negative_errno(libc::EFAULT));
     }
     let mut raw = [0u8; 8];
     memory
-        .user()
-        .read(offset_ptr, &mut raw)
+        .read_exact(offset_ptr, &mut raw)
         .map_err(|_| negative_errno(libc::EFAULT))?;
     Ok(i64::from_ne_bytes(raw))
 }
@@ -2985,8 +2993,8 @@ fn validate_sendfile_rejected_input(
 // read-back. After preceding pointer, access, offset and output errors, procfs
 // and non-regular/non-memfd inputs retain the ENOSYS mediated fallback rather
 // than forwarding an unsupported transfer to the host.
-pub(super) fn sendfile(
-    memory: &mut GuestMemory,
+pub(super) fn sendfile<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     output: Option<&mut CapturedOutput>,
@@ -3103,8 +3111,7 @@ pub(super) fn sendfile(
             return io_error(std::io::Error::last_os_error());
         }
         if memory
-            .user()
-            .write(offset_ptr, &host_offset.to_ne_bytes())
+            .write_exact(offset_ptr, &host_offset.to_ne_bytes())
             .is_err()
         {
             return negative_errno(libc::EFAULT);
@@ -3194,8 +3201,7 @@ pub(super) fn sendfile(
             Err(error) => return error,
         };
         if memory
-            .user()
-            .write(offset_ptr, &advanced.to_ne_bytes())
+            .write_exact(offset_ptr, &advanced.to_ne_bytes())
             .is_err()
         {
             return negative_errno(libc::EFAULT);

@@ -276,7 +276,7 @@ fn process_alarm_set_action(executor: &mut ElfExecutor, memory: &mut GuestMemory
         .unwrap();
     assert_eq!(
         rt_sigaction(
-            memory,
+            &mut ProviderMemory(memory),
             &mut executor.state,
             &[
                 libc::SIGALRM as u64,

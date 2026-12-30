@@ -19,8 +19,8 @@ use super::*;
 // host values (SELinux labels, capabilities, ACLs) describe the host rather
 // than the guest. Linux still validates the target and attribute name before
 // either answer; preserve those observable path/fd/memory errors.
-fn validate_xattr_target_and_name(
-    memory: &GuestMemory,
+fn validate_xattr_target_and_name<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     number: u64,
     args: &[u64; 6],
@@ -44,7 +44,7 @@ fn validate_xattr_target_and_name(
         }
         return resolve_xattr_name(XattrTarget::Fd(fd), name);
     } else {
-        let path = match read_c_string(&ProviderMemory(memory), args[0], 4096) {
+        let path = match read_c_string(memory, args[0], 4096) {
             Ok(path) => path,
             Err(error) => return Err(read_c_string_errno(error)),
         };
@@ -67,8 +67,11 @@ fn validate_xattr_target_and_name(
 
 /// Imports an attribute name as Linux's import_xattr_name does: a fault is
 /// EFAULT, and an empty or over-long name is ERANGE.
-fn read_xattr_name(memory: &GuestMemory, address: u64) -> Result<Vec<u8>, i64> {
-    match read_c_string(&ProviderMemory(memory), address, 256) {
+fn read_xattr_name<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    address: u64,
+) -> Result<Vec<u8>, i64> {
+    match read_c_string(memory, address, 256) {
         Ok(name) if name.is_empty() => Err(negative_errno(libc::ERANGE)),
         Ok(name) => Ok(name),
         Err(ReadCStringError::Fault) => Err(negative_errno(libc::EFAULT)),
@@ -144,8 +147,8 @@ impl XattrTarget {
 
 pub(super) const XATTR_SIZE_MAX: usize = 65_536;
 
-pub(super) fn getxattr(
-    memory: &mut GuestMemory,
+pub(super) fn getxattr<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     number: u64,
     args: &[u64; 6],
@@ -168,7 +171,7 @@ pub(super) fn getxattr(
     if length <= 0 || capacity == 0 {
         return length;
     }
-    match memory.user().write(args[2], &value[..length as usize]) {
+    match memory.write_exact(args[2], &value[..length as usize]) {
         Ok(()) => length,
         Err(_) => negative_errno(libc::EFAULT),
     }
@@ -176,8 +179,8 @@ pub(super) fn getxattr(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1017): Review user-namespace xattr pass-through.
-pub(super) fn setxattr(
-    memory: &GuestMemory,
+pub(super) fn setxattr<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     number: u64,
     args: &[u64; 6],
@@ -199,7 +202,7 @@ pub(super) fn setxattr(
             return negative_errno(libc::E2BIG);
         }
         let mut value = vec![0; value_length];
-        if value_length != 0 && memory.user().read(args[2], &mut value).is_err() {
+        if value_length != 0 && memory.read_exact(args[2], &mut value).is_err() {
             return negative_errno(libc::EFAULT);
         }
     }
@@ -219,7 +222,7 @@ pub(super) fn setxattr(
         return negative_errno(libc::E2BIG);
     }
     let mut value = vec![0; value_length];
-    if value_length != 0 && memory.user().read(args[2], &mut value).is_err() {
+    if value_length != 0 && memory.read_exact(args[2], &mut value).is_err() {
         return negative_errno(libc::EFAULT);
     }
     let XattrTarget::Host(target, name) = target else {
@@ -250,8 +253,8 @@ pub(super) fn setxattr(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1017): Review user-namespace xattr pass-through.
-pub(super) fn removexattr(
-    memory: &GuestMemory,
+pub(super) fn removexattr<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     number: u64,
     args: &[u64; 6],
@@ -271,8 +274,8 @@ pub(super) fn removexattr(
 /// sees (`validate_xattr_target_and_name`), written to the guest's list buffer
 /// with Linux's sizing rules: a zero size asks for the length, and a buffer too
 /// small for the list is ERANGE.
-pub(super) fn xattr_list(
-    memory: &mut GuestMemory,
+pub(super) fn xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     target: &XattrTarget,
     address: u64,
     size: u64,
@@ -299,7 +302,7 @@ pub(super) fn xattr_list(
     if (visible.len() as u64) > size {
         return negative_errno(libc::ERANGE);
     }
-    match memory.user().write(address, &visible) {
+    match memory.write_exact(address, &visible) {
         Ok(()) => visible.len() as i64,
         Err(_) => negative_errno(libc::EFAULT),
     }

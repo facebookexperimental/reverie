@@ -88,7 +88,6 @@ impl GuestMemoryAccess for ProviderMemory<'_> {
         self.0.user().read(address, destination)
     }
 
-    /// No executor handler calls this yet.
     fn copy_from_user_prefix(&self, address: u64, destination: &mut [u8]) -> Result<usize> {
         self.0.user().copy_from_user_prefix(address, destination)
     }
@@ -115,6 +114,20 @@ impl GuestMemoryAccess for ProviderMemory<'_> {
 
     fn put_user_u64(&self, address: u64, value: u64) -> Result<()> {
         self.0.user().store_user_u64(address, value)
+    }
+
+    /// Only an ordinary shared-file page refuses an atomic scalar store here,
+    /// since truncate-capable file backing has no proven fault-contained
+    /// atomic store. The check reads the mapping state without entering the
+    /// entry gate, as it did at the wait call sites before this trait carried
+    /// it, so an ordinary wait still admits no copy before it selects.
+    fn atomic_store_may_refuse(&self, address: u64, length: usize) -> bool {
+        let length = u64::try_from(length).unwrap_or(u64::MAX);
+        self.0.user_range_contains_shared_file(address, length)
+    }
+
+    fn preflight_atomic_store(&self, address: u64, length: usize) -> Result<()> {
+        self.0.user().preflight_atomic_store(address, length)
     }
 
     fn accessible_prefix(&self, address: u64, length: usize, access: Access) -> Result<usize> {
@@ -564,6 +577,56 @@ mod tests {
         assert!(GuestMemoryAccess::put_user_i32(&ProviderMemory(&memory), RO, 0).is_err());
         assert!(GuestMemoryAccess::put_user_i16(&ProviderMemory(&memory), RO, 0).is_err());
         assert_eq!(bytes(&memory, RO, 4), [0xa5; 4]);
+    }
+
+    /// Ordinary pages never refuse an atomic scalar store for a capability
+    /// reason, so a caller that would consume state first (a wait taking its
+    /// child) doesn't preflight them at all. The preflight itself agrees
+    /// with `put_user_i32`: writable user memory passes, and a read-only,
+    /// straddling, unmapped or unaddressable word is the guest fault, with
+    /// nothing stored. A shared-file page is the one refusal, and its typed
+    /// capability failure is covered with the shared-file fixtures in
+    /// `memory::shared_file` and at the wait call sites.
+    #[test]
+    fn atomic_store_preflight_agrees_with_put_user_on_ordinary_pages() {
+        let memory = memory();
+        let view = ProviderMemory(&memory);
+        for address in [RW, RO - 2, RO, UNMAPPED, u64::MAX - 3] {
+            assert!(
+                !view.atomic_store_may_refuse(address, 4),
+                "no ordinary page at {address:#x} may refuse an atomic store"
+            );
+        }
+        view.preflight_atomic_store(RW, 4)
+            .expect("a writable word passes its preflight");
+        // Every faulting word reports the same variant from the preflight
+        // and from the store itself, which matters because the waits match
+        // those variants by name to tell a fault from a refusal.
+        for address in [RO - 2, RO, UNMAPPED] {
+            for result in [
+                view.preflight_atomic_store(address, 4),
+                view.put_user_i32(address, 0),
+            ] {
+                assert!(
+                    matches!(result, Err(crate::Error::GuestMemoryAccessDenied { .. })),
+                    "the word at {address:#x} isn't writable user memory"
+                );
+            }
+        }
+        for result in [
+            view.preflight_atomic_store(u64::MAX - 3, 4),
+            view.put_user_i32(u64::MAX - 3, 0),
+        ] {
+            assert!(
+                matches!(result, Err(crate::Error::InvalidGuestAddress { .. })),
+                "an unaddressable word is the invalid-address fault"
+            );
+        }
+        assert_eq!(
+            bytes(&memory, RW, 3 * PAGE),
+            vec![0xa5; 3 * PAGE],
+            "a preflight stores nothing, passed or failed"
+        );
     }
 
     #[test]

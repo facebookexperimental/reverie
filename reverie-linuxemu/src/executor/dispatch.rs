@@ -427,14 +427,24 @@ fn execute_basic_syscall_inner(
     }
 
     let result = match number {
-        _ if number == libc::SYS_write as u64 => write(memory, state, args, output),
-        _ if number == libc::SYS_read as u64 => match read(memory, state, request, terminal_read) {
-            Ok(result) => result,
-            Err(error) => return SyscallAction::Failure(error),
-        },
+        _ if number == libc::SYS_write as u64 => {
+            write(&ProviderMemory(memory), state, args, output)
+        }
+        _ if number == libc::SYS_read as u64 => {
+            match read(&mut ProviderMemory(memory), state, request, terminal_read) {
+                Ok(result) => result,
+                Err(error) => return SyscallAction::Failure(error),
+            }
+        }
         _ if number == libc::SYS_writev as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            vectored_io(memory, state, args, libc::SYS_writev, output)
+            vectored_io(
+                &mut ProviderMemory(memory),
+                state,
+                args,
+                libc::SYS_writev,
+                output,
+            )
         }
         _ if number == libc::SYS_readv as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -443,40 +453,70 @@ fn execute_basic_syscall_inner(
             if let Some(error) = blocking_inotify_vectored_read(state, number, args) {
                 return SyscallAction::Failure(error);
             }
-            vectored_io(memory, state, args, libc::SYS_readv, output)
+            vectored_io(
+                &mut ProviderMemory(memory),
+                state,
+                args,
+                libc::SYS_readv,
+                output,
+            )
         }
         _ if number == libc::SYS_preadv as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            vectored_io(memory, state, args, libc::SYS_preadv, output)
+            vectored_io(
+                &mut ProviderMemory(memory),
+                state,
+                args,
+                libc::SYS_preadv,
+                output,
+            )
         }
         _ if number == libc::SYS_preadv2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             if let Some(error) = blocking_inotify_vectored_read(state, number, args) {
                 return SyscallAction::Failure(error);
             }
-            vectored_io(memory, state, args, libc::SYS_preadv2, output)
+            vectored_io(
+                &mut ProviderMemory(memory),
+                state,
+                args,
+                libc::SYS_preadv2,
+                output,
+            )
         }
         _ if number == libc::SYS_pwritev as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            vectored_io(memory, state, args, libc::SYS_pwritev, output)
+            vectored_io(
+                &mut ProviderMemory(memory),
+                state,
+                args,
+                libc::SYS_pwritev,
+                output,
+            )
         }
         _ if number == libc::SYS_pwritev2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            vectored_io(memory, state, args, libc::SYS_pwritev2, output)
+            vectored_io(
+                &mut ProviderMemory(memory),
+                state,
+                args,
+                libc::SYS_pwritev2,
+                output,
+            )
         }
         _ if number == libc::SYS_pread64 as u64 => {
             pread64(&mut ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_pwrite64 as u64 => pwrite64(memory, state, args),
+        _ if number == libc::SYS_pwrite64 as u64 => pwrite64(&ProviderMemory(memory), state, args),
         _ if number == libc::SYS_sendfile as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            sendfile(memory, state, args, output)
+            sendfile(&mut ProviderMemory(memory), state, args, output)
         }
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            truncate(memory, state, args)
+            truncate(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_fallocate as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -500,20 +540,26 @@ fn execute_basic_syscall_inner(
             // TODO-HUMAN-REVIEW(PR-227): Review translated host range-sync semantics.
             sync_file_range(state, args)
         }
-        _ if number == libc::SYS_pipe as u64 => pipe2(memory, state, args[0], 0),
-        _ if number == libc::SYS_pipe2 as u64 => pipe2(memory, state, args[0], args[1]),
+        _ if number == libc::SYS_pipe as u64 => {
+            pipe2(&mut ProviderMemory(memory), state, args[0], 0)
+        }
+        _ if number == libc::SYS_pipe2 as u64 => {
+            pipe2(&mut ProviderMemory(memory), state, args[0], args[1])
+        }
         _ if number == libc::SYS_select as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            select(memory, state, args)
+            select(&mut ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_pselect6 as u64 => pselect6(memory, state, args, capture_output),
+        _ if number == libc::SYS_pselect6 as u64 => {
+            pselect6(&ProviderMemory(memory), state, args, capture_output)
+        }
         _ if number == libc::SYS_poll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            poll(memory, state, args)
+            poll(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_ppoll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            ppoll(memory, state, args)
+            ppoll(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_epoll_create1 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -521,15 +567,15 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_epoll_ctl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            epoll_ctl(memory, state, args)
+            epoll_ctl(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_epoll_wait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            epoll_wait(memory, state, args, false)
+            epoll_wait(&mut ProviderMemory(memory), state, args, false)
         }
         _ if number == libc::SYS_epoll_pwait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            epoll_wait(memory, state, args, true)
+            epoll_wait(&mut ProviderMemory(memory), state, args, true)
         }
         _ if number == libc::SYS_epoll_pwait2 as u64 => {
             let result = epoll_pwait2(&ProviderMemory(memory), state, args);
@@ -551,11 +597,11 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_signalfd as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            signalfd(memory, state, args, 0)
+            signalfd(&ProviderMemory(memory), state, args, 0)
         }
         _ if number == libc::SYS_signalfd4 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            signalfd(memory, state, args, args[3])
+            signalfd(&ProviderMemory(memory), state, args, args[3])
         }
         _ if number == libc::SYS_timerfd_create as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -563,11 +609,11 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_timerfd_settime as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            timerfd_settime(memory, state, args)
+            timerfd_settime(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_timerfd_gettime as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            timerfd_gettime(memory, state, args)
+            timerfd_gettime(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_inotify_init as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -579,7 +625,7 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_inotify_add_watch as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            inotify_add_watch(memory, state, args)
+            inotify_add_watch(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_inotify_rm_watch as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -601,16 +647,16 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_setsockopt as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            setsockopt(memory, state, args)
+            setsockopt(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_getsockopt as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-230): Review bounded SO_TYPE copy-out semantics.
-            getsockopt(memory, state, args)
+            getsockopt(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_bind as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            bind(memory, state, args)
+            bind(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_listen as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -618,20 +664,20 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_getsockname as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            getsockname(memory, state, args)
+            getsockname(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_getpeername as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(kvm-socket-parity): Review bounded socket-name copyout.
-            getpeername(memory, state, args)
+            getpeername(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_socketpair as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            socketpair(memory, state, args)
+            socketpair(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_connect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            connect(memory, state, args)
+            connect(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_shutdown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -639,7 +685,7 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_sendto as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            sendto(memory, state, args)
+            sendto(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_recvfrom as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -647,19 +693,19 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_sendmsg as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            sendmsg(memory, state, args)
+            sendmsg(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_recvmsg as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            recvmsg(memory, state, args)
+            recvmsg(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_recvmmsg as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            recvmmsg(memory, state, args)
+            recvmmsg(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_ioctl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            ioctl(memory, state, args, output.as_deref())
+            ioctl(&mut ProviderMemory(memory), state, args, output.as_deref())
         }
         _ if number == libc::SYS_dup as u64 => duplicate_fd(state, args[0], None, 0, false),
         _ if number == libc::SYS_dup2 as u64 => {
@@ -670,50 +716,70 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_fcntl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fcntl(memory, state, args, output.as_deref())
+            fcntl(&ProviderMemory(memory), state, args, output.as_deref())
         }
-        _ if number == libc::SYS_open as u64 => open(memory, state, args),
-        _ if number == libc::SYS_openat as u64 => openat(memory, state, args),
+        _ if number == libc::SYS_open as u64 => open(&ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_openat as u64 => openat(&ProviderMemory(memory), state, args),
         _ if number == libc::SYS_creat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            creat(memory, state, args)
+            creat(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_memfd_create as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            memfd_create(memory, state, args)
+            memfd_create(&ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_fstat as u64 => fstat(memory, state, args, capture_metadata),
-        _ if number == libc::SYS_stat as u64 => path_stat(memory, state, args, 0, capture_metadata),
+        _ if number == libc::SYS_fstat as u64 => {
+            fstat(&mut ProviderMemory(memory), state, args, capture_metadata)
+        }
+        _ if number == libc::SYS_stat as u64 => path_stat(
+            &mut ProviderMemory(memory),
+            state,
+            args,
+            0,
+            capture_metadata,
+        ),
         _ if number == libc::SYS_lstat as u64 => path_stat(
-            memory,
+            &mut ProviderMemory(memory),
             state,
             args,
             libc::AT_SYMLINK_NOFOLLOW,
             capture_metadata,
         ),
         _ if number == libc::SYS_newfstatat as u64 => {
-            newfstatat(memory, state, args, capture_metadata)
+            newfstatat(&mut ProviderMemory(memory), state, args, capture_metadata)
         }
-        _ if number == libc::SYS_statx as u64 => statx(memory, state, args, capture_metadata),
-        _ if number == libc::SYS_statfs as u64 => statfs(memory, state, args),
-        _ if number == libc::SYS_fstatfs as u64 => fstatfs(memory, state, args),
-        _ if number == libc::SYS_access as u64 => access(memory, state, args),
+        _ if number == libc::SYS_statx as u64 => {
+            statx(&mut ProviderMemory(memory), state, args, capture_metadata)
+        }
+        _ if number == libc::SYS_statfs as u64 => statfs(&mut ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_fstatfs as u64 => {
+            fstatfs(&mut ProviderMemory(memory), state, args)
+        }
+        _ if number == libc::SYS_access as u64 => access(&ProviderMemory(memory), state, args),
         _ if number == libc::SYS_faccessat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            faccessat(memory, state, args)
+            faccessat(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_faccessat2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            faccessat2(memory, state, args)
+            faccessat2(&ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_mkdir as u64 => {
-            mkdir_at(memory, state, libc::AT_FDCWD, args[0], args[1])
-        }
-        _ if number == libc::SYS_mkdirat as u64 => {
-            mkdir_at(memory, state, args[0] as libc::c_int, args[1], args[2])
-        }
+        _ if number == libc::SYS_mkdir as u64 => mkdir_at(
+            &ProviderMemory(memory),
+            state,
+            libc::AT_FDCWD,
+            args[0],
+            args[1],
+        ),
+        _ if number == libc::SYS_mkdirat as u64 => mkdir_at(
+            &ProviderMemory(memory),
+            state,
+            args[0] as libc::c_int,
+            args[1],
+            args[2],
+        ),
         _ if number == libc::SYS_unlink as u64 => {
-            unlink_at(memory, state, libc::AT_FDCWD, args[0], 0)
+            unlink_at(&ProviderMemory(memory), state, libc::AT_FDCWD, args[0], 0)
         }
         _ if number == libc::SYS_rmdir as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -723,18 +789,22 @@ fn execute_basic_syscall_inner(
             // `rmdir` (and `mktemp -d` cleanup) failed under the KVM backend even
             // though `rm -rf`, which uses unlinkat(AT_REMOVEDIR), worked.
             unlink_at(
-                memory,
+                &ProviderMemory(memory),
                 state,
                 libc::AT_FDCWD,
                 args[0],
                 libc::AT_REMOVEDIR as u64,
             )
         }
-        _ if number == libc::SYS_unlinkat as u64 => {
-            unlink_at(memory, state, args[0] as libc::c_int, args[1], args[2])
-        }
+        _ if number == libc::SYS_unlinkat as u64 => unlink_at(
+            &ProviderMemory(memory),
+            state,
+            args[0] as libc::c_int,
+            args[1],
+            args[2],
+        ),
         _ if number == libc::SYS_rename as u64 => rename_at(
-            memory,
+            &ProviderMemory(memory),
             state,
             libc::AT_FDCWD,
             args[0],
@@ -743,7 +813,7 @@ fn execute_basic_syscall_inner(
             0,
         ),
         _ if number == libc::SYS_renameat as u64 => rename_at(
-            memory,
+            &ProviderMemory(memory),
             state,
             args[0] as libc::c_int,
             args[1],
@@ -752,7 +822,7 @@ fn execute_basic_syscall_inner(
             0,
         ),
         _ if number == libc::SYS_renameat2 as u64 => rename_at(
-            memory,
+            &ProviderMemory(memory),
             state,
             args[0] as libc::c_int,
             args[1],
@@ -761,7 +831,7 @@ fn execute_basic_syscall_inner(
             args[4],
         ),
         _ if number == libc::SYS_link as u64 => link_at(
-            memory,
+            &ProviderMemory(memory),
             state,
             libc::AT_FDCWD,
             args[0],
@@ -770,7 +840,7 @@ fn execute_basic_syscall_inner(
             0,
         ),
         _ if number == libc::SYS_linkat as u64 => link_at(
-            memory,
+            &ProviderMemory(memory),
             state,
             args[0] as libc::c_int,
             args[1],
@@ -778,16 +848,24 @@ fn execute_basic_syscall_inner(
             args[3],
             args[4],
         ),
-        _ if number == libc::SYS_symlink as u64 => {
-            symlink_at(memory, state, args[0], libc::AT_FDCWD, args[1])
-        }
-        _ if number == libc::SYS_symlinkat as u64 => {
-            symlink_at(memory, state, args[0], args[1] as libc::c_int, args[2])
-        }
-        _ if number == libc::SYS_getcwd as u64 => getcwd(memory, state, args),
+        _ if number == libc::SYS_symlink as u64 => symlink_at(
+            &ProviderMemory(memory),
+            state,
+            args[0],
+            libc::AT_FDCWD,
+            args[1],
+        ),
+        _ if number == libc::SYS_symlinkat as u64 => symlink_at(
+            &ProviderMemory(memory),
+            state,
+            args[0],
+            args[1] as libc::c_int,
+            args[2],
+        ),
+        _ if number == libc::SYS_getcwd as u64 => getcwd(&mut ProviderMemory(memory), state, args),
         _ if number == libc::SYS_chdir as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            chdir(memory, state, args)
+            chdir(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_fchdir as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -810,7 +888,7 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_getppid as u64 => i64::from(state.guest_parent_pid()),
         _ if number == libc::SYS_wait4 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return match wait4_result(memory, state, args) {
+            return match wait4_result(&ProviderMemory(memory), state, args) {
                 Ok(result) => continue_with(result),
                 Err(error) => SyscallAction::Failure(error),
             };
@@ -818,7 +896,7 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_waitid as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review serialized-child waitid emulation.
-            return match waitid_result(memory, state, args) {
+            return match waitid_result(&ProviderMemory(memory), state, args) {
                 Ok(result) => continue_with(result),
                 Err(error) => SyscallAction::Failure(error),
             };
@@ -842,12 +920,12 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_chown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fchownat(memory, state, libc::AT_FDCWD, args[0], 0)
+            fchownat(&ProviderMemory(memory), state, libc::AT_FDCWD, args[0], 0)
         }
         _ if number == libc::SYS_lchown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchownat(
-                memory,
+                &ProviderMemory(memory),
                 state,
                 libc::AT_FDCWD,
                 args[0],
@@ -857,7 +935,7 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_fchownat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchownat(
-                memory,
+                &ProviderMemory(memory),
                 state,
                 args[0] as libc::c_int,
                 args[1],
@@ -866,15 +944,15 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_listxattr as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            path_xattr_list(state, memory, args, false)
+            path_xattr_list(state, &mut ProviderMemory(memory), args, false)
         }
         _ if number == libc::SYS_llistxattr as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            path_xattr_list(state, memory, args, true)
+            path_xattr_list(state, &mut ProviderMemory(memory), args, true)
         }
         _ if number == libc::SYS_flistxattr as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fd_xattr_list(memory, state, args)
+            fd_xattr_list(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_umask as u64 => {
             let previous = state.fs_context.umask;
@@ -882,17 +960,29 @@ fn execute_basic_syscall_inner(
             i64::from(previous)
         }
         _ if number == libc::SYS_fchmod as u64 => fchmod(state, args),
-        _ if number == libc::SYS_chmod as u64 => {
-            fchmodat(memory, state, libc::AT_FDCWD, args[0], args[1], 0)
-        }
+        _ if number == libc::SYS_chmod as u64 => fchmodat(
+            &ProviderMemory(memory),
+            state,
+            libc::AT_FDCWD,
+            args[0],
+            args[1],
+            0,
+        ),
         _ if number == libc::SYS_fchmodat as u64 => {
             // SYS_fchmodat has three arguments; r10 is unspecified guest state.
-            fchmodat(memory, state, args[0] as libc::c_int, args[1], args[2], 0)
+            fchmodat(
+                &ProviderMemory(memory),
+                state,
+                args[0] as libc::c_int,
+                args[1],
+                args[2],
+                0,
+            )
         }
         _ if number == libc::SYS_fchmodat2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchmodat(
-                memory,
+                &ProviderMemory(memory),
                 state,
                 args[0] as libc::c_int,
                 args[1],
@@ -900,20 +990,28 @@ fn execute_basic_syscall_inner(
                 args[3],
             )
         }
-        _ if number == libc::SYS_mknod as u64 => {
-            mknod_at(memory, state, libc::AT_FDCWD, args[0], args[1], args[2])
-        }
+        _ if number == libc::SYS_mknod as u64 => mknod_at(
+            &ProviderMemory(memory),
+            state,
+            libc::AT_FDCWD,
+            args[0],
+            args[1],
+            args[2],
+        ),
         _ if number == libc::SYS_mknodat as u64 => mknod_at(
-            memory,
+            &ProviderMemory(memory),
             state,
             args[0] as libc::c_int,
             args[1],
             args[2],
             args[3],
         ),
-        _ if number == libc::SYS_utimensat as u64 => utimensat(memory, state, args),
+        _ if number == libc::SYS_utimensat as u64 => {
+            utimensat(&ProviderMemory(memory), state, args)
+        }
         _ if number == libc::SYS_arch_prctl as u64 => {
-            return arch_prctl(memory, state, args);
+            let low_address_end = memory.guest_end();
+            return arch_prctl(&mut ProviderMemory(memory), state, args, low_address_end);
         }
         _ if number == libc::SYS_prctl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -924,7 +1022,7 @@ fn execute_basic_syscall_inner(
             || number == libc::SYS_fgetxattr as u64 =>
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            getxattr(memory, state, number, args)
+            getxattr(&mut ProviderMemory(memory), state, number, args)
         }
         _ if number == libc::SYS_setxattr as u64
             || number == libc::SYS_lsetxattr as u64
@@ -932,7 +1030,7 @@ fn execute_basic_syscall_inner(
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review deterministic xattr mutation refusal.
-            setxattr(memory, state, number, args)
+            setxattr(&ProviderMemory(memory), state, number, args)
         }
         _ if number == libc::SYS_removexattr as u64
             || number == libc::SYS_lremovexattr as u64
@@ -940,7 +1038,7 @@ fn execute_basic_syscall_inner(
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review deterministic xattr removal result.
-            removexattr(memory, state, number, args)
+            removexattr(&ProviderMemory(memory), state, number, args)
         }
         _ if number == libc::SYS_brk as u64 => brk(memory, state, args[0]),
         _ if number == libc::SYS_mmap as u64 => mmap(memory, state, args),
@@ -1044,32 +1142,41 @@ fn execute_basic_syscall_inner(
             gettimeofday(&mut ProviderMemory(memory), args)
         }
         _ if number == libc::SYS_time as u64 => time(&mut ProviderMemory(memory), args),
-        _ if number == libc::SYS_readlink as u64 => readlink(memory, state, args),
+        _ if number == libc::SYS_readlink as u64 => {
+            readlink(&mut ProviderMemory(memory), state, args)
+        }
         _ if number == libc::SYS_readlinkat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            readlinkat(memory, state, args)
+            readlinkat(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_personality as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             personality(state, args[0])
         }
         _ if number == libc::SYS_uname as u64 => uname(&mut ProviderMemory(memory), state, args[0]),
-        _ if number == libc::SYS_rt_sigaction as u64 => rt_sigaction(memory, state, args),
-        _ if number == libc::SYS_rt_sigprocmask as u64 => rt_sigprocmask(memory, state, args),
+        _ if number == libc::SYS_rt_sigaction as u64 => {
+            rt_sigaction(&mut ProviderMemory(memory), state, args)
+        }
+        _ if number == libc::SYS_rt_sigprocmask as u64 => {
+            rt_sigprocmask(&mut ProviderMemory(memory), state, args)
+        }
         _ if number == libc::SYS_rt_sigpending as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            rt_sigpending(memory, state, args)
+            rt_sigpending(&mut ProviderMemory(memory), state, args)
         }
-        _ if number == libc::SYS_sigaltstack as u64 => {
-            sigaltstack(memory, state, current_user_stack_pointer, args)
-        }
+        _ if number == libc::SYS_sigaltstack as u64 => sigaltstack(
+            &mut ProviderMemory(memory),
+            state,
+            current_user_stack_pointer,
+            args,
+        ),
         _ if number == libc::SYS_rt_sigtimedwait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            rt_sigtimedwait(memory, state, args)
+            rt_sigtimedwait(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_rt_sigsuspend as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            rt_sigsuspend(memory, state, args)
+            rt_sigsuspend(&ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_kill as u64
             || number == libc::SYS_tkill as u64
@@ -1082,11 +1189,11 @@ fn execute_basic_syscall_inner(
             || number == libc::SYS_rt_tgsigqueueinfo as u64 =>
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return sigqueueinfo(memory, state, number, args);
+            return sigqueueinfo(&ProviderMemory(memory), state, number, args);
         }
         _ if number == libc::SYS_pidfd_send_signal as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return pidfd_send_signal(memory, state, args);
+            return pidfd_send_signal(&ProviderMemory(memory), state, args);
         }
         _ if number == libc::SYS_close as u64 => close(state, args[0]),
         _ if number == libc::SYS_close_range as u64 => {
@@ -1105,7 +1212,7 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_get_robust_list as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-232): Review task-local robust-list queries.
-            get_robust_list(memory, state, args)
+            get_robust_list(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_set_robust_list as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED

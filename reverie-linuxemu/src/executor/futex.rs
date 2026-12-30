@@ -171,8 +171,8 @@ pub(super) fn set_robust_list(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-232): Review process-tree robust-list queries.
-pub(super) fn get_robust_list(
-    memory: &mut GuestMemory,
+pub(super) fn get_robust_list<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -205,16 +205,10 @@ pub(super) fn get_robust_list(
 
     // Linux resolves and authorizes the target first, then writes the fixed
     // header size before the head pointer. Preserve that partial-copy ordering.
-    if args[2] == 0 || write_u64(&mut ProviderMemory(memory), args[2], ROBUST_LIST_HEAD_SIZE) != 0 {
+    if args[2] == 0 || write_u64(memory, args[2], ROBUST_LIST_HEAD_SIZE) != 0 {
         return negative_errno(libc::EFAULT);
     }
-    if args[1] == 0
-        || write_u64(
-            &mut ProviderMemory(memory),
-            args[1],
-            target.robust_list_head,
-        ) != 0
-    {
+    if args[1] == 0 || write_u64(memory, args[1], target.robust_list_head) != 0 {
         return negative_errno(libc::EFAULT);
     }
     0

@@ -2130,10 +2130,10 @@ impl ElfExecutor {
     /// when its arguments are invalid, and `-ENOSYS` only when a valid mask
     /// change would make a pending signal eligible, so a caller can tell that
     /// refusal from an argument error by its errno.
-    pub fn lifecycle_signal_mask_preflight(
+    pub fn lifecycle_signal_mask_preflight<M: GuestMemoryAccess<Error = crate::Error>>(
         &self,
         request: &SyscallRequest,
-        memory: &GuestMemory,
+        memory: &M,
     ) -> Option<i64> {
         if request.number() != libc::SYS_rt_sigprocmask as u64 {
             return None;
@@ -2783,8 +2783,8 @@ impl ElfExecutor {
     }
 }
 
-pub(super) fn rt_sigaction(
-    memory: &mut GuestMemory,
+pub(super) fn rt_sigaction<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -2802,7 +2802,7 @@ pub(super) fn rt_sigaction(
     let mut action = if args[1] == 0 {
         None
     } else {
-        match read_guest_bytes::<KERNEL_SIGACTION_SIZE>(&ProviderMemory(memory), args[1]) {
+        match read_guest_bytes::<KERNEL_SIGACTION_SIZE>(memory, args[1]) {
             Ok(action) => Some(KernelSigaction::decode(action)),
             Err(error) => return error,
         }
@@ -2872,13 +2872,13 @@ pub(super) fn rt_sigaction(
         }
     }
     if args[2] != 0 {
-        return write_bytes(&mut ProviderMemory(memory), args[2], &previous.encode());
+        return write_bytes(memory, args[2], &previous.encode());
     }
     0
 }
 
-fn prospective_sigprocmask(
-    memory: &GuestMemory,
+fn prospective_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     current: KernelSigset,
     args: &[u64; 6],
 ) -> Result<Option<KernelSigset>, i64> {
@@ -2888,10 +2888,8 @@ fn prospective_sigprocmask(
     if args[1] == 0 {
         return Ok(None);
     }
-    let requested = KernelSigset::from_bytes(read_guest_bytes::<KERNEL_SIGSET_SIZE>(
-        &ProviderMemory(memory),
-        args[1],
-    )?);
+    let requested =
+        KernelSigset::from_bytes(read_guest_bytes::<KERNEL_SIGSET_SIZE>(memory, args[1])?);
     let mut next = current;
     match args[0] as libc::c_int {
         libc::SIG_BLOCK => next.union_with(requested),
@@ -2903,8 +2901,8 @@ fn prospective_sigprocmask(
     Ok(Some(next))
 }
 
-pub(super) fn rt_sigprocmask(
-    memory: &mut GuestMemory,
+pub(super) fn rt_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -2917,14 +2915,14 @@ pub(super) fn rt_sigprocmask(
         Err(error) => return error,
     }
     if args[2] != 0 {
-        return write_bytes(&mut ProviderMemory(memory), args[2], &previous.to_bytes());
+        return write_bytes(memory, args[2], &previous.to_bytes());
     }
     0
 }
 
 // TODO-HUMAN-REVIEW(PR-543): Review shared/thread pending masks and bounded copyout.
-pub(super) fn rt_sigpending(
-    memory: &mut GuestMemory,
+pub(super) fn rt_sigpending<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -2947,10 +2945,7 @@ pub(super) fn rt_sigpending(
     pending.union_with(process_signals.shared_pending.pending_mask(generations));
     // Linux reports only signals that are both pending and blocked.
     pending.intersect_with(state.thread_signals.lock().blocked);
-    match memory
-        .user()
-        .copy_to_user(args[0], &pending.to_bytes()[..args[1] as usize])
-    {
+    match memory.copy_to_user(args[0], &pending.to_bytes()[..args[1] as usize]) {
         Ok(()) => 0,
         Err(_) => negative_errno(libc::EFAULT),
     }
@@ -3102,12 +3097,12 @@ fn known_siginfo_layout(signo: libc::c_int, code: libc::c_int) -> bool {
 /// `rt_sigqueueinfo` and `rt_tgsigqueueinfo`), so the layout is judged by it;
 /// `pidfd_send_signal` passes `None`, and the record's own `si_signo` judges.
 /// The rest of the returned record is zero.
-fn copy_siginfo_from_user(
-    memory: &GuestMemory,
+fn copy_siginfo_from_user<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     address: u64,
     signal: Option<libc::c_int>,
 ) -> Result<[u8; SIGINFO_SIZE], i64> {
-    let copied = read_guest_bytes::<KERNEL_SIGINFO_SIZE>(&ProviderMemory(memory), address)?;
+    let copied = read_guest_bytes::<KERNEL_SIGINFO_SIZE>(memory, address)?;
     let mut info = [0; SIGINFO_SIZE];
     info[..KERNEL_SIGINFO_SIZE].copy_from_slice(&copied);
     if let Some(signal) = signal {
@@ -3119,10 +3114,7 @@ fn copy_siginfo_from_user(
         let rest = address
             .checked_add(KERNEL_SIGINFO_SIZE as u64)
             .ok_or_else(|| negative_errno(libc::EFAULT))?;
-        let rest = read_guest_bytes::<{ SIGINFO_SIZE - KERNEL_SIGINFO_SIZE }>(
-            &ProviderMemory(memory),
-            rest,
-        )?;
+        let rest = read_guest_bytes::<{ SIGINFO_SIZE - KERNEL_SIGINFO_SIZE }>(memory, rest)?;
         if rest.iter().any(|&byte| byte != 0) {
             return Err(negative_errno(libc::E2BIG));
         }
@@ -3143,8 +3135,8 @@ fn copy_siginfo_from_user(
 /// (`EPERM`). Every delivery `kill_signal` refuses (real-time queues,
 /// `SIGCHLD`, stop signals, and another process unless the Tool asked for it)
 /// stays refused.
-pub(super) fn sigqueueinfo(
-    memory: &GuestMemory,
+pub(super) fn sigqueueinfo<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     number: u64,
     args: &[u64; 6],
@@ -3298,8 +3290,8 @@ pub(super) fn host_pidfd(fd: RawFd) -> bool {
 ///    been reaped drops the signal and answers 0. A live target takes the
 ///    send `kill` (thread-group scope) or `tgkill` (thread scope) makes, with
 ///    its refusals, signal 0 included.
-pub(super) fn pidfd_send_signal(
-    memory: &GuestMemory,
+pub(super) fn pidfd_send_signal<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> SyscallAction {
@@ -3309,8 +3301,8 @@ pub(super) fn pidfd_send_signal(
     action
 }
 
-fn pidfd_send(
-    memory: &GuestMemory,
+fn pidfd_send<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     refusal: &mut Option<&'static str>,
@@ -4127,8 +4119,8 @@ fn signal_is_blocked(state: &LoadedStaticElf, signal: libc::c_int) -> bool {
     state.thread_signals.lock().blocked.contains(signal)
 }
 
-pub(super) fn sigaltstack(
-    memory: &mut GuestMemory,
+pub(super) fn sigaltstack<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     current_user_stack_pointer: Option<u64>,
     args: &[u64; 6],
@@ -4138,7 +4130,7 @@ pub(super) fn sigaltstack(
     let requested = if args[0] == 0 {
         None
     } else {
-        let stack = match read_guest_bytes::<24>(&ProviderMemory(memory), args[0]) {
+        let stack = match read_guest_bytes::<24>(memory, args[0]) {
             Ok(stack) => GuestStack::decode(stack),
             Err(error) => return error,
         };
@@ -4160,7 +4152,7 @@ pub(super) fn sigaltstack(
     }
     if args[1] != 0 {
         return write_bytes(
-            &mut ProviderMemory(memory),
+            memory,
             args[1],
             &reverie_signal::altstack::reported_altstack(previous, current_user_stack_pointer)
                 .encode(),
@@ -4184,8 +4176,8 @@ pub(super) fn sigaltstack(
 /// `EAGAIN` for an empty zero-timeout wait). Selection within each pending
 /// domain is deterministic.
 // TODO-HUMAN-REVIEW(rrnewton/reverie#315): Review virtual rt_sigtimedwait dequeue semantics.
-pub(super) fn rt_sigtimedwait(
-    memory: &mut GuestMemory,
+pub(super) fn rt_sigtimedwait<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -4194,7 +4186,7 @@ pub(super) fn rt_sigtimedwait(
     if args[3] != KERNEL_SIGSET_SIZE as u64 {
         return negative_errno(libc::EINVAL);
     }
-    let mut set = match read_guest_bytes::<KERNEL_SIGSET_SIZE>(&ProviderMemory(memory), args[0]) {
+    let mut set = match read_guest_bytes::<KERNEL_SIGSET_SIZE>(memory, args[0]) {
         Ok(set) => KernelSigset::from_bytes(set),
         Err(error) => return error,
     };
@@ -4211,15 +4203,11 @@ pub(super) fn rt_sigtimedwait(
     }
     // Preserve all event metadata rather than synthesizing a second siginfo.
     if args[1] != 0 {
-        if !range_is_valid(
-            &ProviderMemory(memory),
-            args[1],
-            reverie::SIGNAL_INFO_SIZE as u64,
-        ) {
+        if !range_is_valid(memory, args[1], reverie::SIGNAL_INFO_SIZE as u64) {
             return negative_errno(libc::EFAULT);
         }
         let info = event.siginfo();
-        let written = write_bytes(&mut ProviderMemory(memory), args[1], &info);
+        let written = write_bytes(memory, args[1], &info);
         if written < 0 {
             return written;
         }
@@ -4321,11 +4309,15 @@ pub(super) fn install_temporary_mask_for_delivery(state: &LoadedStaticElf, mut m
 /// so that form stays refused (ENOSYS) rather than parking the vCPU outside
 /// the schedule.
 // TODO-HUMAN-REVIEW(PR-1014)
-pub(super) fn rt_sigsuspend(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn rt_sigsuspend<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     if args[1] != KERNEL_SIGSET_SIZE as u64 {
         return negative_errno(libc::EINVAL);
     }
-    let mask = match read_guest_bytes::<KERNEL_SIGSET_SIZE>(&ProviderMemory(memory), args[0]) {
+    let mask = match read_guest_bytes::<KERNEL_SIGSET_SIZE>(memory, args[0]) {
         Ok(mask) => KernelSigset::from_bytes(mask),
         Err(error) => return error,
     };

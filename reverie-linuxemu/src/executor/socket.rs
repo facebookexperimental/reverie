@@ -172,7 +172,11 @@ fn ensure_host_socket(host_fd: RawFd) -> Result<(), i64> {
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded guest socket-option translation.
-pub(super) fn setsockopt(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn setsockopt<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -187,7 +191,7 @@ pub(super) fn setsockopt(memory: &GuestMemory, state: &LoadedStaticElf, args: &[
         return negative_errno(libc::EINVAL);
     }
     let mut value = vec![0; length_usize];
-    if length_usize != 0 && memory.user().read(args[3], &mut value).is_err() {
+    if length_usize != 0 && memory.read_exact(args[3], &mut value).is_err() {
         return negative_errno(libc::EFAULT);
     }
     let value_ptr = if value.is_empty() {
@@ -210,8 +214,8 @@ pub(super) fn setsockopt(memory: &GuestMemory, state: &LoadedStaticElf, args: &[
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-230): Review bounded SO_TYPE copy-out semantics.
-pub(super) fn getsockopt(
-    memory: &mut GuestMemory,
+pub(super) fn getsockopt<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -225,8 +229,7 @@ pub(super) fn getsockopt(
     if args[4] == 0 {
         return negative_errno(libc::EFAULT);
     }
-    let Ok(mut length) = read_guest_struct::<libc::socklen_t>(&ProviderMemory(memory), args[4])
-    else {
+    let Ok(mut length) = read_guest_struct::<libc::socklen_t>(memory, args[4]) else {
         return negative_errno(libc::EFAULT);
     };
     let capacity = length as usize;
@@ -335,11 +338,7 @@ pub(super) fn getsockopt(
         // readable prefix is zero-padded where Linux's handler copy
         // would fault. Preserving the readable prefix is what lets
         // output-only options keep their Linux fault order below.
-        if memory
-            .user()
-            .copy_from_user_prefix(args[3], &mut value)
-            .is_err()
-        {
+        if memory.copy_from_user_prefix(args[3], &mut value).is_err() {
             return negative_errno(libc::EFAULT);
         }
     }
@@ -359,12 +358,7 @@ pub(super) fn getsockopt(
         // has already written that length to our staging length;
         // publish it before returning the handler's error. A fault on
         // that write replaces the handler error, as in Linux.
-        if packet_iter
-            && memory
-                .user()
-                .copy_to_user(args[4], &length.to_ne_bytes())
-                .is_err()
-        {
+        if packet_iter && memory.copy_to_user(args[4], &length.to_ne_bytes()).is_err() {
             return negative_errno(libc::EFAULT);
         }
         return io_error(error);
@@ -391,7 +385,7 @@ pub(super) fn getsockopt(
     };
     let mut value_copy_failed = false;
     for (address, bytes) in copies {
-        if memory.user().copy_to_user(address, bytes).is_err() {
+        if memory.copy_to_user(address, bytes).is_err() {
             if packet_iter && address == args[3] {
                 value_copy_failed = true;
                 continue;
@@ -407,7 +401,11 @@ pub(super) fn getsockopt(
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded host-backed AF_INET bind translation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX bind translation.
-pub(super) fn bind(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn bind<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -421,7 +419,7 @@ pub(super) fn bind(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6
         return negative_errno(libc::EINVAL);
     }
     let mut address = vec![0; length_usize];
-    if memory.user().read(args[1], &mut address).is_err() {
+    if memory.read_exact(args[1], &mut address).is_err() {
         return negative_errno(libc::EFAULT);
     }
     let family = libc::sa_family_t::from_ne_bytes(
@@ -458,32 +456,22 @@ pub(super) fn listen(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded getsockname copyback semantics.
-pub(super) fn getsockname(
-    memory: &mut GuestMemory,
+pub(super) fn getsockname<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
-    socket_name(
-        &mut ProviderMemory(memory),
-        state,
-        args,
-        SocketNameOperation::Local,
-    )
+    socket_name(memory, state, args, SocketNameOperation::Local)
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(kvm-socket-parity): Review peer-name error and copyout ordering.
-pub(super) fn getpeername(
-    memory: &mut GuestMemory,
+pub(super) fn getpeername<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
-    socket_name(
-        &mut ProviderMemory(memory),
-        state,
-        args,
-        SocketNameOperation::Peer,
-    )
+    socket_name(memory, state, args, SocketNameOperation::Peer)
 }
 
 #[derive(Clone, Copy)]
@@ -580,8 +568,8 @@ fn socket_name<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review blocking accept outside the shared descriptor-table lock.
-pub(super) fn accept_socket(
-    memory: &mut GuestMemory,
+pub(super) fn accept_socket<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     flags: libc::c_int,
@@ -604,7 +592,7 @@ pub(super) fn accept_socket(
         if args[2] == 0 {
             return Err(negative_errno(libc::EFAULT));
         }
-        let capacity = read_guest_struct::<libc::socklen_t>(&ProviderMemory(memory), args[2])
+        let capacity = read_guest_struct::<libc::socklen_t>(memory, args[2])
             .map_err(|_| negative_errno(libc::EFAULT))?;
         length = length.min(capacity);
         capacity as usize
@@ -646,11 +634,11 @@ pub(super) fn accept_socket(
             let bytes = unsafe {
                 std::slice::from_raw_parts(std::ptr::from_ref(&address).cast::<u8>(), copy_length)
             };
-            if memory.user().write(args[1], bytes).is_err() {
+            if memory.write_exact(args[1], bytes).is_err() {
                 return Err(negative_errno(libc::EFAULT));
             }
         }
-        let result = write_struct(&mut ProviderMemory(memory), args[2], &length);
+        let result = write_struct(memory, args[2], &length);
         if result < 0 {
             return Err(result);
         }
@@ -660,8 +648,8 @@ pub(super) fn accept_socket(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review socketpair descriptor ownership.
-pub(super) fn socketpair(
-    memory: &mut GuestMemory,
+pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -690,13 +678,11 @@ pub(super) fn socketpair(
     // success it publishes these same two numbers again.
     let second_address = args[3].checked_add(std::mem::size_of::<libc::c_int>() as u64);
     if memory
-        .user()
-        .write(args[3], &first_reserved.to_ne_bytes())
+        .write_exact(args[3], &first_reserved.to_ne_bytes())
         .is_err()
         || second_address.is_none_or(|address| {
             memory
-                .user()
-                .write(address, &second_reserved.to_ne_bytes())
+                .write_exact(address, &second_reserved.to_ne_bytes())
                 .is_err()
         })
     {
@@ -967,7 +953,11 @@ fn admit_socket_export(
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX connect translation.
 // TODO-HUMAN-REVIEW(PR-349): Review host-backed AF_INET/AF_INET6 connect translation.
-pub(super) fn connect(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn connect<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -981,7 +971,7 @@ pub(super) fn connect(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
         return negative_errno(libc::EINVAL);
     }
     let mut address = vec![0; length_usize];
-    if memory.user().read(args[1], &mut address).is_err() {
+    if memory.read_exact(args[1], &mut address).is_err() {
         return negative_errno(libc::EFAULT);
     }
     let family = libc::sa_family_t::from_ne_bytes(
@@ -1042,7 +1032,11 @@ pub(super) fn shutdown(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded guest sendto translation and SIGPIPE suppression.
-pub(super) fn sendto(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn sendto<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Ok(fd) = libc::c_int::try_from(args[0]) else {
         return negative_errno(libc::EBADF);
     };
@@ -1057,7 +1051,7 @@ pub(super) fn sendto(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64;
     };
     let length = requested_length.min(MAX_HOST_IO);
     let mut bytes = vec![0; length];
-    if length != 0 && memory.user().read(args[1], &mut bytes).is_err() {
+    if length != 0 && memory.read_exact(args[1], &mut bytes).is_err() {
         return negative_errno(libc::EFAULT);
     }
 
@@ -1068,7 +1062,7 @@ pub(super) fn sendto(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64;
         return negative_errno(libc::EINVAL);
     }
     let mut address = vec![0; address_length as usize];
-    if args[4] != 0 && address_length != 0 && memory.user().read(args[4], &mut address).is_err() {
+    if args[4] != 0 && address_length != 0 && memory.read_exact(args[4], &mut address).is_err() {
         return negative_errno(libc::EFAULT);
     }
     let address_pointer = if args[4] == 0 {
@@ -2342,14 +2336,18 @@ pub(super) fn install_received_rights(
 // this executor arm only has to translate the guest `msghdr` — gathering the
 // iovec payload and name and mapping SCM_RIGHTS descriptors — before forwarding
 // it to the host socket.
-pub(super) fn sendmsg(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn sendmsg<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
     if args[1] == 0 {
         return negative_errno(libc::EFAULT);
     }
-    let message: libc::msghdr = match read_guest_struct(&ProviderMemory(memory), args[1]) {
+    let message: libc::msghdr = match read_guest_struct(memory, args[1]) {
         Ok(message) => message,
         Err(error) => return error,
     };
@@ -2369,7 +2367,7 @@ pub(super) fn sendmsg(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
         else {
             return negative_errno(libc::EFAULT);
         };
-        let iov: libc::iovec = match read_guest_struct(&ProviderMemory(memory), iov_address) {
+        let iov: libc::iovec = match read_guest_struct(memory, iov_address) {
             Ok(iov) => iov,
             Err(error) => return error,
         };
@@ -2382,8 +2380,7 @@ pub(super) fn sendmsg(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
         if iov.iov_len != 0 {
             let mut segment = vec![0u8; iov.iov_len];
             if memory
-                .user()
-                .read(iov.iov_base as usize as u64, &mut segment)
+                .read_exact(iov.iov_base as usize as u64, &mut segment)
                 .is_err()
             {
                 return negative_errno(libc::EFAULT);
@@ -2409,16 +2406,14 @@ pub(super) fn sendmsg(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &
     let mut control = vec![0u8; control_capacity];
     if name_capacity != 0
         && memory
-            .user()
-            .read(message.msg_name as usize as u64, &mut name)
+            .read_exact(message.msg_name as usize as u64, &mut name)
             .is_err()
     {
         return negative_errno(libc::EFAULT);
     }
     if control_capacity != 0
         && memory
-            .user()
-            .read(message.msg_control as usize as u64, &mut control)
+            .read_exact(message.msg_control as usize as u64, &mut control)
             .is_err()
     {
         return negative_errno(libc::EFAULT);
@@ -2534,8 +2529,8 @@ fn is_stream_socket(fd: RawFd) -> bool {
 // detcore/src/syscalls/io.rs `handle_recvmsg` / `canonicalize_socket_timestamps`),
 // so the executor only faithfully performs the host receive and copies the
 // control/name bytes back into guest memory for Detcore to sanitize.
-pub(super) fn recvmsg(
-    memory: &mut GuestMemory,
+pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -2546,7 +2541,7 @@ pub(super) fn recvmsg(
     if message_address == 0 {
         return negative_errno(libc::EFAULT);
     }
-    let message: libc::msghdr = match read_guest_struct(&ProviderMemory(memory), message_address) {
+    let message: libc::msghdr = match read_guest_struct(memory, message_address) {
         Ok(message) => message,
         Err(error) => return error,
     };
@@ -2581,7 +2576,7 @@ pub(super) fn recvmsg(
         else {
             return negative_errno(libc::EFAULT);
         };
-        let iov: libc::iovec = match read_guest_struct(&ProviderMemory(memory), iov_address) {
+        let iov: libc::iovec = match read_guest_struct(memory, iov_address) {
             Ok(iov) => iov,
             Err(error) => return error,
         };
@@ -2635,7 +2630,7 @@ pub(super) fn recvmsg(
     ] {
         if length != 0 {
             let mut probe = vec![0; length];
-            if memory.user().read(address, &mut probe).is_err() {
+            if memory.read_exact(address, &mut probe).is_err() {
                 return negative_errno(libc::EFAULT);
             }
         }
@@ -2652,7 +2647,7 @@ pub(super) fn recvmsg(
             base: iov.iov_base as usize as u64,
             length: iov.iov_len,
         };
-        let accessible = ProviderMemory(memory)
+        let accessible = memory
             .accessible_prefix(guest.base, guest.length, Access::Write)
             .unwrap_or(0);
         let mut staged = match StagedIoVector::new(guest, accessible, PAGE_SIZE as usize) {
@@ -2660,7 +2655,7 @@ pub(super) fn recvmsg(
             Err(error) => return error,
         };
         if accessible != 0
-            && ProviderMemory(memory)
+            && memory
                 .read_exact(guest.base, staged.accessible_slice_mut(accessible))
                 .is_err()
         {
@@ -2741,7 +2736,7 @@ pub(super) fn recvmsg(
         if error.raw_os_error() == Some(libc::EFAULT) {
             for vector in &staged_vectors {
                 if vector.accessible_length != 0
-                    && ProviderMemory(memory)
+                    && memory
                         .write_exact(
                             vector.guest.base,
                             vector.accessible_slice(vector.accessible_length),
@@ -2787,7 +2782,7 @@ pub(super) fn recvmsg(
         let transferred = remaining.min(vector.guest.length);
         let copied = transferred.min(vector.accessible_length);
         if copied != 0
-            && ProviderMemory(memory)
+            && memory
                 .write_exact(vector.guest.base, vector.accessible_slice(copied))
                 .is_err()
         {
@@ -2807,8 +2802,7 @@ pub(super) fn recvmsg(
     }
     if name_capacity != 0
         && memory
-            .user()
-            .write(
+            .write_exact(
                 message.msg_name as usize as u64,
                 &name[..name_capacity.min(host_header.msg_namelen as usize)],
             )
@@ -2871,8 +2865,12 @@ pub(super) fn recvmsg(
 /// caller's own header or payload keeps those bytes. Its length goes back in
 /// `msg_controllen`, which is what a reader of the buffer after the call
 /// reads. False if the bytes cannot be written.
-fn publish_received_control(memory: &GuestMemory, address: u64, control: &[u8]) -> bool {
-    control.is_empty() || memory.user().write(address, control).is_ok()
+fn publish_received_control<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    address: u64,
+    control: &[u8],
+) -> bool {
+    control.is_empty() || memory.write_exact(address, control).is_ok()
 }
 
 /// Writes back, to the guest `msghdr` at `address` (`message`, as read
@@ -2881,21 +2879,20 @@ fn publish_received_control(memory: &GuestMemory, address: u64, control: &[u8]) 
 /// then `msg_flags` and `msg_controllen` (`____sys_recvmsg`). The rest of the
 /// header stays as the guest left it, which a receive may have overwritten
 /// with its own payload. False if a field cannot be written.
-fn write_back_received_header(
-    memory: &GuestMemory,
+fn write_back_received_header<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     address: u64,
     message: &libc::msghdr,
     namelen: libc::socklen_t,
     flags: libc::c_int,
     controllen: usize,
 ) -> bool {
-    let mut memory = ProviderMemory(memory);
     let field = |offset: usize| address.checked_add(offset as u64);
     if !message.msg_name.is_null() {
         let Some(at) = field(std::mem::offset_of!(libc::msghdr, msg_namelen)) else {
             return false;
         };
-        if write_struct(&mut memory, at, &namelen) != 0 {
+        if write_struct(memory, at, &namelen) != 0 {
             return false;
         }
     }
@@ -2905,14 +2902,14 @@ fn write_back_received_header(
     ) else {
         return false;
     };
-    write_struct(&mut memory, flags_at, &flags) == 0
-        && write_struct(&mut memory, controllen_at, &controllen) == 0
+    write_struct(memory, flags_at, &flags) == 0
+        && write_struct(memory, controllen_at, &controllen) == 0
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-210): Review guest mmsghdr translation and nonblocking receive semantics.
-pub(super) fn recvmmsg(
-    memory: &mut GuestMemory,
+pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -2934,7 +2931,7 @@ pub(super) fn recvmmsg(
         return negative_errno(libc::EINVAL);
     }
     if args[4] != 0 {
-        let timeout: libc::timespec = match read_guest_struct(&ProviderMemory(memory), args[4]) {
+        let timeout: libc::timespec = match read_guest_struct(memory, args[4]) {
             Ok(timeout) => timeout,
             Err(error) => return error,
         };
@@ -2969,17 +2966,16 @@ pub(super) fn recvmmsg(
                 delivered as i64
             };
         };
-        let message: libc::mmsghdr =
-            match read_guest_struct(&ProviderMemory(memory), message_address) {
-                Ok(message) => message,
-                Err(error) => {
-                    return if delivered == 0 {
-                        error
-                    } else {
-                        delivered as i64
-                    };
-                }
-            };
+        let message: libc::mmsghdr = match read_guest_struct(memory, message_address) {
+            Ok(message) => message,
+            Err(error) => {
+                return if delivered == 0 {
+                    error
+                } else {
+                    delivered as i64
+                };
+            }
+        };
         let iov_count = message.msg_hdr.msg_iovlen;
         if iov_count > libc::UIO_MAXIOV as usize {
             return if delivered == 0 {
@@ -3002,7 +2998,7 @@ pub(super) fn recvmmsg(
                     delivered as i64
                 };
             };
-            let iov: libc::iovec = match read_guest_struct(&ProviderMemory(memory), iov_address) {
+            let iov: libc::iovec = match read_guest_struct(memory, iov_address) {
                 Ok(iov) => iov,
                 Err(error) => {
                     return if delivered == 0 {
@@ -3032,8 +3028,7 @@ pub(super) fn recvmmsg(
                 // frees it (https://github.com/rrnewton/reverie/issues/1235).
                 let mut probe = vec![0; iov.iov_len];
                 if memory
-                    .user()
-                    .read(iov.iov_base as usize as u64, &mut probe)
+                    .read_exact(iov.iov_base as usize as u64, &mut probe)
                     .is_err()
                 {
                     return if delivered == 0 {
@@ -3077,8 +3072,7 @@ pub(super) fn recvmmsg(
         ];
         if name_capacity != 0
             && memory
-                .user()
-                .read(message.msg_hdr.msg_name as usize as u64, &mut name)
+                .read_exact(message.msg_hdr.msg_name as usize as u64, &mut name)
                 .is_err()
         {
             return if delivered == 0 {
@@ -3089,8 +3083,7 @@ pub(super) fn recvmmsg(
         }
         if control_capacity != 0
             && memory
-                .user()
-                .read(
+                .read_exact(
                     message.msg_hdr.msg_control as usize as u64,
                     &mut control[..control_capacity],
                 )
@@ -3216,8 +3209,7 @@ pub(super) fn recvmmsg(
             let length = iov.iov_len.min(copied_length.saturating_sub(copied));
             if length != 0
                 && memory
-                    .user()
-                    .write(
+                    .write_exact(
                         iov.iov_base as usize as u64,
                         &payload[copied..copied + length],
                     )
@@ -3242,8 +3234,7 @@ pub(super) fn recvmmsg(
         }
         if name_capacity != 0
             && memory
-                .user()
-                .write(
+                .write_exact(
                     message.msg_hdr.msg_name as usize as u64,
                     &name[..name_capacity.min(host_header.msg_namelen as usize)],
                 )
@@ -3312,9 +3303,9 @@ pub(super) fn recvmmsg(
             host_header.msg_namelen,
             message_flags,
             control_bytes.len(),
-        ) || length_at.is_none_or(|at| {
-            write_struct(&mut ProviderMemory(memory), at, &(received as libc::c_uint)) != 0
-        }) {
+        ) || length_at
+            .is_none_or(|at| write_struct(memory, at, &(received as libc::c_uint)) != 0)
+        {
             rollback_received_rights(state, &installed);
             return if delivered == 0 {
                 negative_errno(libc::EFAULT)

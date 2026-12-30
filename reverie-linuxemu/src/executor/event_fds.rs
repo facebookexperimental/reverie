@@ -86,8 +86,8 @@ pub(super) fn set_signalfd_ready(file: &std::fs::File, ready: bool) -> Result<()
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review virtual signalfd creation and mask updates.
-pub(super) fn signalfd(
-    memory: &GuestMemory,
+pub(super) fn signalfd<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     raw_flags: u64,
@@ -98,7 +98,7 @@ pub(super) fn signalfd(
     if args[2] != KERNEL_SIGSET_SIZE as u64 {
         return negative_errno(libc::EINVAL);
     }
-    let mut mask = match read_guest_bytes::<KERNEL_SIGSET_SIZE>(&ProviderMemory(memory), args[1]) {
+    let mut mask = match read_guest_bytes::<KERNEL_SIGSET_SIZE>(memory, args[1]) {
         Ok(mask) => KernelSigset::from_bytes(mask),
         Err(error) => return error,
     };
@@ -299,7 +299,11 @@ pub(super) struct GuestWriteCursor<'a> {
 }
 
 impl GuestWriteCursor<'_> {
-    fn write(&mut self, memory: &mut GuestMemory, mut bytes: &[u8]) -> Result<(), ()> {
+    fn write<M: GuestMemoryAccess<Error = crate::Error>>(
+        &mut self,
+        memory: &mut M,
+        mut bytes: &[u8],
+    ) -> Result<(), ()> {
         while !bytes.is_empty() {
             while self.index < self.vectors.len() && self.offset == self.vectors[self.index].length
             {
@@ -310,13 +314,11 @@ impl GuestWriteCursor<'_> {
             let count = bytes.len().min(vector.length - self.offset);
             let address = vector.base + self.offset as u64;
             let writable = memory
-                .user()
-                .user_writable_prefix(address, count)
+                .accessible_prefix(address, count, Access::Write)
                 .map_err(|_| ())?;
             if writable != 0 {
                 memory
-                    .user()
-                    .write(address, &bytes[..writable])
+                    .write_exact(address, &bytes[..writable])
                     .map_err(|_| ())?;
                 self.offset += writable;
                 bytes = &bytes[writable..];
@@ -620,8 +622,8 @@ fn take_signalfd_event(
     Ok(pending.map(|pending| pending.event))
 }
 
-pub(super) fn signalfd_read_stream(
-    memory: &mut GuestMemory,
+pub(super) fn signalfd_read_stream<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     fd: libc::c_int,
     vectors: &[GuestIoVec],
@@ -700,8 +702,8 @@ pub(super) fn signalfd_read_stream(
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review virtual signalfd aggregate dequeue semantics.
-pub(super) fn signalfd_read(
-    memory: &mut GuestMemory,
+pub(super) fn signalfd_read<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     fd: libc::c_int,
 
@@ -749,8 +751,8 @@ pub(super) fn timerfd_create(
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review host-backed KVM timerfd control semantics.
-pub(super) fn timerfd_settime(
-    memory: &mut GuestMemory,
+pub(super) fn timerfd_settime<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -760,7 +762,7 @@ pub(super) fn timerfd_settime(
     let Ok(flags) = libc::c_int::try_from(args[1]) else {
         return negative_errno(libc::EINVAL);
     };
-    let new_value = match read_guest_struct::<libc::itimerspec>(&ProviderMemory(memory), args[2]) {
+    let new_value = match read_guest_struct::<libc::itimerspec>(memory, args[2]) {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -785,14 +787,14 @@ pub(super) fn timerfd_settime(
         return io_error(std::io::Error::last_os_error());
     }
     if args[3] != 0 {
-        return write_struct(&mut ProviderMemory(memory), args[3], &old_value);
+        return write_struct(memory, args[3], &old_value);
     }
     0
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review host-backed KVM timerfd query semantics.
-pub(super) fn timerfd_gettime(
-    memory: &mut GuestMemory,
+pub(super) fn timerfd_gettime<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -813,5 +815,5 @@ pub(super) fn timerfd_gettime(
     if unsafe { libc::timerfd_gettime(host_fd, &mut current) } != 0 {
         return io_error(std::io::Error::last_os_error());
     }
-    write_struct(&mut ProviderMemory(memory), args[1], &current)
+    write_struct(memory, args[1], &current)
 }

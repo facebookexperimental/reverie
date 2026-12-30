@@ -43,6 +43,7 @@ use reverie::syscalls::RemoteIoVec;
 use reverie::syscalls::ScalarDestination;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
+use reverie_kvm_core::provider_memory::ProviderMemory;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -1474,7 +1475,7 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
                 | ProcessExecutionContext::Timer
         ) && let Some(result) = self
             .executor
-            .lifecycle_signal_mask_preflight(request, memory)
+            .lifecycle_signal_mask_preflight(request, &ProviderMemory(memory))
         {
             // The preflight answers ENOSYS only for a valid mask change that
             // would make a pending signal deliverable, which these contexts

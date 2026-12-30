@@ -4575,7 +4575,7 @@ mod tests {
         };
         assert_eq!(
             super::super::write_struct(
-                &mut crate::provider_memory::ProviderMemory(memory),
+                &crate::provider_memory::ProviderMemory(memory),
                 RIGHTS_IOV,
                 &iov
             ),
@@ -4589,7 +4589,7 @@ mod tests {
         header.msg_controllen = control_length;
         assert_eq!(
             super::super::write_struct(
-                &mut crate::provider_memory::ProviderMemory(memory),
+                &crate::provider_memory::ProviderMemory(memory),
                 RIGHTS_HEADER,
                 &super::super::GuestMsghdr::from(&header)
             ),

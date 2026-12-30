@@ -2588,7 +2588,7 @@ mod shared_file_dispatch_tests {
             .unwrap();
         let destination = insert_file_with_flags(&mut f.state, destination, false, None);
         write_struct(
-            &mut ProviderMemory(&f.memory),
+            &ProviderMemory(&f.memory),
             0x100,
             &libc::iovec {
                 iov_base: address as *mut libc::c_void,

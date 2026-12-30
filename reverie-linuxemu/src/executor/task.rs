@@ -810,8 +810,12 @@ impl ElfExecutor {
         }
         self.state.file_retirement.drain_unlocked();
 
-        let mut memory = memory.clone();
-        let accepted = match accept_socket(&mut memory, &self.state, request.args(), flags) {
+        let accepted = match accept_socket(
+            &mut ProviderMemory(memory),
+            &self.state,
+            request.args(),
+            flags,
+        ) {
             Ok(file) => self.state.file_retirement.stage(file),
             Err(error) => return Some(Ok(error)),
         };
@@ -2551,7 +2555,8 @@ impl ElfExecutor {
             // and WNOHANG before checking a prospective scalar store. waitid's
             // existing no-result path writes its zero-valued fields instead.
             if (waitid_call || ready)
-                && let Err(error) = preflight_wait_shared_outputs(memory, args, waitid_call)
+                && let Err(error) =
+                    preflight_wait_scalar_outputs(&ProviderMemory(memory), args, waitid_call)
             {
                 return Some(Err(error));
             }
@@ -2574,9 +2579,9 @@ impl ElfExecutor {
             }
         }
         let result = if waitid_call {
-            waitid_result(memory, &mut self.state, args)
+            waitid_result(&ProviderMemory(memory), &mut self.state, args)
         } else {
-            wait4_result(memory, &mut self.state, args)
+            wait4_result(&ProviderMemory(memory), &mut self.state, args)
         };
         let acknowledged = self
             .state

@@ -36,7 +36,7 @@ fn signal_dequeue_all_consumers_preserve_domain_and_post_copyout_effects() {
                 ),
                 SignalConsumer::SignalFd => assert_eq!(
                     signalfd_read(
-                        &mut memory,
+                        &mut ProviderMemory(&memory),
                         &mut executor.state,
                         fd,
                         PAGE_SIZE - 1,
@@ -46,7 +46,7 @@ fn signal_dequeue_all_consumers_preserve_domain_and_post_copyout_effects() {
                 ),
                 SignalConsumer::SignalTimedWait => assert_eq!(
                     rt_sigtimedwait(
-                        &mut memory,
+                        &mut ProviderMemory(&memory),
                         &mut executor.state,
                         &[0x80, PAGE_SIZE - 1, 0, 8, 0, 0]
                     ),
@@ -222,16 +222,18 @@ fn signal_dequeue_reused_task_refuses_before_all_three_removals() {
                 .map(|pending| i64::from(pending.is_some()))
                 .unwrap_or_else(|errno| -(i64::from(errno.into_raw()))),
             SignalConsumer::SignalFd => signalfd_read(
-                &mut memory,
+                &mut ProviderMemory(&memory),
                 &mut executor.state,
                 fd,
                 0x100,
                 SIGNALFD_RECORD_SIZE,
             )
             .unwrap(),
-            SignalConsumer::SignalTimedWait => {
-                rt_sigtimedwait(&mut memory, &mut executor.state, &[0x80, 0x100, 0, 8, 0, 0])
-            }
+            SignalConsumer::SignalTimedWait => rt_sigtimedwait(
+                &mut ProviderMemory(&memory),
+                &mut executor.state,
+                &[0x80, 0x100, 0, 8, 0, 0],
+            ),
         };
         assert_eq!(
             raw,
@@ -588,16 +590,18 @@ fn signal_dequeue_raw_consumers_keep_bookkeeping_failure_terminal() {
             let before = process_alarm_snapshot(&executor);
             let raw = match consumer {
                 SignalConsumer::SignalFd => signalfd_read(
-                    &mut memory,
+                    &mut ProviderMemory(&memory),
                     &mut executor.state,
                     fd,
                     0x100,
                     SIGNALFD_RECORD_SIZE,
                 )
                 .unwrap(),
-                SignalConsumer::SignalTimedWait => {
-                    rt_sigtimedwait(&mut memory, &mut executor.state, &[0x80, 0x100, 0, 8, 0, 0])
-                }
+                SignalConsumer::SignalTimedWait => rt_sigtimedwait(
+                    &mut ProviderMemory(&memory),
+                    &mut executor.state,
+                    &[0x80, 0x100, 0, 8, 0, 0],
+                ),
                 _ => unreachable!(),
             };
             assert_eq!(raw, -i64::from(expected.into_raw()));
@@ -670,7 +674,7 @@ fn signal_dequeue_full_journal_failure_retains_partial_read_and_every_removal() 
         reverie::ProcessAlarmSignalOutcome::Accepted(_)
     ));
     let raw = signalfd_read(
-        &mut memory,
+        &mut ProviderMemory(&memory),
         &mut executor.state,
         fd,
         0x100,

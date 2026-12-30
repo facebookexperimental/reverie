@@ -523,7 +523,7 @@ fn child_exit_signal_disposition_generation_discards_old_info_without_replacing_
         .unwrap();
     assert_eq!(
         rt_sigaction(
-            &mut memory,
+            &mut ProviderMemory(&memory),
             &mut executor.state,
             &[
                 libc::SIGCHLD as u64,
@@ -557,7 +557,7 @@ fn child_exit_signal_disposition_generation_discards_old_info_without_replacing_
         .unwrap();
     assert_eq!(
         rt_sigaction(
-            &mut memory,
+            &mut ProviderMemory(&memory),
             &mut executor.state,
             &[
                 libc::SIGCHLD as u64,

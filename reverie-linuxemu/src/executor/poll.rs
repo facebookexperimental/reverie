@@ -839,8 +839,8 @@ pub(super) fn has_eligible_pending_signal(state: &LoadedStaticElf) -> bool {
 /// without a temporary signal mask. Detcore owns retries and guest time. All
 /// other valid execution forms remain explicitly unsupported, after Linux's
 /// original argument-validation order.
-pub(super) fn pselect6(
-    memory: &GuestMemory,
+pub(super) fn pselect6<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     capture_output: bool,
@@ -849,7 +849,7 @@ pub(super) fn pselect6(
     let sigmask_argument = if args[5] == 0 {
         None
     } else {
-        match read_guest_struct::<Pselect6SigmaskArg>(&ProviderMemory(memory), args[5]) {
+        match read_guest_struct::<Pselect6SigmaskArg>(memory, args[5]) {
             Ok(argument) => Some(argument),
             Err(error) => return error,
         }
@@ -858,7 +858,7 @@ pub(super) fn pselect6(
     // do_pselect reads and validates the timeout before inspecting the inner
     // signal-mask pointer or size. NULL means an unsupported infinite wait.
     let zero_timeout = if args[4] != 0 {
-        let timeout = match read_guest_struct::<libc::timespec>(&ProviderMemory(memory), args[4]) {
+        let timeout = match read_guest_struct::<libc::timespec>(memory, args[4]) {
             Ok(timeout) => timeout,
             Err(error) => return error,
         };
@@ -879,7 +879,7 @@ pub(super) fn pselect6(
             return negative_errno(libc::EINVAL);
         }
         let mut mask = [0; KERNEL_SIGSET_SIZE];
-        if memory.user().read(argument.sigmask, &mut mask).is_err() {
+        if memory.read_exact(argument.sigmask, &mut mask).is_err() {
             return negative_errno(libc::EFAULT);
         }
         let mut mask = KernelSigset::from_bytes(mask);
@@ -904,7 +904,7 @@ pub(super) fn pselect6(
         for (word, &address) in sets.iter_mut().zip(&args[1..4]) {
             if address != 0 {
                 let mut bytes = [0; 8];
-                if memory.user().read(address, &mut bytes).is_err() {
+                if memory.read_exact(address, &mut bytes).is_err() {
                     return negative_errno(libc::EFAULT);
                 }
                 *word = u64::from_ne_bytes(bytes);
@@ -1018,12 +1018,7 @@ pub(super) fn pselect6(
     }
     if nfds != 0 {
         for (&address, word) in args[1..4].iter().zip(output) {
-            if address != 0
-                && memory
-                    .user()
-                    .copy_to_user(address, &word.to_ne_bytes())
-                    .is_err()
-            {
+            if address != 0 && memory.copy_to_user(address, &word.to_ne_bytes()).is_err() {
                 return negative_errno(libc::EFAULT);
             }
         }
@@ -1036,7 +1031,11 @@ pub(super) fn pselect6(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review deterministic select readiness and timeout semantics.
-pub(super) fn select(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn select<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Ok(nfds) = libc::c_int::try_from(args[0]) else {
         return negative_errno(libc::EINVAL);
     };
@@ -1061,14 +1060,14 @@ pub(super) fn select(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
             let bytes = unsafe {
                 std::slice::from_raw_parts_mut(set.as_mut_ptr().cast::<u8>(), byte_length)
             };
-            if memory.user().read(*address, bytes).is_err() {
+            if memory.read_exact(*address, bytes).is_err() {
                 return negative_errno(libc::EFAULT);
             }
         }
     }
 
     if args[4] != 0 {
-        let timeout = match read_guest_struct::<libc::timeval>(&ProviderMemory(memory), args[4]) {
+        let timeout = match read_guest_struct::<libc::timeval>(memory, args[4]) {
             Ok(timeout) => timeout,
             Err(error) => return error,
         };
@@ -1150,7 +1149,7 @@ pub(super) fn select(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
         // is exactly bounded to its allocation.
         let bytes =
             unsafe { std::slice::from_raw_parts(ready_set.as_ptr().cast::<u8>(), byte_length) };
-        if memory.user().write(*address, bytes).is_err() {
+        if memory.write_exact(*address, bytes).is_err() {
             return negative_errno(libc::EFAULT);
         }
     }
@@ -1159,7 +1158,7 @@ pub(super) fn select(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
             tv_sec: 0,
             tv_usec: 0,
         };
-        if write_struct(&mut ProviderMemory(memory), args[4], &timeout) != 0 {
+        if write_struct(memory, args[4], &timeout) != 0 {
             return negative_errno(libc::EFAULT);
         }
     }
@@ -1179,12 +1178,20 @@ fn fd_set_insert(set: &mut [u64], fd: libc::c_int) {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review guest descriptor translation and deterministic nonblocking poll semantics.
-pub(super) fn poll(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
-    poll_with_timeout(&mut ProviderMemory(memory), state, args, 0)
+pub(super) fn poll<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
+    poll_with_timeout(memory, state, args, 0)
 }
 
 // TODO-HUMAN-REVIEW(PR-172): Review host-blocking KVM ppoll timeout and signal-mask semantics.
-pub(super) fn ppoll(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn ppoll<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     // Validate the timeout up front for every ppoll, mirroring detcore's
     // handle_ppoll (hermit detcore/src/syscalls/io.rs:824-828): the kernel
     // rejects a malformed timeout (bad pointer or out-of-range nanoseconds)
@@ -1192,7 +1199,7 @@ pub(super) fn ppoll(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u
     let (timeout, zero_timeout) = if args[2] == 0 {
         (-1, false)
     } else {
-        let timeout = match read_guest_struct::<libc::timespec>(&ProviderMemory(memory), args[2]) {
+        let timeout = match read_guest_struct::<libc::timespec>(memory, args[2]) {
             Ok(timeout) => timeout,
             Err(error) => return error,
         };
@@ -1220,7 +1227,7 @@ pub(super) fn ppoll(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u
         // across the wait (see the note below), but a bogus pointer can never be
         // serviced as ready.
         let mut signal_mask = [0u8; KERNEL_SIGSET_SIZE];
-        if memory.user().read(args[3], &mut signal_mask).is_err() {
+        if memory.read_exact(args[3], &mut signal_mask).is_err() {
             return negative_errno(libc::EFAULT);
         }
         let mut signal_mask = KernelSigset::from_bytes(signal_mask);
@@ -1231,7 +1238,7 @@ pub(super) fn ppoll(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u
         // instantaneous poll, so a plain non-blocking poll gives the kernel's
         // readiness: a ready descriptor returns its count exactly as the
         // unmasked path would, and a poll error propagates unchanged.
-        let ready = poll_with_timeout(&mut ProviderMemory(memory), state, args, 0);
+        let ready = poll_with_timeout(memory, state, args, 0);
         if ready != 0 {
             return ready;
         }
@@ -1263,7 +1270,7 @@ pub(super) fn ppoll(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u
             TemporaryMaskSignal::Unrepresentable => negative_errno(libc::ENOSYS),
         };
     }
-    poll_with_timeout(&mut ProviderMemory(memory), state, args, timeout)
+    poll_with_timeout(memory, state, args, timeout)
 }
 
 fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
@@ -1569,7 +1576,11 @@ pub(super) fn epoll_create1(state: &mut LoadedStaticElf, raw_flags: u64) -> i64 
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn epoll_ctl(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn epoll_ctl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     let Some(epoll_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -1582,7 +1593,7 @@ pub(super) fn epoll_ctl(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u
     let mut event = if operation == libc::EPOLL_CTL_DEL {
         libc::epoll_event { events: 0, u64: 0 }
     } else {
-        match read_guest_struct::<libc::epoll_event>(&ProviderMemory(memory), args[3]) {
+        match read_guest_struct::<libc::epoll_event>(memory, args[3]) {
             Ok(event) => event,
             Err(error) => return error,
         }
@@ -1928,8 +1939,8 @@ pub(super) fn epoll_pwait2<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn epoll_wait(
-    memory: &mut GuestMemory,
+pub(super) fn epoll_wait<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     pwait: bool,
@@ -1939,7 +1950,7 @@ pub(super) fn epoll_wait(
             return negative_errno(libc::EINVAL);
         }
         let mut signal_mask = [0; KERNEL_SIGSET_SIZE];
-        if memory.user().read(args[4], &mut signal_mask).is_err() {
+        if memory.read_exact(args[4], &mut signal_mask).is_err() {
             return negative_errno(libc::EFAULT);
         }
     }
@@ -1981,7 +1992,7 @@ pub(super) fn epoll_wait(
             ready * std::mem::size_of::<libc::epoll_event>(),
         )
     };
-    match memory.user().write(args[1], bytes) {
+    match memory.write_exact(args[1], bytes) {
         Ok(()) => ready as i64,
         Err(_) => negative_errno(libc::EFAULT),
     }

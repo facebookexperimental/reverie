@@ -76,7 +76,7 @@ fn pidfd_test_poll(executor: &mut ElfExecutor, memory: &GuestMemory, fd: i64) ->
         revents: 0,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_POLL, &poll_fd),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_POLL, &poll_fd),
         0
     );
     let ready = pidfd_test_call(
@@ -475,7 +475,7 @@ fn dup_and_fork_of_a_pidfd_keep_one_shadow_socket() {
             u64: data,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_EVENT, &event),
+            write_struct(&ProviderMemory(&memory), PIDFD_TEST_EVENT, &event),
             0
         );
         assert_eq!(
@@ -600,7 +600,7 @@ fn closing_the_last_descriptor_of_a_pidfd_closes_its_shadow_socket() {
         u64: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_EVENT, &event),
+        write_struct(&ProviderMemory(&memory), PIDFD_TEST_EVENT, &event),
         0
     );
     assert_eq!(
@@ -2307,7 +2307,7 @@ fn a_pidfd_for_another_process_is_refused_in_scm_rights() {
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
         0
     );
     // SAFETY: CMSG_SPACE and CMSG_LEN compute sizes from an integer.
@@ -2343,7 +2343,7 @@ fn a_pidfd_for_another_process_is_refused_in_scm_rights() {
     message.msg_controllen = space;
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(&memory),
+            &ProviderMemory(&memory),
             PIDFD_TEST_MESSAGE,
             &GuestMsghdr::from(&message)
         ),
@@ -2614,7 +2614,7 @@ fn pidfd_test_epoll_ctl(
 ) -> i64 {
     let event = libc::epoll_event { events, u64: data };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_EVENT, &event),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_EVENT, &event),
         0
     );
     pidfd_test_call(
@@ -3471,7 +3471,7 @@ fn pidfd_test_pass_right(executor: &mut ElfExecutor, memory: &GuestMemory, fd: i
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
         0
     );
     let control = rights_control(&[fd as libc::c_int]);
@@ -3488,7 +3488,7 @@ fn pidfd_test_pass_right(executor: &mut ElfExecutor, memory: &GuestMemory, fd: i
         memory.write_raw(PIDFD_TEST_CONTROL, &contents).unwrap();
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(memory),
+                &ProviderMemory(memory),
                 PIDFD_TEST_MESSAGE,
                 &GuestMsghdr::from(&message)
             ),
@@ -3640,7 +3640,7 @@ fn an_epoll_passed_in_scm_rights_keeps_its_pidfd_registration_after_its_original
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
         0
     );
     let control = rights_control(&[original as libc::c_int]);
@@ -3655,7 +3655,7 @@ fn an_epoll_passed_in_scm_rights_keeps_its_pidfd_registration_after_its_original
     message.msg_controllen = control.len();
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(&memory),
+            &ProviderMemory(&memory),
             PIDFD_TEST_MESSAGE,
             &GuestMsghdr::from(&message)
         ),
@@ -3678,7 +3678,7 @@ fn an_epoll_passed_in_scm_rights_keeps_its_pidfd_registration_after_its_original
     message.msg_controllen = RIGHTS_CONTROL_CAPACITY;
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(&memory),
+            &ProviderMemory(&memory),
             PIDFD_TEST_MESSAGE,
             &GuestMsghdr::from(&message)
         ),
@@ -4696,7 +4696,7 @@ fn pidfd_test_message(memory: &GuestMemory, control_length: usize) {
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
         0
     );
     // SAFETY: msghdr is plain data; a zeroed one names nothing.
@@ -4709,7 +4709,7 @@ fn pidfd_test_message(memory: &GuestMemory, control_length: usize) {
     message.msg_controllen = control_length;
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(memory),
+            &ProviderMemory(memory),
             PIDFD_TEST_MESSAGE,
             &GuestMsghdr::from(&message)
         ),
@@ -6167,7 +6167,7 @@ fn pidfd_test_read_socket(
         iov_len: length,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
         0
     );
     let args = match number {
@@ -6683,7 +6683,7 @@ fn reviewer_discarded_epoll_send(
         iov_len: payload_length,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
         0
     );
     let control = rights_control(&[case.epoll as libc::c_int]);
@@ -6697,7 +6697,7 @@ fn reviewer_discarded_epoll_send(
     message.msg_controllen = control.len();
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(memory),
+            &ProviderMemory(memory),
             PIDFD_TEST_MESSAGE,
             &GuestMsghdr::from(&message)
         ),
@@ -6726,7 +6726,7 @@ fn reviewer_discarded_epoll_prepare_receive(memory: &GuestMemory, control_capaci
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
         0
     );
     memory
@@ -6742,7 +6742,7 @@ fn reviewer_discarded_epoll_prepare_receive(memory: &GuestMemory, control_capaci
     message.msg_controllen = control_capacity;
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(memory),
+            &ProviderMemory(memory),
             PIDFD_TEST_MESSAGE,
             &GuestMsghdr::from(&message)
         ),
@@ -7074,7 +7074,7 @@ fn reviewer_faulted_datagram_receive_releases_consumed_epoll_right() {
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_IOV, &faulting_iov),
+        write_struct(&ProviderMemory(&memory), PIDFD_TEST_IOV, &faulting_iov),
         0
     );
     assert_eq!(
@@ -8009,7 +8009,7 @@ fn a_faulting_receive_that_linux_leaves_queued_keeps_its_right_in_flight() {
             iov_len: 1,
         };
         assert_eq!(
-            write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
+            write_struct(&ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
             0
         );
         let flags = libc::MSG_DONTWAIT | if peek { libc::MSG_PEEK } else { 0 };
@@ -8377,7 +8377,7 @@ fn a_batch_that_loses_rights_after_delivering_a_message_ends_the_run() {
         iov_len: 1,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), SECOND_IOV, &iov),
+        write_struct(&ProviderMemory(&memory), SECOND_IOV, &iov),
         0
     );
     // SAFETY: mmsghdr is plain data; a zeroed one names nothing.
@@ -8389,7 +8389,7 @@ fn a_batch_that_loses_rights_after_delivering_a_message_ends_the_run() {
     let entry = std::mem::size_of::<libc::mmsghdr>() as u64;
     assert_eq!(
         write_struct(
-            &mut ProviderMemory(&memory),
+            &ProviderMemory(&memory),
             PIDFD_TEST_MESSAGE + entry,
             &GuestMmsghdr::from(&second)
         ),
@@ -8999,7 +8999,7 @@ fn reviewer_faulting_datagram_receive_preserves_so_peek_off() {
                     pidfd_test_queued_epoll(&root, &memory, kind | libc::SOCK_NONBLOCK);
                 let starting: libc::c_int = if peek { 0 } else { 1 };
                 assert_eq!(
-                    write_struct(&mut ProviderMemory(&memory), OPTION, &starting),
+                    write_struct(&ProviderMemory(&memory), OPTION, &starting),
                     0
                 );
                 assert_eq!(
@@ -9027,7 +9027,7 @@ fn reviewer_faulting_datagram_receive_preserves_so_peek_off() {
                         iov_len: 1,
                     };
                     assert_eq!(
-                        write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
+                        write_struct(&ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
                         0
                     );
                     [receiver as u64, PIDFD_TEST_MESSAGE, flags as u64, 0, 0, 0]
@@ -9964,7 +9964,7 @@ fn pidfd_test_receive_into(
             };
             assert_eq!(
                 write_struct(
-                    &mut ProviderMemory(memory),
+                    &ProviderMemory(memory),
                     PIDFD_TEST_MESSAGE,
                     &GuestMmsghdr::from(&message)
                 ),
@@ -9983,7 +9983,7 @@ fn pidfd_test_receive_into(
         iov_len: length,
     };
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_IOV, &iov),
         0
     );
     pidfd_test_checked_call(executor, memory, number, args)
@@ -9998,7 +9998,7 @@ fn pidfd_test_set_peek_offset(
 ) {
     const OPTION: u64 = 0xe00;
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), OPTION, &offset),
+        write_struct(&ProviderMemory(memory), OPTION, &offset),
         0
     );
     assert_eq!(
@@ -11195,7 +11195,7 @@ fn reviewer_dgram_pair_external_epoll_route(named_send: bool) {
         0
     );
     assert_eq!(
-        write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_INFO, &address),
+        write_struct(&ProviderMemory(&memory), PIDFD_TEST_INFO, &address),
         0
     );
     if !named_send {
@@ -11247,7 +11247,7 @@ fn reviewer_dgram_pair_external_epoll_route(named_send: bool) {
         message.msg_namelen = address_len as libc::socklen_t;
         assert_eq!(
             write_struct(
-                &mut ProviderMemory(&memory),
+                &ProviderMemory(&memory),
                 PIDFD_TEST_MESSAGE,
                 &GuestMsghdr::from(&message)
             ),
@@ -11348,7 +11348,7 @@ fn reviewer_faulting_receive_does_not_undo_another_processes_peek() {
                 );
             }
             let zero: libc::c_int = 0;
-            assert_eq!(write_struct(&mut ProviderMemory(&memory), OPTION, &zero), 0);
+            assert_eq!(write_struct(&ProviderMemory(&memory), OPTION, &zero), 0);
             assert_eq!(
                 pidfd_test_call(
                     &mut parent,
@@ -11402,7 +11402,7 @@ fn reviewer_faulting_receive_does_not_undo_another_processes_peek() {
                     iov_len: 1,
                 };
                 assert_eq!(
-                    write_struct(&mut ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
+                    write_struct(&ProviderMemory(&memory), PIDFD_TEST_IOV, &iov),
                     0
                 );
                 [receiver as u64, PIDFD_TEST_MESSAGE, flags, 0, 0, 0]
@@ -11601,7 +11601,7 @@ fn reviewer_late_permission_loss_does_not_advance_peek_offset() {
             1
         );
         let zero: libc::c_int = 0;
-        assert_eq!(write_struct(&mut ProviderMemory(&memory), OPTION, &zero), 0);
+        assert_eq!(write_struct(&ProviderMemory(&memory), OPTION, &zero), 0);
         assert_eq!(
             pidfd_test_call(
                 &mut parent,
@@ -11796,7 +11796,7 @@ fn pidfd_test_connect(
     }
     let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len();
     assert_eq!(
-        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_INFO, &address),
+        write_struct(&ProviderMemory(memory), PIDFD_TEST_INFO, &address),
         0
     );
     let result = pidfd_test_call(

@@ -11,8 +11,8 @@
 use super::*;
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn ioctl(
-    memory: &mut GuestMemory,
+pub(super) fn ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     output: Option<&CapturedOutput>,
@@ -37,7 +37,7 @@ pub(super) fn ioctl(
         // A guest inotify instance is a host inotify instance, so its count is
         // the host's own; every other descriptor keeps the FIFO-only support.
         match host_fd_is_inotify(host_fd) {
-            Ok(true) => return inotify_fionread(&ProviderMemory(memory), host_fd, args[2]),
+            Ok(true) => return inotify_fionread(memory, host_fd, args[2]),
             Ok(false) => {}
             Err(error) => return error,
         }
@@ -56,14 +56,7 @@ pub(super) fn ioctl(
                 std::mem::size_of::<libc::c_int>(),
             );
         }
-        return pipe_fionread(
-            &ProviderMemory(memory),
-            state,
-            guest_fd,
-            host_fd,
-            args[2],
-            capture_output,
-        );
+        return pipe_fionread(memory, state, guest_fd, host_fd, args[2], capture_output);
     }
     if args[1] as u32 == libc::FIONBIO as u32 {
         return fionbio(memory, state, guest_fd, host_fd, args[2], output);
@@ -233,7 +226,7 @@ pub(super) fn ioctl(
         libc::TIOCSPGRP => match own_pty(state, guest_fd) {
             // The kernel copies the group before it judges the call, so a
             // bad buffer keeps its EFAULT ahead of the refusal.
-            Ok(()) => match read_guest_struct::<libc::c_int>(&ProviderMemory(memory), args[2]) {
+            Ok(()) => match read_guest_struct::<libc::c_int>(memory, args[2]) {
                 Ok(_) => negative_errno(libc::ENOSYS),
                 Err(error) => error,
             },
@@ -264,8 +257,8 @@ pub(super) fn ioctl(
     }
 }
 
-fn fionbio(
-    memory: &GuestMemory,
+fn fionbio<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_fd: libc::c_int,
     host_fd: RawFd,
@@ -280,7 +273,7 @@ fn fionbio(
     if flags & libc::O_PATH != 0 {
         return negative_errno(libc::EBADF);
     }
-    let value = match read_guest_struct::<libc::c_int>(&ProviderMemory(memory), address) {
+    let value = match read_guest_struct::<libc::c_int>(memory, address) {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -344,8 +337,8 @@ const KERNEL_TERMIOS2_SIZE: usize = 44;
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-332): Review forwarding fixed-size terminal-query
 // ioctls to the real host descriptor.
-fn forward_terminal_ioctl(
-    memory: &mut GuestMemory,
+fn forward_terminal_ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     guest_fd: i32,
     request: libc::c_ulong,
@@ -371,7 +364,7 @@ fn forward_terminal_ioctl(
     if let Err(error) = result {
         return io_error(error);
     }
-    write_bytes(&mut ProviderMemory(memory), out_addr, &buf)
+    write_bytes(memory, out_addr, &buf)
 }
 
 /// `_IOW('T', 0x31, int)` and `_IOR('T', 0x38, int)`
@@ -450,8 +443,8 @@ fn own_pty(state: &LoadedStaticElf, guest_fd: i32) -> Result<(), i64> {
 /// kernel's errno ahead of any fault in the guest's buffer. Within
 /// terminals only the master check is kept ahead of the copy, as the pty
 /// ioctl itself does it; other command-specific orders aren't claimed.
-fn forward_terminal_input(
-    memory: &GuestMemory,
+fn forward_terminal_input<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &LoadedStaticElf,
     guest_fd: i32,
     request: libc::c_ulong,
@@ -467,10 +460,7 @@ fn forward_terminal_input(
         return negative_errno(libc::EIO);
     }
     let mut buf = vec![0u8; in_len];
-    if ProviderMemory(memory)
-        .read_exact(in_addr, &mut buf)
-        .is_err()
-    {
+    if memory.read_exact(in_addr, &mut buf).is_err() {
         return negative_errno(libc::EFAULT);
     }
     let Some(ret) = state.host_ptys[&guest_fd].set(&state.files[&guest_fd], request, &mut buf)

@@ -155,6 +155,56 @@ pub trait GuestMemoryAccess {
     /// as for [`Self::write_exact`].
     fn put_user_u64(&self, address: u64, value: u64) -> Result<(), Self::Error>;
 
+    /// Whether a 2- or 4-byte atomic scalar store ([`Self::put_user_i16`]
+    /// or [`Self::put_user_i32`], so `length` is 2 or 4) at `address` may be
+    /// refused for a reason other than a guest fault, because the range's
+    /// backing has no fault-contained atomic store. Wider stores aren't in
+    /// question here: [`Self::put_user_u64`] is a whole copy, and it can
+    /// succeed on a page whose scalar store this method reports.
+    ///
+    /// A syscall that would consume its own state before such a store, as a
+    /// wait takes its child before it stores the status, must ask this
+    /// first and preflight the range with [`Self::preflight_atomic_store`]
+    /// when the answer is true; Linux has no such refusal, so the preflight
+    /// is where the implementation's limit surfaces instead of an errno the
+    /// guest could mistake for its own. A false answer is what lets that
+    /// caller skip the preflight and consume its state, so false guarantees
+    /// that the store, made to the range as this call observed it, won't be
+    /// refused for a non-fault reason. The store can still fault on the
+    /// guest's memory, and a concurrent mapping change can still change
+    /// either answer, exactly as it can fault a store whose preflight
+    /// passed. This question only observes the address space: it admits no
+    /// copy and changes nothing.
+    fn atomic_store_may_refuse(&self, address: u64, length: usize) -> bool;
+
+    /// Check that a 2- or 4-byte atomic scalar store at `address` can be
+    /// made, storing nothing. `Err` is a guest fault when any byte isn't
+    /// writable user memory, exactly as the store would report it; it's the
+    /// implementation's capability failure when the backing has no
+    /// fault-contained atomic store; and it can also be the machinery's own
+    /// failure, such as a deferred run failure the implementation surfaces
+    /// when it admits a copy. Callers therefore match the guest faults by
+    /// name rather than treating every other error as a refusal. That's the
+    /// one exception to this module's rule that callers only map `Err` to a
+    /// fault errno, and it exists because a refusal is terminal: the
+    /// implementation records it as the run's failure, so a preflight is
+    /// more than a query. Until the trait carries its own fault vocabulary,
+    /// callers classify a guest fault by today's two variants, the invalid
+    /// address and the denied access, so an implementation that can refuse
+    /// must report its faults as one of those or an ordinary `EFAULT` will
+    /// end the run.
+    ///
+    /// Callers preflight a call's scalar fields in the order Linux stores
+    /// those scalars, so an ordinary fault on an earlier scalar wins over a
+    /// later scalar's refusal. Bulk copies in the same call aren't
+    /// preflighted and don't join that order, even when Linux makes one
+    /// first: `waitid(2)` copies its rusage before any siginfo scalar, and
+    /// a scalar refusal deliberately ends the run before any field is used,
+    /// rusage included. The eventual store repeats its own check, so this
+    /// doesn't promise that a concurrent mapping change can't still fault
+    /// it.
+    fn preflight_atomic_store(&self, address: u64, length: usize) -> Result<(), Self::Error>;
+
     /// The length of the longest prefix of `[address, address + length)`
     /// whose bytes are user memory with `access`, for syscalls whose Linux
     /// result depends on a partial copy. It observes the address space only;

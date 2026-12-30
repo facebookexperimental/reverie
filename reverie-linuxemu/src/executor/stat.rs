@@ -10,8 +10,8 @@
 
 use super::*;
 
-pub(super) fn fstat(
-    memory: &mut GuestMemory,
+pub(super) fn fstat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     capture: Option<CaptureMetadata>,
@@ -19,7 +19,7 @@ pub(super) fn fstat(
     // Linux descriptor lookup consumes only the low 32-bit word.
     let fd = args[0] as libc::c_int;
     match guest_object_stat(state, fd, capture) {
-        Ok(stat) => write_struct(&mut ProviderMemory(memory), args[1], &stat),
+        Ok(stat) => write_struct(memory, args[1], &stat),
         Err(error) => error,
     }
 }
@@ -98,8 +98,8 @@ fn synthetic_captured_output_statx(identity: CaptureObjectIdentity) -> libc::sta
     extended
 }
 
-pub(super) fn path_stat(
-    memory: &mut GuestMemory,
+pub(super) fn path_stat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     flags: libc::c_int,
@@ -116,8 +116,8 @@ pub(super) fn path_stat(
     )
 }
 
-pub(super) fn newfstatat(
-    memory: &mut GuestMemory,
+pub(super) fn newfstatat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     capture: Option<CaptureMetadata>,
@@ -133,8 +133,8 @@ pub(super) fn newfstatat(
     )
 }
 
-fn fstatat_impl(
-    memory: &mut GuestMemory,
+fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -142,7 +142,7 @@ fn fstatat_impl(
     flags: libc::c_int,
     capture: Option<CaptureMetadata>,
 ) -> i64 {
-    let path = match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+    let path = match read_c_string(memory, path_address, 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
@@ -163,7 +163,7 @@ fn fstatat_impl(
             size,
             PAGE_SIZE as u32,
         );
-        return write_struct(&mut ProviderMemory(memory), output_address, &stat);
+        return write_struct(memory, output_address, &stat);
     }
 
     let guest_path = match guest_fd_metadata(state, &path, flags & libc::AT_SYMLINK_NOFOLLOW != 0) {
@@ -174,7 +174,7 @@ fn fstatat_impl(
         && metadata.no_follow
     {
         let stat = synthetic_guest_fd_symlink_stat(metadata.guest_fd);
-        return write_struct(&mut ProviderMemory(memory), output_address, &stat);
+        return write_struct(memory, output_address, &stat);
     }
     let descriptor = guest_path
         .map(|metadata| metadata.guest_fd)
@@ -184,7 +184,7 @@ fn fstatat_impl(
         && let Some(alias) = output_alias(state, fd)
     {
         return write_struct(
-            &mut ProviderMemory(memory),
+            memory,
             output_address,
             &synthetic_captured_output_stat(capture.identity(alias)),
         );
@@ -256,7 +256,7 @@ fn fstatat_impl(
     if executable.is_some() {
         copy_executable_stat(memory, state, output_address, &stat)
     } else {
-        write_struct(&mut ProviderMemory(memory), output_address, &stat)
+        write_struct(memory, output_address, &stat)
     }
 }
 
@@ -270,13 +270,13 @@ fn fstatat_impl(
 // leaves must not hold a stored host timestamp. A run that reports host
 // timestamps therefore copies the fixed timestamps first, and copies the
 // stored ones only after that copy has shown the whole buffer is writable.
-fn copy_executable_stat(
-    memory: &mut GuestMemory,
+fn copy_executable_stat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     output_address: u64,
     stat: &libc::stat,
 ) -> i64 {
-    let copy = |memory: &mut GuestMemory, stat: &libc::stat| {
+    let copy = |memory: &mut M, stat: &libc::stat| {
         // SAFETY: libc::stat is initialized plain data. The byte view is
         // bounded to stat and copied into guest memory before stat is dropped.
         let bytes = unsafe {
@@ -285,7 +285,7 @@ fn copy_executable_stat(
                 std::mem::size_of::<libc::stat>(),
             )
         };
-        memory.user().copy_to_user(output_address, bytes).is_ok()
+        memory.copy_to_user(output_address, bytes).is_ok()
     };
     if !state.host_metadata_timestamps {
         return if copy(memory, stat) {
@@ -308,13 +308,13 @@ fn copy_executable_stat(
     0
 }
 
-pub(super) fn statx(
-    memory: &mut GuestMemory,
+pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
     state: &LoadedStaticElf,
     args: &[u64; 6],
     capture: Option<CaptureMetadata>,
 ) -> i64 {
-    let path = match read_c_string(&ProviderMemory(memory), args[1], 4096) {
+    let path = match read_c_string(memory, args[1], 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
@@ -339,7 +339,7 @@ pub(super) fn statx(
                 size as u64,
                 PAGE_SIZE as u32,
             );
-            return write_struct(&mut ProviderMemory(memory), args[4], &stx);
+            return write_struct(memory, args[4], &stx);
         }
     } else if let Some(&inode) = state.proc_files.get(&(args[0] as libc::c_int)) {
         // AT_EMPTY_PATH statx of a synthetic /proc descriptor: report the memfd's
@@ -363,7 +363,7 @@ pub(super) fn statx(
             size,
             PAGE_SIZE as u32,
         );
-        return write_struct(&mut ProviderMemory(memory), args[4], &stx);
+        return write_struct(memory, args[4], &stx);
     }
 
     let guest_path = match guest_fd_metadata(state, &path, flags & libc::AT_SYMLINK_NOFOLLOW != 0) {
@@ -374,7 +374,7 @@ pub(super) fn statx(
         && metadata.no_follow
     {
         let stat = synthetic_guest_fd_symlink_statx(metadata.guest_fd);
-        return write_struct(&mut ProviderMemory(memory), args[4], &stat);
+        return write_struct(memory, args[4], &stat);
     }
     let descriptor = guest_path.map(|metadata| metadata.guest_fd).or_else(|| {
         (path.is_empty() && args[0] as libc::c_int != libc::AT_FDCWD)
@@ -393,7 +393,7 @@ pub(super) fn statx(
             return negative_errno(libc::EINVAL);
         }
         return write_struct(
-            &mut ProviderMemory(memory),
+            memory,
             args[4],
             &synthetic_captured_output_statx(capture.identity(alias)),
         );
@@ -445,7 +445,7 @@ pub(super) fn statx(
     if let Some(fd) = descriptor {
         sanitize_guest_fd_statx(state, fd, &mut stat);
     }
-    write_struct(&mut ProviderMemory(memory), args[4], &stat)
+    write_struct(memory, args[4], &stat)
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
@@ -478,8 +478,12 @@ pub(super) fn set_statx_timestamps(stat: &mut libc::statx, seconds: libc::time_t
 }
 
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for statfs.
-pub(super) fn statfs(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
-    let path = match read_c_string(&ProviderMemory(memory), args[0], 4096) {
+pub(super) fn statfs<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
+    let path = match read_c_string(memory, args[0], 4096) {
         Ok(path) if !path.is_empty() => path,
         Ok(_) => return negative_errno(libc::ENOENT),
         Err(error) => return read_c_string_errno(error),
@@ -501,7 +505,11 @@ pub(super) fn statfs(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
     fstatfs_host(memory, host_fd, args[1])
 }
 
-pub(super) fn fstatfs(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn fstatfs<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    state: &LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     // Linux descriptor lookup consumes only the low 32-bit word.
     let guest_fd = args[0] as libc::c_int;
     let Some(host_fd) = host_fd(state, guest_fd) else {
@@ -510,7 +518,11 @@ pub(super) fn fstatfs(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &
     fstatfs_host(memory, host_fd, args[1])
 }
 
-fn fstatfs_host(memory: &mut GuestMemory, host_fd: RawFd, output: u64) -> i64 {
+fn fstatfs_host<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &mut M,
+    host_fd: RawFd,
+    output: u64,
+) -> i64 {
     if let Err(error) = ensure_fd_not_procfs(host_fd) {
         return error;
     }
@@ -531,10 +543,14 @@ fn fstatfs_host(memory: &mut GuestMemory, host_fd: RawFd, output: u64) -> i64 {
     // after the first was written. The run then stops before Detcore sees the
     // result, and the host values already in the first page stay in the file.
     // A buffer that is not accessible fails before anything is written.
-    write_struct(&mut ProviderMemory(memory), output, &stat)
+    write_struct(memory, output, &stat)
 }
 
-pub(super) fn access(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn access<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     // access(2) is faccessat2(AT_FDCWD, path, mode, 0): a real-UID check that
     // follows symlinks and rejects an empty path with ENOENT.
     faccessat_impl(
@@ -551,7 +567,11 @@ pub(super) fn access(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[
 // TODO-HUMAN-REVIEW(reverie#124): faccessat access check so bash
 // `test -r/-w/-x` and program startup probes resolve correctly under the KVM
 // backend instead of falling through to ENOSYS.
-pub(super) fn faccessat(memory: &GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn faccessat<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     // faccessat(2) has no flags argument, so it behaves like access(2) relative
     // to the supplied directory descriptor: real-UID check, follow symlinks.
     faccessat_impl(
@@ -568,8 +588,8 @@ pub(super) fn faccessat(memory: &GuestMemory, state: &mut LoadedStaticElf, args:
 // TODO-HUMAN-REVIEW(reverie#124): faccessat2 access check. glibc routes the
 // C `access`/`euidaccess` helpers and the shell `test -r/-w/-x` operators
 // through faccessat2; without this arm every access probe returned ENOSYS.
-pub(super) fn faccessat2(
-    memory: &GuestMemory,
+pub(super) fn faccessat2<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
 ) -> i64 {
@@ -597,8 +617,8 @@ pub(super) fn faccessat2(
 // (`ensure_path_object_allowed`) keeps that refusal, whatever the check
 // answered.
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for access checks.
-fn faccessat_impl(
-    memory: &GuestMemory,
+fn faccessat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
     state: &mut LoadedStaticElf,
     guest_dirfd: libc::c_int,
     path_address: u64,
@@ -613,7 +633,7 @@ fn faccessat_impl(
     if flags & !allowed_flags != 0 {
         return negative_errno(libc::EINVAL);
     }
-    let path = match read_c_string(&ProviderMemory(memory), path_address, 4096) {
+    let path = match read_c_string(memory, path_address, 4096) {
         Ok(path) => path,
         Err(error) => return read_c_string_errno(error),
     };
