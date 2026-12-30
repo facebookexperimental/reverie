@@ -4159,7 +4159,7 @@ impl KvmBackend {
                 share_address_space,
                 clone_flags,
             } => {
-                let Some(child) = self
+                let Some(mut child) = self
                     .prepare_forked_process_admitted(
                         executor,
                         child_pid,
@@ -4178,6 +4178,7 @@ impl KvmBackend {
                 else {
                     return Ok(ProcessActionOutcome::cancelled());
                 };
+                executor.record_staged_child(&mut child.executor);
                 let parent_interrupt = direct_registration
                     .map(|registration| {
                         registration.suspend_for_inline_fork(
@@ -4308,6 +4309,7 @@ impl KvmBackend {
                     )?;
                 child_executor.set_thread_context(child_tid, child_fs, parent_gs);
                 child_executor.set_clear_child_tid(clear_child_tid);
+                executor.record_staged_child(&mut child_executor);
                 let child_stdin = self.clone_reserved_stdin()?;
                 let mut child = Self::from_reserved_thread(
                     transport,
@@ -4507,6 +4509,7 @@ impl KvmBackend {
                 );
                 self.thread_group.rearm_after_exec();
                 result?;
+                executor.record_staged_exec();
             }
         }
         Ok(outcome)
@@ -4783,7 +4786,7 @@ impl KvmBackend {
                 share_address_space,
                 clone_flags,
             } => {
-                let Some(child) = self
+                let Some(mut child) = self
                     .prepare_forked_process_admitted(
                         executor,
                         child_pid,
@@ -4803,6 +4806,7 @@ impl KvmBackend {
                     return Ok(ProcessActionOutcome::cancelled());
                 };
 
+                executor.record_staged_child(&mut child.executor);
                 let child_pid = Pid::from_raw(child.pid);
                 // Capture generation-bound process identities while both live
                 // executors are still registered. The child task is retired
@@ -5183,6 +5187,7 @@ impl KvmBackend {
                     executor.thread_child_with_clone_flags(child_tid, clone_flags)?;
                 child_executor.set_thread_context(child_tid, child_fs, parent_gs);
                 child_executor.set_clear_child_tid(clear_child_tid);
+                executor.record_staged_child(&mut child_executor);
                 let child_stdin = self.clone_reserved_stdin()?;
                 let mut child = Self::from_reserved_thread(
                     transport,
@@ -7099,6 +7104,7 @@ impl KvmBackend {
                     )
                     .await?;
                 if outcome.cancelled {
+                    executor.record_staged_cancelled();
                     let exit = match self.guest_thread_group_exit_status() {
                         Some(status) => ProcessExit {
                             status,
@@ -9907,6 +9913,29 @@ mod tests {
             expected.special_registers
         );
     }
+    /// A hand-built action still needs the record a real call would have
+    /// staged, because the runners refuse one without it.
+    fn stage_record_for(executor: &mut ElfExecutor, action: &ProcessAction) {
+        use reverie::provider::lifecycle::CallKind;
+        let (kind, result) = match action {
+            ProcessAction::Fork {
+                child_pid,
+                share_address_space,
+                ..
+            } => (
+                if *share_address_space {
+                    CallKind::Vfork
+                } else {
+                    CallKind::Fork
+                },
+                i64::from(*child_pid),
+            ),
+            ProcessAction::Thread { child_tid, .. } => (CallKind::Thread, i64::from(*child_tid)),
+            ProcessAction::Exec { .. } => (CallKind::Exec, 0),
+        };
+        executor.stage_lifecycle_record_for_test(kind, result);
+    }
+
     fn test_exec_action() -> ProcessAction {
         ProcessAction::Exec {
             executable_path: std::path::PathBuf::new(),
@@ -10179,6 +10208,7 @@ mod tests {
                         subscriptions: reverie::Subscription::none(),
                         pending_child_starts: starts.clone(),
                     };
+                    stage_record_for(&mut executor, &action);
                     let result = futures::executor::block_on(
                         backend.run_process_action_with_tool_at_boundary(
                             &mut executor,
@@ -11415,6 +11445,7 @@ mod tests {
                     subscriptions: reverie::Subscription::none(),
                     pending_child_starts: starts.clone(),
                 };
+                stage_record_for(&mut executor, &action);
                 let result =
                     futures::executor::block_on(backend.run_process_action_with_tool_from_fault(
                         &mut executor,
@@ -12041,6 +12072,7 @@ mod tests {
             tls: None,
             clone_flags: 0,
         };
+        stage_record_for(&mut executor, &action);
         let outcome = futures::executor::block_on(parent.run_process_action_with_tool_at_boundary(
             &mut executor,
             action,
@@ -12600,6 +12632,7 @@ mod tests {
                     subscriptions: reverie::Subscription::none(),
                     pending_child_starts: starts.clone(),
                 };
+                stage_record_for(&mut cleanup.executor, &action);
                 let result = futures::executor::block_on(
                     cleanup.backend.run_process_action_with_tool_at_boundary(
                         &mut cleanup.executor,
@@ -13126,6 +13159,7 @@ mod tests {
             subscriptions: reverie::Subscription::none(),
             pending_child_starts: starts.clone(),
         };
+        stage_record_for(&mut executor, &action);
         let error = futures::executor::block_on(backend.run_process_action_with_tool_at_boundary(
             &mut executor,
             action,

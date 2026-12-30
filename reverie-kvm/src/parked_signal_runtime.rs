@@ -2,10 +2,11 @@
 
 impl StaticElfSyscallExecutor<'_> {
     fn signal_injection_allowed(&self, request: &SyscallRequest) -> bool {
-        if self.signal_guard == SignalGuard::DequeueNotification {
+        if *self.signal_guard.lock().unwrap() == SignalGuard::DequeueNotification {
             return false;
         }
-        if (self.signal_guard == SignalGuard::Observation || self.executor.has_prepared_signal())
+        if (*self.signal_guard.lock().unwrap() == SignalGuard::Observation
+            || self.executor.has_prepared_signal())
             && (injection_can_be_nonreturning(request)
                 || matches!(
                     request.number() as libc::c_long,
@@ -62,11 +63,14 @@ impl<T: Tool> KvmGuest<'_, T> {
             let previous = self
                 .executor
                 .set_signal_guard(SignalGuard::DequeueNotification);
-            self.notifying_dequeue = true;
+            let mut notifying = CallbackGuard::set(&self.notifying_dequeue);
+            notifying.signal = self
+                .executor
+                .signal_guard_cell()
+                .map(|cell| (cell, previous));
             let tool = self.process_state.clone();
             let result = tool.handle_signal_dequeue(self, effect).await;
-            self.notifying_dequeue = false;
-            self.executor.set_signal_guard(previous);
+            drop(notifying);
             if let Err(errno) = result {
                 return Err(self
                     .executor
@@ -93,7 +97,9 @@ impl<T: Tool> KvmGuest<'_, T> {
         use reverie::SignalObservationStop as Stop;
         if self.executor.parked_signal_site() != Some(site)
             || self.observation_lease.is_some()
-            || self.notifying_dequeue
+            || self
+                .notifying_dequeue
+                .load(std::sync::atomic::Ordering::Acquire)
             || self.stack_checked_out.load(Ordering::Acquire)
         {
             return Err(Failure::RejectedBeforeRemoval {
@@ -393,7 +399,7 @@ where
             process_completed: &mut process_completed,
             callback_site: continuation_site,
             original_syscall: None,
-            signal_guard: SignalGuard::Ordinary,
+            signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
         };
         let mut guest = KvmGuest::new(
             pid,
@@ -558,7 +564,7 @@ mod signal_cleanup_tests {
                         process_completed: &mut completed,
                         callback_site: None,
                         original_syscall: None,
-                        signal_guard: SignalGuard::Ordinary,
+                        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                     };
                     let mut guest = KvmGuest::new(
                         pid,

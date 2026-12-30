@@ -41,7 +41,7 @@ fn process_outcome_reports_an_action_the_executor_keeps() {
         ),
         callback_site: None,
         original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
         last_result: None,
         polled_read_attempt: None,
         process_completed: &mut completed,
@@ -118,7 +118,7 @@ where
         process_completed: &mut completed,
         callback_site: None,
         original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
     };
     // No instruction executes in this initialized VM control.
     let registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
@@ -224,7 +224,7 @@ fn a_later_call_does_not_report_an_action_an_earlier_call_staged() {
         ),
         callback_site: None,
         original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
         last_result: None,
         polled_read_attempt: None,
         process_completed: &mut completed,
@@ -275,7 +275,7 @@ impl LinuxProvider for FailedProcess {
     ) -> Result<ProviderOutcome> {
         Ok(ProviderOutcome::Process {
             result: -i64::from(libc::EINVAL),
-            plan: crate::executor::StagedProcessAction::staged(),
+            plan: crate::executor::StagedProcessAction::staged(None),
         })
     }
 }
@@ -338,74 +338,177 @@ fn a_process_outcome_with_a_failed_result_is_a_run_error() {
     }
 }
 
-/// The lifecycle contract's dropped-callback probe: a fork stages an
-/// action, its outcome goes away without completion running, and a later,
-/// unrelated call succeeds on its own. Completion takes whatever the
-/// executor holds (`complete_injection` calls `take_process_action`
-/// without a key), so the later call's completion carries out the earlier
-/// fork as part of itself. This records today's gap as an expected
-/// failure for L2, which binds a staged action to the call that staged it
-/// and finishes an abandoned one under its own key; when L2 lands, the
-/// later call must not be able to take this action and the probe fails
-/// until it's updated with the slice.
+/// The lifecycle contract's dropped-callback probe, through `inject`.
+/// A fork stages an action and its outcome goes away without completion
+/// running. The next injection has to finish that fork first, under its
+/// own key, rather than running its own call and carrying the fork out
+/// as part of itself. In a lifecycle context the leftover fork ends the
+/// run by name, because a fork needs a syscall boundary, and the close
+/// the Tool asked for never runs. On the old code the close ran first
+/// and completion then took the fork keylessly.
 #[test]
-fn a_later_call_can_take_a_dropped_callbacks_action() {
+fn a_later_call_finishes_a_dropped_callbacks_fork_first() {
     let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
     let mut executor = native_executor();
-    let mut memory = GuestMemory::new(0, 4096).unwrap();
-    let task = Pid::from_raw(executor.task_tid());
-    let mut completed = false;
-    let mut e = StaticElfSyscallExecutor {
-        backend: &mut backend,
-        executor: &mut executor,
-        memory: memory.clone(),
-        process_context: ProcessExecutionContext::SyscallBoundary(
-            &CompletedSyscallBoundary::FOR_TEST,
-        ),
-        callback_site: None,
-        original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
-        last_result: None,
-        polled_read_attempt: None,
-        process_completed: &mut completed,
-    };
-    {
-        let staged =
-            futures::executor::block_on(<StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
-                &mut e,
-                task,
-                fork().as_provider(),
-                &mut memory,
-            ))
-            .unwrap();
-        assert!(
-            matches!(staged, ProviderOutcome::Process { result, .. } if result > 0),
-            "{staged:?}"
-        );
-        // The callback drops its outcome here: completion never runs for
-        // the call that staged the fork.
-    }
-    let getpid = SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
-    let later =
-        futures::executor::block_on(<StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
-            &mut e,
-            task,
-            getpid.as_provider(),
-            &mut memory,
-        ))
-        .unwrap();
-    assert!(
-        matches!(later, ProviderOutcome::Return(pid) if pid > 0),
-        "the later call reports no action of its own: {later:?}"
+    let outcome = run_handler(
+        &mut backend,
+        &mut executor,
+        ProcessExecutionContext::Lifecycle,
+        |guest| {
+            Box::pin(async move {
+                let pipe = SyscallRequest::new(libc::SYS_pipe2 as u64, [0x200, 0, 0, 0, 0, 0]);
+                guest.inject(pipe.into_syscall().unwrap()).await?;
+                let task = guest.tid;
+                let mut memory = guest.memory.clone();
+                let staged = guest
+                    .executor
+                    .execute(task, fork().as_provider(), &mut memory)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(staged, ProviderOutcome::Process { result, .. } if result > 0),
+                    "{staged:?}"
+                );
+                let close = SyscallRequest::new(libc::SYS_close as u64, [3, 0, 0, 0, 0, 0]);
+                guest.inject(close.into_syscall().unwrap()).await
+            })
+        },
     );
-    // This take is what the later call's completion does, keylessly. The
-    // action it gets is the dropped fork, not anything the later call
-    // staged.
+    assert!(
+        matches!(outcome, HandlerOutcome::RuntimeError(_)),
+        "the leftover fork must end the run by name in this context"
+    );
+    assert!(
+        executor.descriptor_status(3).is_ok(),
+        "the close after a dropped fork must not run first"
+    );
+    assert!(!executor.has_process_action());
+}
+
+/// A Tool drops an exit's injection future and injects a `close`. The
+/// exit finishes first and ends the callback, so the close never runs
+/// and the descriptor it named stays open. Before leftovers were
+/// finished, the close ran and only its completion noticed the exit.
+#[test]
+fn a_call_after_a_dropped_exit_never_runs() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let outcome = run_handler(
+        &mut backend,
+        &mut executor,
+        ProcessExecutionContext::Lifecycle,
+        |guest| {
+            Box::pin(async move {
+                let pipe = SyscallRequest::new(libc::SYS_pipe2 as u64, [0x200, 0, 0, 0, 0, 0]);
+                guest.inject(pipe.into_syscall().unwrap()).await?;
+                let exit = SyscallRequest::new(libc::SYS_exit_group as u64, [7, 0, 0, 0, 0, 0]);
+                let _ = guest.inject(exit.into_syscall().unwrap()).now_or_never();
+                // The pipe's read end is descriptor 3 in a fresh executor.
+                let close = SyscallRequest::new(libc::SYS_close as u64, [3, 0, 0, 0, 0, 0]);
+                guest.inject(close.into_syscall().unwrap()).await
+            })
+        },
+    );
     assert!(
         matches!(
-            e.executor.take_process_action(),
-            Some(crate::executor::ProcessAction::Fork { .. })
+            outcome,
+            HandlerOutcome::TailInjected {
+                process_exited: true,
+                ..
+            }
         ),
-        "a later call's completion takes the dropped callback's fork"
+        "the dropped exit must end the callback"
+    );
+    assert!(
+        executor.descriptor_status(3).is_ok(),
+        "the close after a dropped exit must not run"
+    );
+    assert_eq!(
+        executor.take_exit().map(|exit| (exit.status, exit.group)),
+        Some((ExitStatus::Exited(7), true))
+    );
+}
+
+/// A call admission refuses doesn't finish a leftover on its way to
+/// `ENOSYS`. Under the dequeue guard that mattered most: finishing
+/// flushes signal effects, so the hook would have been called again
+/// with the same effect still at the front, without end.
+#[test]
+fn a_refused_call_does_not_finish_a_leftover() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let outcome = run_handler(
+        &mut backend,
+        &mut executor,
+        ProcessExecutionContext::Lifecycle,
+        |guest| {
+            Box::pin(async move {
+                let task = guest.tid;
+                let mut memory = guest.memory.clone();
+                let _staged = guest
+                    .executor
+                    .execute(task, fork().as_provider(), &mut memory)
+                    .await
+                    .unwrap();
+                guest
+                    .executor
+                    .set_signal_guard(SignalGuard::DequeueNotification);
+                let getpid = SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
+                guest.inject(getpid.into_syscall().unwrap()).await
+            })
+        },
+    );
+    assert!(
+        matches!(outcome, HandlerOutcome::Returned(Err(Errno::ENOSYS))),
+        "the dequeue guard must still refuse first"
+    );
+    assert!(
+        executor.has_process_action(),
+        "a refused call must not run the staged fork"
+    );
+}
+
+/// An action taken and never finished ends the run by name at the next
+/// injection, rather than losing a fork or an exec quietly.
+#[test]
+fn a_taken_and_unfinished_call_ends_the_run_by_name() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let memory = GuestMemory::new(0, 4096).unwrap();
+    assert!(executor.execute_checked(&fork(), &memory).unwrap() > 0);
+    // Completion took it, and the Tool dropped the call where it waited.
+    assert!(executor.take_process_action().is_some());
+    assert!(executor.has_taken_lifecycle_call());
+    let outcome = run_handler(
+        &mut backend,
+        &mut executor,
+        ProcessExecutionContext::Lifecycle,
+        |guest| {
+            Box::pin(async move {
+                let getpid = SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
+                guest.inject(getpid.into_syscall().unwrap()).await
+            })
+        },
+    );
+    assert!(
+        matches!(outcome, HandlerOutcome::RuntimeError(_)),
+        "a taken call must end the run by name"
+    );
+}
+
+/// Returning from the callback doesn't lose a taken call either. The
+/// loop asks this same check where it takes the pending action, so a
+/// handler that injects nothing further still ends the run by name.
+#[test]
+fn a_taken_call_ends_a_returning_callback_too() {
+    let mut executor = native_executor();
+    let memory = GuestMemory::new(0, 4096).unwrap();
+    assert!(executor.execute_checked(&fork(), &memory).unwrap() > 0);
+    assert!(taken_call_refusal(&executor, true).is_none());
+    assert!(executor.take_process_action().is_some());
+    let error = taken_call_refusal(&executor, false).expect("taken call must refuse");
+    assert!(
+        error.to_string().contains("taken and never finished"),
+        "{error}"
     );
 }

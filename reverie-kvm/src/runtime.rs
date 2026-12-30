@@ -692,6 +692,51 @@ enum InjectionCompletion {
     },
 }
 
+/// Restores a callback flag, and the signal guard beside it, however
+/// the future holding it ends. A Tool that drops an injection inside a
+/// dequeue notification or the exec-commit hook mustn't leave the rest
+/// of the callback refused.
+struct CallbackGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    signal: Option<(Arc<Mutex<SignalGuard>>, SignalGuard)>,
+}
+
+impl CallbackGuard {
+    fn set(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        Self {
+            flag: flag.clone(),
+            signal: None,
+        }
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        if let Some((cell, previous)) = &self.signal {
+            *cell.lock().unwrap() = *previous;
+        }
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A lifecycle call whose injection future was dropped before it
+/// finished, as the next injection finds it.
+enum InjectionLeftover {
+    /// A staged fork, thread or exec, with the key and raw result of the
+    /// call that staged it, because that callback is gone.
+    Action {
+        plan: crate::executor::StagedProcessAction,
+        raw: i64,
+    },
+    /// A pending exit. The next call never runs.
+    Exit,
+    /// An action that was taken and never finished, because the Tool
+    /// dropped the call where it waited. Nothing can finish it now, so
+    /// the run ends by name rather than losing a fork or an exec.
+    Taken,
+}
+
 // TODO-HUMAN-REVIEW(PR-192): Review awaitable KVM injection Tool context.
 pub(crate) struct ToolContext<'a, T: Tool> {
     /// The process (thread-group) identity of the thread issuing the action.
@@ -764,6 +809,10 @@ trait GuestSyscallExecutor<T: Tool>:
     }
 
     fn failure_subscription(&self) -> Option<crate::failure::FailureSubscription> {
+        None
+    }
+
+    fn signal_guard_cell(&self) -> Option<Arc<Mutex<SignalGuard>>> {
         None
     }
 
@@ -889,6 +938,16 @@ trait GuestSyscallExecutor<T: Tool>:
     /// image. An adapter that stages no exec answers false.
     fn staged_exec(&self) -> bool {
         false
+    }
+
+    /// What an earlier dropped call left behind, if anything. `inject`
+    /// finishes it before its own call runs.
+    fn leftover(&self) -> Option<InjectionLeftover> {
+        None
+    }
+
+    fn ordinary_guard(&self) -> bool {
+        true
     }
 
     fn complete_injection<'a>(
@@ -1204,7 +1263,7 @@ struct StaticElfSyscallExecutor<'a> {
     process_completed: &'a mut bool,
     callback_site: Option<reverie::CallbackSignalSite>,
     original_syscall: Option<SyscallRequest>,
-    signal_guard: SignalGuard,
+    signal_guard: Arc<Mutex<SignalGuard>>,
 }
 
 impl Drop for StaticElfSyscallExecutor<'_> {
@@ -1482,7 +1541,8 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         // callback, and no call reaches the executor in between. Only a
         // successful call stages one, and no call that stages one also stages
         // a process action; an action staged by an earlier call stays in the
-        // executor either way, and complete_injection takes it as before.
+        // executor either way, under its own key, for the next injection
+        // to finish before its own call runs.
         if let Some((segment, base)) = self.executor.take_segment() {
             return Ok(ProviderOutcome::SegmentBase {
                 result,
@@ -1496,7 +1556,8 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         // there exactly where it always has, so on any path where completion
         // does not run (an early return, an error, or a dropped callback) the
         // action keeps the executor's lifecycle. An action staged by an
-        // earlier call produces no token; completion still takes it, as before.
+        // earlier call produces no token, and completion won't take it:
+        // the next injection finishes it first, under its own key.
         // See StagedProcessAction.
         if raw_to_result(result).is_ok()
             && !action_staged_before
@@ -1504,7 +1565,7 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         {
             return Ok(ProviderOutcome::Process {
                 result,
-                plan: StagedProcessAction::staged(),
+                plan: StagedProcessAction::staged(self.executor.staged_call_key()),
             });
         }
         #[cfg(test)]
@@ -1532,7 +1593,7 @@ impl LinuxEmuSignalControl for StaticElfSyscallExecutor<'_> {
     }
 
     fn defer_signal_delivery(&mut self, event: SignalEvent) -> std::result::Result<(), Errno> {
-        if self.signal_guard == SignalGuard::DequeueNotification {
+        if *self.signal_guard.lock().unwrap() == SignalGuard::DequeueNotification {
             return Err(Errno::ENOSYS);
         }
         if self.process_context.has_resumable_signal_boundary() {
@@ -1543,7 +1604,7 @@ impl LinuxEmuSignalControl for StaticElfSyscallExecutor<'_> {
     }
 
     fn queue_child_exit_signal(&mut self, event: SignalEvent) -> reverie::ChildExitSignalOutcome {
-        if self.signal_guard == SignalGuard::DequeueNotification {
+        if *self.signal_guard.lock().unwrap() == SignalGuard::DequeueNotification {
             return reverie::ChildExitSignalOutcome::RejectedBeforeCommit {
                 kind: reverie::ChildExitSignalErrorKind::Unsupported,
                 errno: Errno::ENOSYS,
@@ -1563,7 +1624,7 @@ impl LinuxEmuSignalControl for StaticElfSyscallExecutor<'_> {
         &mut self,
         event: SignalEvent,
     ) -> reverie::ProcessAlarmSignalOutcome {
-        if self.signal_guard == SignalGuard::DequeueNotification {
+        if *self.signal_guard.lock().unwrap() == SignalGuard::DequeueNotification {
             return reverie::ProcessAlarmSignalOutcome::RejectedBeforeCommit {
                 kind: reverie::ProcessAlarmSignalErrorKind::Unsupported,
                 errno: Errno::ENOSYS,
@@ -1652,7 +1713,7 @@ impl LinuxEmuSignalControl for StaticElfSyscallExecutor<'_> {
         call: reverie::syscalls::Read,
     ) -> Option<reverie::CallbackSignalSite> {
         let request = SyscallRequest::from_syscall(call);
-        if self.signal_guard != SignalGuard::Ordinary
+        if *self.signal_guard.lock().unwrap() != SignalGuard::Ordinary
             || self.original_syscall != Some(request)
             || !matches!(self.polled_read_attempt, Some((actual, result))
                 if actual == request && result == -(i64::from(Errno::EAGAIN.into_raw())))
@@ -1667,7 +1728,7 @@ impl LinuxEmuSignalControl for StaticElfSyscallExecutor<'_> {
         call: reverie::syscalls::Write,
     ) -> Option<reverie::CallbackSignalSite> {
         let request = SyscallRequest::from_syscall(call);
-        if self.signal_guard != SignalGuard::Ordinary
+        if *self.signal_guard.lock().unwrap() != SignalGuard::Ordinary
             || self.last_result.is_some()
             || self.original_syscall != Some(request)
         {
@@ -1693,7 +1754,7 @@ impl LinuxEmuSignalControl for StaticElfSyscallExecutor<'_> {
                 .into(),
             )
         };
-        if self.signal_guard != SignalGuard::Ordinary
+        if *self.signal_guard.lock().unwrap() != SignalGuard::Ordinary
             || self.last_result.is_some()
             || *self.process_completed
             || self.executor.has_prepared_signal()
@@ -1882,8 +1943,12 @@ where
             .map(|failure| failure.run.subscribe())
     }
 
+    fn signal_guard_cell(&self) -> Option<Arc<Mutex<SignalGuard>>> {
+        Some(self.signal_guard.clone())
+    }
+
     fn set_signal_guard(&mut self, guard: SignalGuard) -> SignalGuard {
-        std::mem::replace(&mut self.signal_guard, guard)
+        std::mem::replace(&mut *self.signal_guard.lock().unwrap(), guard)
     }
 
     fn traced_parent(&self) -> Option<Pid> {
@@ -1938,7 +2003,7 @@ where
     }
 
     fn tail_injection_allowed(&self, request: &SyscallRequest) -> bool {
-        self.signal_guard == SignalGuard::Ordinary
+        *self.signal_guard.lock().unwrap() == SignalGuard::Ordinary
             && !self.executor.has_prepared_signal()
             && self.process_context.tail_injection_allowed(request)
     }
@@ -1974,6 +2039,25 @@ where
         self.executor.has_staged_exec()
     }
 
+    fn ordinary_guard(&self) -> bool {
+        *self.signal_guard.lock().unwrap() == SignalGuard::Ordinary
+    }
+
+    fn leftover(&self) -> Option<InjectionLeftover> {
+        if self.executor.has_taken_lifecycle_call() {
+            Some(InjectionLeftover::Taken)
+        } else if self.executor.has_process_action() {
+            Some(InjectionLeftover::Action {
+                plan: StagedProcessAction::staged(self.executor.staged_call_key()),
+                raw: self.executor.staged_result().unwrap_or(0),
+            })
+        } else if self.executor.has_pending_exit() {
+            Some(InjectionLeftover::Exit)
+        } else {
+            None
+        }
+    }
+
     fn complete_injection<'a>(
         &'a mut self,
         context: ToolContext<'a, T>,
@@ -1993,7 +2077,17 @@ where
                     process_exited: false,
                 });
             }
-            let action = self.executor.take_process_action();
+            let action = match self
+                .executor
+                .take_process_action_keyed(plan.as_ref().and_then(|plan| plan.key()))
+            {
+                Ok(action) => action,
+                Err(mismatch) => {
+                    return Err(Error::UnexpectedVcpuExit(format!(
+                        "KVM completion asked for staged action {mismatch:?}"
+                    )));
+                }
+            };
             if plan.is_some() && action.is_none() {
                 // The token says this call staged an action. Nothing can take
                 // it between the call and here: the only code that runs in
@@ -2009,13 +2103,17 @@ where
                 return Ok(self.completion_without_action());
             };
             if !action.returns_to_original_image() && self.executor.has_eligible_pending_signal() {
+                self.executor.drain_process_action();
                 return Err(Error::UnexpectedVcpuExit(
                     "KVM Tool exec with an eligible deferred signal is unsupported; \
                      delivery requires a syscall return frame"
                         .to_owned(),
                 ));
             }
-            hide_tool_scratch(&self.memory, self.backend.tool_stack_top())?;
+            if let Err(error) = hide_tool_scratch(&self.memory, self.backend.tool_stack_top()) {
+                self.executor.drain_process_action();
+                return Err(error);
+            }
             let action_result: Result<ProcessActionOutcome> = async {
                 match self.process_context.clone() {
                     ProcessExecutionContext::FaultBoundary(fault) => {
@@ -2030,9 +2128,14 @@ where
                     }
                     ProcessExecutionContext::SignalBoundary(boundary)
                     | ProcessExecutionContext::SyscallBoundary(boundary) => {
-                        let result = self
-                            .last_result
-                            .expect("process action must have an injected syscall result");
+                        // The action keeps its own result, because it can
+                        // outlive the callback that staged it.
+                        let Some(result) = self.executor.staged_result() else {
+                            self.executor.drain_process_action();
+                            return Err(Error::UnexpectedVcpuExit(
+                                "KVM staged process action has no syscall result".to_owned(),
+                            ));
+                        };
                         boundary.stage_action_result(self.backend, result)?;
                         let continuation =
                             ProcessActionContinuation::from_captured(&action, boundary.clone());
@@ -2067,6 +2170,7 @@ where
                                     envp: &envp,
                                 },
                             )?;
+                            self.executor.record_staged_exec();
                             Ok(ProcessActionOutcome::replaced())
                         }
                         _ => Err(Error::UnexpectedVcpuExit(
@@ -2092,9 +2196,21 @@ where
             }
             .await;
             let expose_result = expose_tool_scratch(&self.memory, self.backend.tool_stack_top());
-            let outcome = action_result?;
-            expose_result?;
+            let outcome = match action_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // The action was consumed, so its record closes here
+                    // rather than whenever the executor eventually drops.
+                    self.executor.drain_process_action();
+                    return Err(error);
+                }
+            };
+            if let Err(error) = expose_result {
+                self.executor.drain_process_action();
+                return Err(error);
+            }
             if outcome.cancelled {
+                self.executor.record_staged_cancelled();
                 return Ok(InjectionCompletion::ThreadCancelled);
             }
             *self.process_completed = true;
@@ -2160,7 +2276,7 @@ struct KvmGuest<'a, T: Tool> {
     tool_stack_top: u64,
     stack_checked_out: Arc<AtomicBool>,
     observation_lease: Option<reverie::ParkedObservationLease>,
-    notifying_dequeue: bool,
+    notifying_dequeue: Arc<std::sync::atomic::AtomicBool>,
     // The caller's own watch when it is the one this handle's memory would
     // build (`KvmGuest::new_with_watch`), so a callback takes no reference
     // counts for it; otherwise built here.
@@ -2178,7 +2294,20 @@ struct KvmGuest<'a, T: Tool> {
     timer_refusal_recorded: bool,
     // Set while the Tool's `handle_exec_commit` runs (`commit_exec`), which
     // may not inject: `inject` fails the run instead.
-    committing_exec: bool,
+    committing_exec: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Why a callback ending can't resume the guest: completion took a
+/// fork or exec, the Tool dropped it where it waited, and no action
+/// remains for the loop to carry out. Injecting again isn't required
+/// for the run to end by name.
+fn taken_call_refusal(executor: &ElfExecutor, has_action: bool) -> Option<Error> {
+    (!has_action && executor.has_taken_lifecycle_call()).then(|| {
+        Error::UnexpectedVcpuExit(
+            "KVM lifecycle call was taken and never finished; the Tool dropped it where it waited"
+                .to_owned(),
+        )
+    })
 }
 
 impl<'a, T: Tool> KvmGuest<'a, T> {
@@ -2273,13 +2402,13 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
             tool_stack_top,
             stack_checked_out,
             observation_lease: None,
-            notifying_dequeue: false,
+            notifying_dequeue: Arc::default(),
             entry_watch,
             unsupported_refusal: None,
             injected_syscalls: 0,
             rpc_failure: None,
             timer_refusal_recorded: false,
-            committing_exec: false,
+            committing_exec: Arc::default(),
         }
     }
 
@@ -2301,12 +2430,153 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
     /// `committing_exec` is set.
     async fn commit_exec(&mut self) -> Result<()> {
         let tool = self.process_state.clone();
-        self.committing_exec = true;
+        let _committing = CallbackGuard::set(&self.committing_exec);
         let committed = tool.handle_exec_commit(self).await;
-        self.committing_exec = false;
         committed.map_err(Error::ExecCommit)
     }
 
+    /// The rest of an injection once its call has run: signal effects,
+    /// the exec-commit hook, completion, and the final resume. `inject`
+    /// and leftover finishing call this one function, so the two can't
+    /// drift apart.
+    async fn finish_injection(
+        &mut self,
+        raw: i64,
+        plan: Option<crate::executor::StagedProcessAction>,
+    ) -> std::result::Result<i64, Errno> {
+        // With no stored dequeue failure, no aborted journal and no journal
+        // entry of this thread's, complete_signal_effects would return
+        // Ok(None) having changed nothing; one locked check says so without
+        // building its future. The check goes through LinuxEmuSignalControl:
+        // the ELF executor answers from its signal state, and an executor that
+        // keeps the default (false) always flushes, as before.
+        #[cfg(not(test))]
+        let full_path = false;
+        #[cfg(test)]
+        let full_path = signal_return_observation::full_path();
+        let settled = !full_path && self.executor.signal_effects_settled();
+        #[cfg(test)]
+        signal_return_observation::note_injection(settled);
+        if !settled {
+            let completion = self.complete_signal_effects(Some(raw));
+            #[cfg(test)]
+            signal_future_sizes::record(&signal_future_sizes::COMPLETE_EFFECTS, &completion);
+            if let Err(error) = completion.await {
+                self.signal_handler(HandlerSignal::RuntimeError(error));
+                std::future::pending::<()>().await;
+                unreachable!("a pending future never returns")
+            }
+        }
+        self.resume_ordinary_operation(Some(raw)).await;
+        let mut result = raw_to_result(raw);
+        if result.is_ok() {
+            let completion = match self.executor.complete_injection_now(plan.as_ref()) {
+                Some(completion) => Ok(completion),
+                None => {
+                    // An exec this call staged can no longer fail, and the
+                    // old image is still in place: the Tool's exec-commit
+                    // hook runs now, before the action replaces the image.
+                    if plan.is_some()
+                        && self.executor.staged_exec()
+                        && let Err(error) = self.commit_exec().await
+                    {
+                        self.signal_handler(HandlerSignal::RuntimeError(error));
+                        std::future::pending::<()>().await;
+                        unreachable!("a pending future never returns")
+                    }
+                    let context = ToolContext {
+                        pid: self.pid,
+                        tid: self.tid,
+                        process_state: self.process_state.clone(),
+                        thread_state: self.thread_state,
+                        global_state: self.shared_global_state.clone(),
+                        config: self.config,
+                        subscriptions: self.subscriptions.clone(),
+                        pending_child_starts: self.pending_child_starts.clone(),
+                    };
+                    self.executor.complete_injection(context, plan).await
+                }
+            };
+            match completion {
+                Ok(InjectionCompletion::ThreadCancelled) => {
+                    self.signal_handler(HandlerSignal::ThreadCancelled);
+                    std::future::pending::<()>().await;
+                    unreachable!("a pending future never returns")
+                }
+                Ok(InjectionCompletion::DoesNotReturn {
+                    image_replaced,
+                    process_exited,
+                }) => {
+                    // TODO-HUMAN-REVIEW(PR-156): Review non-returning exec/exit injection.
+                    // Successful exec and exit injection cannot resume the old
+                    // handler after their process state transition completes.
+                    self.signal_handler(HandlerSignal::TailInjected {
+                        result,
+                        image_replaced,
+                        process_exited,
+                    });
+                    std::future::pending::<()>().await;
+                    unreachable!("a pending future never returns")
+                }
+                Ok(InjectionCompletion::Returns { syscall_result }) => {
+                    if let Some(raw) = syscall_result {
+                        result = raw_to_result(raw);
+                    }
+                }
+                Err(error) => {
+                    self.signal_handler(HandlerSignal::RuntimeError(error));
+                    std::future::pending::<()>().await;
+                    unreachable!("a pending future never returns")
+                }
+            }
+        }
+        self.resume_ordinary_operation(Some(match result {
+            Ok(raw) => raw,
+            Err(errno) => -i64::from(errno.into_raw()),
+        }))
+        .await;
+        result
+    }
+
+    /// Finishes whatever an earlier dropped call left behind, before a
+    /// new call runs. A fork is finished first, so the child is copied
+    /// before the Tool's next call can write memory or close a file. An
+    /// exec or an exit ends the callback instead, and the new call never
+    /// runs. Before this, a Tool could drop an exit, inject a `write`,
+    /// and get it.
+    ///
+    /// Finishing runs the rest of `inject`, not just the action. Signal
+    /// effects flush, the Tool's exec-commit hook runs for an exec, and a
+    /// call that doesn't return ends the callback here. A named limit
+    /// stays: a Tool that writes guest memory directly between dropping
+    /// the fork and its next call still changes what the child sees,
+    /// because that write isn't a call and nothing can hold it back. A
+    /// vfork dropped while it waited for its child isn't finished either:
+    /// the child exists and its record is closed, but the parent stops
+    /// waiting.
+    async fn finish_leftover(&mut self) {
+        let Some(leftover) = self.executor.leftover() else {
+            return;
+        };
+        let (plan, raw) = match leftover {
+            InjectionLeftover::Action { plan, raw } => (Some(plan), raw),
+            InjectionLeftover::Exit => (None, 0),
+            InjectionLeftover::Taken => {
+                // The Tool dropped a fork or an exec where it waited, so
+                // its threads may already be cancelled and nothing can
+                // finish it. Losing it quietly would run this call in an
+                // image that should have been replaced.
+                self.signal_handler(HandlerSignal::RuntimeError(Error::UnexpectedVcpuExit(
+                    "KVM lifecycle call was taken and never finished; the Tool dropped it \
+                     where it waited, so its fork or exec can't be carried out now"
+                        .to_owned(),
+                )));
+                std::future::pending::<()>().await;
+                unreachable!("a pending future never returns")
+            }
+        };
+        let _ = self.finish_injection(raw, plan).await;
+    }
     /// Preserve a previously selected nonlocal disposition. Its outer owner
     /// folds the sticky private cause after settling the selected effects.
     fn signal_ordinary_failure(&self, error: Error) {
@@ -2399,7 +2669,10 @@ impl<T: Tool> GlobalRPC<T::GlobalState> for KvmGuest<'_, T> {
         &self,
         message: <T::GlobalState as GlobalTool>::Request,
     ) -> <T::GlobalState as GlobalTool>::Response {
-        if self.notifying_dequeue {
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return self.global_state.receive_rpc(self.tid, message).await;
         }
         // Route by the issuing thread's tid: the scheduler keys each thread's
@@ -2599,7 +2872,11 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
         }
     }
     fn parked_signal_site(&self) -> Option<reverie::CallbackSignalSite> {
-        if self.notifying_dequeue || self.stack_checked_out.load(Ordering::Acquire) {
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.stack_checked_out.load(Ordering::Acquire)
+        {
             None
         } else {
             self.executor.parked_signal_site()
@@ -2609,7 +2886,9 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
         &self,
         call: reverie::syscalls::Read,
     ) -> Option<reverie::CallbackSignalSite> {
-        if self.notifying_dequeue
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
             || self.observation_lease.is_some()
             || self.stack_checked_out.load(Ordering::Acquire)
         {
@@ -2622,7 +2901,9 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
         &self,
         call: reverie::syscalls::Write,
     ) -> Option<reverie::CallbackSignalSite> {
-        if self.notifying_dequeue
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
             || self.observation_lease.is_some()
             || self.stack_checked_out.load(Ordering::Acquire)
         {
@@ -2635,7 +2916,9 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
         &self,
         call: reverie::syscalls::Syscall,
     ) -> std::result::Result<reverie::ParentDeathSyscallAdmission, reverie::Error> {
-        if self.notifying_dequeue
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
             || self.observation_lease.is_some()
             || self.stack_checked_out.load(Ordering::Acquire)
         {
@@ -2715,7 +2998,10 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
     }
 
     async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> std::result::Result<i64, Errno> {
-        if self.committing_exec {
+        if self
+            .committing_exec
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             // `Tool::handle_exec_commit` may not inject: its exec can no
             // longer fail, and a call made now would run between the exec's
             // last fallible step and the image's replacement.
@@ -2747,6 +3033,28 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
                 .any(PendingChildStart::is_pending)
         {
             return Err(Errno::ENOSYS);
+        }
+        // Admission comes first. A call this callback refuses, above all
+        // one a signal-dequeue hook makes, mustn't run a staged fork on
+        // its way to ENOSYS: finishing flushes signal effects, so the
+        // hook would be called again with the same effect still at the
+        // front. A leftover only finishes under the ordinary guard, so a
+        // nested observation hook can't run a staged fork in the middle of
+        // parked-signal selection.
+        if self.executor.ordinary_guard() {
+            self.finish_leftover().await;
+            // Finishing can start the child admission was judging, so the
+            // checks whose inputs it changes run again.
+            if injection_can_be_nonreturning(&request)
+                && self
+                    .pending_child_starts
+                    .lock()
+                    .expect("KVM child-start lock poisoned")
+                    .iter()
+                    .any(PendingChildStart::is_pending)
+            {
+                return Err(Errno::ENOSYS);
+            }
         }
         if let Err(errno) = self.executor.prepare_signal_effects() {
             let error = self
@@ -2844,95 +3152,8 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
                 return std::future::pending().await;
             }
         };
-        // With no stored dequeue failure, no aborted journal and no journal
-        // entry of this thread's, complete_signal_effects would return
-        // Ok(None) having changed nothing; one locked check says so without
-        // building its future. The check goes through LinuxEmuSignalControl:
-        // the ELF executor answers from its signal state, and an executor that
-        // keeps the default (false) always flushes, as before.
-        #[cfg(not(test))]
-        let full_path = false;
-        #[cfg(test)]
-        let full_path = signal_return_observation::full_path();
-        let settled = !full_path && self.executor.signal_effects_settled();
-        #[cfg(test)]
-        signal_return_observation::note_injection(settled);
-        if !settled {
-            let completion = self.complete_signal_effects(Some(raw));
-            #[cfg(test)]
-            signal_future_sizes::record(&signal_future_sizes::COMPLETE_EFFECTS, &completion);
-            if let Err(error) = completion.await {
-                self.signal_handler(HandlerSignal::RuntimeError(error));
-                return std::future::pending().await;
-            }
-        }
-        self.resume_ordinary_operation(Some(raw)).await;
-        let mut result = raw_to_result(raw);
-        if result.is_ok() {
-            let completion = match self.executor.complete_injection_now(plan.as_ref()) {
-                Some(completion) => Ok(completion),
-                None => {
-                    // An exec this call staged can no longer fail, and the
-                    // old image is still in place: the Tool's exec-commit
-                    // hook runs now, before the action replaces the image.
-                    if plan.is_some()
-                        && self.executor.staged_exec()
-                        && let Err(error) = self.commit_exec().await
-                    {
-                        self.signal_handler(HandlerSignal::RuntimeError(error));
-                        return std::future::pending().await;
-                    }
-                    let context = ToolContext {
-                        pid: self.pid,
-                        tid: self.tid,
-                        process_state: self.process_state.clone(),
-                        thread_state: self.thread_state,
-                        global_state: self.shared_global_state.clone(),
-                        config: self.config,
-                        subscriptions: self.subscriptions.clone(),
-                        pending_child_starts: self.pending_child_starts.clone(),
-                    };
-                    self.executor.complete_injection(context, plan).await
-                }
-            };
-            match completion {
-                Ok(InjectionCompletion::ThreadCancelled) => {
-                    self.signal_handler(HandlerSignal::ThreadCancelled);
-                    return std::future::pending().await;
-                }
-                Ok(InjectionCompletion::DoesNotReturn {
-                    image_replaced,
-                    process_exited,
-                }) => {
-                    // TODO-HUMAN-REVIEW(PR-156): Review non-returning exec/exit injection.
-                    // Successful exec and exit injection cannot resume the old
-                    // handler after their process state transition completes.
-                    self.signal_handler(HandlerSignal::TailInjected {
-                        result,
-                        image_replaced,
-                        process_exited,
-                    });
-                    return std::future::pending().await;
-                }
-                Ok(InjectionCompletion::Returns { syscall_result }) => {
-                    if let Some(raw) = syscall_result {
-                        result = raw_to_result(raw);
-                    }
-                }
-                Err(error) => {
-                    self.signal_handler(HandlerSignal::RuntimeError(error));
-                    return std::future::pending().await;
-                }
-            }
-        }
-        self.resume_ordinary_operation(Some(match result {
-            Ok(raw) => raw,
-            Err(errno) => -i64::from(errno.into_raw()),
-        }))
-        .await;
-        result
+        self.finish_injection(raw, plan).await
     }
-
     async fn tail_inject<S: SyscallInfo>(&mut self, syscall: S) -> Never {
         self.hold_timer_refusal().await;
         self.admit_ordinary_operation().await;
@@ -2963,7 +3184,10 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
             self.signal_handler(HandlerSignal::ParkedCancelled(context));
             return std::future::pending().await;
         }
-        if self.notifying_dequeue {
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             // A consuming notification cannot turn an irreversible removal
             // into a successful thread cancellation, even outside a parked wait.
             let error = self.executor.with_signal_effects(Error::RunAborted, None);
@@ -2975,7 +3199,10 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
     }
 
     async fn retire_current_thread(&mut self) -> Never {
-        if self.notifying_dequeue {
+        if self
+            .notifying_dequeue
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             // A consuming notification cannot turn an irreversible removal
             // into a successful thread retirement, even outside a parked wait.
             let error = self.executor.with_signal_effects(Error::RunAborted, None);
@@ -4199,7 +4426,7 @@ where
                 process_context: ProcessExecutionContext::Lifecycle,
                 callback_site: None,
                 original_syscall: None,
-                signal_guard: SignalGuard::Ordinary,
+                signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                 last_result: None,
                 polled_read_attempt: None,
                 process_completed: &mut _process_completed,
@@ -4378,7 +4605,7 @@ where
             process_context: ProcessExecutionContext::InitialExec(request),
             callback_site: None,
             original_syscall: None,
-            signal_guard: SignalGuard::Ordinary,
+            signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
             last_result: None,
             polled_read_attempt: None,
             process_completed: &mut _process_completed,
@@ -6738,7 +6965,7 @@ impl KvmBackend {
                 },
                 callback_site: None,
                 original_syscall: None,
-                signal_guard: SignalGuard::Ordinary,
+                signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                 last_result: None,
                 polled_read_attempt: None,
                 process_completed: &mut process_completed,
@@ -7369,7 +7596,7 @@ impl KvmBackend {
                 process_context,
                 callback_site: continuation_site,
                 original_syscall: None,
-                signal_guard: SignalGuard::Ordinary,
+                signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                 last_result: None,
                 polled_read_attempt: None,
                 process_completed: &mut process_completed,
@@ -7479,7 +7706,7 @@ impl KvmBackend {
         };
         self.start_pending_tool_children(executor, &pending_child_starts)
             .await?;
-        if executor.take_process_action().is_some() {
+        if executor.drain_process_action().is_some() {
             return Err(Error::UnexpectedVcpuExit(
                 "process action from a KVM signal hook is unsupported".to_owned(),
             ));
@@ -7617,7 +7844,7 @@ impl KvmBackend {
                     process_context: ProcessExecutionContext::Lifecycle,
                     callback_site: None,
                     original_syscall: None,
-                    signal_guard: SignalGuard::Ordinary,
+                    signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                     last_result: None,
                     polled_read_attempt: None,
                     process_completed: &mut _process_completed,
@@ -8482,7 +8709,7 @@ impl KvmBackend {
                                 process_context: ProcessExecutionContext::SyscallBoundary(boundary),
                                 callback_site: None,
                                 original_syscall: Some(request),
-                                signal_guard: SignalGuard::Ordinary,
+                                signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                                 last_result: None,
                                 polled_read_attempt: None,
                                 process_completed: &mut handler_process_completed,
@@ -8808,6 +9035,12 @@ impl KvmBackend {
                 let pending_segment = self.take_pending_segment();
                 let mut pending_exit = executor.take_exit();
                 let pending_process = executor.take_process_action();
+                // A callback that simply returns can't lose a taken call
+                // either: the guest would resume in an image that should
+                // have been replaced.
+                if let Some(error) = taken_call_refusal(executor, pending_process.is_some()) {
+                    return Err(error);
+                }
 
                 if let Some((segment, address)) = pending_segment {
                     set_user_segment_base(&self.vcpu, segment, address)?;
@@ -8853,6 +9086,7 @@ impl KvmBackend {
                         .await;
                     let outcome = outcome?;
                     if outcome.cancelled {
+                        executor.record_staged_cancelled();
                         return Ok(self.cancelled_tool_thread_status(executor));
                     }
                     if !replaced_image && !outcome.image_replaced {
@@ -9590,9 +9824,9 @@ mod tests {
                     process_completed: &mut process_completed,
                     callback_site: None,
                     original_syscall: None,
-                    signal_guard: SignalGuard::Ordinary,
+                    signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
                 };
-                let plan = token.then(crate::executor::StagedProcessAction::staged);
+                let plan = token.then(|| crate::executor::StagedProcessAction::staged(None));
                 if use_fast {
                     return <StaticElfSyscallExecutor<'_> as GuestSyscallExecutor<
                         crate::StraceTool,

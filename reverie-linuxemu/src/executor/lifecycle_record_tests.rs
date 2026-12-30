@@ -430,3 +430,46 @@ fn lifecycle_clones_record_the_kind_the_guest_asked_for() {
         ]
     );
 }
+
+#[test]
+fn lifecycle_completion_needs_the_key_of_the_call_that_staged_the_action() {
+    let root = TestDir::new();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    let mut executor = ElfExecutor::new(test_state(&root.0), false);
+    let events = lifecycle_observer(&mut executor);
+    let task = lifecycle_task(&executor);
+
+    assert!(
+        executor
+            .execute_checked(&SyscallRequest::new(libc::SYS_fork as u64, [0; 6]), &memory)
+            .unwrap()
+            > 0
+    );
+    let staged = executor.staged_call_key();
+    assert_eq!(staged, Some(CallKey { task, call: 0 }));
+    // A missing key and a wrong one are both errors, and neither takes
+    // the action or closes its record.
+    assert!(executor.take_process_action_keyed(None).is_err());
+    assert!(
+        executor
+            .take_process_action_keyed(Some(CallKey { task, call: 1 }))
+            .is_err()
+    );
+    assert!(executor.has_process_action());
+    assert_eq!(lifecycle_events(&events).len(), 2);
+    assert!(matches!(
+        executor.take_process_action_keyed(staged).unwrap(),
+        Some(ProcessAction::Fork { .. })
+    ));
+    // The record stays with the executor for the runner, so taking the
+    // action closes nothing by itself.
+    assert_eq!(lifecycle_events(&events).len(), 2);
+    drop(executor);
+    assert_eq!(
+        lifecycle_events(&events)[2..],
+        [
+            lifecycle_closed(task, 0, CallKind::Fork, CallClose::BackendFailure),
+            lifecycle_task_closed(task, TaskClose::Dropped),
+        ]
+    );
+}

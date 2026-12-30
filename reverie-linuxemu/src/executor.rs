@@ -349,19 +349,25 @@ impl CapturedOutput {
 /// The plan today's executor reports in `ProviderOutcome::Process`: a
 /// token saying that a successful call staged a [`ProcessAction`] in the
 /// executor. The action itself stays in the executor until the backend's
-/// completion takes it with [`ElfExecutor::take_process_action`]. So on every
+/// completion takes it under this token's key. So on every
 /// path where completion does not run (an early return, an error, or a
 /// cancelled or dropped callback) the action keeps the executor's lifecycle:
 /// a later reader can still carry it out, and terminal cleanup releases its
 /// files in the executor's order. The token is deliberately neither `Clone`
 /// nor `Copy`.
 #[derive(Debug, PartialEq, Eq)]
-pub struct StagedProcessAction(());
+pub struct StagedProcessAction(Option<reverie::provider::lifecycle::CallKey>);
 
 impl StagedProcessAction {
-    /// Only the executor's provider adapter reports a staged action.
-    pub fn staged() -> Self {
-        Self(())
+    /// Only the executor's provider adapter reports a staged action, keyed
+    /// to the call that staged it.
+    pub fn staged(key: Option<reverie::provider::lifecycle::CallKey>) -> Self {
+        Self(key)
+    }
+
+    /// The call that staged this action.
+    pub fn key(&self) -> Option<reverie::provider::lifecycle::CallKey> {
+        self.0
     }
 }
 
@@ -458,6 +464,16 @@ pub(crate) struct ParkedSignalState {
 
 const MAX_PARKED_SIGNAL_EFFECTS: usize = 4096;
 
+/// A completion asked for a staged action under a key that isn't the
+/// call which staged it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedKeyMismatch {
+    /// The call whose action is staged.
+    pub staged: Option<reverie::provider::lifecycle::CallKey>,
+    /// The key the caller presented.
+    pub asked: Option<reverie::provider::lifecycle::CallKey>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessExit {
     pub status: ExitStatus,
@@ -533,6 +549,10 @@ pub struct ElfExecutor {
     /// The staged action's call record, held beside the action so neither
     /// can be dropped alone.
     staged_record: Option<CallRecord>,
+    /// The staged call's raw result. It lives here rather than in a
+    /// per-callback adapter, because the action can outlive the callback
+    /// that staged it.
+    staged_result: Option<i64>,
     /// The pending exit's call record, when a call made that exit.
     exit_record: Option<CallRecord>,
     /// This task's life, closed when its exit is taken, or as dropped

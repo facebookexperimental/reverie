@@ -138,9 +138,13 @@ fn captured_write_query_default_adapter_and_nested_guards_have_no_effects() {
             <_ as Guest<Lower>>::captured_write_signal_site(&guest.into_guest(), call),
             Some(site)
         );
-        guest.notifying_dequeue = true;
+        guest
+            .notifying_dequeue
+            .store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(guest.captured_write_signal_site(call), None);
-        guest.notifying_dequeue = false;
+        guest
+            .notifying_dequeue
+            .store(false, std::sync::atomic::Ordering::Release);
         guest.observation_lease = Some(reverie::ParkedObservationLease { nonce: 1 });
         assert_eq!(guest.captured_write_signal_site(call), None);
         guest.observation_lease = None;

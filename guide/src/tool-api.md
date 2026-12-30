@@ -33,6 +33,13 @@ destructor running, say so in tests on every backend you support —
 lifecycle coverage is precisely where backends differ today (see
 [Backends](backends.md)).
 
+One handler can run twice for one event. If you drop an injected exec
+inside `handle_exec_commit`, the backend finishes that exec on your
+next injection and runs the hook again from the start, because the
+first run didn't complete. Write it so a second run is harmless, and stage again anything the first run consumed up front, or that work is lost. If
+you inject nothing further, the exec stays staged for the backend's
+own loop rather than being lost, and the hook isn't rerun for you.
+
 ## The Guest handle: your hands inside the handler
 
 Every handler receives `guest: &mut T` where `T: Guest<Self>`. Through

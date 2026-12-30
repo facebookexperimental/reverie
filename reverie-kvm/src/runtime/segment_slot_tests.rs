@@ -75,7 +75,7 @@ where
         process_completed: &mut completed,
         callback_site: None,
         original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
     };
     // No instruction executes in this initialized VM control.
     let registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };

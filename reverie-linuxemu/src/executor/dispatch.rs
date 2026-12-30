@@ -1273,6 +1273,7 @@ impl ElfExecutor {
             use reverie::provider::lifecycle::CallClose;
             if !staged_before && self.process_action.is_some() {
                 self.staged_record = Some(record);
+                self.staged_result = Some(value);
             } else if self.exit_status.is_some()
                 && self.exit_cause == Some(PendingExitCause::Call)
                 && value >= 0

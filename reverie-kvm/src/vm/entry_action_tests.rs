@@ -403,6 +403,7 @@ pub(crate) mod entry_action_tests {
         let stages = Arc::new(Stages::default());
         let _observations = ObservationScope::new(stages.clone());
         // LinuxEmu has already staged CHILD when the backend sees this action.
+        stage_record_for(&mut executor, &action(site, stack));
         let result = if site == Site::ToolThread {
             futures::executor::block_on(backend.run_process_action_with_tool_inner(
                 &mut executor,
@@ -557,6 +558,7 @@ pub(crate) mod entry_action_tests {
         });
         let cause = Arc::new(Error::GuestClock("prepared action poison".to_owned()));
         let prepared_action = action(site, stack);
+        stage_record_for(&mut executor, &prepared_action);
         let mut running: Pin<Box<dyn Future<Output = Result<ProcessActionOutcome>> + '_>> =
             if site == Site::ToolThread {
                 Box::pin(backend.run_process_action_with_tool_inner(

@@ -774,6 +774,7 @@ impl ElfExecutor {
             lifecycle_observer: None,
             lifecycle_calls: 0,
             staged_record: None,
+            staged_result: None,
             exit_record: None,
             task_record: None,
             exit_cause: None,
@@ -1472,6 +1473,7 @@ impl ElfExecutor {
             lifecycle_observer: self.lifecycle_observer.clone(),
             lifecycle_calls: 0,
             staged_record: None,
+            staged_result: None,
             exit_record: None,
             task_record: None,
             exit_cause: None,
@@ -1663,6 +1665,7 @@ impl ElfExecutor {
             lifecycle_observer: self.lifecycle_observer.clone(),
             lifecycle_calls: 0,
             staged_record: None,
+            staged_result: None,
             exit_record: None,
             task_record: None,
             exit_cause: None,
@@ -2697,7 +2700,7 @@ impl ElfExecutor {
     /// Opens this task's life record if it doesn't have one. The root's
     /// record opens when an observer is installed, because nothing could
     /// have seen it earlier; a child's opens at its construction sites.
-    pub(crate) fn open_task_record(&mut self, origin: reverie::provider::lifecycle::TaskOrigin) {
+    pub fn open_task_record(&mut self, origin: reverie::provider::lifecycle::TaskOrigin) {
         if self.task_record.is_none() {
             self.task_record = Some(TaskRecord::open(
                 reverie::provider::lifecycle::TaskKey::Minted {
@@ -2722,14 +2725,118 @@ impl ElfExecutor {
         }
     }
 
+    /// Takes a staged action for a caller that will carry it out. The
+    /// record stays here, because this executor stays borrowed through
+    /// every runner and the runner closes it where the child exists or
+    /// the image is replaced. Cleanup that won't carry one out uses
+    /// [`Self::drain_process_action`] instead.
     pub fn take_process_action(&mut self) -> Option<ProcessAction> {
         self.process_action.take()
+    }
+
+    /// Records a child the staged call made: the child's life opens
+    /// naming that call, and the call closes as having taken effect.
+    /// A runner calls this as soon as the child exists, not when the
+    /// parent returns, so a parent killed in between stays distinct.
+    pub fn record_staged_child(&mut self, child: &mut Self) {
+        let record = self
+            .staged_record
+            .take()
+            .expect("a child was made for a staged call with no record");
+        self.staged_result = None;
+        child.open_task_record(reverie::provider::lifecycle::TaskOrigin::Call(record.key()));
+        record.close(reverie::provider::lifecycle::CallClose::TookEffect(
+            reverie::provider::lifecycle::ChildIdentity::Known(child.lifecycle_task_key()),
+        ));
+    }
+
+    /// Records a staged exec whose image is now in place.
+    pub fn record_staged_exec(&mut self) {
+        let record = self
+            .staged_record
+            .take()
+            .expect("an image was replaced for a staged call with no record");
+        self.staged_result = None;
+        record.close(reverie::provider::lifecycle::CallClose::ImageReplaced);
+    }
+
+    /// Closes a staged call whose runner was cancelled, because a peer's
+    /// group exit or exec ended this task first. That's a healthy run,
+    /// so the call says the caller went rather than backend failure.
+    pub fn record_staged_cancelled(&mut self) {
+        self.staged_result = None;
+        if let Some(record) = self.staged_record.take() {
+            record.close(reverie::provider::lifecycle::CallClose::CallerGone);
+        }
+    }
+
+    /// Stages an issued lifecycle record for a test that builds its own
+    /// process action. The runners refuse an action with no record, and
+    /// a fixture shouldn't weaken that check to keep passing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stage_lifecycle_record_for_test(
+        &mut self,
+        kind: reverie::provider::lifecycle::CallKind,
+        result: i64,
+    ) {
+        let key = reverie::provider::lifecycle::CallKey {
+            task: self.lifecycle_task_key(),
+            call: self.lifecycle_calls,
+        };
+        self.lifecycle_calls += 1;
+        let mut record = CallRecord::open(key, kind, self.lifecycle_observer.clone());
+        record.issue();
+        self.staged_record = Some(record);
+        self.staged_result = Some(result);
+    }
+
+    /// This task's lifecycle key: its ID and the generation the table
+    /// minted for it, which is never reused.
+    pub fn lifecycle_task_key(&self) -> reverie::provider::lifecycle::TaskKey {
+        reverie::provider::lifecycle::TaskKey::Minted {
+            tid: reverie::Pid::from_raw(self.state.tid),
+            birth: self.task_generation,
+        }
+    }
+
+    /// The staged call's raw result, if an action is staged.
+    pub fn staged_result(&self) -> Option<i64> {
+        self.staged_result
+    }
+
+    /// Whether a record is open with no action behind it: the action was
+    /// taken and the call that held it never finished.
+    pub fn has_taken_lifecycle_call(&self) -> bool {
+        self.staged_record.is_some() && self.process_action.is_none()
+    }
+
+    /// The key of the call whose action is staged.
+    pub fn staged_call_key(&self) -> Option<reverie::provider::lifecycle::CallKey> {
+        self.staged_record.as_ref().map(|record| record.key())
+    }
+
+    /// Takes the staged action only when `key` names the call that staged
+    /// it. A wrong or missing key is an error rather than `None`, because
+    /// a later call's completion carrying out an earlier fork as part of
+    /// itself is a broken invariant, not an absent action.
+    pub fn take_process_action_keyed(
+        &mut self,
+        key: Option<reverie::provider::lifecycle::CallKey>,
+    ) -> Result<Option<ProcessAction>, StagedKeyMismatch> {
+        if self.process_action.is_some() && (key.is_none() || self.staged_call_key() != key) {
+            return Err(StagedKeyMismatch {
+                staged: self.staged_call_key(),
+                asked: key,
+            });
+        }
+        Ok(self.process_action.take())
     }
 
     /// Lets go of a staged action nobody will carry out, closing its
     /// record as backend failure in the same act. Cleanup uses this, so
     /// an action and its record can't be stranded apart.
-    pub(crate) fn drain_process_action(&mut self) -> Option<ProcessAction> {
+    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
+        self.staged_result = None;
         drop(self.staged_record.take());
         self.process_action.take()
     }

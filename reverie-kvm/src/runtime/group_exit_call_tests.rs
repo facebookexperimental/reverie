@@ -63,7 +63,7 @@ fn execute_under(
         process_completed: &mut completed,
         callback_site: None,
         original_syscall: None,
-        signal_guard: guard,
+        signal_guard: Arc::new(Mutex::new(guard)),
     };
     futures::executor::block_on(LinuxProvider::execute(
         &mut adapter,
@@ -107,7 +107,7 @@ where
         process_completed: &mut completed,
         callback_site: None,
         original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
     };
     // No instruction executes in this initialized VM control.
     let registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
@@ -340,7 +340,7 @@ fn a_parked_observation_finds_a_committed_group_exit_and_publishes_it() {
         process_completed: &mut completed,
         callback_site: None,
         original_syscall: None,
-        signal_guard: SignalGuard::Ordinary,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
     };
     assert_eq!(
         LinuxEmuSignalControl::take_signal_for_observation(&mut adapter),

@@ -190,7 +190,9 @@ fn terminal_read_injection_keeps_nonreturning_cancellation_and_typed_failures() 
             crate::bootstrap::TOOL_STACK_TOP,
             Arc::new(AtomicBool::new(false)),
         );
-        guest.notifying_dequeue = case == "dequeue";
+        guest
+            .notifying_dequeue
+            .store(case == "dequeue", std::sync::atomic::Ordering::Release);
         let mut continued = false;
         let outcome = futures::executor::block_on(drive_handler(
             async {
