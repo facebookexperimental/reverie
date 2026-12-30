@@ -109,7 +109,7 @@ pub(crate) type SignalHandler =
 
 /// Pauses one performance counter through the raw gate. The descriptor is
 /// the runtime's own; the request acts on that event alone.
-#[cfg(feature = "coordinator-rpc")]
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 pub(crate) fn pause_counter(fd: libc::c_int) -> i64 {
     // SAFETY: fixed number and request, numeric operands only.
     unsafe {
