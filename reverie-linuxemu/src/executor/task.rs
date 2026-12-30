@@ -656,7 +656,7 @@ impl ElfExecutor {
             .address_space
             .as_ref()
             .and_then(GuestMemory::allocation_cursors)
-            .map_or(self.state.mm.program_break, |cursors| cursors.program_break);
+            .map_or(self.state.mm.heap_base, |values| values.program_break);
         (self.state.mm.heap_base, program_break)
     }
 
@@ -2917,9 +2917,8 @@ impl ElfExecutor {
             .expect("execing KVM task is absent from its lifecycle table");
         self.task_generation = identity.generation;
         self.process_generation = identity.process_generation;
-        if let Some(memory) = &self.address_space {
-            memory.set_allocation_cursors(AllocationCursors::from_elf(&self.state));
-        }
+        // The loader wrote the new image's cursors to the memory, which
+        // owns them, so there's no second copy to refresh here.
         let published = files.update_from_elf(&self.state);
         #[cfg(test)]
         EXEC_WINDOW_TEST_HOOK.with(|hook| {

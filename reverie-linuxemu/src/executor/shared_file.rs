@@ -142,7 +142,7 @@ pub(super) fn mmap_with_shared_files(
     if noreplace && let Some(errno) = super::noreplace_error(memory, state, args, address, end) {
         return Ok(negative_errno(errno));
     }
-    if address < BOOT_RESERVED_END || end > state.mm.mmap_limit {
+    if address < BOOT_RESERVED_END || end > cursors(memory).mmap_limit {
         return Ok(negative_errno(libc::ENOMEM));
     }
     // An unknown mapping type is refused only after placement, as in do_mmap;
@@ -171,7 +171,7 @@ pub(super) fn mmap_with_shared_files(
         // This branch cannot zero an outgoing file view. Keep the existing
         // private/anonymous personality, including its flag and errno rules.
         let result = mmap(memory, state, args);
-        memory.set_allocation_cursors(AllocationCursors::from_elf(state));
+
         drop(allocation);
         return Ok(result);
     }
@@ -201,7 +201,7 @@ pub(super) fn mmap_with_shared_files(
         | libc::MAP_EXECUTABLE
         | libc::MAP_NORESERVE) as u64;
     let writable = prot & libc::PROT_WRITE as u64 != 0;
-    let mut cursors = AllocationCursors::from_elf(state);
+    let mut cursors = cursors(memory);
     if !fixed {
         cursors.mmap_next = cursors.mmap_next.max(end);
     }
@@ -396,7 +396,9 @@ pub(super) fn mmap_with_shared_files(
     }
     // Either publication recorded the new mapping's provenance with it
     // (a shared view's file offset by `publish_shared_file_range`).
-    state.mm.mmap_next = cursors.mmap_next;
+    // Both publications installed these cursors under the transaction, and
+    // the transaction is released by now, so writing them again here could
+    // undo another thread's break or move mmap_next backwards.
     Ok(memory.physical_to_user(address).unwrap_or(address) as i64)
 }
 
@@ -404,7 +406,7 @@ pub(super) fn mmap_with_shared_files(
 /// reaches the explicit unsupported remap boundary. No read or copy occurs.
 pub(super) fn remap_requires_shared_capability(
     memory: &GuestMemory,
-    state: &LoadedStaticElf,
+    _state: &LoadedStaticElf,
     args: &[u64; 6],
     contains: fn(&GuestMemory, u64, usize) -> bool,
 ) -> bool {
@@ -444,7 +446,7 @@ pub(super) fn remap_requires_shared_capability(
         };
         let end = start + new_length;
         if start < BOOT_RESERVED_END
-            || end > state.mm.mmap_limit
+            || end > cursors(memory).mmap_limit
             || (start < source + old_length && source < end)
         {
             return false;
@@ -476,9 +478,11 @@ mod tests {
     }
 
     fn setup() -> (GuestMemory, LoadedStaticElf) {
-        let mut state = native_loaded_state(std::path::Path::new("/"));
-        state.mm.mmap_limit = BOOT_RESERVED_END + 8 * PAGE_SIZE;
-        let memory = GuestMemory::new(0, state.mm.mmap_limit as usize).unwrap();
+        let state = native_loaded_state(std::path::Path::new("/"));
+        let memory = GuestMemory::new(0, (BOOT_RESERVED_END + 8 * PAGE_SIZE) as usize).unwrap();
+        edit_cursors(&memory, |values| {
+            values.mmap_limit = BOOT_RESERVED_END + 8 * PAGE_SIZE
+        });
         (memory, state)
     }
 
@@ -618,7 +622,7 @@ mod tests {
             assert_eq!(native, libc::MAP_FAILED);
             assert_eq!(native_errno, Some(libc::EPERM));
             state.files.insert(3, file);
-            let address = state.mm.mmap_base;
+            let address = cursors(&memory).mmap_base;
             memory.write(address, &[0xa5; 16]).unwrap();
             let before = memory.allocation_cursors();
             assert_eq!(
@@ -668,7 +672,7 @@ mod tests {
         let (mut memory, mut state) = setup();
         state.files.insert(3, backing(c"reverie-kvm-proc"));
         state.files.insert(4, backing(c"shared-map-ordinary"));
-        let address = state.mm.mmap_base;
+        let address = cursors(&memory).mmap_base;
         memory.write(address, &[0x5a; 32]).unwrap();
         let base = [
             address,
@@ -956,9 +960,9 @@ mod tests {
                 state
                     .files
                     .insert(3, unsafe { std::fs::File::from_raw_fd(fd) });
-                let address = state.mm.mmap_base;
+                let address = cursors(&memory).mmap_base;
                 memory.write(address, &[0x5a; 32]).unwrap();
-                let before = state.mm.mmap_next;
+                let before = cursors(&memory).mmap_next;
                 let args = [0, length, libc::PROT_READ as u64, flags as u64, 3, 0];
                 let result = call(&mut memory, &mut state, args, false);
                 let native = native_mmap_result(path, open_flags, length, flags);
@@ -966,7 +970,7 @@ mod tests {
                 if native < 0 {
                     assert_eq!(result.unwrap(), native, "{label}");
                     assert_eq!(bytes(&memory, address, 32), [0x5a; 32], "{label}");
-                    assert_eq!(state.mm.mmap_next, before, "{label}");
+                    assert_eq!(cursors(&memory).mmap_next, before, "{label}");
                 } else if flags & libc::MAP_TYPE == libc::MAP_PRIVATE {
                     let mapped = result.unwrap();
                     assert!(mapped > 0, "{label}: {mapped}");
@@ -989,7 +993,7 @@ mod tests {
             state
                 .files
                 .insert(3, std::fs::File::open("/dev/urandom").unwrap());
-            let address = state.mm.mmap_base;
+            let address = cursors(&memory).mmap_base;
             memory.write(address, &[0x5a; 32]).unwrap();
             let args = [
                 address,

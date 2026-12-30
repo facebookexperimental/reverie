@@ -1308,15 +1308,15 @@ fn the_guard_spread_runs_for_every_syscall_whose_dispatch_edits_the_layout() {
 
     // Each names where it may split.
     let directory = Directory::new();
-    let (executor, _) = loaded(&directory);
+    let (_executor, memory) = loaded(&directory);
     for number in LAYOUT_SYSCALLS {
         assert!(mutates_layout(number as u64));
         assert!(
-            layout_edit_boundaries(number as u64, &[0; 6], &executor.state).is_some(),
+            layout_edit_boundaries(number as u64, &[0; 6], &memory).is_some(),
             "{number}"
         );
     }
-    assert!(layout_edit_boundaries(libc::SYS_read as u64, &[0; 6], &executor.state).is_none());
+    assert!(layout_edit_boundaries(libc::SYS_read as u64, &[0; 6], &memory).is_none());
 
     // The spread's one caller is dispatch, which runs it once the call is
     // known to edit the layout and before every path that does: the last

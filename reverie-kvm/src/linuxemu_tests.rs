@@ -708,7 +708,8 @@ mod procfs_extension_tests {
         // Sized to the layout limit, as the in-crate original was, so
         // the mmap leg reaches the file check instead of failing
         // allocation against a truncated address space.
-        let memory = GuestMemory::new(0, executor.state.mm.mmap_limit as usize).unwrap();
+        let memory =
+            GuestMemory::new(0, (crate::bootstrap::BOOT_RESERVED_END + 2 * 4096) as usize).unwrap();
         memory.map_user_permissions(0, 0x4000, true, true).unwrap();
         memory.enable_user_access();
         let fd = open_path(

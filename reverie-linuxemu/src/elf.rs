@@ -1206,11 +1206,7 @@ pub struct MemoryManager {
     /// The lowest break brk accepts: Linux's `mm->end_data`, its minimum
     /// under CONFIG_COMPAT_BRK without brk randomization.
     pub min_break: u64,
-    pub program_break: u64,
     pub brk_limit: u64,
-    pub mmap_base: u64,
-    pub mmap_next: u64,
-    pub mmap_limit: u64,
 }
 
 /// A task's filesystem context (gVisor: kernel/fs_context.go).
@@ -2874,11 +2870,7 @@ fn load_executable(
         mm: MemoryManager {
             heap_base: program_break,
             min_break,
-            program_break,
             brk_limit,
-            mmap_base: mmap_next,
-            mmap_next,
-            mmap_limit,
         },
         executable_path,
         executable_file,
@@ -3805,7 +3797,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.entry_point, TEST_LOAD_ADDRESS);
-        assert_eq!(loaded.mm.program_break, TEST_LOAD_ADDRESS + 0x2000);
+        assert_eq!(
+            memory.allocation_cursors().unwrap().program_break,
+            TEST_LOAD_ADDRESS + 0x2000
+        );
         assert_eq!(loaded.stack_pointer & 15, 0);
         assert_eq!(
             memory.reservation_kind(TEST_LOAD_ADDRESS),
@@ -3829,7 +3824,8 @@ mod tests {
         );
         assert_eq!(
             memory.allocation_cursors().unwrap().mmap_next,
-            loaded.mm.mmap_next
+            memory.allocation_cursors().unwrap().mmap_base,
+            "a fresh image's next mapping is its first"
         );
         let mut code = [0; 2];
         memory.read_raw(TEST_LOAD_ADDRESS, &mut code).unwrap();
@@ -4500,9 +4496,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.mm.brk_limit, TEST_LOAD_ADDRESS + 0x2000 + MIB);
-        assert_eq!(loaded.mm.mmap_limit, 4 * MIB - PAGE_SIZE);
         assert_eq!(
-            memory.physical_to_user(loaded.mm.mmap_limit - PAGE_SIZE),
+            memory.allocation_cursors().unwrap().mmap_limit,
+            4 * MIB - PAGE_SIZE
+        );
+        assert_eq!(
+            memory.physical_to_user(memory.allocation_cursors().unwrap().mmap_limit - PAGE_SIZE),
             Some(MMAP_BASE - PAGE_SIZE)
         );
     }
@@ -4705,8 +4704,9 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{name} in {memory_size:#x}: {error}"));
                 let aux = |key: u64| loaded.auxv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
                 assert!(aux(libc::AT_ENTRY).is_some(), "{name}");
-                assert!(loaded.mm.brk_limit > loaded.mm.program_break, "{name}");
-                assert!(loaded.mm.mmap_limit > loaded.mm.mmap_base, "{name}");
+                let cursors = memory.allocation_cursors().unwrap();
+                assert!(loaded.mm.brk_limit > cursors.program_break, "{name}");
+                assert!(cursors.mmap_limit > cursors.mmap_base, "{name}");
                 if name.contains("interpreted") {
                     assert_ne!(loaded.entry_point, aux(libc::AT_ENTRY).unwrap(), "{name}");
                     assert_ne!(aux(libc::AT_BASE), Some(0), "{name}");
@@ -5033,8 +5033,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.mm.brk_limit, 0x30_2000);
-        assert_eq!(loaded.mm.mmap_base, 0x30_2000);
-        assert_eq!(loaded.mm.mmap_limit, 0x30_3000);
+        assert_eq!(memory.allocation_cursors().unwrap().mmap_base, 0x30_2000);
+        assert_eq!(memory.allocation_cursors().unwrap().mmap_limit, 0x30_3000);
         assert!(!memory.has_mmap_window());
         assert_eq!(memory.user_layout().0.len(), 1, "the stack window only");
     }
@@ -5048,7 +5048,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         let mut memory = GuestMemory::new(0, (11 * MIB + 0x10000) as usize).unwrap();
         let image = test_static_elf(&[0x0f, 0x0b]);
-        let loaded = load_static_elf(
+        let _loaded = load_static_elf(
             &mut memory,
             &image,
             &["initial"],
@@ -5056,18 +5056,18 @@ mod tests {
             &std::env::current_dir().unwrap(),
         )
         .unwrap();
-        assert_eq!(loaded.mm.mmap_limit, 0x31_0000);
+        assert_eq!(memory.allocation_cursors().unwrap().mmap_limit, 0x31_0000);
         let user_end = memory
-            .physical_to_user(loaded.mm.mmap_limit - PAGE_SIZE)
+            .physical_to_user(memory.allocation_cursors().unwrap().mmap_limit - PAGE_SIZE)
             .unwrap()
             + PAGE_SIZE;
         assert_eq!(user_end, MMAP_BASE - 0xef000);
         assert_eq!(
             user_end % LARGE_PAGE_SIZE,
-            loaded.mm.mmap_limit % LARGE_PAGE_SIZE
+            memory.allocation_cursors().unwrap().mmap_limit % LARGE_PAGE_SIZE
         );
         assert_eq!(
-            memory.reservation_kind(loaded.mm.mmap_limit - VDSO_GAP),
+            memory.reservation_kind(memory.allocation_cursors().unwrap().mmap_limit - VDSO_GAP),
             Some(RegionKind::Mmap)
         );
         // An interpreter that needs the whole stretch up to the stack fits too.
@@ -5132,18 +5132,23 @@ mod tests {
         let auxv = &loaded.auxv;
         let aux = |key: u64| auxv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         assert_eq!(aux(libc::AT_ENTRY), Some(PIE_BASE));
-        assert_eq!(loaded.mm.program_break, PIE_BASE + 0x3000);
+        assert_eq!(
+            memory.allocation_cursors().unwrap().program_break,
+            PIE_BASE + 0x3000
+        );
         assert_eq!(loaded.mm.heap_base, PIE_BASE + 0x3000);
         let physical = memory.user_range_to_guest(PIE_BASE, 0x3000).unwrap();
         let (windows, identity_end) = memory.user_layout();
         assert_eq!(windows.len(), 3, "PIE, mmap and stack windows");
-        assert!(physical >= identity_end && physical < loaded.mm.mmap_base);
+        assert!(
+            physical >= identity_end && physical < memory.allocation_cursors().unwrap().mmap_base
+        );
         assert_eq!(physical % LARGE_PAGE_SIZE, PIE_BASE % LARGE_PAGE_SIZE);
         assert_eq!(memory.user_range_to_guest(physical, 1), None);
-        assert!(loaded.mm.brk_limit > loaded.mm.program_break);
+        assert!(loaded.mm.brk_limit > memory.allocation_cursors().unwrap().program_break);
         assert_eq!(
             memory.user_range_to_guest(loaded.mm.brk_limit - PAGE_SIZE, PAGE_SIZE),
-            Some(loaded.mm.mmap_base - PAGE_SIZE)
+            Some(memory.allocation_cursors().unwrap().mmap_base - PAGE_SIZE)
         );
         memory.enable_user_access();
         let low = crate::executor::place_mapping(
@@ -5322,7 +5327,11 @@ mod tests {
                 .find(|(key, _)| *key == libc::AT_ENTRY)
                 .map(|(_, value)| *value);
             assert_eq!(entry, Some(start), "{name}");
-            assert_eq!(loaded.mm.program_break, start + 0x3000, "{name}");
+            assert_eq!(
+                memory.allocation_cursors().unwrap().program_break,
+                start + 0x3000,
+                "{name}"
+            );
             assert!(
                 memory.user_range_to_guest(start, 0x3000).is_some(),
                 "{name}"
@@ -5388,7 +5397,10 @@ mod tests {
             .unwrap();
             memory.enable_user_access();
             assert_eq!(loaded.mm.min_break, min_break);
-            assert_eq!(loaded.mm.program_break, 0x20_2000);
+            assert_eq!(
+                memory.allocation_cursors().unwrap().program_break,
+                0x20_2000
+            );
             let below = min_break - 1;
             assert_eq!(
                 crate::executor::test_brk(&mut memory, &mut loaded, below),
@@ -5424,7 +5436,7 @@ mod tests {
             &std::env::current_dir().unwrap(),
         )
         .unwrap();
-        assert_eq!(loaded.mm.program_break, 48 * MIB);
+        assert_eq!(memory.allocation_cursors().unwrap().program_break, 48 * MIB);
         assert_eq!(loaded.mm.brk_limit, 49 * MIB);
         assert_eq!(
             memory.user_range_to_guest(49 * MIB - 1, 1),
@@ -5467,7 +5479,7 @@ mod tests {
             (
                 memory.user_layout(),
                 loaded.mm.brk_limit,
-                loaded.mm.mmap_limit,
+                memory.allocation_cursors().unwrap().mmap_limit,
             )
         };
         let small_layout = fresh(&small);
@@ -5485,7 +5497,7 @@ mod tests {
                 (
                     memory.user_layout(),
                     loaded.mm.brk_limit,
-                    loaded.mm.mmap_limit
+                    memory.allocation_cursors().unwrap().mmap_limit
                 ),
                 *expected
             );
@@ -5511,14 +5523,24 @@ mod tests {
         let gap = memory
             .user_range_to_guest(MMAP_BASE - VDSO_GAP, VDSO_GAP)
             .unwrap();
-        assert_eq!(gap + VDSO_GAP, loaded.mm.mmap_limit);
+        assert_eq!(
+            gap + VDSO_GAP,
+            memory.allocation_cursors().unwrap().mmap_limit
+        );
         assert_eq!(memory.reservation_kind(gap), Some(RegionKind::Mmap));
         memory.enable_user_access();
         assert!(memory.user().read(MMAP_BASE - VDSO_GAP, &mut [0]).is_err());
-        assert_eq!(loaded.mm.brk_limit, loaded.mm.mmap_base);
         assert_eq!(
-            memory.physical_to_user(loaded.mm.mmap_base),
-            Some(MMAP_BASE - (loaded.mm.mmap_limit - loaded.mm.mmap_base))
+            loaded.mm.brk_limit,
+            memory.allocation_cursors().unwrap().mmap_base
+        );
+        assert_eq!(
+            memory.physical_to_user(memory.allocation_cursors().unwrap().mmap_base),
+            Some(
+                MMAP_BASE
+                    - (memory.allocation_cursors().unwrap().mmap_limit
+                        - memory.allocation_cursors().unwrap().mmap_base)
+            )
         );
     }
 

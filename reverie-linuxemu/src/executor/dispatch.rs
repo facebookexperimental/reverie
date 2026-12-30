@@ -54,7 +54,7 @@ pub(super) fn vfork_child_moves_break(
     owner.shares_parent_address_space()
         && number == libc::SYS_brk as u64
         && args[0] >= state.mm.min_break
-        && args[0] != state.mm.program_break
+        && args[0] != cursors(owner).program_break
 }
 
 /// Why a vfork child may not create a thread before it execs
@@ -218,11 +218,11 @@ pub(super) fn mutates_layout(number: u64) -> bool {
 /// a line (a mapping as Linux lists it): the ends of each range it may
 /// change, maps over, unmaps or moves, rounded to pages; `None` for a
 /// syscall not in [`LAYOUT_SYSCALLS`]. Generous: an address that splits
-/// nothing costs a lookup. `state` gives the program break.
+/// nothing costs a lookup. `memory` gives the program break.
 pub(super) fn layout_edit_boundaries(
     number: u64,
     args: &[u64; 6],
-    state: &LoadedStaticElf,
+    memory: &GuestMemory,
 ) -> Option<Vec<u64>> {
     let page_down = |address: u64| address & !(PAGE_SIZE - 1);
     let page_up = |address: u64| address.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -258,7 +258,7 @@ pub(super) fn layout_edit_boundaries(
         }
         // A break that shrinks unmaps from the new break's page up to the
         // old break's page end.
-        libc::SYS_brk => vec![page_up(args[0]), page_up(state.mm.program_break)],
+        libc::SYS_brk => vec![page_up(args[0]), page_up(cursors(memory).program_break)],
         _ => return None,
     })
 }
@@ -290,13 +290,8 @@ fn execute_basic_syscall_dispatch(
     // here would recursively lock it. General I/O and futex waits do not hold
     // it; mmap file population retains the existing serialized allocation scope.
     let transaction = owner.allocation_guard();
-    let cursors = owner
-        .allocation_cursors()
-        .unwrap_or_else(|| AllocationCursors::from_elf(state));
-    state.mm.program_break = cursors.program_break;
-    state.mm.mmap_base = cursors.mmap_base;
-    state.mm.mmap_next = cursors.mmap_next;
-    state.mm.mmap_limit = cursors.mmap_limit;
+    // The memory owns the cursors, so handlers read and write them there
+    // under this transaction rather than through a copy in the task.
     let number = request.number();
     let args = request.args();
     // Before any path below can split a line, under the allocation
@@ -304,7 +299,7 @@ fn execute_basic_syscall_dispatch(
     super::mapping_list::spread_guard_marks(
         &owner,
         &super::mapping_list::ImageMapFacts::of(state),
-        &layout_edit_boundaries(number, args, state).unwrap_or_default(),
+        &layout_edit_boundaries(number, args, &owner).unwrap_or_default(),
     );
     if vfork_child_moves_break(&owner, state, number, args) {
         drop(transaction);
@@ -344,14 +339,14 @@ fn execute_basic_syscall_dispatch(
     let touches_brk = |contains: fn(&GuestMemory, u64, usize) -> bool| {
         number == libc::SYS_brk as u64
             && args[0] >= BOOT_RESERVED_END.max(state.mm.min_break)
-            && args[0] < state.mm.program_break
+            && args[0] < cursors(&owner).program_break
             && {
                 // Shrinking retires mappings. Check the exact page-rounded
                 // interval used by brk, before its legacy errno adapter could
                 // hide a shared-file capability refusal as the old break value.
                 match (
                     align_up(args[0], PAGE_SIZE),
-                    align_up(state.mm.program_break, PAGE_SIZE),
+                    align_up(cursors(&owner).program_break, PAGE_SIZE),
                 ) {
                     (Some(start), Some(end)) if end > start => owner
                         .user_range_to_guest(start, end - start)
@@ -389,7 +384,6 @@ fn execute_basic_syscall_dispatch(
         output,
         terminal_read,
     );
-    owner.set_allocation_cursors(AllocationCursors::from_elf(state));
     drop(transaction);
     action
 }

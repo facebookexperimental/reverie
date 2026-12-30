@@ -23,11 +23,14 @@ mod shared_file_dispatch_tests {
             let root = TestDir::new();
             let mut state = test_state(&root.0);
             state.mm.brk_limit = BOOT_RESERVED_END + 4 * PAGE_SIZE;
-            state.mm.mmap_base = state.mm.brk_limit;
-            state.mm.mmap_next = state.mm.mmap_base;
-            state.mm.mmap_limit = state.mm.mmap_base + 16 * PAGE_SIZE;
-            let size = state.mm.mmap_limit + stack_pages * PAGE_SIZE;
+            let mmap_limit = state.mm.brk_limit + 16 * PAGE_SIZE;
+            let size = mmap_limit + stack_pages * PAGE_SIZE;
             let memory = GuestMemory::new(0, size as usize).unwrap();
+            edit_cursors(&memory, |values| {
+                values.mmap_base = state.mm.brk_limit;
+                values.mmap_next = values.mmap_base;
+                values.mmap_limit = mmap_limit;
+            });
             memory.write_raw(0, &vec![0xa5; size as usize]).unwrap();
             memory
                 .map_user_permissions(0, BOOT_RESERVED_END, true, true)
@@ -37,11 +40,15 @@ mod shared_file_dispatch_tests {
                     .establish_user_stack_window(stack_pages * PAGE_SIZE)
                     .unwrap();
                 memory
-                    .map_user_permissions(state.mm.mmap_limit, stack_pages * PAGE_SIZE, true, true)
+                    .map_user_permissions(
+                        cursors(&memory).mmap_limit,
+                        stack_pages * PAGE_SIZE,
+                        true,
+                        true,
+                    )
                     .unwrap();
             }
             memory.enable_user_access();
-            memory.set_allocation_cursors(AllocationCursors::from_elf(&state));
             let path = root.0.join("ordinary-file");
             let expected: Vec<u8> = (0..3 * PAGE_SIZE as usize)
                 .map(|i| (i.wrapping_mul(17).wrapping_add(29)) as u8)
@@ -72,15 +79,14 @@ mod shared_file_dispatch_tests {
             .unwrap()
             .unwrap();
             state.mm.brk_limit = layout.identity_end;
-            state.mm.mmap_base = layout.identity_end;
-            state.mm.mmap_next = layout.identity_end;
-            state.mm.mmap_limit = layout.mmap_end;
+            edit_cursors(&memory, |values| values.mmap_base = layout.identity_end);
+            edit_cursors(&memory, |values| values.mmap_next = layout.identity_end);
+            edit_cursors(&memory, |values| values.mmap_limit = layout.mmap_end);
             memory.write_raw(0, &vec![0xa5; SIZE as usize]).unwrap();
             memory
                 .map_user_permissions(0, BOOT_RESERVED_END, true, true)
                 .unwrap();
             memory.enable_user_access();
-            memory.set_allocation_cursors(AllocationCursors::from_elf(&state));
             let path = root.0.join("ordinary-file");
             let expected: Vec<u8> = (0..3 * PAGE_SIZE as usize)
                 .map(|i| (i.wrapping_mul(17).wrapping_add(29)) as u8)
@@ -108,7 +114,7 @@ mod shared_file_dispatch_tests {
 
         fn shared(&mut self, fd: i64, address: u64, offset: u64, writable: bool) -> u64 {
             let expected = if address == 0 {
-                self.state.mm.mmap_next
+                cursors(&self.memory).mmap_next
             } else {
                 address
             };
@@ -136,7 +142,7 @@ mod shared_file_dispatch_tests {
         }
 
         fn private(&mut self) -> u64 {
-            let address = self.state.mm.mmap_next;
+            let address = cursors(&self.memory).mmap_next;
             assert_eq!(
                 syscall_result(
                     &mut self.memory,
@@ -195,17 +201,15 @@ mod shared_file_dispatch_tests {
         hva: u64,
         bytes: Vec<u8>,
         cursors: Option<AllocationCursors>,
-        elf_cursors: AllocationCursors,
         pages: Vec<(Option<RegionKind>, bool)>,
         backed: usize,
     }
 
-    fn layout(memory: &GuestMemory, state: &LoadedStaticElf) -> Layout {
+    fn layout(memory: &GuestMemory, _state: &LoadedStaticElf) -> Layout {
         Layout {
             hva: memory.host_address(),
             bytes: hva_bytes(memory),
             cursors: memory.allocation_cursors(),
-            elf_cursors: AllocationCursors::from_elf(state),
             pages: (memory.guest_base()..memory.guest_end())
                 .step_by(PAGE_SIZE as usize)
                 .map(|address| {
@@ -279,7 +283,7 @@ mod shared_file_dispatch_tests {
 
         let mut f = Fixture::new();
         let fd = f.open(true);
-        let address = f.state.mm.mmap_next;
+        let address = cursors(&f.memory).mmap_next;
         assert_eq!(
             syscall_result(
                 &mut f.memory,
@@ -313,7 +317,6 @@ mod shared_file_dispatch_tests {
         let original_identities = executor.state.fd_object_inodes.clone();
         let original_cloexec = executor.state.cloexec_fds.clone();
         let cursors = f.memory.allocation_cursors();
-        let elf_cursors = AllocationCursors::from_elf(&executor.state);
         let hva = f.memory.host_address();
         let backed = f.memory.separately_backed_pages();
         let gate = f.memory.entry_gate();
@@ -387,7 +390,6 @@ mod shared_file_dispatch_tests {
         }
         assert_eq!(f.memory.host_address(), hva);
         assert_eq!(f.memory.allocation_cursors(), cursors);
-        assert_eq!(AllocationCursors::from_elf(&executor.state), elf_cursors);
         assert_eq!(f.memory.separately_backed_pages(), backed);
         assert!(f.memory.user_range_is_mapped(address, 2 * PAGE_SIZE));
         assert!(executor.take_process_action().is_none());
@@ -480,7 +482,7 @@ mod shared_file_dispatch_tests {
                 ],
             )
         };
-        let vacant = f.state.mm.mmap_base + 8 * PAGE_SIZE;
+        let vacant = cursors(&f.memory).mmap_base + 8 * PAGE_SIZE;
         assert_eq!(noreplace(&mut f, vacant), vacant as i64);
         assert!(
             f.memory
@@ -563,6 +565,29 @@ mod shared_file_dispatch_tests {
         assert_eq!(bytes, f.expected[2 * PAGE_SIZE as usize..]);
     }
 
+    /// A cursor another thread moves once the publication releases the
+    /// allocation transaction stays moved, since the publication installed
+    /// its own cursors under that transaction and nothing writes them again.
+    #[test]
+    fn a_shared_publication_keeps_a_cursor_moved_after_its_release() {
+        let mut f = Fixture::new();
+        let fd = f.open(true);
+        let moved = cursors(&f.memory).mmap_limit - PAGE_SIZE;
+        let memory = f.memory.clone();
+        let mut released = false;
+        let hook = crate::memory::after_allocation_release_for_test(move || {
+            // Once only: a later release would hide a write that undid it.
+            if !released {
+                released = true;
+                edit_cursors(&memory, |values| values.mmap_next = moved);
+            }
+        });
+        let view = f.shared(fd, 0, 0, true);
+        drop(hook);
+        assert!(view != 0);
+        assert_eq!(cursors(&f.memory).mmap_next, moved);
+    }
+
     /// MAP_FIXED_NOREPLACE's refusals in Linux's order: an unaligned offset
     /// first (EINVAL), then a bad or O_PATH descriptor (EBADF), an overlap,
     /// a stack page above the mapping range included (EEXIST), and only
@@ -604,7 +629,10 @@ mod shared_file_dispatch_tests {
         );
         // A page of the stack window, above the mapping range (at the top of
         // the user address space).
-        let stack_page = f.memory.physical_to_user(f.state.mm.mmap_limit).unwrap();
+        let stack_page = f
+            .memory
+            .physical_to_user(cursors(&f.memory).mmap_limit)
+            .unwrap();
         assert_eq!(
             call(
                 &mut f,
@@ -620,7 +648,7 @@ mod shared_file_dispatch_tests {
             call(&mut f, private, validate, fd, 0),
             negative_errno(libc::EEXIST)
         );
-        let vacant = f.state.mm.mmap_base + 10 * PAGE_SIZE;
+        let vacant = cursors(&f.memory).mmap_base + 10 * PAGE_SIZE;
         assert_eq!(
             call(&mut f, vacant, validate, fd, 0),
             negative_errno(libc::EOPNOTSUPP)
@@ -929,7 +957,7 @@ mod shared_file_dispatch_tests {
         let address = f.state.mm.heap_base + PAGE_SIZE;
         f.shared(fd, address, PAGE_SIZE, true);
         let before = layout(&f.memory, &f.state);
-        let old_break = f.state.mm.program_break;
+        let old_break = cursors(&f.memory).program_break;
         for requested in [address + PAGE_SIZE, address + 17] {
             assert_eq!(
                 syscall_result(
@@ -975,7 +1003,7 @@ mod shared_file_dispatch_tests {
             "this layout operation intersects an ordinary shared-file view",
         );
         assert_eq!(layout(&f.memory, &f.state), before);
-        assert_eq!(f.state.mm.program_break, original_break);
+        assert_eq!(cursors(&f.memory).program_break, original_break);
         assert!(
             f.memory
                 .range_contains_shared_file(address, PAGE_SIZE as usize)
@@ -1474,15 +1502,10 @@ mod shared_file_dispatch_tests {
         let parent_before = layout(&f.memory, &f.state);
         let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
         let anonymous = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
-        // The child's own executor state, with the copy's allocation cursors
-        // (which dispatch loads into it) and a descriptor for the file.
+        // The child's own executor state and a descriptor for the file.
         let child_state = |f: &Fixture, child: &GuestMemory| {
             let mut state = test_state(&f.root.0);
-            let cursors = child.allocation_cursors().unwrap();
-            state.mm.program_break = cursors.program_break;
-            state.mm.mmap_base = cursors.mmap_base;
-            state.mm.mmap_next = cursors.mmap_next;
-            state.mm.mmap_limit = cursors.mmap_limit;
+            let _ = child;
             let file = std::fs::File::open(&f.path).unwrap();
             let fd = insert_file_with_flags(&mut state, file, false, None);
             (state, fd as u64)
@@ -1540,7 +1563,7 @@ mod shared_file_dispatch_tests {
                 args[4] = fd;
             }
             if label == "brk" {
-                args[0] = state.mm.program_break + PAGE_SIZE;
+                args[0] = cursors(&f.memory).program_break + PAGE_SIZE;
             }
             let before = layout(&child, &state);
             let error = failure(execute_basic_syscall(
@@ -1651,12 +1674,12 @@ mod shared_file_dispatch_tests {
                 0
             );
         }
-        let program_break = state.mm.program_break;
+        let program_break = cursors(&f.memory).program_break;
         assert_eq!(
             syscall_result(&mut child, &mut state, libc::SYS_brk, [0, 0, 0, 0, 0, 0]),
             program_break as i64
         );
-        let hole = state.mm.mmap_next;
+        let hole = cursors(&child).mmap_next;
         assert_eq!(
             syscall_result(
                 &mut child,
@@ -1947,7 +1970,7 @@ mod shared_file_dispatch_tests {
                 // Register a real logical child before creating the file view.
                 // No child host thread, exit status or completion is fabricated.
                 let _child = live_child.then(|| executor.fork_child(7, false, false).unwrap());
-                let address = executor.state.mm.mmap_next;
+                let address = cursors(&f.memory).mmap_next;
                 assert_eq!(
                     syscall_result(
                         &mut f.memory,
@@ -2617,7 +2640,7 @@ mod shared_file_dispatch_tests {
     fn uname_truncated_shared_copy_leaves_the_configured_prefix() {
         let mut f = Fixture::new();
         let fd = f.open(true);
-        let address = f.state.mm.mmap_next;
+        let address = cursors(&f.memory).mmap_next;
         assert_eq!(
             syscall_result(
                 &mut f.memory,
