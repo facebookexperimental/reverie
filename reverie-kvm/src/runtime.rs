@@ -2310,6 +2310,18 @@ fn taken_call_refusal(executor: &ElfExecutor, has_action: bool) -> Option<Error>
     })
 }
 
+/// Why a signal hook's ending can't resume the guest. The taken call is
+/// asked about first, because draining closes its record and destroys
+/// the evidence; an action the hook left staged is unsupported here.
+fn signal_hook_ending(executor: &mut ElfExecutor) -> Option<Error> {
+    if let Some(error) = taken_call_refusal(executor, executor.has_process_action()) {
+        return Some(error);
+    }
+    executor.drain_process_action().map(|_| {
+        Error::UnexpectedVcpuExit("process action from a KVM signal hook is unsupported".to_owned())
+    })
+}
+
 impl<'a, T: Tool> KvmGuest<'a, T> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -7706,10 +7718,10 @@ impl KvmBackend {
         };
         self.start_pending_tool_children(executor, &pending_child_starts)
             .await?;
-        if executor.drain_process_action().is_some() {
-            return Err(Error::UnexpectedVcpuExit(
-                "process action from a KVM signal hook is unsupported".to_owned(),
-            ));
+        if let Some(error) = signal_hook_ending(executor) {
+            return Err(self
+                .cleanup_unstarted_tool_children_after_error(executor, &pending_child_starts, error)
+                .await);
         }
         match replacement {
             Some(event) => {
@@ -9062,6 +9074,7 @@ impl KvmBackend {
                         .await?
                     };
                     let Some(continuation) = continuation else {
+                        executor.record_staged_cancelled();
                         return Ok(self.cancelled_tool_thread_status(executor));
                     };
                     let pending_child_starts =

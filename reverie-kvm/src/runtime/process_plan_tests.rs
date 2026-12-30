@@ -512,3 +512,21 @@ fn a_taken_call_ends_a_returning_callback_too() {
         "{error}"
     );
 }
+
+/// A signal hook that dropped a taken fork ends the run by name too,
+/// rather than draining the record and carrying on without the fork.
+#[test]
+fn a_taken_call_ends_a_signal_hook_too() {
+    let mut executor = native_executor();
+    let memory = GuestMemory::new(0, 4096).unwrap();
+    assert!(executor.execute_checked(&fork(), &memory).unwrap() > 0);
+    let error = signal_hook_ending(&mut executor).expect("a staged action is unsupported");
+    assert!(error.to_string().contains("signal hook"), "{error}");
+    assert!(executor.execute_checked(&fork(), &memory).unwrap() > 0);
+    assert!(executor.take_process_action().is_some());
+    let error = signal_hook_ending(&mut executor).expect("a taken call must refuse");
+    assert!(
+        error.to_string().contains("taken and never finished"),
+        "{error}"
+    );
+}
