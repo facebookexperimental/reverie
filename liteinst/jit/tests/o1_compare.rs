@@ -597,7 +597,7 @@ fn jit_matches_o1_oracle_on_corpus_v1() {
         let region = guest.region(&fixture.bytes, Generation(1));
         assert!(matches!(
             Executable::prepare(&region, guest.base, CountProfile::Branches),
-            Err(Refuse::Unrelocatable { .. })
+            Err(Refuse::MnemonicNotAllowed { ref mnemonic, .. }) if mnemonic == "Int3"
         ));
     }
     // Reference handler serves CPUID only, by identity (F6).

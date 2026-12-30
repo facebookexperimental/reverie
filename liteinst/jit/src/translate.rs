@@ -1327,7 +1327,10 @@ mod tests {
             let r = region(bytes.to_vec());
             let out = discover(&r, 0x10_0000);
             assert!(
-                matches!(out, Err(Refuse::Unrelocatable { .. })),
+                matches!(
+                    out,
+                    Err(Refuse::Unrelocatable { .. } | Refuse::MnemonicNotAllowed { .. })
+                ),
                 "{name}: got {out:?}"
             );
         }

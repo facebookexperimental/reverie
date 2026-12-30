@@ -53,6 +53,14 @@ pub enum Refuse {
     SyscallArgumentNotAllowed { src_pc: u64, nr: u32, argument: u64 },
     /// The instruction cannot be copied with proven equivalence.
     Unrelocatable { src_pc: u64, reason: &'static str },
+    /// The envelope doesn't admit this mnemonic at all. It carries the
+    /// name and the encoding, because a PC alone can't say what
+    /// stopped a program once cleanup has taken the guest binary.
+    MnemonicNotAllowed {
+        src_pc: u64,
+        mnemonic: String,
+        bytes: Vec<u8>,
+    },
     /// A control target lands mid-instruction in the decoded stream.
     /// Raised at an INDIRECT exit in a plain run, it names the
     /// interior target while the guest is stopped at the jmp; only a
@@ -130,6 +138,7 @@ impl Refuse {
             | Refuse::IndirectAddressSize32 { .. }
             | Refuse::SelfModifyingOrWritableCode { .. }
             | Refuse::Unrelocatable { .. }
+            | Refuse::MnemonicNotAllowed { .. }
             | Refuse::InteriorEntry { .. }
             | Refuse::BudgetExceeded { .. }
             | Refuse::Decode { .. }

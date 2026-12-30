@@ -351,6 +351,16 @@ fn guest_cache_cycle(dir: &Path) -> PathBuf {
     )
 }
 
+fn guest_maskmov(dir: &Path) -> PathBuf {
+    resolve_guest_elf(
+        "MINIJIT_ELF_MASKMOV",
+        dir,
+        "hello_maskmov",
+        "hello_maskmov.c",
+        &["-O2"],
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Layer 3: Fail-closed hardware PMU retired conditional branch counter
 // ---------------------------------------------------------------------------
@@ -1195,8 +1205,12 @@ fn elf_control_c3_named_refusals_never_fall_back() {
     let bin_insn = guest_refusal_insn(dir.path());
     let spawn_res = deadline::elf_spawn(&bin_insn, &[]);
     assert!(
-        matches!(spawn_res, Err(Refuse::Unrelocatable { .. })),
-        "C3b expected Refuse::Unrelocatable on popfq, got {:?}",
+        matches!(
+            spawn_res,
+            Err(Refuse::Unrelocatable { reason, .. })
+                if reason == "direct flags stack access outside P1a envelope"
+        ),
+        "C3b expected the exact flags-stack refusal, got {:?}",
         spawn_res.err()
     );
     println!(
@@ -2297,6 +2311,38 @@ fn elf_cache_eviction_cycles_and_matches_pmu() {
         ec.discovered_indirect_targets.len(),
         "rediscovered targets aren't recorded twice"
     );
+}
+
+/// Masked integer moves cross a page boundary with only the readable
+/// elements masked in. The faulting half carries the weight: natively
+/// a masked-in element in the PROT_NONE page runs the handler, and
+/// translated it has to refuse at the delivery stop.
+#[test]
+fn elf_masked_integer_moves_cross_a_page_and_fault_by_name() {
+    let _g = lock();
+    let dir = TempDir::new("glibc-maskmov");
+    let bin = guest_maskmov(dir.path());
+    let native = run_native_elf(&bin, &[]);
+    assert!(
+        native.0 == 0 && native.1.starts_with(b"maskmov=exercised "),
+        "this host must exercise AVX2 masked moves, not skip them: {native:?}"
+    );
+    assert_eq!(run_dynamic_elf(&bin, &[], "maskmov"), native);
+
+    assert_eq!(
+        run_native_elf(&bin, &["fault"]),
+        (42, b"before\nhandler\n".to_vec(), Vec::new()),
+        "a masked-in PROT_NONE element really faults natively"
+    );
+    let (elf, _deadline) =
+        deadline::dynamic_elf_spawn(&bin, &["fault"]).expect("spawn maskmov dynamic elf");
+    let (res, stdout, stderr) = elf.run_with_output(DynamicSyscallPolicy::GlibcSingleThreaded);
+    let Err(RunError::Refuse(Refuse::SignalOwnership { signum, .. })) = res else {
+        panic!("expected SignalOwnership on the masked fault, got {res:?}");
+    };
+    assert_eq!(signum, libc::SIGSEGV);
+    assert_eq!(stdout, b"before\n", "no handler marker");
+    assert!(stderr.is_empty(), "guest stderr: {stderr:?}");
 }
 
 #[test]

@@ -774,6 +774,13 @@ fn allowed_remote_simd(m: Mnemonic) -> bool {
             | Mnemonic::Vmovntpd
             | Mnemonic::Vmovntdqa
             | Mnemonic::Vlddqu
+            // Masked integer moves. The hardware suppresses faults for
+            // masked-off elements, zeroes them on a load and leaves them
+            // alone on a store, and none of that touches MXCSR, RFLAGS or
+            // hidden state. Floating-point masked forms, legacy maskmov
+            // and gathers stay refused below by omission.
+            | Mnemonic::Vpmaskmovd
+            | Mnemonic::Vpmaskmovq
             | Mnemonic::Vpxor
             | Mnemonic::Vpxord
             | Mnemonic::Vpxorq
@@ -888,6 +895,14 @@ fn allowed_remote_simd(m: Mnemonic) -> bool {
             | Mnemonic::Vbroadcasti64x2
             | Mnemonic::Vbroadcasti32x8
             | Mnemonic::Vbroadcasti64x4
+            // Lane extraction and insertion, float spellings included.
+            // These move bits between registers and memory without
+            // reading MXCSR or rounding anything, which is why they sit
+            // with data movement rather than arithmetic. Compilers
+            // extract integer lanes this way constantly.
+            | Mnemonic::Vextractps
+            | Mnemonic::Vextractf128
+            | Mnemonic::Vinsertf128
             | Mnemonic::Vextracti128
             | Mnemonic::Vextracti32x4
             | Mnemonic::Vextracti64x2
@@ -1059,14 +1074,22 @@ fn admit_supported(
                 envelope == DecodeEnvelope::RemoteSimd && is_remote_user_xstate(ins.mnemonic());
             let remote_xtest =
                 envelope == DecodeEnvelope::RemoteSimd && ins.mnemonic() == Mnemonic::Xtest;
+            // Named system state first, so the new mnemonic refusal
+            // doesn't flatten a specific reason into a generic one.
+            if !remote_xstate
+                && let Some(reason) = refused_mnemonic(ins.mnemonic())
+            {
+                return Err(Refuse::Unrelocatable { src_pc: pc, reason });
+            }
             let mnemonic_ok = allowed_ordinary(ins.mnemonic())
                 || (envelope == DecodeEnvelope::RemoteSimd && allowed_remote_simd(ins.mnemonic()))
                 || remote_xstate
                 || remote_xtest;
             if !mnemonic_ok {
-                return Err(Refuse::Unrelocatable {
+                return Err(Refuse::MnemonicNotAllowed {
                     src_pc: pc,
-                    reason: "mnemonic outside modeled P1a envelope",
+                    mnemonic: format!("{:?}", ins.mnemonic()),
+                    bytes: bytes[..d.len].to_vec(),
                 });
             }
             for i in 0..ins.op_count() {
@@ -1109,9 +1132,6 @@ fn admit_supported(
                     src_pc: pc,
                     reason: "privileged instruction outside P1a envelope",
                 });
-            }
-            if !remote_xstate && let Some(reason) = refused_mnemonic(ins.mnemonic()) {
-                return Err(Refuse::Unrelocatable { src_pc: pc, reason });
             }
             if let Some(reason) = refused_segment_register_operand(ins) {
                 return Err(Refuse::Unrelocatable { src_pc: pc, reason });
@@ -1337,6 +1357,9 @@ mod tests {
                 None
             }
             Err(Refuse::Unrelocatable { reason, .. }) => Some(reason),
+            Err(Refuse::MnemonicNotAllowed { .. }) => {
+                Some("mnemonic outside modeled P1a envelope")
+            }
             Err(e) => panic!("{bytes:02x?}: unexpected refusal {e:?}"),
         }
     }
@@ -1512,11 +1535,11 @@ mod tests {
             ("lfs eax, [rbx]", &[0x0f, 0xb4, 0x03], MNEMONIC),
             ("lgs eax, [rbx]", &[0x0f, 0xb5, 0x03], MNEMONIC),
             ("lss eax, [rbx]", &[0x0f, 0xb2, 0x03], MNEMONIC),
-            ("rdfsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xc0], MNEMONIC),
-            ("rdgsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xc8], MNEMONIC),
-            ("wrfsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xd0], MNEMONIC),
-            ("wrgsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xd8], MNEMONIC),
-            ("swapgs", &[0x0f, 0x01, 0xf8], MNEMONIC),
+            ("rdfsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xc0], "FS/GS base access outside P1a envelope"),
+            ("rdgsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xc8], "FS/GS base access outside P1a envelope"),
+            ("wrfsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xd0], "FS/GS base access outside P1a envelope"),
+            ("wrgsbase rax", &[0xf3, 0x48, 0x0f, 0xae, 0xd8], "FS/GS base access outside P1a envelope"),
+            ("swapgs", &[0x0f, 0x01, 0xf8], "FS/GS base access outside P1a envelope"),
             ("fs movsb", &[0x64, 0xa4], FS_GS_ON_STRING),
             ("gs lodsq", &[0x65, 0x48, 0xad], FS_GS_ON_STRING),
             ("fs cmpsb", &[0x64, 0xa6], FS_GS_ON_STRING),
@@ -1875,10 +1898,74 @@ mod tests {
             assert!(
                 matches!(
                     decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd),
-                    Err(Refuse::Unrelocatable { .. })
+                    Err(Refuse::Unrelocatable { .. } | Refuse::MnemonicNotAllowed { .. })
                 ),
                 "RemoteSimd must still refuse {name}"
             );
         }
+    }
+    /// One opcode pair, with the W bit choosing element size: loads and
+    /// stores at both widths, admitted remotely and refused by default.
+    /// The neighbours stay refused, so the family can't quietly grow.
+    #[test]
+    fn masked_integer_moves_are_remote_only_and_their_neighbours_stay_refused() {
+        // VEX.66.0F38, mask in ymm1/xmm1, [rsi] as the memory operand.
+        let admitted: &[(&str, &[u8])] = &[
+            ("vpmaskmovd load 128", &[0xc4, 0xe2, 0x71, 0x8c, 0x06]),
+            ("vpmaskmovd load 256", &[0xc4, 0xe2, 0x75, 0x8c, 0x06]),
+            ("vpmaskmovd store 128", &[0xc4, 0xe2, 0x71, 0x8e, 0x06]),
+            ("vpmaskmovd store 256", &[0xc4, 0xe2, 0x75, 0x8e, 0x06]),
+            ("vpmaskmovq load 128", &[0xc4, 0xe2, 0xf1, 0x8c, 0x06]),
+            ("vpmaskmovq load 256", &[0xc4, 0xe2, 0xf5, 0x8c, 0x06]),
+            ("vpmaskmovq store 128", &[0xc4, 0xe2, 0xf1, 0x8e, 0x06]),
+            ("vpmaskmovq store 256", &[0xc4, 0xe2, 0xf5, 0x8e, 0x06]),
+            ("vextractps reg", &[0xc4, 0xe3, 0x79, 0x17, 0xc0, 0x00]),
+            ("vextractps mem", &[0xc4, 0xe3, 0x79, 0x17, 0x06, 0x02]),
+            ("vextractf128", &[0xc4, 0xe3, 0x7d, 0x19, 0xc0, 0x01]),
+            ("vinsertf128", &[0xc4, 0xe3, 0x7d, 0x18, 0xc0, 0x01]),
+        ];
+        for (name, bytes) in admitted {
+            assert!(
+                decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd).is_ok(),
+                "RemoteSimd must admit {name}"
+            );
+            assert!(decode_supported(bytes, 0x1000).is_err(), "P1a must refuse {name}");
+        }
+        let refused: &[(&str, &[u8])] = &[
+            ("vmaskmovps", &[0xc4, 0xe2, 0x75, 0x2c, 0x06]),
+            ("vmaskmovpd", &[0xc4, 0xe2, 0x75, 0x2d, 0x06]),
+            ("maskmovdqu", &[0x66, 0x0f, 0xf7, 0xc1]),
+            ("maskmovq", &[0x0f, 0xf7, 0xc1]),
+            ("vpgatherdd", &[0xc4, 0xe2, 0x6d, 0x90, 0x04, 0x88]),
+            ("vaddps", &[0xc5, 0xfc, 0x58, 0xc1]),
+            ("vcvtsi2sd", &[0xc5, 0xeb, 0x2a, 0xc0]),
+            ("addsd", &[0xf2, 0x0f, 0x58, 0xc1]),
+            ("comisd", &[0x66, 0x0f, 0x2f, 0xc1]),
+        ];
+        for (name, bytes) in refused {
+            let refusal =
+                decode_supported_with_envelope(bytes, 0x1000, DecodeEnvelope::RemoteSimd)
+                    .expect_err("RemoteSimd must still refuse a neighbour");
+            assert!(
+                matches!(
+                    refusal,
+                    Refuse::Unrelocatable { .. } | Refuse::MnemonicNotAllowed { .. }
+                ),
+                "RemoteSimd must still refuse {name}: {refusal:?}"
+            );
+        }
+        // The refusal names the instruction, so a log doesn't need the
+        // guest binary to say what stopped a program.
+        let Err(Refuse::MnemonicNotAllowed { mnemonic, bytes, .. }) =
+            decode_supported_with_envelope(
+                &[0xc4, 0xe2, 0x75, 0x2c, 0x06],
+                0x1000,
+                DecodeEnvelope::RemoteSimd,
+            )
+        else {
+            panic!("vmaskmovps should refuse by mnemonic");
+        };
+        assert_eq!(mnemonic, "Vmaskmovps");
+        assert_eq!(bytes, [0xc4, 0xe2, 0x75, 0x2c, 0x06]);
     }
 }
