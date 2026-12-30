@@ -1556,10 +1556,10 @@ impl ElfExecutor {
                 // A self-sent fatal signal makes this same action, and it
                 // killed the caller first, so a pending exit call doesn't
                 // claim the signal's status.
-                if matches!(cause, PendingExitCause::Signal(_)) {
-                    if let Some(record) = self.exit_record.take() {
-                        record.close(reverie::provider::lifecycle::CallClose::CallerGone);
-                    }
+                if matches!(cause, PendingExitCause::Signal(_))
+                    && let Some(record) = self.exit_record.take()
+                {
+                    record.close(reverie::provider::lifecycle::CallClose::CallerGone);
                 }
                 self.exit_status = Some(code);
                 self.exit_cause = Some(cause);
