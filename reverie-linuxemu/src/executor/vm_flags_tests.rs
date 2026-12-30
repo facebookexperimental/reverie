@@ -1308,15 +1308,15 @@ fn the_guard_spread_runs_for_every_syscall_whose_dispatch_edits_the_layout() {
 
     // Each names where it may split.
     let directory = Directory::new();
-    let (_executor, memory) = loaded(&directory);
+    let (_executor, _memory) = loaded(&directory);
     for number in LAYOUT_SYSCALLS {
         assert!(mutates_layout(number as u64));
         assert!(
-            layout_edit_boundaries(number as u64, &[0; 6], &memory).is_some(),
+            layout_edit_boundaries(number as u64, &[0; 6], 0).is_some(),
             "{number}"
         );
     }
-    assert!(layout_edit_boundaries(libc::SYS_read as u64, &[0; 6], &memory).is_none());
+    assert!(layout_edit_boundaries(libc::SYS_read as u64, &[0; 6], 0).is_none());
 
     // The spread's one caller is dispatch, which runs it once the call is
     // known to edit the layout and before every path that does: the last
@@ -1328,22 +1328,33 @@ fn the_guard_spread_runs_for_every_syscall_whose_dispatch_edits_the_layout() {
         .filter(|function| calls(&function.body, "spread_guard_marks", false))
         .map(|function| function.name.as_str())
         .collect();
-    assert_eq!(callers, ["execute_basic_syscall_dispatch"]);
-    let outer_at = dispatch.find("fn execute_basic_syscall_dispatch(").unwrap();
-    let outer_open = outer_at + dispatch[outer_at..].find('{').unwrap();
-    let outer = &dispatch[outer_open..block_end(&dispatch, outer_open)];
+    assert_eq!(callers, ["execute_layout_syscall"]);
+    let mm = without_test_items(&blank_comments_and_literals(include_str!("mm.rs")));
+    let outer_at = mm.find("fn execute_layout_syscall<").unwrap();
+    let outer_open = outer_at + mm[outer_at..].find('{').unwrap();
+    let outer = &mm[outer_open..block_end(&mm, outer_open)];
     let position = |needle: &str| {
         outer
             .rfind(needle)
-            .unwrap_or_else(|| panic!("{needle} in execute_basic_syscall_dispatch"))
+            .unwrap_or_else(|| panic!("{needle} in execute_layout_syscall"))
     };
     let spread = position("spread_guard_marks(");
     assert_eq!(outer.matches("spread_guard_marks(").count(), 1);
-    assert!(outer.find("mutates_layout(").unwrap() < spread);
+    let dispatch_at = dispatch.find("fn execute_basic_syscall_dispatch(").unwrap();
+    let dispatch_open = dispatch_at + dispatch[dispatch_at..].find('{').unwrap();
+    let dispatch_body = &dispatch[dispatch_open..block_end(&dispatch, dispatch_open)];
+    assert!(
+        dispatch_body.find("mutates_layout(").unwrap()
+            < dispatch_body.find("execute_layout_syscall(").unwrap()
+    );
+    assert!(
+        dispatch_body.find("execute_basic_syscall_inner(").unwrap()
+            < dispatch_body.find("execute_layout_syscall(").unwrap()
+    );
     for path in [
         "mmap_with_shared_files(",
         "munmap_shared_file(",
-        "execute_basic_syscall_inner(",
+        "rest(state",
     ] {
         assert!(spread < position(path), "{path}");
     }

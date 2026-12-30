@@ -586,6 +586,23 @@ mod shared_file_dispatch_tests {
         drop(hook);
         assert!(view != 0);
         assert_eq!(cursors(&f.memory).mmap_next, moved);
+        // The private replacement installs cursors too, so it gets the
+        // same watch.
+        let moved = cursors(&f.memory).mmap_limit - 2 * PAGE_SIZE;
+        let memory = f.memory.clone();
+        let mut released = false;
+        let hook = crate::memory::after_allocation_release_for_test(move || {
+            if !released {
+                released = true;
+                edit_cursors(&memory, |values| values.mmap_next = moved);
+            }
+        });
+        let replaced = syscall_result(&mut f.memory, &mut f.state, libc::SYS_mmap,
+            [view, PAGE_SIZE, (libc::PROT_READ|libc::PROT_WRITE) as u64,
+             (libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED) as u64, u64::MAX, 0]);
+        drop(hook);
+        assert_eq!(replaced, view as i64);
+        assert_eq!(cursors(&f.memory).mmap_next, moved);
     }
 
     /// MAP_FIXED_NOREPLACE's refusals in Linux's order: an unaligned offset

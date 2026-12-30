@@ -218,11 +218,11 @@ pub(super) fn mutates_layout(number: u64) -> bool {
 /// a line (a mapping as Linux lists it): the ends of each range it may
 /// change, maps over, unmaps or moves, rounded to pages; `None` for a
 /// syscall not in [`LAYOUT_SYSCALLS`]. Generous: an address that splits
-/// nothing costs a lookup. `memory` gives the program break.
+/// nothing costs a lookup. `program_break` is the current break.
 pub(super) fn layout_edit_boundaries(
     number: u64,
     args: &[u64; 6],
-    memory: &GuestMemory,
+    program_break: u64,
 ) -> Option<Vec<u64>> {
     let page_down = |address: u64| address & !(PAGE_SIZE - 1);
     let page_up = |address: u64| address.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -258,7 +258,7 @@ pub(super) fn layout_edit_boundaries(
         }
         // A break that shrinks unmaps from the new break's page up to the
         // old break's page end.
-        libc::SYS_brk => vec![page_up(args[0]), page_up(cursors(memory).program_break)],
+        libc::SYS_brk => vec![page_up(args[0]), page_up(program_break)],
         _ => return None,
     })
 }
@@ -277,6 +277,7 @@ fn execute_basic_syscall_dispatch(
     if !mutates_layout(request.number()) {
         return execute_basic_syscall_inner(
             memory,
+            None,
             state,
             request,
             current_user_stack_pointer,
@@ -285,111 +286,30 @@ fn execute_basic_syscall_dispatch(
         );
     }
     let owner = memory.clone();
-    // Lock order: allocation transaction -> address-space state -> backing.
-    // Individual copy/policy methods take state themselves, so holding state
-    // here would recursively lock it. General I/O and futex waits do not hold
-    // it; mmap file population retains the existing serialized allocation scope.
-    let transaction = owner.allocation_guard();
-    // The memory owns the cursors, so handlers read and write them there
-    // under this transaction rather than through a copy in the task.
-    let number = request.number();
-    let args = request.args();
-    // Before any path below can split a line, under the allocation
-    // transaction, which every change to the layout holds.
-    super::mapping_list::spread_guard_marks(
+    super::mm::execute_layout_syscall(
         &ProviderMemory(&owner),
-        &super::mapping_list::ImageMapFacts::of(state),
-        &layout_edit_boundaries(number, args, &owner).unwrap_or_default(),
-    );
-    if vfork_child_moves_break(&owner, state, number, args) {
-        drop(transaction);
-        return SyscallAction::Failure(crate::Error::VforkChildCapability {
-            operation: "brk in a vfork child",
-            reason: VFORK_CHILD_BREAK_REASON,
-        });
-    }
-    let new_shared_file = number == libc::SYS_mmap as u64
-        && args[3] & libc::MAP_ANONYMOUS as u64 == 0
-        && args[3] & libc::MAP_SHARED as u64 != 0;
-    if number == libc::SYS_mmap as u64 && (new_shared_file || owner.contains_retained_shared()) {
-        return match mmap_with_shared_files(memory, state, args, output.is_some(), transaction) {
-            Ok(result) => continue_with(result),
-            Err(error) => SyscallAction::Failure(error),
-        };
-    }
-    // The shared-view metadata is by physical address; the munmap range is a
-    // user address (a window's, in Linux's layout).
-    if number == libc::SYS_munmap as u64
-        && owner.user_range_contains_retained_shared(args[0], args[1])
-    {
-        return match munmap_shared_file(&owner, args[0], args[1], transaction) {
-            Ok(result) => continue_with(result),
-            Err(error) => SyscallAction::Failure(error),
-        };
-    }
-    // Each check runs once for any retained shared view and once for an
-    // ordinary file alone, which names the refusal.
-    let touches_remap = |contains: fn(&GuestMemory, u64, usize) -> bool| {
-        number == libc::SYS_mremap as u64
-            && shared_file::remap_requires_shared_capability(&owner, state, args, contains)
-    };
-    // Growth needs no check here: brk refuses growth that reaches any
-    // mapping, a shared file view included, before it changes anything, and
-    // returns the old break as Linux does.
-    let touches_brk = |contains: fn(&GuestMemory, u64, usize) -> bool| {
-        number == libc::SYS_brk as u64
-            && args[0] >= BOOT_RESERVED_END.max(state.mm.min_break)
-            && args[0] < cursors(&owner).program_break
-            && {
-                // Shrinking retires mappings. Check the exact page-rounded
-                // interval used by brk, before its legacy errno adapter could
-                // hide a shared-file capability refusal as the old break value.
-                match (
-                    align_up(args[0], PAGE_SIZE),
-                    align_up(cursors(&owner).program_break, PAGE_SIZE),
-                ) {
-                    (Some(start), Some(end)) if end > start => owner
-                        .user_range_to_guest(start, end - start)
-                        .is_some_and(|physical| {
-                            contains(
-                                &owner,
-                                physical,
-                                (end - start).try_into().unwrap_or(usize::MAX),
-                            )
-                        }),
-                    _ => false,
-                }
-            }
-    };
-    let touches_file_remap = touches_remap(GuestMemory::range_contains_retained_shared);
-    let touches_file_brk = touches_brk(GuestMemory::range_contains_retained_shared);
-    if touches_file_remap || touches_file_brk {
-        let ordinary_file = touches_remap(GuestMemory::range_contains_shared_file)
-            || touches_brk(GuestMemory::range_contains_shared_file);
-        drop(transaction);
-        return SyscallAction::Failure(crate::Error::SharedFileCapability {
-            operation: if touches_file_remap { "mremap" } else { "brk" },
-            reason: if ordinary_file {
-                "this layout operation intersects an ordinary shared-file view"
-            } else {
-                "this layout operation intersects a fork-shared anonymous view"
-            },
-        });
-    }
-    let action = execute_basic_syscall_inner(
-        memory,
         state,
-        request,
-        current_user_stack_pointer,
-        output,
-        terminal_read,
-    );
-    drop(transaction);
-    action
+        request.number(),
+        request.args(),
+        output.is_some(),
+        |state| vfork_child_moves_break(&owner, state, request.number(), request.args()),
+        |state, edit| {
+            execute_basic_syscall_inner(
+                memory,
+                Some(edit),
+                state,
+                request,
+                current_user_stack_pointer,
+                output,
+                terminal_read,
+            )
+        },
+    )
 }
 
 fn execute_basic_syscall_inner(
     memory: &mut GuestMemory,
+    edit: Option<&crate::memory::AllocationGuard<'_>>,
     state: &mut LoadedStaticElf,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
@@ -1034,16 +954,31 @@ fn execute_basic_syscall_inner(
             // TODO-HUMAN-REVIEW(PR-227): Review deterministic xattr removal result.
             removexattr(&ProviderMemory(memory), state, number, args)
         }
-        _ if number == libc::SYS_brk as u64 => brk(&ProviderMemory(memory), state, args[0]),
-        _ if number == libc::SYS_mmap as u64 => mmap(&ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_brk as u64 => brk(
+            &ProviderMemory(memory),
+            edit.expect("layout transaction"),
+            state,
+            args[0],
+        ),
+        _ if number == libc::SYS_mmap as u64 => mmap(
+            &ProviderMemory(memory),
+            edit.expect("layout transaction"),
+            state,
+            args,
+        ),
         _ if number == libc::SYS_munmap as u64 => {
             munmap(&mut ProviderMemory(memory), args[0], args[1])
         }
-        _ if number == libc::SYS_msync as u64 => match msync(memory, args) {
+        _ if number == libc::SYS_msync as u64 => match msync(&ProviderMemory(memory), args) {
             Ok(result) => result,
             Err(error) => return SyscallAction::Failure(error),
         },
-        _ if number == libc::SYS_mremap as u64 => mremap(&ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_mremap as u64 => mremap(
+            &ProviderMemory(memory),
+            edit.expect("layout transaction"),
+            state,
+            args,
+        ),
         _ if number == libc::SYS_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let outcome = mprotect(&ProviderMemory(memory), args);

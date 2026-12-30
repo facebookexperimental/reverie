@@ -693,7 +693,7 @@ fn cursors(memory: &GuestMemory) -> AllocationCursors {
 }
 
 /// A memory's cursors in user addresses, with the fixture fallback.
-fn user_cursors(memory: &impl Mappings) -> reverie::provider::Cursors {
+fn user_cursors<M: Mappings>(memory: &M) -> reverie::provider::Cursors {
     if let Some(cursors) = memory.cursors() {
         return cursors;
     }
@@ -705,17 +705,40 @@ fn user_cursors(memory: &impl Mappings) -> reverie::provider::Cursors {
             mmap_next: UserAddress::new(BOOT_RESERVED_END + PAGE_SIZE),
             mmap_limit: UserAddress::new(BOOT_RESERVED_END + 2 * PAGE_SIZE),
         };
-        memory.set_cursors(cursors);
+        // Not installed here: callers may already hold the transaction,
+        // and taking it again would deadlock. An edit installs them.
         cursors
     }
     #[cfg(not(any(test, feature = "test-support", feature = "native-test-support")))]
     panic!("a memory with no allocation cursors was never loaded")
 }
 
-fn edit_user_cursors(memory: &impl Mappings, edit: impl FnOnce(&mut reverie::provider::Cursors)) {
+/// Installs the fixture fallback under the caller's transaction, so a
+/// layout handler never takes that transaction a second time.
+fn install_fixture_cursors<'a, M: Mappings + reverie::provider::AddressSpace>(
+    memory: &'a M,
+    edit: &M::Edit<'a>,
+) {
+    if memory.program_break().is_none() {
+        let _ = edit;
+        #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
+        {
+            let cursors = user_cursors(memory);
+            if memory.backs(cursors.mmap_base, PAGE_SIZE) {
+                memory.set_cursors(edit, cursors);
+            }
+        }
+    }
+}
+
+fn edit_user_cursors<'a, M: Mappings>(
+    memory: &'a M,
+    transaction: &M::Edit<'a>,
+    edit: impl FnOnce(&mut reverie::provider::Cursors),
+) {
     let mut values = user_cursors(memory);
     edit(&mut values);
-    memory.set_cursors(values);
+    memory.set_cursors(transaction, values);
 }
 
 #[cfg(test)]

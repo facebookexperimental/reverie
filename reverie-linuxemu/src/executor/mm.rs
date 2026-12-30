@@ -10,7 +10,12 @@
 
 use super::*;
 
-pub(super) fn brk(memory: &impl Mappings, state: &mut LoadedStaticElf, requested: u64) -> i64 {
+pub(super) fn brk<'a, M: Mappings>(
+    memory: &'a M,
+    edit: &M::Edit<'a>,
+    state: &mut LoadedStaticElf,
+    requested: u64,
+) -> i64 {
     if requested == 0 {
         return user_cursors(memory).program_break.get() as i64;
     }
@@ -103,7 +108,7 @@ pub(super) fn brk(memory: &impl Mappings, state: &mut LoadedStaticElf, requested
             }
         }
     }
-    edit_user_cursors(memory, |values| {
+    edit_user_cursors(memory, edit, |values| {
         values.program_break = UserAddress::new(requested)
     });
     requested as i64
@@ -115,7 +120,8 @@ pub(crate) fn test_brk(
     state: &mut LoadedStaticElf,
     requested: u64,
 ) -> i64 {
-    brk(&ProviderMemory(memory), state, requested)
+    let view = ProviderMemory(memory);
+    brk(&view, &view.begin_edit(), state, requested)
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review deterministic hole-first mmap allocation.
@@ -414,27 +420,6 @@ pub(crate) fn place_mapping_user(
     })
 }
 
-/// The physical address of [`place_mapping_user`]'s answer, for the
-/// shared-file paths that still work in KVM's arena (M2d).
-pub(crate) fn place_mapping(
-    memory: &GuestMemory,
-    state: &LoadedStaticElf,
-    length: u64,
-    hint: u64,
-    kind: MappingKind,
-    map_32bit: bool,
-) -> Option<u64> {
-    let user = place_mapping_user(
-        &ProviderMemory(memory),
-        state,
-        length,
-        hint,
-        kind,
-        map_32bit,
-    )?;
-    memory.user_range_to_guest(user, length)
-}
-
 /// Linux x86-64's TASK_SIZE with four-level paging: the end of the user
 /// address space a fixed mapping must fit below.
 pub(super) const TASK_SIZE: u64 = 0x7fff_ffff_f000;
@@ -487,24 +472,12 @@ pub(crate) fn noreplace_error_user(
         .then_some(libc::EOPNOTSUPP)
 }
 
-pub(crate) fn noreplace_error(
-    memory: &GuestMemory,
-    state: &LoadedStaticElf,
+pub(super) fn mmap<'a, M: Mappings>(
+    memory: &'a M,
+    edit: &M::Edit<'a>,
+    state: &mut LoadedStaticElf,
     args: &[u64; 6],
-    address: u64,
-    end: u64,
-) -> Option<i32> {
-    let user = memory.physical_to_user(address).unwrap_or(address);
-    noreplace_error_user(
-        &ProviderMemory(memory),
-        state,
-        args,
-        user,
-        user + (end - address),
-    )
-}
-
-pub(super) fn mmap<M: Mappings>(memory: &M, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+) -> i64 {
     // x86-64's sys_mmap refuses an unaligned offset before anything else,
     // for an anonymous mapping too.
     if !args[5].is_multiple_of(PAGE_SIZE) {
@@ -543,8 +516,7 @@ pub(super) fn mmap<M: Mappings>(memory: &M, state: &mut LoadedStaticElf, args: &
     } else {
         MappingKind::of_descriptor(state, args[4] as libc::c_int, args[5])
     };
-    // A MAP_FIXED address is a user address; the bookkeeping below is by
-    // physical address, and the result is the user address.
+    // A MAP_FIXED address is a user address; the bookkeeping below also speaks user addresses.
     let address = if fixed {
         if !memory.backs(UserAddress::new(args[0]), length) {
             return negative_errno(libc::ENOMEM);
@@ -737,7 +709,7 @@ pub(super) fn mmap<M: Mappings>(memory: &M, state: &mut LoadedStaticElf, args: &
         identity,
     );
     if !fixed {
-        edit_user_cursors(memory, |values| {
+        edit_user_cursors(memory, edit, |values| {
             values.mmap_next = values.mmap_next.max(UserAddress::new(end))
         });
     }
@@ -942,7 +914,10 @@ pub(super) fn munmap<M: AddressSpace>(memory: &mut M, address: u64, length: u64)
 
 // Ordinary shared views synchronize the retained host mappings. Private and
 // anonymous mappings retain Linux's mapped-range and flag validation behavior.
-pub(super) fn msync(memory: &GuestMemory, args: &[u64; 6]) -> crate::Result<i64> {
+pub(super) fn msync(
+    memory: &impl Mappings<Error = crate::Error>,
+    args: &[u64; 6],
+) -> crate::Result<i64> {
     let address = args[0];
     let requested_length = args[1];
     let flags = args[2] as libc::c_int;
@@ -966,17 +941,17 @@ pub(super) fn msync(memory: &GuestMemory, args: &[u64; 6]) -> crate::Result<i64>
     let Ok(length) = usize::try_from(length) else {
         return Ok(negative_errno(libc::ENOMEM));
     };
-    let Some(address) = memory.user_range_to_guest(address, length as u64) else {
+    if !memory.backs(UserAddress::new(address), length as u64) {
         return Ok(negative_errno(libc::ENOMEM));
-    };
-    memory.sync_shared_file_range(address, length, flags)
+    }
+    memory.sync(UserAddress::new(address), length, flags)
 }
 
-pub(super) fn munmap_shared_file(
-    memory: &GuestMemory,
+pub(super) fn munmap_shared_file<'a, M: Mappings<Error = crate::Error> + AddressSpace>(
+    memory: &'a M,
     address: u64,
     length: u64,
-    allocation: crate::memory::AllocationGuard<'_>,
+    allocation: M::Edit<'a>,
 ) -> crate::Result<i64> {
     let Some(length) = align_up(length, PAGE_SIZE) else {
         return Ok(negative_errno(libc::EINVAL));
@@ -984,20 +959,20 @@ pub(super) fn munmap_shared_file(
     if address < BOOT_RESERVED_END
         || !address.is_multiple_of(PAGE_SIZE)
         || length == 0
-        || !range_is_valid(&ProviderMemory(memory), address, length)
+        || !range_is_valid(memory, address, length)
     {
         return Ok(negative_errno(libc::EINVAL));
     }
     let Ok(length) = usize::try_from(length) else {
         return Ok(negative_errno(libc::EINVAL));
     };
-    let Some(address) = memory.user_range_to_guest(address, length as u64) else {
+    if !memory.backs(UserAddress::new(address), length as u64) {
         return Ok(negative_errno(libc::EINVAL));
-    };
-    memory.publish_private_range(
+    }
+    memory.publish_private(
         allocation,
-        crate::memory::PrivateRangePlan {
-            address,
+        reverie::provider::PrivatePlan {
+            address: UserAddress::new(address),
             length,
             contents: None,
             permissions: None,
@@ -1094,7 +1069,12 @@ pub(super) fn mprotect<M: Mappings + AddressSpace>(memory: &M, args: &[u64; 6]) 
     }
 }
 
-pub(super) fn mremap(memory: &impl Mappings, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+pub(super) fn mremap<'a, M: Mappings>(
+    memory: &'a M,
+    edit: &M::Edit<'a>,
+    state: &mut LoadedStaticElf,
+    args: &[u64; 6],
+) -> i64 {
     // The source and a MREMAP_FIXED destination are user addresses (a window's,
     // in Linux's layout); the bookkeeping below is by physical address, and the
     // result is the user address of wherever the mapping ends up.
@@ -1180,7 +1160,7 @@ pub(super) fn mremap(memory: &impl Mappings, state: &mut LoadedStaticElf, args: 
                 return negative_errno(libc::ENOMEM);
             }
             memory.commit_reservation(reservation);
-            edit_user_cursors(memory, |values| {
+            edit_user_cursors(memory, edit, |values| {
                 values.mmap_next = values.mmap_next.max(UserAddress::new(new_end))
             });
             return user_address as i64;
@@ -1254,7 +1234,7 @@ pub(super) fn mremap(memory: &impl Mappings, state: &mut LoadedStaticElf, args: 
     }
     memory.commit_reservation(reservation);
     if flags & libc::MREMAP_FIXED as u64 == 0 {
-        edit_user_cursors(memory, |values| {
+        edit_user_cursors(memory, edit, |values| {
             values.mmap_next = values.mmap_next.max(UserAddress::new(destination_end))
         });
     }
@@ -1587,4 +1567,124 @@ pub(super) fn mincore<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
         Ok(writable) if writable == page_count => 0,
         _ => negative_errno(libc::EFAULT),
     }
+}
+
+/// Dispatches a layout syscall under the memory's allocation transaction,
+/// refusing the shared views it may not touch and sending shared files to
+/// their own handlers. `rest` runs the ordinary handlers under that
+/// transaction.
+pub(super) fn execute_layout_syscall<'a, M: Mappings<Error = crate::Error> + AddressSpace>(
+    memory: &'a M,
+    state: &mut LoadedStaticElf,
+    number: u64,
+    args: &[u64; 6],
+    capture_output: bool,
+    vfork_moves_break: impl FnOnce(&LoadedStaticElf) -> bool,
+    rest: impl FnOnce(&mut LoadedStaticElf, &M::Edit<'a>) -> SyscallAction,
+) -> SyscallAction {
+    // Lock order: allocation transaction -> address-space state -> backing.
+    // Individual copy/policy methods take state themselves, so holding state
+    // here would recursively lock it. General I/O and futex waits do not hold
+    // it; mmap file population retains the existing serialized allocation scope.
+    let transaction = memory.begin_edit();
+    install_fixture_cursors(memory, &transaction);
+    // The memory owns the cursors, so handlers read and write them there
+    // under this transaction rather than through a copy in the task.
+    // Before any path below can split a line, under the allocation
+    // transaction, which every change to the layout holds.
+    super::mapping_list::spread_guard_marks(
+        memory,
+        &super::mapping_list::ImageMapFacts::of(state),
+        &super::dispatch::layout_edit_boundaries(
+            number,
+            args,
+            if number == libc::SYS_brk as u64 {
+                memory.program_break().unwrap_or(BOOT_RESERVED_END)
+            } else {
+                0
+            },
+        )
+        .unwrap_or_default(),
+    );
+    if vfork_moves_break(state) {
+        drop(transaction);
+        return SyscallAction::Failure(crate::Error::VforkChildCapability {
+            operation: "brk in a vfork child",
+            reason: super::dispatch::VFORK_CHILD_BREAK_REASON,
+        });
+    }
+    let new_shared_file = number == libc::SYS_mmap as u64
+        && args[3] & libc::MAP_ANONYMOUS as u64 == 0
+        && args[3] & libc::MAP_SHARED as u64 != 0;
+    if number == libc::SYS_mmap as u64 && (new_shared_file || memory.holds_retained_shared()) {
+        return match mmap_with_shared_files(memory, state, args, capture_output, transaction) {
+            Ok(result) => continue_with(result),
+            Err(error) => SyscallAction::Failure(error),
+        };
+    }
+    if number == libc::SYS_munmap as u64
+        && memory.contains_retained_shared(
+            UserAddress::new(args[0]),
+            args[1].try_into().unwrap_or(usize::MAX),
+        )
+    {
+        return match munmap_shared_file(memory, args[0], args[1], transaction) {
+            Ok(result) => continue_with(result),
+            Err(error) => SyscallAction::Failure(error),
+        };
+    }
+    // Each check runs once for any retained shared view and once for an
+    // ordinary file alone, which names the refusal.
+    let touches_remap = |contains: fn(&M, u64, usize) -> bool| {
+        number == libc::SYS_mremap as u64
+            && super::shared_file::remap_requires_shared_capability(memory, state, args, contains)
+    };
+    // Growth needs no check here: brk refuses growth that reaches any
+    // mapping, a shared file view included, before it changes anything, and
+    // returns the old break as Linux does.
+    let touches_brk = |contains: fn(&M, u64, usize) -> bool| {
+        number == libc::SYS_brk as u64
+            && args[0] >= BOOT_RESERVED_END.max(state.mm.min_break)
+            && args[0] < user_cursors(memory).program_break.get()
+            && {
+                // Shrinking retires mappings. Check the exact page-rounded
+                // interval used by brk, before its legacy errno adapter could
+                // hide a shared-file capability refusal as the old break value.
+                match (
+                    align_up(args[0], PAGE_SIZE),
+                    align_up(user_cursors(memory).program_break.get(), PAGE_SIZE),
+                ) {
+                    (Some(start), Some(end)) if end > start => {
+                        memory.backs(UserAddress::new(start), end - start)
+                            && contains(
+                                memory,
+                                start,
+                                (end - start).try_into().unwrap_or(usize::MAX),
+                            )
+                    }
+                    _ => false,
+                }
+            }
+    };
+    let touches_file_remap =
+        touches_remap(|m, a, l| m.contains_retained_shared(UserAddress::new(a), l));
+    let touches_file_brk =
+        touches_brk(|m, a, l| m.contains_retained_shared(UserAddress::new(a), l));
+    if touches_file_remap || touches_file_brk {
+        let ordinary_file =
+            touches_remap(|m, a, l| m.range_holds_shared_file(UserAddress::new(a), l))
+                || touches_brk(|m, a, l| m.range_holds_shared_file(UserAddress::new(a), l));
+        drop(transaction);
+        return SyscallAction::Failure(crate::Error::SharedFileCapability {
+            operation: if touches_file_remap { "mremap" } else { "brk" },
+            reason: if ordinary_file {
+                "this layout operation intersects an ordinary shared-file view"
+            } else {
+                "this layout operation intersects a fork-shared anonymous view"
+            },
+        });
+    }
+    let action = rest(state, &transaction);
+    drop(transaction);
+    action
 }

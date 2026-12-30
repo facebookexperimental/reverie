@@ -5151,8 +5151,8 @@ mod tests {
             Some(memory.allocation_cursors().unwrap().mmap_base - PAGE_SIZE)
         );
         memory.enable_user_access();
-        let low = crate::executor::place_mapping(
-            &memory,
+        let low = crate::executor::place_mapping_user(
+            &reverie_kvm_core::provider_memory::ProviderMemory(&memory),
             &loaded,
             PAGE_SIZE,
             0,
@@ -5201,9 +5201,15 @@ mod tests {
         // page-rounded, which holds the file's first large page.
         let length = 2_134_016;
         let user = |kind, length| {
-            let physical =
-                crate::executor::place_mapping(&memory, &loaded, length, 0, kind, false).unwrap();
-            memory.physical_to_user(physical).unwrap()
+            crate::executor::place_mapping_user(
+                &reverie_kvm_core::provider_memory::ProviderMemory(&memory),
+                &loaded,
+                length,
+                0,
+                kind,
+                false,
+            )
+            .unwrap()
         };
         let file = |offset, alignment| MappingKind::RegularFile { offset, alignment };
         assert_eq!(
@@ -5230,10 +5236,17 @@ mod tests {
             offset: 0x1000,
             alignment: FileAlignment::LargePage,
         };
-        let physical =
-            crate::executor::place_mapping(&memory, &loaded, 2 * MIB, 0, short, false).unwrap();
-        let anonymous_short = crate::executor::place_mapping(
-            &memory,
+        let placed = crate::executor::place_mapping_user(
+            &reverie_kvm_core::provider_memory::ProviderMemory(&memory),
+            &loaded,
+            2 * MIB,
+            0,
+            short,
+            false,
+        )
+        .unwrap();
+        let anonymous_short = crate::executor::place_mapping_user(
+            &reverie_kvm_core::provider_memory::ProviderMemory(&memory),
             &loaded,
             2 * MIB - PAGE_SIZE,
             0,
@@ -5241,7 +5254,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(physical + PAGE_SIZE, anonymous_short);
+        assert_eq!(placed + PAGE_SIZE, anonymous_short);
     }
 
     /// The filesystems whose regular files Linux 6.17 places with

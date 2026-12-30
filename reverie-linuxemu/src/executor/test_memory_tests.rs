@@ -35,6 +35,8 @@ struct TestInner {
     pages: [Option<TestPage>; TEST_PAGES],
     cursors: Option<reverie::provider::Cursors>,
     declared: [Option<reverie::provider::DeclaredMapping>; TEST_PAGES],
+    shared: [bool; TEST_PAGES],
+    shared_file: [bool; TEST_PAGES],
 }
 
 /// Test-only guest memory that shares through an `Arc`, so two executors can
@@ -115,6 +117,8 @@ impl TestMemory {
                     pages: [None; TEST_PAGES],
                     cursors: None,
                     declared: [None; TEST_PAGES],
+                    shared: [false; TEST_PAGES],
+                    shared_file: [false; TEST_PAGES],
                 }),
             }),
             base,
@@ -1165,7 +1169,7 @@ impl reverie::provider::Mappings for TestMemory {
     fn cursors(&self) -> Option<reverie::provider::Cursors> {
         self.lock().cursors
     }
-    fn set_cursors(&self, cursors: reverie::provider::Cursors) {
+    fn set_cursors(&self, _e: &(), cursors: reverie::provider::Cursors) {
         self.lock().cursors = Some(cursors);
     }
     fn placement(&self) -> reverie::provider::Placement {
@@ -1309,6 +1313,8 @@ impl reverie::provider::Mappings for TestMemory {
         for p in self.pages_in(a.get(), l) {
             s.pages[p] = None;
             s.declared[p] = None;
+            s.shared[p] = false;
+            s.shared_file[p] = false;
         }
         true
     }
@@ -1347,8 +1353,11 @@ impl reverie::provider::Mappings for TestMemory {
     ) -> Vec<reverie::provider::MappingIdentity> {
         Vec::new()
     }
-    fn contains_retained_shared(&self, _a: reverie::provider::UserAddress, _l: usize) -> bool {
-        false
+    fn contains_retained_shared(&self, a: reverie::provider::UserAddress, l: usize) -> bool {
+        let s = self.lock();
+        self.pages_in(a.get(), l as u64)
+            .iter()
+            .any(|&p| s.shared[p])
     }
     fn is_mapped(&self, a: reverie::provider::UserAddress, l: u64) -> bool {
         self.backs(a, l) && {
@@ -1360,6 +1369,145 @@ impl reverie::provider::Mappings for TestMemory {
     }
     fn backs(&self, a: reverie::provider::UserAddress, l: u64) -> bool {
         a.get() >= self.base && a.get().checked_add(l).is_some_and(|e| e <= self.end())
+    }
+
+    type Error = crate::Error;
+    type Edit<'a>
+        = ()
+    where
+        Self: 'a;
+    fn begin_edit(&self) {}
+    fn holds_retained_shared(&self) -> bool {
+        self.lock().shared.iter().any(|&s| s)
+    }
+    fn range_holds_shared_file(&self, a: reverie::provider::UserAddress, l: usize) -> bool {
+        let s = self.lock();
+        self.pages_in(a.get(), l as u64)
+            .iter()
+            .any(|&p| s.shared_file[p])
+    }
+    fn publish_shared_file(
+        &self,
+        _e: (),
+        plan: reverie::provider::SharedFilePlan,
+    ) -> Result<(), crate::Error> {
+        if !self.backs(plan.address, plan.length as u64) {
+            return Err(self.invalid(plan.address.get(), plan.length));
+        }
+        // A real view: the file replaces the memfd in this range, so guest
+        // writes reach the file and msync has something to sync.
+        let host = self.inner.host + (plan.address.get() - self.base) as usize;
+        // SAFETY: fixed over this memory's own range, under the caller.
+        let mapped = unsafe {
+            libc::mmap(
+                host as *mut libc::c_void,
+                plan.length,
+                if plan.writable {
+                    libc::PROT_READ | libc::PROT_WRITE
+                } else {
+                    libc::PROT_READ
+                },
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                plan.file.as_raw_fd(),
+                plan.offset as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(crate::Error::HostIo(std::io::Error::last_os_error()));
+        }
+        self.map_protection(
+            plan.address,
+            plan.length as u64,
+            if plan.writable {
+                3
+            } else if plan.readable {
+                1
+            } else {
+                0
+            },
+        );
+        {
+            let mut s = self.lock();
+            for p in self.pages_in(plan.address.get(), plan.length as u64) {
+                s.shared[p] = true;
+                s.shared_file[p] = true;
+            }
+        }
+        if let Some(c) = plan.cursors {
+            self.set_cursors(&(), c);
+        }
+        Ok(())
+    }
+    fn publish_private(
+        &self,
+        _e: (),
+        plan: reverie::provider::PrivatePlan<'_>,
+    ) -> Result<(), crate::Error> {
+        if !self.backs(plan.address, plan.length as u64) {
+            return Err(self.invalid(plan.address.get(), plan.length));
+        }
+        // The memfd returns where a file view was.
+        let host = self.inner.host + (plan.address.get() - self.base) as usize;
+        // SAFETY: fixed over this memory's own range.
+        let mapped = unsafe {
+            libc::mmap(
+                host as *mut libc::c_void,
+                plan.length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.inner.file.as_raw_fd(),
+                (plan.address.get() - self.base) as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(crate::Error::HostIo(std::io::Error::last_os_error()));
+        }
+        {
+            let mut s = self.lock();
+            for p in self.pages_in(plan.address.get(), plan.length as u64) {
+                s.shared[p] = false;
+                s.shared_file[p] = false;
+            }
+        }
+        match plan.permissions {
+            Some(reverie::provider::Permissions { readable, writable }) => {
+                self.zero_backed(plan.address, plan.length, false);
+                if let Some(b) = plan.contents {
+                    self.write_backed(plan.address, b);
+                }
+                self.map_protection(
+                    plan.address,
+                    plan.length as u64,
+                    if writable {
+                        3
+                    } else if readable {
+                        1
+                    } else {
+                        0
+                    },
+                );
+            }
+            None => {
+                self.unmap_backed(plan.address, plan.length as u64);
+            }
+        }
+        if let Some(c) = plan.cursors {
+            self.set_cursors(&(), c);
+        }
+        Ok(())
+    }
+    fn sync(
+        &self,
+        a: reverie::provider::UserAddress,
+        l: usize,
+        f: i32,
+    ) -> Result<i64, crate::Error> {
+        if !self.backs(a, l as u64) {
+            return Err(self.invalid(a.get(), l));
+        }
+        let host = self.inner.host + (a.get() - self.base) as usize;
+        // SAFETY: this memory's own range.
+        Ok(unsafe { libc::msync(host as *mut libc::c_void, l, f) } as i64)
     }
 }
 
@@ -1377,7 +1525,7 @@ fn placement_speaks_user_addresses_on_the_test_memory() {
         mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
         mmap_limit: UserAddress::new(memory.end()),
     };
-    memory.set_cursors(cursors);
+    memory.set_cursors(&(), cursors);
     assert_eq!(memory.cursors(), Some(cursors));
     assert!(memory.placement().window);
     assert_eq!(
@@ -1406,14 +1554,10 @@ fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
     use reverie::provider::Mappings;
     const MIB: u64 = 1024 * 1024;
     let mut memory = GuestMemory::new(0, (128 * MIB) as usize).unwrap();
-    let layout = crate::elf::establish_linux_layout(
-        &mut memory,
-        BOOT_RESERVED_END + PAGE_SIZE,
-        MIB,
-        None,
-    )
-    .unwrap()
-    .unwrap();
+    let layout =
+        crate::elf::establish_linux_layout(&mut memory, BOOT_RESERVED_END + PAGE_SIZE, MIB, None)
+            .unwrap()
+            .unwrap();
     crate::elf::reserve_vdso_gap(&mut memory, layout.mmap_end).unwrap();
     edit_cursors(&memory, |v| {
         v.mmap_base = layout.identity_end;
@@ -1446,7 +1590,7 @@ fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
         .is_some(),
         "identity fallback stays reachable"
     );
-    view.set_cursors(cursors);
+    view.set_cursors(&view.begin_edit(), cursors);
     assert_eq!(view.cursors(), Some(cursors));
 }
 
@@ -1462,22 +1606,28 @@ fn brk_runs_on_the_test_memory() {
     state.mm.heap_base = TEST_BASE;
     state.mm.brk_limit = TEST_BASE + 4 * PAGE_SIZE;
     let memory = TestMemory::new();
-    memory.set_cursors(reverie::provider::Cursors {
-        program_break: UserAddress::new(TEST_BASE),
-        mmap_base: UserAddress::new(TEST_BASE + 4 * PAGE_SIZE),
-        mmap_next: UserAddress::new(TEST_BASE + 4 * PAGE_SIZE),
-        mmap_limit: UserAddress::new(memory.end()),
-    });
-    assert_eq!(super::mm::brk(&memory, &mut state, 0), TEST_BASE as i64);
+    memory.set_cursors(
+        &(),
+        reverie::provider::Cursors {
+            program_break: UserAddress::new(TEST_BASE),
+            mmap_base: UserAddress::new(TEST_BASE + 4 * PAGE_SIZE),
+            mmap_next: UserAddress::new(TEST_BASE + 4 * PAGE_SIZE),
+            mmap_limit: UserAddress::new(memory.end()),
+        },
+    );
     assert_eq!(
-        super::mm::brk(&memory, &mut state, TEST_BASE + 2 * PAGE_SIZE),
+        super::mm::brk(&memory, &(), &mut state, 0),
+        TEST_BASE as i64
+    );
+    assert_eq!(
+        super::mm::brk(&memory, &(), &mut state, TEST_BASE + 2 * PAGE_SIZE),
         (TEST_BASE + 2 * PAGE_SIZE) as i64
     );
     assert!(memory.is_mapped(UserAddress::new(TEST_BASE), 2 * PAGE_SIZE));
     // A mapping in the way refuses growth, as on KVM.
     memory.map(TEST_BASE + 3 * PAGE_SIZE, PAGE_SIZE, libc::PROT_READ);
     assert_eq!(
-        super::mm::brk(&memory, &mut state, TEST_BASE + 3 * PAGE_SIZE),
+        super::mm::brk(&memory, &(), &mut state, TEST_BASE + 3 * PAGE_SIZE),
         (TEST_BASE + 2 * PAGE_SIZE) as i64
     );
 }
@@ -1494,15 +1644,23 @@ fn mapping_handlers_run_on_the_test_memory() {
     state.mm.heap_base = TEST_BASE;
     state.mm.brk_limit = TEST_BASE + 2 * PAGE_SIZE;
     let memory = TestMemory::new();
-    memory.set_cursors(reverie::provider::Cursors {
-        program_break: UserAddress::new(TEST_BASE),
-        mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
-        mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
-        mmap_limit: UserAddress::new(memory.end()),
-    });
+    memory.set_cursors(
+        &(),
+        reverie::provider::Cursors {
+            program_break: UserAddress::new(TEST_BASE),
+            mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_limit: UserAddress::new(memory.end()),
+        },
+    );
     let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
     let anon = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
-    let mapped = super::mm::mmap(&memory, &mut state, &[0, PAGE_SIZE, rw, anon, u64::MAX, 0]);
+    let mapped = super::mm::mmap(
+        &memory,
+        &(),
+        &mut state,
+        &[0, PAGE_SIZE, rw, anon, u64::MAX, 0],
+    );
     assert!(mapped > 0, "{mapped}");
     let mapped = mapped as u64;
     assert!((TEST_BASE..memory.end()).contains(&mapped));
@@ -1514,6 +1672,7 @@ fn mapping_handlers_run_on_the_test_memory() {
     assert_eq!(outcome.result, 0);
     let grown = super::mm::mremap(
         &memory,
+        &(),
         &mut state,
         &[mapped, PAGE_SIZE, PAGE_SIZE, 0, 0, 0],
     );
@@ -1556,4 +1715,160 @@ fn placement_holds_over_many_layouts() {
             }
         }
     }
+}
+
+/// A shared file seen both ways, then replaced, unmapped and synced, all
+/// through the handlers over this memory.
+#[test]
+fn shared_file_handlers_run_on_the_test_memory() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    let root = TestDir::new();
+    let path = root.0.join("shared.bin");
+    std::fs::write(&path, vec![7u8; PAGE_SIZE as usize]).unwrap();
+    let mut state = test_state(&root.0);
+    state.mm.min_break = TEST_BASE;
+    state.mm.heap_base = TEST_BASE;
+    state.mm.brk_limit = TEST_BASE + 2 * PAGE_SIZE;
+    state.files.insert(
+        3,
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap(),
+    );
+    let memory = TestMemory::new();
+    memory.set_cursors(
+        &(),
+        reverie::provider::Cursors {
+            program_break: UserAddress::new(TEST_BASE),
+            mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_limit: UserAddress::new(memory.end()),
+        },
+    );
+    let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+    let shared = libc::MAP_SHARED as u64;
+    let at = TEST_BASE + 4 * PAGE_SIZE;
+    let args = [at, PAGE_SIZE, rw, shared | libc::MAP_FIXED as u64, 3, 0];
+    assert_eq!(
+        super::shared_file::mmap_with_shared_files(&memory, &mut state, &args, false, ()).unwrap(),
+        at as i64
+    );
+    assert!(memory.holds_retained_shared());
+    assert!(memory.contains_retained_shared(UserAddress::new(at), PAGE_SIZE as usize));
+    assert!(memory.range_holds_shared_file(UserAddress::new(at), PAGE_SIZE as usize));
+    {
+        let mut b = [0];
+        memory.read_exact(at, &mut b).unwrap();
+        assert_eq!(b, [7]);
+    }
+    // A guest write reaches the file, and msync syncs the real view.
+    memory.write_exact(at, &[9]).unwrap();
+    assert_eq!(
+        super::mm::msync(&memory, &[at, PAGE_SIZE, libc::MS_SYNC as u64, 0, 0, 0]).unwrap(),
+        0
+    );
+    assert_eq!(std::fs::read(&path).unwrap()[0], 9);
+    // A private replacement takes the shared path and clears the view.
+    let private = [
+        at,
+        PAGE_SIZE,
+        rw,
+        (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64,
+        u64::MAX,
+        0,
+    ];
+    assert_eq!(
+        super::shared_file::mmap_with_shared_files(&memory, &mut state, &private, false, ())
+            .unwrap(),
+        at as i64
+    );
+    assert!(!memory.holds_retained_shared());
+    memory.write_exact(at, &[3]).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap()[0],
+        9,
+        "the private page isn't the file"
+    );
+    // Shared again, then munmap through its own handler.
+    assert_eq!(
+        super::shared_file::mmap_with_shared_files(&memory, &mut state, &args, false, ()).unwrap(),
+        at as i64
+    );
+    assert_eq!(
+        super::mm::munmap_shared_file(&memory, at, PAGE_SIZE, ()).unwrap(),
+        0
+    );
+    assert!(!memory.holds_retained_shared());
+    assert!(!memory.is_mapped(UserAddress::new(at), PAGE_SIZE));
+}
+
+/// The layout wrapper itself over this memory: it routes a shared file to
+/// its handler and an ordinary call to the rest, under one transaction.
+#[test]
+fn the_layout_wrapper_runs_on_the_test_memory() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    let root = TestDir::new();
+    let path = root.0.join("wrapped.bin");
+    std::fs::write(&path, vec![5u8; PAGE_SIZE as usize]).unwrap();
+    let mut state = test_state(&root.0);
+    state.mm.min_break = TEST_BASE;
+    state.mm.heap_base = TEST_BASE;
+    state.mm.brk_limit = TEST_BASE + 2 * PAGE_SIZE;
+    state.files.insert(
+        3,
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap(),
+    );
+    let memory = TestMemory::new();
+    memory.set_cursors(
+        &(),
+        reverie::provider::Cursors {
+            program_break: UserAddress::new(TEST_BASE),
+            mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_limit: UserAddress::new(memory.end()),
+        },
+    );
+    let at = TEST_BASE + 4 * PAGE_SIZE;
+    let args = [
+        at,
+        PAGE_SIZE,
+        (libc::PROT_READ | libc::PROT_WRITE) as u64,
+        (libc::MAP_SHARED | libc::MAP_FIXED) as u64,
+        3,
+        0,
+    ];
+    let action = super::mm::execute_layout_syscall(
+        &memory,
+        &mut state,
+        libc::SYS_mmap as u64,
+        &args,
+        false,
+        |_| false,
+        |_, _| panic!("a shared file goes to its own handler"),
+    );
+    assert!(matches!(action, SyscallAction::Continue { .. }));
+    assert!(memory.holds_retained_shared());
+    // An ordinary layout call reaches the rest.
+    let mut reached = false;
+    let action = super::mm::execute_layout_syscall(
+        &memory,
+        &mut state,
+        libc::SYS_mprotect as u64,
+        &[at, PAGE_SIZE, 1, 0, 0, 0],
+        false,
+        |_| false,
+        |_, _| {
+            reached = true;
+            continue_with(0)
+        },
+    );
+    assert!(reached && matches!(action, SyscallAction::Continue { .. }));
 }

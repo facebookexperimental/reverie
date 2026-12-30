@@ -562,6 +562,23 @@ impl ProviderMemory<'_> {
     fn physical(&self, address: reverie::provider::UserAddress, length: u64) -> Option<u64> {
         self.0.user_range_to_guest(address.get(), length)
     }
+    fn stored_cursors(
+        &self,
+        cursors: reverie::provider::Cursors,
+    ) -> crate::memory::AllocationCursors {
+        let base = self
+            .physical(cursors.mmap_base, PAGE_SIZE)
+            .expect("the mapping base is backed");
+        let at = |user: reverie::provider::UserAddress| {
+            base.wrapping_add(user.get().wrapping_sub(cursors.mmap_base.get()))
+        };
+        crate::memory::AllocationCursors {
+            program_break: cursors.program_break.get(),
+            mmap_base: base,
+            mmap_next: at(cursors.mmap_next),
+            mmap_limit: at(cursors.mmap_limit),
+        }
+    }
 }
 
 impl reverie::provider::Mappings for ProviderMemory<'_> {
@@ -584,20 +601,8 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
             mmap_limit: at(cursors.mmap_limit),
         })
     }
-    fn set_cursors(&self, cursors: reverie::provider::Cursors) {
-        let base = self
-            .physical(cursors.mmap_base, PAGE_SIZE)
-            .expect("the mapping base is backed");
-        let at = |user: reverie::provider::UserAddress| {
-            base.wrapping_add(user.get().wrapping_sub(cursors.mmap_base.get()))
-        };
-        self.0
-            .set_allocation_cursors(crate::memory::AllocationCursors {
-                program_break: cursors.program_break.get(),
-                mmap_base: base,
-                mmap_next: at(cursors.mmap_next),
-                mmap_limit: at(cursors.mmap_limit),
-            });
+    fn set_cursors<'a>(&'a self, _edit: &Self::Edit<'a>, cursors: reverie::provider::Cursors) {
+        self.0.set_allocation_cursors(self.stored_cursors(cursors));
     }
     fn placement(&self) -> reverie::provider::Placement {
         let window = self.0.has_mmap_window();
@@ -784,6 +789,94 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
     }
     fn backs(&self, address: reverie::provider::UserAddress, length: u64) -> bool {
         self.physical(address, length).is_some()
+    }
+    type Error = crate::Error;
+    type Edit<'a>
+        = crate::memory::AllocationGuard<'a>
+    where
+        Self: 'a;
+    fn begin_edit(&self) -> Self::Edit<'_> {
+        self.0.allocation_guard()
+    }
+    fn holds_retained_shared(&self) -> bool {
+        self.0.contains_retained_shared()
+    }
+    fn range_holds_shared_file(&self, a: reverie::provider::UserAddress, l: usize) -> bool {
+        self.physical(a, l as u64)
+            .is_some_and(|p| self.0.range_contains_shared_file(p, l))
+    }
+    fn publish_shared_file<'a>(
+        &'a self,
+        edit: Self::Edit<'a>,
+        plan: reverie::provider::SharedFilePlan,
+    ) -> std::result::Result<(), crate::Error> {
+        let address = self
+            .physical(plan.address, plan.length as u64)
+            .ok_or_else(|| {
+                crate::Error::HostIo(std::io::Error::other(
+                    "the address is not a user address of this space",
+                ))
+            })?;
+        self.0.publish_shared_file_range(
+            edit,
+            crate::memory::SharedFileRangePlan {
+                address,
+                length: plan.length,
+                file: plan.file,
+                offset: plan.offset,
+                readable: plan.readable,
+                writable: plan.writable,
+                max_writable: plan.max_writable,
+                cursors: plan.cursors.map(|c| self.stored_cursors(c)),
+            },
+        )
+    }
+    fn publish_private<'a>(
+        &'a self,
+        edit: Self::Edit<'a>,
+        plan: reverie::provider::PrivatePlan<'_>,
+    ) -> std::result::Result<(), crate::Error> {
+        let address = self
+            .physical(plan.address, plan.length as u64)
+            .ok_or_else(|| {
+                crate::Error::HostIo(std::io::Error::other(
+                    "the address is not a user address of this space",
+                ))
+            })?;
+        self.0.publish_private_range(
+            edit,
+            crate::memory::PrivateRangePlan {
+                address,
+                length: plan.length,
+                contents: plan.contents,
+                permissions: plan.permissions.map(|p| (p.readable, p.writable)),
+                cursors: plan.cursors.map(|c| self.stored_cursors(c)),
+                provenance: plan.provenance.map(
+                    |reverie::provider::Provenance {
+                         file_offset,
+                         shared_anonymous,
+                     }| {
+                        crate::memory::MappingProvenance {
+                            file_offset,
+                            shared_anonymous,
+                        }
+                    },
+                ),
+            },
+        )
+    }
+    fn sync(
+        &self,
+        a: reverie::provider::UserAddress,
+        l: usize,
+        flags: i32,
+    ) -> std::result::Result<i64, crate::Error> {
+        let p = self.physical(a, l as u64).ok_or_else(|| {
+            crate::Error::HostIo(std::io::Error::other(
+                "the address is not a user address of this space",
+            ))
+        })?;
+        self.0.sync_shared_file_range(p, l, flags)
     }
 }
 

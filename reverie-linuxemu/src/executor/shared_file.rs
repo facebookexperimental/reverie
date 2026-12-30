@@ -9,10 +9,6 @@
 use std::os::fd::AsFd;
 
 use super::*;
-use crate::memory::AllocationGuard;
-use crate::memory::MappingProvenance;
-use crate::memory::PrivateRangePlan;
-use crate::memory::SharedFileRangePlan;
 
 fn unsupported_mmap(reason: &'static str) -> crate::Error {
     crate::Error::SharedFileCapability {
@@ -79,12 +75,12 @@ fn classify_shared_mmap_file(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-911): Review ordinary-file publication.
 // https://github.com/rrnewton/reverie/issues/891
-pub(super) fn mmap_with_shared_files(
-    memory: &mut GuestMemory,
+pub(super) fn mmap_with_shared_files<'a, M: Mappings<Error = crate::Error> + AddressSpace>(
+    memory: &'a M,
     state: &mut LoadedStaticElf,
     args: &[u64; 6],
     capture_output: bool,
-    allocation: AllocationGuard<'_>,
+    allocation: M::Edit<'a>,
 ) -> crate::Result<i64> {
     // x86-64's sys_mmap refuses an unaligned offset before anything else,
     // for an anonymous mapping too.
@@ -121,16 +117,16 @@ pub(super) fn mmap_with_shared_files(
     } else {
         super::MappingKind::of_descriptor(state, args[4] as libc::c_int, args[5])
     };
-    // A MAP_FIXED address is a user address; the bookkeeping below is by
-    // physical address, and the result is the user address.
+    // A MAP_FIXED address is a user address; the bookkeeping below also speaks user addresses.
     let address = if fixed {
-        let Some(address) = memory.user_range_to_guest(args[0], length) else {
+        if !memory.backs(UserAddress::new(args[0]), length) {
             return Ok(negative_errno(libc::ENOMEM));
-        };
-        address
+        }
+        args[0]
     } else {
         let map_32bit = args[3] & libc::MAP_32BIT as u64 != 0;
-        let Some(address) = super::place_mapping(memory, state, length, args[0], kind, map_32bit)
+        let Some(address) =
+            super::place_mapping_user(memory, state, length, args[0], kind, map_32bit)
         else {
             return Ok(negative_errno(libc::ENOMEM));
         };
@@ -139,10 +135,11 @@ pub(super) fn mmap_with_shared_files(
     let Some(end) = address.checked_add(length) else {
         return Ok(negative_errno(libc::ENOMEM));
     };
-    if noreplace && let Some(errno) = super::noreplace_error(memory, state, args, address, end) {
+    if noreplace && let Some(errno) = super::noreplace_error_user(memory, state, args, address, end)
+    {
         return Ok(negative_errno(errno));
     }
-    if address < BOOT_RESERVED_END || end > cursors(memory).mmap_limit {
+    if !memory.can_map(UserAddress::new(address), length) {
         return Ok(negative_errno(libc::ENOMEM));
     }
     // An unknown mapping type is refused only after placement, as in do_mmap;
@@ -154,7 +151,10 @@ pub(super) fn mmap_with_shared_files(
         return Ok(negative_errno(libc::ENOMEM));
     };
     let ordinary_shared = !is_anonymous && is_shared;
-    if is_anonymous && is_shared && memory.range_contains_shared_file(address, length) {
+    if is_anonymous
+        && is_shared
+        && memory.range_holds_shared_file(UserAddress::new(address), length)
+    {
         // Retiring the last ordinary file releases its single-vCPU domain.
         // This bounded path does not establish that replacing a file view by
         // shared anonymous memory preserves every guarantee of that domain.
@@ -166,11 +166,11 @@ pub(super) fn mmap_with_shared_files(
     // fresh private backing marked shared; the next fork moves it into its own
     // shmem object, as for a new shared anonymous mapping (see
     // `GuestMemory::share_anonymous_memory_for_fork`).
-    let replaces_file = memory.range_contains_retained_shared(address, length);
+    let replaces_file = memory.contains_retained_shared(UserAddress::new(address), length);
     if !ordinary_shared && !replaces_file {
         // This branch cannot zero an outgoing file view. Keep the existing
         // private/anonymous personality, including its flag and errno rules.
-        let result = mmap(&ProviderMemory(memory), state, args);
+        let result = mmap(memory, &allocation, state, args);
 
         drop(allocation);
         return Ok(result);
@@ -201,9 +201,9 @@ pub(super) fn mmap_with_shared_files(
         | libc::MAP_EXECUTABLE
         | libc::MAP_NORESERVE) as u64;
     let writable = prot & libc::PROT_WRITE as u64 != 0;
-    let mut cursors = cursors(memory);
+    let mut cursors = user_cursors(memory);
     if !fixed {
-        cursors.mmap_next = cursors.mmap_next.max(end);
+        cursors.mmap_next = cursors.mmap_next.max(UserAddress::new(end));
     }
 
     if ordinary_shared {
@@ -294,10 +294,10 @@ pub(super) fn mmap_with_shared_files(
             Ok(file) => file,
             Err(error) => return Ok(io_error(error)),
         };
-        memory.publish_shared_file_range(
+        memory.publish_shared_file(
             allocation,
-            SharedFileRangePlan {
-                address,
+            reverie::provider::SharedFilePlan {
+                address: UserAddress::new(address),
                 length,
                 file,
                 offset: args[5],
@@ -309,8 +309,8 @@ pub(super) fn mmap_with_shared_files(
         )?;
         // The view's protection, which the publication gave as access alone,
         // and what it maps, for the list of mappings (`mapping_list`).
-        memory.describe_mapping(
-            address,
+        memory.describe_backed(
+            UserAddress::new(address),
             length as u64,
             Some(prot as u8),
             super::new_mapping_flags(flags, prot, &state.host_vm_facts),
@@ -362,32 +362,33 @@ pub(super) fn mmap_with_shared_files(
                 )
             })
         } else if is_shared {
-            super::mapping_list::MappedObject::shared_anonymous(
-                memory.physical_to_user(address).unwrap_or(address),
-            )
+            super::mapping_list::MappedObject::shared_anonymous(address)
         } else {
             None
         };
-        memory.publish_private_range(
+        memory.publish_private(
             allocation,
-            PrivateRangePlan {
-                address,
+            reverie::provider::PrivatePlan {
+                address: UserAddress::new(address),
                 length,
                 contents: file_bytes.as_deref(),
-                permissions: Some((prot != libc::PROT_NONE as u64, writable)),
+                permissions: Some(reverie::provider::Permissions {
+                    readable: prot != libc::PROT_NONE as u64,
+                    writable,
+                }),
                 cursors: Some(cursors),
                 // Recorded with the installation, before the publication
                 // releases the allocation transaction: another thread's
                 // MADV_DONTNEED or fork would otherwise see the new mapping
                 // as private anonymous memory.
-                provenance: Some(MappingProvenance {
+                provenance: Some(reverie::provider::Provenance {
                     file_offset: kind.file_offset(),
                     shared_anonymous: is_anonymous && is_shared,
                 }),
             },
         )?;
-        memory.describe_mapping(
-            address,
+        memory.describe_backed(
+            UserAddress::new(address),
             length as u64,
             Some(prot as u8),
             super::new_mapping_flags(flags, prot, &state.host_vm_facts),
@@ -399,16 +400,16 @@ pub(super) fn mmap_with_shared_files(
     // Both publications installed these cursors under the transaction, and
     // the transaction is released by now, so writing them again here could
     // undo another thread's break or move mmap_next backwards.
-    Ok(memory.physical_to_user(address).unwrap_or(address) as i64)
+    Ok(address as i64)
 }
 
 /// Preserve legacy invalid-argument precedence before a valid file history
 /// reaches the explicit unsupported remap boundary. No read or copy occurs.
-pub(super) fn remap_requires_shared_capability(
-    memory: &GuestMemory,
+pub(super) fn remap_requires_shared_capability<M: Mappings + AddressSpace>(
+    memory: &M,
     _state: &LoadedStaticElf,
     args: &[u64; 6],
-    contains: fn(&GuestMemory, u64, usize) -> bool,
+    contains: fn(&M, u64, usize) -> bool,
 ) -> bool {
     let Some(old_length) = align_up(args[1], PAGE_SIZE) else {
         return false;
@@ -424,16 +425,16 @@ pub(super) fn remap_requires_shared_capability(
         || !args[0].is_multiple_of(PAGE_SIZE)
         || flags & !allowed != 0
         || (fixed && flags & libc::MREMAP_MAYMOVE as u64 == 0)
-        || !range_is_valid(&ProviderMemory(memory), args[0], old_length)
+        || !range_is_valid(memory, args[0], old_length)
     {
         return false;
     }
     // The source and destination are user addresses (a window's, in Linux's
-    // layout); the mapping metadata below is by physical address.
-    let Some(source) = memory.user_range_to_guest(args[0], old_length) else {
-        return false;
-    };
-    if !memory.user_range_is_mapped(source, old_length) {
+    // layout).
+    let source = args[0];
+    if !memory.backs(UserAddress::new(source), old_length)
+        || !memory.is_mapped(UserAddress::new(source), old_length)
+    {
         return false;
     }
     let mut destination = None;
@@ -441,12 +442,12 @@ pub(super) fn remap_requires_shared_capability(
         if !args[4].is_multiple_of(PAGE_SIZE) {
             return false;
         }
-        let Some(start) = memory.user_range_to_guest(args[4], new_length) else {
+        if !memory.backs(UserAddress::new(args[4]), new_length) {
             return false;
-        };
+        }
+        let start = args[4];
         let end = start + new_length;
-        if start < BOOT_RESERVED_END
-            || end > cursors(memory).mmap_limit
+        if !memory.can_map(UserAddress::new(start), new_length)
             || (start < source + old_length && source < end)
         {
             return false;
@@ -494,7 +495,7 @@ mod tests {
     ) -> crate::Result<i64> {
         let owner = memory.clone();
         let allocation = owner.allocation_guard();
-        mmap_with_shared_files(memory, state, &args, capture, allocation)
+        mmap_with_shared_files(&ProviderMemory(memory), state, &args, capture, allocation)
     }
 
     fn bytes(memory: &GuestMemory, address: u64, length: usize) -> Vec<u8> {

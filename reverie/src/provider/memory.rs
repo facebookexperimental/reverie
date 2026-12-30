@@ -632,7 +632,7 @@ pub trait Mappings: MappingRecords {
     /// The allocator's cursors, once a loader set them.
     fn cursors(&self) -> Option<Cursors>;
     /// Replaces the allocator's cursors.
-    fn set_cursors(&self, cursors: Cursors);
+    fn set_cursors<'a>(&'a self, edit: &Self::Edit<'a>, cursors: Cursors);
     /// Which ranges this space can back.
     fn placement(&self) -> Placement;
     /// A free range of `length` bytes inside `[start, end)`, the lowest or
@@ -711,4 +711,89 @@ pub trait Mappings: MappingRecords {
     fn is_mapped(&self, address: UserAddress, length: u64) -> bool;
     /// Whether the space backs the range whole, as one run of user addresses.
     fn backs(&self, address: UserAddress, length: u64) -> bool;
+    /// What a publication fails with.
+    type Error;
+    /// One layout transaction. A publication consumes it, since an
+    /// implementation may have to release it before it publishes.
+    type Edit<'a>
+    where
+        Self: 'a;
+    /// Begins a layout transaction.
+    fn begin_edit(&self) -> Self::Edit<'_>;
+    /// Whether any page is a shared view only a publication can retire.
+    fn holds_retained_shared(&self) -> bool;
+    /// Whether a range holds a shared view of an ordinary file.
+    fn range_holds_shared_file(&self, address: UserAddress, length: usize) -> bool;
+    /// Publishes a shared view of a file, installing the plan's cursors with
+    /// it. The plan is the only way cursors move here, since the transaction
+    /// is released by the time this returns.
+    fn publish_shared_file<'a>(
+        &'a self,
+        edit: Self::Edit<'a>,
+        plan: SharedFilePlan,
+    ) -> Result<(), Self::Error>;
+    /// Publishes private memory over a range, or retires it, with the plan's
+    /// cursors installed the same way.
+    fn publish_private<'a>(
+        &'a self,
+        edit: Self::Edit<'a>,
+        plan: PrivatePlan<'_>,
+    ) -> Result<(), Self::Error>;
+    /// Writes a range's shared pages back, as `msync` asks.
+    fn sync(&self, address: UserAddress, length: usize, flags: i32) -> Result<i64, Self::Error>;
+}
+
+/// A shared view of a file to publish.
+pub struct SharedFilePlan {
+    /// Where the view goes.
+    pub address: UserAddress,
+    /// Its length in bytes.
+    pub length: usize,
+    /// The file.
+    pub file: std::os::fd::OwnedFd,
+    /// The file offset of its first byte.
+    pub offset: u64,
+    /// Whether the guest may read it.
+    pub readable: bool,
+    /// Whether the guest may write it.
+    pub writable: bool,
+    /// Whether writing could ever be allowed.
+    pub max_writable: bool,
+    /// The cursors to install with it.
+    pub cursors: Option<Cursors>,
+}
+
+/// Private memory to publish over a range, or a range to retire.
+pub struct PrivatePlan<'a> {
+    /// The range's start.
+    pub address: UserAddress,
+    /// Its length in bytes.
+    pub length: usize,
+    /// Its contents, zeroes where there are none.
+    pub contents: Option<&'a [u8]>,
+    /// Readable and writable, or nothing to retire user access without
+    /// zeroing the outgoing file.
+    pub permissions: Option<Permissions>,
+    /// The cursors to install with it.
+    pub cursors: Option<Cursors>,
+    /// What a new mapping maps, recorded with the installation.
+    pub provenance: Option<Provenance>,
+}
+
+/// What a new mapping lets the guest do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Permissions {
+    /// The guest may read it.
+    pub readable: bool,
+    /// The guest may write it.
+    pub writable: bool,
+}
+
+/// What a new mapping maps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Provenance {
+    /// The file offset of its first byte, where it maps a file.
+    pub file_offset: Option<u64>,
+    /// Whether it's shared anonymous memory.
+    pub shared_anonymous: bool,
 }
