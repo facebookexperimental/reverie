@@ -398,7 +398,8 @@ impl<L: Tool + 'static> TracedTask<L> {
             image: scope_image.map(|(_, image)| image),
             unavailable: StdMutex::new(None),
         };
-        let context = NativeCallContext::with_input(input, operation);
+        let context = NativeCallContext::with_input(input, operation)
+            .with_lifecycle(self.begin_lifecycle_call(nr as u64, *request.args()));
         self.injected_syscalls += 1;
         let result = host_linux::HostLinux::<L>::with_input(&context)
             .execute(self.tid, &request, self)

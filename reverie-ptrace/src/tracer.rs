@@ -866,7 +866,11 @@ impl PtracerWaitOwner {
                         };
                     }
                     Ok(Wait::Stopped(stopped, event)) => {
-                        panic!("Task {stopped:?} unexpected stop event {event:?}")
+                        tracing::error!("unexpected stop reaping {stopped:?}: {event:?}");
+                        // A dropped call can leave the task stopped where
+                        // nobody expected it. That ends the run by name
+                        // rather than aborting the tracer.
+                        return Err(TraceError::from(nix::errno::Errno::EIO));
                     }
                     Err(TraceError::Died(zombie)) => {
                         wait = owner.wait_driver(owner.zombie_driver(zombie));
@@ -1060,6 +1064,8 @@ thread_local! {
     static FORCE_GROUP_STOP_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GROUP_STOP_CONTROL: std::cell::RefCell<Option<Arc<GroupStopControl>>> = const { std::cell::RefCell::new(None) };
     static NATIVE_SIGSTOP_ERROR: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
+    static LIFECYCLE_EVENTS_FOR_TEST: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<reverie::provider::lifecycle::LifecycleEvent>>>>> = const { std::cell::RefCell::new(None) };
+    static LIFECYCLE_OBSERVER_FOR_TEST: std::cell::RefCell<Option<reverie::provider::lifecycle::LifecycleObserver>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1438,6 +1444,7 @@ pub(crate) enum OrdinaryTerminal {
 #[derive(Default)]
 struct CallbackExitPause {
     after_receipt: bool,
+    force: bool,
     received: StdMutex<Option<(Pid, ExitStatus)>>,
     entered: AtomicBool,
     released: AtomicBool,
@@ -1534,10 +1541,11 @@ async fn pause_callback_exit_for_test(
 ) {
     if let Some(control) = CALLBACK_EXIT_PAUSE.with(|slot| slot.borrow().clone())
         && control.after_receipt == received.is_some()
-        && session.callback_diagnostics().iter().any(|record| {
-            record.origin().tid == tid
-                && record.decision() == crate::PtraceCallbackDecision::AwaitingOwner
-        })
+        && (control.force
+            || session.callback_diagnostics().iter().any(|record| {
+                record.origin().tid == tid
+                    && record.decision() == crate::PtraceCallbackDecision::AwaitingOwner
+            }))
     {
         // Before resume: holds the actual EXIT capability. After receipt: holds
         // an actual terminal result before retirement is acknowledged; the
@@ -4482,6 +4490,9 @@ pub struct TracerBuilder<T: Tool + 'static> {
     /// Whether to collect general ptrace activity statistics.
     backend_stats_request: BackendStatsRequest,
 
+    /// Who hears each lifecycle record open and close.
+    lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
+
     #[cfg(all(test, target_arch = "x86_64"))]
     clock_test_launcher_branches: u64,
 
@@ -4505,6 +4516,7 @@ impl<T: Tool + 'static> TracerBuilder<T> {
             sequentialized_guest: false,
             injected_syscall_trap: None,
             backend_stats_request: BackendStatsRequest::DISABLED,
+            lifecycle_observer: None,
             #[cfg(all(test, target_arch = "x86_64"))]
             clock_test_launcher_branches: 0,
             #[cfg(test)]
@@ -4547,6 +4559,17 @@ impl<T: Tool + 'static> TracerBuilder<T> {
     /// Enables or disables general ptrace activity statistics for this run.
     pub fn backend_stats(mut self, request: BackendStatsRequest) -> Self {
         self.backend_stats_request = request;
+        self
+    }
+
+    /// Has `observer` hear every lifecycle record this run opens and closes.
+    /// A call the tracer already stops for is recorded either way; the
+    /// observer only decides whether anyone hears about it.
+    pub fn lifecycle_observer(
+        mut self,
+        observer: reverie::provider::lifecycle::LifecycleObserver,
+    ) -> Self {
+        self.lifecycle_observer = Some(observer);
         self
     }
 
@@ -4760,6 +4783,7 @@ impl<T: Tool + 'static> TracerBuilder<T> {
             config,
             TracedTaskOptions {
                 reserved_input,
+                lifecycle_observer: self.lifecycle_observer.clone(),
                 command_bootstrap: true,
                 events: &events,
                 injected_syscall_trap: self.injected_syscall_trap,
@@ -5100,6 +5124,11 @@ where
                 config,
                 TracedTaskOptions {
                     reserved_input,
+                    #[cfg(test)]
+                    lifecycle_observer: LIFECYCLE_OBSERVER_FOR_TEST
+                        .with(|slot| slot.borrow().clone()),
+                    #[cfg(not(test))]
+                    lifecycle_observer: None,
                     command_bootstrap: false,
                     events: &events,
                     injected_syscall_trap: None,
@@ -5439,6 +5468,8 @@ mod tests {
     impl Drop for FatalReapObservationScope {
         fn drop(&mut self) {
             FATAL_REAP_CHRONOLOGY.with(|slot| *slot.borrow_mut() = None);
+            LIFECYCLE_EVENTS_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+            LIFECYCLE_OBSERVER_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
             FATAL_REAP_OBSERVATIONS.with(|slot| *slot.borrow_mut() = None);
             FATAL_REAP_IDENTITIES.with(|slot| *slot.borrow_mut() = None);
             FATAL_ROOT_OBSERVER.with(|slot| *slot.borrow_mut() = None);
@@ -6337,7 +6368,7 @@ mod tests {
                     "fixture did not queue the old signal across actual exec"
                 );
             }
-            if matches!(self.timer_mode, 1 | 2) {
+            if matches!(self.timer_mode, 1 | 2 | 8) {
                 guest
                     .set_timer(reverie::TimerSchedule::Rcbs(100_000))
                     .unwrap();
@@ -6359,7 +6390,9 @@ mod tests {
             Ok(())
         }
         fn subscriptions(config: &(bool, u8)) -> Subscription {
-            if config.1 == 0 || config.1 >= 3 {
+            if config.1 == 8 {
+                [Sysno::execve].into_iter().collect()
+            } else if config.1 == 0 || config.1 >= 3 {
                 [Sysno::getpgid].into_iter().collect()
             } else {
                 Subscription::none()
@@ -7677,6 +7710,8 @@ mod tests {
             fn drop(&mut self) {
                 EXIT_RESUME_CONTROL.with(|slot| *slot.borrow_mut() = None);
                 FATAL_REAP_CHRONOLOGY.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_EVENTS_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_OBSERVER_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
             }
         }
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -7873,6 +7908,111 @@ mod tests {
         assert!(terminal.queued_raw_statuses().is_empty());
     }
 
+    /// Signal 9 releases a held exit stop before its status is read, so
+    /// the exit ran and no stop showed its result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unread_exit_stop_records_an_unknown_ending() {
+        #[derive(Default)]
+        struct ExitTool;
+        #[reverie::tool]
+        impl Tool for ExitTool {
+            type GlobalState = ();
+            type ThreadState = ();
+            fn subscriptions(_config: &()) -> Subscription {
+                [Sysno::exit].into_iter().collect()
+            }
+            async fn handle_syscall_event<G: Guest<Self>>(
+                &self,
+                guest: &mut G,
+                syscall: Syscall,
+            ) -> Result<i64, Error> {
+                Ok(guest.inject(syscall).await?)
+            }
+        }
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                CALLBACK_EXIT_PAUSE.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_EVENTS_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_OBSERVER_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _clear = Clear;
+        arm_lifecycle_observer();
+        let pause = Arc::new(CallbackExitPause {
+            force: true,
+            ..CallbackExitPause::default()
+        });
+        CALLBACK_EXIT_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause.clone()));
+        let tracer = spawn_fn::<ExitTool, _>(|| {
+            // A live worker, or signal 9 is ignored once the process is
+            // already ending and the status stays readable.
+            std::thread::spawn(|| {
+                loop {
+                    std::thread::park();
+                }
+            });
+            unsafe {
+                libc::syscall(libc::SYS_exit, 3);
+            }
+        })
+        .await
+        .unwrap();
+        let root = tracer.guest_pid();
+        let mut completion = Box::pin(tracer.wait_with_output());
+        while !pause.entered.load(Ordering::SeqCst) {
+            tokio::select! {
+                _ = &mut completion => panic!("the exit stop wasn't held"),
+                () = pause.changed.notified() => {}
+            }
+        }
+        unsafe {
+            libc::kill(root.as_raw(), libc::SIGKILL);
+        }
+        pause.released.store(true, Ordering::SeqCst);
+        pause.changed.notify_waiters();
+        let (output, _) = completion.await.unwrap();
+        assert_eq!(output.status, ExitStatus::Signaled(Signal::SIGKILL, false));
+        use reverie::provider::lifecycle::*;
+        let records = LIFECYCLE_EVENTS_FOR_TEST
+            .with(|slot| slot.borrow().clone())
+            .expect("observer armed");
+        let records = records.lock().unwrap();
+        assert!(
+            records.iter().any(|event| matches!(
+                event,
+                LifecycleEvent::Closed(ClosedRecord::Call {
+                    key: CallKey { task: TaskKey::Minted { tid, .. }, .. },
+                    kind: CallKind::Exit,
+                    close: CallClose::ResultNotSeen,
+                    ..
+                }) if *tid == root
+            )),
+            "the exit ran unseen: {records:?}"
+        );
+        assert!(
+            records.iter().any(|event| matches!(
+                event,
+                LifecycleEvent::Closed(ClosedRecord::Task {
+                    key: TaskKey::Minted { tid, .. },
+                    close: TaskClose::NotSeen(None),
+                    ..
+                }) if *tid == root
+            )),
+            "{records:?}"
+        );
+    }
+    fn arm_lifecycle_observer() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        LIFECYCLE_EVENTS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(events));
+        LIFECYCLE_OBSERVER_FOR_TEST.with(|slot| {
+            *slot.borrow_mut() = Some(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event)
+            }))
+        });
+    }
+
     /// The exit hooks after a nonleader exec thread took the leader's PID
     /// through de_thread and died before its exec stop. Each Tool thread
     /// state gets exactly one on_exit_thread, both under the leader's PID:
@@ -7908,6 +8048,58 @@ mod tests {
         let process_exits = matching(&|event| event.0 == 3 && event.1 == root);
         let hooks_under_leader = matching(&|event| event.0 == 2 && event.1 == root);
         let events_of = |hooks: &[(usize, _)]| hooks.iter().map(|hook| hook.1).collect::<Vec<_>>();
+        // Both lives, and the exec that never finished. The leader ends
+        // with its own exit stop, not the final status.
+        if let Some(records) = LIFECYCLE_EVENTS_FOR_TEST.with(|slot| slot.borrow().clone()) {
+            use reverie::provider::lifecycle::*;
+            let records = records.lock().unwrap();
+            let closed: Vec<_> = records
+                .iter()
+                .filter_map(|event| match event {
+                    LifecycleEvent::Closed(record) => Some(record),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                closed.iter().any(|record| matches!(
+                    record,
+                    ClosedRecord::Call {
+                        kind: CallKind::Exec,
+                        close: CallClose::CallerGone,
+                        ..
+                    }
+                )),
+                "the lost exec: {closed:?}"
+            );
+            assert_eq!(
+                closed
+                    .iter()
+                    .filter(|record| matches!(record, ClosedRecord::Task { .. }))
+                    .count(),
+                2,
+                "both lives: {closed:?}"
+            );
+            assert!(
+                closed.iter().any(|record| matches!(
+                    record,
+                    ClosedRecord::Task {
+                        close: TaskClose::NotSeen(Some(ExitStatus::Exited(0))),
+                        ..
+                    }
+                )),
+                "the leader's own exit stop: {closed:?}"
+            );
+            assert!(
+                closed.iter().any(|record| matches!(
+                    record,
+                    ClosedRecord::Task {
+                        close: TaskClose::Signal(9),
+                        ..
+                    }
+                )),
+                "the lost worker: {closed:?}"
+            );
+        }
         assert_eq!(
             events_of(&hooks_under_leader),
             vec![
@@ -7965,6 +8157,15 @@ mod tests {
     /// reports as a run that finished before its gate.
     #[tokio::test(flavor = "current_thread")]
     async fn ordinary_nonleader_exec_killed_after_exec_report_completes_with_the_kill() {
+        killed_after_exec_report(1).await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_workers_records_keep_both_statuses() {
+        arm_lifecycle_observer();
+        assert!(LIFECYCLE_EVENTS_FOR_TEST.with(|slot| slot.borrow().is_some()));
+        killed_after_exec_report(8).await;
+    }
+    async fn killed_after_exec_report(mode: u8) {
         /// The state letter of this process's thread `tid`, from its stat.
         fn thread_state(tid: libc::pid_t) -> Option<u8> {
             let stat = std::fs::read(format!("/proc/self/task/{tid}/stat")).ok()?;
@@ -7977,6 +8178,8 @@ mod tests {
                 EXEC_REPORT_HOLD.with(|slot| *slot.borrow_mut() = None);
                 EXIT_RESUME_CONTROL.with(|slot| *slot.borrow_mut() = None);
                 FATAL_REAP_CHRONOLOGY.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_EVENTS_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_OBSERVER_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
             }
         }
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -8018,7 +8221,7 @@ mod tests {
                     }
                 }
             },
-            (false, 1),
+            (false, mode),
             true,
         )
         .await
@@ -8337,6 +8540,12 @@ mod tests {
         AfterExecStop,
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_workers_records_after_an_unexpected_stop() {
+        arm_lifecycle_observer();
+        assert!(LIFECYCLE_EVENTS_FOR_TEST.with(|slot| slot.borrow().is_some()));
+        unexpected_nonexit_mode(false, true, GuestExecThread::RawClone, 8).await;
+    }
     async fn unexpected_nonexit_stops_after_exit_resume(
         second_step: bool,
         force_exec_report: bool,
@@ -8354,6 +8563,14 @@ mod tests {
         force_exec_report: bool,
         thread: GuestExecThread,
     ) {
+        unexpected_nonexit_mode(second_step, force_exec_report, thread, 1).await
+    }
+    async fn unexpected_nonexit_mode(
+        second_step: bool,
+        force_exec_report: bool,
+        thread: GuestExecThread,
+        mode: u8,
+    ) {
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {
@@ -8361,6 +8578,8 @@ mod tests {
                 EXIT_RESUME_RETIREMENT_BYPASS.with(|slot| *slot.borrow_mut() = None);
                 EXIT_RESUME_CONTROL.with(|slot| *slot.borrow_mut() = None);
                 FATAL_REAP_CHRONOLOGY.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_EVENTS_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
+                LIFECYCLE_OBSERVER_FOR_TEST.with(|slot| *slot.borrow_mut() = None);
             }
         }
         let hold = LeaderStepExitHoldGuard::arm();
@@ -8407,7 +8626,7 @@ mod tests {
                     }
                 }
             },
-            (false, 1),
+            (false, mode),
             true,
         )
         .await

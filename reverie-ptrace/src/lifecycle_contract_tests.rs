@@ -327,3 +327,611 @@ fn lifecycle_contract_ptrace() {
     }
     assert!(failures.is_empty(), "ptrace rows failed: {failures:?}");
 }
+
+static FORK_TOOK_EFFECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Debug, Default)]
+struct DropFirstFork;
+
+#[reverie::tool]
+impl Tool for DropFirstFork {
+    type GlobalState = LifecycleGlobal;
+    type ThreadState = ();
+
+    fn subscriptions(_config: &u8) -> Subscription {
+        Subscription::all_syscalls()
+    }
+
+    async fn handle_syscall_event<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        syscall: Syscall,
+    ) -> Result<i64, Error> {
+        use futures::Future;
+        use futures::FutureExt;
+        if matches!(syscall, Syscall::Fork(_)) {
+            // The question this slice has to answer first: can the tracer
+            // carry on after a Tool drops a lifecycle call, or does the
+            // run fail? The record's ending depends on it.
+            let mode = std::env::var("REVERIE_DROPPED_FORK_RETURN").unwrap_or_default();
+            let dropped = if mode == "2" {
+                // Poll, let the child appear, then poll again so the
+                // tracer handles it and closes the fork's record while
+                // the parent is still mid-call. Dropping here is the
+                // window a record-based guard can't see.
+                let mut call = Box::pin(guest.inject(syscall));
+                let waker = futures::task::noop_waker();
+                let mut cx = std::task::Context::from_waker(&waker);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the child never appeared"
+                    );
+                    if call.as_mut().poll(&mut cx).is_ready() {
+                        // The fork finished first; the outer test retries.
+                        std::process::exit(42);
+                    }
+                    if FORK_TOOK_EFFECT.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                None
+            } else {
+                guest.inject(syscall).now_or_never()
+            };
+            println!(
+                "dropped fork completed synchronously: {}",
+                dropped.is_some()
+            );
+            if mode == "3" {
+                guest
+                    .tail_inject(reverie::syscalls::Getpid::default())
+                    .await;
+            }
+            if mode == "1" {
+                // Let the fork's stop arrive, so returning can't win by timing.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                return Ok(0);
+            }
+            return Ok(guest.inject(reverie::syscalls::Getpid::default()).await?);
+        }
+        Ok(guest.inject(syscall).await?)
+    }
+}
+
+#[test]
+fn a_dropped_fork_ends_a_returning_callback_too() {
+    dropped_fork_ends_the_run(1);
+}
+
+#[test]
+fn a_fork_dropped_after_its_child_appeared_ends_the_run_by_name() {
+    dropped_fork_ends_the_run(2);
+}
+
+#[test]
+fn a_tail_injection_after_a_dropped_fork_ends_the_run_by_name() {
+    dropped_fork_ends_the_run(3);
+}
+
+#[test]
+fn a_dropped_fork_ends_the_run_by_name() {
+    dropped_fork_ends_the_run(0);
+}
+
+fn dropped_fork_ends_the_run(returning: u8) {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let mut tries = 0;
+        let output = loop {
+            tries += 1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(match returning {
+                1 => "lifecycle_contract_tests::a_dropped_fork_ends_a_returning_callback_too",
+                2 => {
+                    "lifecycle_contract_tests::a_fork_dropped_after_its_child_appeared_ends_the_run_by_name"
+                }
+                3 => {
+                    "lifecycle_contract_tests::a_tail_injection_after_a_dropped_fork_ends_the_run_by_name"
+                }
+                _ => "lifecycle_contract_tests::a_dropped_fork_ends_the_run_by_name",
+            })
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(
+                "REVERIE_DROPPED_FORK_RETURN",
+                match returning { 1 => "1", 2 => "2", 3 => "3", _ => "" },
+            )
+            .output()
+            .unwrap();
+            if returning != 2 || output.status.code() != Some(42) {
+                break output;
+            }
+            assert!(tries < 20, "the window was never reached");
+        };
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("the Tool dropped an issued lifecycle call"),
+            "{text}"
+        );
+        return;
+    }
+    let scratch = Scratch::new("ptrace-drop");
+    let guest = compile_guest(&scratch.0);
+    let guest = guest.to_str().unwrap().to_owned();
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut cmd = reverie::process::Command::new(&guest);
+    cmd.args([guest.as_str(), Scenario::Fork.name()])
+        .stdout(reverie::process::Stdio::piped())
+        .stderr(reverie::process::Stdio::piped());
+    let result = crate::testing::run_tokio_test(async move {
+        let tracer = crate::TracerBuilder::<DropFirstFork>::new(cmd)
+            .config(0)
+            .lifecycle_observer(std::sync::Arc::new(move |event| {
+                if matches!(
+                    event,
+                    reverie::provider::lifecycle::LifecycleEvent::Closed(
+                        reverie::provider::lifecycle::ClosedRecord::Call {
+                            kind: reverie::provider::lifecycle::CallKind::Fork,
+                            close: reverie::provider::lifecycle::CallClose::TookEffect(_),
+                            ..
+                        }
+                    )
+                ) {
+                    FORK_TOOK_EFFECT.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                sink.lock().unwrap().push(event)
+            }))
+            .spawn()
+            .await?;
+        tracer.wait_with_output().await
+    });
+    println!("dropped fork run: {result:?}");
+    let error = result.expect_err("the run must end");
+    assert!(
+        format!("{error:?}").contains("the Tool dropped an issued lifecycle call"),
+        "{error:?}"
+    );
+    // The fork's own record, not just the run's failure: a context the
+    // Tool dropped closes as backend failure where the callback failed.
+    let events = events.lock().unwrap();
+    println!("dropped fork events: {events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            reverie::provider::lifecycle::LifecycleEvent::Closed(
+                reverie::provider::lifecycle::ClosedRecord::Call {
+                    kind: reverie::provider::lifecycle::CallKind::Fork,
+                    close: reverie::provider::lifecycle::CallClose::BackendFailure
+                        | reverie::provider::lifecycle::CallClose::TookEffect(_),
+                    ..
+                }
+            )
+        )),
+        "{events:?}"
+    );
+    if returning == 2 {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                reverie::provider::lifecycle::LifecycleEvent::Closed(
+                    reverie::provider::lifecycle::ClosedRecord::Call {
+                        kind: reverie::provider::lifecycle::CallKind::Fork,
+                        close: reverie::provider::lifecycle::CallClose::TookEffect(_),
+                        ..
+                    }
+                )
+            )),
+            "the child never appeared, so this never reached the window: {events:?}"
+        );
+    }
+}
+
+/// A worker's exec cancels the leader's injected vfork-style clone.
+/// Linux killed that call, not the Tool, so the new image must run.
+#[test]
+fn a_workers_exec_doesnt_refuse_the_new_image() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "lifecycle_contract_tests::a_workers_exec_doesnt_refuse_the_new_image",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let scratch = Scratch::new("ptrace-worker-exec");
+    let source = scratch.0.join("guest.c");
+    let guest = scratch.0.join("guest");
+    std::fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
+static volatile int started; static pid_t parent_pid;
+static int child(void *p) { started = 1; while (getppid() == parent_pid) usleep(1000); _exit(0); }
+static void *worker(void *p) {
+    while (!started) usleep(1000);
+    execl("/bin/true", "true", (char*)0);
+    _exit(3);
+}
+static char stack[65536];
+int main(void) {
+    parent_pid = getpid();
+    pthread_t t; pthread_create(&t, 0, worker, 0);
+    clone(child, stack + sizeof stack, CLONE_VM|CLONE_VFORK|SIGCHLD, 0);
+    return 4;
+}
+"#,
+    )
+    .unwrap();
+    let cc = std::process::Command::new("cc")
+        .args(["-O2", "-pthread"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let mut cmd = reverie::process::Command::new(&guest);
+    cmd.stdout(reverie::process::Stdio::piped())
+        .stderr(reverie::process::Stdio::piped());
+    let result = crate::testing::run_tokio_test(async move {
+        let tracer = crate::TracerBuilder::<DropFirstFork>::new(cmd)
+            .config(0)
+            .lifecycle_observer(std::sync::Arc::new(|_| {}))
+            .spawn()
+            .await?;
+        tracer.wait_with_output().await
+    });
+    let (output, _global) = result.expect("the new image must run");
+    assert!(matches!(output.status, ExitStatus::Exited(0)), "{output:?}");
+}
+
+/// Records for calls the tracer already stops for, with nothing opted in.
+/// The guest's own witness lines say the events really happened, so a
+/// missing record can't hide behind a quiet guest.
+#[test]
+fn stopped_for_calls_close_their_records() {
+    use reverie::provider::lifecycle::*;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("lifecycle_contract_tests::stopped_for_calls_close_their_records")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let scratch = Scratch::new("ptrace-records");
+    let guest = compile_guest(&scratch.0);
+    let guest = guest.to_str().unwrap().to_owned();
+    // Mode::Inject subscribes to everything, so the tracer stops for the
+    // call without the early-stop switch this slice doesn't add yet.
+    let inject = Mode::ALL
+        .iter()
+        .position(|mode| *mode == Mode::Inject)
+        .unwrap() as u8;
+    for scenario in [Scenario::Fork, Scenario::ExecFailed, Scenario::ForkExec] {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut cmd = reverie::process::Command::new(&guest);
+        cmd.args([guest.as_str(), scenario.name()])
+            .stdout(reverie::process::Stdio::piped())
+            .stderr(reverie::process::Stdio::piped());
+        let (output, _) = crate::testing::run_tokio_test(async move {
+            let tracer = crate::TracerBuilder::<LifecycleTool>::new(cmd)
+                .config(inject)
+                .lifecycle_observer(std::sync::Arc::new(move |event| {
+                    sink.lock().unwrap().push(event)
+                }))
+                .spawn()
+                .await?;
+            tracer.wait_with_output().await
+        })
+        .unwrap_or_else(|error| panic!("{}: {error}", scenario.name()));
+        let witness = parse_witness(&output.stdout);
+        assert!(!witness.is_empty(), "{}: no witness", scenario.name());
+        let events = events.lock().unwrap();
+        println!(
+            "ptrace records {} witness={} events={events:?}",
+            scenario.name(),
+            witness.len()
+        );
+        let closed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LifecycleEvent::Closed(ClosedRecord::Call {
+                    kind,
+                    issued,
+                    close,
+                    ..
+                }) => Some((*kind, *issued, *close)),
+                _ => None,
+            })
+            .collect();
+        // Every opened call closes exactly once.
+        let opened = events
+            .iter()
+            .filter(|event| matches!(event, LifecycleEvent::CallOpened { .. }))
+            .count();
+        assert_eq!(opened, closed.len(), "{}: {events:?}", scenario.name());
+        assert!(
+            !closed
+                .iter()
+                .any(|(_, _, close)| *close == CallClose::BackendFailure),
+            "{}: {closed:?}",
+            scenario.name()
+        );
+        match scenario {
+            Scenario::Fork => assert!(
+                closed
+                    .iter()
+                    .any(|(kind, issued, close)| *kind == CallKind::Fork
+                        && *issued
+                        && matches!(close, CallClose::TookEffect(_))),
+                "{closed:?}"
+            ),
+            Scenario::ExecFailed => {
+                assert!(
+                    closed.iter().any(|(kind, _, close)| *kind == CallKind::Exec
+                        && *close == CallClose::Failed(-2)),
+                    "{closed:?}"
+                )
+            }
+            _ => assert!(
+                closed.iter().any(|(kind, _, close)| *kind == CallKind::Exec
+                    && *close == CallClose::ImageReplaced),
+                "{closed:?}"
+            ),
+        }
+    }
+}
+
+/// A worker thread execs, so the leader's task takes over a life that
+/// isn't its own. The exec must close as image replaced, and nothing in
+/// a healthy run may close as backend failure.
+#[test]
+fn a_worker_threads_exec_closes_as_image_replaced() {
+    use reverie::provider::lifecycle::*;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("lifecycle_contract_tests::a_worker_threads_exec_closes_as_image_replaced")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let scratch = Scratch::new("ptrace-worker-exec");
+    let source = scratch.0.join("worker.c");
+    std::fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <unistd.h>
+#include <stdio.h>
+static void *worker(void *path) {
+    char *args[] = {path, path, "execed", 0};
+    char *env[] = {0};
+    execve(path, args, env);
+    _exit(23);
+}
+int main(int argc, char **argv) {
+    if (argc > 2) { puts("W worker-execed"); return 14; }
+    pthread_t thread;
+    if (pthread_create(&thread, 0, worker, argv[0])) return 24;
+    for (;;) pause();
+}
+"#,
+    )
+    .unwrap();
+    let guest = scratch.0.join("worker");
+    let output = std::process::Command::new("cc")
+        .args(["-O2", "-pthread"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let guest = guest.to_str().unwrap().to_owned();
+    let inject = Mode::ALL
+        .iter()
+        .position(|mode| *mode == Mode::Inject)
+        .unwrap() as u8;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut cmd = reverie::process::Command::new(&guest);
+    cmd.args([guest.as_str()])
+        .stdout(reverie::process::Stdio::piped())
+        .stderr(reverie::process::Stdio::piped());
+    let (output, _) = crate::testing::run_tokio_test(async move {
+        let tracer = crate::TracerBuilder::<LifecycleTool>::new(cmd)
+            .config(inject)
+            .lifecycle_observer(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event)
+            }))
+            .spawn()
+            .await?;
+        tracer.wait_with_output().await
+    })
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("worker-execed"),
+        "{output:?}"
+    );
+    let events = events.lock().unwrap();
+    println!("worker exec events: {events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LifecycleEvent::Closed(ClosedRecord::Call {
+                kind: CallKind::Exec,
+                issued: true,
+                close: CallClose::ImageReplaced,
+                ..
+            })
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            LifecycleEvent::Closed(ClosedRecord::Call {
+                close: CallClose::BackendFailure,
+                ..
+            }) | LifecycleEvent::Closed(ClosedRecord::Task {
+                close: TaskClose::BackendFailure,
+                ..
+            })
+        )),
+        "a healthy run: {events:?}"
+    );
+}
+
+/// The first thread exits 3 and a worker then ends the group with 7.
+/// Linux replaces the first thread's final wait status with the
+/// process's, so its record has to come from its own exit stop.
+#[test]
+fn a_threads_own_exit_keeps_its_status() {
+    use reverie::provider::lifecycle::*;
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("lifecycle_contract_tests::a_threads_own_exit_keeps_its_status")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let scratch = Scratch::new("ptrace-own-exit");
+    let source = scratch.0.join("own.c");
+    std::fs::write(
+        &source,
+        r#"
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <stdio.h>
+static void *worker(void *leader) {
+    pthread_join((pthread_t)leader, 0);
+    syscall(SYS_exit_group, 7);
+    return 0;
+}
+int main(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, 0, worker, (void *)pthread_self())) return 24;
+    syscall(SYS_exit, 3);
+    return 25;
+}
+"#,
+    )
+    .unwrap();
+    let guest = scratch.0.join("own");
+    let output = std::process::Command::new("cc")
+        .args(["-O2", "-pthread"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let guest = guest.to_str().unwrap().to_owned();
+    let inject = Mode::ALL
+        .iter()
+        .position(|mode| *mode == Mode::Inject)
+        .unwrap() as u8;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut cmd = reverie::process::Command::new(&guest);
+    cmd.args([guest.as_str()])
+        .stdout(reverie::process::Stdio::piped())
+        .stderr(reverie::process::Stdio::piped());
+    let (output, _) = crate::testing::run_tokio_test(async move {
+        let tracer = crate::TracerBuilder::<LifecycleTool>::new(cmd)
+            .config(inject)
+            .lifecycle_observer(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event)
+            }))
+            .spawn()
+            .await?;
+        tracer.wait_with_output().await
+    })
+    .unwrap();
+    assert_eq!(output.status, reverie::ExitStatus::Exited(7));
+    let events = events.lock().unwrap();
+    println!("own exit events: {events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LifecycleEvent::Closed(ClosedRecord::Call {
+                kind: CallKind::Exit,
+                close: CallClose::Exited(reverie::ExitStatus::Exited(3)),
+                ..
+            })
+        )),
+        "the first thread's own exit: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LifecycleEvent::Closed(ClosedRecord::Task {
+                close: TaskClose::OwnExit(reverie::ExitStatus::Exited(3)),
+                ..
+            })
+        )),
+        "{events:?}"
+    );
+}

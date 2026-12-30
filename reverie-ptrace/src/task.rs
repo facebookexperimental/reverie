@@ -5099,6 +5099,8 @@ pub(crate) struct FatalSession {
     reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
     native_sequence: AtomicU64,
     native_attempts: StdMutex<Vec<Arc<native_syscall::NativeAttempt>>>,
+    lifecycle_birth: AtomicU64,
+    lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
     native_operations: StdMutex<Vec<native_syscall::NativeOperationOwner>>,
     input_generations: StdMutex<
         Vec<(
@@ -5938,11 +5940,13 @@ impl FatalSession {
         global: &Arc<G>,
         root: Pid,
         reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
+        lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
     ) -> Self {
         let weak = Arc::downgrade(global);
         let fatal_weak = weak.clone();
         Self {
             reserved_input,
+            lifecycle_observer,
             root: Some(root),
             ptracer_thread: Some(std::thread::current().id()),
             reporter: Some(Box::new(move |origin| {
@@ -6769,6 +6773,7 @@ impl fmt::Debug for SyscallArgsForLog {
 /// Event configuration supplied when a traced task is created.
 pub(crate) struct TracedTaskOptions<'a> {
     pub(crate) reserved_input: Option<reverie::reserved_input::ReservedInputControl>,
+    pub(crate) lifecycle_observer: Option<reverie::provider::lifecycle::LifecycleObserver>,
     pub(crate) command_bootstrap: bool,
     pub(crate) events: &'a Subscription,
     pub(crate) injected_syscall_trap: Option<InjectedSyscallTrap>,
@@ -6826,6 +6831,19 @@ pub struct TracedTask<L: Tool> {
     /// True only for TracerBuilder::spawn's Command root until successful exec.
     /// Descendants and spawn_fn never inherit this logging provenance.
     command_bootstrap: bool,
+    // The tid this life started with, which a worker's exec doesn't
+    // change even though Linux gives it the leader's.
+    lifecycle_tid: Pid,
+    lifecycle_birth: u64,
+    lifecycle_calls: AtomicU64,
+    // This task's open records only, so an end never walks a run's history.
+    lifecycle_records: StdMutex<Vec<native_syscall::SharedCallRecord>>,
+    // A Tool dropped an issued lifecycle injection before it finished.
+    // On the task, because the record may already have closed.
+    lifecycle_dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    lifecycle_aborting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    lifecycle_task: StdMutex<Option<reverie::provider::lifecycle::TaskRecord>>,
+    lifecycle_image: Arc<crate::lifecycle_image::ProcessImage>,
 
     /// True if we can intercept CPUID, false otherwise.
     has_cpuid_interception: bool,
@@ -7338,6 +7356,7 @@ impl<L: Tool> TracedTask<L> {
             &gs_ref,
             tid,
             options.reserved_input.clone(),
+            options.lifecycle_observer.clone(),
         ));
         // The timer comes before the Tool's state and every other side
         // effect of construction: a refused timer fails the session here,
@@ -7475,6 +7494,14 @@ impl<L: Tool> TracedTask<L> {
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
             command_bootstrap: options.command_bootstrap,
+            lifecycle_tid: tid,
+            lifecycle_birth: 0,
+            lifecycle_calls: AtomicU64::new(0),
+            lifecycle_records: StdMutex::new(Vec::new()),
+            lifecycle_dropped: Default::default(),
+            lifecycle_aborting: Default::default(),
+            lifecycle_task: StdMutex::new(None),
+            lifecycle_image: Arc::new(crate::lifecycle_image::ProcessImage::new(false)),
             has_cpuid_interception: false,
             watches: WatchSet::default(),
             tool_watches: Vec::new(),
@@ -7622,6 +7649,19 @@ impl<L: Tool> TracedTask<L> {
             pending_callback_diagnostic: None,
             ordinary_exec: self.ordinary_exec.clone(),
             command_bootstrap: false,
+            lifecycle_tid: child,
+            lifecycle_birth: self
+                .global_state
+                .fatal_session
+                .lifecycle_birth
+                .fetch_add(1, Ordering::Relaxed)
+                + 1,
+            lifecycle_calls: AtomicU64::new(0),
+            lifecycle_records: StdMutex::new(Vec::new()),
+            lifecycle_dropped: Default::default(),
+            lifecycle_aborting: Default::default(),
+            lifecycle_task: StdMutex::new(None),
+            lifecycle_image: self.lifecycle_image.clone(),
             has_cpuid_interception: self.has_cpuid_interception,
             watches: WatchSet::default(),
             tool_watches: Vec::new(),
@@ -7795,6 +7835,19 @@ impl<L: Tool> TracedTask<L> {
             pending_callback_diagnostic: None,
             ordinary_exec: Arc::new(StdMutex::new(HashMap::new())),
             command_bootstrap: false,
+            lifecycle_tid: child,
+            lifecycle_birth: self
+                .global_state
+                .fatal_session
+                .lifecycle_birth
+                .fetch_add(1, Ordering::Relaxed)
+                + 1,
+            lifecycle_calls: AtomicU64::new(0),
+            lifecycle_records: StdMutex::new(Vec::new()),
+            lifecycle_dropped: Default::default(),
+            lifecycle_aborting: Default::default(),
+            lifecycle_task: StdMutex::new(None),
+            lifecycle_image: Arc::new(crate::lifecycle_image::ProcessImage::new(false)),
             has_cpuid_interception: self.has_cpuid_interception,
             watches: WatchSet::default(),
             tool_watches: Vec::new(),
@@ -9151,6 +9204,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         regs.rcx = cpuid.ecx as u64;
         regs.rdx = cpuid.edx as u64;
         regs.rip += 2;
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
         Ok(regs)
@@ -9184,6 +9238,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 regs.rcx = retval.aux.unwrap_or(0) as u64;
             }
         }
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
         Ok(regs)
@@ -9686,6 +9741,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         .await;
         self.unpark(parked);
         result?;
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
         Ok((true, task))
@@ -10003,6 +10059,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // A fast tail injection ended the callback early; its result is
             // this dispatcher's to apply.
             let retval = retval.or_else(|| self.injected_tail_result.take());
+            self.refuse_dropped_lifecycle_call()?;
             self.ordinary_trace_continuation()?;
             self.timer.finalize_requests();
 
@@ -11170,6 +11227,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             // signal. Neither is safe, so the guest is not resumed.
             return Err(self.fail_broken_approval(approval, reason));
         }
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
         Ok(SignalVerdict {
@@ -11434,6 +11492,25 @@ impl<L: Tool + 'static> TracedTask<L> {
         // still own guards until the injected exec unwinds; those retain the
         // old Arc, so their Drop cannot release a frame of this new image.
         self.stack_arena = Arc::new(StackArena::default());
+        // Fresh flags for the same reason: the old callback's guards
+        // keep the old Arcs, so dropping them can't mark this image.
+        self.lifecycle_dropped = Default::default();
+        self.lifecycle_aborting = Default::default();
+        // One exec decides once, here. Waiting threads close as another
+        // thread's exec, and the surviving thread gets a new image.
+        if !self.command_bootstrap {
+            self.lifecycle_image.exec_replaced_image();
+            self.lifecycle_image = Arc::new(crate::lifecycle_image::ProcessImage::new(false));
+            let records = self.lifecycle_records.lock().unwrap().clone();
+            for shared in records {
+                let mut slot = shared.0.lock().unwrap();
+                if shared.1 == Some(reverie::provider::lifecycle::CallKind::Exec)
+                    && let Some(record) = slot.take()
+                {
+                    record.close(reverie::provider::lifecycle::CallClose::ImageReplaced);
+                }
+            }
+        }
         // Actual successful exec ends the displaced image's native effects
         // even for an observing Tool with no reserved-input facility. Do this
         // before new-image initialization or any consuming Tool callback.
@@ -11709,6 +11786,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         drop(parked);
         self.ordinary_callback_errno("ptrace post-exec callback", result)
             .await?;
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_trace_continuation()?;
         self.observe_ready_thread_state()?;
         self.timer.finalize_requests();
@@ -11910,10 +11988,23 @@ impl<L: Tool + 'static> TracedTask<L> {
         &mut self,
         task: Stopped,
         nr: Sysno,
+        args: SyscallArgs,
         delivered: Option<(i32, usize)>,
     ) -> Result<Wait, Error> {
         let tid = self.tid();
-        let native = NativeCallContext::application(None);
+        // The real arguments, because a clone's flags say what it makes.
+        let native =
+            NativeCallContext::application(None).with_lifecycle(self.begin_lifecycle_call(
+                nr as u64,
+                [
+                    args.arg0 as u64,
+                    args.arg1 as u64,
+                    args.arg2 as u64,
+                    args.arg3 as u64,
+                    args.arg4 as u64,
+                    args.arg5 as u64,
+                ],
+            ));
         self.observe_native_entry(&task, &native)?;
         // A gdb single-step that entered this stop completes with the
         // syscall: step it (the kernel runs the call and traps at the
@@ -12059,7 +12150,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 .sets_delivered_action(nr, &args)
                 .then_some((args.arg0 as i32, args.arg1));
             return self
-                .handle_unsubscribed_internal_syscall(task, nr, delivered)
+                .handle_unsubscribed_internal_syscall(task, nr, args, delivered)
                 .await;
         }
         #[cfg(target_arch = "x86_64")]
@@ -12269,6 +12360,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 }
                 result => result,
             };
+            self.refuse_dropped_lifecycle_call()?;
             self.ordinary_continuation()?;
 
             // A returned emulation must consume its original stop just like an
@@ -12558,6 +12650,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 }
             };
 
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_continuation()?;
         task = self
             .skip_seccomp_syscall(task)
@@ -13078,6 +13171,48 @@ impl<L: Tool + 'static> TracedTask<L> {
                 },
             )
         };
+        {
+            // What the child is comes from the kernel's event. Its record
+            // opens before it can run, and the call closes as having
+            // taken effect.
+            // An unsubscribed call has no input here, so the parent's
+            // open creation record is the one this child came from.
+            let owned = input.and_then(|input| input.lifecycle.clone()).or_else(|| {
+                self.lifecycle_records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|shared| {
+                        matches!(
+                            shared.1,
+                            Some(
+                                reverie::provider::lifecycle::CallKind::Fork
+                                    | reverie::provider::lifecycle::CallKind::Vfork
+                                    | reverie::provider::lifecycle::CallKind::Thread
+                            )
+                        ) && shared
+                            .0
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|record| record.issued())
+                    })
+                    .cloned()
+            });
+            let call = owned
+                .as_ref()
+                .and_then(|shared| shared.0.lock().unwrap().as_ref().map(|record| record.key()));
+            child_task.ensure_lifecycle_task(match call {
+                Some(call) => reverie::provider::lifecycle::TaskOrigin::Call(call),
+                None => reverie::provider::lifecycle::TaskOrigin::FirstSeen,
+            });
+            if let Some(shared) = owned.as_ref() {
+                shared.close(reverie::provider::lifecycle::CallClose::TookEffect(
+                    reverie::provider::lifecycle::ChildIdentity::Known(child_task.lifecycle_key()),
+                ));
+            }
+        }
         // A process a `clone3` made: its `clone_args` flags, read from guest
         // memory after the kernel read them (`shares_signal_actions`), could
         // have been rewritten by another thread's background call meanwhile.
@@ -13473,6 +13608,8 @@ impl<L: Tool + 'static> TracedTask<L> {
     /// canceled. Thus, this function will never return so that execution of the
     /// current future doesn't proceed any further.
     async fn abort(&mut self, result: Result<Wait, TraceError>) -> ! {
+        self.lifecycle_aborting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         let timer_pause = FATAL_FORK_PAUSE.with(|slot| {
             slot.borrow().clone().filter(|pause| {
@@ -13590,6 +13727,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             }
             None => {}
         }
+        self.refuse_dropped_lifecycle_call()?;
         self.ordinary_continuation()?;
         self.ordinary_trace_continuation()?;
         self.timer.finalize_requests();
@@ -13636,6 +13774,8 @@ impl<L: Tool + 'static> TracedTask<L> {
         })?;
 
         loop {
+            self.lifecycle_aborting
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             if let Some(stats) = &self.global_state.backend_stats {
                 stats.record_wait(self.pid(), &task_state);
             }
@@ -13861,7 +14001,29 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
     }
 
+    /// Ends the run by name when a Tool dropped an issued lifecycle
+    /// call, before anything touches the guest again. The guest is
+    /// running a call nobody owns, so neither another injection nor
+    /// the callback's own return can carry on safely.
+    fn refuse_dropped_lifecycle_call(&self) -> Result<(), TraceError> {
+        if self
+            .lifecycle_dropped
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || self
+                .lifecycle_aborting
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.publish_ordinary_failure(
+                "ptrace dropped lifecycle call",
+                anyhow::anyhow!("the Tool dropped an issued lifecycle call").into(),
+            );
+            return Err(Errno::EIO.into());
+        }
+        Ok(())
+    }
+
     fn publish_ordinary_failure(&self, phase: &'static str, error: reverie::Error) {
+        self.lifecycle_callback_failed();
         self.global_state.fatal_session.fail_at(
             BackendFailure {
                 pid: self.pid(),
@@ -14337,6 +14499,15 @@ impl<L: Tool + 'static> TracedTask<L> {
                     }
                     // Whether the run loop returned or the exit stop cut it
                     // short, the thread has ended its timer event.
+                    // This life ends with its own exit stop where one was
+                    // read. The final status can be a lost execing
+                    // thread's, and that thread closes through the image
+                    // when the join hands it over.
+                    self.lifecycle_task_ended(match entry_exit_stop {
+                        crate::tracer::EntryExitStop::Read(own) => Some(own),
+                        crate::tracer::EntryExitStop::Unread => None,
+                        crate::tracer::EntryExitStop::NotHeld => None,
+                    });
                     self.timer.settle_at_exit();
                     log_guest_exit(self.tid(), self.pid(), status);
                     self.tool_exit_ordinary(status, &slot, entry_exit_stop)
@@ -14423,6 +14594,18 @@ impl<L: Tool + 'static> TracedTask<L> {
                     std::mem::swap(&mut self.thread_state, &mut former_task.thread_state);
                     std::mem::swap(&mut self.timer, &mut former_task.timer);
                     std::mem::swap(&mut self.is_a_daemon, &mut former_task.is_a_daemon);
+                    // The surviving life is the worker's, so its records
+                    // come with it. The displaced leader's go the other
+                    // way and close when it's retired below.
+                    std::mem::swap(&mut self.lifecycle_tid, &mut former_task.lifecycle_tid);
+                    std::mem::swap(&mut self.lifecycle_birth, &mut former_task.lifecycle_birth);
+                    std::mem::swap(&mut self.lifecycle_calls, &mut former_task.lifecycle_calls);
+                    std::mem::swap(
+                        &mut self.lifecycle_records,
+                        &mut former_task.lifecycle_records,
+                    );
+                    std::mem::swap(&mut self.lifecycle_task, &mut former_task.lifecycle_task);
+                    std::mem::swap(&mut self.lifecycle_image, &mut former_task.lifecycle_image);
                     former_task
                         .retire_replaced_leader(self.tid(), replaced_status)
                         .await;
@@ -14509,7 +14692,13 @@ impl<L: Tool + 'static> TracedTask<L> {
     /// exit stop's status was never read, there is no status to report: the
     /// session fails and the replaced leader's state gets no hook. This task
     /// otherwise releases only its own timer and thread accounting.
-    async fn retire_lost_former(mut self, leader: Pid, replaced: crate::tracer::EntryExitStop) {
+    async fn retire_lost_former(
+        mut self,
+        leader: Pid,
+        replaced: crate::tracer::EntryExitStop,
+        status: ExitStatus,
+    ) {
+        self.lifecycle_exec_died(status);
         // A change of SIGTRAP's action this thread marked ends with it,
         // as does a delivered-action change a gdb session marked.
         if self.global_state.keeps_sigtrap_state || self.global_state.gdb_traces_signal_state {
@@ -14583,6 +14772,7 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 
     async fn retire_replaced_leader(mut self, leader: Pid, status: ExitStatus) {
+        self.lifecycle_task_ended(Some(status));
         // A change of SIGTRAP's action this thread marked ends with it,
         // as does a delivered-action change a gdb session marked.
         if self.global_state.keeps_sigtrap_state || self.global_state.gdb_traces_signal_state {
@@ -14851,8 +15041,13 @@ impl<L: Tool + 'static> TracedTask<L> {
             let lost_former = slot.lost_former_task.lock().unwrap().take();
             if let Some(mut former) = lost_former {
                 std::mem::swap(&mut self.thread_state, &mut former.thread_state);
-                former.retire_lost_former(tid, entry_exit_stop).await;
+                former
+                    .retire_lost_former(tid, entry_exit_stop, status)
+                    .await;
             }
+            // Every thread that could have caused an ending has ended,
+            // including a lost one, so the image can decide now.
+            self.lifecycle_image.process_ended();
         }
         let reason = if main {
             StopReason::Exited(pid, status)
@@ -15707,7 +15902,18 @@ impl<L: Tool + 'static> TracedTask<L> {
         nr: Sysno,
         args: SyscallArgs,
     ) -> Result<Result<i64, Errno>, TraceError> {
-        let native = NativeCallContext::application(None);
+        let native =
+            NativeCallContext::application(None).with_lifecycle(self.begin_lifecycle_call(
+                nr as u64,
+                [
+                    args.arg0 as u64,
+                    args.arg1 as u64,
+                    args.arg2 as u64,
+                    args.arg3 as u64,
+                    args.arg4 as u64,
+                    args.arg5 as u64,
+                ],
+            ));
         self.untraced_syscall_with(
             task,
             nr,
@@ -20889,7 +21095,18 @@ impl<L: Tool + 'static> TracedTask<L> {
         nr: Sysno,
         args: SyscallArgs,
     ) -> reverie::provider::ProviderOutcome<std::convert::Infallible> {
-        let context = NativeCallContext::application(None);
+        let context =
+            NativeCallContext::application(None).with_lifecycle(self.begin_lifecycle_call(
+                nr as u64,
+                [
+                    args.arg0 as u64,
+                    args.arg1 as u64,
+                    args.arg2 as u64,
+                    args.arg3 as u64,
+                    args.arg4 as u64,
+                    args.arg5 as u64,
+                ],
+            ));
         self.do_inject_outcome_with(nr, args, &context).await
     }
 
@@ -20900,6 +21117,19 @@ impl<L: Tool + 'static> TracedTask<L> {
         context: &NativeCallContext,
     ) -> reverie::provider::ProviderOutcome<std::convert::Infallible> {
         use reverie::provider::LinuxProvider;
+        if context.is_application()
+            && let Err(error) = self.refuse_dropped_lifecycle_call()
+        {
+            self.abort(Err(error)).await
+        }
+        self.lifecycle_aborting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut dropped = native_syscall::DroppedCallGuard {
+            record: context.lifecycle.clone(),
+            task: self.lifecycle_dropped.clone(),
+            aborting: self.lifecycle_aborting.clone(),
+            finished: false,
+        };
         self.injected_syscalls += 1;
         let request = host_linux::request(nr, args);
         let tid = self.tid();
@@ -20907,7 +21137,10 @@ impl<L: Tool + 'static> TracedTask<L> {
             .execute(tid, &request, self)
             .await
         {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                dropped.finished = true;
+                outcome
+            }
             Err(err) => self.abort(Err(err)).await,
         }
     }
@@ -21076,6 +21309,11 @@ impl<L: Tool + 'static> TracedTask<L> {
         args: SyscallArgs,
         operation: Option<reverie::native_syscall::NativeOperation>,
     ) -> ! {
+        // As for a returning injection: refuse before touching the guest,
+        // and before an exec can clear the mark.
+        if let Err(error) = self.refuse_dropped_lifecycle_call() {
+            self.abort(Err(error)).await
+        }
         // A tail injection never returns to the signal callback that approved
         // a delivery (`Guest::deliver_signal`), so `report_signal` would never
         // enforce the approval. It is refused before anything runs.
@@ -21084,7 +21322,23 @@ impl<L: Tool + 'static> TracedTask<L> {
             self.abort(Err(error)).await
         }
         match self
-            .inner_tail_inject_observed(nr, args, NativeCallContext::application(operation))
+            .inner_tail_inject_observed(
+                nr,
+                args,
+                NativeCallContext::application(operation).with_lifecycle(
+                    self.begin_lifecycle_call(
+                        nr as u64,
+                        [
+                            args.arg0 as u64,
+                            args.arg1 as u64,
+                            args.arg2 as u64,
+                            args.arg3 as u64,
+                            args.arg4 as u64,
+                            args.arg5 as u64,
+                        ],
+                    ),
+                ),
+            )
             .await
         {
             Ok(_) => {
@@ -23174,7 +23428,19 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
         operation: reverie::native_syscall::NativeOperation,
     ) -> Result<i64, Errno> {
         let (nr, args) = syscall.into_parts();
-        let context = NativeCallContext::application(Some(operation));
+        let context = NativeCallContext::application(Some(operation)).with_lifecycle(
+            self.begin_lifecycle_call(
+                nr as u64,
+                [
+                    args.arg0 as u64,
+                    args.arg1 as u64,
+                    args.arg2 as u64,
+                    args.arg3 as u64,
+                    args.arg4 as u64,
+                    args.arg5 as u64,
+                ],
+            ),
+        );
         let outcome = self.do_inject_outcome_with(nr, args, &context).await;
         match host_linux::guest_result(outcome) {
             Ok(result) => result,
@@ -23188,7 +23454,19 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
     ) -> Result<i64, Errno> {
         let (nr, args) = syscall.into_parts();
         loop {
-            let context = NativeCallContext::application(Some(operation.clone()));
+            let context = NativeCallContext::application(Some(operation.clone())).with_lifecycle(
+                self.begin_lifecycle_call(
+                    nr as u64,
+                    [
+                        args.arg0 as u64,
+                        args.arg1 as u64,
+                        args.arg2 as u64,
+                        args.arg3 as u64,
+                        args.arg4 as u64,
+                        args.arg5 as u64,
+                    ],
+                ),
+            );
             let outcome = self.do_inject_outcome_with(nr, args, &context).await;
             match host_linux::restartable(outcome, self.pending_signal.is_some()) {
                 Ok(host_linux::Restart::Retry) => continue,

@@ -54,7 +54,59 @@ impl NativeRequestTicket {
     }
 }
 
+/// One lifecycle call's record, owned by its task's list. The context
+/// holds a pointer to it, as attempts do, so dropping a context closes
+/// nothing.
+#[derive(Clone, Default)]
+pub(super) struct SharedCallRecord(
+    pub(super) Arc<StdMutex<Option<reverie::provider::lifecycle::CallRecord>>>,
+    pub(super) Option<reverie::provider::lifecycle::CallKind>,
+    pub(super) Option<crate::lifecycle_image::Asked>,
+);
+
+impl SharedCallRecord {
+    pub(super) fn issue(&self) {
+        // Resume and result both reach here; only the first issues.
+        if let Some(record) = self.0.lock().unwrap().as_mut()
+            && !record.issued()
+        {
+            record.issue();
+        }
+    }
+
+    pub(super) fn close(&self, close: reverie::provider::lifecycle::CallClose) {
+        if let Some(record) = self.0.lock().unwrap().take() {
+            record.close(close);
+        }
+    }
+    pub(super) fn is_open(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
+/// Marks the task when a lifecycle injection's future goes away after
+/// the call was issued but before it finished. The record may already
+/// have closed, as a fork's does when its child appears. An abort the
+/// tracer itself started doesn't count.
+pub(super) struct DroppedCallGuard {
+    pub(super) record: Option<SharedCallRecord>,
+    pub(super) task: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) aborting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) finished: bool,
+}
+impl Drop for DroppedCallGuard {
+    fn drop(&mut self) {
+        if !self.finished
+            && !self.aborting.load(std::sync::atomic::Ordering::SeqCst)
+            && self.record.is_some()
+        {
+            self.task.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 pub(super) struct NativeCallContext {
+    pub(super) lifecycle: Option<SharedCallRecord>,
     pub(super) input: Option<NativeInputCall>,
     pub(super) operation: Option<NativeOperation>,
     purpose: NativeSyscallPurpose,
@@ -74,6 +126,7 @@ impl NativeCallContext {
             operation,
             purpose: NativeSyscallPurpose::Application,
             attempt: StdMutex::new(None),
+            lifecycle: None,
         }
     }
     pub(super) fn internal() -> Self {
@@ -88,6 +141,14 @@ impl NativeCallContext {
             ..Self::application(operation)
         }
     }
+    pub(super) fn is_application(&self) -> bool {
+        matches!(self.purpose, NativeSyscallPurpose::Application)
+    }
+    pub(super) fn with_lifecycle(mut self, record: Option<SharedCallRecord>) -> Self {
+        self.lifecycle = record;
+        self
+    }
+
     pub(super) fn preparation_word(&self, task: &Stopped, address: usize) -> Option<u64> {
         match &self.input {
             Some(input) => input.preparation_word(task, address),
@@ -548,6 +609,141 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
     }
 
+    /// Opens this task's lifecycle record for a call, before the tracer
+    /// changes anything. Only the task knows its key and the tracer's
+    /// list. A `clone3` records a fork here, because its flags live in
+    /// guest memory another thread can rewrite; what the child is comes
+    /// from the kernel's event when it appears.
+    pub(super) fn begin_lifecycle_call(&self, nr: u64, args: [u64; 6]) -> Option<SharedCallRecord> {
+        // The command bootstrap isn't a guest call; the run starts after it.
+        if self.command_bootstrap {
+            return None;
+        }
+        use reverie::provider::lifecycle::*;
+        let kind = match nr {
+            n if n == libc::SYS_fork as u64 => CallKind::Fork,
+            n if n == libc::SYS_vfork as u64 => CallKind::Vfork,
+            n if n == libc::SYS_clone as u64 => {
+                if args[0] & libc::CLONE_THREAD as u64 != 0 {
+                    CallKind::Thread
+                } else if args[0] & libc::CLONE_VM as u64 != 0
+                    && args[0] & libc::CLONE_VFORK as u64 != 0
+                {
+                    CallKind::Vfork
+                } else {
+                    CallKind::Fork
+                }
+            }
+            n if n == libc::SYS_clone3 as u64 => CallKind::Fork,
+            n if n == libc::SYS_execve as u64 || n == libc::SYS_execveat as u64 => CallKind::Exec,
+            n if n == libc::SYS_exit as u64 || n == libc::SYS_exit_group as u64 => CallKind::Exit,
+            _ => return None,
+        };
+        let key = CallKey {
+            task: self.lifecycle_key(),
+            call: self.lifecycle_calls.fetch_add(1, Ordering::Relaxed),
+        };
+        let asked = match nr {
+            n if n == libc::SYS_exit as u64 => {
+                Some(crate::lifecycle_image::Asked::own_exit(args[0] as i32))
+            }
+            n if n == libc::SYS_exit_group as u64 => {
+                Some(crate::lifecycle_image::Asked::group_exit(args[0] as i32))
+            }
+            n if n == libc::SYS_execve as u64 || n == libc::SYS_execveat as u64 => {
+                Some(crate::lifecycle_image::Asked::Exec)
+            }
+            _ => None,
+        };
+        let shared = SharedCallRecord(Default::default(), Some(kind), asked);
+        *shared.0.lock().unwrap() = Some(CallRecord::open(
+            key,
+            kind,
+            self.global_state.fatal_session.lifecycle_observer.clone(),
+        ));
+        let mut records = self.lifecycle_records.lock().unwrap();
+        records.retain(SharedCallRecord::is_open);
+        records.push(shared.clone());
+        Some(shared)
+    }
+
+    /// This task's lifecycle key.
+    pub(super) fn lifecycle_key(&self) -> reverie::provider::lifecycle::TaskKey {
+        reverie::provider::lifecycle::TaskKey::Minted {
+            tid: self.lifecycle_tid,
+            birth: self.lifecycle_birth,
+        }
+    }
+
+    /// Opens this task's life record if it has none yet.
+    pub(super) fn ensure_lifecycle_task(&self, origin: reverie::provider::lifecycle::TaskOrigin) {
+        let mut slot = self.lifecycle_task.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(reverie::provider::lifecycle::TaskRecord::open(
+                self.lifecycle_key(),
+                origin,
+                self.global_state.fatal_session.lifecycle_observer.clone(),
+            ));
+        }
+    }
+
+    /// Closes every call this task still holds open, because its end
+    /// came first, then hands its life to the process image.
+    pub(super) fn lifecycle_task_ended(&self, status: Option<ExitStatus>) {
+        use reverie::provider::lifecycle::*;
+        self.ensure_lifecycle_task(TaskOrigin::FirstSeen);
+        let records = std::mem::take(&mut *self.lifecycle_records.lock().unwrap());
+        let mut asked = None;
+        for shared in records {
+            if let Some(record) = shared.0.lock().unwrap().take() {
+                // The task ended holding this call. An issued exit
+                // exited with this thread's own exit-stop status, which
+                // the caller passes; the final wait status may be the
+                // whole process's. Anything else went with its caller.
+                if record.issued() && shared.2.is_some() {
+                    asked = shared.2;
+                }
+                // An unread exit stop leaves the ending unknown. It
+                // mustn't borrow the process's final status and read
+                // as a normal exit.
+                let close = match (shared.1, record.issued(), status) {
+                    (Some(CallKind::Exit), true, Some(status)) => CallClose::Exited(status),
+                    (Some(CallKind::Exit), true, None) => CallClose::ResultNotSeen,
+                    _ => CallClose::CallerGone,
+                };
+                record.close(close);
+            }
+        }
+        if let Some(record) = self.lifecycle_task.lock().unwrap().take() {
+            match status {
+                Some(status) => self.lifecycle_image.thread_ended(record, status, asked),
+                None => record.close(TaskClose::NotSeen(None)),
+            }
+        }
+    }
+
+    /// Closes every call this task holds open, because its own
+    /// callback failed the run. Cleanup may never be confirmed, and
+    /// then this task is kept rather than dropped.
+    pub(super) fn lifecycle_callback_failed(&self) {
+        let records = std::mem::take(&mut *self.lifecycle_records.lock().unwrap());
+        for shared in records {
+            shared.close(reverie::provider::lifecycle::CallClose::BackendFailure);
+        }
+    }
+
+    /// This thread died partway through its exec, and only the leader
+    /// owner ever got a status for it.
+    pub(super) fn lifecycle_exec_died(&self, status: reverie::ExitStatus) {
+        let records = std::mem::take(&mut *self.lifecycle_records.lock().unwrap());
+        for shared in records {
+            shared.close(reverie::provider::lifecycle::CallClose::CallerGone);
+        }
+        if let Some(record) = self.lifecycle_task.lock().unwrap().take() {
+            self.lifecycle_image.exec_died_partway(record, Some(status));
+        }
+    }
+
     pub(super) fn prepare_deferred_native<'a>(
         &self,
         stop: &Stopped,
@@ -568,7 +764,13 @@ impl<L: Tool + 'static> TracedTask<L> {
         if !L::observes_native_syscalls(&self.global_state.cfg)
             && deferred.context.operation.is_none()
         {
-            return Ok(None);
+            // A tail record mustn't be lost because nothing observes
+            // native calls.
+            return Ok(deferred
+                .context
+                .lifecycle
+                .as_ref()
+                .map(|_| &deferred.context));
         }
         let info = stop.getsyscallinfo().map_err(|error| {
             self.input_failure(format!("native-tail-entry-unavailable:{error}"))
@@ -770,6 +972,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         if let Some(entry) = &self.native_entry_pending {
             entry.store(false, Ordering::Release);
         }
+        if let Some(record) = context.and_then(|context| context.lifecycle.as_ref()) {
+            record.issue();
+        }
         if let Some(attempt) = context.and_then(|context| context.attempt.lock().unwrap().clone()) {
             attempt
                 .event(NativeSyscallEvent::ResumeIssued, None)
@@ -786,6 +991,36 @@ impl<L: Tool + 'static> TracedTask<L> {
         ran: bool,
         seccomp_trapped: bool,
     ) -> Result<(), TraceError> {
+        if let Some(record) = context.and_then(|context| context.lifecycle.as_ref()) {
+            use reverie::provider::lifecycle::CallClose;
+            use reverie::provider::lifecycle::ChildIdentity;
+            // A fork that already closed when its child appeared stays
+            // closed. An exec or exit result here is a failure or a
+            // backing out, because success arrives as its own stop.
+            // A result stop means the tracer issued the call, even when
+            // it then backed out, and the transition rule says so too.
+            record.issue();
+            match (ran, seccomp_trapped, result) {
+                (false, _, _) | (_, true, _) => record.close(CallClose::BackedOut),
+                (_, _, Err(errno)) => record.close(CallClose::Failed(-i64::from(errno.into_raw()))),
+                (_, _, Ok(child))
+                    if child > 0
+                        && matches!(
+                            record.1,
+                            Some(
+                                reverie::provider::lifecycle::CallKind::Fork
+                                    | reverie::provider::lifecycle::CallKind::Vfork
+                                    | reverie::provider::lifecycle::CallKind::Thread
+                            )
+                        ) =>
+                {
+                    record.close(CallClose::TookEffect(ChildIdentity::Untracked(
+                        reverie::Pid::from_raw(child as i32),
+                    )))
+                }
+                _ => {}
+            }
+        }
         if let Some(attempt) = context.and_then(|context| context.attempt.lock().unwrap().clone()) {
             let facts = PtraceNativeFacts::new(self, stop);
             let event = if !ran || seccomp_trapped {

@@ -223,6 +223,7 @@ fn run_cell() {
         Arc::new(()),
         TracedTaskOptions {
             reserved_input: None,
+            lifecycle_observer: None,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,
@@ -396,6 +397,7 @@ fn spawn_stopped(fixture: ScratchFixture) -> (Child, Stopped, TracedTask<()>) {
         Arc::new(()),
         TracedTaskOptions {
             reserved_input: None,
+            lifecycle_observer: None,
             command_bootstrap: false,
             events: &events,
             injected_syscall_trap: None,

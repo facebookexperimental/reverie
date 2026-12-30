@@ -62,6 +62,7 @@ mod gdbstub;
 mod injected_syscall;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod lifecycle_contract_tests;
+mod lifecycle_image;
 mod link_path;
 mod memory_map;
 #[cfg(all(test, target_arch = "x86_64"))]

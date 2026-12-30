@@ -116,7 +116,12 @@ pub enum CallClose {
     ImageReplaced,
     /// An exit took effect with this status.
     Exited(ExitStatus),
-    /// It ran, but no stop showed its result.
+    /// It ran, but no stop showed its result. The status is missing
+    /// because no stop showed it, which can depend on host timing.
+    /// Against a real status for the same call, this is neither a
+    /// difference in the guest nor a match. A comparison must count it
+    /// as not compared and say how many. Two real statuses that differ
+    /// are a difference, and so is a missing record.
     ResultNotSeen,
     /// The caller died first.
     CallerGone,
@@ -141,7 +146,12 @@ pub enum TaskClose {
     BackendFailure,
     /// The backend let go of it with no exit.
     Dropped,
-    /// It ended, and the backend can't say how.
+    /// It ended, and the backend can't say how. The status is missing
+    /// because no stop showed it, which can depend on host timing.
+    /// Against a real status for the same call, this is neither a
+    /// difference in the guest nor a match. A comparison must count it
+    /// as not compared and say how many. Two real statuses that differ
+    /// are a difference, and so is a missing record.
     NotSeen(Option<ExitStatus>),
 }
 
