@@ -104,9 +104,14 @@ fn page_tables_follow_an_identity_end_that_moves_both_ways() {
     write_page_tables(&mut memory).unwrap();
     for main_end in [3 * MIB, 48 * MIB, 3 * MIB] {
         memory.clear_user_layout();
-        crate::elf::establish_linux_layout(&mut memory, main_end, MIB, None)
-            .unwrap()
-            .unwrap();
+        crate::elf::establish_linux_layout(
+            &crate::provider_memory::ProviderMemory(&memory),
+            main_end,
+            MIB,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         map_user_stack_window(&mut memory, 8 * MIB).unwrap();
         let (windows, identity_end) = memory.user_layout();
         assert_eq!(windows.len(), 2);

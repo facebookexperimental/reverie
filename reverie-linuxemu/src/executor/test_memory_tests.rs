@@ -1554,10 +1554,14 @@ fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
     use reverie::provider::Mappings;
     const MIB: u64 = 1024 * 1024;
     let mut memory = GuestMemory::new(0, (128 * MIB) as usize).unwrap();
-    let layout =
-        crate::elf::establish_linux_layout(&mut memory, BOOT_RESERVED_END + PAGE_SIZE, MIB, None)
-            .unwrap()
-            .unwrap();
+    let layout = crate::elf::establish_linux_layout(
+        &ProviderMemory(&memory),
+        BOOT_RESERVED_END + PAGE_SIZE,
+        MIB,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     crate::elf::reserve_vdso_gap(&mut memory, layout.mmap_end).unwrap();
     edit_cursors(&memory, |v| {
         v.mmap_base = layout.identity_end;
@@ -1592,6 +1596,37 @@ fn kvm_placement_keeps_exclusive_ends_in_their_own_region() {
     );
     view.set_cursors(&view.begin_edit(), cursors);
     assert_eq!(view.cursors(), Some(cursors));
+}
+
+impl reverie::provider::Arena for TestMemory {
+    fn backing_base(&self) -> u64 {
+        128 * 1024 * 1024
+    }
+    fn backing_end(&self) -> u64 {
+        128 * 1024 * 1024 + 64 * 1024 * 1024
+    }
+    fn establish_window(
+        &self,
+        _a: u64,
+        _b: u64,
+        _c: reverie::provider::UserAddress,
+        _d: reverie::provider::UserAddress,
+    ) -> Result<(), crate::Error> {
+        Ok(())
+    }
+    fn set_identity_end(&self, _b: u64) {}
+    fn map_stack_window(&self, _l: u64) -> Result<reverie::provider::UserAddress, crate::Error> {
+        Ok(reverie::provider::UserAddress::new(self.base))
+    }
+    fn watch_stack_window(&self) {}
+    fn detach_stack_window_watch(&self) {}
+    fn clear_access(&self) {
+        let mut s = self.lock();
+        s.pages = [None; TEST_PAGES];
+        s.declared = [None; TEST_PAGES];
+        s.cursors = None;
+    }
+    fn clear_layout(&self) {}
 }
 
 /// The converted handler itself, not just the trait, over a memory whose

@@ -797,3 +797,37 @@ pub struct Provenance {
     /// Whether it's shared anonymous memory.
     pub shared_anonymous: bool,
 }
+
+/// Establishing an address space's layout for a new image. Backing offsets
+/// name the memory's own storage, since a loader carves windows out of it,
+/// while every address a guest sees is a [`UserAddress`]. The layout a
+/// provider plans in user terms sits beside this rather than inside it,
+/// because windows and the identity end are the memory's.
+pub trait Arena: Mappings {
+    /// The backing's end offset, one past its last byte.
+    fn backing_end(&self) -> u64;
+    /// The backing's first offset. A loader sizes windows from the real
+    /// size, the end less this, never from the end alone.
+    fn backing_base(&self) -> u64;
+    /// Places a run of backing at a user range of the same length.
+    fn establish_window(
+        &self,
+        backing_start: u64,
+        backing_end: u64,
+        user_start: UserAddress,
+        user_end: UserAddress,
+    ) -> Result<(), Self::Error>;
+    /// Ends the identity user addresses at a backing offset.
+    fn set_identity_end(&self, backing: u64);
+    /// Places the stack at the top of the user space and installs every
+    /// window, returning the stack window's first user address.
+    fn map_stack_window(&self, length: u64) -> Result<UserAddress, Self::Error>;
+    /// Starts watching the stack window's pages.
+    fn watch_stack_window(&self);
+    /// Stops watching it.
+    fn detach_stack_window_watch(&self);
+    /// Clears every mapping and cursor, for a new image.
+    fn clear_access(&self);
+    /// Clears the windows, so a new image can lay the space out again.
+    fn clear_layout(&self);
+}

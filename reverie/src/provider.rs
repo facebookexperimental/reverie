@@ -91,6 +91,7 @@ mod request;
 
 pub use memory::Access;
 pub use memory::AddressSpace;
+pub use memory::Arena;
 pub use memory::Cursors;
 pub use memory::DeclaredMapping;
 pub use memory::Discarded;

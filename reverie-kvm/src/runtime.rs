@@ -10091,7 +10091,7 @@ mod tests {
 
         const MIB: u64 = 1024 * 1024;
         let mut memory = GuestMemory::new(0, (16 * MIB) as usize).unwrap();
-        crate::elf::establish_linux_layout(&mut memory, 0x20_2000, MIB, None)
+        crate::elf::establish_linux_layout(&ProviderMemory(&memory), 0x20_2000, MIB, None)
             .unwrap()
             .unwrap();
         memory.establish_user_stack_window(8 * MIB).unwrap();

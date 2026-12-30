@@ -880,6 +880,53 @@ impl reverie::provider::Mappings for ProviderMemory<'_> {
     }
 }
 
+impl reverie::provider::Arena for ProviderMemory<'_> {
+    fn backing_base(&self) -> u64 {
+        self.0.guest_base()
+    }
+    fn backing_end(&self) -> u64 {
+        self.0.guest_end()
+    }
+    fn establish_window(
+        &self,
+        backing_start: u64,
+        backing_end: u64,
+        user_start: reverie::provider::UserAddress,
+        user_end: reverie::provider::UserAddress,
+    ) -> std::result::Result<(), crate::Error> {
+        self.0.establish_user_window(crate::memory::UserWindow {
+            physical_start: backing_start,
+            physical_end: backing_end,
+            user_start: user_start.get(),
+            user_end: user_end.get(),
+        })
+    }
+    fn set_identity_end(&self, backing: u64) {
+        self.0.set_user_identity_end(backing);
+    }
+    fn map_stack_window(
+        &self,
+        length: u64,
+    ) -> std::result::Result<reverie::provider::UserAddress, crate::Error> {
+        // The arena is shared, and installing windows writes through it.
+        let mut memory = self.0.clone();
+        crate::bootstrap::map_user_stack_window(&mut memory, length)
+            .map(reverie::provider::UserAddress::new)
+    }
+    fn watch_stack_window(&self) {
+        self.0.watch_user_stack_window();
+    }
+    fn detach_stack_window_watch(&self) {
+        self.0.detach_user_stack_window_watch();
+    }
+    fn clear_access(&self) {
+        self.0.clear_user_access();
+    }
+    fn clear_layout(&self) {
+        self.0.clear_user_layout();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -47,6 +47,7 @@ use goblin::elf::program_header::PT_INTERP;
 #[cfg(any(test, feature = "test-support"))]
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
+use reverie::provider::Arena as _;
 use reverie::provider::exec::ExecImageError;
 use reverie::provider::exec::ExecSpace;
 use reverie::provider::exec::ImageKind;
@@ -2624,19 +2625,26 @@ fn load_executable(
     // and the checked images: no window is set and no byte is written until
     // the whole layout is known.
     let memory_end = memory.guest_end();
+    let memory_size = memory_end - crate::provider_memory::ProviderMemory(memory).backing_base();
     let mut pie_window = None;
     let mut linux = None;
     let mut arena = ArenaPlan::default();
     let mut pie_start = 0;
     if elf.is_position_independent()
         && interpreter.is_some()
-        && let Some(planned) = plan_arena(memory_end, BOOT_RESERVED_END, 0, interpreter_span)?
+        && let Some(planned) = plan_arena(
+            memory_end,
+            memory_size,
+            BOOT_RESERVED_END,
+            0,
+            interpreter_span,
+        )?
     {
         let (first, end) = elf.load_span().map_err(image_error)?;
         pie_start = interpreted_pie_start(&elf).map_err(image_error)?;
         let layout = planned.layout.expect("a planned window has its layout");
         if let Some((window, user_window)) =
-            plan_pie_window(memory_end, &layout, pie_start, end - first, brk_headroom)?
+            plan_pie_window(memory_size, &layout, pie_start, end - first, brk_headroom)?
         {
             arena = planned.arena;
             arena.windows.push(user_window);
@@ -2668,7 +2676,13 @@ fn load_executable(
     let main = plan_main_image(image, &elf, placement, BOOT_RESERVED_END).map_err(image_error)?;
     let main_end = main.relocated().image_end();
     if linux.is_none()
-        && let Some(planned) = plan_arena(memory_end, main_end, brk_headroom, interpreter_span)?
+        && let Some(planned) = plan_arena(
+            memory_end,
+            memory_size,
+            main_end,
+            brk_headroom,
+            interpreter_span,
+        )?
     {
         linux = planned.layout;
         arena = planned.arena;
@@ -2761,7 +2775,7 @@ fn load_executable(
     // and each window translates its own range to the physical memory below
     // it; identity addresses are already physical.
     begin_image(memory)?;
-    install_arena(memory, &arena)?;
+    install_arena(&crate::provider_memory::ProviderMemory(memory), &arena)?;
     match &pie_window {
         Some(window) => install_segments(
             memory,
@@ -3430,12 +3444,18 @@ pub struct LinuxLayout {
 /// static program (no `interpreter_span`) keeps the identity layout memory had
 /// before the mmap window (`None`); a dynamic one is refused.
 pub fn establish_linux_layout(
-    memory: &mut GuestMemory,
+    memory: &impl reverie::provider::Arena<Error = Error>,
     main_end: u64,
     brk_headroom: u64,
     interpreter_span: Option<u64>,
 ) -> Result<Option<LinuxLayout>> {
-    let Some(plan) = plan_arena(memory.guest_end(), main_end, brk_headroom, interpreter_span)?
+    let Some(plan) = plan_arena(
+        memory.backing_end(),
+        memory.backing_end() - memory.backing_base(),
+        main_end,
+        brk_headroom,
+        interpreter_span,
+    )?
     else {
         return Ok(None);
     };
@@ -3459,10 +3479,11 @@ struct PlannedLinuxLayout {
     arena: ArenaPlan,
 }
 
-/// [`establish_linux_layout`]'s arithmetic, taking a size and never a
-/// memory, so the compiler keeps it pure.
+/// [`establish_linux_layout`]'s arithmetic, taking the memory's end and its
+/// real size and never a memory, so the compiler keeps it pure.
 fn plan_arena(
     memory_end: u64,
+    memory_size: u64,
     main_end: u64,
     brk_headroom: u64,
     interpreter_span: Option<u64>,
@@ -3496,7 +3517,7 @@ fn plan_arena(
         _ => return Err(Error::LongModeMemoryTooSmall),
     };
     let mmap_user_end = MMAP_BASE - (MMAP_BASE - mmap_end) % LARGE_PAGE_SIZE;
-    let window = (memory_end / 4).max(needed);
+    let window = (memory_size / 4).max(needed);
     let identity_end =
         (mmap_end.saturating_sub(window) / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE).max(floor);
     Ok(Some(PlannedLinuxLayout {
@@ -3520,12 +3541,20 @@ fn plan_arena(
 
 /// Sets a planned arena's windows and identity end. Installing doesn't
 /// choose anything; a window the memory can't hold is still its refusal.
-fn install_arena(memory: &GuestMemory, plan: &ArenaPlan) -> Result<()> {
+fn install_arena(
+    memory: &impl reverie::provider::Arena<Error = Error>,
+    plan: &ArenaPlan,
+) -> Result<()> {
     for window in &plan.windows {
-        memory.establish_user_window(*window)?;
+        memory.establish_window(
+            window.physical_start,
+            window.physical_end,
+            reverie::provider::UserAddress::new(window.user_start),
+            reverie::provider::UserAddress::new(window.user_end),
+        )?;
     }
     if let Some(end) = plan.identity_end {
-        memory.set_user_identity_end(end);
+        memory.set_identity_end(end);
     }
     Ok(())
 }
@@ -3556,7 +3585,7 @@ impl PieWindow {
 /// the first large page; the image then loads in identity memory, as before
 /// the window existed.
 fn plan_pie_window(
-    memory_end: u64,
+    memory_size: u64,
     layout: &LinuxLayout,
     image_start: u64,
     span: u64,
@@ -3573,7 +3602,7 @@ fn plan_pie_window(
             .and_then(|size| align_up(size, LARGE_PAGE_SIZE))
     };
     let end = layout.mmap_start / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE;
-    let preferred = size((memory_end / 4).max(brk_headroom))?;
+    let preferred = size((memory_size / 4).max(brk_headroom))?;
     let least = size(brk_headroom)?;
     let start = end.saturating_sub(preferred).max(LARGE_PAGE_SIZE);
     if end < start
@@ -4429,10 +4458,15 @@ mod tests {
     #[test]
     fn linux_layout_places_the_mmap_window_below_mmap_base() {
         const MIB: u64 = 1024 * 1024;
-        let mut memory = GuestMemory::new(0, (1024 * MIB) as usize).unwrap();
-        let layout = establish_linux_layout(&mut memory, 0x40_5000, STATIC_BRK_HEADROOM, None)
-            .unwrap()
-            .unwrap();
+        let memory = GuestMemory::new(0, (1024 * MIB) as usize).unwrap();
+        let layout = establish_linux_layout(
+            &crate::provider_memory::ProviderMemory(&memory),
+            0x40_5000,
+            STATIC_BRK_HEADROOM,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(layout.identity_end, 758 * MIB);
         assert_eq!(layout.mmap_end, 1024 * MIB - STACK_LIMIT - PAGE_SIZE);
         assert_eq!(
@@ -4456,19 +4490,24 @@ mod tests {
 
         // A 256 MiB guest keeps identity addresses past 128 MiB, where guest
         // programs map MAP_FIXED.
-        let mut quarter = GuestMemory::new(0, (256 * MIB) as usize).unwrap();
-        let layout = establish_linux_layout(&mut quarter, 0x40_5000, STATIC_BRK_HEADROOM, None)
-            .unwrap()
-            .unwrap();
+        let quarter = GuestMemory::new(0, (256 * MIB) as usize).unwrap();
+        let layout = establish_linux_layout(
+            &crate::provider_memory::ProviderMemory(&quarter),
+            0x40_5000,
+            STATIC_BRK_HEADROOM,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(layout.identity_end, 182 * MIB);
         assert_eq!(
             quarter.user_range_to_guest(0x0800_3000, PAGE_SIZE),
             Some(0x0800_3000)
         );
 
-        let mut large = GuestMemory::new(0, (1024 * MIB) as usize).unwrap();
+        let large = GuestMemory::new(0, (1024 * MIB) as usize).unwrap();
         let layout = establish_linux_layout(
-            &mut large,
+            &crate::provider_memory::ProviderMemory(&large),
             800 * MIB + 1,
             INTERPRETED_BRK_HEADROOM,
             Some(0x3b000),
@@ -4477,12 +4516,25 @@ mod tests {
         .unwrap();
         assert_eq!(layout.identity_end, 804 * MIB + PAGE_SIZE);
         assert_eq!(layout.mmap_end, 1024 * MIB - STACK_LIMIT - PAGE_SIZE);
-        let mut small = GuestMemory::new(0, (8 * MIB) as usize).unwrap();
-        assert!(establish_linux_layout(&mut small, 0x40_5000, STATIC_BRK_HEADROOM, None).is_err());
-        let mut overflow = GuestMemory::new(0, (16 * MIB) as usize).unwrap();
+        let small = GuestMemory::new(0, (8 * MIB) as usize).unwrap();
         assert!(
-            establish_linux_layout(&mut overflow, u64::MAX - 1024, STATIC_BRK_HEADROOM, None)
-                .is_err()
+            establish_linux_layout(
+                &crate::provider_memory::ProviderMemory(&small),
+                0x40_5000,
+                STATIC_BRK_HEADROOM,
+                None
+            )
+            .is_err()
+        );
+        let overflow = GuestMemory::new(0, (16 * MIB) as usize).unwrap();
+        assert!(
+            establish_linux_layout(
+                &crate::provider_memory::ProviderMemory(&overflow),
+                u64::MAX - 1024,
+                STATIC_BRK_HEADROOM,
+                None
+            )
+            .is_err()
         );
     }
 
@@ -4880,7 +4932,7 @@ mod tests {
                 )
             };
             let old = old_layout(memory_end, main_end, headroom, span);
-            let new = plan_arena(memory_end, main_end, headroom, span);
+            let new = plan_arena(memory_end, memory_end, main_end, headroom, span);
             match (&old, &new) {
                 (Ok(None), Ok(None)) => identity += 1,
                 (Err(old), Err(new)) => {
@@ -5079,9 +5131,9 @@ mod tests {
             Some(RegionKind::Mmap)
         );
         // An interpreter that needs the whole stretch up to the stack fits too.
-        let mut tight = GuestMemory::new(0, (11 * MIB + 0x10000) as usize).unwrap();
+        let tight = GuestMemory::new(0, (11 * MIB + 0x10000) as usize).unwrap();
         let layout = establish_linux_layout(
-            &mut tight,
+            &crate::provider_memory::ProviderMemory(&tight),
             0x20_2000,
             STATIC_BRK_HEADROOM,
             Some(0x31_0000 - 0x30_2000 - VDSO_GAP - PAGE_SIZE),

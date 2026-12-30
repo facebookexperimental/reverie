@@ -69,9 +69,9 @@ mod shared_file_dispatch_tests {
             const SIZE: u64 = 16 * 1024 * 1024;
             let root = TestDir::new();
             let mut state = test_state(&root.0);
-            let mut memory = GuestMemory::new(0, SIZE as usize).unwrap();
+            let memory = GuestMemory::new(0, SIZE as usize).unwrap();
             let layout = crate::elf::establish_linux_layout(
-                &mut memory,
+                &crate::provider_memory::ProviderMemory(&memory),
                 BOOT_RESERVED_END + PAGE_SIZE,
                 1024 * 1024,
                 None,

@@ -37518,7 +37518,7 @@ mod tests {
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, (128 * MIB) as usize).unwrap();
         let layout = crate::elf::establish_linux_layout(
-            &mut memory,
+            &crate::provider_memory::ProviderMemory(&memory),
             BOOT_RESERVED_END + PAGE_SIZE,
             MIB,
             None,
@@ -37644,7 +37644,7 @@ mod tests {
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, size as usize).unwrap();
         let layout = crate::elf::establish_linux_layout(
-            &mut memory,
+            &crate::provider_memory::ProviderMemory(&memory),
             BOOT_RESERVED_END + PAGE_SIZE,
             1024 * 1024,
             None,
@@ -38299,7 +38299,7 @@ mod tests {
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, (64 * MIB) as usize).unwrap();
         let layout = crate::elf::establish_linux_layout(
-            &mut memory,
+            &crate::provider_memory::ProviderMemory(&memory),
             BOOT_RESERVED_END + PAGE_SIZE,
             MIB,
             None,
