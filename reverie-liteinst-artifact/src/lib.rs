@@ -36625,6 +36625,30 @@ const FIXED_NAKED_PINNED_STANDALONE_1_100_COHORT: &[(&str, usize)] = &[
     ("fixed_arena_setup", 82),
     ("fixed_native_owner_gettid", 79),
 ];
+// The pinned 1.100 native tuple after D141661917: that change to
+// tool_install.rs and trap.rs moved fixed_native_owner_gettid in the
+// same crate to its tail-jump body (108), while realloc stayed at 148
+// and the bitmap at 118. The table had 1.100 with gettid 79 and the
+// tail jump only with older bodies, so the native producer's exact
+// shape matched nothing. Measured through the real producer at
+// deff60d6 (passes), 458179ba (composition passes) and 0da7ea9f
+// (candidates=0, this tuple). Incoming edges are the native tail
+// row's, since only gettid's own transfer moved.
+const FIXED_NAKED_PINNED_1_100_NATIVE_GETTID_TAIL_COHORT: &[(&str, usize)] = &[
+    ("fixed_region_publication_get_opaque", 55),
+    ("fixed_region_publication_set_opaque", 81),
+    ("fixed_tool_heap_metadata", 57),
+    ("fixed_arena_backing", 58),
+    ("fixed_tool_require_owned", 59),
+    ("fixed_tool_alloc", 60),
+    ("fixed_tool_dealloc", 61),
+    ("fixed_tool_realloc", 148),
+    ("fixed_native_from_native", 78),
+    ("fixed_constructor_prepare", 89),
+    ("fixed_generic_prepare", 93),
+    ("fixed_arena_setup", 82),
+    ("fixed_native_owner_gettid", 108),
+];
 const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
     FixedNakedComposition {
         image_kind: FixedImageKind::Standalone,
@@ -36794,6 +36818,15 @@ const FIXED_NAKED_COMPOSITIONS: &[FixedNakedComposition] = &[
         incoming: FIXED_NAKED_PINNED_STANDALONE_INCOMING,
         setup_bitmap_template: None,
     },
+    // Appended, so no existing entry renumbers. Only the native form
+    // is measured; an ordinary image with this tuple still refuses.
+    FixedNakedComposition {
+        image_kind: FixedImageKind::Detcore,
+        native_syscalls: true,
+        cohort: FIXED_NAKED_PINNED_1_100_NATIVE_GETTID_TAIL_COHORT,
+        incoming: FIXED_NAKED_PINNED_NATIVE_GETTID_TAIL_INCOMING,
+        setup_bitmap_template: Some(118),
+    },
 ];
 // Exclusive end of the source-owned appended template identities
 // (78..END). The contiguous range is a deliberate over-approximation:
@@ -36905,10 +36938,25 @@ fn fixed_naked_composition(
                 })
         })
         .collect();
-    require(
-        candidates.len() == 1,
-        "unknown or mixed naked-owner publication whole composition",
-    )?;
+    if candidates.len() != 1 {
+        // Name what the image actually carries. A vague refusal here
+        // cost two evenings, because the only way to learn which body
+        // moved was to rebuild the producer with a diagnostic.
+        let witnesses_bitmap = witnesses.get("fixed_setup_bitmap_range").map(|w| w.kind);
+        let witnesses: Vec<String> = witnesses
+            .values()
+            .map(|w| format!("{}={:?}@{}", w.role, w.kind, w.address))
+            .collect();
+        return Err(format!(
+            "unknown or mixed naked-owner publication whole composition: \
+             candidates={} image_kind={image_kind:?} transport={:?} bitmap={:?} \
+             witnesses=[{}]",
+            candidates.len(),
+            raw.kind,
+            witnesses_bitmap,
+            witnesses.join(", ")
+        ));
+    }
     let bridge = witnesses
         .get("fixed_arena_mprotect")
         .ok_or("naked-owner publication lacks complete C ABI mprotect bridge")?;
@@ -43967,6 +44015,16 @@ pub fn verify_runtime_receipt(
 
 #[cfg(test)]
 mod tests {
+    fn assert_whole_composition_refusal(error: &str) {
+        assert!(
+            error.starts_with(
+                "unknown or mixed naked-owner publication whole composition: candidates=0"
+            ) && error.contains(" transport=")
+                && error.contains(" bitmap=")
+                && error.contains(" witnesses=["),
+            "the refusal must name its witnesses: {error}"
+        );
+    }
     #[test]
     fn preparation_register_got_context_requires_definition_and_no_alternate_entry() {
         fn encode(parts: &[Vec<u8>]) -> Vec<EncodedConstructorInstruction> {
@@ -80293,9 +80351,8 @@ mod tests {
                 // Composition selection binds the bitmap witness's exact
                 // template identity, so the mutated graph matches no
                 // composition and is refused there, before the callee arm.
-                assert_eq!(
-                    check(&bad, kind, native).unwrap_err().to_string(),
-                    "unknown or mixed naked-owner publication whole composition"
+                assert_whole_composition_refusal(
+                    &(check(&bad, kind, native).unwrap_err().to_string()),
                 );
                 // With the bitmap identity correct, the callee arm still
                 // guards its scalar storage, address and transfers.
@@ -80325,15 +80382,14 @@ mod tests {
                         scalar_storage: current.scalar_storage,
                     },
                 );
-                assert_eq!(
-                    fixed_scalar_publication_syscall_mode(
+                assert_whole_composition_refusal(
+                    &(fixed_scalar_publication_syscall_mode(
                         &old.witnesses,
                         FixedImageKind::Detcore,
-                        false
+                        false,
                     )
                     .unwrap_err()
-                    .to_string(),
-                    "unknown or mixed naked-owner publication whole composition"
+                    .to_string()),
                 );
             }
             for other in 0..8 {
@@ -80355,9 +80411,8 @@ mod tests {
                     }
                     let mut bad = naked_owner_publication_control_graph(case, false);
                     bad.witnesses.get_mut(role).unwrap().kind = donor.witnesses[role].kind;
-                    assert_eq!(
-                        check(&bad, kind, native).unwrap_err().to_string(),
-                        "unknown or mixed naked-owner publication whole composition"
+                    assert_whole_composition_refusal(
+                        &(check(&bad, kind, native).unwrap_err().to_string()),
                     );
                 }
             }
@@ -80381,12 +80436,10 @@ mod tests {
                         AuthenticatedDetcoreOperationKind::ValidateTemplate(pinned);
                 }
             }
-            assert_eq!(
-                check(&bad, FixedImageKind::Standalone, false)
+            assert_whole_composition_refusal(
+                &(check(&bad, FixedImageKind::Standalone, false)
                     .unwrap_err()
-                    .to_string(),
-                "unknown or mixed naked-owner publication whole composition",
-                "pinned-subset mask {mask:#06b} must refuse"
+                    .to_string()),
             );
         }
         // Buck ordinary (entry 13): selection requires the whole Buck
@@ -80458,21 +80511,19 @@ mod tests {
         // One donor substitution (Buck backing 125 -> Cargo 74) refuses
         // with the exact whole-composition string.
         let donor = buck_witnesses(AuthenticatedDetcoreOperationKind::ValidateTemplate(137), 74);
-        assert_eq!(
-            fixed_naked_composition(&donor, Some(FixedImageKind::Detcore))
+        assert_whole_composition_refusal(
+            &(fixed_naked_composition(&donor, Some(FixedImageKind::Detcore))
                 .err()
                 .unwrap()
-                .to_string(),
-            "unknown or mixed naked-owner publication whole composition"
+                .to_string()),
         );
         // Native-flip of the Buck transport likewise refuses.
         let flipped = buck_witnesses(AuthenticatedDetcoreOperationKind::NativeFixedSyscall3, 126);
-        assert_eq!(
-            fixed_naked_composition(&flipped, Some(FixedImageKind::Detcore))
+        assert_whole_composition_refusal(
+            &(fixed_naked_composition(&flipped, Some(FixedImageKind::Detcore))
                 .err()
                 .unwrap()
-                .to_string(),
-            "unknown or mixed naked-owner publication whole composition"
+                .to_string()),
         );
     }
 
@@ -81131,10 +81182,7 @@ mod tests {
                 let mut bad = graph;
                 bad.witnesses.get_mut("fixed_scalar_syscall").unwrap().kind =
                     AuthenticatedDetcoreOperationKind::NativeFixedSyscall6;
-                assert_eq!(
-                    check(&bad, true).unwrap_err().to_string(),
-                    "unknown or mixed naked-owner publication whole composition"
-                );
+                assert_whole_composition_refusal(&(check(&bad, true).unwrap_err().to_string()));
             }
         }
     }
@@ -82542,16 +82590,14 @@ mod tests {
                 .unwrap();
             graph.witnesses.get_mut("fixed_arena_backing").unwrap().kind =
                 AuthenticatedDetcoreOperationKind::ValidateTemplate(index);
-            assert_eq!(
-                fixed_scalar_publication_syscall_mode(
+            assert_whole_composition_refusal(
+                &(fixed_scalar_publication_syscall_mode(
                     &graph.witnesses,
                     FixedImageKind::Detcore,
                     false,
                 )
                 .unwrap_err()
-                .to_string(),
-                "unknown or mixed naked-owner publication whole composition",
-                "lone appended naked identity {index} must prove naked publication"
+                .to_string()),
             );
         }
         assert_eq!(
@@ -82914,12 +82960,66 @@ mod tests {
         witnesses.insert(bridge_role, bridge);
         let (role, witness) = operation("fixed_setup_bitmap_range", 118);
         witnesses.insert(role, witness);
-        assert_eq!(
-            match fixed_naked_composition(&witnesses, Some(FixedImageKind::Detcore)) {
-                Ok(_) => panic!("host cohort with the 118 bitmap must be refused"),
-                Err(error) => error,
+        let error = match fixed_naked_composition(&witnesses, Some(FixedImageKind::Detcore)) {
+            Ok(_) => panic!("host cohort with the 118 bitmap must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            error.starts_with(
+                "unknown or mixed naked-owner publication whole composition: candidates=0"
+            ) && error.contains("bitmap=Some(ValidateTemplate(118))")
+                && error.contains("fixed_native_owner_gettid=ValidateTemplate("),
+            "the refusal must name the witnesses: {error}"
+        );
+        // The exact tuple the native producer measured after
+        // D141661917: realloc 148, gettid tail 108, bitmap 118,
+        // native transport. It selects one row, and the same tuple
+        // with ordinary transport selects none.
+        let mut measured: BTreeMap<String, AuthenticatedDetcoreOperation> = [
+            ("fixed_arena_backing", 58),
+            ("fixed_arena_setup", 82),
+            ("fixed_constructor_prepare", 89),
+            ("fixed_generic_prepare", 93),
+            ("fixed_native_from_native", 78),
+            ("fixed_native_owner_gettid", 108),
+            ("fixed_region_publication_get_opaque", 55),
+            ("fixed_region_publication_set_opaque", 81),
+            ("fixed_tool_alloc", 60),
+            ("fixed_tool_dealloc", 61),
+            ("fixed_tool_heap_metadata", 57),
+            ("fixed_tool_realloc", 148),
+            ("fixed_tool_require_owned", 59),
+        ]
+        .into_iter()
+        .map(|(role, index)| operation(role, index))
+        .collect();
+        measured.insert(
+            "fixed_scalar_syscall".into(),
+            AuthenticatedDetcoreOperation {
+                role: "fixed_scalar_syscall".into(),
+                address: 0x2000,
+                kind: AuthenticatedDetcoreOperationKind::NativeFixedSyscall3,
+                edges: Vec::new(),
+                scalar_storage: None,
             },
-            "unknown or mixed naked-owner publication whole composition"
+        );
+        let (bridge_role, bridge) = operation("fixed_arena_mprotect", 83);
+        measured.insert(bridge_role, bridge);
+        let (role, witness) = operation("fixed_setup_bitmap_range", 118);
+        measured.insert(role, witness);
+        let selected = fixed_naked_composition(&measured, Some(FixedImageKind::Detcore)).unwrap();
+        assert_eq!(
+            selected.cohort,
+            FIXED_NAKED_PINNED_1_100_NATIVE_GETTID_TAIL_COHORT
+        );
+        assert!(selected.incoming.iter().any(|&(role, calls)| {
+            role == "fixed_scalar_syscall" && calls == [("fixed_native_owner_gettid", 11, false)]
+        }));
+        measured.get_mut("fixed_scalar_syscall").unwrap().kind =
+            AuthenticatedDetcoreOperationKind::ValidateTemplate(26);
+        assert!(
+            fixed_naked_composition(&measured, Some(FixedImageKind::Detcore)).is_err(),
+            "the unmeasured ordinary form must still refuse"
         );
     }
 
