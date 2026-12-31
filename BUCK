@@ -3330,6 +3330,13 @@ _LITEINST_TEST_BINARIES = [
         autocargo = {"ignore_rule": True},
         crate_root = "reverie-liteinst/src/bin/{}.rs".format(src),
         features = _LITEINST_TEST_FEATURES,
+        # The lifecycle guest also links in opt in CI. The package builds
+        # dev-nosan only, whose codegen partitioning kept the guest's clock
+        # assembly and the Rust code naming it in one unit, so local
+        # assembly symbols linked there and failed only in the nightly
+        # opt sweep. fbcode//mode/opt is opt with no sanitizer, and the
+        # PACKAGE pins clang 21, which is the sweep shape exactly.
+        labels = ci.labels(ci.linux(ci.mode("fbcode//mode/opt"))) if src == "lifecycle_guest" else [],
         link_style = "static",
         # Export no symbols, as Cargo's executable link: fbcode's default
         # --export-dynamic keeps the library's C entry points live, and they read

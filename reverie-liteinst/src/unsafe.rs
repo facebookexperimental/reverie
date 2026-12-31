@@ -63,6 +63,11 @@ pub mod lifecycle_clock {
     use core::arch::global_asm;
     use std::sync::atomic::AtomicI32;
     pub const CLOCK_ALARM_HANDLER_BRANCHES: u64 = 300;
+    // Every symbol below needs `.global` beside `.hidden`: hidden alone
+    // leaves a local symbol, which no other codegen unit can name, so an
+    // optimized build that partitions the referencing Rust code away from
+    // this assembly fails to link. Hidden still keeps them out of the
+    // image's dynamic table.
     // The clock modes' counted loops. Each makes `calls` raw getpid syscalls;
     // before each, an inner loop retires exactly `branches` conditional branches
     // (`dec`/`jnz`, `branches` >= 1), and after each but the last the outer
@@ -76,6 +81,7 @@ pub mod lifecycle_clock {
         r#"
     .text
     .p2align 4
+    .global reverie_liteinst_lifecycle_clock_spin
     .type reverie_liteinst_lifecycle_clock_spin,@function
     .hidden reverie_liteinst_lifecycle_clock_spin
 reverie_liteinst_lifecycle_clock_spin:
@@ -93,6 +99,7 @@ reverie_liteinst_lifecycle_clock_spin:
     .size reverie_liteinst_lifecycle_clock_spin, .-reverie_liteinst_lifecycle_clock_spin
 
     .p2align 4
+    .global reverie_liteinst_lifecycle_clock_spin_prctl
     .type reverie_liteinst_lifecycle_clock_spin_prctl,@function
     .hidden reverie_liteinst_lifecycle_clock_spin_prctl
 reverie_liteinst_lifecycle_clock_spin_prctl:
@@ -135,6 +142,7 @@ reverie_liteinst_lifecycle_clock_spin_prctl:
     // getpid, so each sample comes from the subscribed instruction's
     // callback (CPUID faulting, the instruction-fault entry).
     .p2align 4
+    .global reverie_liteinst_lifecycle_clock_spin_cpuid
     .type reverie_liteinst_lifecycle_clock_spin_cpuid,@function
     .hidden reverie_liteinst_lifecycle_clock_spin_cpuid
 reverie_liteinst_lifecycle_clock_spin_cpuid:
@@ -163,6 +171,7 @@ reverie_liteinst_lifecycle_clock_spin_cpuid:
     // {alarm} (the handler), then `branches` (the loop; the handler's `ret`
     // and the delivery's return retire none), then 1 (the outer `jnz`).
     .p2align 4
+    .global reverie_liteinst_lifecycle_clock_alarm
     .type reverie_liteinst_lifecycle_clock_alarm,@function
     .hidden reverie_liteinst_lifecycle_clock_alarm
 reverie_liteinst_lifecycle_clock_alarm:
@@ -189,6 +198,7 @@ reverie_liteinst_lifecycle_clock_alarm:
     // The guest's SIGALRM handler for the SIGALRM form: caller-saved
     // registers only, as a C handler.
     .p2align 4
+    .global reverie_liteinst_lifecycle_clock_alarm_handler
     .type reverie_liteinst_lifecycle_clock_alarm_handler,@function
     .hidden reverie_liteinst_lifecycle_clock_alarm_handler
 reverie_liteinst_lifecycle_clock_alarm_handler:
@@ -206,6 +216,7 @@ reverie_liteinst_lifecycle_clock_alarm_handler:
     // runtime counter's number, the runtime moves the counter while the
     // handler runs.
     .p2align 4
+    .global reverie_liteinst_lifecycle_clock_alarm_dup_handler
     .type reverie_liteinst_lifecycle_clock_alarm_dup_handler,@function
     .hidden reverie_liteinst_lifecycle_clock_alarm_dup_handler
 reverie_liteinst_lifecycle_clock_alarm_dup_handler:
