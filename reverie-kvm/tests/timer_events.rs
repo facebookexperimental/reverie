@@ -24,6 +24,7 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -86,6 +87,41 @@ fn assert_delivered(clock: u64, requested_at: u64, ticks: u64, context: &str) {
     );
 }
 
+/// Writes a named skip straight to stderr. `eprintln!` in a passing test is
+/// captured by libtest, so the counted runner would record a pass.
+fn report_skip(test: &str, reason: &str) {
+    if std::env::var_os("REVERIE_FORBID_SKIPS").is_some_and(|value| value == "1") {
+        panic!("{test} cannot complete and REVERIE_FORBID_SKIPS forbids skips: {reason}");
+    }
+    let line = format!("\nREVERIE_SKIP: {test}: {reason}\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
+/// Whether the child's one failed comparison is of a run that ended only
+/// because the host refused the timer event's overflow signal with `ENOSPC`.
+/// The backend joins a run's error and its cleanup errors with "; ", so every
+/// one of them must be that refusal.
+fn only_timer_signal_refusals(stderr: &str) -> bool {
+    const REFUSAL: &str = "guest clock failed: guest clock failed: preemption timer: \
+        set overflow signal: No space left on device (os error 28)";
+    // Only what the child's single panic printed counts.
+    let Some((_, panic)) = stderr.split_once("panicked at") else {
+        return false;
+    };
+    if panic.contains("panicked at") {
+        return false;
+    }
+    let mut ends = panic
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("left: "));
+    let (Some(end), None) = (ends.next(), ends.next()) else {
+        return false;
+    };
+    end.strip_prefix("Err(\"")
+        .and_then(|end| end.strip_suffix("\")"))
+        .is_some_and(|causes| causes.split("; ").all(|cause| cause == REFUSAL))
+}
+
 /// Runs `test` again in a child process with a time limit, as read_clock.rs
 /// does, and checks that the child ran exactly that test. Returns false in
 /// the child, which then runs the test body.
@@ -107,6 +143,16 @@ fn bounded_with(test: &str, env: &[(&str, &str)]) -> bool {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Only an ordinary test failure whose compared run ended for this refusal
+    // alone is a skip; any other ending is a failure of the case.
+    if output.status.code() == Some(101) && only_timer_signal_refusals(&stderr) {
+        report_skip(
+            test,
+            "case did not complete: the host refused the timer's signal wiring (ENOSPC)",
+        );
+        return true;
+    }
     assert!(
         output.status.success() && stdout.contains("test result: ok. 1 passed"),
         "{test}: {}\n{stdout}\n{}",
@@ -8009,4 +8055,28 @@ fn a_signal_at_an_rt_sigreturn_timer_event_matches_ptrace_where_precise() {
             seen[0].1
         );
     }
+}
+
+#[test]
+fn timer_refusal_classifier_is_exact() {
+    let refusal = "guest clock failed: guest clock failed: preemption timer: set overflow signal: No space left on device (os error 28)";
+    assert!(only_timer_signal_refusals(&format!(
+        "panicked at x\n  left: Err(\"{refusal}; {refusal}\")\n"
+    )));
+    assert!(!only_timer_signal_refusals(&format!(
+        "panicked at x\n  left: Err(\"{refusal}; cleanup failed\")\n"
+    )));
+    assert!(!only_timer_signal_refusals(
+        "panicked at x\n  left: Err(\"EMFILE\")\n"
+    ));
+    assert!(!only_timer_signal_refusals(&format!(
+        "panicked at x\n  left: Err(\"{refusal}\")\n  left: 1\n"
+    )));
+    assert!(!only_timer_signal_refusals(refusal));
+    assert!(!only_timer_signal_refusals(&format!(
+        "  left: Err(\"{refusal}\")\npanicked at x\nmessage\n"
+    )));
+    assert!(!only_timer_signal_refusals(&format!(
+        "panicked at x\n  left: Err(\"{refusal}\")\npanicked at y\n"
+    )));
 }
