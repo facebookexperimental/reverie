@@ -13,8 +13,10 @@ fixed_gate_template:
 fixed_native_entry:
     endbr64
     .org 0x80, 0xcc
+.Lfixed_native_syscall:
     syscall
     .org 0x82, 0xcc
+.Lfixed_native_return:
     jmp r12
     .org 0x100, 0xcc
     endbr64
@@ -68,9 +70,88 @@ fixed_signal_restorer:
     endbr64
     mov eax, 15
     .org 0x309, 0xcc
+.Lfixed_signal_syscall:
     syscall
     .org 0x30b, 0xcc
     ud2
+    /* The paused guest clock's restorer, byte for byte with the template in
+     * src/trap/fixed_gates.rs. Resume word 304+120, marker 0x5245534d,
+     * PERF_EVENT_IOC_ENABLE 0x2400, boundary status 113. */
+    .org 0x320, 0xcc
+.Lfixed_paused_restorer:
+    endbr64
+    mov rdi, qword ptr [rsp + 424]
+    mov rax, rdi
+    shr rax, 32
+    cmp eax, 0x5245534d
+    /* The counter is still paused here, so this branch isn't counted. */
+    jne .Lfixed_paused_return
+    lea r12, [rip + .Lfixed_paused_resumed]
+    mov edi, edi
+    mov esi, 0x2400
+    xor edx, edx
+    mov eax, 16
+    jmp .Lfixed_native_syscall
+    .org 0x380, 0xcc
+.Lfixed_paused_resumed:
+    endbr64
+    /* The counter runs again, so no conditional branch may run from
+     * here to rt_sigreturn. CMOVNE picks the continuation in r12 and a
+     * direct jump takes it through the gate's own jmp r12. */
+    lea r12, [rip + .Lfixed_paused_return]
+    lea r11, [rip + .Lfixed_paused_failed]
+    test rax, rax
+    cmovne r12, r11
+    jmp .Lfixed_native_return
+    .org 0x3a0, 0xcc
+.Lfixed_paused_return:
+    endbr64
+    mov eax, 15
+    jmp .Lfixed_signal_syscall
+    .org 0x3c0, 0xcc
+.Lfixed_paused_failed:
+    endbr64
+    /* The 104-byte failure message, pushed from constants last word
+     * first, so every byte of the page stays code. */
+    movabs rax, 0xa6e757220656874
+    push rax
+    movabs rax, 0x20676e69646e6520
+    push rax
+    movabs rax, 0x3b74736f6c207369
+    push rax
+    movabs rax, 0x206b636f6c632074
+    push rax
+    movabs rax, 0x6361786520656874
+    push rax
+    movabs rax, 0x206f73202c64656c
+    push rax
+    movabs rax, 0x696166206c74636f
+    push rax
+    movabs rax, 0x6920797261646e75
+    push rax
+    movabs rax, 0x6f62206b636f6c63
+    push rax
+    movabs rax, 0x2074736575672064
+    push rax
+    movabs rax, 0x6573756170206120
+    push rax
+    movabs rax, 0x3a74736575676e69
+    push rax
+    movabs rax, 0x2d65697265766572
+    push rax
+    mov edi, 2
+    mov rsi, rsp
+    mov edx, 104
+    mov eax, 1
+    lea r12, [rip + .Lfixed_paused_failed_exit]
+    jmp .Lfixed_native_syscall
+    .org 0x480, 0xcc
+.Lfixed_paused_failed_exit:
+    endbr64
+    mov edi, 113
+    mov eax, 231
+    lea r12, [rip + .Lfixed_paused_failed_exit]
+    jmp .Lfixed_native_syscall
     .org 4096, 0xcc
 .global fixed_gate_template_end
 .hidden fixed_gate_template_end

@@ -119,13 +119,25 @@ macro_rules! emit_fixed_gate_pages {
     .org \begin + 0x30b, 0xcc
 .Lfixed_signal_return\@:
     ud2
-    // The paused guest clock's restorer. A frame the runtime marked as
-    // returning to guest code holds (marker << 32) | counter descriptor in
-    // its siginfo tail; any other word leaves the counter paused. CMOVNE
-    // selects without a branch. The resume is ioctl(descriptor,
-    // PERF_EVENT_IOC_ENABLE, 0) at the native syscall, whose `jmp r12`
-    // returns to the shared tail, and the tail's rt_sigreturn is the one at
-    // 0x309: no conditional branch runs after the resume.
+    // The paused guest clock's restorer, shaped to follow the zone-B
+    // rule that checks the native copy of this page, so the checker
+    // needs no exception for it. A frame the runtime marked as
+    // returning to guest code holds (marker << 32) | counter descriptor
+    // in its siginfo tail; any other word leaves the counter paused.
+    // That marker test branches directly, like the ordinary restorer
+    // in signal.rs, because the counter isn't counting yet. The resume
+    // is ioctl(descriptor, PERF_EVENT_IOC_ENABLE, 0) at the native
+    // syscall, and after it the counter runs: CMOVNE picks the
+    // continuation in r12 and a direct jump takes it through the
+    // gate's own `jmp r12` at 0x82, so no conditional branch runs
+    // between the resume and the rt_sigreturn at 0x309, and the page's
+    // only indirect jump stays the gate's. The checker is lenient about
+    // r12 inside the page, since its rule against a return address in
+    // the page applies only to jumps to 0x7c while the page jumps to
+    // 0x80 and 0x82 itself; the addresses here are constants, but
+    // passing the checker isn't proof of that part. A branch-count test
+    // below proves the part a checker can't see, that no conditional
+    // branch runs after the resume.
     .org \begin + 0x320, 0xcc
 .Lfixed_paused_restorer\@:
     endbr64
@@ -133,14 +145,8 @@ macro_rules! emit_fixed_gate_pages {
     mov rax, rdi
     shr rax, 32
     cmp eax, {resume_marker}
+    jne .Lfixed_paused_return\@
     lea r12, [rip + .Lfixed_paused_resumed\@]
-    lea r11, [rip + .Lfixed_paused_resume\@]
-    lea r10, [rip + .Lfixed_paused_return\@]
-    cmovne r11, r10
-    jmp r11
-    .org \begin + 0x360, 0xcc
-.Lfixed_paused_resume\@:
-    endbr64
     mov edi, edi
     mov esi, {perf_enable}
     xor edx, edx
@@ -149,37 +155,68 @@ macro_rules! emit_fixed_gate_pages {
     .org \begin + 0x380, 0xcc
 .Lfixed_paused_resumed\@:
     endbr64
-    lea r10, [rip + .Lfixed_paused_return\@]
+    lea r12, [rip + .Lfixed_paused_return\@]
     lea r11, [rip + .Lfixed_paused_failed\@]
     test rax, rax
-    cmovne r10, r11
-    jmp r10
+    cmovne r12, r11
+    jmp .Lfixed_native_return\@
     .org \begin + 0x3a0, 0xcc
 .Lfixed_paused_return\@:
     endbr64
     mov eax, 15
     jmp .Lfixed_signal_syscall\@
     // A resume that failed ends the run by name, exactly as the image's own
-    // stubs do; this page can't address the image, so the message lives here.
+    // stubs do. This page can't address the image, and text inside the
+    // page would be bytes the zone-B checker decodes as code, so the
+    // failure path pushes the message from instruction constants
+    // instead: thirteen words, last first, for "reverie-inguest: a
+    // paused guest clock boundary ioctl failed, so the exact clock is
+    // lost; ending the run" and a newline, 104 bytes on the stack
+    // below the signal frame. That push hasn't been tested on a
+    // write-protected signal stack, where the failure would fault
+    // instead of naming itself.
     .org \begin + 0x3c0, 0xcc
 .Lfixed_paused_failed\@:
     endbr64
+    movabs rax, 0xa6e757220656874
+    push rax
+    movabs rax, 0x20676e69646e6520
+    push rax
+    movabs rax, 0x3b74736f6c207369
+    push rax
+    movabs rax, 0x206b636f6c632074
+    push rax
+    movabs rax, 0x6361786520656874
+    push rax
+    movabs rax, 0x206f73202c64656c
+    push rax
+    movabs rax, 0x696166206c74636f
+    push rax
+    movabs rax, 0x6920797261646e75
+    push rax
+    movabs rax, 0x6f62206b636f6c63
+    push rax
+    movabs rax, 0x2074736575672064
+    push rax
+    movabs rax, 0x6573756170206120
+    push rax
+    movabs rax, 0x3a74736575676e69
+    push rax
+    movabs rax, 0x2d65697265766572
+    push rax
     mov edi, 2
-    lea rsi, [rip + .Lfixed_paused_failed_message\@]
+    mov rsi, rsp
     mov edx, 104
     mov eax, {sys_write}
     lea r12, [rip + .Lfixed_paused_failed_exit\@]
     jmp .Lfixed_native_syscall\@
-    .org \begin + 0x400, 0xcc
+    .org \begin + 0x480, 0xcc
 .Lfixed_paused_failed_exit\@:
     endbr64
     mov edi, {boundary_status}
     mov eax, {sys_exit_group}
     lea r12, [rip + .Lfixed_paused_failed_exit\@]
     jmp .Lfixed_native_syscall\@
-    .org \begin + 0x440, 0xcc
-.Lfixed_paused_failed_message\@:
-    .ascii "reverie-inguest: a paused guest clock boundary ioctl failed, so the exact clock is lost; ending the run\n"
     .org \begin + 4096, 0xcc
     .global \end
     .hidden \end
@@ -366,14 +403,11 @@ fn template_scalar() -> Result<&'static [u8], GateError> {
     {
         return Err(GateError::ReturnBytes);
     }
-    // The paused restorer's entry and both targets its selection jumps to.
+    // The paused restorer's entry and the resumed tail the gate returns to.
+    // Nothing jumps indirectly to the resume itself any more.
     let mut index = 0_usize;
-    while index < 3 {
-        let entry = match index {
-            0 => 0x320,
-            1 => 0x360,
-            _ => 0x380,
-        };
+    while index < 2 {
+        let entry = if index == 0 { 0x320 } else { 0x380 };
         if byte(entry) != 0xf3
             || byte(entry + 1) != 0x0f
             || byte(entry + 2) != 0x1e
@@ -663,6 +697,84 @@ reverie_inguest_fixed_gate_core_alternate:
         fn reverie_inguest_fixed_gate_core_alternate(entry: u64) -> i64;
     }
 
+    // The branch-count harness. Its handler pauses the counter before
+    // anything else and writes the resume word, with no conditional
+    // branch of its own; its loop enables the counter, raises the signal
+    // a given number of times with exactly one conditional branch per
+    // round, then disables the counter.
+    #[cfg(feature = "rcb-clock")]
+    static BRANCH_FD: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "rcb-clock")]
+    static BRANCH_WORD: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "rcb-clock")]
+    static BRANCH_PID: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "rcb-clock")]
+    static BRANCH_TID: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "rcb-clock")]
+    core::arch::global_asm!(
+        r#"
+        .text
+        .global reverie_inguest_branch_count_handler
+        .hidden reverie_inguest_branch_count_handler
+        .type reverie_inguest_branch_count_handler,@function
+reverie_inguest_branch_count_handler:
+        endbr64
+        mov r8, rsi
+        mov edi, dword ptr [rip + {fd}]
+        mov esi, {disable}
+        xor edx, edx
+        mov eax, {ioctl}
+        syscall
+        mov rax, qword ptr [rip + {word}]
+        mov qword ptr [r8 + {resume_offset}], rax
+        ret
+        .size reverie_inguest_branch_count_handler, .-reverie_inguest_branch_count_handler
+        .global reverie_inguest_branch_count_loop
+        .hidden reverie_inguest_branch_count_loop
+        .type reverie_inguest_branch_count_loop,@function
+reverie_inguest_branch_count_loop:
+        endbr64
+        push rbx
+        mov rbx, rdi
+        mov edi, dword ptr [rip + {fd}]
+        mov esi, {enable}
+        xor edx, edx
+        mov eax, {ioctl}
+        syscall
+.Lbranch_count_round:
+        mov edi, dword ptr [rip + {pid}]
+        mov esi, dword ptr [rip + {tid}]
+        mov edx, {signal}
+        mov eax, {tgkill}
+        syscall
+        dec rbx
+        jnz .Lbranch_count_round
+        mov edi, dword ptr [rip + {fd}]
+        mov esi, {disable}
+        xor edx, edx
+        mov eax, {ioctl}
+        syscall
+        pop rbx
+        ret
+        .size reverie_inguest_branch_count_loop, .-reverie_inguest_branch_count_loop
+        "#,
+        fd = sym BRANCH_FD,
+        word = sym BRANCH_WORD,
+        pid = sym BRANCH_PID,
+        tid = sym BRANCH_TID,
+        ioctl = const libc::SYS_ioctl,
+        tgkill = const libc::SYS_tgkill,
+        signal = const libc::SIGURG,
+        enable = const super::super::PERF_EVENT_IOC_ENABLE,
+        disable = const super::super::PERF_EVENT_IOC_DISABLE,
+        resume_offset = const super::super::RESUME_COUNTING_OFFSET,
+    );
+    #[cfg(feature = "rcb-clock")]
+    unsafe extern "C" {
+        fn reverie_inguest_branch_count_handler();
+        fn reverie_inguest_branch_count_loop(rounds: u64);
+    }
+
     static TRAPS: AtomicU64 = AtomicU64::new(0);
     static HANDLED: AtomicBool = AtomicBool::new(false);
     struct CountAndForward;
@@ -701,6 +813,68 @@ reverie_inguest_fixed_gate_core_alternate:
         }
     }
 
+    /// The native bootstrap carries a handwritten copy of this page, and
+    /// adoption compares the two whole. Assemble that copy and compare every
+    /// byte, so the next band added here can't leave it behind. Zone B
+    /// (`tests/zone_b_no_tls.rs`) checks the native object instruction by
+    /// instruction, which is the only relocatable object carrying these
+    /// bytes, since this template sits in a non-executable section and the
+    /// executed copy isn't read either. Because this test proves the
+    /// runtime page equals that checked page, the zone-B result covers
+    /// the runtime copy too.
+    #[test]
+    fn the_native_bootstrap_page_matches_the_template() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Removed(std::env::temp_dir().join(format!(
+            "reverie-gate-page-{}-{:p}",
+            std::process::id(),
+            &()
+        )));
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let directory = &directory.0;
+        let object = directory.join("entry.o");
+        // Included rather than found through a manifest directory, which
+        // Buck doesn't define.
+        let source = directory.join("private-entry.S");
+        std::fs::write(&source, include_bytes!("../../native_exec/private-entry.S")).unwrap();
+        let status = std::process::Command::new("cc")
+            .arg("-c")
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap();
+        assert!(status.success(), "assembling the native entry");
+        let section = directory.join("gate.bin");
+        let status = std::process::Command::new("objcopy")
+            .args(["-O", "binary", "--only-section=.gate"])
+            .arg(&object)
+            .arg(&section)
+            .status()
+            .unwrap();
+        assert!(status.success(), "extracting .gate");
+        let native = std::fs::read(&section).unwrap();
+        let expected = template().unwrap();
+        assert_eq!(native.len(), expected.len(), "native gate page extent");
+        if let Some(offset) = expected
+            .iter()
+            .zip(&native)
+            .position(|(expected, found)| expected != found)
+        {
+            panic!(
+                "native bootstrap gate page differs from the template at {offset:#x}: \
+                 expected {:02x?}, found {:02x?}",
+                &expected[offset..(offset + 16).min(expected.len())],
+                &native[offset..(offset + 16).min(native.len())]
+            );
+        }
+    }
+
     #[test]
     fn fixed_gate_core_template_layout() {
         let bytes = template().unwrap();
@@ -715,10 +889,11 @@ reverie_inguest_fixed_gate_core_alternate:
                 0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b
             ]
         );
-        // The paused restorer: an entry at each indirect target, and no
+        // The paused restorer: an entry at each indirect target (the
+        // resume falls through, so 0x360 holds no entry), and no
         // syscall instruction of its own (it resumes through 0x80 and returns
         // through the rt_sigreturn at 0x309).
-        for entry in [0x320, 0x360, 0x380, 0x3a0, 0x3c0, 0x400] {
+        for entry in [0x320, 0x380, 0x3a0, 0x3c0, 0x480] {
             assert_eq!(
                 &bytes[entry..entry + 4],
                 &[0xf3, 0x0f, 0x1e, 0xfa],
@@ -726,7 +901,7 @@ reverie_inguest_fixed_gate_core_alternate:
             );
         }
         assert!(
-            !bytes[0x30d..0x440]
+            !bytes[0x30d..0x500]
                 .windows(2)
                 .any(|pair| pair == [0x0f, 0x05])
         );
@@ -821,6 +996,183 @@ reverie_inguest_fixed_gate_core_alternate:
             0,
             "2 setup, 3 an unmarked frame resumed, 4 a word without the marker resumed, \
              5 a marked frame left the counter paused"
+        );
+    }
+
+    /// No conditional branch runs between the resume and `rt_sigreturn`.
+    /// A static checker can't see that mistake, since a plain conditional
+    /// there follows every zone-B rule, so this counts real retired
+    /// conditional branches over many marked returns. The harness loop
+    /// retires exactly one per round; the page as shipped must add none,
+    /// an unmarked frame must stay paused, and the planted page, whose
+    /// resumed tail branches directly instead of selecting in r12, must
+    /// count twice as much. The failure mode also proves the message the
+    /// page pushes from constants, byte for byte.
+    #[cfg(feature = "rcb-clock")]
+    #[cfg_attr(
+        fbcode_build,
+        ignore = "fbsource-disabled: sandcastle-env: needs exact PMU branch counts"
+    )]
+    #[test]
+    fn the_paused_restorer_retires_no_conditional_branch_after_the_resume() {
+        const CHILD: &str = "REVERIE_FIXED_GATE_BRANCH_COUNT_CHILD";
+        const ROUNDS: u64 = 20_000;
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let mode = mode.to_str().unwrap().to_owned();
+            // A private copy of the template, so the planted tail doesn't
+            // touch the published page.
+            let mut bytes = template().unwrap().to_vec();
+            if mode == "conditional" {
+                // test rax,rax; jne failed (0x3c0); jmp return (0x3a0).
+                bytes[0x380..0x3a0].fill(0xcc);
+                bytes[0x380..0x38b].copy_from_slice(&[
+                    0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x85, 0xc0, 0x75, 0x37, 0xeb, 0x15,
+                ]);
+            }
+            let page = unsafe {
+                let page = super::super::raw_syscall6(
+                    libc::SYS_mmap,
+                    [
+                        0,
+                        4096,
+                        (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                        (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+                        u64::MAX,
+                        0,
+                    ],
+                );
+                assert!(page > 0, "mmap the page copy: {page}");
+                ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+                assert_eq!(
+                    super::super::raw_syscall6(
+                        libc::SYS_mprotect,
+                        [
+                            page as u64,
+                            4096,
+                            (libc::PROT_READ | libc::PROT_EXEC) as u64,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ),
+                    0
+                );
+                page as u64
+            };
+            let clock = unsafe {
+                reverie::InGuestRcbCounter::current_thread_disabled_with_syscall_gate(
+                    super::super::raw_syscall6,
+                )
+            }
+            .unwrap_or_else(|errno| {
+                // The gated CI row probes for an exact counter first, so
+                // this is the Cargo path on a host that hasn't got one.
+                eprintln!("NO-COUNTER {errno:?}");
+                std::process::exit(77)
+            });
+            let fd = clock.descriptor();
+            BRANCH_FD.store(fd as u64, Ordering::SeqCst);
+            BRANCH_PID.store(
+                unsafe { super::super::raw_syscall6(libc::SYS_getpid, [0; 6]) } as u64,
+                Ordering::SeqCst,
+            );
+            BRANCH_TID.store(
+                unsafe { super::super::raw_syscall6(libc::SYS_gettid, [0; 6]) } as u64,
+                Ordering::SeqCst,
+            );
+            BRANCH_WORD.store(
+                match mode.as_str() {
+                    "unmarked" => 0,
+                    "bad-descriptor" => {
+                        // A number this process just closed, under the marker.
+                        let closed = unsafe { libc::dup(fd) };
+                        assert!(closed >= 0);
+                        assert_eq!(unsafe { libc::close(closed) }, 0);
+                        super::super::resume_counting_word(closed)
+                    }
+                    _ => super::super::resume_counting_word(fd),
+                },
+                Ordering::SeqCst,
+            );
+            let action = crate::signal::KernelSigaction {
+                handler: reverie_inguest_branch_count_handler as *const () as u64,
+                flags: (libc::SA_SIGINFO | crate::signal::SA_RESTORER) as u64,
+                restorer: page + 0x320,
+                mask: 0,
+            };
+            unsafe { crate::signal::raw_sigaction(libc::SIGURG, Some(&action), None) }.unwrap();
+            unsafe {
+                reverie_inguest_branch_count_loop(if mode == "bad-descriptor" { 1 } else { ROUNDS })
+            };
+            assert_ne!(mode, "bad-descriptor", "the failure path returned");
+            let branches = unsafe { clock.read_paused_once() }.unwrap();
+            println!("BRANCHES {branches}");
+            std::process::exit(0);
+        }
+        let run = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "trap::fixed_gates::tests::the_paused_restorer_retires_no_conditional_branch_after_the_resume",
+                    "--include-ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap()
+        };
+        let branches = |mode: &str| {
+            let output = run(mode);
+            assert!(output.status.success(), "{mode} {output:?}");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|line| line.split_once("BRANCHES ")?.1.trim().parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("{mode} printed no count: {output:?}"))
+        };
+        let exact = run("exact");
+        if exact.status.code() == Some(77) {
+            // A named skip past libtest's capture, so counted runners
+            // report it skipped rather than passed. The PMU-gated CI
+            // target probes first and runs this case on its own, one
+            // test thread, wherever the probe measures a counter.
+            let reason = String::from_utf8_lossy(&exact.stderr);
+            let reason = reason.trim();
+            assert!(
+                std::env::var_os("REVERIE_FORBID_SKIPS").is_none_or(|value| value != "1"),
+                "the branch-count test cannot run and REVERIE_FORBID_SKIPS forbids skips: {reason}"
+            );
+            let line = format!(
+                "\nREVERIE_SKIP: trap::fixed_gates::tests::the_paused_restorer_retires_no_conditional_branch_after_the_resume: no exact retired-branch counter on this host ({reason})\n"
+            );
+            let mut rest = line.as_bytes();
+            while !rest.is_empty() {
+                let written =
+                    unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
+                assert!(written > 0, "write the named skip");
+                rest = &rest[written as usize..];
+            }
+            return;
+        }
+        assert!(exact.status.success(), "exact {exact:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&exact.stdout)
+                .lines()
+                .find_map(|line| line.split_once("BRANCHES ")?.1.trim().parse::<u64>().ok()),
+            Some(ROUNDS),
+            "one loop branch per round: {exact:?}"
+        );
+        assert_eq!(branches("unmarked"), 0, "an unmarked frame stays paused");
+        assert_eq!(
+            branches("conditional"),
+            2 * ROUNDS,
+            "the planted conditional after the resume must count"
+        );
+        let failed = run("bad-descriptor");
+        assert_eq!(failed.status.code(), Some(113), "{failed:?}");
+        assert_eq!(
+            failed.stderr,
+            b"reverie-inguest: a paused guest clock boundary ioctl failed, so the exact clock is lost; ending the run\n",
+            "the message pushed from constants"
         );
     }
 

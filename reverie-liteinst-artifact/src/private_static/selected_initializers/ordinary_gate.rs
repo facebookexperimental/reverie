@@ -27,14 +27,14 @@ const DEDICATED_SECTION: &str = ".text.reverie_inguest_trusted_syscall";
 const TRUSTED_SYSCALL_X86_64_BLOCK_SHA256: &str =
     "095374039289c0c2063acdc8eabbd7bb1cbaf6a07e44d50db32ee9ab796fd4e2";
 const GATE_SOURCE_BOUND: usize = 2 * 1024 * 1024;
-const FIXED_SHA: &str = "f7f9d57bf769a2e9b4d32836127e691866890f7668600390362887fa18adca75";
+const FIXED_SHA: &str = "7ec28e822fee9384a79971803f7e66c0a3bc108b3e134e0ac37cfe69a92acedd";
 #[cfg(test)]
 const MEMBER: &str =
     "reverie_inguest-ba5b7b992d5b00fd.reverie_inguest.5d82eb07abf40ef1-cgu.01.rcgu.o";
 #[cfg(test)]
 const GATE_MEMBER: &str =
     "reverie_inguest-ba5b7b992d5b00fd.reverie_inguest.5d82eb07abf40ef1-cgu.14.rcgu.o";
-const PAGE_SHA: &str = "a852d01cbc01ae5487ff539e229e2ab203d16b22e5f4f6736ee3584d971a8380";
+const PAGE_SHA: &str = "3af75719697eb940cadfa7503a2c5976450afb57203ac6fb78114a62d4d21169";
 // Historical measured containers and the source-owned complete function section.
 // Source identity selects the permitted geometry; offsets are not caller inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

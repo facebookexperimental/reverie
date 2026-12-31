@@ -2564,6 +2564,7 @@ rust_unittest(
     name = "reverie-inguest-unittest-fixed-gates",
     srcs = glob(["reverie-inguest/src/**/*.rs"])
     + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-inguest/native_exec/private-entry.S"]
     + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
@@ -2596,6 +2597,30 @@ rust_unittest(
         ":reverie-syscalls",
         "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
     ],
+)
+
+# The branch-count case on its own, through the PMU probe. It's #[ignore]d
+# under fbcode_build in the unittest above, where a mixed Sandcastle host
+# may have no exact counter; this target runs only that case, one test
+# thread in a fresh process, wherever the probe measures one, and reports
+# a counted skip where it doesn't. Cargo runs the case by default and
+# names the same skip itself.
+gated_test(
+    name = "reverie-inguest-branch-count-test-gated",
+    gates = {
+        "trap::fixed_gates::tests::the_paused_restorer_retires_no_conditional_branch_after_the_resume": (
+            "pmu",
+            "asserts exact retired-branch counts over 20,000 marked returns through the fixed gate page's paused restorer; runs where the pmu probe measures an exact counter PRESENT",
+        ),
+    },
+    only_cases = [
+        "trap::fixed_gates::tests::the_paused_restorer_retires_no_conditional_branch_after_the_resume",
+    ],
+    pmu_probe = True,
+    run_ignored_cases = [
+        "trap::fixed_gates::tests::the_paused_restorer_retires_no_conditional_branch_after_the_resume",
+    ],
+    test = "//hermetic_infra/reverie:reverie-inguest-unittest-fixed-gates",
 )
 
 # reverie-inguest with the features its Cargo integration tests are built with:

@@ -2176,7 +2176,7 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
         95051,
-        "3a8dedb0a3345457b163be784ce2349847cbe184e7c166295b2b984a8ebeaadf",
+        "46cc127da2aa11727964ff94de4b814767a842ae47ece884bfe42f0a92d8f2d5",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
@@ -2240,8 +2240,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
-        21838,
-        "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
+        21858,
+        "67f0009287740af68e98ed8089e975b8890201d303b66b6066bc3d72b80c5e86",
     ),
     (
         "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
@@ -2454,8 +2454,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
 // source premise. The ordinary Standalone cohort and Location roles stay frozen.
 const CONTENT_FIXED_GATE: (&str, u64, &str) = (
     "reverie-inguest/src/trap/fixed_gates.rs",
-    44242,
-    "f7f9d57bf769a2e9b4d32836127e691866890f7668600390362887fa18adca75",
+    59491,
+    "7ec28e822fee9384a79971803f7e66c0a3bc108b3e134e0ac37cfe69a92acedd",
 );
 fn content_catalog_matches(relative: &str, size: u64, digest: &str) -> Result<()> {
     require(
@@ -38626,11 +38626,20 @@ impl FixedNativeGateEvidence {
                 && self.template_bytes.relative_pointer_slot.is_none(),
             "fixed native page record version/address/shape differs",
         )?;
+        let expected = fixed_native_digest(&self.template_bytes.sha256)?;
         require(
-            fixed_native_digest(&self.template_bytes.sha256)? == *actual_gate_digest,
-            "fixed native DSO and compiled bootstrap page digests differ",
+            expected == *actual_gate_digest,
+            format!(
+                "fixed native DSO and compiled bootstrap page digests differ: \
+                 expected {}, found {}",
+                hex(&expected),
+                hex(actual_gate_digest)
+            ),
         )
     }
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 fn fixed_native_digest(hex: &str) -> Result<[u8; 32]> {
     require(
@@ -45351,6 +45360,11 @@ mod tests {
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
             95051,
+            "46cc127da2aa11727964ff94de4b814767a842ae47ece884bfe42f0a92d8f2d5",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
             "54beafc2341c494598a45b6f282a537f8ee25f98763a25026a3dd9bf98b2df53",
         ),
         (
@@ -45522,6 +45536,11 @@ mod tests {
             "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
             21838,
             "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
+            21858,
+            "67f0009287740af68e98ed8089e975b8890201d303b66b6066bc3d72b80c5e86",
         ),
         (
             "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
@@ -46769,6 +46788,12 @@ mod tests {
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
             95051,
+            "46cc127da2aa11727964ff94de4b814767a842ae47ece884bfe42f0a92d8f2d5",
+            "81a103aec093050795300841e3e0f51aa480f3115b37ad036dcea16163f052c9",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
             "54beafc2341c494598a45b6f282a537f8ee25f98763a25026a3dd9bf98b2df53",
             "34e8fdcd98052810f6ee22682ad6f0900af8902b7375700fd18d32b119617bdd",
         ),
@@ -46975,6 +47000,12 @@ mod tests {
             21838,
             "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
             "d518adf92e6c1d1074916c66ca69395cac539c03331ea70cd4fb231c7fbafb0a",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
+            21858,
+            "67f0009287740af68e98ed8089e975b8890201d303b66b6066bc3d72b80c5e86",
+            "ecf9d56c730e5efc27f12ce0ab86eda1f0861ae4e2eb9a63ec3e4b0003a91125",
         ),
         (
             "reverie-liteinst-artifact/tests/fixtures/package_roles_fallback_definer_member.rs",
@@ -49177,6 +49208,11 @@ mod tests {
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
             95051,
+            "46cc127da2aa11727964ff94de4b814767a842ae47ece884bfe42f0a92d8f2d5",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
             "54beafc2341c494598a45b6f282a537f8ee25f98763a25026a3dd9bf98b2df53",
         ),
         (
@@ -49218,6 +49254,11 @@ mod tests {
             "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
             67211,
             "0b397b6c63d0be236a448702d7e3b94a55dd46e6bb6b350a7cf42d736ed40e5d",
+        ),
+        (
+            "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
+            21858,
+            "67f0009287740af68e98ed8089e975b8890201d303b66b6066bc3d72b80c5e86",
         ),
         (
             "reverie-liteinst/Cargo.toml",
@@ -51503,6 +51544,11 @@ mod tests {
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
                 95051,
+                "3a8dedb0a3345457b163be784ce2349847cbe184e7c166295b2b984a8ebeaadf",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                95051,
                 "54beafc2341c494598a45b6f282a537f8ee25f98763a25026a3dd9bf98b2df53",
             ),
             (
@@ -51704,6 +51750,11 @@ mod tests {
                 "reverie-liteinst-artifact/src/private_static/tls_sources.rs",
                 63975,
                 "f2cc5c3d9b289f0ace67de85b7d74f00d3950564b75ba93a4194c8adde360a2d",
+            ),
+            (
+                "reverie-liteinst-artifact/tests/fixtures/ordinary_preceding_gate_page.rs",
+                21838,
+                "2bfed2d5b5afacc74f1cf5aabc90f693e25c291859d34c06cfe8de1704d788a8",
             ),
             (
                 "reverie-liteinst-preload/Cargo.toml",
