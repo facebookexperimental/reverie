@@ -1,7 +1,9 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
- * Licensed under the BSD-style license in the root LICENSE file.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
  */
 
 //! Call-local observation transport. No syscall-family policy lives here.
@@ -621,7 +623,12 @@ impl<L: Tool + 'static> TracedTask<L> {
         }
         use reverie::provider::lifecycle::*;
         let kind = match nr {
+            // aarch64 has no fork or vfork syscall, so those numbers can't
+            // arrive here; its forks and vforks are clones, classified by
+            // their flags in the arm below.
+            #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_fork as u64 => CallKind::Fork,
+            #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_vfork as u64 => CallKind::Vfork,
             n if n == libc::SYS_clone as u64 => {
                 if args[0] & libc::CLONE_THREAD as u64 != 0 {
