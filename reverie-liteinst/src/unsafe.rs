@@ -524,3 +524,56 @@ pub mod guest_fixed_gates {
         unsafe { libc::syscall(libc::SYS_getppid) }
     }
 }
+
+/// Guest test helper for the protection-key signal-gate rows.
+#[cfg(target_arch = "x86_64")]
+#[doc(hidden)]
+pub mod guest_rseq {
+    /// Unregisters glibc's rseq area for this thread, when it registered one.
+    ///
+    /// Linux kills a thread that denies key 0 with rseq registered when it next
+    /// has to update that area, on a signal or after a context switch.
+    /// In-guest backends deliver a signal for every trapped call, so they kill
+    /// it at its first syscall. A fixture that denies key 0 therefore unregisters
+    /// first, as the memory-access and xstate fixtures already do. The area
+    /// stays unregistered, since the rows that need this end the process.
+    pub fn unregister() {
+        // SAFETY: both names are NUL-terminated literals, and a missing symbol
+        // answers null rather than touching memory.
+        let offset = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__rseq_offset".as_ptr()) };
+        let size = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__rseq_size".as_ptr()) };
+        // glibc before 2.35 exports neither symbol and registers no rseq area.
+        assert_eq!(
+            offset.is_null(),
+            size.is_null(),
+            "glibc exports only one of its rseq symbols"
+        );
+        let size = if size.is_null() {
+            0
+        } else {
+            // SAFETY: glibc exports __rseq_size as a live u32, and the null
+            // case took the other branch.
+            unsafe { *size.cast::<u32>() }
+        };
+        if size == 0 {
+            return;
+        }
+        // __rseq_size is the supported feature size (20 on glibc here), not the
+        // registered ABI length, which occupies the 32-byte aligned struct.
+        assert!(size <= 32, "unsupported rseq registration size {size}");
+        let mut fs_base = 0usize;
+        // SAFETY: ARCH_GET_FS writes one usize into the live buffer named.
+        assert_eq!(
+            unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1003, &mut fs_base) },
+            0
+        );
+        // SAFETY: glibc exports __rseq_offset as a live isize, checked above.
+        let area = fs_base.wrapping_add_signed(unsafe { *offset.cast::<isize>() });
+        // SAFETY: area names this thread's own registered rseq area, at the
+        // 32-byte ABI length and signature glibc registered it with.
+        assert_eq!(
+            unsafe { libc::syscall(libc::SYS_rseq, area, 32, 1, 0x5305_3053u32) },
+            0
+        );
+    }
+}

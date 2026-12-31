@@ -631,6 +631,13 @@ pub(super) fn run_resume(path: &Path, tool: &str) {
 /// One call that the runtime must refuse to forward raw under the gate when
 /// it would install a mask, and must run otherwise.
 pub(super) fn run_forward(path: &Path, tool: &str, row: &str) {
+    if row.starts_with("pkru-") {
+        // These rows deny key 0. With rseq registered, the trap's own signal
+        // would leave a fatal SIGSEGV queued, and a context switch could
+        // kill the guest before the refusal this row measures
+        // (`guest_rseq::unregister`).
+        reverie_liteinst::r#unsafe::guest_rseq::unregister();
+    }
     install(path, tool, false);
     let usr1 = bit(libc::SIGUSR1);
     let zero = [0_i64; 2];

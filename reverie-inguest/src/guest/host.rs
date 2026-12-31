@@ -61,6 +61,7 @@ use super::signal::current_pending_set;
 use super::signal::self_directed_fatal_signal;
 use super::signal::signal_ends_process_now;
 use super::support::tool_callback_active;
+use crate::fmt::StackLine;
 use crate::sync::SpinMutex;
 use crate::tool_host::CallbackOutcome;
 use crate::tool_host::DrivenSyscall;
@@ -400,7 +401,10 @@ fn virtual_signal_call(
     match unsafe { super::runtime_mask::saved_mask_call(rights, policy.reserved, number, args) } {
         None => None,
         Some(Ok(result)) => Some(result),
-        Some(Err(reason)) => tool_fatal(125, &Error::Tool(io::Error::other(reason).into())),
+        // The plain reason, through the gate's own refusal, rather than an
+        // anyhow error built in a callback (see
+        // `refuse_mask_installing_forward`).
+        Some(Err(reason)) => super::runtime_mask::refuse(reason),
     }
 }
 
@@ -416,6 +420,17 @@ fn virtual_signal_call(
 /// current rights for a Tool's injection ([`ForwardRights::Runtime`]), so
 /// that a Tool's private buffer is read as the kernel will read it. With the
 /// gate off it checks nothing.
+///
+/// The refusal builds no error value, and neither does the saved-mask
+/// refusal in [`virtual_signal_call`]. There's no need to: `prepare_forward`
+/// and `saved_mask_call` already hand back a plain reason, and turning it
+/// into an anyhow error just to reach `tool_fatal` captured a backtrace in
+/// the callback when capture was on, for a line nobody reads as an error.
+/// The gate already had the right exit, and `sigalrm` already used it for
+/// the same missing-saved-mask defect, so this file was the outlier. The
+/// syscall number goes in on the stack, and
+/// [`super::runtime_mask::refuse`] writes the line through the trusted gate
+/// and exits 125, losing nothing `tool_fatal` did.
 fn refuse_mask_installing_forward(
     runtime: &impl HostRuntime,
     rights: ForwardRights,
@@ -435,17 +450,21 @@ fn refuse_mask_installing_forward(
     match super::runtime_mask::prepare_forward(rights, runtime.reserved_signal_mask(), number, args)
     {
         Ok(false) => {}
-        Ok(true) => tool_fatal(
-            125,
-            &Error::Tool(
-                io::Error::other(format!(
-                    "a raw forward of syscall {number}, which would install a signal mask in \
-                     the kernel while the runtime runs, under in-guest signal delivery is refused"
-                ))
-                .into(),
-            ),
-        ),
-        Err(reason) => tool_fatal(125, &Error::Tool(io::Error::other(reason).into())),
+        Ok(true) => {
+            // At most 160 bytes for any `i64`, so the line never truncates.
+            let mut reason = StackLine::new();
+            reason.push_bytes(b"a raw forward of syscall ");
+            reason.push_signed(number);
+            reason.push_bytes(
+                b", which would install a signal mask in the kernel while the runtime \
+                  runs, under in-guest signal delivery is refused",
+            );
+            super::runtime_mask::refuse(core::str::from_utf8(reason.as_bytes()).unwrap_or(
+                "a raw forward of a syscall which would install a signal mask in the \
+                     kernel while the runtime runs, under in-guest signal delivery is refused",
+            ))
+        }
+        Err(reason) => super::runtime_mask::refuse(reason),
     }
 }
 

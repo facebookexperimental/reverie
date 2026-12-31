@@ -1623,6 +1623,45 @@ fn signal_gate_output(mode: &str, extra: &[&str], on_alt_stack: bool) -> Output 
     late_code_guest(mode, &extra, on_alt_stack, |_| {})
 }
 
+/// One refused `signal-gate-forward` row, with backtrace capture on in the
+/// guest whatever the shell that ran the test had set, since that's the
+/// condition the key 0 rows used to die under. Capture wasn't the cause:
+/// Linux kills a thread that denies key 0 with rseq registered when it next
+/// has to update that area, on a signal or after a context switch, and a
+/// trapped call delivers a signal, so the kernel had already queued a
+/// fatal SIGSEGV before the refusal ran. The fixture unregisters rseq now,
+/// and capture stays on so the rows keep measuring the harder condition.
+fn signal_gate_refusal_output(tool: &str, row: &str) -> Output {
+    late_code_guest(
+        "signal-gate-forward",
+        &[std::ffi::OsStr::new(tool), std::ffi::OsStr::new(row)],
+        false,
+        |command| {
+            command.env("RUST_LIB_BACKTRACE", "1");
+        },
+    )
+}
+
+/// The guest refused a mask-installing forward of syscall `number` by name:
+/// it exited 125 of its own accord rather than dying by a signal, and it said
+/// the whole line. The whole line matters, because the runtime builds it by
+/// hand on the stack: a dropped or wrong syscall number, or the old
+/// `reverie-liteinst tool error:` frame, wouldn't show in a substring.
+fn assert_refused_by_name(label: &str, number: i64, output: &Output) {
+    use std::os::unix::process::ExitStatusExt;
+
+    assert_eq!(output.status.signal(), None, "{label}: {output:?}");
+    assert_eq!(output.status.code(), Some(125), "{label}: {output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "reverie-inguest: a raw forward of syscall {number}, which would install a \
+             signal mask in the kernel while the runtime runs, under in-guest signal \
+             delivery is refused; the process ends\n"
+        )),
+        "{label}: {output:?}"
+    );
+}
+
 // A Tool that takes the in-guest signal delivery: the runtime runs under its
 // own mask and keeps the guest's apart. Every call on the blocked set (through
 // the Tool's injection and unsubscribed alike), the mask the kernel installs
@@ -1708,25 +1747,29 @@ fn signal_gate_resume_mask_is_the_saved_mask_or_the_prepared_handlers() {
 // A Tool's rt_sigsuspend on its own buffer, through Guest::inject and
 // Guest::tail_inject, is refused under the gate even while the guest's
 // protection keys deny key 0: the forward runs with the runtime's rights, so
-// the refusal reads the buffer with them too. Mutation: "the injected
-// arguments read with the guest's rights" (the call is forwarded and the guest
-// sleeps in rt_sigsuspend until the bounded run is killed).
+// the refusal reads the buffer with them too. The guest unregisters glibc's
+// rseq area before it denies the key, since Linux kills a thread that denies
+// key 0 with rseq registered when it next has to update that area, on a
+// signal or after a context switch; backtrace capture stays on, which is the
+// condition these rows used to die under, and `assert_refused_by_name` won't
+// take a signal death for a refusal. Mutation: "the injected arguments read
+// with the guest's rights" (the call is forwarded and the guest sleeps in
+// rt_sigsuspend until the bounded run is killed). Leaving rseq registered
+// isn't a red mutation by itself now, because the refusal traps nothing and
+// so releases nothing; it took the old tool_fatal exit as well, and the
+// fixture change is right because a context switch can still kill such a
+// guest while the key is denied.
 #[test]
 fn signal_gate_refuses_a_tools_masked_call_whatever_the_guests_keys() {
     for tool in ["gated", "unsubscribed"] {
         for row in ["pkru-inject", "pkru-tail"] {
             let label = format!("{tool} {row}");
-            let output = signal_gate_output("signal-gate-forward", &[tool, row], false);
+            let output = signal_gate_refusal_output(tool, row);
             if output.stdout == format!("forward {row} OSPKE unavailable\n").as_bytes() {
                 eprintln!("{label}: protection keys unavailable on this host; unmeasured");
                 continue;
             }
-            assert_eq!(output.status.code(), Some(125), "{label}: {output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("which would install a signal mask in the kernel"),
-                "{label}: {output:?}"
-            );
+            assert_refused_by_name(&label, libc::SYS_rt_sigsuspend, &output);
         }
     }
 }
@@ -1926,26 +1969,24 @@ fn signal_gate_sigsys_action_carries_the_runtime_mask() {
 // the kernel is refused by name, through the Tool's injection and unsubscribed
 // alike; one that installs nothing still runs with Linux's result: a
 // zero-timeout rt_sigtimedwait, signalfd, and a masked ppoll whose timeout
-// Linux rejects first. Mutation "every rt_sigtimedwait and signalfd refused"
-// fails the running rows.
+// Linux rejects first. Each refused row asserts the whole line for its own
+// syscall number, which is what makes the hand-built message measurable
+// without protection keys. Mutations: "every rt_sigtimedwait and signalfd
+// refused" fails the running rows, and "the refusal goes back through
+// tool_fatal" fails the refused ones on the frame and the wording.
 #[test]
 fn signal_gate_refuses_only_forwards_that_install_a_mask() {
     for tool in ["gated", "unsubscribed"] {
-        for row in [
-            "sigsuspend",
-            "sigtimedwait-null",
-            "ppoll-masked",
-            "pselect6-masked",
+        for (row, number) in [
+            ("sigsuspend", libc::SYS_rt_sigsuspend),
+            ("sigtimedwait-null", libc::SYS_rt_sigtimedwait),
+            ("ppoll-masked", libc::SYS_ppoll),
+            ("pselect6-masked", libc::SYS_pselect6),
         ] {
             let label = format!("{tool} {row}");
-            let output = signal_gate_output("signal-gate-forward", &[tool, row], false);
-            assert_eq!(output.status.code(), Some(125), "{label}: {output:?}");
+            let output = signal_gate_refusal_output(tool, row);
+            assert_refused_by_name(&label, number, &output);
             assert!(output.stdout.is_empty(), "{label}: {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains("which would install a signal mask in the kernel while the runtime runs, under in-guest signal delivery is refused"),
-                "{label}: {output:?}"
-            );
         }
         for (row, result) in [
             ("sigtimedwait-zero", -libc::EAGAIN),
