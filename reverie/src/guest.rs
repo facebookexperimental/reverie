@@ -585,6 +585,18 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         crate::InjectionHeldSignal::Unknown
     }
 
+    /// Whether the held signal will be reported through
+    /// `Tool::handle_signal_event` when the guest resumes, judged against
+    /// `prospective_ret`: the return value the tool is about to write for the
+    /// current callback, or `None` outside a syscall callback. The backend
+    /// owns every check behind this answer, including restart blocks and
+    /// temporary masks, so a tool doesn't keep a copy that can drift. `false`
+    /// where nothing is held or the backend doesn't track a held signal.
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        let _ = prospective_ret;
+        false
+    }
+
     /// The exact explicitly bound caller operation, if this is a forwarding
     /// operation wrapper. Backends and nested Tool callbacks default to None.
     fn native_operation(&self) -> Option<crate::native_syscall::NativeOperation> {
@@ -1913,6 +1925,10 @@ where
         self.inner.injection_held_signal()
     }
 
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        self.inner.held_signal_reportable(prospective_ret)
+    }
+
     fn native_operation(&self) -> Option<crate::native_syscall::NativeOperation> {
         self.inner.native_operation()
     }
@@ -2417,6 +2433,10 @@ where
 
     fn injection_held_signal(&mut self) -> crate::InjectionHeldSignal {
         self.inner.injection_held_signal()
+    }
+
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        self.inner.held_signal_reportable(prospective_ret)
     }
 
     fn native_operation(&self) -> Option<crate::native_syscall::NativeOperation> {

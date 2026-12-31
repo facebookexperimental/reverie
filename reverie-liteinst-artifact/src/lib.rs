@@ -2370,8 +2370,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie/src/guest.rs",
-        121197,
-        "e5d5e599ac3c6b96a72fe3a26242e054401e7f44d98eeeba40eb18524956682a",
+        122140,
+        "717fd36f34882d2a6bf4dd68e6d7a0a62a12f547033ab7c8d35f04687e539098",
     ),
     (
         "reverie/src/in_guest_rcb.rs",
@@ -45966,6 +45966,11 @@ mod tests {
             "e5d5e599ac3c6b96a72fe3a26242e054401e7f44d98eeeba40eb18524956682a",
         ),
         (
+            "reverie/src/guest.rs",
+            122140,
+            "717fd36f34882d2a6bf4dd68e6d7a0a62a12f547033ab7c8d35f04687e539098",
+        ),
+        (
             "reverie/src/in_guest_rcb.rs",
             8240,
             "62eac925b053b3c21e3292e0ae7c4bd469b4259e9cdec87b2b1f019d7b2a4837",
@@ -47502,6 +47507,12 @@ mod tests {
             121197,
             "e5d5e599ac3c6b96a72fe3a26242e054401e7f44d98eeeba40eb18524956682a",
             "a25aa1e0e894f935c3bc6fd0040f3248a39fdbba279f6399b26448c6ecfd0ea3",
+        ),
+        (
+            "reverie/src/guest.rs",
+            122140,
+            "717fd36f34882d2a6bf4dd68e6d7a0a62a12f547033ab7c8d35f04687e539098",
+            "03437af6b128082a7d1fba0c536133e2ee5b514e54800e7b025416e00e374d85",
         ),
         (
             "reverie/src/in_guest_rcb.rs",
@@ -49437,6 +49448,11 @@ mod tests {
             "reverie/src/guest.rs",
             121197,
             "e5d5e599ac3c6b96a72fe3a26242e054401e7f44d98eeeba40eb18524956682a",
+        ),
+        (
+            "reverie/src/guest.rs",
+            122140,
+            "717fd36f34882d2a6bf4dd68e6d7a0a62a12f547033ab7c8d35f04687e539098",
         ),
         (
             "reverie/src/lib.rs",
@@ -52203,6 +52219,11 @@ mod tests {
                 "reverie/src/guest.rs",
                 119998,
                 "74edef8efc12e9cd8a617b928ada037a3039fcf1d545f3ec70386f2958340f18",
+            ),
+            (
+                "reverie/src/guest.rs",
+                121197,
+                "e5d5e599ac3c6b96a72fe3a26242e054401e7f44d98eeeba40eb18524956682a",
             ),
             (
                 "reverie/src/lib.rs",

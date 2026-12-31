@@ -171,6 +171,10 @@ impl Guest<OverlapTool> for AnsweringGuest {
             reverie::InjectionHeldSignal::Held,
         )
     }
+
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        prospective_ret == Some(4242)
+    }
 }
 
 #[test]
@@ -183,9 +187,16 @@ fn both_wrappers_forward_the_held_signal() {
     {
         let mut wrapper = IntoGuest::<AnsweringGuest, OverlapTool>::new(&mut guest);
         assert_eq!(<IntoGuest<'_, AnsweringGuest, OverlapTool> as Guest<OverlapTool>>::injection_held_signal(&mut wrapper), want);
+        assert!(<IntoGuest<'_, AnsweringGuest, OverlapTool> as Guest<
+            OverlapTool,
+        >>::held_signal_reportable(&mut wrapper, Some(4242)));
+        assert!(!<IntoGuest<'_, AnsweringGuest, OverlapTool> as Guest<
+            OverlapTool,
+        >>::held_signal_reportable(&mut wrapper, None));
     }
     let mut wrapper =
         NativeOperationGuest::<AnsweringGuest, OverlapTool>::optional(&mut guest, None)
             .unwrap_or_else(|_| panic!("no operation"));
     assert_eq!(<NativeOperationGuest<'_, AnsweringGuest, OverlapTool> as Guest<OverlapTool>>::injection_held_signal(&mut wrapper), want);
+    assert!(<NativeOperationGuest<'_, AnsweringGuest, OverlapTool> as Guest<OverlapTool>>::held_signal_reportable(&mut wrapper, Some(4242)));
 }

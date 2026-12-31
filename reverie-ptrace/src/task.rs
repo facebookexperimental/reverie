@@ -752,7 +752,7 @@ trait HeldSignalReads {
 
 /// [`HeldSignalReads`] of a stopped guest thread, on its traced task (for
 /// the tracer thread's filter state, read only when asked).
-struct StoppedHeldReads<'a, L: Tool>(&'a Stopped, &'a TracedTask<L>);
+struct StoppedHeldReads<'a, L: Tool>(&'a Stopped, &'a TracedTask<L>, Option<i64>);
 
 impl<L: Tool + 'static> HeldSignalReads for StoppedHeldReads<'_, L> {
     fn tracer_filtered(&mut self) -> bool {
@@ -765,14 +765,57 @@ impl<L: Tool + 'static> HeldSignalReads for StoppedHeldReads<'_, L> {
         self.0.getsigmask().ok()
     }
     fn regs(&mut self) -> Option<(i64, usize)> {
-        self.0
-            .getregs()
-            .ok()
-            .map(|regs| (regs.orig_syscall() as i64, regs.ret() as usize))
+        self.0.getregs().ok().map(|regs| {
+            (
+                regs.orig_syscall() as i64,
+                // A tool asking before it writes the callback's result names
+                // that result: the register still holds the entry value.
+                self.2.map_or(regs.ret() as usize, |ret| ret as usize),
+            )
+        })
     }
     fn pending(&mut self) -> Option<u64> {
-        pending_signal_mask(self.0.pid()).ok()
+        Some(deliverable_pending(
+            pending_signal_mask(self.0.pid()).ok()?,
+            blocked_signal_mask(self.0.pid()).ok()?,
+        ))
     }
+}
+
+/// The mask a skipped syscall steps under on aarch64: every blockable
+/// signal blocked except `SIGTRAP`, which stays as the trap shield left
+/// it so the step still stops. OR-ing into the current mask rather than
+/// replacing it means a trap the guest blocked isn't unblocked where the
+/// backend doesn't keep trap state. x86-64 needs no shield, since its
+/// step trap has a positive code and `dequeue_synchronous_signal`
+/// takes it first; aarch64 queues `SIGTRAP` with code 0, and then
+/// `next_signal` narrows to synchronous signals and takes the lowest
+/// (kernel/signal.c v6.12 lines 196-217). Only a private unblocked
+/// `SIGILL` with a sent code precedes the trap that way, and the skip
+/// would deliver it unreported.
+fn skip_shield_mask(current: u64) -> u64 {
+    current | (BLOCKABLE_SIGNAL_BITS & !SIGTRAP_BIT)
+}
+
+/// The mask to put back after a skipped syscall's step, or `None` where
+/// the step shouldn't be shielded at all. A kernel mask that differs
+/// from the saved one means a temporary restore is pending, and writing
+/// a mask would discard it.
+fn skip_shield_saved(blocked: u64, saved: u64) -> Option<u64> {
+    (blocked == saved).then_some(saved)
+}
+
+/// The pending signals that can keep a held signal from its report. A
+/// blocked signal can't keep a callback injection from completing, so it
+/// doesn't count: a blocked synchronous one can stop the step, and the
+/// step requeues it still blocked (`step_private_syscall_unshielded`);
+/// a guest queuing a blocked signal for a signalfd would otherwise
+/// change whether an unrelated held copy is reported, which is host
+/// timing deciding a turn. Blocked `SIGTRAP` stays, since
+/// single-stepping unblocks and forces that one, and its repair is
+/// disabled inside a held-signal callback.
+fn deliverable_pending(pending: u64, blocked: u64) -> u64 {
+    (pending & !blocked) | (pending & SIGTRAP_BIT)
 }
 
 /// Why `report_or_pass_held_signal` passes a held signal on unreported, with
@@ -6599,7 +6642,7 @@ pub(crate) fn record_step_for_test(tid: Pid) {
 }
 
 /// Test-only: the number of single-step requests issued for `tid` so far.
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 pub(crate) fn step_count_for_test(tid: Pid) -> u64 {
     STEP_COUNTS_GLOBAL
         .lock()
@@ -10825,7 +10868,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             },
         };
         if let Some((reason, restore_count)) =
-            held_signal_unreported(&facts, &mut StoppedHeldReads(task, &*self))
+            held_signal_unreported(&facts, &mut StoppedHeldReads(task, &*self, None))
         {
             return self
                 .pass_held_signal_unreported_unless_filtered(signal, record, restore_count, reason)
@@ -15244,6 +15287,17 @@ impl<L: Tool + 'static> TracedTask<L> {
         // (`thread_may_be_seccomp_filtered`).
         // A guest SIGTRAP pending while blocked is kept, and queued again at
         // the step's stop (`shield_sigtrap_for_step_in_syscall`).
+        // On aarch64 ordinary signals stay queued across the step too
+        // (`skip_shield_mask`). Read and check the saved mask first: the
+        // trap shield unblocks SIGTRAP, and a kernel mask that differs
+        // means a temporary restore is pending.
+        let skip_saved_mask =
+            if !cfg!(target_arch = "aarch64") || self.thread_may_be_seccomp_filtered() {
+                None
+            } else {
+                let saved = sigmask(&task)?;
+                skip_shield_saved(ProcSignalState::read(&task)?.blocked, saved)
+            };
         let (shielded, ignored) = if !self.keeps_sigtrap_state() {
             (false, false)
         } else {
@@ -15254,6 +15308,10 @@ impl<L: Tool + 'static> TracedTask<L> {
             )
         };
 
+        if skip_saved_mask.is_some() {
+            let current = sigmask(&task)?;
+            set_sigmask(&task, skip_shield_mask(current))?;
+        }
         let mut running = self.step_stopped(task, None)?;
 
         // After the step, wait for the next transition. Note that this can return
@@ -15279,7 +15337,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                     let absorbed = absorbed && self.stashed_sigtrap.is_some();
                     #[cfg(target_arch = "x86_64")]
                     task.setregs(&regs)?;
-                    if shielded {
+                    if let Some(saved) = skip_saved_mask {
+                        set_sigmask(&task, saved)?;
+                    } else if shielded {
                         let mask = sigmask(&task)?;
                         set_sigmask(&task, mask | SIGTRAP_BIT)?;
                     }
@@ -16426,6 +16486,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         task: Stopped,
         nr: Sysno,
         input: Option<&NativeCallContext>,
+        swaps_mask: bool,
     ) -> Result<(Wait, bool), TraceError> {
         let after_syscall = (cp::PRIVATE_PAGE_OFFSET + cp::SYSCALL_INSTR_SIZE) as u64;
         // Signals returned to the kernel queue during this step, still blocked
@@ -16457,7 +16518,9 @@ impl<L: Tool + 'static> TracedTask<L> {
                         self.step_stopped_any_input(exit_stop, Some(Signal::SIGTRAP.into()), input)?
                     }
                     Err(exit_stop) => {
-                        return self.aarch64_step_end_by_sysemu(exit_stop, nr, input).await;
+                        return self
+                            .aarch64_step_end_by_sysemu(exit_stop, nr, input, swaps_mask)
+                            .await;
                     }
                 },
                 Err(outcome) => return Ok(outcome),
@@ -16566,7 +16629,7 @@ impl<L: Tool + 'static> TracedTask<L> {
                 // The mask in force, and a mask to write back if not. A
                 // mask-swapping syscall's temporary mask is visible only
                 // through procfs and must not be written.
-                let (blocked, mask) = if swaps_signal_mask(nr) {
+                let (blocked, mask) = if swaps_mask {
                     (blocked_signal_mask(stopped.pid())?, None)
                 } else {
                     let mask = stopped.getsigmask()?;
@@ -16794,6 +16857,7 @@ impl<L: Tool + 'static> TracedTask<L> {
         exit_stop: Stopped,
         nr: Sysno,
         input: Option<&NativeCallContext>,
+        swaps_mask: bool,
     ) -> Result<(Wait, bool), TraceError> {
         let svc = cp::PRIVATE_PAGE_OFFSET as u64;
         let after_syscall = svc + cp::SYSCALL_INSTR_SIZE as u64;
@@ -16864,7 +16928,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             if sig == Signal::SIGSYS && is_private_seccomp_trap(&stopped, after_syscall)? {
                 seccomp_trapped = true;
             }
-            let (blocked, mask) = if swaps_signal_mask(nr) {
+            let (blocked, mask) = if swaps_mask {
                 (blocked_signal_mask(stopped.pid())?, None)
             } else {
                 let mask = stopped.getsigmask()?;
@@ -17541,7 +17605,7 @@ impl<L: Tool + 'static> TracedTask<L> {
             shielded,
         });
         let (wait, seccomp_trapped) = self
-            .step_private_syscall_unshielded(task, nr, input)
+            .step_private_syscall_unshielded(task, nr, input, swaps_mask)
             .await?;
         if shielded {
             reblock_sigtrap_after_step(&wait)?;
@@ -23609,6 +23673,35 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
         )
     }
 
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        let Some(sig) = self.pending_signal else {
+            return false;
+        };
+        let facts = HeldSignalFacts {
+            is_sigstop: sig == Signal::SIGSTOP,
+            is_timer_number: sig == Timer::signal_type(),
+            at_delivery_stop: self.latest_injection_stop.is_none_or(|stop| stop.is_some()),
+            trap_may_be_claimed: self.sigtrap_may_be_claimed(),
+            sig_bit: signal_mask_bit(sig),
+            reported: self.pending_signal_reported,
+            has_record: self
+                .pending_signal_taken
+                .as_ref()
+                .is_some_and(|taken| taken.signal == sig),
+            stale_step_trap: if self.stale_private_step_trap {
+                signal_mask_bit(Signal::SIGTRAP)
+            } else {
+                0
+            },
+        };
+        let task = self.assume_stopped();
+        held_signal_unreported(
+            &facts,
+            &mut StoppedHeldReads(&task, &*self, prospective_ret),
+        )
+        .is_none()
+    }
+
     /// Returns `EINTR` or `ERESTARTSYS` from a syscall that ran while a
     /// signal is held (`pending_signal`). An injection that starts with a
     /// signal held keeps realtime signals queued until the syscall's entry,
@@ -27191,6 +27284,385 @@ mod held_reason_tests {
                 vec!["filtered", "blocked", "saved", "regs", "pending"]
             )
         );
+    }
+
+    /// A blocked signal queued for a signalfd doesn't keep a held
+    /// copy from its report, and blocked `SIGTRAP` still does. Through
+    /// the whole decision, not only the mask: the case a tool needs
+    /// is a held `SIGCHLD` beside a blocked `SIGUSR2`, where the two
+    /// branches of a posthook must take the same turn.
+    #[test]
+    fn a_blocked_pending_signal_keeps_nothing_back_except_a_trap() {
+        let trap = SIGTRAP_BIT;
+        let usr2 = 1u64 << (libc::SIGUSR2 - 1);
+        assert_eq!(deliverable_pending(usr2, usr2), 0);
+        assert_eq!(deliverable_pending(usr2, 0), usr2);
+        assert_eq!(deliverable_pending(trap, trap), trap);
+        assert_eq!(deliverable_pending(trap | usr2, trap | usr2), trap);
+
+        let (facts, mut script) = reportable();
+        script.pending = Some(deliverable_pending(usr2, usr2));
+        assert_eq!(held_signal_unreported(&facts, &mut script), None);
+        let (facts, mut script) = reportable();
+        script.pending = Some(deliverable_pending(usr2, 0));
+        assert_eq!(
+            held_signal_unreported(&facts, &mut script),
+            Some((Reason::HeldWithAnotherPending, false))
+        );
+        let (facts, mut script) = reportable();
+        script.pending = Some(deliverable_pending(trap, trap));
+        assert_eq!(
+            held_signal_unreported(&facts, &mut script),
+            Some((Reason::HeldWithAnotherPending, false)),
+            "single-stepping forces a blocked trap"
+        );
+    }
+
+    /// On aarch64 a skipped syscall steps with ordinary signals queued, so one
+    /// arriving just before it doesn't deliver unreported during the
+    /// skip, and the guest's own mask goes back at the trap. A pending
+    /// temporary restore isn't shielded at all. This is the mask
+    /// decision alone; that a real tracee's copy stays queued across
+    /// the step needs a traced guest.
+    #[test]
+    fn a_skip_shields_ordinary_signals_and_leaves_the_trap_alone() {
+        let usr1 = 1u64 << (libc::SIGUSR1 - 1);
+        let chld = 1u64 << (libc::SIGCHLD - 1);
+        assert_eq!(skip_shield_mask(0) & chld, chld);
+        let ill = 1u64 << (libc::SIGILL - 1);
+        assert_eq!(
+            skip_shield_mask(0) & ill,
+            ill,
+            "SIGILL stays queued behind a code-0 trap"
+        );
+        assert_eq!(skip_shield_mask(0) & SIGTRAP_BIT, 0, "the step still stops");
+        assert_eq!(
+            skip_shield_mask(SIGTRAP_BIT) & SIGTRAP_BIT,
+            SIGTRAP_BIT,
+            "a trap the guest blocked stays blocked"
+        );
+        assert_eq!(skip_shield_saved(usr1, usr1), Some(usr1));
+        assert_eq!(
+            skip_shield_saved(usr1 | chld, usr1),
+            None,
+            "restore pending"
+        );
+        assert_eq!(skip_shield_saved(0, usr1), None);
+    }
+
+    /// A sibling's group stop during a skipped syscall: the kernel gives
+    /// the group stop, then the step's trap, and a queued private signal
+    /// still delivers afterwards with the guest's mask unchanged. On
+    /// x86-64 that needs no shield, since the trap is synchronous. On
+    /// aarch64 the signal is SIGILL, the only synchronous signal below
+    /// SIGTRAP, because next_signal would take it before a code-0 trap
+    /// without the shield; SIGINT isn't synchronous and SIGUSR1 sits
+    /// above the trap, so neither could tell the difference.
+    #[test]
+    fn a_sibling_group_stop_during_a_skip_keeps_the_mask_and_the_signal() {
+        extern "C" fn sibling(_: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: sleep takes a plain value.
+            unsafe { libc::sleep(30) };
+            std::ptr::null_mut()
+        }
+        // SAFETY: the child only calls async-signal-safe functions, apart
+        // from creating its sibling before it traces itself.
+        let raw = unsafe { libc::fork() };
+        assert!(raw >= 0);
+        if raw == 0 {
+            // SAFETY: plain values and a valid filter in the forked child.
+            unsafe {
+                let mut thread: libc::pthread_t = 0;
+                if libc::pthread_create(
+                    &mut thread,
+                    std::ptr::null(),
+                    sibling,
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    libc::_exit(2);
+                }
+                let prog = [
+                    libc::sock_filter {
+                        code: 0x20,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                    libc::sock_filter {
+                        code: 0x15,
+                        jt: 0,
+                        jf: 1,
+                        k: libc::SYS_getppid as u32,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x7ff0_0000,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x7fff_0000,
+                    },
+                ];
+                let program = libc::sock_fprog {
+                    len: prog.len() as u16,
+                    filter: prog.as_ptr().cast_mut(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0
+                    || libc::raise(libc::SIGSTOP) != 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, 2, &program) != 0
+                {
+                    libc::_exit(2);
+                }
+                libc::syscall(libc::SYS_getppid);
+                libc::_exit(0);
+            }
+        }
+        struct Child(libc::pid_t);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                // SAFETY: kill and waitpid take plain values.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(self.0, &mut status, libc::__WALL) > 0 {
+                        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _child = Child(raw);
+        // SAFETY: waitpid on our own child. Its SIGSTOP comes after it
+        // created the sibling, so no pipe is needed to order them.
+        let mut status = 0;
+        unsafe {
+            assert_eq!(libc::waitpid(raw, &mut status, 0), raw);
+            assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+            assert_eq!(
+                libc::ptrace(libc::PTRACE_SETOPTIONS, raw, 0, 0x0010_0080usize),
+                0
+            );
+            assert_eq!(libc::ptrace(libc::PTRACE_CONT, raw, 0, 0), 0);
+            assert_eq!(libc::waitpid(raw, &mut status, libc::__WALL), raw);
+            assert_eq!(status >> 8, libc::SIGTRAP | 7 << 8, "seccomp stop");
+        }
+        let sibling = std::fs::read_dir(format!("/proc/{raw}/task"))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .find(|tid| *tid != raw)
+            .expect("the sibling thread");
+        // SAFETY: plain signal values for our own child's threads.
+        unsafe {
+            assert_eq!(libc::kill(sibling, libc::SIGSTOP), 0);
+            let mut group_stopped = false;
+            for _ in 0..200 {
+                let stat = std::fs::read_to_string(format!("/proc/{raw}/task/{sibling}/stat"))
+                    .unwrap_or_default();
+                if stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|r| r.split_whitespace().next())
+                    == Some("T")
+                {
+                    group_stopped = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(group_stopped, "the sibling reached a group stop");
+            assert_eq!(
+                libc::syscall(
+                    libc::SYS_tgkill,
+                    raw,
+                    raw,
+                    if cfg!(target_arch = "aarch64") {
+                        libc::SIGILL
+                    } else {
+                        libc::SIGUSR1
+                    }
+                ),
+                0
+            );
+        }
+        let mask = |pid: i32| {
+            std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("SigBlk:\t"))
+                .map(|v| u64::from_str_radix(v.trim(), 16).unwrap())
+                .unwrap()
+        };
+        let before = mask(raw);
+        let pid = Pid::from_raw(raw);
+        let stopped = Stopped::new_unchecked_on_ptracer_thread(pid).unwrap();
+        let events = Subscription::none();
+        let (orphanage, _orphans) = mpsc::channel(1);
+        let (daemon_kill, _) = broadcast::channel(1);
+        let mut traced = TracedTask::<()>::new(
+            pid,
+            (),
+            Arc::new(()),
+            TracedTaskOptions {
+                reserved_input: None,
+                lifecycle_observer: None,
+                trace_lifecycle_calls: false,
+                command_bootstrap: false,
+                events: &events,
+                injected_syscall_trap: None,
+                backend_stats: None,
+                final_resume_signal_for_test: None,
+                pre_syscall_for_test: None,
+                preinit_point_for_test: None,
+            },
+            orphanage,
+            daemon_kill,
+            None,
+        );
+        traced.ptracer_waits.bind_stopped(&stopped);
+        // The run loop arms the root-stop lease at every stop it hands
+        // over; a transition refuses an unarmed one with EINVAL.
+        traced.arm_liteinst_root_stop(&stopped, &Event::Seccomp);
+        let steps = step_count_for_test(pid);
+        let skipped = futures::executor::block_on(traced.skip_seccomp_syscall(stopped)).unwrap();
+        assert_eq!(
+            step_count_for_test(pid) - steps,
+            2,
+            "one step ends at the group stop, one at the trap"
+        );
+        assert_eq!(mask(raw), before, "SigBlk unchanged across the skip");
+        // Through Reverie, not raw waitpid: its worker for this thread
+        // is still consuming stops and could take this one.
+        let running = traced.resume_stopped(skipped, None).unwrap();
+        let wait =
+            futures::executor::block_on(running.next_state_with_owner(&traced.ptracer_waits))
+                .unwrap();
+        assert!(
+            matches!(wait, Wait::Stopped(_, Event::Signal(sig)) if sig == if cfg!(target_arch = "aarch64") { Signal::SIGILL } else { Signal::SIGUSR1 }),
+            "the queued copy delivers: {wait:?}"
+        );
+    }
+
+    /// A restart block the callback is about to return keeps a
+    /// held signal from its report, even though the tracee's register
+    /// still holds the syscall's entry value. This drives
+    /// `Guest::held_signal_reportable` and `StoppedHeldReads` against a
+    /// real stopped child with a real signal record, where the scripted
+    /// cases above hand the decision its register pair. The override
+    /// runs both ways: a prospective `EINTR` over a register that holds
+    /// a restart block reports, and `None` reads the register.
+    #[test]
+    fn a_prospective_restart_block_keeps_a_held_signal_back() {
+        // SAFETY: the child only calls async-signal-safe functions.
+        let raw = unsafe { libc::fork() };
+        assert!(raw >= 0);
+        if raw == 0 {
+            // SAFETY: async-signal-safe calls in the forked child.
+            unsafe {
+                if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0
+                    || libc::raise(libc::SIGUSR1) != 0
+                {
+                    libc::_exit(2);
+                }
+                libc::_exit(0);
+            }
+        }
+        struct Child(libc::pid_t);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                // SAFETY: kill and waitpid take plain values and a local status.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    loop {
+                        let mut status = 0;
+                        let actual = libc::waitpid(self.0, &mut status, libc::__WALL);
+                        if actual == self.0
+                            && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
+                        {
+                            break;
+                        }
+                        if actual < 0 && *libc::__errno_location() != libc::EINTR {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _child = Child(raw);
+        let mut status = 0;
+        // SAFETY: waitpid on our own child with a local status.
+        unsafe {
+            assert_eq!(libc::waitpid(raw, &mut status, 0), raw);
+            assert!(libc::WIFSTOPPED(status), "status={status}");
+            assert_eq!(libc::WSTOPSIG(status), libc::SIGUSR1);
+        }
+        let pid = Pid::from_raw(raw);
+        let stopped = Stopped::new_unchecked_on_ptracer_thread(pid).unwrap();
+        let events = Subscription::none();
+        let (orphanage, _orphans) = mpsc::channel(1);
+        let (daemon_kill, _) = broadcast::channel(1);
+        let mut traced = TracedTask::<()>::new(
+            pid,
+            (),
+            Arc::new(()),
+            TracedTaskOptions {
+                reserved_input: None,
+                lifecycle_observer: None,
+                trace_lifecycle_calls: false,
+                command_bootstrap: false,
+                events: &events,
+                injected_syscall_trap: None,
+                backend_stats: None,
+                final_resume_signal_for_test: None,
+                pre_syscall_for_test: None,
+                preinit_point_for_test: None,
+            },
+            orphanage,
+            daemon_kill,
+            None,
+        );
+        traced.ptracer_waits.bind_stopped(&stopped);
+        assert!(
+            !traced.thread_may_be_seccomp_filtered(),
+            "a filtered tracer reports no held signal: {}",
+            tracer_status_fields()
+        );
+        // The injection's held signal, with the record its own stop took.
+        traced.pending_signal = Some(Signal::SIGUSR1.into());
+        traced.pending_signal_taken = TakenSignal::at_stop(&stopped, Signal::SIGUSR1.into(), false);
+        assert!(traced.pending_signal_taken.is_some());
+
+        let restart_block = -(Errno::ERESTART_RESTARTBLOCK.into_raw() as i64);
+        let eintr = -(libc::EINTR as i64);
+        // The seccomp entry value: orig and ret both name nanosleep, as
+        // they do before a tool writes the callback's result.
+        let mut regs = stopped.getregs().unwrap();
+        *regs.orig_syscall_mut() = libc::SYS_nanosleep as Reg;
+        *regs.ret_mut() = libc::SYS_nanosleep as Reg;
+        stopped.setregs(&regs).unwrap();
+        assert!(
+            traced.held_signal_reportable(None),
+            "the entry value alone keeps nothing back"
+        );
+        assert!(
+            !traced.held_signal_reportable(Some(restart_block)),
+            "HeldRestartBlock must come from the prospective return"
+        );
+        assert!(traced.held_signal_reportable(Some(eintr)));
+
+        // The register now holds the restart block itself, so None
+        // refuses and a prospective EINTR still wins over it.
+        *regs.ret_mut() = restart_block as Reg;
+        stopped.setregs(&regs).unwrap();
+        assert!(!traced.held_signal_reportable(None));
+        assert!(traced.held_signal_reportable(Some(eintr)));
+        assert!(!traced.held_signal_reportable(Some(restart_block)));
     }
 
     /// Another pending signal keeps the report back, a stale step SIGTRAP
