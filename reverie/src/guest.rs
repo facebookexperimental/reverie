@@ -1622,6 +1622,20 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         Err(crate::FactError::NotProvided)
     }
 
+    /// Returns the nine file creation mask bits of the live guest thread
+    /// numbered `tid` (as in [`Guest::tid`]) in any process of this run.
+    /// The tool decides whether its caller may observe the target.
+    ///
+    /// KVM with LinuxEmu reads the target's shared filesystem context
+    /// synchronously, without running the guest. A pending exit remains
+    /// live until retirement. An absent or retired task, including an
+    /// unreaped child, gives [`crate::Errno::ESRCH`]. An unavailable
+    /// context gives [`crate::FactError::NotProvided`], as do ptrace,
+    /// in-guest, DBT, LiteInst and adapters without this fact.
+    fn task_umask(&self, _tid: Pid) -> Result<u16, crate::FactError> {
+        Err(crate::FactError::NotProvided)
+    }
+
     /// Returns what Linux's `readlink(2)` gives for the path link `link` of
     /// thread `tid`, a live guest thread of this tool instance in any of its
     /// processes: the name of the file one of its descriptors refers to, of
@@ -2224,6 +2238,10 @@ where
         self.inner.signal_sets(tid)
     }
 
+    fn task_umask(&self, tid: Pid) -> Result<u16, crate::FactError> {
+        self.inner.task_umask(tid)
+    }
+
     fn link_path(
         &self,
         tid: Pid,
@@ -2770,6 +2788,10 @@ where
 
     fn signal_sets(&self, tid: Pid) -> Result<crate::SignalSets, crate::FactError> {
         self.inner.signal_sets(tid)
+    }
+
+    fn task_umask(&self, tid: Pid) -> Result<u16, crate::FactError> {
+        self.inner.task_umask(tid)
     }
 
     fn link_path(

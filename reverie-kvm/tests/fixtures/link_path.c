@@ -380,9 +380,13 @@ int main(int argc, char **argv) {
   if (child == 0) {
     int held = create("child-file");
     CHECK(mkdir("childdir", 0700) == 0 && chdir("childdir") == 0);
+    mode_t prior = umask(0077);
+    mode_t selected = prior == 0077 ? 0022 : 0077;
+    CHECK(umask(selected) == 0077);
     CHECK(write(child_ready[1], &held, sizeof(held)) == sizeof(held));
     char byte;
     CHECK(read(child_release[0], &byte, 1) == 1);
+    CHECK(umask(prior) == selected);
     _exit(0);
   }
   CHECK(close(child_ready[1]) == 0 && close(child_release[0]) == 0);

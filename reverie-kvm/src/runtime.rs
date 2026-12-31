@@ -887,6 +887,11 @@ trait GuestSyscallExecutor<T: Tool>:
         Err(reverie::FactError::NotProvided)
     }
 
+    /// The creation mask of the requested guest thread, if available.
+    fn task_umask(&self, _tid: Pid) -> std::result::Result<u16, reverie::FactError> {
+        Err(reverie::FactError::NotProvided)
+    }
+
     /// The issuing task's `Guest::link_path(tid, link)`. An adapter whose
     /// provider keeps no descriptor table, image or working directory of its
     /// own, such as a caller-supplied executor, does not provide it.
@@ -1982,6 +1987,10 @@ where
         tid: Pid,
     ) -> std::result::Result<reverie::SignalSets, reverie::FactError> {
         self.executor.signal_sets(tid.as_raw())
+    }
+
+    fn task_umask(&self, tid: Pid) -> std::result::Result<u16, reverie::FactError> {
+        self.executor.task_umask(tid.as_raw())
     }
 
     fn link_path(
@@ -3508,6 +3517,10 @@ impl<T: Tool> Guest<T> for KvmGuest<'_, T> {
         // signal state it delivers from, for a live thread of the run in any
         // process; it refuses real-time signals, so none is ever pending.
         self.executor.signal_sets(tid)
+    }
+
+    fn task_umask(&self, tid: Pid) -> std::result::Result<u16, reverie::FactError> {
+        self.executor.task_umask(tid)
     }
 
     fn link_path(

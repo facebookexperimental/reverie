@@ -89,20 +89,22 @@ const EXEC_DELETED_EXE: u64 = 35;
 const POINTS: u64 = 35;
 
 type Fact = Result<LinkPath, FactError>;
+type Mask = Result<u16, FactError>;
+type Observation = (i32, PathLink, Fact, Mask, Mask);
 
 /// The facts the Tool read, by the guest's point number.
 #[derive(Default)]
-struct FactLog(Mutex<BTreeMap<u64, (i32, PathLink, Fact)>>);
+struct FactLog(Mutex<BTreeMap<u64, Observation>>);
 
 #[reverie::global_tool]
 impl GlobalTool for FactLog {
-    type Request = (u64, i32, PathLink, Fact);
+    type Request = (u64, Observation);
     type Response = ();
     type Config = ();
 
     async fn receive_rpc(&self, _from: Pid, request: Self::Request) {
-        let (point, tid, link, fact) = request;
-        let previous = self.0.lock().unwrap().insert(point, (tid, link, fact));
+        let (point, observation) = request;
+        let previous = self.0.lock().unwrap().insert(point, observation);
         assert!(previous.is_none(), "point {point} asked twice");
     }
 }
@@ -135,7 +137,11 @@ impl Tool for FactTool {
             _ => PathLink::WorkingDirectory,
         };
         let fact = guest.link_path(Pid::from_raw(tid), link);
-        guest.send_rpc((point, tid, link, fact)).await;
+        let caller = guest.task_umask(guest.tid());
+        let target = guest.task_umask(Pid::from_raw(tid));
+        guest
+            .send_rpc((point, (tid, link, fact, caller, target)))
+            .await;
         Ok(0)
     }
 }
@@ -217,6 +223,14 @@ fn without_inode(text: &[u8], inode: u64) -> String {
 #[test]
 fn a_kvm_guest_reports_the_links_linux_shows() {
     Kvm::new().expect("link path test requires usable /dev/kvm");
+    // Sample the launcher independently before the backend captures it.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mask = status
+        .lines()
+        .find_map(|s| s.strip_prefix("Umask:"))
+        .unwrap();
+    let launch = u16::from_str_radix(mask.trim(), 8).unwrap();
+    let child_mask = if launch == 0o077 { 0o022 } else { 0o077 };
     let directory = Directory::new();
     let source = directory.0.join("link_path.c");
     let executable = directory.0.join("link_path");
@@ -270,6 +284,26 @@ fn a_kvm_guest_reports_the_links_linux_shows() {
     assert!(std::fs::read_dir(&work).unwrap().next().is_none());
     let facts = log.0.into_inner().unwrap();
     assert_eq!(facts.len() as u64, POINTS, "{facts:?}");
+    // The ready pipe orders the child's change before all three queries.
+    // Neither the target nor its caller should change between them.
+    for point in [CHILD_FD, CHILD_EXE, CHILD_CWD] {
+        assert_eq!(facts[&point].3, Ok(launch), "caller at {point}");
+        assert_eq!(facts[&point].4, Ok(child_mask), "child at {point}");
+    }
+    for point in [
+        ZOMBIE_CHILD,
+        REAPED_CHILD,
+        HOST_PARENT,
+        NO_TASK,
+        ZERO,
+        NEGATIVE,
+    ] {
+        assert_eq!(
+            facts[&point].4,
+            Err(FactError::Errno(Errno::ESRCH)),
+            "task at {point}"
+        );
+    }
     let linux = |point: u64| match &native.points[&point] {
         Some(Ok(text)) => text.clone(),
         other => panic!("native point {point}: {other:?}"),

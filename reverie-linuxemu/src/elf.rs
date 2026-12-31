@@ -382,6 +382,9 @@ pub struct TaskLifecycleTable {
         i32,
         std::sync::Weak<std::sync::Mutex<crate::signal::ThreadSignalState>>,
     >,
+    // A sibling or an open status description can outlive the task.
+    // Neither keeps the task's registration nor gives a reused TID its mask.
+    fs_targets: std::collections::BTreeMap<i32, (u64, std::sync::Weak<SharedFsContext>)>,
     process_exits: std::collections::BTreeMap<(i32, u64), ProcessExitState>,
     /// An exited process leader's (effective, permitted,
     /// inheritable) capability sets, kept by (tgid,
@@ -458,6 +461,7 @@ impl TaskLifecycleTable {
         );
         // A reused numeric TID never inherits the old task's signal endpoint.
         self.signal_targets.remove(&tid);
+        self.fs_targets.remove(&tid);
         // Nor its zombie readback: a new lifetime at this pid has its
         // own cred, and the released zombie's sets must not answer
         // for it (or after it) if the reap cleanup was never run.
@@ -479,17 +483,47 @@ impl TaskLifecycleTable {
         generation
     }
 
-    pub(crate) fn ensure_registered_with_signals(
-        &mut self,
-        tid: i32,
-        tgid: i32,
-        pgid: i32,
-        dumpable: bool,
-        signals: &SharedThreadSignalState,
-    ) -> u64 {
-        let generation = self.ensure_registered(tid, tgid, pgid, dumpable);
-        self.signal_targets.insert(tid, signals.downgrade());
+    pub(crate) fn register_child(&mut self, state: &LoadedStaticElf) -> u64 {
+        let generation = self.register_with_signals(
+            state.tid,
+            state.pid,
+            state.pgid,
+            state.dumpable,
+            &state.thread_signals,
+        );
+        self.bind_fs_context(state.tid, generation, &state.fs_context);
         generation
+    }
+
+    pub(crate) fn ensure_registered_task(&mut self, state: &LoadedStaticElf) -> u64 {
+        let generation = self.ensure_registered(state.tid, state.pid, state.pgid, state.dumpable);
+        self.signal_targets
+            .insert(state.tid, state.thread_signals.downgrade());
+        self.bind_fs_context(state.tid, generation, &state.fs_context);
+        generation
+    }
+
+    fn bind_fs_context(&mut self, tid: i32, generation: u64, fs: &FsContext) {
+        self.fs_targets
+            .insert(tid, (generation, Arc::downgrade(&fs.shared)));
+    }
+
+    /// Sample under the lifecycle lock so retirement cannot change which
+    /// incarnation the handle names between validation and the atomic load.
+    pub(crate) fn task_umask(&self, tid: i32) -> std::result::Result<u16, reverie::FactError> {
+        use reverie::FactError;
+        let task = self
+            .tasks
+            .get(&tid)
+            .filter(|_| tid > 0)
+            .ok_or(FactError::Errno(reverie::Errno::ESRCH))?;
+        let context = self
+            .fs_targets
+            .get(&tid)
+            .filter(|(generation, _)| *generation == task.generation)
+            .and_then(|(_, weak)| weak.upgrade())
+            .ok_or(FactError::NotProvided)?;
+        Ok(context.umask() as u16)
     }
 
     /// The caller keeps the lifecycle lock through queue publication, so an
@@ -522,6 +556,7 @@ impl TaskLifecycleTable {
         {
             self.tasks.remove(&tid);
             self.signal_targets.remove(&tid);
+            self.fs_targets.remove(&tid);
         }
     }
 
@@ -2077,13 +2112,16 @@ impl LoadedStaticElf {
                 previous.tid,
                 capabilities.permitted & !previous.credentials.capability_permitted != 0,
             );
-            lifecycle.reset_after_exec_with_signals(
+            let generation = lifecycle.reset_after_exec_with_signals(
                 previous.tid,
                 previous.pid,
                 previous.pgid,
                 &capabilities,
                 &thread_signals,
             );
+            // The surviving context moves below. The fresh image's
+            // launch context is never the executing thread's context.
+            lifecycle.bind_fs_context(previous.tid, generation, &previous.fs_context);
             (process_signals, thread_signals)
         };
 
@@ -3868,6 +3906,22 @@ pub fn minimal_test_elf_with_interpreter(code: &[u8], interpreter: &[u8]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_or_expired_context_cannot_answer_for_a_live_task() {
+        let mut tasks = TaskLifecycleTable::with_root(1, 1, 1, true);
+        let generation = tasks.get(1).unwrap().generation;
+        let context = Arc::new(SharedFsContext::new(0o042));
+        let weak = Arc::downgrade(&context);
+        let unknown = Err(reverie::FactError::NotProvided);
+        assert_eq!(tasks.task_umask(1), unknown);
+        tasks.fs_targets.insert(1, (generation + 1, weak.clone()));
+        assert_eq!(tasks.task_umask(1), unknown);
+        tasks.fs_targets.insert(1, (generation, weak));
+        assert_eq!(tasks.task_umask(1), Ok(0o042));
+        drop(context);
+        assert_eq!(tasks.task_umask(1), unknown);
+    }
 
     const TEST_MEMORY_SIZE: usize = 16 * 1024 * 1024;
     const TEST_LOAD_ADDRESS: u64 = 0x20_0000;

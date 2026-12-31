@@ -81,6 +81,15 @@ impl GuestSyscallExecutor<Upper> for Reporting {
         panic!("a fact query read a clock")
     }
 
+    fn task_umask(&self, tid: Pid) -> std::result::Result<u16, FactError> {
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        match tid.as_raw() {
+            1 => Ok(0o022),
+            7 => Ok(0o077),
+            _ => Err(FactError::Errno(Errno::ESRCH)),
+        }
+    }
+
     fn signal_sets(&self, tid: Pid) -> std::result::Result<SignalSets, FactError> {
         self.queries.fetch_add(1, Ordering::SeqCst);
         match tid.as_raw() {
@@ -95,11 +104,10 @@ fn reported() -> SignalSets {
     SignalSets::new(0x200, 0x800, 0x4002, 0x1, 0x4000)
 }
 
-/// Answers `signal_sets` for threads 7 and 8 through a guest of thread 1 on
-/// `executor`, directly and through `IntoGuest`, with no other effect.
-fn query(
+fn with_guest<A>(
     executor: &mut dyn GuestSyscallExecutor<Upper>,
-) -> [std::result::Result<SignalSets, FactError>; 4] {
+    ask: impl FnOnce(&mut KvmGuest<'_, Upper>) -> A,
+) -> A {
     let memory = GuestMemory::new(0, STACK_CAPACITY).unwrap();
     let mut state = Box::new(());
     let subscriptions = Subscription::none();
@@ -124,6 +132,22 @@ fn query(
             crate::bootstrap::TOOL_STACK_TOP,
             Arc::new(AtomicBool::new(false)),
         );
+        ask(&mut guest)
+    };
+    assert!(signal.lock().unwrap().is_none());
+    assert!(starts.lock().unwrap().is_empty());
+    let mut bytes = [0; 64];
+    memory.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 64]);
+    answers
+}
+
+/// Answers `signal_sets` for threads 7 and 8 through a guest of thread 1 on
+/// `executor`, directly and through `IntoGuest`, with no other effect.
+fn query(
+    executor: &mut dyn GuestSyscallExecutor<Upper>,
+) -> [std::result::Result<SignalSets, FactError>; 4] {
+    with_guest(executor, |guest| {
         let direct = [
             guest.signal_sets(Pid::from_raw(7)),
             guest.signal_sets(Pid::from_raw(8)),
@@ -135,13 +159,7 @@ fn query(
             <_ as Guest<Lower>>::signal_sets(&wrapped, Pid::from_raw(7)),
             <_ as Guest<Lower>>::signal_sets(&wrapped, Pid::from_raw(8)),
         ]
-    };
-    assert!(signal.lock().unwrap().is_none());
-    assert!(starts.lock().unwrap().is_empty());
-    let mut bytes = [0; 64];
-    memory.read(0, &mut bytes).unwrap();
-    assert_eq!(bytes, [0; 64]);
-    answers
+    })
 }
 
 #[test]
@@ -164,4 +182,32 @@ fn an_adapter_without_signal_state_does_not_provide_it() {
         query(&mut NoSignalState),
         [not_provided, not_provided, not_provided, not_provided]
     );
+}
+
+#[test]
+fn both_wrappers_ask_for_the_named_threads_mask() {
+    let mut executor = Reporting {
+        queries: AtomicU64::new(0),
+    };
+    with_guest(&mut executor, |guest| {
+        let target = Pid::from_raw(7);
+        let missing = Pid::from_raw(8);
+        let gone = Err(FactError::Errno(Errno::ESRCH));
+        assert_eq!(guest.task_umask(guest.tid()), Ok(0o022));
+        assert_eq!(guest.task_umask(target), Ok(0o077));
+        let wrapped = guest.into_guest();
+        assert_eq!(<_ as Guest<Lower>>::task_umask(&wrapped, target), Ok(0o077));
+        assert_eq!(<_ as Guest<Lower>>::task_umask(&wrapped, missing), gone);
+        let native = reverie::NativeOperationGuest::<_, Upper>::optional(guest, None).unwrap();
+        assert_eq!(native.task_umask(target), Ok(0o077));
+        assert_eq!(native.task_umask(missing), gone);
+    });
+    assert_eq!(executor.queries.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn an_adapter_without_a_filesystem_context_does_not_supply_a_mask() {
+    with_guest(&mut NoSignalState, |guest| {
+        assert_eq!(guest.task_umask(guest.tid()), Err(FactError::NotProvided));
+    });
 }

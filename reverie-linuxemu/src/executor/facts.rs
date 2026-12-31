@@ -88,6 +88,16 @@ use super::*;
 const FDINFO_LIMIT: u64 = 1024 * 1024;
 
 impl ElfExecutor {
+    /// Read the file creation mask of a live thread in this run. A pending
+    /// exit can still answer until the lifecycle table retires the task.
+    pub fn task_umask(&self, tid: libc::pid_t) -> std::result::Result<u16, reverie::FactError> {
+        self.state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .task_umask(tid)
+    }
+
     /// `reverie::Guest::descriptor_status` for this task's descriptor `fd`:
     /// see the module documentation. `EBADF` when this task's table does not
     /// hold `fd`; any other errno is the host kernel's answer to the

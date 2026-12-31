@@ -694,13 +694,7 @@ impl ElfExecutor {
             .task_lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .ensure_registered_with_signals(
-                state.tid,
-                state.pid,
-                state.pgid,
-                state.dumpable,
-                &state.thread_signals,
-            );
+            .ensure_registered_task(&state);
         let process_generation = state
             .task_lifecycle
             .lock()
@@ -1378,13 +1372,7 @@ impl ElfExecutor {
                 .task_lifecycle
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let generation = lifecycle.register_with_signals(
-                state.tid,
-                state.pid,
-                state.pgid,
-                state.dumpable,
-                &state.thread_signals,
-            );
+            let generation = lifecycle.register_child(&state);
             // The child is born with its creator's capability sets,
             // which its inherited credentials carry: publish those,
             // not the full ones a first task registers with.
@@ -1598,13 +1586,7 @@ impl ElfExecutor {
                 .task_lifecycle
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let generation = lifecycle.register_with_signals(
-                state.tid,
-                state.pid,
-                state.pgid,
-                state.dumpable,
-                &state.thread_signals,
-            );
+            let generation = lifecycle.register_child(&state);
             // The new thread is born with its creator's capability
             // sets, as a forked child is: publish its own sets.
             lifecycle.set_capabilities(

@@ -185,6 +185,7 @@ mod umask_tests {
             Some(negative_errno(libc::ENOENT))
         );
         assert!(leader.take_process_action().is_none());
+        assert_eq!(leader.task_umask(leader.task_tid()), Ok(0o077));
         assert_eq!(exchange(&mut leader.state, 0), 0o077);
     }
 
@@ -203,6 +204,7 @@ mod umask_tests {
         parent.register_child_process(9, tx, Arc::new(ChildCompletionSlot::default()), handle);
         assert!(parent.discard_unstarted_child_process(9).unwrap());
         assert!(!parent.pending_processes.contains_key(&9));
+        assert_eq!(parent.task_umask(9), GONE);
         assert_eq!(exchange(&mut parent.state, 0), 0o027);
     }
 
@@ -273,5 +275,155 @@ mod umask_tests {
         );
         assert_eq!(exchange(&mut worker.state, 0o077), 0o022);
         assert_eq!(exchange(&mut leader.state, 0o027), 0o077);
+    }
+
+    const GONE: std::result::Result<u16, reverie::FactError> =
+        Err(reverie::FactError::Errno(reverie::Errno::ESRCH));
+
+    #[test]
+    fn a_siblings_exchange_reaches_both_task_queries() {
+        let root = TestDir::new();
+        let (mut worker, leader, tid) = worker_state(&root, 7);
+        assert_eq!(exchange(&mut worker.state, 0o1071), 0o022);
+        assert_eq!(leader.task_umask(7), Ok(0o071));
+        assert_eq!(worker.task_umask(tid), Ok(0o071));
+        assert_eq!(exchange(&mut worker.state, 0), 0o071);
+        assert_eq!(leader.task_umask(7), Ok(0));
+    }
+
+    fn observe_snapshot(before: bool) {
+        let root = TestDir::new();
+        let (mut worker, leader, _) = worker_state(&root, 7);
+        let mut change = || exchange(&mut worker.state, 0o031);
+        let fork = || leader.fork_child(9, false, false).unwrap();
+        let (old, mut child) = if before {
+            (change(), fork())
+        } else {
+            let child = fork();
+            (change(), child)
+        };
+        assert_eq!(old, 0o022);
+        let expected = if before { 0o031 } else { 0o022 };
+        assert_eq!(leader.task_umask(9), Ok(expected));
+        assert_eq!(exchange(&mut child.state, 0o077), i64::from(expected));
+        assert_eq!(leader.task_umask(9), Ok(0o077));
+        assert_eq!(child.task_umask(7), Ok(0o031));
+    }
+
+    #[test]
+    fn the_child_query_includes_a_change_before_fork() {
+        observe_snapshot(true);
+    }
+
+    #[test]
+    fn the_child_query_excludes_a_change_after_fork() {
+        observe_snapshot(false);
+    }
+
+    #[test]
+    fn a_running_sibling_can_query_a_vfork_child() {
+        let root = TestDir::new();
+        let (observer, parent, tid) = worker_state(&root, 7);
+        let mut child = parent.fork_child(9, false, true).unwrap();
+        assert_eq!(exchange(&mut child.state, 0o077), 0o022);
+        assert_eq!(observer.task_umask(9), Ok(0o077));
+        assert_eq!(observer.task_umask(tid), Ok(0o022));
+    }
+
+    #[test]
+    fn a_pending_exit_remains_live_until_retirement_even_with_a_held_view() {
+        let root = TestDir::new();
+        let mut leader = ElfExecutor::new(test_state(&root.0), false);
+        let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+        let fd = open_readonly(&mut memory, &mut leader.state, "/proc/self/status");
+        assert!(fd >= 0);
+        let mut worker = leader.thread_child(7).unwrap();
+        assert_eq!(exchange(&mut worker.state, 0o077), 0o022);
+        let exit = SyscallRequest::new(libc::SYS_exit as u64, [0; 6]);
+        assert_eq!(worker.execute(&exit, &memory), 0);
+        assert!(worker.has_pending_exit());
+        assert_eq!(leader.task_umask(7), Ok(0o077));
+        assert!(worker.take_exit().is_some());
+        assert_eq!(leader.task_umask(7), GONE);
+        drop(worker);
+        check_status(read_fd_to_end(&mut memory, &mut leader.state, fd), "0077");
+        assert_eq!(leader.task_umask(7), GONE);
+        assert_eq!(leader.task_umask(leader.task_tid()), Ok(0o077));
+    }
+
+    #[test]
+    fn a_late_drop_cannot_unbind_a_reused_number() {
+        let root = TestDir::new();
+        let parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut old = parent.fork_child(9, false, false).unwrap();
+        assert_eq!(exchange(&mut old.state, 0o071), 0o022);
+        let table = parent.state.task_lifecycle.clone();
+        table.lock().unwrap().remove(9, old.task_generation);
+        assert_eq!(parent.task_umask(9), GONE);
+        let mut new = parent.fork_child(9, false, false).unwrap();
+        assert_ne!(old.task_generation, new.task_generation);
+        assert_eq!(exchange(&mut new.state, 0o064), 0o022);
+        drop(old);
+        assert_eq!(parent.task_umask(9), Ok(0o064));
+        drop(new);
+        assert_eq!(parent.task_umask(9), GONE);
+    }
+
+    #[test]
+    fn missing_and_unbound_tasks_give_distinct_mask_errors() {
+        let root = TestDir::new();
+        let (worker, leader, _) = worker_state(&root, 7);
+        for tid in [-1, 0, i32::MAX] {
+            assert_eq!(leader.task_umask(tid), GONE);
+        }
+        let table = leader.state.task_lifecycle.clone();
+        table.lock().unwrap().register(7, 7, 7, true);
+        drop(worker);
+        assert_eq!(leader.task_umask(7), Err(reverie::FactError::NotProvided));
+    }
+
+    #[test]
+    fn a_failed_registration_does_not_publish_a_mask() {
+        let root = TestDir::new();
+        let (worker, leader, tid) = worker_state(&root, 7);
+        let table = leader.state.task_lifecycle.clone();
+        // The creator no longer holds the generation required to publish a child.
+        table.lock().unwrap().register(tid, tid, tid, true);
+        assert!(leader.fork_child(9, false, false).is_err());
+        assert!(leader.thread_child(8).is_err());
+        assert_eq!(worker.task_umask(9), GONE);
+        assert_eq!(worker.task_umask(8), GONE);
+    }
+
+    fn query_after_exec(remove_binding: bool) {
+        let root = TestDir::new();
+        let observer = ElfExecutor::new(test_state(&root.0), false);
+        let mut child = observer.fork_child(9, false, false).unwrap();
+        assert_eq!(exchange(&mut child.state, 0o067), 0o022);
+        let generation = child.task_generation;
+        if remove_binding {
+            child
+                .state
+                .task_lifecycle
+                .lock()
+                .unwrap()
+                .remove(9, generation);
+        }
+        child.replace_after_exec(test_state(&root.0)).unwrap();
+        assert_eq!(observer.task_umask(9), Ok(0o067));
+        assert_eq!(exchange(&mut child.state, 0o017), 0o067);
+        assert_eq!(observer.task_umask(9), Ok(0o017));
+        let now = child.state.task_lifecycle.lock().unwrap().get(9).unwrap();
+        assert_eq!(now.generation == generation, !remove_binding);
+    }
+
+    #[test]
+    fn exec_keeps_the_live_context_of_the_replaced_image() {
+        query_after_exec(false);
+    }
+
+    #[test]
+    fn exec_binds_the_surviving_context_when_registration_was_missing() {
+        query_after_exec(true);
     }
 }
