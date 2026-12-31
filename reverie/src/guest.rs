@@ -115,6 +115,121 @@ pub struct ControllerCaptureFact {
     pub procfs_inode: u64,
 }
 
+/// What a backend reports about a task whose next successful exec it can
+/// carry opaque Tool bytes into ([`Guest::exec_handoff_supported`],
+/// [`Guest::set_exec_handoff`]).
+///
+/// The backend reads every field from the live task when it answers. None of
+/// them is copied from the Tool's own records, so a Tool may compare them with
+/// those records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExecHandoffSite {
+    /// The task's thread ID as the kernel names it, read by the backend from
+    /// the live task (for example with a raw `gettid`).
+    pub physical_tid: Pid,
+}
+
+impl ExecHandoffSite {
+    /// The facts a backend read from the live task.
+    pub fn new(physical_tid: Pid) -> Self {
+        Self { physical_tid }
+    }
+}
+
+/// How a backend answers a seccomp filter install that the image this task's
+/// next successful exec starts makes before the backend's runtime is
+/// installed in it ([`Guest::set_exec_filter_install_answer`]), for a backend
+/// that carries the image across that interval itself.
+///
+/// The install is `seccomp(SECCOMP_SET_MODE_FILTER, flags, program)` or
+/// `prctl(PR_SET_SECCOMP, mode, program)`; Linux reads the first argument of
+/// each as 32 bits. Every other seccomp operation and prctl option is the
+/// image's own call either way, and Linux answers it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FilterInstallAnswer {
+    /// Linux answers the install: it installs a valid filter, or refuses the
+    /// call with its own errno. The default.
+    #[default]
+    Undeclared,
+    /// The backend answers an install Linux would accept, without installing
+    /// anything ([`DeclaredFilterInstallAnswer`]).
+    Declared(DeclaredFilterInstallAnswer),
+}
+
+/// The errnos of a [`FilterInstallAnswer::Declared`] answer. Built only by
+/// [`DeclaredFilterInstallAnswer::new`], so every errno is one Linux can
+/// return (1 to 4095).
+///
+/// The backend first makes the install with its program pointer NULL. Linux
+/// answers that call with EFAULT only when it accepted the call's operation,
+/// flags or mode and reached the copy of the program, and installs nothing; any
+/// other answer (an errno, or a decision of another filter) is the install's
+/// answer. After EFAULT, a `seccomp` install gets `flags_errno` when its flags
+/// name a bit outside `flags_admitted`, else `null_errno` when its program
+/// pointer is NULL, else `seccomp_errno`; a `prctl` install gets
+/// `prctl_errno`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredFilterInstallAnswer {
+    flags_admitted: u32,
+    flags_errno: Errno,
+    null_errno: Errno,
+    seccomp_errno: Errno,
+    prctl_errno: Errno,
+}
+
+impl DeclaredFilterInstallAnswer {
+    /// A declared answer. Refuses with `EINVAL`, building nothing, when an
+    /// errno is outside 1 to 4095, the range Linux returns errnos in.
+    pub fn new(
+        flags_admitted: u32,
+        flags_errno: Errno,
+        null_errno: Errno,
+        seccomp_errno: Errno,
+        prctl_errno: Errno,
+    ) -> Result<Self, Errno> {
+        if [flags_errno, null_errno, seccomp_errno, prctl_errno]
+            .iter()
+            .any(|errno| !(1..=4095).contains(&errno.into_raw()))
+        {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            flags_admitted,
+            flags_errno,
+            null_errno,
+            seccomp_errno,
+            prctl_errno,
+        })
+    }
+
+    /// The `seccomp` filter flags an answered install may name.
+    pub fn flags_admitted(&self) -> u32 {
+        self.flags_admitted
+    }
+
+    /// The answer to a `seccomp` install whose flags name a bit outside
+    /// [`Self::flags_admitted`].
+    pub fn flags_errno(&self) -> Errno {
+        self.flags_errno
+    }
+
+    /// The answer to a `seccomp` install whose program pointer is NULL.
+    pub fn null_errno(&self) -> Errno {
+        self.null_errno
+    }
+
+    /// The answer to any other `seccomp` install.
+    pub fn seccomp_errno(&self) -> Errno {
+        self.seccomp_errno
+    }
+
+    /// The answer to a `prctl(PR_SET_SECCOMP, ...)` install.
+    pub fn prctl_errno(&self) -> Errno {
+        self.prctl_errno
+    }
+}
+
 /// The logical kind of a guest memory region reported by
 /// [`Guest::detlog_memory_regions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1455,6 +1570,51 @@ pub trait Guest<T: Tool>: Send + GlobalRPC<T::GlobalState> {
         None
     }
 
+    /// Whether this backend can carry opaque bytes from the Tool into the
+    /// image that this task's next successful `execve` or `execveat` starts
+    /// ([`Guest::set_exec_handoff`]), and if so, what it read from the live
+    /// task for that purpose.
+    ///
+    /// `Some` holds only while the backend has an exec route armed for this
+    /// task that carries such bytes. `None`, the default, means it has none:
+    /// the Tool then handles the exec exactly as it would without this method.
+    /// The answer belongs to the current callback and can change between
+    /// callbacks.
+    fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+        None
+    }
+
+    /// Give the backend opaque bytes for the image that this task's next
+    /// successful exec starts, while [`Guest::exec_handoff_supported`] answers
+    /// `Some`.
+    ///
+    /// The backend carries the bytes unchanged into that image and only into
+    /// it. When the exec fails, it drops them, and a later exec carries none
+    /// unless the Tool sets them again. A second call before the exec replaces
+    /// the bytes. The default, for a backend without such a route, refuses
+    /// with `ENOSYS` and keeps nothing.
+    fn set_exec_handoff(&mut self, _bytes: Vec<u8>) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Choose how the backend answers a seccomp filter install that the image
+    /// this task's next successful exec starts makes before the backend's
+    /// runtime is installed in it ([`FilterInstallAnswer`]), while
+    /// [`Guest::exec_handoff_supported`] answers `Some`.
+    ///
+    /// The backend carries the answer into that image only, as it carries
+    /// [`Guest::set_exec_handoff`]'s bytes. When the exec fails, it drops it,
+    /// and a later exec carries [`FilterInstallAnswer::Undeclared`] unless the
+    /// Tool sets an answer again. A second call before the exec replaces the
+    /// answer. The default, for a backend without such a route, refuses with
+    /// `ENOSYS` and keeps nothing.
+    fn set_exec_filter_install_answer(
+        &mut self,
+        _answer: FilterInstallAnswer,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
     /// How many syscalls this guest has handed to the backend through
     /// [`Guest::inject`] and its variants so far, counting each attempt,
     /// refused or retried ones included; `None` when the backend does not
@@ -1841,6 +2001,18 @@ where
 
     fn controller_capture_fact(&self) -> Option<ControllerCaptureFact> {
         self.inner.controller_capture_fact()
+    }
+
+    fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+        self.inner.exec_handoff_supported()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        self.inner.set_exec_handoff(bytes)
+    }
+
+    fn set_exec_filter_install_answer(&mut self, answer: FilterInstallAnswer) -> Result<(), Errno> {
+        self.inner.set_exec_filter_install_answer(answer)
     }
 
     fn ppid(&self) -> Option<Pid> {
@@ -2348,6 +2520,18 @@ where
 
     fn controller_capture_fact(&self) -> Option<ControllerCaptureFact> {
         self.inner.controller_capture_fact()
+    }
+
+    fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+        self.inner.exec_handoff_supported()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        self.inner.set_exec_handoff(bytes)
+    }
+
+    fn set_exec_filter_install_answer(&mut self, answer: FilterInstallAnswer) -> Result<(), Errno> {
+        self.inner.set_exec_filter_install_answer(answer)
     }
 
     fn ppid(&self) -> Option<Pid> {
