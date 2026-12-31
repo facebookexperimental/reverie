@@ -30,6 +30,182 @@ const _: () = {
 };
 static PREPARING: AtomicBool = AtomicBool::new(false);
 
+// The exec window: from a successful exec until the new image's runtime
+// installs, a launcher leaves the image with this page mapped, the answer page
+// (page 1 of the image's bootstrap) mapped right after it, the lineage filter
+// inherited, and the window handler (`FIXED_WINDOW_HANDLER`) as its SIGSYS
+// action. The handler forwards every trapped call through the native gate
+// unchanged, except:
+// - a seccomp filter install (`WINDOW_REASON_FILTER_INSTALL`): forwarded, so
+//   Linux answers it, unless the answer page declares an answer (mode 1,
+//   `bootstrap::ANSWER_MODE_DECLARED`); then the handler first makes the
+//   call with its program pointer NULL, at the native gate, and answers with
+//   the declared errno only where Linux answered that EFAULT;
+// - every x32 number, answered with ENOSYS, the steady state's answer to
+//   every number without a name;
+// - rt_sigprocmask, run against the frame's mask so sigreturn keeps it;
+// - a memory call touching the gate or answer page, answered EPERM, and
+//   shmat with SHM_REMAP, whose length the handler can't know; pkey_alloc
+//   still loses the access rights it was asked for, a named gap;
+// - the calls below, which take the terminal path: SIGSYS back to its
+//   default, then death by SIGSYS.
+// A trap whose data is not the run's own (`WINDOW_REASON_FOREIGN_TRAP`) takes
+// the terminal path too, whatever the call: only the run's own filter's traps
+// are forwarded. Where the runtime or its embedder would answer in steady
+// state, that answer is not available before the runtime installs, so the
+// call ends the process instead; the answer page is the one answer an
+// embedder states ahead of the exec (`Guest::set_exec_filter_install_answer`).
+// A death on the terminal path is not attributed by reason in the process's
+// output; these constants are the reason, in code, and the number is what a
+// later reporting path writes.
+//
+// Supported boundary for a filter other than the run's: for a guest call the
+// runtime forwards unchanged, a filter that does not read the instruction
+// pointer decides at the gate as at the call (KILL at the call, ERRNO
+// exactly, TRAP as death by SIGSYS; USER_NOTIF, TRACE and LOG see the gate's
+// address and the handler's context). Enforced: a forwarded install whose
+// program reads the instruction pointer is refused in steady state
+// (`guest::host`); a declared window answers instead of installing; an
+// undeclared window install made before adoption ends at adoption's filter
+// count check, and one made after it, until the runtime's own SIGSYS action,
+// is counted by nothing (a named gap); a newer filter's trap is never
+// forwarded here (`WINDOW_REASON_FOREIGN_TRAP`), nor dispatched in steady state
+// when it traps a guest call (`trap::inherited_filter`).
+
+/// `execve`, `execveat`: the runtime that carries an exec across is not
+/// installed yet, so the next image would start without one.
+pub(crate) const WINDOW_REASON_EXEC: u8 = 1;
+/// `fork`, `vfork`, `clone`, `clone3`: a process or thread made here would run
+/// without a runtime, outside the Tool's view.
+pub(crate) const WINDOW_REASON_PROCESS: u8 = 2;
+// The window classifies clone, fork, vfork and execve by one range.
+const _: () = assert!(
+    libc::SYS_fork == libc::SYS_clone + 1
+        && libc::SYS_vfork == libc::SYS_clone + 2
+        && libc::SYS_execve == libc::SYS_clone + 3
+);
+/// `pause`, `rt_sigsuspend`: a sleep until a signal arrives would happen, and
+/// end, before any Tool sees signals.
+pub(crate) const WINDOW_REASON_SIGNAL_WAIT: u8 = 3;
+/// `rt_sigreturn` trapped: a handler installed in the window returns through a
+/// restorer the inherited filter does not admit, and this page cannot restore
+/// that frame.
+pub(crate) const WINDOW_REASON_FOREIGN_SIGRETURN: u8 = 4;
+/// `ptrace`, `kcmp`: the answer the runtime's embedder gives these calls in
+/// steady state is not available before the runtime installs.
+pub(crate) const WINDOW_REASON_EMBEDDER_ANSWER: u8 = 5;
+/// `sigaltstack` with a new stack (`ss != NULL`): the runtime refuses an
+/// alternate stack in steady state, and the window does not give that answer.
+/// A query (`ss == NULL`) is forwarded.
+pub(crate) const WINDOW_REASON_ALTERNATE_STACK: u8 = 6;
+/// `rt_sigaction` installing an action the runtime refuses in steady state
+/// (`guest::signal::signal_action_supported`): any new action for SIGSYS or
+/// SIGSEGV, or a handler other than `SIG_DFL` or `SIG_IGN`. Such a handler
+/// would be reset to `SIG_DFL` when the runtime prepares the guest's signal
+/// state, so it would silently never run. A query, `SIG_DFL` or `SIG_IGN` for
+/// another signal, and SIGKILL, SIGSTOP or a number that is not a signal
+/// (which Linux refuses itself) are forwarded. An unreadable action pointer
+/// faults in the handler (a named gap: steady state answers EPERM).
+pub(crate) const WINDOW_REASON_SIGNAL_ACTION: u8 = 7;
+/// `seccomp` and `prctl`: the filter-install class. It never selects the
+/// terminal path by classification: the handler forwards or answers the call. It ends the
+/// process in three ways: by the stop of
+/// `WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE`, which no ordinary run reaches;
+/// when a filter kills or traps a call it makes: the forward, as Linux would
+/// end the process (within the supported boundary above: a filter that does
+/// not read the instruction pointer, since the forward runs at the native
+/// gate's address), and the mode probe, which is the runtime's own call, and a
+/// decoy that only a rule keyed on the program pointer catches, where Linux
+/// would not end it (named gaps); and by a forced SIGSEGV when the handler's
+/// read of the answer page faults, which it makes while it blocks SIGSYS.
+/// Linux
+/// reads the `seccomp` operation and the `prctl` option as 32-bit values, and
+/// so does the handler. Every operation
+/// other than `SECCOMP_SET_MODE_FILTER` (a query, or
+/// `SECCOMP_SET_MODE_STRICT`, which Linux refuses in the window's FILTER mode)
+/// and every option other than `PR_SET_SECCOMP` is the guest's own call,
+/// forwarded unchanged. So is a would-be install (`SECCOMP_SET_MODE_FILTER`,
+/// or `PR_SET_SECCOMP` in any mode) under an answer page the handler does not
+/// read as declared (its mode byte is not 1, or one of its four errnos is
+/// outside 1..=4095): Linux answers it; a filter it installs before adoption
+/// ends at adoption's filter count check, since the window keeps no copy of
+/// it, and one it installs after adoption is counted by nothing (a named
+/// gap). The handler decides declared-or-not on the mode byte and the four
+/// errnos, and under a declared page also reads the admitted flags
+/// (`flags_admitted`, bytes 68-71) to answer, so a page that has the decided
+/// bytes right and a stray byte elsewhere, which its predecessor's runtime
+/// never writes, is read as declared; adoption refuses such a page by its format
+/// (`bootstrap::answer_page_format_error`). Under a declared answer page the
+/// handler answers instead of installing: it first makes the call with its
+/// program pointer NULL at the native gate (the decoy, which every filter
+/// judges and which Linux answers EFAULT, installing nothing, only after it
+/// accepted the call's operation, flags or mode), stores any other result as
+/// the call's, and after EFAULT answers with the declared errno
+/// (`bootstrap::ANSWER_*_ERRNO_OFFSET`). Not kept, named gaps: a rule keyed on
+/// the program pointer (the decoy passes 0), a foreign ERRNO|EFAULT, and a
+/// supervisor's CONTINUE on the decoy.
+pub(crate) const WINDOW_REASON_FILTER_INSTALL: u8 = 8;
+/// A seccomp trap whose data (`si_errno`) is not the run's own
+/// (`seccomp::RUN_TRAP_TAG`), whatever the call: another filter trapped it.
+/// Off the gates, where the run's filter traps every call, that is a filter
+/// newer than the run's, since Linux delivers the newest trapping filter's
+/// data (see `RUN_TRAP_TAG`); at a gate or the restorer, which the run's
+/// filter admits, an older filter's data can arrive too. Forwarding it would
+/// run the call at the native gate, where a filter keyed on the instruction
+/// pointer can allow what it trapped at the call's own address. Not a classified
+/// number: the handler checks the data before it classifies the call.
+pub(crate) const WINDOW_REASON_FOREIGN_TRAP: u8 = 9;
+/// Before the decoy of `prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)`, the
+/// task's seccomp mode reads 0 (`SECCOMP_MODE_DISABLED`). That call takes no
+/// program pointer, so its decoy is the real call, and from mode 0 it would
+/// really put the task in STRICT mode; from any other mode it changes no mode
+/// (kernel/seccomp.c `seccomp_may_assign_mode`, `seccomp_set_mode_strict`),
+/// and in FILTER mode Linux answers it EINVAL. A seccomp trap that carries the
+/// run's data implies FILTER mode, so no ordinary run reaches this stop. Only
+/// an answer of 0 takes it: Linux answers 2 in FILTER mode, and never 1 (in
+/// STRICT mode the probe itself is killed, kernel/seccomp.c
+/// `__secure_computing_strict`) or more than 2, so another non-negative
+/// answer is a supervisor's or a tracer's, which could as well answer 2; a
+/// refused probe (a negative answer) names no mode. A filter can make the
+/// probe return 0 in FILTER mode too (an ERRNO action with data 0): other
+/// filters judge the runtime's own probe (a named gap), and then that stop
+/// ends a process Linux would not end. Not a classified number: the handler reads the
+/// mode (`PR_GET_SECCOMP` at the native gate) only before that decoy. On the
+/// terminal path of a task in mode 0 nothing traps the call made outside the
+/// gates, so the final `ud2` ends the process, by a forced SIGILL.
+pub(crate) const WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE: u8 = 10;
+
+/// `__X32_SYSCALL_BIT` (arch/x86/include/uapi/asm/unistd.h): an x32 call's
+/// number carries it, and so does the trap's `si_syscall` (its `orig_ax`).
+const WINDOW_X32_SYSCALL_BIT: i64 = 0x4000_0000;
+
+/// Offsets the window handler reads in the kernel's `siginfo_t` for a seccomp
+/// SIGSYS (include/uapi/asm-generic/siginfo.h, `_sigsys`): `si_errno` (the
+/// trapping filter's SECCOMP_RET_DATA, kernel/signal.c `force_sig_seccomp`),
+/// `si_code` and `_syscall`; `trap::frame` and `trap::inherited_filter` read
+/// the same fields.
+const SIGINFO_ERRNO_OFFSET: usize = 4;
+const SIGINFO_CODE_OFFSET: usize = 8;
+const SIGINFO_SYSCALL_OFFSET: usize = 24;
+const _: () = {
+    assert!(core::mem::offset_of!(libc::siginfo_t, si_errno) == SIGINFO_ERRNO_OFFSET);
+    assert!(core::mem::offset_of!(libc::siginfo_t, si_code) == SIGINFO_CODE_OFFSET);
+};
+/// The kernel's x86-64 `ucontext`: general registers start at 40.
+const UCONTEXT_GREGS_OFFSET: usize = 40;
+const _: () = {
+    assert!(core::mem::offset_of!(libc::ucontext_t, uc_mcontext) == UCONTEXT_GREGS_OFFSET);
+    assert!(core::mem::offset_of!(libc::mcontext_t, gregs) == 0);
+};
+/// `uc_sigmask`, after the 40-byte head and the 256-byte `mcontext`.
+const UCONTEXT_SIGMASK_OFFSET: usize = 296;
+const _: () = {
+    assert!(core::mem::offset_of!(libc::ucontext_t, uc_sigmask) == UCONTEXT_SIGMASK_OFFSET);
+};
+const fn ucontext_greg(index: libc::c_int) -> usize {
+    UCONTEXT_GREGS_OFFSET + index as usize * 8
+}
+
 // Keep the actual fixed-feature raw wrapper private to its qualified image.
 core::arch::global_asm!(
     ".hidden {raw6}",
@@ -217,7 +393,420 @@ macro_rules! emit_fixed_gate_pages {
     mov eax, {sys_exit_group}
     lea r12, [rip + .Lfixed_paused_failed_exit\@]
     jmp .Lfixed_native_syscall\@
+    // The exec window's SIGSYS handler (see WINDOW_REASON_*): rdi signo,
+    // rsi siginfo, rdx ucontext. Every register it changes is restored from
+    // the frame at sigreturn, so it keeps only rsp balanced for its ret into
+    // the restorer at 0x300. Only a seccomp trap is dispatched.
+    .org \begin + 0x500, 0xcc
+.Lfixed_window_handler\@:
+    endbr64
+    mov r13, rdx
+    cmp dword ptr [rsi + {si_code}], {sys_seccomp}
+    jne .Lfixed_window_native_default\@
+    // A trap without the run's own data comes from another filter, off the
+    // gates a newer one (WINDOW_REASON_FOREIGN_TRAP, {reason_foreign_trap}),
+    // whatever the call.
+    cmp dword ptr [rsi + {si_errno}], {run_trap_tag}
+    jne .Lfixed_window_terminal\@
+    mov r14d, dword ptr [rsi + {si_syscall}]
+    // The whole x32 ABI (bit 30 set) is ENOSYS, the steady state's answer
+    // to every number without a name. Testing the bit once closes the class:
+    // x32 renumbers some calls and reuses 64-bit numbers for others, so a
+    // list would always be one call behind, and x32 rt_sigaction could
+    // otherwise replace SIGSYS itself.
+    test r14d, {x32_bit}
+    jne .Lfixed_window_enosys\@
+    // The classification is code, not a table: the zone-B checker decodes
+    // the native copy of this page whole, so data here would be bytes it
+    // reads as instructions (as the paused clock's failure text already
+    // is). The dispatched classes first, then the terminal set; every
+    // other number, huge ones included, is the guest's own call.
+    cmp r14d, {nr_rt_sigprocmask}
+    je .Lfixed_window_signal_mask\@
+    cmp r14d, {nr_mmap}
+    je .Lfixed_window_memory\@
+    cmp r14d, {nr_mprotect}
+    je .Lfixed_window_memory\@
+    cmp r14d, {nr_munmap}
+    je .Lfixed_window_memory\@
+    cmp r14d, {nr_mremap}
+    je .Lfixed_window_memory\@
+    cmp r14d, {nr_pkey_mprotect}
+    je .Lfixed_window_memory\@
+    cmp r14d, {nr_shmat}
+    je .Lfixed_window_shmat\@
+    cmp r14d, {nr_rt_sigaction}
+    je .Lfixed_window_signal_action\@ // WINDOW_REASON_SIGNAL_ACTION ({reason_signal_action})
+    cmp r14d, {nr_sigaltstack}
+    je .Lfixed_window_alternate_stack\@ // WINDOW_REASON_ALTERNATE_STACK ({reason_alternate_stack})
+    cmp r14d, {nr_prctl}
+    je .Lfixed_window_filter_install\@ // WINDOW_REASON_FILTER_INSTALL ({reason_filter_install})
+    cmp r14d, {nr_seccomp}
+    je .Lfixed_window_filter_install\@
+    // clone, fork, vfork, execve are contiguous: WINDOW_REASON_PROCESS
+    // ({reason_process}) and WINDOW_REASON_EXEC ({reason_exec}).
+    lea ecx, [r14 - {nr_clone}]
+    cmp ecx, {nr_execve} - {nr_clone}
+    jbe .Lfixed_window_terminal\@
+    cmp r14d, {nr_rt_sigreturn}
+    je .Lfixed_window_terminal\@ // WINDOW_REASON_FOREIGN_SIGRETURN ({reason_foreign_sigreturn})
+    cmp r14d, {nr_pause}
+    je .Lfixed_window_terminal\@ // WINDOW_REASON_SIGNAL_WAIT ({reason_signal_wait})
+    cmp r14d, {nr_ptrace}
+    je .Lfixed_window_terminal\@ // WINDOW_REASON_EMBEDDER_ANSWER ({reason_embedder_answer})
+    cmp r14d, {nr_rt_sigsuspend}
+    je .Lfixed_window_terminal\@
+    cmp r14d, {nr_kcmp}
+    je .Lfixed_window_terminal\@
+    cmp r14d, {nr_execveat}
+    je .Lfixed_window_terminal\@
+    cmp r14d, {nr_clone3}
+    je .Lfixed_window_terminal\@
+    jmp .Lfixed_window_forward\@
+.Lfixed_window_filter_install\@:
+    // The filter-install class (WINDOW_REASON_FILTER_INSTALL), which never
+    // selects the terminal path: only reason 10's stop below reaches
+    // it. A filter that kills or traps a call made here ends the process
+    // too: the forward as Linux would, within the supported boundary (a
+    // filter that does not read the instruction pointer; the forward runs at
+    // the native gate's address); the mode probe and a decoy that only a
+    // rule keyed on the program pointer catches where Linux would not (named
+    // gaps). seccomp(op, flags, program): only
+    // SECCOMP_SET_MODE_FILTER can install. prctl(option, mode, program): only
+    // PR_SET_SECCOMP can, in any mode. Linux reads both first arguments as 32
+    // bits, and so does the handler. Every other op or option, a query or
+    // seccomp's STRICT op included, is the guest's own call, forwarded.
+    mov edx, dword ptr [r13 + {uc_rdi}]
+    cmp r14d, {nr_prctl}
+    je .Lfixed_window_prctl\@
+    cmp edx, {seccomp_set_mode_filter}
+    jne .Lfixed_window_forward\@
+    jmp .Lfixed_window_would_install\@
+.Lfixed_window_prctl\@:
+    cmp edx, {pr_set_seccomp}
+    jne .Lfixed_window_forward\@
+.Lfixed_window_would_install\@:
+    // A would-be install. The answer page (page 1 of the image's bootstrap,
+    // mapped right after this page) chooses: mode 1 (declared) with each of
+    // its four errnos in 1..=4095 answers below; mode 0 (undeclared), or any
+    // other mode byte or errno, forwards the call, so Linux answers it. Only
+    // this path reads the page. It decides declared-or-not on the mode byte
+    // and the four errnos, and under a declared page also reads the admitted
+    // flags to answer: adoption checks the rest of the page's format.
+    cmp byte ptr [rip + .Lfixed_answer_page\@ + {answer_mode}], {answer_declared}
+    jne .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_flags_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_null_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_seccomp_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_prctl_errno}]
+    dec eax
+    cmp eax, {answer_errno_max} - 1
+    ja .Lfixed_window_forward\@
+    // prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT) takes no program pointer, so
+    // its decoy is the real call, which enters STRICT mode only from mode 0:
+    // the mode is read first, and an answer of 0 stops the image
+    // (WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE,
+    // {reason_decoy_outside_filter_mode}). From every other mode the decoy
+    // changes no mode; a refused probe (a negative answer) names no mode, and
+    // the trap's own data already shows FILTER mode.
+    cmp r14d, {nr_prctl}
+    jne .Lfixed_window_decoy\@
+    cmp qword ptr [r13 + {uc_rsi}], {seccomp_mode_strict}
+    jne .Lfixed_window_decoy\@
+    mov eax, {nr_prctl}
+    mov edi, {pr_get_seccomp}
+    xor esi, esi
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    lea r12, [rip + .Lfixed_window_mode_probed\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_mode_probed\@:
+    endbr64
+    test rax, rax
+    jz .Lfixed_window_terminal\@
+.Lfixed_window_decoy\@:
+    // The decoy: the same call with its program pointer (rdx) NULL, at the
+    // native gate, where every filter judges it. Linux answers it EFAULT,
+    // installing nothing, only once it accepted the call's op, flags or mode
+    // and reached the copy of the program: only -EFAULT goes on to the
+    // declared answer. Any other result is the call's result; a trap or kill
+    // ends the process, as Linux would within the supported boundary (a
+    // filter that does not read the instruction pointer; the decoy runs at the
+    // native gate's address), not where only a rule keyed on the program
+    // pointer catches the decoy (a named gap).
+    mov eax, r14d
+    mov rdi, qword ptr [r13 + {uc_rdi}]
+    mov rsi, qword ptr [r13 + {uc_rsi}]
+    xor edx, edx
+    mov r10, qword ptr [r13 + {uc_r10}]
+    mov r8, qword ptr [r13 + {uc_r8}]
+    mov r9, qword ptr [r13 + {uc_r9}]
+    lea r12, [rip + .Lfixed_window_decoyed\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_decoyed\@:
+    endbr64
+    cmp rax, -{efault}
+    jne .Lfixed_window_forwarded\@
+    // The declared answer: prctl gets prctl_errno; seccomp gets flags_errno
+    // for flags (32 bits) outside flags_admitted, else null_errno for a NULL
+    // program (64 bits), else seccomp_errno. movzx changes no flag, so each
+    // jump tests the compare or test before it.
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_prctl_errno}]
+    cmp r14d, {nr_prctl}
+    je .Lfixed_window_answer\@
+    mov ecx, dword ptr [rip + .Lfixed_answer_page\@ + {answer_flags_admitted}]
+    not ecx
+    test dword ptr [r13 + {uc_rsi}], ecx
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_flags_errno}]
+    jnz .Lfixed_window_answer\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_null_errno}]
+    cmp qword ptr [r13 + {uc_rdx}], 0
+    je .Lfixed_window_answer\@
+    movzx eax, word ptr [rip + .Lfixed_answer_page\@ + {answer_seccomp_errno}]
+.Lfixed_window_answer\@:
+    // -errno as the call's 64-bit result: the zero-extended u16, negated in
+    // 64 bits.
+    neg rax
+    mov qword ptr [r13 + {uc_rax}], rax
+    ret
+.Lfixed_window_enosys\@:
+    mov qword ptr [r13 + {uc_rax}], -{enosys}
+    ret
+.Lfixed_window_alternate_stack\@:
+    // sigaltstack(ss, old): a new stack takes the terminal path.
+    cmp qword ptr [r13 + {uc_rdi}], 0
+    jne .Lfixed_window_terminal\@
+    jmp .Lfixed_window_forward\@
+.Lfixed_window_signal_action\@:
+    // rt_sigaction(sig, act, old, size): a query is forwarded.
+    mov rcx, qword ptr [r13 + {uc_rsi}]
+    test rcx, rcx
+    jz .Lfixed_window_forward\@
+    // Linux itself refuses SIGKILL, SIGSTOP and numbers outside 1..=64.
+    mov edx, dword ptr [r13 + {uc_rdi}]
+    cmp edx, {sigkill}
+    je .Lfixed_window_forward\@
+    cmp edx, {sigstop}
+    je .Lfixed_window_forward\@
+    lea r8d, [rdx - 1]
+    cmp r8d, 63
+    ja .Lfixed_window_forward\@
+    cmp edx, {sigsys}
+    je .Lfixed_window_terminal\@
+    cmp edx, {sigsegv}
+    je .Lfixed_window_terminal\@
+    // A handler other than SIG_DFL (0) or SIG_IGN (1).
+    cmp qword ptr [rcx], 1
+    ja .Lfixed_window_terminal\@
+    jmp .Lfixed_window_forward\@
+    // rt_sigprocmask against the frame's mask, not the handler's. The pass
+    // action blocks only SIGSYS, but rt_sigreturn would still restore the
+    // frame over an unchanged forward, so the handler installs the frame's
+    // mask, lets the kernel run the guest's own call so it validates the
+    // pointers, and copies the result back into the frame. An error still
+    // queries, because Linux changes the mask before a bad old-mask pointer
+    // answers EFAULT.
+.Lfixed_window_signal_mask\@:
+    mov rax, qword ptr [r13 + {uc_sigmask}]
+    or rax, {sigsys_mask}
+    push rax
+    mov eax, {nr_rt_sigprocmask}
+    mov edi, {sig_setmask}
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    lea r12, [rip + .Lfixed_window_mask_guest\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_mask_guest\@:
+    endbr64
+    add rsp, 8
+    mov eax, {nr_rt_sigprocmask}
+    mov rdi, qword ptr [r13 + {uc_rdi}]
+    mov rsi, qword ptr [r13 + {uc_rsi}]
+    mov rdx, qword ptr [r13 + {uc_rdx}]
+    mov r10, qword ptr [r13 + {uc_r10}]
+    lea r12, [rip + .Lfixed_window_mask_back\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_mask_back\@:
+    endbr64
+    mov qword ptr [r13 + {uc_rax}], rax
+    test rax, rax
+    jne .Lfixed_window_mask_query\@
+    // The guest's old mask shouldn't show the SIGSYS bit this handler added
+    // unless the frame already had it. The kernel just validated the
+    // pointer, and no other thread runs in the window.
+    mov rax, qword ptr [r13 + {uc_sigmask}]
+    test rax, {sigsys_mask}
+    jne .Lfixed_window_mask_query\@
+    mov rcx, qword ptr [r13 + {uc_rdx}]
+    test rcx, rcx
+    je .Lfixed_window_mask_query\@
+    and qword ptr [rcx], {not_sigsys_mask}
+.Lfixed_window_mask_query\@:
+    mov eax, {nr_rt_sigprocmask}
+    mov edi, {sig_block}
+    xor esi, esi
+    lea rdx, [r13 + {uc_sigmask}]
+    mov r10d, 8
+    lea r12, [rip + .Lfixed_window_mask_clear\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_mask_clear\@:
+    endbr64
+    // SIGSYS stays unblocked for the interrupted code: with it blocked, the
+    // next trapped call would end the image.
+    and qword ptr [r13 + {uc_sigmask}], {not_sigsys_mask}
+.Lfixed_window_mask_done\@:
+    ret
+    // The gate and answer pages aren't the guest's to remap. A memory call
+    // whose range touches either page answers EPERM here, because the
+    // alternative is worse in both directions: adoption would refuse a
+    // changed page by name, but unmapping the gate page from inside its own
+    // handler ends the image by a fault nothing names. An ordinary mmap
+    // hint isn't a placement, so only MAP_FIXED counts, pkey_mprotect counts like mprotect, and mremap counts
+    // its fixed destination too.
+    // SHM_REMAP wherever it points: the segment's length isn't in the call,
+    // so the handler can't tell whether it covers these pages.
+.Lfixed_window_shmat\@:
+    test dword ptr [r13 + {uc_rdx}], {shm_remap}
+    jne .Lfixed_window_eperm\@
+    jmp .Lfixed_window_forward\@
+.Lfixed_window_memory\@:
+    mov rax, qword ptr [r13 + {uc_rdi}]
+    mov rdx, qword ptr [r13 + {uc_rsi}]
+    cmp r14d, {nr_mmap}
+    jne .Lfixed_window_memory_old\@
+    test dword ptr [r13 + {uc_r10}], {map_fixed}
+    je .Lfixed_window_forward\@
+.Lfixed_window_memory_old\@:
+    call .Lfixed_window_touches_pages\@
+    test eax, eax
+    jne .Lfixed_window_eperm\@
+    cmp r14d, {nr_mremap}
+    jne .Lfixed_window_forward\@
+    test dword ptr [r13 + {uc_r10}], {mremap_fixed}
+    je .Lfixed_window_forward\@
+    mov rax, qword ptr [r13 + {uc_r8}]
+    mov rdx, qword ptr [r13 + {uc_rdx}]
+    call .Lfixed_window_touches_pages\@
+    test eax, eax
+    jne .Lfixed_window_eperm\@
+    jmp .Lfixed_window_forward\@
+    // eax=1 when [rax, rax+rdx) touches this page or the answer page.
+.Lfixed_window_touches_pages\@:
+    lea rcx, [rip + .Lfixed_window_handler\@]
+    sub rcx, 0x500
+    lea r8, [rcx + 8192]
+    cmp rax, r8
+    jae .Lfixed_window_clear\@
+    add rax, rdx
+    jc .Lfixed_window_touches\@
+    cmp rax, rcx
+    jbe .Lfixed_window_clear\@
+.Lfixed_window_touches\@:
+    mov eax, 1
+    ret
+.Lfixed_window_clear\@:
+    xor eax, eax
+    ret
+.Lfixed_window_eperm\@:
+    mov qword ptr [r13 + {uc_rax}], {eperm}
+    ret
+.Lfixed_window_forward\@:
+    // The trapped call, unchanged, through the native gate; its result is the
+    // call's result at sigreturn.
+    mov eax, r14d
+    mov rdi, qword ptr [r13 + {uc_rdi}]
+    mov rsi, qword ptr [r13 + {uc_rsi}]
+    mov rdx, qword ptr [r13 + {uc_rdx}]
+    mov r10, qword ptr [r13 + {uc_r10}]
+    mov r8, qword ptr [r13 + {uc_r8}]
+    mov r9, qword ptr [r13 + {uc_r9}]
+    lea r12, [rip + .Lfixed_window_forwarded\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_forwarded\@:
+    endbr64
+    mov qword ptr [r13 + {uc_rax}], rax
+    ret
+.Lfixed_window_native_default\@:
+    // A SIGSYS that is not a seccomp trap gets its native default: SIG_DFL,
+    // then the same signal again, pending until sigreturn unblocks it.
+    mov eax, {sys_rt_sigaction}
+    mov edi, {sigsys}
+    // The all-zero SIG_DFL action, built on this stack: the page holds
+    // code only, because the checker decodes it whole.
+    push 0
+    push 0
+    push 0
+    push 0
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    lea r12, [rip + .Lfixed_window_reraise\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_reraise\@:
+    endbr64
+    add rsp, 32
+    mov eax, {sys_getpid}
+    lea r12, [rip + .Lfixed_window_reraise_tid\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_reraise_tid\@:
+    endbr64
+    mov r14, rax
+    mov eax, {sys_gettid}
+    lea r12, [rip + .Lfixed_window_reraise_send\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_reraise_send\@:
+    endbr64
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, {sigsys}
+    mov eax, {sys_tgkill}
+    lea r12, [rip + .Lfixed_window_reraise_done\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_reraise_done\@:
+    endbr64
+    ret
+    // The terminal path: SIGSYS back to SIG_DFL through the gate, then a
+    // syscall outside the gates. The inherited filter traps it while SIGSYS is
+    // blocked in this handler, so Linux resets SIGSYS to its default, unblocks
+    // it and ends the process (kernel/signal.c force_sig_info_to_task).
+    .org \begin + 0xa00, 0xcc
+.Lfixed_window_terminal\@:
+    mov eax, {sys_rt_sigaction}
+    mov edi, {sigsys}
+    // The all-zero SIG_DFL action, built on this stack: the page holds
+    // code only, because the checker decodes it whole.
+    push 0
+    push 0
+    push 0
+    push 0
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    lea r12, [rip + .Lfixed_window_terminal_trap\@]
+    jmp .Lfixed_native_syscall\@
+.Lfixed_window_terminal_trap\@:
+    endbr64
+    add rsp, 32
+    mov eax, {sys_getpid}
+    syscall
+    ud2
     .org \begin + 4096, 0xcc
+    // The answer page: the page after this one, page 1 of the image's
+    // bootstrap, which the window reads at fixed offsets
+    // (bootstrap::ANSWER_*_OFFSET) by a page-relative displacement.
+.Lfixed_answer_page\@:
     .global \end
     .hidden \end
 \end:
@@ -263,6 +852,80 @@ reverie_inguest_fixed_trusted_syscall:
             sys_write = const libc::SYS_write,
             sys_exit_group = const libc::SYS_exit_group,
             boundary_status = const super::PAUSED_CLOCK_BOUNDARY_STATUS,
+            si_errno = const SIGINFO_ERRNO_OFFSET,
+            si_code = const SIGINFO_CODE_OFFSET,
+            si_syscall = const SIGINFO_SYSCALL_OFFSET,
+            sys_seccomp = const super::SYS_SECCOMP_CODE,
+            run_trap_tag = const crate::seccomp::RUN_TRAP_TAG,
+            reason_exec = const WINDOW_REASON_EXEC,
+            reason_process = const WINDOW_REASON_PROCESS,
+            reason_signal_wait = const WINDOW_REASON_SIGNAL_WAIT,
+            reason_foreign_sigreturn = const WINDOW_REASON_FOREIGN_SIGRETURN,
+            reason_embedder_answer = const WINDOW_REASON_EMBEDDER_ANSWER,
+            reason_alternate_stack = const WINDOW_REASON_ALTERNATE_STACK,
+            reason_signal_action = const WINDOW_REASON_SIGNAL_ACTION,
+            reason_filter_install = const WINDOW_REASON_FILTER_INSTALL,
+            reason_foreign_trap = const WINDOW_REASON_FOREIGN_TRAP,
+            reason_decoy_outside_filter_mode = const WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE,
+            seccomp_set_mode_filter = const libc::SECCOMP_SET_MODE_FILTER,
+            pr_set_seccomp = const libc::PR_SET_SECCOMP,
+            pr_get_seccomp = const libc::PR_GET_SECCOMP,
+            seccomp_mode_strict = const libc::SECCOMP_MODE_STRICT,
+            x32_bit = const WINDOW_X32_SYSCALL_BIT,
+            enosys = const libc::ENOSYS,
+            efault = const libc::EFAULT,
+            answer_mode = const crate::bootstrap::ANSWER_MODE_OFFSET,
+            answer_declared = const crate::bootstrap::ANSWER_MODE_DECLARED,
+            answer_flags_admitted = const crate::bootstrap::ANSWER_FLAGS_ADMITTED_OFFSET,
+            answer_flags_errno = const crate::bootstrap::ANSWER_FLAGS_ERRNO_OFFSET,
+            answer_null_errno = const crate::bootstrap::ANSWER_NULL_ERRNO_OFFSET,
+            answer_seccomp_errno = const crate::bootstrap::ANSWER_SECCOMP_ERRNO_OFFSET,
+            answer_prctl_errno = const crate::bootstrap::ANSWER_PRCTL_ERRNO_OFFSET,
+            answer_errno_max = const crate::bootstrap::ANSWER_ERRNO_MAX,
+            uc_rdi = const ucontext_greg(libc::REG_RDI),
+            uc_rsi = const ucontext_greg(libc::REG_RSI),
+            uc_rdx = const ucontext_greg(libc::REG_RDX),
+            uc_r10 = const ucontext_greg(libc::REG_R10),
+            uc_r8 = const ucontext_greg(libc::REG_R8),
+            uc_r9 = const ucontext_greg(libc::REG_R9),
+            uc_rax = const ucontext_greg(libc::REG_RAX),
+            sigkill = const libc::SIGKILL,
+            sigstop = const libc::SIGSTOP,
+            sigsys = const libc::SIGSYS,
+            sigsegv = const libc::SIGSEGV,
+            sys_rt_sigaction = const libc::SYS_rt_sigaction,
+            sys_getpid = const libc::SYS_getpid,
+            sys_gettid = const libc::SYS_gettid,
+            sys_tgkill = const libc::SYS_tgkill,
+            nr_rt_sigaction = const libc::SYS_rt_sigaction,
+            nr_rt_sigprocmask = const libc::SYS_rt_sigprocmask,
+            nr_mmap = const libc::SYS_mmap,
+            nr_mprotect = const libc::SYS_mprotect,
+            nr_munmap = const libc::SYS_munmap,
+            nr_mremap = const libc::SYS_mremap,
+            nr_pkey_mprotect = const libc::SYS_pkey_mprotect,
+            nr_shmat = const libc::SYS_shmat,
+            shm_remap = const libc::SHM_REMAP,
+            uc_sigmask = const UCONTEXT_SIGMASK_OFFSET,
+            sigsys_mask = const 1_u64 << (libc::SIGSYS - 1),
+            not_sigsys_mask = const !(1_i64 << (libc::SIGSYS - 1)),
+            sig_block = const libc::SIG_BLOCK,
+            sig_setmask = const libc::SIG_SETMASK,
+            map_fixed = const libc::MAP_FIXED,
+            mremap_fixed = const libc::MREMAP_FIXED,
+            eperm = const -(libc::EPERM as i64),
+            nr_rt_sigreturn = const libc::SYS_rt_sigreturn,
+            nr_pause = const libc::SYS_pause,
+            nr_clone = const libc::SYS_clone,
+            nr_execve = const libc::SYS_execve,
+            nr_ptrace = const libc::SYS_ptrace,
+            nr_rt_sigsuspend = const libc::SYS_rt_sigsuspend,
+            nr_sigaltstack = const libc::SYS_sigaltstack,
+            nr_prctl = const libc::SYS_prctl,
+            nr_kcmp = const libc::SYS_kcmp,
+            nr_seccomp = const libc::SYS_seccomp,
+            nr_execveat = const libc::SYS_execveat,
+            nr_clone3 = const libc::SYS_clone3,
         );
     };
 }
@@ -416,6 +1079,10 @@ fn template_scalar() -> Result<&'static [u8], GateError> {
             return Err(GateError::Entry);
         }
         index = index.wrapping_add(1);
+    }
+    // The exec window handler's entry, reached by signal delivery.
+    if byte(0x500) != 0xf3 || byte(0x501) != 0x0f || byte(0x502) != 0x1e || byte(0x503) != 0xfa {
+        return Err(GateError::Entry);
     }
     // SAFETY: same exact permanent checked extent, no allocation or copy.
     Ok(unsafe { core::slice::from_raw_parts(base, FIXED_GATE_BYTES as usize) })
@@ -671,6 +1338,8 @@ mod tests {
 
     use super::*;
 
+    mod filter_install;
+
     // Test-only bridge into a copy whose syscall has identical low32 bits but
     // a different upper32 word. Its native interval matches the real ABI.
     core::arch::global_asm!(
@@ -905,6 +1574,464 @@ reverie_inguest_branch_count_loop:
                 .windows(2)
                 .any(|pair| pair == [0x0f, 0x05])
         );
+    }
+
+    /// The exec window's bands. The handler sits after the paused clock,
+    /// whose failure exit ends before 0x500, and the page holds code only:
+    /// the classification is a compare chain, the default action is built
+    /// on the handler's stack, and the pass action lives in the answer
+    /// page, because the zone-B checker decodes the native copy of this
+    /// page whole and refuses bytes that aren't instructions.
+    #[test]
+    fn fixed_window_bands_layout() {
+        let bytes = template().unwrap();
+        assert_eq!(&bytes[0x500..0x504], &[0xf3, 0x0f, 0x1e, 0xfa]);
+        assert_eq!(super::super::FIXED_WINDOW_HANDLER, FIXED_GATE_BASE + 0x500);
+        assert_eq!(super::super::FIXED_WINDOW_TERMINAL, FIXED_GATE_BASE + 0xa00);
+        assert_eq!(
+            super::super::FIXED_WINDOW_PASS_ACTION,
+            FIXED_GATE_BASE + FIXED_GATE_BYTES + crate::bootstrap::ANSWER_PASS_ACTION_OFFSET as u64
+        );
+        // The handler issues syscalls only through the native gate; the
+        // terminal path holds the one deliberate trap, and nothing but
+        // trap padding follows it.
+        let syscalls = |range: core::ops::Range<usize>| {
+            bytes[range]
+                .windows(2)
+                .filter(|pair| *pair == [0x0f, 0x05])
+                .count()
+        };
+        assert_eq!(syscalls(0x500..0xa00), 0);
+        assert_eq!(syscalls(0xa00..0xa80), 1);
+        assert!(bytes[0xa80..].iter().all(|byte| *byte == 0xcc));
+    }
+
+    /// A kernel `struct sigaction` with an 8-byte mask, as `rt_sigaction` reads it.
+    #[repr(C)]
+    #[derive(Default)]
+    struct KernelSigaction {
+        handler: u64,
+        flags: u64,
+        restorer: u64,
+        mask: u64,
+    }
+
+    extern "C" fn window_test_handler(_: i32) {}
+
+    /// Ends this process with `code` through a trapped, forwarded exit_group:
+    /// a call the test expected to end the process returned.
+    fn window_exit(code: i64) -> ! {
+        unsafe { libc::syscall(libc::SYS_exit_group, code) };
+        std::process::abort()
+    }
+
+    /// Runs `body` in a forked child left as a launcher leaves a new image in
+    /// the exec window: the page published, the window action for SIGSYS, and
+    /// the lineage filter over the fixed gates and restorer. Returns the
+    /// child's wait status. The filter is built before the fork, so the child
+    /// allocates nothing.
+    fn in_exec_window(body: fn()) -> i32 {
+        let mut filter = crate::seccomp::SeccompFilter::for_trusted_gates_with_signal_return(
+            crate::seccomp::TrustedGate {
+                syscall_ip: FIXED_GATE_BASE + 0x80,
+                return_ip: FIXED_GATE_BASE + 0x82,
+            },
+            crate::seccomp::TrustedGate {
+                syscall_ip: FIXED_GATE_BASE + 0x200,
+                return_ip: FIXED_GATE_BASE + 0x202,
+            },
+            Some(super::super::FIXED_SIGNAL_RESTORER_RETURN_IP),
+        )
+        .unwrap();
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                // The deliberate SIGSYS deaths must not invoke a core-dump helper.
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                if prepare().is_err() {
+                    libc::_exit(90);
+                }
+                let unblock: u64 = 1 << (libc::SIGSYS - 1);
+                if super::super::raw_syscall6(
+                    libc::SYS_rt_sigprocmask,
+                    [
+                        libc::SIG_UNBLOCK as u64,
+                        (&raw const unblock) as u64,
+                        0,
+                        8,
+                        0,
+                        0,
+                    ],
+                ) != 0
+                {
+                    libc::_exit(91);
+                }
+                let pass = super::super::window_pass_sigaction();
+                if super::super::raw_syscall6(
+                    libc::SYS_rt_sigaction,
+                    [libc::SIGSYS as u64, (&raw const pass) as u64, 0, 8, 0, 0],
+                ) != 0
+                {
+                    libc::_exit(92);
+                }
+                if filter.install().is_err() {
+                    libc::_exit(93);
+                }
+            }
+            body();
+            window_exit(0);
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        status
+    }
+
+    /// libc's own call sites are outside the gates, so every call below traps
+    /// and the window handler forwards it with its arguments and result.
+    fn window_forwards() {
+        unsafe {
+            let pid = libc::getpid();
+            if i64::from(pid) != super::super::raw_syscall6(libc::SYS_getpid, [0; 6]) {
+                window_exit(10);
+            }
+            let fd = libc::syscall(libc::SYS_memfd_create, c"fixed-window".as_ptr(), 0);
+            if fd < 0 {
+                window_exit(11);
+            }
+            // Arguments four and five (pwrite64/pread64 at a nonzero offset).
+            let marker = 0x5eed_1234_abcd_0042_u64;
+            if libc::syscall(libc::SYS_pwrite64, fd, (&raw const marker), 8, 4096) != 8 {
+                window_exit(12);
+            }
+            let mut back = 0_u64;
+            if libc::syscall(libc::SYS_pread64, fd, (&raw mut back), 8, 4096) != 8 || back != marker
+            {
+                window_exit(13);
+            }
+            // An error is the call's own, as Linux gives it.
+            if libc::syscall(libc::SYS_close, -1) != -1 || *libc::__errno_location() != libc::EBADF
+            {
+                window_exit(14);
+            }
+            // SIG_IGN for another signal is forwarded.
+            let ignore = KernelSigaction {
+                handler: libc::SIG_IGN as u64,
+                ..Default::default()
+            };
+            if libc::syscall(
+                libc::SYS_rt_sigaction,
+                libc::SIGUSR1,
+                (&raw const ignore),
+                0,
+                8,
+            ) != 0
+            {
+                window_exit(15);
+            }
+            // A query is forwarded, also for SIGSYS: its action is the window's.
+            let mut current = KernelSigaction::default();
+            if libc::syscall(
+                libc::SYS_rt_sigaction,
+                libc::SIGSYS,
+                0,
+                (&raw mut current),
+                8,
+            ) != 0
+                || current.handler != super::super::FIXED_WINDOW_HANDLER
+            {
+                window_exit(16);
+            }
+            let mut old: libc::stack_t = core::mem::zeroed();
+            if libc::syscall(libc::SYS_sigaltstack, 0, (&raw mut old)) != 0 {
+                window_exit(17);
+            }
+            // A handler for SIGKILL is Linux's own refusal (EINVAL), forwarded.
+            let handler = KernelSigaction {
+                handler: window_test_handler as *const () as u64,
+                ..Default::default()
+            };
+            if libc::syscall(
+                libc::SYS_rt_sigaction,
+                libc::SIGKILL,
+                (&raw const handler),
+                0,
+                8,
+            ) != -1
+                || *libc::__errno_location() != libc::EINVAL
+            {
+                window_exit(18);
+            }
+        }
+    }
+
+    fn window_sets_an_alternate_stack() {
+        let mut area = [0_u8; 4096];
+        let stack = libc::stack_t {
+            ss_sp: area.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: area.len(),
+        };
+        unsafe { libc::syscall(libc::SYS_sigaltstack, (&raw const stack), 0) };
+        window_exit(20);
+    }
+
+    fn window_installs_a_handler() {
+        let handler = KernelSigaction {
+            handler: window_test_handler as *const () as u64,
+            ..Default::default()
+        };
+        unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigaction,
+                libc::SIGUSR1,
+                (&raw const handler),
+                0,
+                8,
+            )
+        };
+        window_exit(21);
+    }
+
+    fn window_sets_a_sigsys_action() {
+        let ignore = KernelSigaction {
+            handler: libc::SIG_IGN as u64,
+            ..Default::default()
+        };
+        unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigaction,
+                libc::SIGSYS,
+                (&raw const ignore),
+                0,
+                8,
+            )
+        };
+        window_exit(22);
+    }
+
+    fn window_traces() {
+        unsafe { libc::syscall(libc::SYS_ptrace, libc::PTRACE_TRACEME, 0, 0, 0) };
+        window_exit(23);
+    }
+
+    fn window_forks() {
+        unsafe { libc::syscall(libc::SYS_fork) };
+        window_exit(24);
+    }
+
+    fn window_pauses() {
+        unsafe { libc::syscall(libc::SYS_pause, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_suspends() {
+        unsafe { libc::syscall(libc::SYS_rt_sigsuspend, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_clones() {
+        unsafe { libc::syscall(libc::SYS_clone, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_vforks() {
+        unsafe { libc::syscall(libc::SYS_vfork, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_execs() {
+        unsafe { libc::syscall(libc::SYS_execve, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_execs_at() {
+        unsafe { libc::syscall(libc::SYS_execveat, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_clones3() {
+        unsafe { libc::syscall(libc::SYS_clone3, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_compares() {
+        unsafe { libc::syscall(libc::SYS_kcmp, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_sigreturns() {
+        unsafe { libc::syscall(libc::SYS_rt_sigreturn, 0, 0, 0, 0, 0, 0) };
+        window_exit(26);
+    }
+
+    fn window_changes_its_mask() {
+        // Block SIGUSR1, then read the mask back: the change must survive
+        // sigreturn, and the query must show the guest's mask rather than
+        // the handler's.
+        let bit = 1_u64 << (libc::SIGUSR1 - 1);
+        let mut old = u64::MAX;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_BLOCK,
+                &raw const bit,
+                &raw mut old,
+                8,
+            )
+        };
+        if rc != 0 || old & bit != 0 || old == u64::MAX {
+            window_exit(31);
+        }
+        let mut now = 0_u64;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigprocmask,
+                libc::SIG_BLOCK,
+                0,
+                &raw mut now,
+                8,
+            )
+        };
+        window_exit(i64::from(rc != 0 || now & bit == 0) * 32);
+    }
+
+    fn window_tries_x32() {
+        // x32 rt_sigaction (512) must answer ENOSYS, not replace SIGSYS;
+        // the same for an x32 number that reuses its 64-bit number.
+        for nr in [0x4000_0000_i64 | 512, 0x4000_0000 | libc::SYS_fork] {
+            let rc = unsafe { libc::syscall(nr, libc::SIGSYS, 0, 0, 8) };
+            if rc != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+                window_exit(33);
+            }
+        }
+        window_exit(0);
+    }
+
+    fn window_unmaps_its_pages() {
+        // Neither page is the guest's to remap, in any of the four ways.
+        let gate = FIXED_GATE_BASE;
+        let cases: [(i64, [u64; 6]); 7] = [
+            (libc::SYS_munmap, [gate, 4096, 0, 0, 0, 0]),
+            (libc::SYS_munmap, [gate - 4096, 8192, 0, 0, 0, 0]),
+            (libc::SYS_mprotect, [gate + 4096, 4096, 3, 0, 0, 0]),
+            (
+                libc::SYS_mmap,
+                [gate, 4096, 3, 0x22 | libc::MAP_FIXED as u64, u64::MAX, 0],
+            ),
+            (libc::SYS_mremap, [gate, 4096, 4096, 0, 0, 0]),
+            (libc::SYS_pkey_mprotect, [gate, 4096, 3, 0, 0, 0]),
+            (
+                libc::SYS_shmat,
+                [0, gate + 4096, libc::SHM_REMAP as u64, 0, 0, 0],
+            ),
+        ];
+        for (nr, a) in cases {
+            let rc = unsafe { libc::syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]) };
+            if rc != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                window_exit(34);
+            }
+        }
+        // An ordinary mapping elsewhere still works.
+        let rc = unsafe { libc::syscall(libc::SYS_mmap, 0, 4096, 3, 0x22, -1, 0) };
+        window_exit(i64::from(rc <= 0) * 35);
+    }
+
+    fn window_receives_a_user_sigsys() {
+        unsafe { libc::syscall(libc::SYS_kill, libc::getpid(), libc::SIGSYS) };
+        window_exit(25);
+    }
+
+    /// The exec window handler forwards an ordinary call unchanged and ends
+    /// the process by SIGSYS on the terminal path for each call it must not
+    /// forward; a SIGSYS that is not a seccomp trap gets its native default.
+    #[test]
+    fn fixed_window_handler_forwards_and_ends_on_the_terminal_path() {
+        for (name, body) in [
+            ("a signal-mask change", window_changes_its_mask as fn()),
+            ("x32 calls", window_tries_x32),
+            ("remapping the window's pages", window_unmaps_its_pages),
+        ] {
+            let status = in_exec_window(body);
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "{name}: status {status:#x}"
+            );
+        }
+        let status = in_exec_window(window_forwards);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "forwarding child: status {status:#x}"
+        );
+        for (name, body) in [
+            (
+                "a new alternate stack",
+                window_sets_an_alternate_stack as fn(),
+            ),
+            ("a handler install", window_installs_a_handler),
+            ("an action for SIGSYS", window_sets_a_sigsys_action),
+            ("ptrace", window_traces),
+            ("fork", window_forks),
+            ("pause", window_pauses),
+            ("rt_sigsuspend", window_suspends),
+            ("clone", window_clones),
+            ("vfork", window_vforks),
+            ("execve", window_execs),
+            ("execveat", window_execs_at),
+            ("clone3", window_clones3),
+            ("kcmp", window_compares),
+            ("rt_sigreturn", window_sigreturns),
+            (
+                "a SIGSYS that is not a seccomp trap",
+                window_receives_a_user_sigsys,
+            ),
+        ] {
+            let status = in_exec_window(body);
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{name}: status {status:#x}"
+            );
+        }
+    }
+
+    /// An allow-everything program for the filter installs in the window
+    /// (`filter_install`).
+    const ALLOW_EVERYTHING: libc::sock_filter = libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: libc::SECCOMP_RET_ALLOW,
+    };
+
+    /// Queries are forwarded with their answers: SECCOMP_GET_ACTION_AVAIL,
+    /// SECCOMP_GET_NOTIF_SIZES, and an operation Linux does not know (EINVAL).
+    fn window_forwards_seccomp_queries() {
+        unsafe {
+            let trap = libc::SECCOMP_RET_TRAP;
+            let avail = libc::SECCOMP_GET_ACTION_AVAIL;
+            if libc::syscall(libc::SYS_seccomp, avail, 0, (&raw const trap)) != 0 {
+                window_exit(33);
+            }
+            let mut sizes = [0_u16; 3];
+            let notif = libc::SECCOMP_GET_NOTIF_SIZES;
+            if libc::syscall(libc::SYS_seccomp, notif, 0, sizes.as_mut_ptr()) != 0 || sizes[0] == 0
+            {
+                window_exit(34);
+            }
+            if libc::syscall(libc::SYS_seccomp, 4, 0, 0) != -1
+                || *libc::__errno_location() != libc::EINVAL
+            {
+                window_exit(35);
+            }
+        }
+    }
+
+    /// Another prctl option is forwarded: PR_GET_SECCOMP answers 2, the filter
+    /// mode the window's filter put the process in.
+    fn window_forwards_another_prctl_option() {
+        if unsafe { libc::syscall(libc::SYS_prctl, libc::PR_GET_SECCOMP, 0, 0, 0, 0) } != 2 {
+            window_exit(36);
+        }
     }
 
     /// The paused clock's fixed restorer resumes the counter a frame names,

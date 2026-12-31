@@ -80,6 +80,47 @@ pub const FIXED_SIGNAL_RESTORER_RETURN_IP: u64 = FIXED_GATE_BASE + 0x30b;
 /// `rt_sigreturn` (at [`FIXED_SIGNAL_RESTORER_RETURN_IP`]) as the plain one.
 #[doc(hidden)]
 pub const FIXED_PAUSED_SIGNAL_RESTORER_ENTRY: u64 = FIXED_GATE_BASE + 0x320;
+/// The exec window's `SIGSYS` handler on the fixed page, after the paused
+/// clock: between an exec and the successor runtime's installation, it
+/// forwards each trapped call of the new image through the native gate,
+/// answers a seccomp filter install from the answer page mapped after the
+/// gate page when that page declares an answer, answers every x32 number with ENOSYS, or ends the process on the terminal
+/// path ([`FIXED_WINDOW_TERMINAL`]) for a call it must not forward
+/// (`trap::fixed_gates::WINDOW_REASON_*`, whose classification is a compare
+/// chain in the handler, because the checked page holds code only). The
+/// filter-install class reaches the terminal path only by the stop of
+/// `WINDOW_REASON_DECOY_OUTSIDE_FILTER_MODE`, which no ordinary run reaches.
+#[doc(hidden)]
+pub const FIXED_WINDOW_HANDLER: u64 = FIXED_GATE_BASE + 0x500;
+/// The exec window's terminal path: `SIGSYS` back to its default action,
+/// which the handler builds on its stack, then a syscall outside the gates,
+/// which the inherited filter traps while `SIGSYS` is blocked, so the kernel
+/// ends the process by `SIGSYS`.
+#[doc(hidden)]
+pub const FIXED_WINDOW_TERMINAL: u64 = FIXED_GATE_BASE + 0xa00;
+/// Where the bootstrap's answer page, mapped right after the gate page,
+/// holds the kernel `struct sigaction` [`window_pass_sigaction`] builds. A
+/// launcher installs it for `SIGSYS` in a new image before that image's
+/// first instruction; it's valid only while both bootstrap pages are mapped,
+/// so a process that published the gate page alone builds the same struct on
+/// its stack instead. It can't live on the gate page: the zone-B checker
+/// decodes that page whole, and an all-ones mask isn't instructions.
+#[doc(hidden)]
+pub const FIXED_WINDOW_PASS_ACTION: u64 =
+    FIXED_GATE_BASE + FIXED_GATE_BYTES + crate::bootstrap::ANSWER_PASS_ACTION_OFFSET as u64;
+
+/// The exec window's `SIGSYS` action: [`FIXED_WINDOW_HANDLER`] with
+/// `SA_SIGINFO | SA_RESTORER`, the page's restorer, and only SIGSYS blocked
+/// while it runs, so a signal that kills by default can still end a forwarded
+/// call that blocks.
+pub fn window_pass_sigaction() -> crate::signal::KernelSigaction {
+    crate::signal::KernelSigaction {
+        handler: FIXED_WINDOW_HANDLER,
+        flags: (libc::SA_SIGINFO | crate::signal::SA_RESTORER) as u64,
+        restorer: FIXED_SIGNAL_RESTORER_ENTRY,
+        mask: 1_u64 << (libc::SIGSYS - 1),
+    }
+}
 
 /// Whether this process permanently selected the fully sealed fixed gate page.
 pub fn fixed_gates_published() -> bool {

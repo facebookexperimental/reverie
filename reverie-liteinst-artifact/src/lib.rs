@@ -2176,7 +2176,7 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
         95051,
-        "46cc127da2aa11727964ff94de4b814767a842ae47ece884bfe42f0a92d8f2d5",
+        "f2a175ba1a4cc63ab2d5743b7e1c052c0e6a6491360b0656ba753981ee3fdada",
     ),
     (
         "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
@@ -2454,8 +2454,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
 // source premise. The ordinary Standalone cohort and Location roles stay frozen.
 const CONTENT_FIXED_GATE: (&str, u64, &str) = (
     "reverie-inguest/src/trap/fixed_gates.rs",
-    59491,
-    "7ec28e822fee9384a79971803f7e66c0a3bc108b3e134e0ac37cfe69a92acedd",
+    108452,
+    "64893e7df13bc8e5c975de66d391fe80fe2009313692302b33f670f844d403b6",
 );
 fn content_catalog_matches(relative: &str, size: u64, digest: &str) -> Result<()> {
     require(
@@ -45446,6 +45446,11 @@ mod tests {
             "81df62edd567471e8ae9b4f06ca1276a76f1f0c6f08ea9fb108e6e743615ed63",
         ),
         (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "f2a175ba1a4cc63ab2d5743b7e1c052c0e6a6491360b0656ba753981ee3fdada",
+        ),
+        (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
             83186,
             "b568a674b69e960aa26a3287bbd0803518aeb9d6fd529f4f8095ed1a2cea2fde",
@@ -46903,6 +46908,12 @@ mod tests {
             95051,
             "81df62edd567471e8ae9b4f06ca1276a76f1f0c6f08ea9fb108e6e743615ed63",
             "68e40bbbdc7fa39a8863da25086e7dd1d0cc09b1d9bfa931282f853180124427",
+        ),
+        (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "f2a175ba1a4cc63ab2d5743b7e1c052c0e6a6491360b0656ba753981ee3fdada",
+            "bdb7fd783186886bb0aec23ca24e19a6a5fc5282e1607e29541fb279d9296017",
         ),
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/package_roles.rs",
@@ -49344,6 +49355,11 @@ mod tests {
             "81df62edd567471e8ae9b4f06ca1276a76f1f0c6f08ea9fb108e6e743615ed63",
         ),
         (
+            "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+            95051,
+            "f2a175ba1a4cc63ab2d5743b7e1c052c0e6a6491360b0656ba753981ee3fdada",
+        ),
+        (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/terminal_observation.rs",
             42075,
             "bc1bedad0df1d0091cf9c8348f11f7696568b59202eac56201703ef38384d17d",
@@ -51693,6 +51709,11 @@ mod tests {
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
                 95051,
                 "3a8dedb0a3345457b163be784ce2349847cbe184e7c166295b2b984a8ebeaadf",
+            ),
+            (
+                "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
+                95051,
+                "46cc127da2aa11727964ff94de4b814767a842ae47ece884bfe42f0a92d8f2d5",
             ),
             (
                 "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",

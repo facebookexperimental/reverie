@@ -640,3 +640,73 @@ unsafe extern "C" fn report_installation_trap(
         crate::trap::inherited_filter::TrapPhase::Installing,
     )
 }
+
+/// A sealed executable memfd holding each of `parts` at its offset. The
+/// descriptor never escapes before it is sealed.
+pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    // MFD_EXEC (include/uapi/linux/memfd.h): executable even where
+    // vm.memfd_noexec makes memfds non-executable by default.
+    const MFD_EXEC: libc::c_uint = 0x0010;
+    // SAFETY: each pointer is a live slice's or the static name's, with that
+    // slice's own length; the descriptor is new and owned here only.
+    unsafe {
+        let raw = crate::trap::raw_syscall6(
+            libc::SYS_memfd_create,
+            [
+                c"reverie-liteinst-successor".as_ptr() as u64,
+                (libc::MFD_ALLOW_SEALING | MFD_EXEC) as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        if raw < 0 {
+            return Err(std::io::Error::from_raw_os_error(-raw as i32));
+        }
+        // Failure closes through the gate: dropping the OwnedFd would call
+        // libc's close, which traps while SIGSYS is blocked in the handler.
+        let fail = |error: std::io::Error| {
+            crate::trap::raw_syscall6(libc::SYS_close, [raw as u64, 0, 0, 0, 0, 0]);
+            error
+        };
+        for (offset, bytes) in parts {
+            let mut done = 0;
+            while done < bytes.len() {
+                let wrote = crate::trap::raw_syscall6(
+                    libc::SYS_pwrite64,
+                    [
+                        raw as u64,
+                        bytes[done..].as_ptr() as u64,
+                        (bytes.len() - done) as u64,
+                        (offset + done) as u64,
+                        0,
+                        0,
+                    ],
+                );
+                if wrote <= 0 {
+                    return Err(fail(if wrote < 0 {
+                        std::io::Error::from_raw_os_error(-wrote as i32)
+                    } else {
+                        std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "LiteInst successor bootstrap: short write",
+                        )
+                    }));
+                }
+                done += wrote as usize;
+            }
+        }
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        let sealed = crate::trap::raw_syscall6(
+            libc::SYS_fcntl,
+            [raw as u64, libc::F_ADD_SEALS as u64, seals as u64, 0, 0, 0],
+        );
+        if sealed < 0 {
+            return Err(fail(std::io::Error::from_raw_os_error(-sealed as i32)));
+        }
+        Ok(std::os::fd::OwnedFd::from_raw_fd(raw as libc::c_int))
+    }
+}

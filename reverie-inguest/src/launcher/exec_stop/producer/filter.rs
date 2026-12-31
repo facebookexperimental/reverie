@@ -442,11 +442,12 @@ mod tests {
 
     #[test]
     fn a_verdict_other_than_allow_trap_or_kill_is_refused() {
-        // Instruction 21 is the recipe's TRAP for every non-gate address.
+        // Instruction 21 is the recipe's TRAP for every non-gate address, with
+        // the run's own data.
         let program = recipe(GATE + 0x200);
         assert_eq!(
             u32::from_le_bytes(program[8 * 21 + 4..8 * 21 + 8].try_into().unwrap()),
-            TRAP
+            TRAP | crate::seccomp::RUN_TRAP_TAG
         );
         for (k, why) in [
             (
