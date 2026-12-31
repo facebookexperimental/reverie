@@ -794,11 +794,11 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         executable_file: None,
         executable_image: Arc::default(),
         argv0: b"test".to_vec(),
-        fs_context: crate::elf::FsContext {
-            cwd: cwd.to_owned(),
-            cwd_fd: std::fs::File::open(cwd).unwrap(),
-            umask: 0o022,
-        },
+        fs_context: crate::elf::FsContext::new(
+            cwd.to_owned(),
+            std::fs::File::open(cwd).unwrap(),
+            0o022,
+        ),
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
         stdin: Some(std::fs::File::open("/dev/null").unwrap()),
@@ -908,6 +908,7 @@ mod tests {
     include!("executor/pipe_owner_tests.rs");
     include!("executor/ioctl_nonblocking_tests.rs");
     include!("executor/ioctl_pty_tests.rs");
+    include!("executor/umask_tests.rs");
     include!("executor/syncfs_tests.rs");
     include!("executor/inotify_tests.rs");
     include!("executor/shared_file_tests.rs");
@@ -38911,7 +38912,7 @@ mod tests {
         );
 
         write_c_string(&mut memory, CREATED, "created");
-        state.fs_context.umask = 0;
+        state.fs_context.exchange_umask(0);
         let created_fd = syscall_result(
             &mut memory,
             &mut state,

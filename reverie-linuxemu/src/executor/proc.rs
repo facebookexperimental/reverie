@@ -183,18 +183,15 @@ impl ProcessProcFile {
     }
 }
 
-/// The process cells rendered into `/proc/<pid>/status`. The parent
-/// cell and the leader's name are shared with the live process, so a
-/// description opened before reparenting or `PR_SET_NAME` renders the value
-/// current at read time, as Linux does. The umask is sampled at open because
-/// it is not a shared process cell here.
+/// Read the target's parent, leader name and creation mask at each fresh
+/// status render. A partial read continues the bytes already rendered.
 #[derive(Clone, Debug)]
 pub(super) struct ProcessProcView {
     pub(super) pid: i32,
     pub(super) ppid: i32,
     pub(super) orphan_reaper_pid: Arc<AtomicI32>,
     pub(super) leader_name: Arc<Mutex<[u8; TASK_COMM_LEN]>>,
-    pub(super) umask: libc::mode_t,
+    fs: Arc<crate::elf::SharedFsContext>,
 }
 
 impl ProcessProcView {
@@ -204,7 +201,7 @@ impl ProcessProcView {
             ppid: state.ppid,
             orphan_reaper_pid: state.orphan_reaper_pid.clone(),
             leader_name: state.thread_group_leader_name.clone(),
-            umask: state.fs_context.umask,
+            fs: state.fs_context.shared(),
         }
     }
 
@@ -252,7 +249,7 @@ impl ProcessProcView {
          Gid:\t0\t0\t0\t0\n\
          FDSize:\t64\n\
          Threads:\t1\n",
-                umask = self.umask,
+                umask = self.fs.umask(),
                 pid = self.pid,
                 ppid = self.parent_pid(),
             )

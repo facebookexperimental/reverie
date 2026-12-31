@@ -869,9 +869,7 @@ fn execute_basic_syscall_inner(
             fd_xattr_list(&mut ProviderMemory(memory), state, args)
         }
         _ if number == libc::SYS_umask as u64 => {
-            let previous = state.fs_context.umask;
-            state.fs_context.umask = args[0] as libc::mode_t & 0o777;
-            i64::from(previous)
+            i64::from(state.fs_context.exchange_umask(args[0] as libc::mode_t))
         }
         _ if number == libc::SYS_fchmod as u64 => fchmod(state, args),
         _ if number == libc::SYS_chmod as u64 => fchmodat(

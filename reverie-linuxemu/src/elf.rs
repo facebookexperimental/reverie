@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 // The shared image plan checks every image now, so the header and segment
@@ -1211,12 +1212,70 @@ pub struct MemoryManager {
     pub brk_limit: u64,
 }
 
-/// A task's filesystem context (gVisor: kernel/fs_context.go).
+/// The part of Linux's fs_struct that follows CLONE_FS. A status reader
+/// can retain the context without holding a task or one of its descriptors.
+#[derive(Debug)]
+pub(crate) struct SharedFsContext {
+    umask: AtomicU32,
+}
+
+impl SharedFsContext {
+    fn new(mask: libc::mode_t) -> Self {
+        Self {
+            umask: AtomicU32::new(mask & 0o777),
+        }
+    }
+
+    pub(crate) fn umask(&self) -> libc::mode_t {
+        self.umask.load(Ordering::SeqCst)
+    }
+}
+
+/// A task's filesystem context. The cwd path and handle are still per task.
 #[derive(Debug)]
 pub struct FsContext {
     pub cwd: PathBuf,
     pub cwd_fd: std::fs::File,
-    pub umask: libc::mode_t,
+    shared: Arc<SharedFsContext>,
+}
+
+impl FsContext {
+    /// Start a new filesystem context with the launcher's creation mask.
+    pub fn new(cwd: PathBuf, cwd_fd: File, umask: libc::mode_t) -> Self {
+        Self {
+            cwd,
+            cwd_fd,
+            shared: Arc::new(SharedFsContext::new(umask)),
+        }
+    }
+
+    /// The current file creation mask of this task's sharing group.
+    pub fn umask(&self) -> libc::mode_t {
+        self.shared.umask()
+    }
+
+    pub(crate) fn shared(&self) -> Arc<SharedFsContext> {
+        Arc::clone(&self.shared)
+    }
+
+    pub(crate) fn exchange_umask(&self, mask: libc::mode_t) -> libc::mode_t {
+        // Linux umask(2) exchanges the permission bits in one operation.
+        self.shared.umask.swap(mask & 0o777, Ordering::SeqCst)
+    }
+
+    fn for_clone(&self, cwd_fd: File, flags: u64) -> Self {
+        // As in Linux copy_fs, sharing memory alone (vfork) takes a copy.
+        let shared = if flags & libc::CLONE_FS as u64 != 0 {
+            self.shared()
+        } else {
+            Arc::new(SharedFsContext::new(self.umask()))
+        };
+        Self {
+            cwd: self.cwd.clone(),
+            cwd_fd,
+            shared,
+        }
+    }
 }
 
 /// A task's credentials (Linux: the capability half of `struct cred`).
@@ -1347,8 +1406,7 @@ pub struct LoadedStaticElf {
     /// large as the file it came from (`copy_image`).
     pub executable_image: std::sync::Arc<Vec<u8>>,
     pub argv0: Vec<u8>,
-    /// Filesystem context (R1): cwd path + handle and the umask. Per-task
-    /// value; fork clones the handle, exec keeps it, as the flat fields did.
+    /// The cwd and creation mask survive exec. CLONE_FS shares the mask.
     pub fs_context: FsContext,
     /// Whether another task's retirement of a shared entry may still replace
     /// this task's copy of it ([`crate::executor::PrivateCopyGate`]).
@@ -1763,11 +1821,9 @@ impl LoadedStaticElf {
             executable_file: self.executable_file.clone(),
             executable_image: self.executable_image.clone(),
             argv0: self.argv0.clone(),
-            fs_context: FsContext {
-                cwd: self.fs_context.cwd.clone(),
-                cwd_fd: cwd_fd.into_file(),
-                umask: self.fs_context.umask,
-            },
+            fs_context: self
+                .fs_context
+                .for_clone(cwd_fd.into_file(), extension_clone.flags()),
             files: private_copy_gate.bind(
                 files
                     .into_iter()
@@ -2046,7 +2102,7 @@ impl LoadedStaticElf {
         // `execve` replaces the image, never the position in the process tree.
         self.is_traced_tree_root = previous.is_traced_tree_root;
         self.signal_dequeue_failure = previous.signal_dequeue_failure;
-        self.fs_context.umask = previous.fs_context.umask;
+        self.fs_context.shared = previous.fs_context.shared;
         self.linux_personality = previous.linux_personality;
         self.ids_per_task = previous.ids_per_task;
         self.host_metadata_timestamps = previous.host_metadata_timestamps;
@@ -2923,11 +2979,7 @@ fn load_executable(
         executable_file,
         executable_image,
         argv0,
-        fs_context: FsContext {
-            cwd: cwd.path().to_owned(),
-            cwd_fd,
-            umask: launcher.umask,
-        },
+        fs_context: FsContext::new(cwd.path().to_owned(), cwd_fd, launcher.umask),
         files: private_copy_gate.bind(std::collections::BTreeMap::new()),
         private_copy_gate,
         stdin: None,
@@ -4101,7 +4153,7 @@ mod tests {
             ]
         );
         assert_eq!(loaded.credentials.credential_root, launcher.root);
-        assert_eq!(loaded.fs_context.umask, launcher.umask);
+        assert_eq!(loaded.fs_context.umask(), launcher.umask);
         assert_eq!(
             loaded.linux_personality,
             crate::credentials::guest_personality(launcher.personality)

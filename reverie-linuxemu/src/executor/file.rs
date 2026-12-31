@@ -517,7 +517,7 @@ fn open_file<M: GuestMemoryAccess<Error = crate::Error>>(
     let named_create = host_flags & libc::O_CREAT as u64 != 0 && !tmpfile;
     let uses_mode = named_create || tmpfile;
     let mode = if uses_mode {
-        u64::from(raw_mode as libc::mode_t & 0o7777 & !state.fs_context.umask)
+        u64::from(raw_mode as libc::mode_t & 0o7777 & !state.fs_context.umask())
     } else {
         0
     };
@@ -1319,7 +1319,7 @@ pub(super) fn mkdir_at<M: GuestMemoryAccess<Error = crate::Error>>(
         Ok(path) => path,
         Err(error) => return error,
     };
-    let mode = raw_mode as libc::mode_t & 0o7777 & !state.fs_context.umask;
+    let mode = raw_mode as libc::mode_t & 0o7777 & !state.fs_context.umask();
     // SAFETY: path is NUL-terminated and host_dirfd was translated from guest state.
     if unsafe { libc::mkdirat(host_dirfd, path.as_ptr(), mode) } != 0 {
         return io_error(std::io::Error::last_os_error());
@@ -1691,7 +1691,7 @@ pub(super) fn mknod_at<M: GuestMemoryAccess<Error = crate::Error>>(
         Ok(path) => path,
         Err(error) => return error,
     };
-    let mode = (mode & (libc::S_IFMT | 0o7777)) & !(state.fs_context.umask as libc::mode_t);
+    let mode = (mode & (libc::S_IFMT | 0o7777)) & !state.fs_context.umask();
     // SAFETY: path is NUL-terminated; device nodes are rejected above.
     if unsafe { libc::mknodat(host_dirfd, path.as_ptr(), mode, 0) } != 0 {
         return io_error(std::io::Error::last_os_error());

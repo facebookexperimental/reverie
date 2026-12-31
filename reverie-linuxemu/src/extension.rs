@@ -498,7 +498,7 @@ impl ProcFacts {
             tgid: state.pid,
             comm: comm_bytes(&state.thread_name),
             leader_name,
-            umask: state.fs_context.umask,
+            umask: state.fs_context.umask(),
             maps: vec![ProcMapEntry {
                 start: crate::memory::USER_ADDRESS_END - STACK_LIMIT,
                 end: crate::memory::USER_STACK_TOP,
