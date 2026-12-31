@@ -396,6 +396,13 @@ fn pty_ioctls_form_and_serve_the_pair() {
 
     // FIONREAD counts what's queued for the slave, then a read takes it.
     assert_eq!(pty_write(&mut executor, &mut memory, 3, b"abc"), 3);
+    // The host line discipline may queue asynchronously. Poll through the
+    // guest interface with a bounded timeout before asking how much is ready.
+    let mut pollfd = [0u8; 8];
+    pollfd[..4].copy_from_slice(&(peer as i32).to_ne_bytes());
+    pollfd[4..6].copy_from_slice(&libc::POLLIN.to_ne_bytes());
+    memory.write(0x180, &pollfd).unwrap();
+    assert_eq!(pty_call(&mut executor, &mut memory, libc::SYS_poll, [0x180, 1, 5000, 0, 0, 0]), 1);
     assert_eq!(
         pty_ioctl(&mut executor, &mut memory, peer, libc::FIONREAD, 0x100),
         0
