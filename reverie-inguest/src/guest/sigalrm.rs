@@ -1357,6 +1357,7 @@ core::arch::global_asm!(
     r#"
     .text
     .p2align 4
+    .global reverie_inguest_sigalrm_call_handler
     .type reverie_inguest_sigalrm_call_handler, @function
     .hidden reverie_inguest_sigalrm_call_handler
 reverie_inguest_sigalrm_call_handler:
@@ -1399,6 +1400,7 @@ core::arch::global_asm!(
     r#"
     .text
     .p2align 4
+    .global reverie_inguest_sigalrm_call_handler_paused
     .type reverie_inguest_sigalrm_call_handler_paused, @function
     .hidden reverie_inguest_sigalrm_call_handler_paused
 reverie_inguest_sigalrm_call_handler_paused:

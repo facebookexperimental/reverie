@@ -2066,8 +2066,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/sigalrm.rs",
-        101981,
-        "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
+        102086,
+        "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
     ),
     (
         "reverie-inguest/src/guest/signal.rs",
@@ -45131,6 +45131,11 @@ mod tests {
             "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
         ),
         (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            102086,
+            "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
+        ),
+        (
             "reverie-inguest/src/guest/signal.rs",
             40726,
             "be85ab5df679525272409d50ec20c90a6fbf474621e8b7e79a9a8fee66b41353",
@@ -46505,6 +46510,12 @@ mod tests {
             101981,
             "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
             "bf04143c39d145356b4093f2ab31c344f9781e30bc080109c9c57a4489686989",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            102086,
+            "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
+            "5b5b263f8f003c1413b51c0295d4fb892a01408b2e51198e88b02516ca86b2e2",
         ),
         (
             "reverie-inguest/src/guest/signal.rs",
@@ -49215,6 +49226,11 @@ mod tests {
             "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
         ),
         (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            102086,
+            "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
+        ),
+        (
             "reverie-inguest/src/guest/tool_install.rs",
             36303,
             "a36ae72e4b5f4407e3f744b1e74d25303290f9bdddde9c3d73aadf72c8a90852",
@@ -51224,6 +51240,11 @@ mod tests {
                 "reverie-inguest/src/guest/sigalrm.rs",
                 97011,
                 "89bd3f7becc34d05978b2d47e3b3a921819b3583578fd48b9f09b0113bf8d939",
+            ),
+            (
+                "reverie-inguest/src/guest/sigalrm.rs",
+                101981,
+                "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
             ),
             (
                 "reverie-inguest/src/guest/tool_install.rs",
