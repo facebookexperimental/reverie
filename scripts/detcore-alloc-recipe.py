@@ -534,7 +534,14 @@ def derive(data: bytes, text: str, toolchain: str, profile: str, features: str,
             fitting = [r for r in fitting if structure_of(r) in structures]
             if len(structures) == 1:
                 chosen = next(iter(structures))[0]
-                callees = [chosen[i][2] for i in sorted(differing)]
+                # The provenance cites one digest, so a selecting callee only
+                # belongs there when that digest has several structures. The
+                # body may fit several digests, as 0x150 did, without that.
+                digest = hashlib.sha256(bytes.fromhex(fitting[0]['hex'])).hexdigest()
+                cited = {structure_of(r) for r in rows if GENERATED_MARK not in r['comment']
+                         and hashlib.sha256(bytes.fromhex(r['hex'])).hexdigest() == digest}
+                if len(cited) > 1:
+                    callees = [chosen[i][2] for i in sorted(differing)]
     if len(structures) != 1:
         notes.append(f"detcore-alloc-recipe: REFUSED: {len(structures)} operand structures fit this body "
                      f"(rows at lib.rs lines {[r['line'] for r in fitting]}); derive its operands by review")
@@ -819,6 +826,10 @@ def self_test_role(text: str, role: Role) -> tuple[int, int, int, list[str]]:
         rc, emitted, notes = derive(elf_for({}), text, *args)
         control(rc == 0 and render(body, row, role) in emitted,
                 f"the synthetic ELF for {where} did not derive its row (rc {rc}: {notes})")
+        table_end = text.index("\n];", text.index("const DETCORE_VALIDATE_TEMPLATES")) + 1
+        emitted_rows = parse_lib(text[:table_end] + emitted + "\n" + text[table_end:], role)[2] if rc == 0 else []
+        control(rc == 0 and bool(emitted_rows) and not provenance_violations(emitted_rows[-1], rows, role),
+                f"the generator's own row for {where} fails its provenance check")
         if not has_got:
             continue
         got_keys = [op[2] for op in row["operands"] if op[3]]
