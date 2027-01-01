@@ -665,8 +665,14 @@ fn adopt_terminal(
     ))
 }
 fn terminal_refused_before_open(state: &LoadedStaticElf, stat: &libc::stat, flags: u64) -> bool {
+    // /dev/tty (5,0) lets the host open decide: the kernel answers ENXIO
+    // with no controlling terminal, and an inherited one is still refused
+    // by name on the opened object.
     if !terminal_device(stat.st_mode, stat.st_rdev)
-        || (libc::major(stat.st_rdev), libc::minor(stat.st_rdev)) == (5, 2)
+        || matches!(
+            (libc::major(stat.st_rdev), libc::minor(stat.st_rdev)),
+            (5, 0) | (5, 2)
+        )
     {
         return false;
     }

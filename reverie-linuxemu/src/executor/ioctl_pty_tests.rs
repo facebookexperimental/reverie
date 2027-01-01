@@ -740,31 +740,87 @@ fn a_path_opened_pty_does_not_survive_a_supervisor_exec() {
     assert_host_fd_absent_after_exec(&executor, opened);
 }
 
-/// `/dev/tty` names the supervisor's controlling terminal, so it refuses by
-/// name with or without O_NOCTTY until a guest controlling pty exists.
-#[test]
-fn dev_tty_is_refused_by_name() {
+/// Opens `/dev/tty` by path, with and without O_NOCTTY, and through a
+/// `/proc/self/fd` link, in a session that has a controlling terminal or has
+/// none. Runs only as the one test of an isolated child, since `setsid`
+/// changes the whole process.
+fn assert_dev_tty_opens(controlling: bool) {
+    // SAFETY: setsid takes no arguments.
+    let session = unsafe { libc::setsid() };
+    assert!(session >= 0, "setsid: {}", std::io::Error::last_os_error());
+    let (pty, master) = crate::r#unsafe::HostPty::open_ptmx(libc::O_RDWR as u64).unwrap();
+    assert_eq!(
+        pty.set(&master, crate::r#unsafe::TIOCSPTLCK, &mut [0u8; 4]),
+        Some(0)
+    );
+    let (_, slave) = pty
+        .peer(&master, (libc::O_RDWR | libc::O_NOCTTY) as u64)
+        .unwrap();
+    // Closing the master would hang up the terminal and send this session
+    // leader SIGHUP, so it stays open until the process exits.
+    std::mem::forget(master);
+    if controlling {
+        // SAFETY: slave is live, and TIOCSCTTY takes an integer.
+        let taken = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0) };
+        assert_eq!(taken, 0, "TIOCSCTTY: {}", std::io::Error::last_os_error());
+    }
+
     let root = TestDir::new();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let mut executor = pty_master_executor(&root);
-    memory.write(0x500, b"/dev/tty\0").unwrap();
-    for flags in [libc::O_RDWR, libc::O_RDWR | libc::O_NOCTTY] {
-        assert_eq!(
-            pty_call(
-                &mut executor,
-                &mut memory,
-                libc::SYS_openat,
-                [libc::AT_FDCWD as u64, 0x500, flags as u64, 0, 0, 0]
-            ),
-            negative_errno(libc::ENOSYS)
+    let mut open = |path: &str, flags: libc::c_int| {
+        memory.write(0x500, &[0; 64]).unwrap();
+        memory.write(0x500, path.as_bytes()).unwrap();
+        let result = pty_call(
+            &mut executor,
+            &mut memory,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x500, flags as u64, 0, 0, 0],
         );
-        assert_eq!(
-            executor
-                .take_unsupported_refusal()
-                .expect("typed")
-                .operation,
-            reverie::UnsupportedOperation::Terminal
-        );
+        let refused = executor.take_unsupported_refusal().map(|r| r.operation);
+        (result, refused)
+    };
+    let (path_only, refused) = open("/dev/tty", libc::O_PATH);
+    assert!(path_only >= 0, "O_PATH open: {path_only}");
+    assert_eq!(refused, None);
+    let expected = if controlling {
+        (
+            negative_errno(libc::ENOSYS),
+            Some(reverie::UnsupportedOperation::Terminal),
+        )
+    } else {
+        (negative_errno(libc::ENXIO), None)
+    };
+    let link = format!("/proc/self/fd/{path_only}");
+    for (path, flags) in [
+        ("/dev/tty", libc::O_RDWR),
+        ("/dev/tty", libc::O_RDWR | libc::O_NOCTTY),
+        (link.as_str(), libc::O_RDWR),
+    ] {
+        assert_eq!(open(path, flags), expected, "{path} {flags:#x}");
+    }
+}
+
+/// With no controlling terminal the kernel's ENXIO reaches the guest, and no
+/// refusal is recorded.
+#[test]
+fn dev_tty_without_a_controlling_terminal_is_enxio() {
+    const TEST: &str = "dev_tty_without_a_controlling_terminal_is_enxio";
+    if host_resources_is_child(TEST) {
+        assert_dev_tty_opens(false);
+    } else {
+        host_resources_run_isolated(TEST);
+    }
+}
+
+/// A controlling terminal the run inherited is still refused by name.
+#[test]
+fn dev_tty_with_an_inherited_controlling_terminal_is_refused_by_name() {
+    const TEST: &str = "dev_tty_with_an_inherited_controlling_terminal_is_refused_by_name";
+    if host_resources_is_child(TEST) {
+        assert_dev_tty_opens(true);
+    } else {
+        host_resources_run_isolated(TEST);
     }
 }
 
