@@ -30,6 +30,17 @@ pub(crate) fn host_fadvise64(
     unsafe { libc::syscall(libc::SYS_fadvise64, host_fd, offset, length, advice) }
 }
 
+/// Clone `source` over `dest` as the kernel's own result: 0, or -1 with
+/// `errno` set. Sound for every descriptor pair, because FICLONE takes the
+/// source by value and the kernel validates both descriptors itself. It
+/// reads no memory of this process, and the filesystem either reflinks or
+/// refuses.
+pub(crate) fn host_ficlone(dest: RawFd, source: RawFd) -> libc::c_int {
+    // SAFETY: FICLONE has no pointer arguments, so no argument value can
+    // make the kernel touch this process's memory.
+    unsafe { libc::ioctl(dest, libc::FICLONE, source) }
+}
+
 /// The stat of `host_fd`, or `None` where the kernel refuses it. Sound for
 /// every descriptor value, since the buffer is this function's own and a
 /// descriptor that isn't open is simply EBADF.

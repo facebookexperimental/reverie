@@ -247,6 +247,12 @@ pub(super) fn ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
         | libc::TIOCMBIS
         | libc::TIOCSSERIAL
         | libc::TIOCGSERIAL => negative_errno(libc::ENOTTY),
+        // FICLONE on real descriptors belongs to the kernel, so the
+        // host descriptors answer it: a reflink where the filesystem
+        // has one, its EOPNOTSUPP or EXDEV where it hasn't, and the
+        // errno each non-regular type gets. Synthetic /proc files and
+        // capture pipes get EXDEV, as files on another filesystem would.
+        libc::FICLONE => ficlone(state, guest_fd, host_fd, args[2], capture_output),
         _ if capture_output && output_alias(state, guest_fd).is_some() => {
             negative_errno(libc::ENOTTY)
         }
@@ -255,6 +261,29 @@ pub(super) fn ioctl<M: GuestMemoryAccess<Error = crate::Error>>(
             Err(error) => error,
         },
     }
+}
+
+fn ficlone(
+    state: &LoadedStaticElf,
+    guest_fd: libc::c_int,
+    dest_host: RawFd,
+    argument: u64,
+    capture_output: bool,
+) -> i64 {
+    // The kernel looks the source up before it judges either file, so a
+    // descriptor the guest hasn't got is EBADF whatever the destination
+    // is. The argument is an int, taken by value.
+    let source = argument as libc::c_int;
+    let Some(source_host) = host_fd(state, source) else {
+        return negative_errno(libc::EBADF);
+    };
+    let synthetic = |fd: libc::c_int| {
+        state.proc_files.contains_key(&fd) || (capture_output && output_alias(state, fd).is_some())
+    };
+    if synthetic(guest_fd) || synthetic(source) {
+        return negative_errno(libc::EXDEV);
+    }
+    zero_or_errno(crate::r#unsafe::host_ficlone(dest_host, source_host))
 }
 
 fn fionbio<M: GuestMemoryAccess<Error = crate::Error>>(

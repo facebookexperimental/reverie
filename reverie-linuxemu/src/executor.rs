@@ -2679,6 +2679,154 @@ mod tests {
         )
     }
 
+    /// `FICLONE` on real files gets the kernel's own answer,
+    /// as a real kernel call does: a reflink where the filesystem has
+    /// one, and its `EOPNOTSUPP` or `EXDEV` where it hasn't. The ENOTTY
+    /// fallback claimed the destination wasn't a terminal, which is a
+    /// different statement and the one `cp` and its kin can't use.
+    #[test]
+    fn ficlone_on_real_files_follows_the_kernel() {
+        use std::os::fd::AsRawFd;
+        const FICLONE: u64 = libc::FICLONE;
+        let root = TestDir::new();
+        // The native answer on this very filesystem decides the case.
+        std::fs::write(root.0.join("native-src"), b"clone me").unwrap();
+        let native_src = std::fs::File::open(root.0.join("native-src")).unwrap();
+        let native_dest = std::fs::File::create(root.0.join("native-dest")).unwrap();
+        // SAFETY: both descriptors are live and FICLONE takes the source
+        // descriptor by value.
+        let native =
+            unsafe { libc::ioctl(native_dest.as_raw_fd(), FICLONE, native_src.as_raw_fd()) };
+        let expected = if native < 0 {
+            -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap())
+        } else {
+            0
+        };
+        std::fs::write(root.0.join("src"), b"clone me").unwrap();
+        std::fs::write(root.0.join("dest"), b"").unwrap();
+        let mut state = test_state(&root.0);
+        let mut memory = GuestMemory::new(0, (BOOT_RESERVED_END + 2 * PAGE_SIZE) as usize).unwrap();
+        let src = open_with_flags(&mut memory, &mut state, "src", libc::O_RDONLY);
+        let dest = open_with_flags(&mut memory, &mut state, "dest", libc::O_RDWR);
+        assert!(src >= 0 && dest >= 0, "opens: {src} {dest}");
+        let got = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_ioctl,
+            [dest as u64, FICLONE, src as u64, 0, 0, 0],
+        );
+        assert_eq!(got, expected, "guest FICLONE against native");
+        if expected == 0 {
+            assert_eq!(std::fs::read(root.0.join("dest")).unwrap(), b"clone me");
+        }
+        // A source the guest hasn't got is the kernel's EBADF.
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_ioctl,
+                [dest as u64, FICLONE, 99, 0, 0, 0],
+            ),
+            negative_errno(libc::EBADF)
+        );
+        // Real non-regular files keep the kernel's own errno too, which
+        // differs by type: a pipe isn't a directory. Compare each with
+        // native rather than naming one errno for both.
+        let native_errno = |dest: i32, src: i32| {
+            // SAFETY: both descriptors are live and FICLONE takes the
+            // source descriptor by value.
+            let got = unsafe { libc::ioctl(dest, FICLONE, src) };
+            assert!(got < 0, "native clone over a non-regular file");
+            -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap())
+        };
+        let mut native_pipe = [0; 2];
+        // SAFETY: native_pipe is writable storage for two descriptors.
+        assert_eq!(unsafe { libc::pipe(native_pipe.as_mut_ptr()) }, 0);
+        let native_dir = std::fs::File::open(&root.0).unwrap();
+        const PIPE_FDS: u64 = 0x100;
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_pipe2,
+                [PIPE_FDS, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let pipe: [libc::c_int; 2] = read_struct(&memory, PIPE_FDS);
+        std::fs::create_dir(root.0.join("dir")).unwrap();
+        let dir = open_with_flags(
+            &mut memory,
+            &mut state,
+            "dir",
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        );
+        for (guest, native) in [
+            (
+                (pipe[1] as i64, src),
+                native_errno(native_pipe[1], native_src.as_raw_fd()),
+            ),
+            (
+                (dir, src),
+                native_errno(native_dir.as_raw_fd(), native_src.as_raw_fd()),
+            ),
+            (
+                (dest, pipe[0] as i64),
+                native_errno(native_dest.as_raw_fd(), native_pipe[0]),
+            ),
+        ] {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_ioctl,
+                    [guest.0 as u64, FICLONE, guest.1 as u64, 0, 0, 0],
+                ),
+                native,
+                "guest FICLONE {guest:?} against native"
+            );
+        }
+        // A read-only destination keeps the host's EBADF.
+        let readonly = open_with_flags(&mut memory, &mut state, "dest", libc::O_RDONLY);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_ioctl,
+                [readonly as u64, FICLONE, src as u64, 0, 0, 0],
+            ),
+            negative_errno(libc::EBADF)
+        );
+        // Synthetic files sit on no filesystem the guest can clone
+        // across, so either side gives EXDEV.
+        let proc = open_readonly(&mut memory, &mut state, "/proc/self/status");
+        assert!(proc >= 3);
+        for (d, v) in [(proc, src), (dest, proc)] {
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut state,
+                    libc::SYS_ioctl,
+                    [d as u64, FICLONE, v as u64, 0, 0, 0],
+                ),
+                negative_errno(libc::EXDEV),
+                "synthetic FICLONE {d} {v}"
+            );
+        }
+        let mut output = CapturedOutput::default();
+        assert_eq!(
+            syscall_result_with_output(
+                &mut memory,
+                &mut state,
+                &mut output,
+                libc::SYS_ioctl,
+                [1, FICLONE, src as u64, 0, 0, 0],
+            ),
+            negative_errno(libc::EXDEV),
+            "captured stdout FICLONE"
+        );
+    }
+
     fn open_readonly(memory: &mut GuestMemory, state: &mut LoadedStaticElf, path: &str) -> i64 {
         open_with_flags(memory, state, path, libc::O_RDONLY)
     }
