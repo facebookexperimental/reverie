@@ -7152,7 +7152,10 @@ mod tests {
                     // Above glibc's 128 KiB mmap threshold: mmap is
                     // refused -EPERM, the sbrk fallback gets the
                     // unchanged break, and malloc must fail cleanly.
-                    let ptr = unsafe { libc::malloc(1024 * 1024) };
+                    // black_box, because the pointer is only compared with null:
+                    // an optimized build otherwise drops the allocation and
+                    // assumes it succeeded.
+                    let ptr = core::hint::black_box(unsafe { libc::malloc(1024 * 1024) });
                     MAPPING_WORKER_NULL.store(ptr.is_null(), core::sync::atomic::Ordering::Release);
                     MAPPING_WORKER_DONE.store(true, core::sync::atomic::Ordering::Release);
                     // Raw thread exit: pthread teardown would issue its
