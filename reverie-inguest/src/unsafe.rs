@@ -710,3 +710,51 @@ pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os:
         Ok(std::os::fd::OwnedFd::from_raw_fd(raw as libc::c_int))
     }
 }
+
+/// The first step of a process that a test started from this test binary.
+///
+/// It closes every descriptor but the standard three. Another test of the same
+/// binary can have a bootstrap open at the moment this process is started, and
+/// a bootstrap is inherited on purpose, so the runtime would find two.
+///
+/// It waits for the process's first thread, which started this one and has
+/// every signal blocked until that call returns. A seccomp filter put on both
+/// threads before then would end the process at that thread's next call. (A new
+/// image, which these processes stand for, has one thread.)
+///
+/// It also keeps the process from dumping its core when a signal ends it: a
+/// core limit of 1 aborts even a piped core_pattern. Only the soft limit moves,
+/// and never above the hard one, which an unprivileged process can't raise. (A
+/// process made undumpable instead could not read its own /proc files.)
+#[cfg(all(test, feature = "launcher"))]
+pub(crate) fn start_test_process() {
+    // SAFETY: nothing in this process uses a descriptor it inherited, except
+    // the standard three.
+    let closed = unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) };
+    assert_eq!(closed, 0, "{}", std::io::Error::last_os_error());
+    let first = format!("/proc/self/task/{}/status", std::process::id());
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = std::fs::read_to_string(&first).unwrap();
+        let blocked = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .unwrap();
+        if blocked & (1 << (libc::SIGSYS - 1)) == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < give_up, "SigBlk {blocked:x}");
+        std::thread::yield_now();
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the kernel fills this live local.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) };
+    limit.rlim_cur = limit.rlim_max.min(1);
+    // SAFETY: the kernel reads this live local.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
+    assert_eq!((read, set), (0, 0), "{}", std::io::Error::last_os_error());
+}

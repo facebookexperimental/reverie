@@ -2105,8 +2105,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     // spawn, and only regular files the exec loads are inspected.
     (
         "reverie-inguest/src/launcher/mod.rs",
-        166342,
-        "b6b22a0bcc0b267f05be6589019691554765b15db77930eee89441f25e6bdf31",
+        167345,
+        "a1fec18680427748e43b62355bc531a84a793fdbf1b9588394888f037c3a30eb",
     ),
     (
         "reverie-inguest/src/lib.rs",
@@ -45246,6 +45246,11 @@ mod tests {
             "b6b22a0bcc0b267f05be6589019691554765b15db77930eee89441f25e6bdf31",
         ),
         (
+            "reverie-inguest/src/launcher/mod.rs",
+            167345,
+            "a1fec18680427748e43b62355bc531a84a793fdbf1b9588394888f037c3a30eb",
+        ),
+        (
             "reverie-inguest/src/lib.rs",
             13478,
             "9b619884552f14046a056f68693c49fc46d065b2a084ad49ca07819a10ec27b1",
@@ -46668,6 +46673,12 @@ mod tests {
             166342,
             "b6b22a0bcc0b267f05be6589019691554765b15db77930eee89441f25e6bdf31",
             "e006296fff6abd37cd5131790ef50cb8de44600117b55cf3947571ee1c4de13c",
+        ),
+        (
+            "reverie-inguest/src/launcher/mod.rs",
+            167345,
+            "a1fec18680427748e43b62355bc531a84a793fdbf1b9588394888f037c3a30eb",
+            "9f51f3d01562ee96540abcefbc22a88c09a6da5915787fd37843110268ce53a1",
         ),
         (
             "reverie-inguest/src/lib.rs",
@@ -49310,6 +49321,11 @@ mod tests {
             "b6b22a0bcc0b267f05be6589019691554765b15db77930eee89441f25e6bdf31",
         ),
         (
+            "reverie-inguest/src/launcher/mod.rs",
+            167345,
+            "a1fec18680427748e43b62355bc531a84a793fdbf1b9588394888f037c3a30eb",
+        ),
+        (
             "reverie-inguest/src/lib.rs",
             25470,
             "47ec443c3fea8e68dc21c21d760493a9ed3664bb50421d5c3505eb5d987c14bf",
@@ -51409,6 +51425,11 @@ mod tests {
                 "reverie-inguest/src/launcher/mod.rs",
                 163201,
                 "bdd2003362c78505a7d1ff89a7698e63346a0f38c35051ecd2542c2e25efcf59",
+            ),
+            (
+                "reverie-inguest/src/launcher/mod.rs",
+                166342,
+                "b6b22a0bcc0b267f05be6589019691554765b15db77930eee89441f25e6bdf31",
             ),
             (
                 "reverie-inguest/src/lib.rs",

@@ -3206,12 +3206,13 @@ mod tests {
                 .to_string(),
             "lifecycle bootstrap names a descriptor that isn't open"
         );
-        // Put the packet at a chosen number, then name that number.
+        // Name a descriptor of this test's, then put the packet there.
+        let alias_fd = table.try_clone().unwrap();
         let mut alias = golden.clone();
-        alias[24..28].copy_from_slice(&97i32.to_le_bytes());
+        alias[24..28].copy_from_slice(&alias_fd.as_raw_fd().to_le_bytes());
         let source = fixture(&alias, true);
-        assert_eq!(unsafe { libc::dup2(source.as_raw_fd(), 97) }, 97);
-        let alias_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(97) };
+        let placed = unsafe { libc::dup2(source.as_raw_fd(), alias_fd.as_raw_fd()) };
+        assert_eq!(placed, alias_fd.as_raw_fd());
         assert_eq!(
             read_preload_bootstrap(alias_fd.as_raw_fd())
                 .err()
@@ -3245,8 +3246,25 @@ mod tests {
         assert_eq!(oversized.kind(), io::ErrorKind::InvalidInput);
     }
 
+    /// Taking the bootstrap closes every one the process has open, and other
+    /// tests of this process have their own open meanwhile. So this runs in a
+    /// process of its own, which starts with none.
     #[test]
     fn rejects_and_closes_multiple_matching_bootstraps() {
+        const CHILD: &str = "REVERIE_TAKES_ITS_BOOTSTRAPS";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "launcher::tests::rejects_and_closes_multiple_matching_bootstraps";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            // A name that matches no test succeeds too.
+            let ran = String::from_utf8_lossy(&output.stdout).contains(" 1 passed;");
+            assert!(output.status.success() && ran, "{output:?}");
+            return;
+        }
+        crate::r#unsafe::start_test_process();
         let expected = [
             (
                 PathBuf::from("/tmp/reverie-liteinst-fd-reuse-test-1.sock"),
