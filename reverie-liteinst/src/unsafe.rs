@@ -511,6 +511,25 @@ pub mod guest_fixed_gates {
         unsafe { reverie_inguest::trap::raw_syscall6(libc::SYS_getpid, [0; 6]) }
     }
 
+    /// One write through the runtime's trusted gate, which no filter of the
+    /// runtime's traps.
+    pub fn gate_write(descriptor: i32, bytes: &[u8]) -> i64 {
+        // SAFETY: the kernel reads the live slice, whose length is given.
+        unsafe {
+            reverie_inguest::trap::raw_syscall6(
+                libc::SYS_write,
+                [
+                    descriptor as u64,
+                    bytes.as_ptr() as u64,
+                    bytes.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        }
+    }
+
     /// One guest `mkdir`, with the kernel's result.
     pub fn mkdir(name: &std::ffi::CString) -> libc::c_int {
         // SAFETY: a CString holds its only NUL at the end, so the kernel

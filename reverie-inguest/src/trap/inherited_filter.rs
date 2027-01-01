@@ -137,6 +137,86 @@ pub(crate) fn refuse_trapped_runtime_call(trap: &SeccompTrap, phase: TrapPhase) 
     crate::r#unsafe::exit_process(TERMINAL_STATUS)
 }
 
+/// The start of the line [`end_by_foreign_trap`] writes, before the syscall
+/// number.
+const FOREIGN_TRAP_LINE_START: &[u8] =
+    b"reverie-inguest: a seccomp filter other than the run's own traps syscall ";
+
+/// The end of that line, after the call's address: the failure the death
+/// prevents, in the guest's terms.
+const FOREIGN_TRAP_LINE_END: &[u8] =
+    b", a call the guest made; Linux ends a process that holds no SIGSYS handler by SIGSYS \
+      when a filter traps its syscall, and the runtime admits no guest SIGSYS handler, so it \
+      ends the process the same way (a vDSO stub call makes no syscall natively; the reference \
+      there is the ptrace backend)\n";
+
+/// Ends the process by SIGSYS for `trap`, a seccomp trap whose data is not the
+/// run's own (`seccomp::RUN_TRAP_TAG`) of a call the guest made (not the
+/// runtime's own, [`trapped_runtime_call`]), after one line naming the call,
+/// its data and its address ([`report_terminal_reason`]). Never dispatched.
+/// The call is the guest's own syscall, or the syscall a vDSO entry made for
+/// the guest where the runtime patched that entry into a trapping stub (site
+/// patching off: reverie's `vdso::patch_current_vdso_trapping`). For such a
+/// vDSO call Linux itself makes no syscall, so no filter decides it and the
+/// process goes on; the reference there is the ptrace backend, which writes
+/// the same stubs, and under which such a filter's TRAP outranks the tracer's
+/// own `SECCOMP_RET_TRACE` and ends the process by SIGSYS too.
+///
+/// The SIGSYS handler calls it for a guest call only: after the runtime's own
+/// calls are set apart, those through its gates and restorer
+/// ([`trapped_runtime_call`]) and its completion of a continued call (a getpid
+/// outside the gates, which a newer filter can trap with its own data), and
+/// never for the Tool's own call (`guest::trap_dispatch::trap_is_tool_call`:
+/// a Tool callback runs, or a mapped one made the call), which the dispatcher
+/// forwards as the Tool's. Some of those the runtime answers itself (process
+/// creation, exec, signal state, its own descriptors): they never reach Linux,
+/// so no filter may decide them. Any other is forwarded at the gate, where that
+/// filter judges it again; a TRAP there arrives while SIGSYS is blocked in the
+/// handler and ends the process by SIGSYS, unnamed (see the module's text). A
+/// trapped guest `rt_sigreturn` keeps its own stop, whatever its data.
+///
+/// Why: a Tool that answered such a call would return success where Linux
+/// (for a vDSO call, the ptrace backend) kills, and a Tool that forwarded it
+/// would meet the same trap again at its gate, which
+/// [`refuse_trapped_runtime_call`] would misname as an inherited filter's
+/// trap of the runtime's own call, status 127. Off the gates the
+/// run's filter traps every call except an `rt_sigreturn` it admits, and on a
+/// TRAP tie Linux delivers the newest trapping filter's data
+/// (kernel/seccomp.c `seccomp_run_filters`): so other data means another
+/// filter's TRAP won, a newer one, or an older one on a call the run's filter
+/// allows.
+///
+/// A seccomp SIGSYS is forced (kernel/signal.c `force_sig_seccomp`, through
+/// `force_sig_info_to_task`): an ignored or blocked SIGSYS is reset to its
+/// default and unblocked, and the process dies; only an installed, unblocked
+/// handler would run. The runtime refuses every guest SIGSYS action
+/// (`guest::signal`), so death by SIGSYS is Linux's outcome here (for a vDSO
+/// call, the ptrace backend's), and this gives it: SIGSYS back to its default
+/// through the trusted gate, then one
+/// call outside the gates, which the run's filter traps while SIGSYS is
+/// blocked in this handler and by [`report_terminal_reason`]. Where the guest
+/// may hold a SIGSYS handler of its own, Linux would run that handler instead,
+/// and a stop by name for a SIGSYS the runtime does not own takes this path's
+/// place. A SIGSYS another process sent (not `SYS_SECCOMP`) never comes here.
+///
+/// Never inlined: it runs only on the way to ending the process, and it stays
+/// one symbol in every profile.
+///
+/// Ends the process at once, and no destructor runs.
+#[inline(never)]
+pub(crate) fn end_by_foreign_trap(trap: &SeccompTrap) -> ! {
+    let mut line = StackLine::new();
+    line.push_bytes(FOREIGN_TRAP_LINE_START);
+    line.push_signed(trap.number);
+    line.push_bytes(b" (filter data ");
+    line.push_unsigned(u64::from(trap.data));
+    line.push_bytes(b") at 0x");
+    line.push_hex(trap.call_address);
+    line.push_bytes(FOREIGN_TRAP_LINE_END);
+    report_terminal_reason(line.as_bytes());
+    crate::r#unsafe::end_by_sigsys()
+}
+
 /// The longest terminal line [`report_terminal_reason`] writes, its newline
 /// included.
 const TERMINAL_LINE_BYTES: usize = 512;

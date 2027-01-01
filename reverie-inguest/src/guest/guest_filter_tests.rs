@@ -20,6 +20,7 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -51,6 +52,7 @@ const BOUND: Duration = Duration::from_secs(60);
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
+const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
@@ -58,6 +60,9 @@ const SCAN: &str = "steady_forwarded_install_reading_the_ip_is_refused";
 const REFUSED_COPY: &str = "steady_install_is_refused_where_a_filter_refuses_the_copy";
 const FAKED_COPY: &str = "steady_install_is_refused_where_a_filter_fakes_the_copy";
 const TOOLS_INSTALL: &str = "steady_install_a_tool_makes_is_refused_if_it_reads_the_ip";
+const EMULATED: &str = "steady_newer_trap_at_a_guest_call_ends_by_sigsys_with_a_line";
+const COMPLETION: &str = "steady_completion_trapped_by_a_newer_filter_resumes_the_guest";
+const OWN_CALL: &str = "steady_newer_trap_at_a_tools_own_call_leaves_the_guest_running";
 
 fn exit(status: i32) -> ! {
     // SAFETY: exit_group takes a status only.
@@ -221,6 +226,70 @@ impl Tool for InjectingProbe {
     ) -> Result<i64, reverie::Error> {
         witness(b"J");
         Ok(guest.inject(call).await?)
+    }
+}
+
+/// A Tool that answers the guest's getppid itself, without making the call: G
+/// per call, and the answer 4242.
+#[derive(Default)]
+struct EmulatingProbe;
+#[reverie::tool]
+impl Tool for EmulatingProbe {
+    type GlobalState = Remote;
+    type ThreadState = ();
+    fn subscriptions(config: &u64) -> Subscription {
+        if *config != CONFIG {
+            exit(96);
+        }
+        Subscription::from_iter([Sysno::getppid])
+    }
+    fn new(_pid: Pid, _config: &u64) -> Self {
+        Self
+    }
+    fn init_thread_state(&self, _: Pid, _: Option<(Pid, &Self::ThreadState)>) {}
+    async fn handle_syscall_event<G: Guest<Self>>(
+        &self,
+        _guest: &mut G,
+        _call: Syscall,
+    ) -> Result<i64, reverie::Error> {
+        witness(b"G");
+        Ok(4242)
+    }
+}
+
+/// A Tool that answers the guest's getppid with 4242 after a call of its own,
+/// an execve. The runtime refuses a Tool callback every exec with ENOTSUP and
+/// never gives it to Linux, which would fail this one with EFAULT. O if the
+/// callback got ENOTSUP.
+#[derive(Default)]
+struct CallingProbe;
+#[reverie::tool]
+impl Tool for CallingProbe {
+    type GlobalState = Remote;
+    type ThreadState = ();
+    fn subscriptions(config: &u64) -> Subscription {
+        if *config != CONFIG {
+            exit(96);
+        }
+        Subscription::from_iter([Sysno::getppid])
+    }
+    fn new(_pid: Pid, _config: &u64) -> Self {
+        Self
+    }
+    fn init_thread_state(&self, _: Pid, _: Option<(Pid, &Self::ThreadState)>) {}
+    async fn handle_syscall_event<G: Guest<Self>>(
+        &self,
+        _guest: &mut G,
+        _call: Syscall,
+    ) -> Result<i64, reverie::Error> {
+        // SAFETY: every pointer is null, so this can start no program.
+        let result = unsafe { libc::syscall(libc::SYS_execve, 0_u64, 0_u64, 0_u64) };
+        // SAFETY: this thread's errno.
+        if result != -1 || unsafe { *libc::__errno_location() } != libc::ENOTSUP {
+            exit(79);
+        }
+        witness(b"O");
+        Ok(4242)
     }
 }
 
@@ -393,6 +462,59 @@ fn unread_checks(action: u32) -> ! {
     exit(0)
 }
 
+/// The guest installs a filter that traps `number` with data 0x1234 and does
+/// not read the instruction pointer (F), then calls getppid outside the gates
+/// (R if it returns 4242).
+fn getppid_under_a_trap_of(number: i64) -> ! {
+    let mut program = [
+        sock_filter(BPF_LD_W_ABS, 0, 0, 0),
+        sock_filter(BPF_JMP_JEQ_K, 0, 1, number as u32),
+        sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP | 0x1234),
+        sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+    ];
+    let (result, _) = install_filter(&mut program);
+    if result != 0 {
+        exit(74);
+    }
+    witness(b"F");
+    // SAFETY: getppid reads no argument; every argument is zero.
+    let parent =
+        unsafe { libc::syscall(libc::SYS_getppid, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64) };
+    if parent != 4242 {
+        exit(75);
+    }
+    witness(b"R");
+    exit(0)
+}
+
+/// The guest installs a filter that traps getpid with data 0x1234 and does not
+/// read the instruction pointer. TrapHost runs every trapped call through the
+/// fallback continuation, which ends with the runtime's own getpid outside the
+/// gates (its completion), so that filter, newer than the run's, traps the
+/// completion of this very install with its own data. C if the install then
+/// returns 0, T if the count grew by one (the filter is in force); then the
+/// child exits through the gate, which the filter allows.
+fn completion_checks() -> ! {
+    let base = thread_filter_count().unwrap_or_else(|| exit(76));
+    let getpid = libc::SYS_getpid as u32;
+    let mut program = [
+        sock_filter(BPF_LD_W_ABS, 0, 0, 0),
+        sock_filter(BPF_JMP_JEQ_K, 0, 1, getpid),
+        sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP | 0x1234),
+        sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+    ];
+    let (result, _) = install_filter(&mut program);
+    if result != 0 {
+        exit(77);
+    }
+    witness(b"C");
+    if thread_filter_count() != Some(base + 1) {
+        exit(78);
+    }
+    witness(b"T");
+    exit(0)
+}
+
 /// The child: installs the runtime with `T`, then runs `checks`.
 fn child<T: Tool<GlobalState = Remote, ThreadState = ()> + 'static>(checks: fn() -> !) -> ! {
     crate::r#unsafe::start_test_process();
@@ -413,6 +535,7 @@ fn child<T: Tool<GlobalState = Remote, ThreadState = ()> + 'static>(checks: fn()
 struct Outcome {
     status: ExitStatus,
     witnessed: String,
+    stderr: String,
 }
 
 /// Runs this module's test `test` as a child, as its coordinator, each wait
@@ -437,7 +560,7 @@ fn run_child(test: &str) -> Outcome {
         .env(SOCKET, &path)
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_witness)))
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let give_up = Instant::now() + BOUND;
@@ -470,10 +593,14 @@ fn run_child(test: &str) -> Outcome {
         assert!(Instant::now() < give_up, "{test}: the child did not end");
         std::thread::sleep(Duration::from_millis(10));
     };
+    let mut stderr = String::new();
+    let mut pipe = child.stderr.take().unwrap();
+    pipe.read_to_string(&mut stderr).unwrap();
     std::fs::remove_file(&path).unwrap();
     Outcome {
         status,
         witnessed: String::from_utf8_lossy(&events).into_owned(),
+        stderr,
     }
 }
 
@@ -528,4 +655,60 @@ fn steady_install_a_tool_makes_is_refused_if_it_reads_the_ip() {
     let outcome = run_child(TOOLS_INSTALL);
     assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");
     assert_eq!(outcome.witnessed, "IJRJS", "{outcome:?}");
+}
+
+/// A filter the guest installed once the runtime runs, newer than the run's,
+/// traps the guest's getppid with its own data at the guest's call: the
+/// process ends by SIGSYS, as Linux ends it, after one line naming the call
+/// on standard error, and the Tool, which would answer getppid itself, never
+/// sees it.
+#[test]
+fn steady_newer_trap_at_a_guest_call_ends_by_sigsys_with_a_line() {
+    if std::env::var_os(CHILD).is_some() {
+        child::<EmulatingProbe>(|| getppid_under_a_trap_of(libc::SYS_getppid));
+    }
+    let outcome = run_child(EMULATED);
+    assert_eq!(outcome.status.signal(), Some(libc::SIGSYS), "{outcome:?}");
+    assert_eq!(outcome.witnessed, "IF", "{outcome:?}");
+    let lines: Vec<&str> = outcome.stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{outcome:?}");
+    assert!(lines[0].starts_with("reverie-inguest: "), "{outcome:?}");
+    assert!(
+        lines[0].contains("traps syscall 110 (filter data 4660)"),
+        "{outcome:?}"
+    );
+    assert!(lines[0].contains("a call the guest made"), "{outcome:?}");
+}
+
+/// A filter the guest installed once the runtime runs, newer than the run's,
+/// that traps getpid without reading the instruction pointer, also traps the
+/// runtime's own completion of a continued call (a getpid outside the gates)
+/// with its own data. That trap is the runtime's, never a call the guest
+/// made: the completion resumes the guest, whose install returns 0 with the
+/// filter in force, and the child exits 0 with no terminal line.
+#[test]
+fn steady_completion_trapped_by_a_newer_filter_resumes_the_guest() {
+    if std::env::var_os(CHILD).is_some() {
+        child::<ForwardingProbe>(completion_checks);
+    }
+    let outcome = run_child(COMPLETION);
+    assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");
+    assert_eq!(outcome.witnessed, "ICT", "{outcome:?}");
+    assert!(!outcome.stderr.contains("reverie-inguest: "), "{outcome:?}");
+}
+
+/// A filter the guest installed once the runtime runs, newer than the run's,
+/// traps execve with its own data, and the Tool's callback makes that call
+/// itself. The call is the Tool's, not the guest's, and the runtime answers it
+/// without Linux, so no filter decides it: the callback gets ENOTSUP, the guest
+/// gets the Tool's answer, and nothing is written.
+#[test]
+fn steady_newer_trap_at_a_tools_own_call_leaves_the_guest_running() {
+    if std::env::var_os(CHILD).is_some() {
+        child::<CallingProbe>(|| getppid_under_a_trap_of(libc::SYS_execve));
+    }
+    let outcome = run_child(OWN_CALL);
+    assert_eq!(outcome.status.code(), Some(0), "{outcome:?}");
+    assert_eq!(outcome.witnessed, "IFOR", "{outcome:?}");
+    assert_eq!(outcome.stderr, "", "{outcome:?}");
 }

@@ -282,12 +282,20 @@ impl Tool for ForwardingTool {
 pub fn inherited_late_trap_filter(path: &Path) {
     reverie_liteinst::r#unsafe::guest_fixed_gates::refuse_core_dumps();
     install_foreign_filter(&[(libc::SYS_getppid, libc::SECCOMP_RET_TRAP | 0x2b)]);
-    unsafe {
-        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
-        reverie_liteinst::install_tool::<ForwardingTool>(path).unwrap();
-    }
+    install_unpatched::<ForwardingTool>(path).unwrap();
     let _ = reverie_liteinst::r#unsafe::guest_fixed_gates::guest_getppid();
     panic!("a forwarded getppid that an inherited filter traps returned");
+}
+
+/// Installs `T` with site patching off. Every case here runs in a process of
+/// its own, before it creates a thread, and ends the process if this fails.
+fn install_unpatched<T: Tool + 'static>(path: &Path) -> std::io::Result<()> {
+    // SAFETY: no other thread exists to read the environment, and that is also
+    // what the installer asks for.
+    unsafe {
+        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
+        reverie_liteinst::install_tool::<T>(path)
+    }
 }
 
 /// One installation a filter tries to lie about. `action` answers `number`;
@@ -363,6 +371,45 @@ pub fn inherited_exact_clock(path: &Path) {
     );
     assert!(!reverie_inguest::trap::fixed_gates_published());
     println!("fixed gate inherited exact clock: refused before publication page=absent");
+}
+
+/// A Tool that counts the guest's getppid: per call it writes one line to
+/// standard output through the runtime's gate, then forwards the call.
+#[derive(Default)]
+struct CountingForwardTool;
+
+#[reverie::tool]
+impl Tool for CountingForwardTool {
+    type GlobalState = super::CounterGlobal;
+    type ThreadState = ();
+
+    fn subscriptions(_: &()) -> Subscription {
+        [Sysno::getppid].into_iter().collect()
+    }
+
+    async fn handle_syscall_event<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Syscall,
+    ) -> Result<i64, Error> {
+        const SEEN: &[u8] = b"getppid seen\n";
+        reverie_liteinst::r#unsafe::guest_fixed_gates::gate_write(1, SEEN);
+        Ok(guest.inject(syscall).await?)
+    }
+}
+
+/// The caller supplies a live coordinator. Once the runtime runs, the guest
+/// installs a filter of its own, a call the runtime forwards, that traps
+/// getppid with data 0x1234: newer than the run's filter, so its data arrives
+/// with the trap of the guest's getppid, at the guest's own call. Linux would
+/// end the process by SIGSYS there; the runtime ends it the same way, after
+/// one line on standard error, and the Tool never sees the call.
+pub fn newer_guest_trap_filter(path: &Path) {
+    reverie_liteinst::r#unsafe::guest_fixed_gates::refuse_core_dumps();
+    install_unpatched::<CountingForwardTool>(path).unwrap();
+    install_foreign_filter(&[(libc::SYS_getppid, libc::SECCOMP_RET_TRAP | 0x1234)]);
+    let _ = reverie_liteinst::r#unsafe::guest_fixed_gates::guest_getppid();
+    panic!("a getppid that a newer guest filter traps returned");
 }
 
 pub fn invalid_site_patching(path: &Path) {

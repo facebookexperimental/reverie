@@ -1468,6 +1468,20 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
         IN_HANDLER.set(false);
         return;
     }
+    // A filter other than the run's own trapped a call the guest made (its
+    // own syscall, or the syscall of a vDSO entry the runtime patched into a
+    // trapping stub): such a trap ends the process by SIGSYS, so it is never
+    // dispatched (`inherited_filter::end_by_foreign_trap`). Checked after the
+    // runtime's own completion above, whose call outside the gates a newer
+    // filter can trap with its own data, and not for the Tool's own call (a
+    // Tool callback runs, or a mapped one made the call), which the
+    // dispatcher forwards as the Tool's on the same test
+    // (`guest::trap_dispatch::trap_is_tool_call`).
+    if trap.data != crate::seccomp::RUN_TRAP_TAG
+        && !crate::guest::trap_dispatch::trap_is_tool_call()
+    {
+        inherited_filter::end_by_foreign_trap(&trap)
+    }
     let guest_pkru = match frame.pkru() {
         Ok(value) => value,
         Err(_) => unsafe { exit_now(126) },
@@ -2103,6 +2117,14 @@ pub(crate) unsafe extern "C" fn sigsys_handler(
     if dispatcher().is_some_and(|dispatcher| dispatcher.dispatch_private_signal(&mut frame)) {
         IN_HANDLER.set(false);
         return;
+    }
+    // As on x86-64: another filter's trap of a guest call is never dispatched;
+    // checked after the runtime's own completion, and not for the Tool's own
+    // call.
+    if trap.data != crate::seccomp::RUN_TRAP_TAG
+        && !crate::guest::trap_dispatch::trap_is_tool_call()
+    {
+        inherited_filter::end_by_foreign_trap(&trap)
     }
     let mut event = SyscallEvent::new(
         frame.register(8),

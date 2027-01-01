@@ -504,6 +504,37 @@ pub(crate) fn exit_process(code: i32) -> ! {
     unsafe { crate::trap::exit_now(code) }
 }
 
+/// Ends the process by SIGSYS, from inside the runtime's SIGSYS handler: the
+/// default action goes back through the trusted gate, then one `getpid` made
+/// outside the gates, which the runtime's filter traps. Linux forces that
+/// signal, and with SIGSYS blocked in the handler and its action the default
+/// one, the process dies by it. The undefined instruction after the call is
+/// there so that nothing runs past it if no filter trapped it. Called
+/// anywhere else it still ends the process, by one signal or the other.
+pub(crate) fn end_by_sigsys() -> ! {
+    let default = crate::signal::KernelSigaction::default();
+    // SAFETY: the action is this function's own and names no handler, getpid
+    // reads and writes no memory, and control never leaves the last
+    // instruction.
+    unsafe {
+        let _ = crate::signal::raw_sigaction(libc::SIGSYS, Some(&default), None);
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            "ud2",
+            in("rax") libc::SYS_getpid,
+            options(noreturn, nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0",
+            "udf #0",
+            in("x8") libc::SYS_getpid,
+            options(noreturn, nostack),
+        );
+    }
+}
+
 // Offsets of the SIGSYS fields of a 64-bit Linux `siginfo_t`
 // (include/uapi/asm-generic/siginfo.h): `si_errno` at 4, then the union at
 // 16, whose `_sigsys` member is `_call_addr`, `_syscall` and `_arch`. For a
