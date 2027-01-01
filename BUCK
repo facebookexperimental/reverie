@@ -2623,6 +2623,68 @@ gated_test(
     test = "//hermetic_infra/reverie:reverie-inguest-unittest-fixed-gates",
 )
 
+# The exec-stop unit tests. The supervisor and birth bridge live behind
+# `exec-stop`, which no unittest above enables, and the integration tests
+# compile the library without cfg(test), so fbsource CI never ran these
+# cases. The features match the production exec-stop library, because
+# the birth bridge also needs loader-private-runtime. They spawn and
+# trace real children, so the gated runner owns them.
+rust_unittest(
+    name = "reverie-inguest-unittest-exec-stop",
+    srcs = glob(["reverie-inguest/src/**/*.rs"])
+    + ["reverie-inguest/src/guest/tool_region_keyed_oracle_probe.S"]
+    + ["reverie-inguest/native_exec/private-entry.S"]
+    + ["reverie-test-support/src/lifecycle.rs", "reverie-test-support/src/lifecycle_guest.c", "reverie/src/cargo_layout.rs"],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_inguest",
+    crate_root = "reverie-inguest/src/lib.rs",
+    features = [
+        "coordinator-rpc",
+        "exec-private-init",
+        "exec-stop",
+        "fixed-syscall-gates",
+        "launcher",
+        "loader-private-runtime",
+        "rcb-clock",
+    ],
+    labels = run_gated_only(),
+    # A dev-mode shared link maps hundreds of libraries, more than the
+    # tool-region tests' bounded /proc/self/maps buffer holds.
+    link_style = "static",
+    named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:bincode",
+        "fbsource//third-party/rust:iced-x86",
+        "fbsource//third-party/rust:libc",
+        "fbsource//third-party/rust:nix",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:syscalls",
+        "fbsource//third-party/rust:tempfile",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tracing",
+        "fbsource//third-party/rust:tracing-subscriber",
+        ":reverie-loader",
+        ":reverie-memory",
+        ":reverie-rpc-transport",
+        ":reverie-syscalls",
+        ":safeptrace",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal-bare",  # @manual name:reverie_signal
+    ],
+)
+
+gated_test(
+    name = "reverie-inguest-unittest-exec-stop-gated",
+    env = {"GATED_TEST_CASE_TMPDIR": "1"},
+    labels = ["buck2_run_from_project_root"],
+    test = "//hermetic_infra/reverie:reverie-inguest-unittest-exec-stop",
+)
+
 # reverie-inguest with the features its Cargo integration tests are built with:
 # the default `preload-constructor` and the package's stable features
 # (scripts/stable-features.sh), except `allocator-fixture`, whose variants stay
