@@ -21776,6 +21776,19 @@ mod tests {
         assert!(sanitized.bytes.is_empty());
         assert!(sanitized.rights.is_empty());
         assert_stream_peer_closed(&unsupported_peer);
+
+        // Older kernels put a negative errno where the pidfd would be
+        // when the sender was already reaped. There's no descriptor to
+        // close, and the receive has already taken the message, so
+        // refusing here would lose data Linux returns.
+        for payload in [-libc::ESRCH, -libc::EINVAL] {
+            let control = control_message(libc::SOL_SOCKET, SCM_PIDFD, &payload.to_ne_bytes());
+            let sanitized = sanitize_received_control(&control)
+                .unwrap_or_else(|e| panic!("negative pidfd {payload}: {e}"));
+            assert!(sanitized.stripped_unsupported);
+            assert!(sanitized.bytes.is_empty());
+            assert!(sanitized.rights.is_empty());
+        }
     }
 
     #[test]

@@ -1669,11 +1669,14 @@ pub(super) fn sanitize_received_control(control: &[u8]) -> Result<SanitizedRecei
                     return Err(negative_errno(libc::EBADMSG));
                 }
                 let raw_fd = read_control_fd(control, message.data_offset)?;
-                if raw_fd < 0 {
-                    close_received_raw_fds(&raw_fds);
-                    return Err(negative_errno(libc::EBADMSG));
+                // Older kernels put a negative errno here when the
+                // sender was already reaped, so there's no descriptor
+                // to close. The host has taken the message by now, and
+                // refusing would lose data Linux returns; strip the
+                // record like any unsupported one.
+                if raw_fd >= 0 {
+                    raw_fds.push((raw_fd, ReceivedRawFdKind::Unsupported));
                 }
-                raw_fds.push((raw_fd, ReceivedRawFdKind::Unsupported));
             }
             // Credentials, pidfds, security labels, packet/interface data and
             // queue/error metadata are host identity/state. Until each has a
