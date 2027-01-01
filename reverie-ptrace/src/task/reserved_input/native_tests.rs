@@ -2506,7 +2506,25 @@ fn guest_pidfd_stale() {
     assert_eq!(recv.ret, 4, "stale recv errno {}", recv.errno);
     let pidfds = truth_parse(&control, recv.controllen, SCM_PIDFD_TRUTH);
     assert_eq!(pidfds.len(), 1, "stale sender still installs a pidfd");
-    assert!(truth_usable(pidfds[0]), "stale pidfd is a valid descriptor");
+    // The answer depends on the kernel (`pidfd_prepare`). Linux 6.17 and
+    // later build the pidfd from the pid the message holds, so the
+    // descriptor is valid and signal 0 gives ESRCH below. Earlier ones
+    // look the task up at receive time, don't find a reaped sender, and
+    // put a negative errno in the payload: -ESRCH on 6.16, -EINVAL on
+    // 6.5 to 6.15. Any other value is still a failure, and it's printed.
+    if pidfds[0] < 0 {
+        assert!(
+            matches!(-pidfds[0], libc::ESRCH | libc::EINVAL),
+            "stale pidfd payload {} is neither a descriptor, -ESRCH nor -EINVAL",
+            pidfds[0]
+        );
+        return;
+    }
+    assert!(
+        truth_usable(pidfds[0]),
+        "stale pidfd {} is a valid descriptor",
+        pidfds[0]
+    );
     let signalled = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
