@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
     if (pthread_create(&thread, NULL, exit_after_marker, NULL)) return 4;
     /* The test holds this fault at its admission until the worker has
        committed. */
-    *(volatile int *)16 = 1;
+    __asm__ volatile("movl $1, 16");  /* a store through a constant address is -Werror=array-bounds in newer gcc */
     say("root continued\n");
     for (;;) syscall(SYS_sched_yield);
   }

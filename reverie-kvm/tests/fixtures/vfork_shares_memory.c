@@ -567,7 +567,7 @@ static int clear_tid(const char *ending, char *program) {
       _exit(11);
     }
     if (strcmp(ending, "segv") == 0) {
-      *(volatile int *)8 = 1;
+      __asm__ volatile("movl $1, 8");  /* a store through a constant address is -Werror=array-bounds in newer gcc */
       _exit(12);
     }
     if (waiting) {
