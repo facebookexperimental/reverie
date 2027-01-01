@@ -360,7 +360,7 @@ mod tests {
             return;
         }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
+            .args(["--exact", "--nocapture", name])
             .env(CHILD, name)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -372,7 +372,8 @@ mod tests {
                 let output = child.wait_with_output().unwrap();
                 assert!(
                     status.success(),
-                    "{status}: {}",
+                    "{status}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert!(
@@ -1077,9 +1078,9 @@ mod tests {
                         assert_eq!(crate::guest::protect::coordinator_fd(), Some(rpc.raw_fd()));
                         assert_eq!(unsafe { libc::fcntl(root_fd, libc::F_GETFD) }, -1);
                         // Second fork level: the grandchild inherits this
-                        // child's completed reset record. Completion keyed
-                        // by anything but the resetting pid (e.g. a plain
-                        // bool) makes the grandchild skip its own reset:
+                        // child's completed reset record. Completion that
+                        // does not change across fork (e.g. a plain bool)
+                        // makes the grandchild skip its own reset:
                         // it would open a fresh connection on the map miss,
                         // leak this child's root socket copy, and leave the
                         // root record pointing at it.
@@ -1143,6 +1144,156 @@ mod tests {
                 std::fs::remove_file(directory.join("socket")).unwrap();
                 drop(directory_owner);
                 std::fs::remove_dir(&directory).unwrap();
+            },
+        );
+    }
+
+    /// A fork child opens its own connection even when its pid is its parent's,
+    /// as it is when pid 1 of one PID namespace forks pid 1 of a new one. This
+    /// process stands for both generations of that line: it notes two forks
+    /// while its pid stays the same.
+    #[test]
+    fn a_fork_child_with_its_parents_pid_opens_its_own_connection() {
+        isolated_coordinator_move_test(
+            "guest::rpc::stream::tests::a_fork_child_with_its_parents_pid_opens_its_own_connection",
+            || {
+                use std::os::unix::net::UnixListener;
+
+                use reverie_rpc_transport::RequestEnvelope;
+                use reverie_rpc_transport::codec::decode;
+                use reverie_rpc_transport::codec::encode;
+
+                let directory = std::env::temp_dir()
+                    .join(format!("ordinary-rpc-same-pid-{}", std::process::id()));
+                std::fs::create_dir(&directory).unwrap();
+                let directory_owner = std::fs::File::open(&directory).unwrap();
+                let path = std::path::PathBuf::from(format!(
+                    "/proc/self/fd/{}/socket",
+                    directory_owner.as_raw_fd()
+                ));
+                let listener = UnixListener::bind(&path).unwrap();
+                // Answers every request with its connection's number, in
+                // accept order, until that connection closes.
+                std::thread::spawn(move || {
+                    for number in 0..=u64::MAX {
+                        let (mut socket, _) = listener.accept().unwrap();
+                        std::thread::spawn(move || {
+                            let mut send = |bytes: Vec<u8>| {
+                                let length = (bytes.len() as u32).to_be_bytes();
+                                socket.write_all(&length).unwrap();
+                                socket.write_all(&bytes).unwrap();
+                                let mut prefix = [0; 4];
+                                socket.read_exact(&mut prefix).ok()?;
+                                let mut request = vec![0; u32::from_be_bytes(prefix) as usize];
+                                socket.read_exact(&mut request).ok()?;
+                                let envelope: RequestEnvelope<u64> = decode(&request).unwrap();
+                                Some(envelope.request)
+                            };
+                            let mut next = send(encode(&73_u64).unwrap());
+                            while next.is_some() {
+                                next = send(encode(&number).unwrap());
+                            }
+                        });
+                    }
+                });
+                let rpc = crate::guest::rpc::CoordinatorRpc::<OrdinaryConnectionModel>::connect(
+                    &path,
+                    crate::guest::protect::replace_coordinator_fd,
+                )
+                .unwrap();
+                crate::guest::protect::reserve_coordinator_fd(rpc.raw_fd()).unwrap();
+                let answers = [0, 1, 2].map(|fork| {
+                    if fork > 0 {
+                        super::super::note_fork_in_child();
+                    }
+                    // Twice: one fork costs one connection, not one a request.
+                    [19, 19].map(|request| rpc.send_blocking_unless_in_flight(request).unwrap())
+                });
+                assert_eq!(
+                    answers,
+                    [[0, 0], [1, 1], [2, 2]],
+                    "each fork's requests must go out on that fork's own connection"
+                );
+                std::fs::remove_dir_all(&directory).unwrap();
+            },
+        );
+    }
+
+    /// A coordinator that answers every request with its connection's number, in
+    /// accept order. Returns its directory, that directory's descriptor (the
+    /// socket path goes through it) and the socket path.
+    fn numbering_coordinator() -> (std::path::PathBuf, std::fs::File, std::path::PathBuf) {
+        use reverie_rpc_transport::RequestEnvelope;
+        use reverie_rpc_transport::codec::decode;
+        use reverie_rpc_transport::codec::encode;
+        let directory = std::env::temp_dir().join(format!("rpc-order-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let owner = std::fs::File::open(&directory).unwrap();
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/socket", owner.as_raw_fd()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for number in 0..=u64::MAX {
+                let (mut socket, _) = listener.accept().unwrap();
+                std::thread::spawn(move || {
+                    let mut send = |bytes: Vec<u8>| {
+                        socket.write_all(&(bytes.len() as u32).to_be_bytes()).ok()?;
+                        socket.write_all(&bytes).ok()?;
+                        let mut prefix = [0; 4];
+                        socket.read_exact(&mut prefix).ok()?;
+                        let mut request = vec![0; u32::from_be_bytes(prefix) as usize];
+                        socket.read_exact(&mut request).ok()?;
+                        let envelope: RequestEnvelope<u64> = decode(&request).unwrap();
+                        Some(envelope.request)
+                    };
+                    let mut next = send(encode(&73_u64).unwrap());
+                    while next.is_some() {
+                        next = send(encode(&number).unwrap());
+                    }
+                });
+            }
+        });
+        (directory, owner, path)
+    }
+
+    /// A handle must not record the fork before the inherited map is replaced:
+    /// a second thread that read the new count then would use that map. This
+    /// doesn't cover the reset's later steps; the store comes after those too.
+    #[test]
+    fn a_handle_records_the_fork_only_after_its_reset_is_complete() {
+        isolated_coordinator_move_test(
+            "guest::rpc::stream::tests::a_handle_records_the_fork_only_after_its_reset_is_complete",
+            || {
+                let (directory, _owner, path) = numbering_coordinator();
+                let rpc = std::sync::Arc::new(
+                    crate::guest::rpc::CoordinatorRpc::<OrdinaryConnectionModel>::connect(
+                        &path,
+                        crate::guest::protect::replace_coordinator_fd,
+                    )
+                    .unwrap(),
+                );
+                crate::guest::protect::reserve_coordinator_fd(rpc.raw_fd()).unwrap();
+                super::super::note_fork_in_child();
+                // The reset has to take this lock to replace the map, so the
+                // first thread stops inside it.
+                let map = rpc.connection.ordinary().by_tid.lock();
+                let first = {
+                    let rpc = std::sync::Arc::clone(&rpc);
+                    std::thread::spawn(move || rpc.fork_child_reset_if_needed())
+                };
+                while rpc.fork_reset.try_lock().is_some() {
+                    std::thread::yield_now();
+                }
+                // Time for a wrong order to show; a right one passes however
+                // long this takes.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(
+                    rpc.owed_fork_generation().is_some(),
+                    "the reset was recorded before the inherited map was gone"
+                );
+                drop(map);
+                first.join().unwrap();
+                assert!(rpc.owed_fork_generation().is_none());
+                std::fs::remove_dir_all(&directory).unwrap();
             },
         );
     }

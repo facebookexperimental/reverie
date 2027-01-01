@@ -770,7 +770,7 @@ impl<T: Tool, R: HostRuntime> ToolHost<T, R> {
     ///   atomic), `tool` and `ordinary_root_state` and `prepared_exec`
     ///   each guard one `Option` word plus a value only ever moved
     ///   wholesale under install-time exclusion, and the RPC
-    ///   `fork_reset` guards one pid word: force-release is sound.
+    ///   `fork_reset` guards nothing now: force-release is sound.
     /// - The three hash-map registries (`states` slots, RPC `by_tid`,
     ///   `birth_stacks`) may have been copied mid-rehash: their locks
     ///   are force-released only so the maps can be *leak-replaced*

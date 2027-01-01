@@ -319,6 +319,10 @@ where
     // process it is inert until publication below.
     let mut fixed_install = FixedGateInstallation::default();
     fixed_install.reported(host.initialize_continuation())?;
+    // The raw syscall, not libc's interposable getpid. It runs here, while
+    // the reporter can still name a filter that traps it, rather than after
+    // the connect and clock setup.
+    let pid = Pid::from_raw(unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as i32);
     let rpc = fixed_install.reported(CoordinatorRpc::<T::GlobalState>::connect(
         coordinator,
         crate::guest::protect::replace_coordinator_fd,
@@ -346,8 +350,6 @@ where
     // their setup is not charged to guest progress.
     fixed_install.reported(host.prepare_entries())?;
     fixed_install.reported(crate::guest::clock::initialize_rcb_clock())?;
-    // The raw syscall, not libc's interposable getpid.
-    let pid = Pid::from_raw(unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as i32);
     let configuration = ToolConfiguration::<T>::select(rpc.shared_config());
     let exact_clock = configuration.exact_guest_clock();
     let subscriptions = configuration.subscriptions();

@@ -2011,8 +2011,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/host.rs",
-        784118,
-        "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
+        784117,
+        "c469b8dbb8a32e5fc3d6d1e913955a92e43f684d2006954cf3275677e56a2769",
     ),
     (
         "reverie-inguest/src/guest/host_linux.rs",
@@ -2056,8 +2056,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/rpc.rs",
-        54818,
-        "efeb70d95dfdad205ff00a0d885741d28917efbb7b6908750c51d275454af2de",
+        51081,
+        "9894201301673fe4e7494d8790f0809fba9533570d1bcd07d149ed080f7be551",
     ),
     (
         "reverie-inguest/src/guest/runtime_mask.rs",
@@ -2076,8 +2076,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/tool_install.rs",
-        39640,
-        "c15135c5323e5880cb83662a101b8d55dfcec32e510de73d8fd12da45a5a5967",
+        39773,
+        "5abfa5a909d8af997581593206f4072e7fda17b9df1aa46424d33dd482c70aec",
     ),
     (
         "reverie-inguest/src/guest/tool_region.rs",
@@ -45143,6 +45143,11 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/host.rs",
+            784117,
+            "c469b8dbb8a32e5fc3d6d1e913955a92e43f684d2006954cf3275677e56a2769",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
             784118,
             "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
         ),
@@ -45215,6 +45220,11 @@ mod tests {
             "reverie-inguest/src/guest/pidfd_self.rs",
             4857,
             "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
+        ),
+        (
+            "reverie-inguest/src/guest/rpc.rs",
+            51081,
+            "9894201301673fe4e7494d8790f0809fba9533570d1bcd07d149ed080f7be551",
         ),
         (
             "reverie-inguest/src/guest/rpc.rs",
@@ -45305,6 +45315,11 @@ mod tests {
             "reverie-inguest/src/guest/tool_install.rs",
             39640,
             "c15135c5323e5880cb83662a101b8d55dfcec32e510de73d8fd12da45a5a5967",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            39773,
+            "5abfa5a909d8af997581593206f4072e7fda17b9df1aa46424d33dd482c70aec",
         ),
         (
             "reverie-inguest/src/guest/tool_region.rs",
@@ -46533,6 +46548,12 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/host.rs",
+            784117,
+            "c469b8dbb8a32e5fc3d6d1e913955a92e43f684d2006954cf3275677e56a2769",
+            "54213ee61651b34094b95a1c4c888b6148c3dbc0aeabd888a829bbd6a7e2ff28",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
             784118,
             "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
             "248eb8585f05bd6997bb9562aadbf985020ffa3ff50242285ae9c6370da84ea9",
@@ -46620,6 +46641,12 @@ mod tests {
             4857,
             "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
             "1addaf442dc89ec6ef4d704868f0cde6dd43977c17194e6915418817f2762a62",
+        ),
+        (
+            "reverie-inguest/src/guest/rpc.rs",
+            51081,
+            "9894201301673fe4e7494d8790f0809fba9533570d1bcd07d149ed080f7be551",
+            "175b6b828f133a345b486ebdca9ce0f7a766b754f3e07e3d20ede0021421abe8",
         ),
         (
             "reverie-inguest/src/guest/rpc.rs",
@@ -46728,6 +46755,12 @@ mod tests {
             39640,
             "c15135c5323e5880cb83662a101b8d55dfcec32e510de73d8fd12da45a5a5967",
             "ba7a76d2f4ded50c3f6be93f43602235bacac28acc2c98c61b77438784e9ca21",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            39773,
+            "5abfa5a909d8af997581593206f4072e7fda17b9df1aa46424d33dd482c70aec",
+            "e6cc8a0830deb7b32c701f5fdf84362e3f9125bb7d406015d564848df659e304",
         ),
         (
             "reverie-inguest/src/guest/tool_region.rs",
@@ -49364,6 +49397,11 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/host.rs",
+            784117,
+            "c469b8dbb8a32e5fc3d6d1e913955a92e43f684d2006954cf3275677e56a2769",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
             784118,
             "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
         ),
@@ -49391,6 +49429,11 @@ mod tests {
             "reverie-inguest/src/guest/instruction.rs",
             26640,
             "10fd91ca3a2ccc6927952ac40e0fc18f0ce27751e6e6690e73410653c6b1ef0b",
+        ),
+        (
+            "reverie-inguest/src/guest/rpc.rs",
+            51081,
+            "9894201301673fe4e7494d8790f0809fba9533570d1bcd07d149ed080f7be551",
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
@@ -49441,6 +49484,11 @@ mod tests {
             "reverie-inguest/src/guest/tool_install.rs",
             39640,
             "c15135c5323e5880cb83662a101b8d55dfcec32e510de73d8fd12da45a5a5967",
+        ),
+        (
+            "reverie-inguest/src/guest/tool_install.rs",
+            39773,
+            "5abfa5a909d8af997581593206f4072e7fda17b9df1aa46424d33dd482c70aec",
         ),
         (
             "reverie-inguest/src/launcher/mod.rs",
@@ -51359,6 +51407,11 @@ mod tests {
                 "4158c9c03ef7486937ace1783ad1f2a92c87b7fc63c4feef060747e7716d3229",
             ),
             (
+                "reverie-inguest/src/guest/host.rs",
+                784118,
+                "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
+            ),
+            (
                 "reverie-inguest/src/guest/host_linux.rs",
                 24921,
                 "3236278ee1985a08a47c01658e20bf9c3e6569ce2ca3c3551cd59a41804e00f5",
@@ -51432,6 +51485,11 @@ mod tests {
                 "reverie-inguest/src/guest/rpc.rs",
                 54589,
                 "e4cc7de2fc760fb1056fcce67b46c4751f5d96d32e4be062d04d158cd4e1d904",
+            ),
+            (
+                "reverie-inguest/src/guest/rpc.rs",
+                54818,
+                "efeb70d95dfdad205ff00a0d885741d28917efbb7b6908750c51d275454af2de",
             ),
             (
                 "reverie-inguest/src/guest/sigalrm.rs",
@@ -51512,6 +51570,11 @@ mod tests {
                 "reverie-inguest/src/guest/tool_install.rs",
                 36670,
                 "9c78d22a0e85aa1301453b9724d8c4085aacc18e44e812a94149c719b227c0e2",
+            ),
+            (
+                "reverie-inguest/src/guest/tool_install.rs",
+                39640,
+                "c15135c5323e5880cb83662a101b8d55dfcec32e510de73d8fd12da45a5a5967",
             ),
             (
                 "reverie-inguest/src/guest/tool_region.rs",

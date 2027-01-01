@@ -8,6 +8,7 @@
 
 //! Coordinator RPC handle for in-guest Reverie tools.
 
+#[cfg(feature = "exec-private-successor")]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicI32;
 use core::sync::atomic::AtomicU64;
@@ -41,10 +42,13 @@ pub use native::NativeFrameError;
 #[cfg(feature = "exec-private-successor")]
 pub use native::NativeFrameReply;
 
-/// Set in a freshly forked child by [`note_fork_in_child`]. The guest RPC hot
-/// path consults this flag instead of issuing a `getpid` syscall on every hop,
+/// How many forks lie between the process that loaded this runtime and this
+/// one, counted by [`note_fork_in_child`]. It only grows along a line of
+/// descent, so unlike a pid it never repeats there: a child that is pid 1 of a
+/// new PID namespace has its pid 1 parent's pid, but not its count. The guest
+/// RPC hot path reads it instead of issuing a `getpid` syscall on every hop,
 /// so an ordinary (non-forking) round-trip performs no identity syscalls at all.
-static FORKED_SINCE_LAST_RPC: AtomicBool = AtomicBool::new(false);
+static FORK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Record that this process is a freshly forked child whose inherited
 /// coordinator connection still belongs to the parent.
@@ -65,27 +69,23 @@ static FORKED_SINCE_LAST_RPC: AtomicBool = AtomicBool::new(false);
 ///     the parent.
 ///
 /// The actual reconnect happens lazily on the child's next
-/// [`CoordinatorRpc::send_rpc`]; this is only a flag store, so it stays safe in
+/// [`CoordinatorRpc::send_rpc`]; this is only an atomic add, so it stays safe in
 /// the restricted post-fork context.
 pub fn note_fork_in_child() {
-    FORKED_SINCE_LAST_RPC.store(true, Ordering::Release);
+    FORK_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 struct RpcConnection<G: GlobalTool> {
-    pid: Pid,
-    /// The fork generation this connection's `pid` was last verified
-    /// against. A connection inherited across fork carries the parent's
-    /// generation, so `exchange` can spot the stale `pid` from this
-    /// mismatch alone, even if the one-shot atfork flag was already
-    /// consumed by another exchange in the child.
+    /// The [`FORK_GENERATION`] of the process that opened this connection. A
+    /// connection inherited across fork carries an older one, so `exchange`
+    /// tells it from this process's own by this alone.
     fork_generation: u64,
     client: BlockingRpcClient<G, GuestRpcStream>,
 }
 
 impl<G: GlobalTool> RpcConnection<G> {
-    fn new(pid: Pid, fork_generation: u64, client: BlockingRpcClient<G, GuestRpcStream>) -> Self {
+    fn new(fork_generation: u64, client: BlockingRpcClient<G, GuestRpcStream>) -> Self {
         Self {
-            pid,
             fork_generation,
             client,
         }
@@ -191,9 +191,9 @@ impl<G: GlobalTool> OrdinaryConnections<G> {
         core::mem::forget(copied);
     }
 
-    /// Remove every connection but `keep` (the exchange-level fork
-    /// reconnect: entries here were all created in this process, so
-    /// the map is this process's own consistent one).
+    /// Remove every connection but `keep`, for the model test that drains
+    /// a fork child's inherited copies by hand.
+    #[cfg(test)]
     fn drain_except(&self, keep: i32) -> Vec<Arc<ThreadConnection<G>>> {
         let mut by_tid = self.by_tid.lock();
         let kept = by_tid.remove(&keep);
@@ -236,18 +236,14 @@ pub struct CoordinatorRpc<G: GlobalTool> {
     transport: reverie_rpc_transport::RpcTransport,
     on_reconnect: ReconnectHook,
     // Root rebinding after fork rides the inherited root entry's
-    // pid-mismatch reconnect in `exchange` (fork_child_reset_if_needed).
-    /// Serializes the once-per-fork-child connection reset and records
-    /// the pid it completed for. Keyed by pid, not a plain bool: the
-    /// record is inherited across fork, so a grandchild (whose pid
-    /// differs) must run its own reset instead of seeing its parent's
-    /// completion. See `fork_child_reset_if_needed`.
-    fork_reset: SpinMutex<Option<Pid>>,
-    /// Bumped by every fork-child reset. Each connection stamps the
-    /// generation at which its pid was verified; `exchange` re-verifies
-    /// (and reconnects if the pid is stale) whenever a connection's
-    /// stamp lags, so reconnect is tied to the connection's own stale
-    /// pid rather than the one-shot atfork flag alone.
+    // stale-generation reconnect in `exchange` (fork_child_reset_if_needed).
+    /// Serializes the once-per-fork-child connection reset. See
+    /// `fork_child_reset_if_needed`.
+    fork_reset: SpinMutex<()>,
+    /// The [`FORK_GENERATION`] this handle's connections belong to, stored
+    /// when a reset has finished. The record is inherited across fork, where
+    /// the process's own generation has moved on, so every descendant runs
+    /// its own reset whatever its pid is.
     fork_generation: AtomicU64,
     /// The inherited root descriptor a fork child still owes a rebind
     /// for (-1 when none): the reset forgets the inherited root
@@ -289,6 +285,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         if path.as_os_str().is_empty() {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
+        let generation = FORK_GENERATION.load(Ordering::Acquire);
         Ok(Self {
             connection: ConnectionOwner::NativeConfiguration,
             config,
@@ -296,8 +293,8 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
             fd: AtomicI32::new(-1),
             transport: reverie_rpc_transport::RpcTransport::Socket,
             on_reconnect: |_, _| Err(io::Error::from_raw_os_error(libc::EPROTO)),
-            fork_reset: SpinMutex::new(None),
-            fork_generation: AtomicU64::new(0),
+            fork_reset: SpinMutex::new(()),
+            fork_generation: AtomicU64::new(generation),
             root_rebind_fd: AtomicI32::new(-1),
             #[cfg(feature = "exec-private-successor")]
             native_failed: AtomicBool::new(false),
@@ -309,6 +306,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
     /// This is config storage only; the real native entry owner still supplies
     /// the separate NativeRpc::local route and actual callback authority.
     pub fn from_native_local_configuration(config: Arc<G::Config>) -> Self {
+        let generation = FORK_GENERATION.load(Ordering::Acquire);
         Self {
             connection: ConnectionOwner::NativeConfiguration,
             config,
@@ -316,8 +314,8 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
             fd: AtomicI32::new(-1),
             transport: reverie_rpc_transport::RpcTransport::Socket,
             on_reconnect: |_, _| Err(io::Error::from_raw_os_error(libc::EPROTO)),
-            fork_reset: SpinMutex::new(None),
-            fork_generation: AtomicU64::new(0),
+            fork_reset: SpinMutex::new(()),
+            fork_generation: AtomicU64::new(generation),
             root_rebind_fd: AtomicI32::new(-1),
             #[cfg(feature = "exec-private-successor")]
             native_failed: AtomicBool::new(false),
@@ -433,7 +431,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         client: BlockingRpcClient<G, GuestRpcStream>,
         on_reconnect: ReconnectHook,
     ) -> io::Result<Self> {
-        let pid = current_id(libc::SYS_getpid)?;
+        let generation = FORK_GENERATION.load(Ordering::Acquire);
         let tid = current_id(libc::SYS_gettid)?;
         if client.tid() != tid {
             return Err(io::Error::other(
@@ -466,15 +464,15 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         Ok(Self {
             connection: ConnectionOwner::Ordinary(OrdinaryConnections::new(
                 tid.as_raw(),
-                RpcConnection::new(pid, 0, client),
+                RpcConnection::new(generation, client),
             )),
             config,
             path: Some(path.as_ref().to_path_buf()),
             fd: AtomicI32::new(fd),
             transport,
             on_reconnect,
-            fork_reset: SpinMutex::new(None),
-            fork_generation: AtomicU64::new(0),
+            fork_reset: SpinMutex::new(()),
+            fork_generation: AtomicU64::new(generation),
             root_rebind_fd: AtomicI32::new(-1),
             #[cfg(feature = "exec-private-successor")]
             native_failed: AtomicBool::new(false),
@@ -493,7 +491,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         reverie_rpc_transport::RpcTransport::from_env()
             .and_then(|selected| selected.require("mapped"))
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let pid = current_id(libc::SYS_getpid)?;
+        let generation = FORK_GENERATION.load(Ordering::Acquire);
         let tid = current_id(libc::SYS_gettid)?;
         let client = BlockingRpcClient::<G, GuestRpcStream>::from_connected_stream(
             GuestRpcStream::Mapped(stream),
@@ -504,15 +502,15 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         Ok(Self {
             connection: ConnectionOwner::Ordinary(OrdinaryConnections::new(
                 tid.as_raw(),
-                RpcConnection::new(pid, 0, client),
+                RpcConnection::new(generation, client),
             )),
             config,
             path: None,
             fd: AtomicI32::new(-1),
             transport: reverie_rpc_transport::RpcTransport::Mapped,
             on_reconnect,
-            fork_reset: SpinMutex::new(None),
-            fork_generation: AtomicU64::new(0),
+            fork_reset: SpinMutex::new(()),
+            fork_generation: AtomicU64::new(generation),
             root_rebind_fd: AtomicI32::new(-1),
             #[cfg(feature = "exec-private-successor")]
             native_failed: AtomicBool::new(false),
@@ -534,7 +532,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
             .and_then(|selected| selected.require("socket"))
             .map_err(|e| io::Error::other(e.to_string()))?;
         let path = path.as_ref().to_path_buf();
-        let pid = current_id(libc::SYS_getpid)?;
+        let generation = FORK_GENERATION.load(Ordering::Acquire);
         let tid = current_id(libc::SYS_gettid)?;
         let client = connect_ordinary::<G>(&path, tid, |_| Ok(()))
             .map_err(|error| io::Error::other(describe_rpc_error(&error)))?;
@@ -543,15 +541,15 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         Ok(Self {
             connection: ConnectionOwner::Ordinary(OrdinaryConnections::new(
                 tid.as_raw(),
-                RpcConnection::new(pid, 0, client),
+                RpcConnection::new(generation, client),
             )),
             config,
             path: Some(path),
             fd: AtomicI32::new(fd),
             transport,
             on_reconnect,
-            fork_reset: SpinMutex::new(None),
-            fork_generation: AtomicU64::new(0),
+            fork_reset: SpinMutex::new(()),
+            fork_generation: AtomicU64::new(generation),
             root_rebind_fd: AtomicI32::new(-1),
             #[cfg(feature = "exec-private-successor")]
             native_failed: AtomicBool::new(false),
@@ -579,7 +577,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
     /// the root descriptor is rebound by the leader's first fresh
     /// connection (see `root_rebind_fd`).
     ///
-    /// The two locks released here guard only a pid word and the
+    /// The two locks released here guard only the reset itself and the
     /// registry map header; the map's copied contents are never
     /// traversed afterwards (the reset leak-replaces the map), which
     /// is the data-consistency half of the force-unlock contract.
@@ -674,16 +672,26 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         }
         connections.insert(
             tid,
-            RpcConnection::new(pid, self.fork_generation.load(Ordering::Acquire), client),
+            RpcConnection::new(self.fork_generation.load(Ordering::Acquire), client),
         )
+    }
+
+    /// The generation this handle still owes a fork reset for, if any.
+    /// One place decides, for the reset itself and for the native route
+    /// that has to refuse while a reset is owed.
+    fn owed_fork_generation(&self) -> Option<u64> {
+        // The count grows in the child before its first thread-start
+        // callback, so no racing add can be missed here.
+        let generation = FORK_GENERATION.load(Ordering::Acquire);
+        (self.fork_generation.load(Ordering::Acquire) != generation).then_some(generation)
     }
 
     /// Once per fork child, before its first lazy connection exists:
     /// drain and close every inherited connection copy, and mark the
     /// next connection opened here as the new root. Keying connections
     /// by the *child's* tid alone would never run this (P2): the map
-    /// miss would open a fresh, pid-correct connection and `exchange`'s
-    /// pid-mismatch fork path would never fire, leaking the parent's
+    /// miss would open a fresh connection and `exchange`
+    /// would never see a stale connection, leaking the parent's
     /// sockets and leaving the root descriptor record pointing at an
     /// inherited copy. Doing the reset here, before any insert, also
     /// covers a fork that happened on a thread which had never sent.
@@ -691,18 +699,14 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         if matches!(self.connection, ConnectionOwner::NativeConfiguration) {
             return;
         }
-        // Common case (no fork): one atomic load, no lock, no syscall.
-        // The flag is set in the child before its first thread-start
-        // callback, so no racing store can be missed here.
-        if !FORKED_SINCE_LAST_RPC.load(Ordering::Acquire) {
+        // Common case (no fork): two atomic loads, no lock, no syscall.
+        let Some(generation) = self.owed_fork_generation() else {
+            return;
+        };
+        let _reset = self.fork_reset.lock();
+        if self.owed_fork_generation().is_none() {
             return;
         }
-        let mut done = self.fork_reset.lock();
-        let pid = current_id(libc::SYS_getpid).unwrap_or_else(|_| rpc_fatal(122));
-        if *done == Some(pid) {
-            return;
-        }
-        *done = Some(pid);
         // Both installed private domains already refuse fork/thread. A
         // retained native stream can never reconnect as ordinary I/O.
         #[cfg(feature = "exec-private-init")]
@@ -730,7 +734,9 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         }
         self.root_rebind_fd
             .store(self.fd.load(Ordering::Acquire), Ordering::Release);
-        self.fork_generation.fetch_add(1, Ordering::AcqRel);
+        // Last: a thread that sees this generation skips the lock, so the
+        // reset has to be complete by then.
+        self.fork_generation.store(generation, Ordering::Release);
     }
 
     /// Close and forget this thread's coordinator connection (thread
@@ -776,81 +782,27 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         }
         let thread = self.thread_connection();
         let connection = thread.try_lock().ok_or(RequestInFlight)?;
-        Ok(self.exchange(&thread, connection, message))
+        Ok(self.exchange(connection, message))
     }
 
-    /// One request and response on `connection`, reconnecting first in a
-    /// freshly forked child.
+    /// One request and response on `connection`.
     fn exchange(
         &self,
-        thread: &ThreadConnection<G>,
-        mut connection: crate::sync::SpinGuard<'_, RpcConnection<G>>,
+        connection: crate::sync::SpinGuard<'_, RpcConnection<G>>,
         message: G::Request,
     ) -> G::Response {
         #[cfg(feature = "exec-private-successor")]
         if self.native_failed.load(Ordering::Acquire) {
             rpc_fatal(reverie_rpc_transport::TOOL_RPC_FAILURE_EXIT_CODE);
         }
-        // Fork detection without a per-hop syscall: the common round-trip only
-        // reads the atfork flag and this connection's fork-generation stamp.
-        // The flag is set exclusively in a freshly forked child and the stamp
-        // lags on a connection inherited from the parent, so `getpid`/`gettid`
-        // are issued only when a fork has actually happened and the inherited
-        // connection may still belong to the parent. Reconnect then keys on
-        // the connection's own stale pid, not on either signal alone.
-        let generation = self.fork_generation.load(Ordering::Acquire);
-        let connection_unverified = connection.fork_generation != generation;
-        if FORKED_SINCE_LAST_RPC.swap(false, Ordering::AcqRel) || connection_unverified {
-            // C1 PR1: a mapped endpoint must never be duplicated by fork
-            // (SPSC contract). Refuse by name (exit 124) instead of
-            // operating the inherited copy; PR2 delivers fresh pairs.
-            #[cfg(target_os = "linux")]
-            if self.transport == reverie_rpc_transport::RpcTransport::Mapped {
-                rpc_fatal(124);
-            }
-            // Both installed private domains already refuse fork/thread. A
-            // retained native stream can never reconnect as ordinary I/O.
-            #[cfg(feature = "exec-private-init")]
-            if super::exec_private::active() {
-                rpc_fatal(reverie_rpc_transport::TOOL_RPC_FAILURE_EXIT_CODE);
-            }
-            let pid = current_id(libc::SYS_getpid).unwrap_or_else(|_| rpc_fatal(122));
-            if connection.pid != pid {
-                let tid = current_id(libc::SYS_gettid).unwrap_or_else(|_| rpc_fatal(122));
-                // Sibling threads do not exist in this child: close
-                // every inherited sibling connection copy here.
-                let drained = self.connection.ordinary().drain_except(tid.as_raw());
-                close_drained_connections(drained);
-                // The new connection is recorded as the coordinator's
-                // before the placement unblocks signals, so a guest handler
-                // run then already finds it protected. The reconnect hook
-                // (which rebinds the reserved root descriptor) runs only
-                // when this connection is the root one; a per-thread
-                // connection re-registers in the connection set instead.
-                let path = self.path.as_deref().unwrap_or_else(|| rpc_fatal(123));
-                let was_root = self.fd.load(Ordering::Acquire) == thread.fd();
-                let client = connect_ordinary::<G>(path, tid, |new_fd| {
-                    if was_root {
-                        let old_fd = self.fd.swap(new_fd, Ordering::AcqRel);
-                        (self.on_reconnect)(old_fd, new_fd)
-                    } else {
-                        crate::guest::protect::register_coordinator_conn_fd(new_fd)
-                    }
-                })
-                .unwrap_or_else(|_| rpc_fatal(reverie_rpc_transport::TOOL_RPC_FAILURE_EXIT_CODE));
-                if !was_root {
-                    crate::guest::protect::unregister_coordinator_conn_fd(thread.fd());
-                }
-                let inherited = std::mem::replace(
-                    &mut *connection,
-                    RpcConnection::new(pid, generation, client),
-                );
-                thread.set_fd(connection.client.as_raw_fd());
-                let (_, _, stream) = inherited.client.into_parts();
-                close_inherited_stream(stream);
-            } else {
-                connection.fork_generation = generation;
-            }
+        // Every caller reaches here through `thread_connection`, which runs
+        // the reset first, and the reset forgets every inherited connection.
+        // A stale connection here therefore means a reset was missed, and
+        // comparing with the process's own count is what can notice that.
+        // The run ends by name rather than reconnecting beside live siblings
+        // or operating a parent's socket.
+        if connection.fork_generation != FORK_GENERATION.load(Ordering::Acquire) {
+            rpc_fatal(reverie_rpc_transport::TOOL_RPC_FAILURE_EXIT_CODE);
         }
         match connection.client.try_send_rpc(message) {
             Ok(response) => response,
@@ -896,31 +848,11 @@ fn close_inherited_fd(fd: libc::c_int) {
     drop(blocked);
 }
 
-/// Close this child's copy of a parent connection's stream, with every
-/// signal blocked until the number has been checked: a close a guest
-/// seccomp filter faked leaves that number open, and the runtime then
-/// keeps it as its own, so it is neither reachable nor unreported.
-fn close_inherited_stream(stream: GuestRpcStream) {
-    match stream {
-        GuestRpcStream::Ordinary(stream) => {
-            close_inherited_fd(stream.into_raw_fd());
-        }
-        // Not reached for mapped either: the fork branch refuses mapped
-        // (124) before reconnecting. Defensive.
-        #[cfg(target_os = "linux")]
-        GuestRpcStream::Mapped(stream) => drop(stream),
-        // Not reached on the ordinary path: connect_ordinary builds only
-        // Ordinary streams. Dropped as before, without the survivor check.
-        #[cfg(feature = "exec-private-init")]
-        GuestRpcStream::Native(stream) => drop(stream),
-    }
-}
-
 #[reverie::tool]
 impl<G: GlobalTool> GlobalRPC<G> for CoordinatorRpc<G> {
     async fn send_rpc(&self, message: G::Request) -> G::Response {
         let thread = self.thread_connection();
-        self.exchange(&thread, thread.lock(), message)
+        self.exchange(thread.lock(), message)
     }
 
     fn config(&self) -> &G::Config {

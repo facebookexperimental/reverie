@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use reverie::GlobalTool;
 
 use super::CoordinatorRpc;
-use super::FORKED_SINCE_LAST_RPC;
+use super::FORK_GENERATION;
 use super::RpcConnection;
 use crate::sync::SpinGuard;
 use crate::trap::raw_syscall6;
@@ -119,10 +119,10 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         // checks below compare against its connect-time stamps, and a
         // fork child must meet Owner refusal (its stamps are the
         // parent's), not a reconnect. Ordinary sends own fork reset.
-        // The flag is checked before any snapshot: in a fork child
+        // An owed reset is checked before any snapshot: in a fork child
         // the by_tid map is a copied, possibly mid-rehash map that
         // must not be walked at all on the way to this refusal.
-        if FORKED_SINCE_LAST_RPC.load(Ordering::Acquire) {
+        if self.owed_fork_generation().is_some() {
             return Err(NativeFrameError::Owner);
         }
         let connection_arc = match &self.connection {
@@ -152,7 +152,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         if self.native_failed.load(Ordering::Acquire) {
             return Err(NativeFrameError::Poisoned);
         }
-        if !crate::trap::fixed_gates_published() || FORKED_SINCE_LAST_RPC.load(Ordering::Acquire) {
+        if !crate::trap::fixed_gates_published() || self.owed_fork_generation().is_some() {
             return Err(NativeFrameError::Owner);
         }
         let pid = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
@@ -160,7 +160,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         let fd = connection.client.as_raw_fd();
         if pid <= 0
             || pid != tid
-            || pid != i64::from(connection.pid.as_raw())
+            || connection.fork_generation != FORK_GENERATION.load(Ordering::Acquire)
             || tid != i64::from(connection.client.tid().as_raw())
             || fd < 0
             || fd != self.fd.load(Ordering::Acquire)
@@ -479,13 +479,18 @@ mod tests {
                     Some(NativeFrameError::InFlight)
                 );
                 drop(guard);
-                FORKED_SINCE_LAST_RPC.store(true, Ordering::Release);
+                let generation = FORK_GENERATION.load(Ordering::Acquire);
+                let handle = rpc.fork_generation.load(Ordering::Acquire);
+                FORK_GENERATION.fetch_add(1, Ordering::AcqRel);
                 assert_eq!(
                     unsafe { rpc.exchange_native_frame(b"seal", &mut reply) }.err(),
                     Some(NativeFrameError::Owner)
                 );
-                assert!(FORKED_SINCE_LAST_RPC.load(Ordering::Acquire));
-                FORKED_SINCE_LAST_RPC.store(false, Ordering::Release);
+                // The refusal settles nothing: both counts stay where they
+                // were, so the ordinary reset is still owed afterwards.
+                assert_eq!(FORK_GENERATION.load(Ordering::Acquire), generation + 1);
+                assert_eq!(rpc.fork_generation.load(Ordering::Acquire), handle);
+                FORK_GENERATION.fetch_sub(1, Ordering::AcqRel);
                 let fd = rpc.fd.swap(-1, Ordering::AcqRel);
                 assert_eq!(
                     unsafe { rpc.exchange_native_frame(b"seal", &mut reply) }.err(),
