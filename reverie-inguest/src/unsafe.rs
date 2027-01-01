@@ -726,7 +726,18 @@ pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os:
 /// core limit of 1 aborts even a piped core_pattern. Only the soft limit moves,
 /// and never above the hard one, which an unprivileged process can't raise. (A
 /// process made undumpable instead could not read its own /proc files.)
-#[cfg(all(test, feature = "launcher"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "launcher",
+        all(
+            feature = "coordinator-rpc",
+            feature = "rcb-clock",
+            feature = "fixed-syscall-gates",
+            target_arch = "x86_64"
+        )
+    )
+))]
 pub(crate) fn start_test_process() {
     // SAFETY: nothing in this process uses a descriptor it inherited, except
     // the standard three.

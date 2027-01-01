@@ -173,7 +173,7 @@ fn recorded_slot_fd(slot: u64) -> Option<libc::c_int> {
     (slot != 0).then_some(slot as u32 as libc::c_int)
 }
 
-fn current_pid() -> libc::pid_t {
+pub(super) fn current_pid() -> libc::pid_t {
     unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) as libc::pid_t }
 }
 /// The message the runtime sends on the Tool output socket if it ever has to
@@ -1188,6 +1188,26 @@ fn copy_from_guest(
     buffer: &mut [u8],
     guest_pkru: Option<u32>,
 ) -> Result<(), i64> {
+    let copied = count_from_guest(pid, address, buffer, guest_pkru);
+    if copied == buffer.len() as i64 {
+        Ok(())
+    } else if copied < 0 {
+        Err(copied)
+    } else {
+        Err(-i64::from(libc::EFAULT))
+    }
+}
+
+/// [`copy_from_guest`]'s call, with its result as it is: the bytes copied, or a
+/// negative errno. Linux copies none of a nonempty buffer only with an errno,
+/// so 0 is a filter's answer in its place. The steady state's filter-program
+/// screen (`guest::host`) needs that difference.
+pub(super) fn count_from_guest(
+    pid: u64,
+    address: u64,
+    buffer: &mut [u8],
+    guest_pkru: Option<u32>,
+) -> i64 {
     let source = libc::iovec {
         iov_base: address as *mut libc::c_void,
         iov_len: buffer.len(),
@@ -1206,17 +1226,8 @@ fn copy_from_guest(
     ];
     // SAFETY: the iovecs and the buffer are this frame's and outlive the
     // call; the kernel writes only `buffer`.
-    let copied = unsafe {
-        crate::trap::raw_syscall6_with_result(libc::SYS_process_vm_writev, args, guest_pkru)
-    }
-    .result;
-    if copied == buffer.len() as i64 {
-        Ok(())
-    } else if copied < 0 {
-        Err(copied)
-    } else {
-        Err(-i64::from(libc::EFAULT))
-    }
+    unsafe { crate::trap::raw_syscall6_with_result(libc::SYS_process_vm_writev, args, guest_pkru) }
+        .result
 }
 
 /// Writes `bytes` to guest memory at `address` the way Linux writes the

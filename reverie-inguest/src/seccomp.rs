@@ -89,6 +89,25 @@ const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_RET_K: u16 = 0x06;
 
+/// Whether a seccomp `program` may read the calling instruction pointer: an
+/// instruction that loads a 32-bit word of `struct seccomp_data` at its
+/// `instruction_pointer` offsets (`BPF_LD | BPF_W | BPF_ABS` with `k` 8 or
+/// 12). The test is syntactic, so it misses no program Linux accepts that
+/// reads the pointer: a seccomp program reads `seccomp_data` only by that load
+/// at an aligned offset below 64, and Linux refuses every other load from it
+/// (Linux 7.1.3 kernel/seccomp.c `seccomp_check_filter`). It is not exact the
+/// other way: such a load counts even where the program can never reach it,
+/// so a program that never reads the pointer can be counted. A program without
+/// such a load decides a call the same way at any address.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn program_reads_instruction_pointer(program: &[libc::sock_filter]) -> bool {
+    program.iter().any(|instruction| {
+        instruction.code == BPF_LD_W_ABS
+            && (instruction.k == SECCOMP_DATA_IP_LOW_OFFSET
+                || instruction.k == SECCOMP_DATA_IP_HIGH_OFFSET)
+    })
+}
+
 /// The address range of the trusted syscall gate.
 ///
 /// Both addresses must live in the same 4 GiB half so the classic-BPF filter
