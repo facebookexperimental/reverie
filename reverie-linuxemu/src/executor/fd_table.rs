@@ -243,7 +243,7 @@ impl FileTableState {
                         .unwrap_or_else(|| {
                             Arc::new(crate::elf::FdEntry::sharing(state.mint_description()))
                         }),
-                    native_poll: state.native_poll_fds.get(&fd).cloned(),
+                    native_poll: task.and_then(|s| s.native_poll.clone()),
                     pipe_owner: state.pipe_owners.get(&fd).cloned(),
                     host_pty: state.host_ptys.get(&fd).cloned(),
                     guest_pidfd: state
@@ -544,10 +544,6 @@ impl FileTableState {
                 .all(|fd| slots.contains_key(fd))
             && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
-            && state
-                .native_poll_fds
-                .keys()
-                .all(|fd| slots.contains_key(fd))
             && state.pipe_owners.keys().all(|fd| slots.contains_key(fd))
             && state.guest_pidfds.keys().all(|fd| slots.contains_key(fd))
             && state.fdinfo_files.keys().all(|fd| slots.contains_key(fd))
@@ -567,7 +563,7 @@ impl FileTableState {
                             == state.synthetic_proc_nofollow_fds.contains(fd)
                         && slot.proc_inode == task.proc_inode
                         && Arc::ptr_eq(&slot.entry_id, &task.entry)
-                        && same(slot.native_poll.as_ref(), state.native_poll_fds.get(fd))
+                        && same(slot.native_poll.as_ref(), task.native_poll.as_ref())
                         && same(slot.pipe_owner.as_ref(), state.pipe_owners.get(fd))
                         && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
                         && same(slot.fdinfo.as_ref(), state.fdinfo_files.get(fd))
@@ -669,17 +665,13 @@ impl FileTableState {
                         entry: slot.entry_id.clone(),
                         carrier: slot.carrier,
                         proc_inode: slot.proc_inode,
+                        native_poll: slot.native_poll.clone(),
                     },
                 )
             })
             .collect();
         state.epoll_domain.clone_from(&self.epoll_domain);
         state.poll_table_id.clone_from(&self.poll_table_id);
-        state.native_poll_fds = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.native_poll.clone().map(|b| (fd, b)))
-            .collect();
         state.host_ptys = self
             .slots
             .iter()
@@ -894,7 +886,7 @@ impl ForkDescriptors {
                 fd_entry_ids: &state.entries(),
                 epoll_domain: &state.epoll_domain,
                 poll_table_id: &state.poll_table_id,
-                native_poll_fds: &state.native_poll_fds,
+                native_poll_fds: &state.native_poll_fds(),
                 pipe_owners: &state.pipe_owners,
                 host_ptys: &state.host_ptys,
                 guest_pidfds: &guest_pidfds,

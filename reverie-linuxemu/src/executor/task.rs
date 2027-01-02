@@ -1578,7 +1578,14 @@ impl ElfExecutor {
         // The fork helper made private-table bindings. CLONE_FILES instead
         // shares logical entry lifetime with the authoritative parent table.
         state.poll_table_id = self.state.poll_table_id.clone();
-        state.native_poll_fds = self.state.native_poll_fds.clone();
+        for s in state.slots.values_mut() {
+            s.native_poll = None;
+        }
+        for (fd, b) in self.state.native_poll_fds() {
+            state
+                .set_native_poll(fd, Some(b))
+                .expect("thread install: a poll binding without its slot");
+        }
         state.signal_transaction = self.state.signal_transaction.clone();
         state.thread_signals = self.state.thread_signals.for_clone_thread();
         state.thread_signals.lock().observe_ignored = observe_ignored;
@@ -1993,7 +2000,6 @@ impl ElfExecutor {
         // each one's description, so they keep theirs until it closes them.
         self.state.private_copy_gate.close(std::iter::empty());
         self.state.slots.clear();
-        self.state.native_poll_fds.clear();
         self.state.retired_epolls.clear();
         self.state.pipe_owners.clear();
         self.state.host_ptys.clear();
@@ -2086,7 +2092,6 @@ impl ElfExecutor {
             .close(retired.values().chain(stdin.as_ref()));
         self.state.slots.clear();
         // Snapshot retirement is not a logical close in a surviving table.
-        self.state.native_poll_fds.clear();
         self.state.retired_epolls.clear();
         self.state.pipe_owners.clear();
         self.state.host_ptys.clear();

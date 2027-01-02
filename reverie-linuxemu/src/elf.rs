@@ -1484,6 +1484,7 @@ pub(crate) struct SnapshotSlot {
     pub(crate) entry: std::sync::Arc<FdEntry>,
     pub(crate) carrier: crate::executor::Carrier,
     pub proc_inode: Option<u64>,
+    pub native_poll: Option<std::sync::Arc<crate::executor::NativePollBinding>>,
 }
 
 /// A setter met a closed descriptor. Callers end the call with
@@ -1676,8 +1677,6 @@ pub struct LoadedStaticElf {
     pub(crate) slots: std::collections::BTreeMap<i32, SnapshotSlot>,
     pub(crate) epoll_domain: std::sync::Arc<std::sync::Mutex<crate::executor::EpollDomain>>,
     pub(crate) poll_table_id: std::sync::Arc<crate::executor::NativePollTable>,
-    pub(crate) native_poll_fds:
-        std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::NativePollBinding>>,
     /// The epoll entries this task's current call retired, each as a hold
     /// on its epoll (`NativePollBinding::retire`), released when the call
     /// ends, after its publication has left any copy of them that another
@@ -1852,6 +1851,30 @@ impl LoadedStaticElf {
             .map(|s| s.proc_inode = inode)
             .ok_or(ClosedDescriptor)
     }
+    pub(crate) fn native_poll_fds(
+        &self,
+    ) -> std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::NativePollBinding>> {
+        self.slots
+            .iter()
+            .filter_map(|(&fd, s)| s.native_poll.clone().map(|b| (fd, b)))
+            .collect()
+    }
+    pub(crate) fn native_poll(
+        &self,
+        fd: i32,
+    ) -> Option<std::sync::Arc<crate::executor::NativePollBinding>> {
+        self.slot(fd).and_then(|s| s.native_poll.clone())
+    }
+    pub(crate) fn set_native_poll(
+        &mut self,
+        fd: i32,
+        b: Option<std::sync::Arc<crate::executor::NativePollBinding>>,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.native_poll = b)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
         if let Some(s) = self.slots.get_mut(&fd) {
             s.entry = entry;
@@ -1862,6 +1885,7 @@ impl LoadedStaticElf {
                     entry,
                     carrier: Default::default(),
                     proc_inode: None,
+                    native_poll: None,
                 },
             );
         }
@@ -1997,7 +2021,7 @@ impl LoadedStaticElf {
         let (_binding, retired) = {
             let domain = self.epoll_domain.clone();
             let _proof = domain.lock().expect("KVM epoll provenance lock poisoned");
-            let binding = self.native_poll_fds.remove(&fd);
+            let binding = self.slots.get_mut(&fd).and_then(|s| s.native_poll.take());
             let retired = binding.as_ref().and_then(|binding| binding.retire());
             (binding, retired)
         };
@@ -2138,13 +2162,13 @@ impl LoadedStaticElf {
                             entry,
                             carrier: carriers.get(&fd).copied().unwrap_or_default(),
                             proc_inode: proc_files.get(&fd).copied(),
+                            native_poll: native_poll_fds.get(&fd).cloned(),
                         },
                     )
                 })
                 .collect(),
             epoll_domain,
             poll_table_id,
-            native_poll_fds,
             retired_epolls: Vec::new(),
             cloexec_fds,
             closed_standard_fds,
@@ -2188,6 +2212,7 @@ impl LoadedStaticElf {
         let regular_create_directory_policy = previous.regular_create_directory_policy;
         let host_vm_facts = previous.host_vm_facts;
         let system_identity = previous.system_identity.clone();
+        let native_poll_fds = previous.native_poll_fds();
         let cloexec_fds = previous.cloexec_fds;
         // The close-on-exec bindings drop once the epoll domain lock, a leaf,
         // is released, and their epoll entries join the call's retired ones,
@@ -2195,25 +2220,18 @@ impl LoadedStaticElf {
         // pidfd registrations (`EpollIdentity`).
         let mut retired_bindings = Vec::new();
         let mut retired_epolls = previous.retired_epolls;
-        let native_poll_fds = {
+        {
             let _proof = previous
                 .epoll_domain
                 .lock()
                 .expect("KVM epoll provenance lock poisoned");
-            previous
-                .native_poll_fds
-                .into_iter()
-                .filter_map(|(fd, binding)| {
-                    if cloexec_fds.contains(&fd) {
-                        retired_epolls.extend(binding.retire());
-                        retired_bindings.push(binding);
-                        None
-                    } else {
-                        Some((fd, binding))
-                    }
-                })
-                .collect()
-        };
+            for (fd, binding) in native_poll_fds {
+                if cloexec_fds.contains(&fd) {
+                    retired_epolls.extend(binding.retire());
+                    retired_bindings.push(binding);
+                }
+            }
+        }
         drop(retired_bindings);
         self.retired_epolls.extend(retired_epolls);
         let mut retired = Vec::new();
@@ -2393,7 +2411,6 @@ impl LoadedStaticElf {
         self.slots = slots;
         self.epoll_domain = previous.epoll_domain;
         self.poll_table_id = previous.poll_table_id;
-        self.native_poll_fds = native_poll_fds;
         self.cloexec_fds = std::collections::BTreeSet::new();
         self.closed_standard_fds = closed_standard_fds;
         self.children = previous.children;
@@ -3294,7 +3311,6 @@ fn load_executable(
         slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),
         poll_table_id: Default::default(),
-        native_poll_fds: Default::default(),
         retired_epolls: Vec::new(),
         cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),

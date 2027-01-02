@@ -858,7 +858,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),
         poll_table_id: Default::default(),
-        native_poll_fds: Default::default(),
         retired_epolls: Vec::new(),
         cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
@@ -24101,11 +24100,11 @@ mod tests {
     fn epoll_pwait2_fork_and_shared_snapshot_lifetimes_are_distinct() {
         let mut f = FdinfoFixture::new(false);
         let (ep, event) = epoll_lifecycle_pair(&mut f);
-        let parent_binding = f.executor.state.native_poll_fds[&(event as i32)].clone();
+        let parent_binding = f.executor.state.native_poll(event as i32).unwrap();
         epoll_lifecycle_wait(&mut f.executor, &mut f.memory, ep, 1);
 
         let mut private = f.executor.fork_child(2, false, false).unwrap();
-        let private_binding = private.state.native_poll_fds[&(event as i32)].clone();
+        let private_binding = private.state.native_poll(event as i32).unwrap();
         assert!(!Arc::ptr_eq(&parent_binding, &private_binding));
         assert!(!Arc::ptr_eq(
             &f.executor.state.poll_table_id,
@@ -24139,7 +24138,7 @@ mod tests {
         let mut snapshot = f.executor.thread_child(3).unwrap();
         assert!(Arc::ptr_eq(
             &parent_binding,
-            &snapshot.state.native_poll_fds[&(event as i32)],
+            &snapshot.state.native_poll(event as i32).unwrap(),
         ));
         assert!(Arc::ptr_eq(&f.executor.file_table, &snapshot.file_table));
         assert!(Arc::ptr_eq(
@@ -24172,7 +24171,7 @@ mod tests {
         );
         assert!(Arc::ptr_eq(
             &parent_binding,
-            &f.executor.state.native_poll_fds[&(event as i32)],
+            &f.executor.state.native_poll(event as i32).unwrap(),
         ));
         assert!(!parent_binding.live.load(Ordering::SeqCst));
         epoll_lifecycle_wait(
@@ -24195,7 +24194,7 @@ mod tests {
             // Closing the original epoll binding does not retire the description
             // still held by its dup. No watched target binding has changed yet.
             epoll_lifecycle_wait(&mut f.executor, &mut f.memory, alias, 1);
-            let old = f.executor.state.native_poll_fds[&(event as i32)].clone();
+            let old = f.executor.state.native_poll(event as i32).unwrap();
             // Fill the just-closed epoll's number, so the subsequent close/reopen
             // control deterministically reuses exactly the watched target number.
             let replacement = f.call(
@@ -24221,7 +24220,7 @@ mod tests {
                     event
                 );
             }
-            let current = &f.executor.state.native_poll_fds[&(event as i32)];
+            let current = &f.executor.state.native_poll(event as i32).unwrap();
             assert!(!Arc::ptr_eq(&old, current));
             assert!(!old.live.load(Ordering::SeqCst));
             assert!(current.live.load(Ordering::SeqCst));
@@ -24263,9 +24262,9 @@ mod tests {
         let table = f.executor.state.poll_table_id.clone();
         let domain = f.executor.state.epoll_domain.clone();
         let surviving = [surviving_ep, surviving_event, invalidated_ep]
-            .map(|fd| (fd, f.executor.state.native_poll_fds[&(fd as i32)].clone()));
+            .map(|fd| (fd, f.executor.state.native_poll(fd as i32).unwrap()));
         let retired = [cloexec_event, cloexec_ep]
-            .map(|fd| (fd, f.executor.state.native_poll_fds[&(fd as i32)].clone()));
+            .map(|fd| (fd, f.executor.state.native_poll(fd as i32).unwrap()));
         f.executor
             .replace_after_exec(test_state(&f.root.0))
             .unwrap();
@@ -24275,12 +24274,12 @@ mod tests {
             assert!(binding.live.load(Ordering::SeqCst));
             assert!(Arc::ptr_eq(
                 &binding,
-                &f.executor.state.native_poll_fds[&(fd as i32)],
+                &f.executor.state.native_poll(fd as i32).unwrap(),
             ));
         }
         for (fd, binding) in retired {
             assert!(!binding.live.load(Ordering::SeqCst));
-            assert!(!f.executor.state.native_poll_fds.contains_key(&(fd as i32)));
+            assert!(!f.executor.state.native_poll(fd as i32).is_some());
             assert_eq!(
                 f.call(
                     libc::SYS_fcntl,

@@ -785,8 +785,7 @@ pub(super) fn native_poll_description(
     fd: i32,
 ) -> Option<NativePollDescription> {
     state
-        .native_poll_fds
-        .get(&fd)
+        .native_poll(fd)
         .map(|binding| binding.description.clone())
 }
 
@@ -796,8 +795,8 @@ pub(super) fn install_native_poll_description(
     description: NativePollDescription,
 ) {
     state
-        .native_poll_fds
-        .insert(fd, NativePollBinding::new(description));
+        .set_native_poll(fd, Some(NativePollBinding::new(description)))
+        .expect("a poll binding is set on a descriptor the call just installed");
 }
 
 impl EpollProof {
@@ -1664,7 +1663,7 @@ fn host_epoll_ctl(
         Some(NativePollDescription::Epoll(identity)) => Some(identity),
         _ => None,
     };
-    let target_binding = state.native_poll_fds.get(&(args[2] as i32)).cloned();
+    let target_binding = state.native_poll(args[2] as i32);
     let captured = output_alias(state, args[2] as i32).is_some();
     let mut domain = state
         .epoll_domain
@@ -1874,7 +1873,7 @@ pub(super) fn epoll_pwait2<M: GuestMemoryAccess<Error = crate::Error>>(
     if let Err(error) = validate_guest_iovec_address(args[1], count as usize * event_size) {
         return error;
     }
-    let Some(binding) = state.native_poll_fds.get(&guest_fd) else {
+    let Some(binding) = state.native_poll(guest_fd) else {
         return negative_errno(libc::ENOSYS);
     };
     if matches!(binding.description, NativePollDescription::EventFd(_)) {
@@ -1885,7 +1884,7 @@ pub(super) fn epoll_pwait2<M: GuestMemoryAccess<Error = crate::Error>>(
             .epoll_domain
             .lock()
             .expect("KVM epoll provenance lock poisoned");
-        let Some(bound) = epoll_pwait2_bound(&domain, state, binding) else {
+        let Some(bound) = epoll_pwait2_bound(&domain, state, &binding) else {
             return negative_errno(libc::ENOSYS);
         };
         (count as usize).min(bound).max(1)
@@ -1901,7 +1900,7 @@ pub(super) fn epoll_pwait2<M: GuestMemoryAccess<Error = crate::Error>>(
             .epoll_domain
             .lock()
             .expect("KVM epoll provenance lock poisoned");
-        match epoll_pwait2_bound(&domain, state, binding) {
+        match epoll_pwait2_bound(&domain, state, &binding) {
             Some(bound) if (count as usize).min(bound).max(1) <= capacity => {
                 let host_count = (count as usize).min(bound).max(1);
                 let timeout = libc::timespec {
