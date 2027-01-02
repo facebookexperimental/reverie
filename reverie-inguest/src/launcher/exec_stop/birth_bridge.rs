@@ -87,6 +87,64 @@ pub struct BridgeConfig {
     pub registry_nonce: [u8; 32],
     /// Which single path consumes the initial image.
     pub initial: InitialMode,
+    /// A test-made lifecycle table and the pipe whose write end the
+    /// guest keeps. Production runs pass `None` and record nothing.
+    /// The caller puts the write end in the prepared exec's inherited
+    /// descriptors; the bridge keeps the read end.
+    pub lifecycle: Option<LifecycleRun>,
+}
+
+/// One run's table and the read end that says it has ended.
+#[derive(Clone)]
+pub struct LifecycleRun {
+    /// The shared table.
+    pub table: &'static crate::fork::lifecycle_table::LifecycleTable,
+    /// The memfd a guest maps to share it.
+    pub table_file: std::sync::Arc<std::fs::File>,
+    /// The pipe's read end.
+    pub ended: std::sync::Arc<std::fs::File>,
+}
+impl std::fmt::Debug for LifecycleRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LifecycleRun(..)")
+    }
+}
+impl LifecycleRun {
+    /// Makes the table and the pipe, answering the write end for the
+    /// caller to inherit into the guest. The caller must drop that write
+    /// end once the guest has spawned: the prepared exec only borrows it,
+    /// and a copy kept here would hold the pipe open past every
+    /// descendant, so `finish` would never see the run end. The bridge
+    /// can't drop it, because it never owns it.
+    pub fn new() -> std::io::Result<(Self, std::fs::File)> {
+        // No close-on-exec where it matters: `adopt_lifecycle_pipe`
+        // duplicates the write end with plain F_DUPFD in the guest.
+        let (ended, writing) = std::io::pipe()?;
+        let table_file = crate::r#unsafe::lifecycle_memfd()?;
+        Ok((
+            Self {
+                table: crate::r#unsafe::lifecycle_table_file(&table_file)?,
+                table_file: std::sync::Arc::new(table_file),
+                ended: std::sync::Arc::new(std::os::fd::OwnedFd::from(ended).into()),
+            },
+            std::os::fd::OwnedFd::from(writing).into(),
+        ))
+    }
+    /// Waits for every descendant to go, then closes what's open. It
+    /// returns only once every write end has gone, the caller's included.
+    pub fn finish(&self) {
+        use std::io::Read;
+        let mut byte = [0; 1];
+        loop {
+            match (&*self.ended).read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        crate::fork::lifecycle_table::finish_run(self.table);
+    }
 }
 
 /// Bridge failure: either the supervisor's own launch failure
@@ -127,6 +185,7 @@ struct BridgeCore {
     config_digest: [u8; 32],
     initial: InitialMode,
     receipt: CleanupReceipt,
+    lifecycle: Option<LifecycleRun>,
 }
 
 impl BridgeCore {
@@ -347,6 +406,12 @@ impl<'fd> BirthBridge<'fd> {
         }
         let retained_receipt = receipt.clone();
         let watched = Supervisor::spawn_watched(request, receipt).map_err(BridgeError::Launch)?;
+        if let Some(run) = &config.lifecycle
+            && let Some(slot) = run.table.reserve_task(None)
+        {
+            run.table.claim_task(slot, watched.pid().as_raw());
+            run.table.set_first(slot);
+        }
         let admitted = Admitted {
             process_id: watched.pid().as_raw(),
         };
@@ -395,6 +460,7 @@ impl<'fd> BirthBridge<'fd> {
                 config_digest: config.config_digest,
                 initial: config.initial,
                 receipt: retained_receipt,
+                lifecycle: config.lifecycle,
             },
             initial_seen: false,
         })
@@ -452,7 +518,14 @@ impl<'fd> BirthBridge<'fd> {
         } = self;
         match watched.wait_next() {
             Ok(WatchedStep::Finished(outcome)) => match core.verdict_terminal() {
-                Ok(()) => Ok(BridgeStep::Finished(outcome)),
+                Ok(()) => {
+                    // The first process has ended; the pipe says when
+                    // its descendants have too.
+                    if let Some(run) = &core.lifecycle {
+                        run.finish();
+                    }
+                    Ok(BridgeStep::Finished(outcome))
+                }
                 Err(error) => Err(BridgeError::Verdict { outcome, error }),
             },
             Ok(WatchedStep::Exec(stop)) if !initial_seen => {
@@ -462,6 +535,14 @@ impl<'fd> BirthBridge<'fd> {
                 })))
             }
             Ok(WatchedStep::Exec(stop)) => {
+                // The supervisor is the only witness of success, since
+                // the forwarding thread never came back.
+                if let Some(run) = &core.lifecycle {
+                    crate::fork::lifecycle_table::image_replaced_by_pid(
+                        run.table,
+                        core.admitted.process_id,
+                    );
+                }
                 let stop = *stop;
                 match stop.duplicate_birth_pidfd() {
                     Err(error) => Err(core.fail_stop(stop, error)),
@@ -868,6 +949,7 @@ mod tests {
             config_digest: [3u8; 32],
             registry_nonce: [7u8; 32],
             initial: InitialMode::HostConsumed,
+            lifecycle: None,
         }
     }
 
@@ -878,6 +960,7 @@ mod tests {
             initial: InitialMode::RpcRedeemed {
                 initial_redemption: b"initial-only".to_vec(),
             },
+            lifecycle: None,
         }
     }
 
@@ -895,7 +978,7 @@ mod tests {
         spawn_bridge_req(config, request("/bin/sh", &["sh", "-c", "exec /bin/true"]))
     }
 
-    fn spawn_bridge_req(config: BridgeConfig, req: PreparedExec<'static>) -> BirthBridge<'static> {
+    fn spawn_bridge_req<'fd>(config: BridgeConfig, req: PreparedExec<'fd>) -> BirthBridge<'fd> {
         BirthBridge::spawn_watched(req, CleanupReceipt::default(), Some(config)).unwrap()
     }
 
@@ -919,7 +1002,7 @@ mod tests {
         (req, marker)
     }
 
-    fn expect_initial(step: BridgeStep<'static>) -> BridgeInitialStop<'static> {
+    fn expect_initial<'fd>(step: BridgeStep<'fd>) -> BridgeInitialStop<'fd> {
         match step {
             BridgeStep::InitialExec(stop) => *stop,
             BridgeStep::SuccessorExec(_) => panic!("expected initial exec, got successor exec"),
@@ -927,7 +1010,7 @@ mod tests {
         }
     }
 
-    fn expect_successor(step: BridgeStep<'static>) -> BridgeRecordedStop<'static> {
+    fn expect_successor<'fd>(step: BridgeStep<'fd>) -> BridgeRecordedStop<'fd> {
         match step {
             BridgeStep::SuccessorExec(stop) => *stop,
             BridgeStep::InitialExec(_) => panic!("expected successor exec, got initial exec"),
@@ -1595,5 +1678,62 @@ mod tests {
             .stage_snapshot(admitted, frame_tool_state(b"after-rearm").unwrap())
             .unwrap();
         bridge.cancel().unwrap();
+    }
+
+    #[test]
+    fn finish_returns_once_the_caller_drops_the_write_end() {
+        let (run, writing) = LifecycleRun::new().unwrap();
+        run.table.reserve_task(None);
+        run.table.claim_task(0, 100);
+        drop(writing);
+        run.finish();
+        assert!(
+            run.table.task_full(0).unwrap().4.is_some(),
+            "the census closed what the run left open"
+        );
+    }
+
+    /// The watched row's witness. The supervisor cloned this child
+    /// itself, so the exec it catches is real, and the table has to
+    /// show the root claimed and its image replaced. A contract
+    /// scenario on a libtest thread can't do this.
+    #[test]
+    fn an_exec_without_a_runtime_records_no_call() {
+        use std::os::fd::AsFd;
+        let (run, write_end) = LifecycleRun::new().unwrap();
+        let table = run.table;
+        let table_file = run.table_file.clone();
+        let mut config = host_config();
+        config.lifecycle = Some(run);
+        let arguments: Vec<OsString> = ["sh", "-c", "exec /bin/true"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let req = PreparedExec::new(
+            Path::new("/bin/sh"),
+            &arguments,
+            &[],
+            None,
+            vec![write_end.as_fd(), table_file.as_fd()],
+        )
+        .unwrap();
+        let bridge = spawn_bridge_req(config, req);
+        let pid = bridge.pid().as_raw();
+        let initial = expect_initial(bridge.wait_next().unwrap());
+        initial.record_mapped_initial_consumed().unwrap();
+        let bridge = initial.rearm_and_resume(|task, _, _| Ok(task)).unwrap();
+        assert_eq!(table.task(0).unwrap().1, i64::from(pid));
+        let _recorded = expect_successor(bridge.wait_next().unwrap());
+        // Named gap: this guest has no runtime, so nothing opened an exec
+        // record and the supervisor mustn't invent one. The table still
+        // crosses as an inherited descriptor, which is what a guest with a
+        // runtime maps.
+        assert!(table.call(0).is_none(), "no invented exec record");
+        assert_eq!(table.process_mark(0), 2, "the process is marked replaced");
+        crate::fork::lifecycle_table::finish_run(table);
+        assert!(
+            table.task_full(0).unwrap().4.is_some(),
+            "the root closes once"
+        );
     }
 }

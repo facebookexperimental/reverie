@@ -247,7 +247,11 @@ pub(super) unsafe fn forward(tid: Pid, number: i64, args: [u64; 6]) -> i64 {
     let broken = match outcome {
         None => format!("HostLinux did not complete syscall {number} on its first poll"),
         Some(Ok(outcome)) => match raw_result(outcome) {
-            Some(raw) => return raw,
+            Some(raw) => {
+                // A watched exec that came back failed in the kernel.
+                crate::fork::lifecycle_table::exec_finished(number, raw);
+                return raw;
+            }
             None => format!("HostLinux produced {outcome:?} for syscall {number}"),
         },
         Some(Err(GateError::WrongTask { task, gate })) => {

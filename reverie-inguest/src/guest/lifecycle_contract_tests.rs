@@ -807,6 +807,18 @@ fn the_table_records_a_fork() {
             );
             std::process::exit(10);
         }
+        if std::env::var("REVERIE_INGUEST_LIFECYCLE_EXEC_FAILED").is_ok() {
+            // Watched, or the guard refuses the exec before forwarding
+            // it. On this thread, which has already claimed the root's
+            // slot. Inject covers host_linux.rs, where a Tool makes
+            // the call; Nothing covers host.rs.
+            let mode = if std::env::var("REVERIE_INGUEST_LIFECYCLE_INJECT").is_ok() {
+                Mode::Inject
+            } else {
+                Mode::Nothing
+            };
+            run_scenario(mode, Scenario::ExecFailed, true, "/bin/true");
+        }
         run_scenario(Mode::Nothing, Scenario::Fork, false, "/bin/true");
     }
     let scratch = Scratch::new("inguest-table");
@@ -911,5 +923,55 @@ fn the_table_records_a_thread() {
         ),
         "{:?}",
         table.call(0)
+    );
+}
+
+/// A failed exec through dispatch, forwarded and Tool-made.
+#[test]
+fn the_table_records_a_failed_exec() {
+    for inject in [false, true] {
+        failed_exec_case(inject);
+    }
+}
+fn failed_exec_case(inject: bool) {
+    use crate::fork::lifecycle_table::*;
+    let scratch = Scratch::new("inguest-exec-failed");
+    let path = scratch.0.join("table");
+    std::fs::write(&path, vec![0; std::mem::size_of::<LifecycleTable>()]).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("guest::host::lifecycle_contract_tests::the_table_records_a_fork")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("REVERIE_INGUEST_LIFECYCLE_TABLE", &path)
+        .env("REVERIE_INGUEST_LIFECYCLE_EXEC_FAILED", "1")
+        .envs(inject.then_some(("REVERIE_INGUEST_LIFECYCLE_INJECT", "1")))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(10));
+    let file = std::fs::File::open(&path).unwrap();
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<LifecycleTable>(),
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    let table = unsafe { &*(base as *const LifecycleTable) };
+    assert!(
+        (0..table.used().1).any(|slot| {
+            table
+                .call(slot)
+                .is_some_and(|call| call.1 == reverie::provider::lifecycle::CallKind::Exec)
+                && table.call_close(slot)
+                    == Some(reverie::provider::lifecycle::CallClose::Failed(-2))
+        }),
+        "the failed exec: {:?}",
+        (0..table.used().1)
+            .map(|slot| table.call(slot))
+            .collect::<Vec<_>>()
     );
 }

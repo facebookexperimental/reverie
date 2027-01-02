@@ -718,12 +718,32 @@ impl ChildWait {
 
 /// A fork child's traced main thread at its exit stop, after
 /// [`settle_exit_stop`].
+/// A refusal the supervisor names, with the child it refused. The
+/// lifecycle census needs that pid, and it can't read it back out of a
+/// sentence.
+pub struct SupervisorRefusal {
+    /// The fork child refused.
+    pub pid: safeptrace::Pid,
+    /// Why, in the words the error has always used.
+    pub message: String,
+}
+impl std::fmt::Display for SupervisorRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl From<SupervisorRefusal> for Box<dyn std::error::Error> {
+    fn from(refusal: SupervisorRefusal) -> Self {
+        refusal.message.into()
+    }
+}
+
 struct ExitStopOutcome {
     /// The wait to settle when the child was killed out of the stop
     /// and is still attached; `None` once it is detached.
     dying: Option<safeptrace::PtracerWaitDriver>,
     /// The named refusal when a sibling thread was execing.
-    refusal: Option<String>,
+    refusal: Option<SupervisorRefusal>,
 }
 
 /// How long a killed main thread is held at its exit stop while its
@@ -1241,9 +1261,12 @@ fn finish_exit_stop(task: Stopped, seen: Option<String>) -> Result<ExitStopOutco
             )
             .into());
         }
-        Some(format!(
-            "exec_supervisor_fork_child_exec_refused: fork child {pid:?} {seen}; it has no caller re-arm hook, so its group was killed before the main thread was released"
-        ))
+        Some(SupervisorRefusal {
+            pid,
+            message: format!(
+                "exec_supervisor_fork_child_exec_refused: fork child {pid:?} {seen}; it has no caller re-arm hook, so its group was killed before the main thread was released"
+            ),
+        })
     } else {
         None
     };
@@ -1682,7 +1705,7 @@ fn detach_child_inner(
     child: &mut ChildWait,
     pid: safeptrace::Pid,
     work: &mut Vec<ChildWait>,
-) -> Result<Option<String>> {
+) -> Result<Option<SupervisorRefusal>> {
     let deadline = Instant::now() + CHILD_DETACH_TIMEOUT;
     let mut interrupted = false;
     let mut refusal = None;
@@ -2107,7 +2130,7 @@ enum ChildNext {
     /// Refused by name and killed. Its own resumed wait, if the resume
     /// succeeded, is kept for teardown to settle; no fresh capture is
     /// made (one could be refused once the child is gone).
-    Refused(Option<safeptrace::PtracerWaitDriver>, String),
+    Refused(Option<safeptrace::PtracerWaitDriver>, SupervisorRefusal),
 }
 
 /// Drive one stopped fork child to its next running state. Its
@@ -2159,6 +2182,7 @@ fn handle_child_stop_inner(
     }
     let running = match event {
         Event::Exec(_former) => {
+            let child_pid = task.pid();
             // No caller hook contract exists for fork-child execs:
             // kill this child and fail the launch closed by name
             // rather than run its new image unarmed.
@@ -2166,9 +2190,12 @@ fn handle_child_stop_inner(
                 // Not resumed: resuming would run the new image.
                 return Ok(ChildNext::Refused(
                     None,
-                    format!(
-                        "exec_supervisor_fork_child_exec_refused: fork-child execs have no caller re-arm hook; the kill could not be sent ({error}), so the child stays held at its exec stop"
-                    ),
+                    SupervisorRefusal {
+                        pid: task.pid(),
+                        message: format!(
+                            "exec_supervisor_fork_child_exec_refused: fork-child execs have no caller re-arm hook; the kill could not be sent ({error}), so the child stays held at its exec stop"
+                        ),
+                    },
                 ));
             }
             let resumed = match task.resume(None) {
@@ -2182,8 +2209,8 @@ fn handle_child_stop_inner(
             };
             return Ok(ChildNext::Refused(
                 resumed,
-                "exec_supervisor_fork_child_exec_refused: fork-child execs have no caller re-arm hook"
-                    .to_owned(),
+                SupervisorRefusal { pid: child_pid, message:
+                    "exec_supervisor_fork_child_exec_refused: fork-child execs have no caller re-arm hook".to_owned() },
             ));
         }
         // Exit stops normally arrive through the child's exit claim

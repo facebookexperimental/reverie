@@ -2187,7 +2187,10 @@ where
             let lifecycle_effect = lifecycle_contract_tests::exec_forwarding(number, tid.as_raw());
             match stripped_signal_mask(&self.runtime, number, args) {
                 Err(error) => guest.event.result = -i64::from(error.into_raw()),
-                Ok(None) => guest.event.result = unsafe { guest.event.forward() },
+                Ok(None) => {
+                    guest.event.result = unsafe { guest.event.forward() };
+                    crate::fork::lifecycle_table::exec_finished(number, guest.event.result);
+                }
                 Ok(Some(mask)) => {
                     // The stripped copy is runtime-private, so the call runs
                     // through the ordinary raw gate, as on inject and
@@ -5842,6 +5845,12 @@ fn injected_syscall_guard(
     } else if protected_signal {
         Some(Errno::EPERM)
     } else {
+        // A watched exec is forwarded next, on whichever route asked.
+        // Its record opens here, where every route passes, and a
+        // successful one never returns to close it.
+        if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+            crate::fork::lifecycle_table::exec_started();
+        }
         None
     }
 }

@@ -677,7 +677,14 @@ unsafe extern "C" fn report_installation_trap(
 /// # Safety
 /// `base` must hold one table, be writable by every process in the run,
 /// and outlive them all.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "exec-stop",
+        feature = "loader-private-runtime",
+        feature = "coordinator-rpc"
+    )
+))]
 pub(crate) unsafe fn lifecycle_table_at(
     base: *mut crate::fork::lifecycle_table::LifecycleTable,
 ) -> &'static crate::fork::lifecycle_table::LifecycleTable {
@@ -691,16 +698,28 @@ pub(crate) unsafe fn lifecycle_table_at(
     }
 }
 
-/// A fresh table in a shared file mapping, behind a safe API. Call it
-/// once per file: it sizes the file itself and initializes the table, and
-/// the mapping is leaked for the run.
-#[cfg(test)]
+/// A fresh table in a shared file mapping, behind a safe API. The file
+/// must be empty, so a second call can't overwrite a live table; this
+/// sizes it, initializes the table, and leaks the mapping for the run.
+#[cfg(any(
+    test,
+    all(
+        feature = "exec-stop",
+        feature = "loader-private-runtime",
+        feature = "coordinator-rpc"
+    )
+))]
 pub(crate) fn lifecycle_table_file(
     file: &std::fs::File,
-) -> &'static crate::fork::lifecycle_table::LifecycleTable {
+) -> std::io::Result<&'static crate::fork::lifecycle_table::LifecycleTable> {
     use std::os::fd::AsRawFd;
-    file.set_len(std::mem::size_of::<crate::fork::lifecycle_table::LifecycleTable>() as u64)
-        .unwrap();
+    if file.metadata()?.len() != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "lifecycle table file already holds a table",
+        ));
+    }
+    file.set_len(std::mem::size_of::<crate::fork::lifecycle_table::LifecycleTable>() as u64)?;
     // SAFETY: the file now holds one table.
     let base = unsafe {
         libc::mmap(
@@ -712,9 +731,11 @@ pub(crate) fn lifecycle_table_file(
             0,
         )
     };
-    assert_ne!(base, libc::MAP_FAILED);
+    if base == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
     // SAFETY: the mapping outlives the run.
-    unsafe { lifecycle_table_at(base.cast()) }
+    Ok(unsafe { lifecycle_table_at(base.cast()) })
 }
 
 #[cfg(test)]
@@ -900,4 +921,18 @@ pub(crate) fn duplicate_descriptor_above(fd: i32, minimum: i32) -> i64 {
 }
 pub(crate) fn close_descriptor(fd: i32) {
     unsafe { crate::trap::raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+}
+
+/// An anonymous shared-memory file for one run's table.
+#[cfg(all(
+    feature = "exec-stop",
+    feature = "loader-private-runtime",
+    feature = "coordinator-rpc"
+))]
+pub(crate) fn lifecycle_memfd() -> std::io::Result<std::fs::File> {
+    let fd = unsafe { libc::memfd_create(c"lifecycle".as_ptr(), 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }

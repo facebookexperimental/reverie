@@ -46,6 +46,8 @@ use reverie::provider::lifecycle::TaskClose;
 use reverie::provider::lifecycle::TaskKey;
 use reverie::provider::lifecycle::call_transition;
 
+#[cfg(test)]
+const FREE: u64 = 0;
 const RESERVED: u64 = 1;
 const CLAIMED: u64 = 2;
 const CLOSED: u64 = 3;
@@ -87,6 +89,9 @@ struct TaskSlot {
     mark_detail: AtomicI64,
     ending: AtomicU64,
     detail: AtomicI64,
+    // This task's lifecycle calls so far. It lives in the slot rather
+    // than a thread-local, whose layout the artifact qualifier pins.
+    calls: AtomicU64,
 }
 impl Default for TaskSlot {
     fn default() -> Self {
@@ -102,6 +107,7 @@ impl Default for TaskSlot {
             mark_detail: AtomicI64::new(i64::MIN),
             ending: AtomicU64::new(0),
             detail: AtomicI64::new(0),
+            calls: AtomicU64::new(0),
         }
     }
 }
@@ -148,7 +154,14 @@ fn code_kind(code: u64) -> CallKind {
         other => panic!("lifecycle table holds unknown call kind {other}"),
     }
 }
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "exec-stop",
+        feature = "loader-private-runtime",
+        feature = "coordinator-rpc"
+    )
+))]
 fn detail_status(detail: i64) -> ExitStatus {
     let raw = detail as i32;
     if raw & 0x7f == 0 {
@@ -540,9 +553,11 @@ mod tests {
             .truncate(true)
             .open(std::env::temp_dir().join(format!("lifecycle-{}", std::process::id())))
             .unwrap();
-        file.set_len(std::mem::size_of::<LifecycleTable>() as u64)
-            .unwrap();
-        let table = crate::r#unsafe::lifecycle_table_file(&file);
+        let table = crate::r#unsafe::lifecycle_table_file(&file).unwrap();
+        assert!(
+            crate::r#unsafe::lifecycle_table_file(&file).is_err(),
+            "a live table isn't overwritten"
+        );
         table.reserve_task(None);
         table.claim_task(0, 100);
         let child = table.reserve_task(Some(key(0, 0))).unwrap();
@@ -568,6 +583,117 @@ mod tests {
             })),
         );
     }
+    #[test]
+    fn the_census_can_read_what_it_stored() {
+        let t = LifecycleTable::new(9999, 9999);
+        assert_eq!(t.reserve_task(None), Some(0));
+        t.claim_task(0, 100);
+        let thread = t.reserve_thread(key(0, 0), 0).unwrap();
+        t.claim_task(thread, 100);
+        let call = t
+            .open_call(key(0, 0), CallKind::Thread, Some(thread))
+            .unwrap();
+        t.issue_call(call);
+        assert!(t.close_call(
+            call,
+            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(thread)))
+        ));
+        assert_eq!(t.call_key(call), Some((key(0, 0), true)));
+        let (_, maker, first, _) = t.task_record(thread).unwrap();
+        assert_eq!(maker, Some(key(0, 0)));
+        assert_eq!(
+            first, 0,
+            "peers are found by first task, not a reusable pid"
+        );
+        // A realtime signal with the core flag survives.
+        let exit = t.open_call(key(0, 1), CallKind::Exit, None).unwrap();
+        t.issue_call(exit);
+        t.close_call(exit, CallClose::Exited(ExitStatus::SignaledRaw(40, true)));
+        assert_eq!(
+            t.call_close(exit),
+            Some(CallClose::Exited(ExitStatus::SignaledRaw(40, true)))
+        );
+        assert!(t.gaps().is_empty());
+        t.mark_with(0, 1, Some(ExitStatus::Exited(9)));
+        assert_eq!(t.process_ending(0), Some((1, Some(ExitStatus::Exited(9)))));
+        let seen = t.reserve_first_seen(0).unwrap();
+        assert_eq!(t.task_full(seen).unwrap().1, 3);
+        assert_eq!(t.task_full(0).unwrap().1, 1);
+        assert_eq!(t.task_room, 256);
+        assert_eq!(t.call_room, 1024);
+        assert_eq!(t.used().0, 3);
+    }
+
+    #[test]
+    fn the_census_repairs_slots_whose_writers_died() {
+        let t = LifecycleTable::new(2, 4);
+        t.reserve_task(None);
+        t.claim_task(0, 100);
+        // Died opening a fork, died closing an issued exec, and died
+        // marking the process before its status.
+        t.calls[0].state.store(OPENING + 1, Ordering::Release);
+        t.next_call.store(1, Ordering::Release);
+        let exec = t.open_call(key(0, 1), CallKind::Exec, None).unwrap();
+        assert_eq!(exec, 1, "the opening slot keeps its number");
+        t.issue_call(exec);
+        t.calls[1].state.store(WRITING_ISSUED, Ordering::Release);
+        t.tasks[0]
+            .process_mark
+            .store(MARKING + 1, Ordering::Release);
+        assert!(t.call(0).is_none(), "a slot being written has no ending");
+        assert!(t.call(1).is_none(), "nor does one being closed");
+        t.close_stuck();
+        assert_eq!(t.call(0).unwrap().1, CallKind::Fork);
+        assert_eq!(t.call_close(0), Some(CallClose::BackendFailure));
+        assert_eq!(
+            t.call(1).unwrap().0,
+            CLOSED_ISSUED,
+            "repair keeps whether the kernel was told"
+        );
+        assert_eq!(t.process_ending(0), Some((1, None)));
+        // Room, not the array, bounds the gaps a small table reports.
+        t.next_task.store(99, Ordering::Release);
+        assert_eq!(t.gaps(), vec![1]);
+    }
+
+    #[test]
+    fn marks_and_exits_round_trip() {
+        let t = LifecycleTable::new(4, 4);
+        t.reserve_task(None);
+        t.claim_task(0, 100);
+        let call = t.open_call(key(0, 0), CallKind::Exit, None).unwrap();
+        t.issue_call(call);
+        assert!(t.close_call(call, CallClose::Exited(ExitStatus::Exited(7))));
+        assert_eq!(
+            t.call_close(call),
+            Some(CallClose::Exited(ExitStatus::Exited(7)))
+        );
+        t.mark_process(0, 1);
+        t.mark_process(0, 2);
+        assert_eq!(t.process_mark(0), 1, "the first mark wins");
+    }
+
+    #[test]
+    fn a_finished_run_closes_what_it_left_open() {
+        let t = LifecycleTable::new(8, 8);
+        t.reserve_task(None);
+        t.claim_task(0, 100);
+        let call = t.open_call(key(0, 0), CallKind::Fork, Some(1)).unwrap();
+        t.reserve_task(Some(key(0, 0)));
+        t.issue_call(call);
+        let peer = t.reserve_thread(key(0, 1), 0).unwrap();
+        t.claim_task(peer, 100);
+        super::finish_run(&t);
+        assert_eq!(t.call_close(call), Some(CallClose::CallerGone));
+        assert_eq!(t.task(1).unwrap().0, NEVER_CLAIMED);
+        assert_eq!(t.task_full(peer).unwrap().4, Some(TaskClose::NotSeen(None)));
+        super::finish_run(&t);
+        assert_eq!(
+            t.call_close(call),
+            Some(CallClose::CallerGone),
+            "twice is still once"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -586,7 +712,6 @@ pub type FullTask = (u64, u64, Option<CallKey>, u64, Option<TaskClose>);
 ))]
 impl LifecycleTable {
     /// A table with room for `tasks` lives and `calls` calls.
-    #[cfg(test)]
     pub fn new(tasks: usize, calls: usize) -> Self {
         Self {
             tasks: std::array::from_fn(|_| TaskSlot::default()),
@@ -598,8 +723,71 @@ impl LifecycleTable {
             failed: AtomicU64::new(0),
         }
     }
-    /// Every call slot's state, kind and ending, for the census and tests.
+    /// A task first seen, rather than the run's first.
     #[cfg(test)]
+    pub fn reserve_first_seen(&self, first: u64) -> Option<u64> {
+        self.reserve_origin(None, Some(first), Some(3))
+    }
+    /// Marks a process, in its first task's slot: 1 group exit, 2 replaced.
+    pub fn mark_process(&self, first_task: u64, mark: u64) {
+        self.mark_with(first_task, mark, None)
+    }
+
+    /// A process's mark and the status its peers take.
+    pub fn process_ending(&self, first_task: u64) -> Option<(u64, Option<ExitStatus>)> {
+        let e = self.tasks.get(first_task as usize)?;
+        let mark = e.process_mark.load(Ordering::Acquire);
+        matches!(mark, 1 | 2).then(|| {
+            let detail = e.mark_detail.load(Ordering::Relaxed);
+            (mark, (detail != i64::MIN).then(|| detail_status(detail)))
+        })
+    }
+
+    /// Closes slots a killed writer left mid-write, by name. Only the
+    /// census may call it, once every process has ended.
+    pub fn close_stuck(&self) {
+        for slot in 0..self.used().0.min(self.task_room) {
+            let e = &self.tasks[slot as usize];
+            if e.state.load(Ordering::Acquire) == WRITING {
+                e.ending.store(6, Ordering::Relaxed);
+                e.state.store(CLOSED, Ordering::Release);
+            }
+            // A mark whose writer died keeps the mark. Its status stays
+            // absent unless the writer reached it, so peers aren't given
+            // an exit nobody saw.
+            let mark = e.process_mark.load(Ordering::Acquire);
+            if (MARKING + 1..=MARKING + 2).contains(&mark) {
+                e.process_mark.store(mark - MARKING, Ordering::Release);
+            }
+        }
+        for slot in 0..self.used().1.min(self.call_room) {
+            let e = &self.calls[slot as usize];
+            let state = e.state.load(Ordering::Acquire);
+            if (OPENING + 1..=OPENING + 5).contains(&state) {
+                e.kind.store(state - OPENING, Ordering::Relaxed);
+                e.child.store(NONE, Ordering::Relaxed);
+                e.ending.store(11, Ordering::Relaxed);
+                e.state.store(CLOSED, Ordering::Release);
+            } else if matches!(state, WRITING | WRITING_ISSUED) {
+                e.ending.store(11, Ordering::Relaxed);
+                e.state.store(
+                    if state == WRITING_ISSUED {
+                        CLOSED_ISSUED
+                    } else {
+                        CLOSED
+                    },
+                    Ordering::Release,
+                );
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn process_mark(&self, first_task: u64) -> u64 {
+        self.tasks
+            .get(first_task as usize)
+            .map_or(0, |e| e.process_mark.load(Ordering::Acquire))
+    }
+    /// Every call slot's state, kind and ending, for the census and tests.
     pub fn call(&self, slot: u64) -> Option<(u64, CallKind, u64, i64, Option<u64>)> {
         let e = self.calls.get(slot as usize)?;
         let state = e.state.load(Ordering::Acquire);
@@ -616,7 +804,6 @@ impl LifecycleTable {
         })
     }
     /// A task slot's state, pid and ending.
-    #[cfg(test)]
     pub fn task(&self, slot: u64) -> Option<(u64, i64, u64, i64)> {
         let e = self.tasks.get(slot as usize)?;
         let state = e.state.load(Ordering::Acquire);
@@ -630,7 +817,6 @@ impl LifecycleTable {
         })
     }
     /// How many slots each kind has handed out.
-    #[cfg(test)]
     pub fn used(&self) -> (u64, u64) {
         (
             self.next_task.load(Ordering::Acquire),
@@ -661,6 +847,26 @@ impl LifecycleTable {
             11 => CallClose::BackendFailure,
             _ => return None,
         })
+    }
+    /// A call's key and whether it was issued.
+    #[cfg(test)]
+    pub fn call_key(&self, slot: u64) -> Option<(CallKey, bool)> {
+        let e = self.calls.get(slot as usize)?;
+        let state = e.state.load(Ordering::Acquire);
+        matches!(state, ASKED | ISSUED | CLOSED | CLOSED_ISSUED).then(|| {
+            (
+                CallKey {
+                    task: TaskKey::Slot(e.task.load(Ordering::Relaxed)),
+                    call: e.call.load(Ordering::Relaxed),
+                },
+                state == ISSUED || state == CLOSED_ISSUED,
+            )
+        })
+    }
+    /// A task's origin, first task and decoded ending.
+    #[cfg(test)]
+    pub fn task_record(&self, slot: u64) -> Option<(u64, Option<CallKey>, u64, Option<TaskClose>)> {
+        self.task_full(slot).map(|(a, _, b, c, d)| (a, b, c, d))
     }
     /// A task with its origin: 1 start of run, 2 a call, 3 first seen.
     #[cfg(test)]
@@ -697,14 +903,19 @@ impl LifecycleTable {
             close,
         ))
     }
+    /// Slots a process killed mid-write left free inside `used()`.
+    #[cfg(test)]
+    pub fn gaps(&self) -> Vec<u64> {
+        (0..self.used().0.min(self.task_room))
+            .filter(|s| self.tasks[*s as usize].state.load(Ordering::Acquire) == FREE)
+            .collect()
+    }
 }
 
 // This thread's task slot, and its process's first slot.
 std::thread_local! { pub static TASK_SLOT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) }; }
 /// The first task of this process, where its marks live.
 pub static FIRST_TASK: AtomicU64 = AtomicU64::new(u64::MAX);
-// This task's lifecycle calls so far.
-std::thread_local! { pub static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 
 /// Installs a table a test made in shared memory. It must outlive the run.
 #[cfg(test)]
@@ -726,11 +937,9 @@ pub fn begin(kind: CallKind, child: bool) -> Option<(u64, Option<u64>, CallKey)>
     }
     let key = CallKey {
         task: TaskKey::Slot(task),
-        call: {
-            let c = CALLS.get();
-            CALLS.set(c + 1);
-            c
-        },
+        call: table.tasks[task as usize]
+            .calls
+            .fetch_add(1, Ordering::AcqRel),
     };
     let child = child
         .then(|| {
@@ -758,7 +967,6 @@ pub fn claimed(slot: u64, pid: i32) {
         table.claim_task(slot, pid);
         TASK_SLOT.set(slot);
         FIRST_TASK.store(slot, Ordering::Release);
-        CALLS.set(0);
     }
 }
 /// Records an exit before the call, since nothing runs after it.
@@ -790,7 +998,6 @@ pub fn claimed_thread(slot: u64, pid: i32) {
     if let Some(table) = table() {
         table.claim_task(slot, pid);
         TASK_SLOT.set(slot);
-        CALLS.set(0);
     }
 }
 /// Records a call the guard turned away, with its reason.
@@ -801,5 +1008,131 @@ pub fn refused(kind: CallKind) {
             slot,
             CallClose::Refused(reverie::provider::lifecycle::RefusalReason::NotSupported),
         );
+    }
+}
+
+/// Closes what's still open once the run has ended: the first process is
+/// gone and the pipe reads end of file, so no descendant can still write.
+#[cfg(any(
+    test,
+    all(
+        feature = "exec-stop",
+        feature = "loader-private-runtime",
+        feature = "coordinator-rpc"
+    )
+))]
+pub fn finish_run(table: &LifecycleTable) {
+    table.close_stuck();
+    let (tasks, calls) = table.used();
+    for slot in 0..calls.min(table.call_room) {
+        table.close_call(slot, CallClose::CallerGone);
+    }
+    for slot in 0..tasks.min(table.task_room) {
+        let Some((state, _, _, _)) = table.task(slot) else {
+            continue;
+        };
+        if state == RESERVED {
+            // No child was made, or it died before its first instruction.
+            // The runtime can't tell which.
+            table.close_task(slot, TaskClose::Dropped);
+        } else if state == CLAIMED {
+            let first = table.tasks[slot as usize]
+                .first_task
+                .load(Ordering::Relaxed);
+            table.close_task(
+                slot,
+                match table.process_ending(if first == 0 { slot } else { first - 1 }) {
+                    Some((1, Some(status))) => TaskClose::GroupExit(status),
+                    Some((2, _)) => TaskClose::AnotherThreadsExec,
+                    _ => TaskClose::NotSeen(None),
+                },
+            );
+        }
+    }
+}
+
+/// Opens a watched exec before it's forwarded. Success never returns, so
+/// the supervisor closes it by pid; failure comes back here.
+pub fn exec_started() {
+    if let (Some(table), Some((slot, _, _))) = (table(), begin(CallKind::Exec, false)) {
+        table.issue_call(slot);
+    }
+}
+/// A watched exec the kernel refused. The table already names it as this
+/// task's latest call, so recording it needs no thread-local of its own.
+pub fn exec_finished(number: i64, result: i64) {
+    if !matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+        return;
+    }
+    let (Some(table), task) = (table(), TASK_SLOT.get()) else {
+        return;
+    };
+    if task == u64::MAX {
+        return;
+    }
+    let Some(call) = table.tasks[task as usize]
+        .calls
+        .load(Ordering::Acquire)
+        .checked_sub(1)
+    else {
+        return;
+    };
+    if result >= 0 || task == u64::MAX {
+        return;
+    }
+    for slot in 0..table.next_call.load(Ordering::Acquire).min(table.call_room) {
+        let entry = &table.calls[slot as usize];
+        if entry.state.load(Ordering::Acquire) == ISSUED
+            && entry.task.load(Ordering::Relaxed) == task
+            && entry.call.load(Ordering::Relaxed) == call
+            && code_kind(entry.kind.load(Ordering::Relaxed)) == CallKind::Exec
+        {
+            table.close_call(slot, CallClose::Failed(result));
+            return;
+        }
+    }
+}
+/// The supervisor caught this pid's exec. Its pending exec call is the
+/// open one on its claimed slot, so no address has to cross the exec.
+#[cfg(all(
+    feature = "exec-stop",
+    feature = "loader-private-runtime",
+    feature = "coordinator-rpc"
+))]
+pub fn image_replaced_by_pid(table: &LifecycleTable, pid: i32) {
+    for slot in 0..table.used().0.min(256) {
+        if let Some((CLAIMED, claimed, _, _)) = table.task(slot)
+            && claimed == i64::from(pid)
+        {
+            let first = table.tasks[slot as usize]
+                .first_task
+                .load(Ordering::Relaxed);
+            table.mark_process(if first == 0 { slot } else { first - 1 }, 2);
+            let mut closed = false;
+            for call in 0..table.used().1.min(1024) {
+                let entry = &table.calls[call as usize];
+                if entry.state.load(Ordering::Acquire) == ISSUED
+                    && entry.task.load(Ordering::Relaxed) == slot
+                    && code_kind(entry.kind.load(Ordering::Relaxed)) == CallKind::Exec
+                {
+                    closed = table.close_call(call, CallClose::ImageReplaced) || closed;
+                }
+            }
+            let _ = closed;
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "exec-stop",
+    feature = "loader-private-runtime",
+    feature = "coordinator-rpc"
+))]
+impl LifecycleTable {
+    /// Names a slot as its own process's first task.
+    pub fn set_first(&self, slot: u64) {
+        self.tasks[slot as usize]
+            .first_task
+            .store(slot + 1, Ordering::Relaxed);
     }
 }
