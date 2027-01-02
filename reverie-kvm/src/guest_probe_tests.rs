@@ -171,7 +171,7 @@ fn a_snapshot_delta_refuses_a_counter_that_went_backwards() {
 #[test]
 fn a_real_vcpu_exposes_every_counter_the_probe_reads() {
     let backend = crate::KvmBackend::new(16 << 20).expect("actual KVM is mandatory");
-    let stats = VcpuStats::open(&backend.vcpu).expect("KVM_GET_STATS_FD");
+    let stats = VcpuStats::open(backend.vcpu.kvm().unwrap()).expect("KVM_GET_STATS_FD");
     let first = stats.snapshot().unwrap();
     let second = stats.snapshot().unwrap();
     // No KVM_RUN ran in between, so nothing moved.

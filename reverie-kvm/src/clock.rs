@@ -37,10 +37,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use kvm_ioctls::VcpuExit;
-use kvm_ioctls::VcpuFd;
 use perf_event_open_sys::bindings as perf;
 use perf_event_open_sys::ioctls;
 use reverie::pmu::PmuProfile;
+use reverie_kvm_core::vcpu::Vcpu;
 
 use crate::Error;
 use crate::Result;
@@ -174,7 +174,7 @@ impl VcpuMemory {
 /// Shared-fd configuration and register APIs remain available, but mutable fd
 /// access does not: VcpuFd::run can only be called inside this module.
 pub(crate) struct CountedVcpu {
-    fd: VcpuFd,
+    fd: Vcpu,
     /// KVM copies the general and special registers into the shared
     /// `kvm_run` page on every exit (`KVM_CAP_SYNC_REGS`).
     sync_regs: bool,
@@ -236,7 +236,7 @@ pub(crate) enum StepMode {
 }
 
 impl Deref for CountedVcpu {
-    type Target = VcpuFd;
+    type Target = Vcpu;
 
     fn deref(&self) -> &Self::Target {
         #[cfg(test)]
@@ -274,7 +274,7 @@ impl CountedVcpu {
         index
     }
 
-    pub(crate) fn new(mut fd: VcpuFd, mut owner: VcpuMemory, sync_regs: bool) -> Result<Self> {
+    pub(crate) fn new(mut fd: Vcpu, mut owner: VcpuMemory, sync_regs: bool) -> Result<Self> {
         let origin_seed = Some(match &mut owner {
             VcpuMemory::Plain(handle) => handle.take_entry_origin(),
             VcpuMemory::Indexed(lease) => lease.take_entry_origin(),
@@ -284,7 +284,7 @@ impl CountedVcpu {
             .entry_gate()
             .register()
             .map_err(|failure| failure.error())?;
-        if sync_regs {
+        if sync_regs && let Some(fd) = fd.kvm_mut() {
             fd.set_sync_valid_reg(kvm_ioctls::SyncReg::Register);
             fd.set_sync_valid_reg(kvm_ioctls::SyncReg::SystemRegister);
         }
@@ -315,9 +315,9 @@ impl CountedVcpu {
     /// The vCPU descriptor, for duplicating at teardown
     /// (`crate::teardown`). Unlike [`Deref`], this does not clear the
     /// synced-register state: teardown runs no further entries, and the
-    /// duplicate is only ever closed.
-    pub(crate) fn teardown_raw_fd(&self) -> std::os::fd::RawFd {
-        self.fd.as_raw_fd()
+    /// duplicate is only ever closed. None without a virtual machine.
+    pub(crate) fn teardown_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.fd.raw_fd()
     }
 
     #[cfg(test)]
@@ -330,7 +330,8 @@ impl CountedVcpu {
     #[cfg(test)]
     pub(crate) fn hypercall_probe(&mut self) -> HypercallProbe {
         HypercallProbe {
-            run_address: std::ptr::from_mut(self.fd.get_kvm_run()) as usize,
+            run_address: std::ptr::from_mut(self.fd.kvm_mut().expect("a KVM vCPU").get_kvm_run())
+                as usize,
         }
     }
 
@@ -344,6 +345,15 @@ impl CountedVcpu {
         }
     }
 
+    /// KVM's descriptor while its synced copy of the registers is current.
+    fn synced(&self) -> Option<&kvm_ioctls::VcpuFd> {
+        if self.synced_exit.load(std::sync::atomic::Ordering::Relaxed) {
+            self.fd.kvm()
+        } else {
+            None
+        }
+    }
+
     /// The guest's general registers. After an exit this reads KVM's synced
     /// copy without an ioctl; otherwise, or after any raw fd access, it asks
     /// KVM (`KVM_GET_REGS`).
@@ -351,8 +361,8 @@ impl CountedVcpu {
         &self,
     ) -> std::result::Result<kvm_bindings::kvm_regs, kvm_ioctls::Error> {
         self.note_register_read();
-        if self.synced_exit.load(std::sync::atomic::Ordering::Relaxed) {
-            Ok(self.fd.sync_regs().regs)
+        if let Some(fd) = self.synced() {
+            Ok(fd.sync_regs().regs)
         } else {
             self.fd.get_regs()
         }
@@ -367,8 +377,8 @@ impl CountedVcpu {
         registers: &mut kvm_bindings::kvm_regs,
     ) -> std::result::Result<(), kvm_ioctls::Error> {
         self.note_register_read();
-        if self.synced_exit.load(std::sync::atomic::Ordering::Relaxed) {
-            *registers = self.fd.sync_regs().regs;
+        if let Some(fd) = self.synced() {
+            *registers = fd.sync_regs().regs;
         } else {
             *registers = self.fd.get_regs()?;
         }
@@ -381,8 +391,8 @@ impl CountedVcpu {
         &self,
     ) -> std::result::Result<kvm_bindings::kvm_sregs, kvm_ioctls::Error> {
         self.note_register_read();
-        if self.synced_exit.load(std::sync::atomic::Ordering::Relaxed) {
-            let special = self.fd.sync_regs().sregs;
+        if let Some(fd) = self.synced() {
+            let special = fd.sync_regs().sregs;
             if synced_special_registers_usable(&special) {
                 return Ok(special);
             }
@@ -400,8 +410,8 @@ impl CountedVcpu {
         special: &mut kvm_bindings::kvm_sregs,
     ) -> std::result::Result<(), kvm_ioctls::Error> {
         self.note_register_read();
-        if self.synced_exit.load(std::sync::atomic::Ordering::Relaxed) {
-            *special = self.fd.sync_regs().sregs;
+        if let Some(fd) = self.synced() {
+            *special = fd.sync_regs().sregs;
             if synced_special_registers_usable(special) {
                 return Ok(());
             }
@@ -473,8 +483,10 @@ impl CountedVcpu {
     /// this vCPU and must not call this method. A vCPU signal mask that an
     /// earlier lifetime's timer composed is withdrawn with its clock.
     pub(crate) fn new_guest(&mut self) -> Result<()> {
-        if self.clock.vcpu_mask.is_some() {
-            crate::preemption_timer::set_vcpu_signal_mask(self.fd.as_raw_fd(), None)?;
+        if self.clock.vcpu_mask.is_some()
+            && let Some(fd) = self.fd.raw_fd()
+        {
+            crate::preemption_timer::set_vcpu_signal_mask(fd, None)?;
         }
         self.clock = GuestClock::for_vcpu(&self.fd);
         #[cfg(test)]
@@ -696,7 +708,7 @@ impl CountedVcpu {
             if let Some(probe) = &self.run_probe {
                 probe.prepare.increment(&probe.untracked_runs);
             }
-            let run = entry.run_vcpu(&mut self.fd).map_err(Error::Kvm);
+            let run = entry.run_vcpu(&mut self.fd);
             let exit = finish_entry(run, entry);
             if exit.is_ok() && self.sync_regs {
                 self.synced_exit
@@ -787,7 +799,12 @@ impl CountedVcpu {
         self.stepped = false;
         self.clock.stepping_entry = false;
         // Unpublished: the momentary `&mut kvm_run` aliases no handler store.
-        let byte = std::ptr::addr_of_mut!(self.fd.get_kvm_run().immediate_exit);
+        let Some(fd) = self.fd.kvm_mut() else {
+            return Err(Error::UnexpectedVcpuExit(
+                "an immediate_exit entry needs a KVM vCPU".to_string(),
+            ));
+        };
+        let byte = std::ptr::addr_of_mut!(fd.get_kvm_run().immediate_exit);
         let Some(mut entry) = self
             .participant
             .prepare(Some(self.immediate_exit))
@@ -805,7 +822,8 @@ impl CountedVcpu {
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
         let outcome = match entry.run_vcpu(&mut self.fd) {
             Ok(_) => ImmediateExitRun::Returned,
-            Err(error) => ImmediateExitRun::Failed(error),
+            Err(Error::Kvm(error)) => ImmediateExitRun::Failed(error),
+            Err(error) => return finish_entry(Err(error), entry),
         };
         entry.finish(Ok(())).map_err(|failure| failure.error())?;
         Ok(Some(outcome))
@@ -835,15 +853,17 @@ fn finish_entry<T>(result: Result<T>, entry: RunEntry<'_>) -> Result<T> {
     }
 }
 
-fn finish_run<T>(
-    result: std::result::Result<T, kvm_ioctls::Error>,
-    interval: CountInterval<'_>,
-) -> Result<T> {
-    let interrupted = matches!(&result, Err(error) if error.errno() == libc::EINTR);
+fn finish_run<T>(result: Result<T>, interval: CountInterval<'_>) -> Result<T> {
+    let interrupted = matches!(&result, Err(Error::Kvm(error)) if error.errno() == libc::EINTR);
     match (result, interval.finish_after(interrupted)) {
-        (result, Ok(())) => result.map_err(Error::Kvm),
+        (result, Ok(())) => result,
         (Ok(_), Err(error)) => Err(error),
-        (Err(kvm), Err(clock)) => Err(failure(format!("{clock}; KVM_RUN also failed: {kvm}"))),
+        (Err(Error::Kvm(kvm)), Err(clock)) => {
+            Err(failure(format!("{clock}; KVM_RUN also failed: {kvm}")))
+        }
+        (Err(error), Err(clock)) => {
+            Err(failure(format!("{clock}; the entry also failed: {error}")))
+        }
     }
 }
 
@@ -1059,9 +1079,9 @@ struct VcpuMask {
 }
 
 impl GuestClock {
-    fn for_vcpu(vcpu: &VcpuFd) -> Self {
+    fn for_vcpu(vcpu: &Vcpu) -> Self {
         Self {
-            vcpu: Some(vcpu.as_raw_fd()),
+            vcpu: vcpu.raw_fd(),
             ..Self::default()
         }
     }
@@ -2546,7 +2566,7 @@ mod tests {
             affinity: &mut Some(CpuAffinity::enter().unwrap()),
             finished: false,
         };
-        let result = finish_run::<()>(Err(kvm_ioctls::Error::new(libc::EINTR)), interval);
+        let result = finish_run::<()>(Err(kvm_ioctls::Error::new(libc::EINTR).into()), interval);
         assert!(matches!(result, Err(Error::Kvm(error)) if error.errno() == libc::EINTR));
         assert_eq!(clock.read().unwrap(), 107);
         assert!(same_affinity(&affinity().unwrap(), &original));
@@ -2603,8 +2623,8 @@ mod tests {
                 finished: false,
             };
             interval.affinity.as_mut().unwrap().closed_fd_before_restore = Some(fd);
-            let error =
-                finish_run::<()>(Err(kvm_ioctls::Error::new(libc::EINTR)), interval).unwrap_err();
+            let error = finish_run::<()>(Err(kvm_ioctls::Error::new(libc::EINTR).into()), interval)
+                .unwrap_err();
             assert!(matches!(error, Error::GuestClock(_)));
             let text = error.to_string();
             assert!(text.contains("KVM_RUN also failed"));

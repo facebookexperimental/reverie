@@ -35,7 +35,6 @@ use kvm_bindings::kvm_xsave;
 use kvm_ioctls::Cap;
 use kvm_ioctls::Kvm;
 use kvm_ioctls::VcpuExit;
-use kvm_ioctls::VcpuFd;
 use kvm_ioctls::VmFd;
 use reverie::BackendCapabilities;
 use reverie::BackendStatsRequest;
@@ -49,6 +48,7 @@ use reverie::Tool;
 pub use reverie_kvm_core::bootstrap::VMCALL_SYSCALL_TRANSPORT;
 use reverie_kvm_core::host_signal::Handler;
 use reverie_kvm_core::host_signal::install_handler;
+use reverie_kvm_core::vcpu::Vcpu;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -332,7 +332,7 @@ impl UserTrap {
             error_code: 4,
             address: 0,
             halted_registers,
-            special_registers: kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu)?,
+            special_registers: Vcpu::get_sregs(&backend.vcpu)?,
             xsave: Arc::new(backend.vcpu.get_xsave()?),
             transport,
             transport_address: backend.syscall_frame_address,
@@ -377,13 +377,11 @@ impl UserTrap {
         // rewrite an unusable segment's type. Write the special registers
         // only when they actually changed; the raw ioctl reads KVM's state,
         // never a synced exit copy.
-        if kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu)? != self.special_registers {
+        if Vcpu::get_sregs(&backend.vcpu)? != self.special_registers {
             backend.vcpu.set_sregs(&self.special_registers)?;
         }
         backend.vcpu.set_regs(&self.halted_registers)?;
-        unsafe {
-            backend.vcpu.set_xsave(self.xsave.as_ref())?;
-        }
+        backend.vcpu.set_xsave(self.xsave.as_ref())?;
         Ok(())
     }
 
@@ -394,9 +392,7 @@ impl UserTrap {
             registers.rsp = stack;
         }
         self.resume_user(backend, registers)?;
-        unsafe {
-            backend.vcpu.set_xsave(self.xsave.as_ref())?;
-        }
+        backend.vcpu.set_xsave(self.xsave.as_ref())?;
         Ok(())
     }
 
@@ -2352,7 +2348,7 @@ impl KvmBackend {
 }
 
 struct InitializedKvmResources {
-    vcpu: VcpuFd,
+    vcpu: Vcpu,
     /// KVM can copy general and special registers into `kvm_run` on exit.
     sync_regs: bool,
     vm: VmFd,
@@ -2587,7 +2583,9 @@ impl KvmBackend {
         let offered = vm.check_extension_int(Cap::SyncRegs);
         let sync_regs = offered > 0 && (offered as u32) & wanted == wanted;
         Ok(InitializedKvmResources {
-            vcpu,
+            // SAFETY: `vcpu_cpuid` leaves the guest x87, SSE and YMM, which
+            // are in the first kilobyte of its extended state.
+            vcpu: unsafe { Vcpu::from_kvm(vcpu) },
             sync_regs,
             vm,
             kvm,
@@ -3441,8 +3439,7 @@ impl KvmBackend {
             child.hypercall_instruction,
         )?;
         child.vcpu.set_regs(&snapshot.registers)?;
-        // SAFETY: this guest setup does not enable dynamically sized XSTATE features.
-        unsafe { child.vcpu.set_xsave(&snapshot.xsave)? };
+        child.vcpu.set_xsave(&snapshot.xsave)?;
         Ok(child)
     }
 
@@ -3489,8 +3486,7 @@ impl KvmBackend {
             false,
         )?;
         child.vcpu.set_regs(&registers)?;
-        // SAFETY: this guest setup does not enable dynamically sized XSTATE features.
-        unsafe { child.vcpu.set_xsave(&xsave)? };
+        child.vcpu.set_xsave(&xsave)?;
         Ok(child)
     }
 
@@ -6616,9 +6612,7 @@ impl KvmBackend {
 
     /// Linux's initial extended state.
     fn reset_extended_state(&self) -> Result<()> {
-        // SAFETY: the fixed KVM CPUID policy limits the vCPU's XSAVE state to
-        // the x87, SSE and YMM components, which kvm_xsave holds.
-        unsafe { self.vcpu.set_xsave(&XsaveImage::initialized_kvm())? };
+        self.vcpu.set_xsave(&XsaveImage::initialized_kvm())?;
         Ok(())
     }
 
@@ -6890,9 +6884,7 @@ impl KvmBackend {
         );
         let mut restored = current;
         frame.ucontext.mcontext.restore_kvm(&mut restored);
-        // SAFETY: the fixed KVM CPUID policy exposes exactly the feature subset
-        // accepted by XsaveImage::restore_from_signal above.
-        unsafe { self.vcpu.set_xsave(&xsave)? };
+        self.vcpu.set_xsave(&xsave)?;
         Ok(Some(restored))
     }
 
@@ -7938,7 +7930,10 @@ impl KvmBackend {
         let Some(sink) = self.teardown_sink.clone() else {
             return;
         };
-        let vcpu = match crate::teardown::dup_cloexec(self.vcpu.teardown_raw_fd()) {
+        let Some(vcpu) = self.vcpu.teardown_raw_fd() else {
+            return;
+        };
+        let vcpu = match crate::teardown::dup_cloexec(vcpu) {
             Ok(vcpu) => vcpu,
             Err(error) => {
                 tracing::warn!(
@@ -8301,6 +8296,8 @@ mod vcpu_cpuid_tests {
             .expect("the vCPU table read-back test requires /dev/kvm");
         let table = backend
             .vcpu
+            .kvm()
+            .unwrap()
             .get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .unwrap();
         let leaf = |function: u32| {
@@ -11686,9 +11683,7 @@ mod tests {
         // when XSTATE_BV (byte 512) marks SSE state present.
         xsave.region[40] ^= 0x5a5a_5a5a;
         xsave.region[128] |= 1 << 1;
-        unsafe {
-            backend.vcpu.set_xsave(&xsave).unwrap();
-        }
+        backend.vcpu.set_xsave(&xsave).unwrap();
         assert_ne!(
             &read_page(backend, backend.syscall_frame_address)[..FRAME_SIZE],
             &fault.transport[..]
@@ -11709,7 +11704,7 @@ mod tests {
         }
         assert_eq!(backend.vcpu.get_regs().unwrap(), fault.halted_registers);
         assert_eq!(
-            kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu).unwrap(),
+            kvm_ioctls::VcpuFd::get_sregs(backend.vcpu.kvm().unwrap()).unwrap(),
             fault.special_registers
         );
         assert_eq!(backend.vcpu.get_xsave().unwrap().region, fault.xsave.region);
@@ -11756,7 +11751,7 @@ mod tests {
         let mut special = backend.vcpu.get_sregs().unwrap();
         special.cr2 ^= 0x1000;
         backend.vcpu.set_sregs(&special).unwrap();
-        let changed = kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu).unwrap();
+        let changed = kvm_ioctls::VcpuFd::get_sregs(backend.vcpu.kvm().unwrap()).unwrap();
         assert_ne!(changed.cs, captured.cs);
         assert_ne!(changed.ss, captured.ss);
         assert_ne!(changed.cr2, captured.cr2);
@@ -11785,7 +11780,7 @@ mod tests {
             (exception_page, read_page(&backend, exception_page)),
         ];
         assert_eq!(
-            kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu).unwrap(),
+            kvm_ioctls::VcpuFd::get_sregs(backend.vcpu.kvm().unwrap()).unwrap(),
             fault.special_registers
         );
         disturb_fault_boundary(&mut backend, &fault);
@@ -11809,7 +11804,9 @@ mod tests {
         else {
             return;
         };
-        let raw = |backend: &KvmBackend| kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu).unwrap();
+        let raw = |backend: &KvmBackend| {
+            kvm_ioctls::VcpuFd::get_sregs(backend.vcpu.kvm().unwrap()).unwrap()
+        };
         let captured = fault.special_registers;
         let before = raw(&backend);
         assert_eq!(raw(&backend), before, "repeated KVM_GET_SREGS is unstable");
@@ -13062,20 +13059,26 @@ mod tests {
         let (windows, identity_end) = backend.memory.user_layout();
         assert_eq!(windows.len(), 2, "the mmap and stack windows");
         for address in (PAGE_SIZE..identity_end).step_by(PAGE_SIZE as usize) {
-            let translated = backend.vcpu.translate_gva(address).unwrap();
+            let translated = backend.vcpu.kvm().unwrap().translate_gva(address).unwrap();
             assert_eq!(translated.valid, 1, "address {address:#x}");
             assert_eq!(translated.physical_address, address);
         }
         for physical in (identity_end..backend.memory.guest_end()).step_by(PAGE_SIZE as usize) {
             assert_eq!(
-                backend.vcpu.translate_gva(physical).unwrap().valid,
+                backend
+                    .vcpu
+                    .kvm()
+                    .unwrap()
+                    .translate_gva(physical)
+                    .unwrap()
+                    .valid,
                 0,
                 "identity address {physical:#x}"
             );
         }
         for window in &windows {
             for user in (window.user_start..window.user_end).step_by(PAGE_SIZE as usize) {
-                let translated = backend.vcpu.translate_gva(user).unwrap();
+                let translated = backend.vcpu.kvm().unwrap().translate_gva(user).unwrap();
                 assert_eq!(translated.valid, 1, "user address {user:#x}");
                 assert_eq!(translated.physical_address, window.physical(user));
             }
@@ -13084,6 +13087,8 @@ mod tests {
         assert_eq!(
             backend
                 .vcpu
+                .kvm()
+                .unwrap()
                 .translate_gva(crate::memory::USER_STACK_TOP)
                 .unwrap()
                 .valid,
@@ -13092,6 +13097,8 @@ mod tests {
         assert_eq!(
             backend
                 .vcpu
+                .kvm()
+                .unwrap()
                 .translate_gva(crate::memory::MMAP_BASE)
                 .unwrap()
                 .valid,
@@ -13099,7 +13106,13 @@ mod tests {
         );
         for address in [0, 1, PAGE_SIZE - 1] {
             assert_eq!(
-                backend.vcpu.translate_gva(address).unwrap().valid,
+                backend
+                    .vcpu
+                    .kvm()
+                    .unwrap()
+                    .translate_gva(address)
+                    .unwrap()
+                    .valid,
                 0,
                 "address {address:#x}"
             );
@@ -13121,10 +13134,12 @@ mod tests {
                 let mut after = [0_u8; PAGE_SIZE as usize];
                 parent.memory.read_raw(0, &mut after).unwrap();
                 assert_eq!(after, before);
-                assert_eq!(child.vcpu.translate_gva(0).unwrap().valid, 0);
+                assert_eq!(child.vcpu.kvm().unwrap().translate_gva(0).unwrap().valid, 0);
                 assert_eq!(
                     child
                         .vcpu
+                        .kvm()
+                        .unwrap()
                         .translate_gva(PAGE_SIZE)
                         .unwrap()
                         .physical_address,
@@ -13144,10 +13159,12 @@ mod tests {
                 let mut after = [0_u8; PAGE_SIZE as usize];
                 child.memory.read_raw(0, &mut after).unwrap();
                 assert_eq!(after, before);
-                assert_eq!(child.vcpu.translate_gva(0).unwrap().valid, 0);
+                assert_eq!(child.vcpu.kvm().unwrap().translate_gva(0).unwrap().valid, 0);
                 assert_eq!(
                     child
                         .vcpu
+                        .kvm()
+                        .unwrap()
                         .translate_gva(child.syscall_frame_address)
                         .unwrap()
                         .physical_address,
@@ -13168,10 +13185,15 @@ mod tests {
                         },
                     )
                     .unwrap();
-                assert_eq!(parent.vcpu.translate_gva(0).unwrap().valid, 0);
+                assert_eq!(
+                    parent.vcpu.kvm().unwrap().translate_gva(0).unwrap().valid,
+                    0
+                );
                 assert_eq!(
                     parent
                         .vcpu
+                        .kvm()
+                        .unwrap()
                         .translate_gva(parent.tool_stack_top() - PAGE_SIZE)
                         .unwrap()
                         .physical_address,

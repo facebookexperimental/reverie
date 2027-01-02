@@ -42,6 +42,7 @@ use futures::future::Shared;
 use crate::Error;
 use crate::error_ext::ErrorExt;
 use crate::failure::FailureContext;
+use crate::vcpu::Vcpu;
 
 pub mod driver;
 pub mod owner;
@@ -1728,17 +1729,15 @@ impl RunEntry<'_> {
     /// afterwards is still counted, as every delivery is, and finds the vCPU
     /// already outside the guest, which is all a kick asks. An entry runs
     /// `KVM_RUN` once, so nothing needs the byte after this.
-    pub fn run_vcpu<'f>(
-        &mut self,
-        fd: &'f mut kvm_ioctls::VcpuFd,
-    ) -> std::result::Result<kvm_ioctls::VcpuExit<'f>, kvm_ioctls::Error> {
+    pub fn run_vcpu<'f>(&mut self, vcpu: &'f mut Vcpu) -> crate::Result<kvm_ioctls::VcpuExit<'f>> {
+        let Vcpu::Kvm(fd) = vcpu;
         let raw = vcpu_run::kvm_run(fd);
         if let Some(control) = self.control.as_mut() {
             control.retract();
         }
         #[cfg(test)]
         vcpu_run::after_run_for_test();
-        vcpu_run::decode_exit(fd.get_kvm_run(), raw)
+        Ok(vcpu_run::decode_exit(fd.get_kvm_run(), raw)?)
     }
 
     pub fn finish(mut self, clock: crate::Result<()>) -> GateResult<()> {
@@ -3773,7 +3772,7 @@ mod tests {
         // SAFETY: memory retains this aligned mapping until after vCPU/VM
         // destruction, and this control never changes its address or length.
         unsafe { vm.set_user_memory_region(region).unwrap() };
-        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let mut vcpu = Vcpu::Kvm(vm.create_vcpu(0).unwrap());
         let mut segments = vcpu.get_sregs().unwrap();
         segments.cs.base = 0;
         segments.cs.selector = 0;
@@ -3813,7 +3812,7 @@ mod tests {
             close_acquired.send(()).unwrap();
             token
         });
-        let result = vcpu.run();
+        let result = vcpu.kvm_mut().unwrap().run();
         assert!(matches!(result, Err(error) if error.errno() == libc::EINTR));
         assert!(matches!(
             close_observed.try_recv(),
@@ -3887,7 +3886,7 @@ mod tests {
         // SAFETY: memory retains this aligned mapping until after vCPU/VM
         // destruction, and this control never changes its address or length.
         unsafe { vm.set_user_memory_region(region).unwrap() };
-        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let mut vcpu = Vcpu::Kvm(vm.create_vcpu(0).unwrap());
         let mut segments = vcpu.get_sregs().unwrap();
         segments.cs.base = 0;
         segments.cs.selector = 0;

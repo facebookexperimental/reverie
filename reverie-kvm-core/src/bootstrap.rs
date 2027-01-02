@@ -12,7 +12,6 @@ use kvm_bindings::Msrs;
 use kvm_bindings::kvm_fpu;
 use kvm_bindings::kvm_msr_entry;
 use kvm_bindings::kvm_segment;
-use kvm_ioctls::VcpuFd;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -28,6 +27,7 @@ use crate::syscall::RETURN_R11_WORD;
 use crate::syscall::RETURN_RCX_WORD;
 use crate::syscall::RETURN_RIP_WORD;
 use crate::syscall::SAVED_RBX_WORD;
+use crate::vcpu::Vcpu;
 
 /// KVM currently permits userspace exits for this standardized hypercall.
 /// The prototype uses it as a transport opcode and places the syscall frame
@@ -133,7 +133,7 @@ impl From<reverie::provider::SegmentRegister> for SegmentBase {
 
 pub fn configure_long_mode(
     memory: &mut GuestMemory,
-    vcpu: &VcpuFd,
+    vcpu: &Vcpu,
     entry_point: u64,
     stack_pointer: u64,
     hypercall_instruction: [u8; 3],
@@ -154,7 +154,7 @@ pub fn configure_long_mode(
 // TODO-HUMAN-REVIEW(PR-172): Review per-vCPU syscall transport initialization.
 pub fn configure_long_mode_with_syscall_area(
     memory: &mut GuestMemory,
-    vcpu: &VcpuFd,
+    vcpu: &Vcpu,
     entry_point: u64,
     stack_pointer: u64,
     hypercall_instruction: [u8; 3],
@@ -296,7 +296,7 @@ pub fn configure_long_mode_with_syscall_area(
 
 /// Set CPL3 timestamp interception only for the loop that owns its Tool callback.
 /// CR4 is updated in place; unrelated execution and paging bits are retained.
-pub fn set_userspace_rdtsc_interception(vcpu: &VcpuFd, enabled: bool) -> Result<()> {
+pub fn set_userspace_rdtsc_interception(vcpu: &Vcpu, enabled: bool) -> Result<()> {
     let mut sregs = vcpu.get_sregs()?;
     if enabled {
         sregs.cr4 |= CR4_TSD;
@@ -326,7 +326,7 @@ fn initial_guest_registers(entry_point: u64, stack_pointer: u64) -> kvm_bindings
     }
 }
 
-pub fn set_user_segment_base(vcpu: &VcpuFd, segment: SegmentBase, address: u64) -> Result<()> {
+pub fn set_user_segment_base(vcpu: &Vcpu, segment: SegmentBase, address: u64) -> Result<()> {
     let mut sregs = vcpu.get_sregs()?;
     match segment {
         SegmentBase::Fs => sregs.fs.base = address,
@@ -336,7 +336,7 @@ pub fn set_user_segment_base(vcpu: &VcpuFd, segment: SegmentBase, address: u64) 
     Ok(())
 }
 
-pub fn configure_user_segments(vcpu: &VcpuFd) -> Result<()> {
+pub fn configure_user_segments(vcpu: &Vcpu) -> Result<()> {
     let mut sregs = vcpu.get_sregs()?;
     let fs_base = sregs.fs.base;
     let gs_base = sregs.gs.base;
@@ -465,7 +465,7 @@ fn return_registers_from_words_in_place(
 // TODO-HUMAN-REVIEW(PR-172): Review syscall-frame selection for concurrent vCPUs.
 pub fn configure_process_syscall_return(
     memory: &GuestMemory,
-    vcpu: &VcpuFd,
+    vcpu: &Vcpu,
     syscall_frame_address: u64,
     result: i64,
     stack_pointer: Option<u64>,
@@ -489,7 +489,7 @@ pub fn configure_process_syscall_return(
 /// register in its transport word and change only the registers it preserves.
 pub fn stage_process_syscall_return(
     memory: &mut GuestMemory,
-    vcpu: &VcpuFd,
+    vcpu: &Vcpu,
     syscall_frame_address: u64,
     registers: kvm_bindings::kvm_regs,
 ) -> Result<()> {
@@ -554,7 +554,7 @@ pub fn breakpoint_staged_return(memory: &GuestMemory, syscall_frame_address: u64
 /// live program values; a SYSRET return would silently replace them.
 pub fn stage_process_signal_return(
     memory: &mut GuestMemory,
-    vcpu: &VcpuFd,
+    vcpu: &Vcpu,
     syscall_frame_address: u64,
     registers: kvm_bindings::kvm_regs,
 ) -> Result<()> {
@@ -1344,7 +1344,7 @@ mod tests {
             return;
         };
         let vm = kvm.create_vm().unwrap();
-        let vcpu = vm.create_vcpu(0).unwrap();
+        let vcpu = Vcpu::Kvm(vm.create_vcpu(0).unwrap());
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
         write_u64(
             &mut memory,
@@ -1375,7 +1375,7 @@ mod tests {
             return;
         };
         let vm = kvm.create_vm().unwrap();
-        let vcpu = vm.create_vcpu(0).unwrap();
+        let vcpu = Vcpu::Kvm(vm.create_vcpu(0).unwrap());
         let mut memory = GuestMemory::new(0, 0x4000).unwrap();
         let word = |memory: &GuestMemory, word: usize| {
             read_u64(memory, frame_word_address_u64(FRAME, word)).unwrap()

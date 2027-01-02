@@ -13,6 +13,7 @@
 //! - [`bootstrap`]: long-mode setup, descriptor tables and the syscall
 //!   trampoline.
 //! - [`syscall`]: the guest's syscall frame ([`SyscallRequest`]).
+//! - [`vcpu`]: a guest thread's processor.
 //! - [`entry`]: the entry gate between vCPU entries and memory operations.
 //! - [`failure`]: run-failure ownership.
 //! - [`host_limits`]: the host resources the backend's own process can run
@@ -43,6 +44,7 @@ pub mod provider_memory;
 pub mod supervisor_thread;
 pub mod syscall;
 mod r#unsafe;
+pub mod vcpu;
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/alias_failure.rs"]

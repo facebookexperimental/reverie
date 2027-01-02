@@ -52,14 +52,13 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use kvm_ioctls::VcpuFd;
-
 use super::failure;
 use super::protocol_failure;
 use crate::Result;
 #[cfg(any(test, feature = "test-support"))]
 use crate::error_ext::ErrorExt;
 use crate::host_signal::Handler;
+use crate::vcpu::Vcpu;
 
 pub(super) const SIGNAL: libc::c_int = 64;
 
@@ -233,12 +232,10 @@ unsafe impl Sync for ImmediateExit {}
 impl ImmediateExit {
     /// # Safety
     ///
-    /// The vCPU's `kvm_run` mapping must outlive every entry prepared with the
-    /// result. The mapping's address does not change when the fd moves.
-    pub unsafe fn new(fd: &mut VcpuFd) -> Self {
-        Self(std::ptr::NonNull::from(
-            &mut fd.get_kvm_run().immediate_exit,
-        ))
+    /// The vCPU must outlive every entry prepared with the result. The byte's
+    /// address does not change when the vCPU moves.
+    pub unsafe fn new(vcpu: &mut Vcpu) -> Self {
+        Self(vcpu.immediate_exit())
     }
 
     fn clear(self) {

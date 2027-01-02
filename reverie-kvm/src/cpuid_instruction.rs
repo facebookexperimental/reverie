@@ -1,5 +1,6 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -11,9 +12,8 @@
 use kvm_bindings::Msrs;
 use kvm_bindings::kvm_msr_entry;
 use kvm_bindings::kvm_regs;
-use kvm_ioctls::Kvm;
-use kvm_ioctls::VcpuFd;
 use reverie::CpuIdResult;
+use reverie_kvm_core::vcpu::Vcpu;
 
 use crate::Error;
 use crate::Result;
@@ -55,7 +55,7 @@ fn exact_count(operation: &str, expected: usize, actual: usize) -> Result<()> {
     Ok(())
 }
 
-fn read_state(vcpu: &VcpuFd) -> Result<MsrState> {
+fn read_state(vcpu: &Vcpu) -> Result<MsrState> {
     let mut values =
         Msrs::from_entries(&[entry(PLATFORM_INFO, 0), entry(MISC_FEATURES_ENABLES, 0)])
             .expect("fixed CPUID MSR read fits");
@@ -66,7 +66,7 @@ fn read_state(vcpu: &VcpuFd) -> Result<MsrState> {
     })
 }
 
-fn write_one(vcpu: &VcpuFd, index: u32, value: u64) -> Result<()> {
+fn write_one(vcpu: &Vcpu, index: u32, value: u64) -> Result<()> {
     let values = Msrs::from_entries(&[entry(index, value)]).expect("one CPUID MSR write fits");
     exact_count(&format!("write {index:#x}"), 1, vcpu.set_msrs(&values)?)
 }
@@ -76,7 +76,7 @@ impl Interception {
         self.enabled
     }
 
-    pub(crate) fn configure(&mut self, vcpu: &VcpuFd, enabled: bool) -> Result<()> {
+    pub(crate) fn configure(&mut self, vcpu: &Vcpu, enabled: bool) -> Result<()> {
         if !enabled {
             // A fresh tool-less backend never requests this optional feature.
             return self.restore(vcpu);
@@ -89,20 +89,12 @@ impl Interception {
                 "CPUID interception has unresolved MSR restoration".to_owned(),
             ));
         }
-        let kvm = Kvm::new()?;
-        if !kvm
-            .get_msr_feature_index_list()?
-            .as_slice()
-            .contains(&PLATFORM_INFO)
-        {
+        let Some(feature) = vcpu.feature_msr(PLATFORM_INFO)? else {
             return Err(Error::UnexpectedVcpuExit(
                 "CPUID interception unsupported: PLATFORM_INFO feature MSR absent".to_owned(),
             ));
-        }
-        let mut feature =
-            Msrs::from_entries(&[entry(PLATFORM_INFO, 0)]).expect("one feature MSR fits");
-        exact_count("feature read", 1, kvm.get_msrs(&mut feature)?)?;
-        if feature.as_slice()[0].data & SUPPORT == 0 {
+        };
+        if feature & SUPPORT == 0 {
             return Err(Error::UnexpectedVcpuExit(
                 "CPUID interception unsupported: fault support bit absent".to_owned(),
             ));
@@ -135,7 +127,7 @@ impl Interception {
         Ok(())
     }
 
-    pub(crate) fn verify(&self, vcpu: &VcpuFd) -> Result<()> {
+    pub(crate) fn verify(&self, vcpu: &Vcpu) -> Result<()> {
         let original = self.original.ok_or_else(|| {
             Error::UnexpectedVcpuExit("CPUID interception has no admitted MSR owner".to_owned())
         })?;
@@ -151,7 +143,7 @@ impl Interception {
         Ok(())
     }
 
-    fn restore(&mut self, vcpu: &VcpuFd) -> Result<()> {
+    fn restore(&mut self, vcpu: &Vcpu) -> Result<()> {
         let Some(original) = self.original else {
             return Ok(());
         };

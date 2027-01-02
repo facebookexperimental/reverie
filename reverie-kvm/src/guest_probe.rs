@@ -275,6 +275,14 @@ impl VcpuStats {
     }
 }
 
+/// KVM's descriptor of the probe's vCPU. The probe measures KVM, so its
+/// backend always has one.
+fn kvm_fd(vcpu: &reverie_kvm_core::vcpu::Vcpu) -> Result<&kvm_ioctls::VcpuFd> {
+    vcpu.kvm().ok_or_else(|| {
+        crate::Error::UnexpectedVcpuExit("the guest probe needs a KVM vCPU".to_owned())
+    })
+}
+
 /// Why a vCPU keeps IA32_XSS = 0: the public mirror of the crate's private
 /// decision.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -944,7 +952,7 @@ impl ProbeVm {
 
         let xss = XssOutcome {
             kind: XssOutcomeKind::from_outcome(backend.xss_outcome()),
-            read_back: crate::host_xss::read_xss(&backend.vcpu)?,
+            read_back: crate::host_xss::read_xss(kvm_fd(&backend.vcpu)?)?,
         };
         let facts = RunnerFacts::from_cpuid(
             host_cpuid,
@@ -953,7 +961,7 @@ impl ProbeVm {
             xss,
             SchedExt::of_host()?,
         );
-        let stats = VcpuStats::open(&backend.vcpu)?;
+        let stats = VcpuStats::open(kvm_fd(&backend.vcpu)?)?;
         Ok(Self {
             backend,
             stats,
@@ -1644,10 +1652,7 @@ impl ProbeVm {
         let restored = crate::signal::XsaveImage::restore_from_signal(&frame).map_err(|error| {
             Error::UnexpectedVcpuExit(format!("the frame decoder refused the frame: {error}"))
         })?;
-        // SAFETY: `restored` is a whole kvm_xsave that the production codec
-        // built for this backend's fixed components, as the backend's own
-        // signal return installs it.
-        unsafe { self.backend.vcpu.set_xsave(&restored)? };
+        self.backend.vcpu.set_xsave(&restored)?;
         Ok(FrameConsumerRecord {
             raw_get,
             frame,

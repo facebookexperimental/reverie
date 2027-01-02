@@ -10,6 +10,35 @@
 
 use std::io;
 
+use kvm_bindings::kvm_xsave;
+use kvm_ioctls::VcpuFd;
+
+use crate::vcpu::Vcpu;
+
+impl Vcpu {
+    /// The processor behind KVM's descriptor `fd`.
+    ///
+    /// # Safety
+    ///
+    /// The guest's extended state must fit into a [`kvm_xsave`]. KVM sizes it
+    /// by the CPUID that `fd` was given, and [`Self::set_xsave`] lets KVM read
+    /// that much. [`Self::kvm`] and [`Self::kvm_mut`] hand `fd` out again, so
+    /// this goes for a CPUID that it's given later as well.
+    pub const unsafe fn from_kvm(fd: VcpuFd) -> Self {
+        Self::Kvm(fd)
+    }
+}
+
+/// `KVM_SET_XSAVE`, for the descriptor of a [`Vcpu`].
+pub(crate) fn set_xsave(
+    fd: &VcpuFd,
+    state: &kvm_xsave,
+) -> std::result::Result<(), kvm_ioctls::Error> {
+    // SAFETY: KVM reads the size of the guest's extended state, which fits
+    // ([`Vcpu::from_kvm`]).
+    unsafe { fd.set_xsave(state) }
+}
+
 /// A handler of a host signal that takes a thread back from its guest.
 #[derive(Clone, Copy)]
 pub struct Handler(extern "C" fn(libc::c_int));

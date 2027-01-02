@@ -39,7 +39,8 @@ fn the_initial_fpu_image_covers_every_component_the_guest_enables() {
         .unwrap()
         .value;
     assert_eq!(xcr0, crate::signal::FIXED_XFEATURES);
-    let cpuid = backend.vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES).unwrap();
+    let raw = backend.vcpu.kvm().unwrap();
+    let cpuid = raw.get_cpuid2(KVM_MAX_CPUID_ENTRIES).unwrap();
     let extended = cpuid
         .as_slice()
         .iter()
@@ -53,10 +54,7 @@ fn the_initial_fpu_image_covers_every_component_the_guest_enables() {
     // nothing stands for Linux's pkru_write_default. reverie-linuxemu's
     // executor/pkeys.rs relies on this too: it answers the protection-key
     // calls as Linux does on a CPU without OSPKE.
-    assert_eq!(
-        kvm_ioctls::VcpuFd::get_sregs(&backend.vcpu).unwrap().cr4 & (1 << 22),
-        0
-    );
+    assert_eq!(raw.get_sregs().unwrap().cr4 & (1 << 22), 0);
     // The image marks x87 and SSE state present and leaves YMM state initial,
     // as the frame Linux builds after its reset says, in the standard format
     // KVM_SET_XSAVE requires (XCOMP_BV zero). Its MXCSR_MASK is the CPU's.
@@ -75,8 +73,7 @@ fn the_initial_fpu_image_covers_every_component_the_guest_enables() {
     dirty.region[XMM5] = 0x1111_1111;
     dirty.region[UPPER_YMM5] = 0x3333_3333;
     dirty.region[128] = crate::signal::FIXED_XFEATURES as u32;
-    // SAFETY: both images hold only the components the guest enables.
-    unsafe { backend.vcpu.set_xsave(&dirty).unwrap() };
+    backend.vcpu.set_xsave(&dirty).unwrap();
     let before = backend.vcpu.get_xsave().unwrap();
     assert_eq!(
         (before.region[6], before.region[UPPER_YMM5]),
@@ -86,7 +83,7 @@ fn the_initial_fpu_image_covers_every_component_the_guest_enables() {
     // state carries MXCSR and the mask, and YMM state, whose bit is clear,
     // is initialized, so KVM reports it absent and zero, and the frame of
     // a signal delivered next says the same.
-    unsafe { backend.vcpu.set_xsave(&image).unwrap() };
+    backend.vcpu.set_xsave(&image).unwrap();
     let installed = backend.vcpu.get_xsave().unwrap();
     assert_eq!(xstate_bv(&installed), X87_AND_SSE);
     assert_eq!(
@@ -130,8 +127,7 @@ fn an_exec_starts_with_fresh_mxcsr_and_ymm() {
     dirty.region[XMM5] = 0x1111_1111;
     dirty.region[UPPER_YMM5] = 0x3333_3333;
     dirty.region[128] = crate::signal::FIXED_XFEATURES as u32;
-    // SAFETY: the fixed CPUID policy limits XSAVE to the image this holds.
-    unsafe { backend.vcpu.set_xsave(&dirty).unwrap() };
+    backend.vcpu.set_xsave(&dirty).unwrap();
     backend
         .exec_process(
             &mut executor,

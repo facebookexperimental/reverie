@@ -447,6 +447,8 @@ mod tests {
             .unwrap();
         let table = backend
             .vcpu
+            .kvm()
+            .unwrap()
             .get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .unwrap();
         let decision = decide(
@@ -458,7 +460,7 @@ mod tests {
             Decision::Set(value) => value,
             Decision::Keep(_) => 0,
         };
-        let read = read_xss(&backend.vcpu).unwrap();
+        let read = read_xss(backend.vcpu.kvm().unwrap()).unwrap();
         eprintln!(
             "IA32_XSS decision on this host: {decision:?}; the new vCPU reads back {read:#x}, expected {expected:#x}"
         );

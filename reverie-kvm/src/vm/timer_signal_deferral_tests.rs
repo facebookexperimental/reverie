@@ -167,7 +167,7 @@ mod timer_signal_deferral_tests {
             events.exception.nr = vector;
             events.exception.has_error_code = u8::from(error_code.is_some());
             events.exception.error_code = error_code.unwrap_or(0);
-            vcpu.set_vcpu_events(&events).unwrap();
+            vcpu.kvm().unwrap().set_vcpu_events(&events).unwrap();
         }));
         let mut backend = KvmBackend::new(16 * 1024 * 1024).expect("this test requires /dev/kvm");
         let program = executable.to_str().unwrap();

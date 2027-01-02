@@ -434,7 +434,7 @@ fn synced_registers_match_kvm_and_never_go_stale() {
     let synced_special = backend.vcpu.get_sregs().unwrap();
     assert!(backend.vcpu.synced_exit.load(Ordering::Relaxed));
     // The ioctl agrees. Borrowing the raw fd retires the synced copy.
-    let raw: &kvm_ioctls::VcpuFd = &backend.vcpu;
+    let raw = backend.vcpu.kvm().unwrap();
     assert_eq!(raw.get_regs().unwrap(), synced);
     assert_eq!(raw.get_sregs().unwrap(), synced_special);
     assert!(!backend.vcpu.synced_exit.load(Ordering::Relaxed));
@@ -468,14 +468,31 @@ fn a_nonzero_synced_interrupt_bitmap_is_read_from_kvm() {
     // KVM sets bits in the synced interrupt bitmap at an exit and never clears
     // them. Leave a stale bit there while the synced copy is still current:
     // the field is reached directly, so no Deref retires the copy.
-    backend.vcpu.fd.sync_regs_mut().sregs.interrupt_bitmap[0] = 1;
+    backend
+        .vcpu
+        .fd
+        .kvm_mut()
+        .unwrap()
+        .sync_regs_mut()
+        .sregs
+        .interrupt_bitmap[0] = 1;
     assert!(backend.vcpu.synced_exit.load(Ordering::Relaxed));
     // The read must come from KVM_GET_SREGS, which reports no pending
     // interrupt, rather than return the stale synced bit.
     let special = backend.vcpu.get_sregs().unwrap();
     assert_eq!(special.interrupt_bitmap, [0; 4]);
-    assert_eq!(special.cs, backend.vcpu.fd.sync_regs().sregs.cs);
-    backend.vcpu.fd.sync_regs_mut().sregs.interrupt_bitmap[0] = 0;
+    assert_eq!(
+        special.cs,
+        backend.vcpu.fd.kvm().unwrap().sync_regs().sregs.cs
+    );
+    backend
+        .vcpu
+        .fd
+        .kvm_mut()
+        .unwrap()
+        .sync_regs_mut()
+        .sregs
+        .interrupt_bitmap[0] = 0;
     println!("synced bitmap: a stale nonzero bitmap was read from KVM");
 }
 
@@ -516,15 +533,29 @@ fn register_reads_into_place_match_the_returning_reads() {
         check(&backend.vcpu, "synced copy");
         assert!(backend.vcpu.synced_exit.load(Ordering::Relaxed));
         // A stale synced bitmap bit: both reads ask KVM instead.
-        backend.vcpu.fd.sync_regs_mut().sregs.interrupt_bitmap[0] = 1;
+        backend
+            .vcpu
+            .fd
+            .kvm_mut()
+            .unwrap()
+            .sync_regs_mut()
+            .sregs
+            .interrupt_bitmap[0] = 1;
         let mut special = stale_special;
         backend.vcpu.get_sregs_into(&mut special).unwrap();
         assert_eq!(special.interrupt_bitmap, [0; 4]);
         assert_eq!(special, backend.vcpu.get_sregs().unwrap());
-        backend.vcpu.fd.sync_regs_mut().sregs.interrupt_bitmap[0] = 0;
+        backend
+            .vcpu
+            .fd
+            .kvm_mut()
+            .unwrap()
+            .sync_regs_mut()
+            .sregs
+            .interrupt_bitmap[0] = 0;
     }
     // Borrowing the raw fd retires the synced copy: the ioctls answer.
-    let raw: &kvm_ioctls::VcpuFd = &backend.vcpu;
+    let raw = backend.vcpu.kvm().unwrap();
     let ioctl = (raw.get_regs().unwrap(), raw.get_sregs().unwrap());
     assert!(!backend.vcpu.synced_exit.load(Ordering::Relaxed));
     check(&backend.vcpu, "ioctl");
@@ -764,7 +795,7 @@ fn an_unrecorded_reserved_signal_after_a_hypercall_exit_is_refused_before_kvm_ru
         }
     ));
     // No KVM_RUN: the registers are exactly those of the exit.
-    let raw: &kvm_ioctls::VcpuFd = &backend.vcpu;
+    let raw = backend.vcpu.kvm().unwrap();
     let after = raw.get_regs().unwrap();
     assert_eq!(after.rip, at_exit.rip);
     assert_eq!(after.rsp, at_exit.rsp);
@@ -937,7 +968,7 @@ fn an_unrecorded_reserved_signal_with_a_recorded_kick_is_still_refused() {
 #[test]
 fn an_immediate_exit_entry_is_admitted_like_any_entry_and_retracts_its_byte() {
     let mut backend = crate::KvmBackend::new(16 * 1024 * 1024).expect("actual KVM is mandatory");
-    let stats = crate::guest_probe::VcpuStats::open(&backend.vcpu).unwrap();
+    let stats = crate::guest_probe::VcpuStats::open(backend.vcpu.kvm().unwrap()).unwrap();
     let gate = backend.memory.entry_gate();
 
     let closed = futures::executor::block_on(gate.try_close().unwrap().unwrap().finish()).unwrap();

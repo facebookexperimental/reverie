@@ -2130,9 +2130,19 @@ fn a_timer_boundary_with_an_exception_to_inject_takes_no_signal() {
     let mut events = backend.vcpu.get_vcpu_events().unwrap();
     events.exception.injected = 1;
     events.exception.nr = 6;
-    backend.vcpu.set_vcpu_events(&events).unwrap();
+    backend
+        .vcpu
+        .kvm()
+        .unwrap()
+        .set_vcpu_events(&events)
+        .unwrap();
     assert!(!backend.timer_boundary_takes_signal().unwrap());
     events.exception.injected = 0;
-    backend.vcpu.set_vcpu_events(&events).unwrap();
+    backend
+        .vcpu
+        .kvm()
+        .unwrap()
+        .set_vcpu_events(&events)
+        .unwrap();
     assert!(backend.timer_boundary_takes_signal().unwrap());
 }
