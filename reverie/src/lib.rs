@@ -85,6 +85,8 @@ pub mod pidfd_self;
 pub mod pmu;
 /// Process-wide PMU configuration shared by counters and precise timers.
 pub mod pmu_config;
+/// The pages a backend owns in a guest, and the guest calls that can touch them.
+pub mod private_pages;
 pub mod probes;
 pub use in_guest_rcb::InGuestRcbCounter;
 pub use perf::is_perf_supported;
