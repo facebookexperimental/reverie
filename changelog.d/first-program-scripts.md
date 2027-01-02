@@ -1,0 +1,1 @@
+- LinuxEmu's loader of a run's first program follows `#!` lines with `reverie::provider::exec::follow_script_lines`, as its exec does. The sixth script's own error is now reported before the limit of five, as on Linux.

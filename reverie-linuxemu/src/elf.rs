@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::ffi::CStr;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -50,21 +51,24 @@ use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
 use reverie::provider::MappingRecords;
 use reverie::provider::Arena;
+use reverie::provider::exec::BINPRM_BUF_SIZE;
 use reverie::provider::exec::ExecImageError;
 use reverie::provider::exec::ExecSpace;
 use reverie::provider::exec::ImageKind;
 use reverie::provider::exec::ImagePlan;
-use reverie::provider::exec::MAX_SCRIPT_LEVELS;
 use reverie::provider::exec::MainPlacement;
 use reverie::provider::exec::RelocatedImagePlan;
+use reverie::provider::exec::ScriptFailure;
+use reverie::provider::exec::ScriptLineError;
 use reverie::provider::exec::StackInputs;
 use reverie::provider::exec::checked_program_headers;
 use reverie::provider::exec::finish_exec_layout;
+use reverie::provider::exec::follow_script_lines;
 use reverie::provider::exec::interpreted_pie_start;
-use reverie::provider::exec::parse_script_line;
 use reverie::provider::exec::plan_image;
 use reverie::provider::exec::plan_initial_stack;
 use reverie::provider::exec::plan_main_image;
+use reverie::syscalls::Errno;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -2904,7 +2908,6 @@ pub fn plan_static_elf_image_of<
         argv,
         envp,
         CwdSource::Task(fs_context),
-        0,
         executable_file,
         InterpreterSource::Resolved(interpreter),
         table,
@@ -2986,7 +2989,6 @@ fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemory
         argv,
         envp,
         cwd,
-        0,
         executable_file,
         interpreter_source,
         table,
@@ -3086,7 +3088,6 @@ pub fn load_static_elf_file_composed<
         argv,
         envp,
         CwdSource::HostPath(cwd),
-        0,
         Some(Arc::new(file)),
         InterpreterSource::HostPath,
         table,
@@ -3240,8 +3241,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     argv: &[&str],
     envp: &[&str],
     cwd: CwdSource<'_>,
-    script_depth: usize,
-    executable_file: Option<Arc<File>>,
+    mut executable_file: Option<Arc<File>>,
     interpreter_source: InterpreterSource<'_>,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
     install: bool,
@@ -3261,7 +3261,14 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         .first()
         .ok_or_else(|| Error::UnsupportedElf("argv must contain at least argv[0]".to_string()))?;
     let execfn = execfn.unwrap_or(argv0.as_bytes());
-    if let Some((interpreter, optional_argument)) = parse_shebang(image)? {
+    let mut script_name = script_name.map(str::to_owned);
+    let mut argv: Vec<String> = argv.iter().map(|entry| (*entry).to_owned()).collect();
+    let read_head = |image: &Cow<'_, [u8]>, head: &mut [u8; BINPRM_BUF_SIZE]| {
+        let length = image.len().min(head.len());
+        head[..length].copy_from_slice(&image[..length]);
+        Ok(length)
+    };
+    let image = follow_script_lines(Cow::Borrowed(image), read_head, |line| {
         // An exec resolves every `#!` level itself, in the guest's view,
         // before it loads (`resolve_exec_shebang`); a script reaching an
         // exec load would have its interpreter opened by path here.
@@ -3270,17 +3277,19 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
                 "an exec load was handed a #! script".to_string(),
             ));
         }
-        if script_depth >= MAX_SCRIPT_LEVELS {
-            return Err(Error::UnsupportedElf(
-                "script interpreter recursion limit exceeded".to_string(),
-            ));
-        }
-        let script_path = if let Some(name) = script_name {
+        // The loader passes both on as `&str`.
+        let utf8 = |bytes: Vec<u8>| {
+            String::from_utf8(bytes)
+                .map_err(|_| Error::UnsupportedElf("script shebang is not UTF-8".to_string()))
+        };
+        let interpreter = utf8(line.interpreter)?;
+        let optional_argument = line.argument.map(utf8).transpose()?;
+        let script_path = if let Some(name) = script_name.as_ref() {
             PathBuf::from(name)
         } else if let Some(file) = executable_file.as_ref() {
             std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?
         } else {
-            resolve_executable_path(argv0, envp, cwd.path())?
+            resolve_executable_path(&argv[0], envp, cwd.path())?
         };
         let interpreter_path = resolve_executable_path(&interpreter, envp, cwd.path())?;
         let read_error = |error| {
@@ -3288,45 +3297,42 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
                 "cannot read script interpreter {interpreter_path:?}: {error}"
             ))
         };
-        let (interpreter_image, interpreter_file) = if executable_file.is_some() {
+        let interpreter_image = if executable_file.is_some() {
             let file = File::open(&interpreter_path).map_err(read_error)?;
             let image = read_file_image(&file).map_err(read_error)?;
-            (image, Some(Arc::new(file)))
+            executable_file = Some(Arc::new(file));
+            image
         } else {
-            (std::fs::read(&interpreter_path).map_err(read_error)?, None)
+            std::fs::read(&interpreter_path).map_err(read_error)?
         };
         if interpreter_image.len() as u64 > MAX_INTERPRETER_BYTES {
             return Err(Error::UnsupportedElf(format!(
                 "script interpreter {interpreter_path:?} exceeds {MAX_INTERPRETER_BYTES} bytes"
             )));
         }
-
-        let mut interpreter_argv = Vec::with_capacity(argv.len() + 2);
-        interpreter_argv.push(interpreter_path.to_string_lossy().into_owned());
-        if let Some(argument) = optional_argument {
-            interpreter_argv.push(argument);
-        }
-        interpreter_argv.push(script_path.to_string_lossy().into_owned());
-        interpreter_argv.extend(argv.iter().skip(1).map(|argument| (*argument).to_owned()));
-        let interpreter_argv = interpreter_argv
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        return load_executable(
-            memory,
-            &interpreter_image,
-            Some(execfn),
-            script_name.map(|_| interpreter.as_str()),
-            &interpreter_argv,
-            envp,
-            cwd,
-            script_depth + 1,
-            interpreter_file,
-            interpreter_source,
-            table,
-            install,
+        // This level replaces argv[0].
+        argv.splice(
+            ..1,
+            [interpreter_path.to_string_lossy().into_owned()]
+                .into_iter()
+                .chain(optional_argument)
+                .chain([script_path.to_string_lossy().into_owned()]),
         );
-    }
+        script_name = script_name.take().map(|_| interpreter);
+        Ok(Cow::Owned(interpreter_image))
+    })
+    .map_err(|failure| match failure {
+        ScriptFailure::Rule(Errno::ELOOP) => {
+            Error::UnsupportedElf("script interpreter recursion limit exceeded".to_string())
+        }
+        ScriptFailure::Rule(_) => Error::UnsupportedElf(ScriptLineError.to_string()),
+        ScriptFailure::Backend(error) => error,
+    })?;
+    let image = image.as_ref();
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let argv = argv.as_slice();
+    // What loads is the last interpreter, and argv[0] names it.
+    let argv0 = argv[0];
 
     let elf = planned(image, ImageKind::Main)?;
 
@@ -3810,26 +3816,6 @@ pub fn initial_thread_name(execfn: &Path) -> [u8; TASK_COMM_LEN] {
     let length = basename.len().min(TASK_COMM_LEN - 1);
     name[..length].copy_from_slice(&basename[..length]);
     name
-}
-
-// TODO-HUMAN-REVIEW(PR-92): Review Linux shebang parsing limits.
-/// `image`'s `#!` line, read as Linux reads it ([`parse_script_line`]): the
-/// interpreter and at most one optional argument. Both must be UTF-8 here,
-/// since the loader passes them on as `&str`.
-fn parse_shebang(image: &[u8]) -> Result<Option<(String, Option<String>)>> {
-    let Some(line) =
-        parse_script_line(image).map_err(|error| Error::UnsupportedElf(error.to_string()))?
-    else {
-        return Ok(None);
-    };
-    let utf8 = |bytes: Vec<u8>| {
-        String::from_utf8(bytes)
-            .map_err(|_| Error::UnsupportedElf("script shebang is not UTF-8".to_string()))
-    };
-    Ok(Some((
-        utf8(line.interpreter)?,
-        line.argument.map(utf8).transpose()?,
-    )))
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review PATH and cwd executable resolution.
@@ -6813,17 +6799,113 @@ mod tests {
         );
     }
 
+    /// A run's first program follows nested scripts as an exec does: five
+    /// levels, then the limit, but only once the sixth script's own
+    /// interpreter has been opened.
     #[test]
-    fn parses_script_interpreters_and_optional_arguments() {
-        assert_eq!(
-            parse_shebang(b"#!/bin/bash\necho ok\n").unwrap(),
-            Some(("/bin/bash".to_string(), None))
+    fn a_first_programs_scripts_are_followed_as_far_as_linux_follows_them() {
+        let directory = std::env::temp_dir().canonicalize().unwrap();
+        let directory = directory.join(format!("reverie-kvm-scripts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = |name: &str| directory.join(name).to_str().unwrap().to_owned();
+        // "0" is a program, and every script names the one before it.
+        std::fs::write(path("0"), test_static_elf(&[0x0f, 0x0b])).unwrap();
+        for level in 1..=6 {
+            let line = |before: &str| format!("#!{} -{level}\n", path(before));
+            std::fs::write(path(&level.to_string()), line(&(level - 1).to_string())).unwrap();
+            std::fs::write(path(&format!("m{level}")), line(&format!("m{}", level - 1))).unwrap();
+        }
+        // Loads `name` from its bytes, or from its file, and returns its argv.
+        let load = |name: &str, from_file: bool| -> Result<Vec<String>> {
+            let (name, tail) = (path(name), "tail");
+            let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+            let loaded = if from_file {
+                let file = File::open(&name).unwrap();
+                load_static_elf_file(&mut memory, file, &["shown", tail], &[], &directory)
+            } else {
+                let image = std::fs::read(&name).unwrap();
+                load_static_elf(&mut memory, &image, &[&name, tail], &[], &directory)
+            }?;
+            let word = |address: u64| {
+                let mut bytes = [0; 8];
+                let physical = memory.user_range_to_guest(address, 8).unwrap();
+                memory.read_raw(physical, &mut bytes).unwrap();
+                u64::from_le_bytes(bytes)
+            };
+            let text = |address: u64| {
+                let bytes = (address..).map(|address| {
+                    let mut byte = [0];
+                    let physical = memory.user_range_to_guest(address, 1).unwrap();
+                    memory.read_raw(physical, &mut byte).unwrap();
+                    byte[0]
+                });
+                String::from_utf8(bytes.take_while(|byte| *byte != 0).collect()).unwrap()
+            };
+            let argc = word(loaded.stack_pointer);
+            Ok((1..=argc)
+                .map(|index| text(word(loaded.stack_pointer + 8 * index)))
+                .collect())
+        };
+        for from_file in [false, true] {
+            for levels in 1..=5 {
+                let mut expected = vec![path("0")];
+                for level in 1..=levels {
+                    expected.extend([format!("-{level}"), path(&level.to_string())]);
+                }
+                expected.push("tail".to_owned());
+                let argv = load(&levels.to_string(), from_file).unwrap();
+                assert_eq!(argv, expected, "{levels} levels, {from_file}");
+            }
+            let refused = |name: &str| load(name, from_file).unwrap_err().to_string();
+            assert!(refused("6").contains("recursion limit"), "{}", refused("6"));
+            assert!(refused("m6").contains("m0"), "{}", refused("m6"));
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Through any number of scripts, the loaded program is the last
+    /// interpreter: `/proc/self/exe` and the recorded argv[0] name it, not
+    /// the script, whether the run started from a file or from bytes.
+    #[test]
+    fn a_first_programs_scripts_leave_the_interpreter_as_the_executable() {
+        let directory = std::env::temp_dir().canonicalize().unwrap();
+        let directory = directory.join(format!("reverie-kvm-script-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = |name: &str| directory.join(name).to_str().unwrap().to_owned();
+        std::fs::write(path("0"), test_static_elf(&[0x0f, 0x0b])).unwrap();
+        for level in 1..=5 {
+            let line = format!("#!{}\n", path(&(level - 1).to_string()));
+            std::fs::write(path(&level.to_string()), line).unwrap();
+        }
+        let mut wrong = Vec::new();
+        for from_file in [false, true] {
+            for levels in 0..=5 {
+                let name = path(&levels.to_string());
+                let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+                let loaded = if from_file {
+                    let file = File::open(&name).unwrap();
+                    load_static_elf_file(&mut memory, file, &[&name], &[], &directory)
+                } else {
+                    let image = std::fs::read(&name).unwrap();
+                    load_static_elf(&mut memory, &image, &[&name], &[], &directory)
+                }
+                .unwrap();
+                let got = (
+                    loaded.executable_path.to_str().unwrap().to_owned(),
+                    String::from_utf8(loaded.argv0).unwrap(),
+                );
+                if got != (path("0"), path("0")) {
+                    wrong.push((from_file, levels, got));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(
+            wrong.is_empty(),
+            "(from a file, levels, (executable, argv[0])): {wrong:#?}"
         );
-        assert_eq!(
-            parse_shebang(b"#!/usr/bin/grep -E\n").unwrap(),
-            Some(("/usr/bin/grep".to_string(), Some("-E".to_string())))
-        );
-        assert_eq!(parse_shebang(b"\x7fELF").unwrap(), None);
     }
 
     // Covers PATH resolution of an initial program's argv[0] by the loader
