@@ -2365,8 +2365,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie/src/cargo_layout.rs",
-        13067,
-        "1486b6020a6d42f9cd2a4d15e4405956816745e8b791cde5fe7bdbdfb5718e7a",
+        13832,
+        "fea0a7bef32a6ecca85b60dcad594f534d466c0c219aab86bef568d8cf56f6d2",
     ),
     (
         "reverie/src/guest.rs",
@@ -46092,6 +46092,11 @@ mod tests {
             "1486b6020a6d42f9cd2a4d15e4405956816745e8b791cde5fe7bdbdfb5718e7a",
         ),
         (
+            "reverie/src/cargo_layout.rs",
+            13832,
+            "fea0a7bef32a6ecca85b60dcad594f534d466c0c219aab86bef568d8cf56f6d2",
+        ),
+        (
             "reverie/src/guest.rs",
             110256,
             "bc36728d33e68881868a2a450e3317d6a29bb838180287894dcfe6bcc0084bac",
@@ -47700,6 +47705,12 @@ mod tests {
             13067,
             "1486b6020a6d42f9cd2a4d15e4405956816745e8b791cde5fe7bdbdfb5718e7a",
             "c1e0f0853689745ce5cd57c26200228fc19bf74be410eafb3fc841cc2df60d66",
+        ),
+        (
+            "reverie/src/cargo_layout.rs",
+            13832,
+            "fea0a7bef32a6ecca85b60dcad594f534d466c0c219aab86bef568d8cf56f6d2",
+            "fa6517a7d7f19db6c060807a97be60390b5ca08e2e20462514015d531831419e",
         ),
         (
             "reverie/src/guest.rs",
@@ -49737,6 +49748,11 @@ mod tests {
             "reverie/src/cargo_layout.rs",
             13067,
             "1486b6020a6d42f9cd2a4d15e4405956816745e8b791cde5fe7bdbdfb5718e7a",
+        ),
+        (
+            "reverie/src/cargo_layout.rs",
+            13832,
+            "fea0a7bef32a6ecca85b60dcad594f534d466c0c219aab86bef568d8cf56f6d2",
         ),
         (
             "reverie/src/guest.rs",
@@ -52553,6 +52569,11 @@ mod tests {
                 "reverie/src/cargo_layout.rs",
                 12222,
                 "62b7b228b9e79b26e5b66b341998656d0c8b801a41df2c4145dc2acae2dfa5b6",
+            ),
+            (
+                "reverie/src/cargo_layout.rs",
+                13067,
+                "1486b6020a6d42f9cd2a4d15e4405956816745e8b791cde5fe7bdbdfb5718e7a",
             ),
             (
                 "reverie/src/guest.rs",

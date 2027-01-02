@@ -29,7 +29,20 @@ fn kvm_available() -> bool {
             panic!("KVM CLI tests require usable /dev/kvm: {error}")
         }
         Err(error) => {
-            eprintln!("skipping KVM CLI tests: cannot open /dev/kvm: {error}");
+            // This target doesn't depend on reverie, so it spells the line out.
+            let test = std::thread::current()
+                .name()
+                .unwrap_or("kvm_cli")
+                .to_owned();
+            assert!(
+                std::env::var_os("REVERIE_FORBID_SKIPS").is_none_or(|value| value != "1"),
+                "{test} cannot complete and REVERIE_FORBID_SKIPS forbids skips: {error}"
+            );
+            std::io::stderr()
+                .write_all(
+                    format!("\nREVERIE_SKIP: {test}: cannot open /dev/kvm: {error}\n").as_bytes(),
+                )
+                .unwrap();
             false
         }
     }

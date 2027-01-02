@@ -1315,7 +1315,7 @@ mod tests {
 
         const FRAME: u64 = 0x1000;
         let Ok(kvm) = kvm_ioctls::Kvm::new() else {
-            eprintln!("skipping the staging half: cannot open /dev/kvm");
+            reverie::cargo_layout::report_skip("the staging half: cannot open /dev/kvm");
             return;
         };
         let vm = kvm.create_vm().unwrap();
@@ -1346,7 +1346,7 @@ mod tests {
         const FRAME: u64 = 0x1000;
         let kvm = kvm_ioctls::Kvm::new();
         let Ok(kvm) = kvm else {
-            eprintln!("skipping: cannot open /dev/kvm");
+            reverie::cargo_layout::report_skip("cannot open /dev/kvm");
             return;
         };
         let vm = kvm.create_vm().unwrap();

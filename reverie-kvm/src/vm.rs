@@ -9578,7 +9578,9 @@ mod tests {
                         std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                         "KVM required: {error}"
                     );
-                    eprintln!("skipping initialization KVM controls: {error}");
+                    reverie::cargo_layout::report_skip(&format!(
+                        "initialization KVM controls: {error}"
+                    ));
                     false
                 }
             }
@@ -9867,7 +9869,9 @@ mod tests {
                 if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                     panic!("KVM is required: {error}");
                 }
-                eprintln!("skipping completed-boundary KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "completed-boundary KVM test: {error}"
+                ));
                 return;
             }
         };
@@ -11256,7 +11260,7 @@ mod tests {
                     std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                     "KVM is required: {error}"
                 );
-                eprintln!("skipping fatal-process KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!("fatal-process KVM test: {error}"));
                 return;
             }
         };
@@ -11391,7 +11395,9 @@ mod tests {
                             std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                             "KVM is required: {error}"
                         );
-                        eprintln!("skipping page-fault boundary KVM test: {error}");
+                        reverie::cargo_layout::report_skip(&format!(
+                            "page-fault boundary KVM test: {error}"
+                        ));
                         return;
                     }
                 };
@@ -11517,7 +11523,7 @@ mod tests {
                     std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                     "KVM is required: {error}"
                 );
-                eprintln!("skipping {name} KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!("{name} KVM test: {error}"));
                 return None;
             }
         };
@@ -11730,7 +11736,7 @@ mod tests {
                     std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                     "KVM is required: {error}"
                 );
-                eprintln!("skipping fatal-process KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!("fatal-process KVM test: {error}"));
                 return;
             }
         };
@@ -12234,7 +12240,7 @@ mod tests {
                 if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                     panic!("KVM is required: {error}");
                 }
-                eprintln!("skipping boundary-cleanup KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!("boundary-cleanup KVM test: {error}"));
                 return;
             }
         };
@@ -12760,7 +12766,9 @@ mod tests {
                         std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                         "timestamp boundary requires KVM: {error}"
                     );
-                    eprintln!("skipping timestamp boundary: KVM unavailable: {error}");
+                    reverie::cargo_layout::report_skip(&format!(
+                        "timestamp boundary: KVM unavailable: {error}"
+                    ));
                     return;
                 }
                 Err(error) => panic!("timestamp boundary setup failed: {error}"),
@@ -12848,7 +12856,9 @@ mod tests {
                         std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                         "non-ELF timestamp ownership requires KVM: {error}"
                     );
-                    eprintln!("skipping non-ELF timestamp ownership: KVM unavailable: {error}");
+                    reverie::cargo_layout::report_skip(&format!(
+                        "non-ELF timestamp ownership: KVM unavailable: {error}"
+                    ));
                     return;
                 }
                 Err(error) => panic!("non-ELF timestamp ownership setup failed: {error}"),
@@ -12892,7 +12902,9 @@ mod tests {
                 if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                     panic!("KVM is required: {error}");
                 }
-                eprintln!("skipping production-boundary cleanup KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "production-boundary cleanup KVM test: {error}"
+                ));
                 return None;
             }
         };
@@ -13276,7 +13288,9 @@ mod tests {
                 if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                     panic!("KVM is required: {error}");
                 }
-                eprintln!("skipping callback-local child-start test: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "callback-local child-start test: {error}"
+                ));
                 return;
             }
         };
@@ -13338,7 +13352,9 @@ mod tests {
                 if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                     panic!("KVM is required: {error}");
                 }
-                eprintln!("skipping child-start cleanup KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "child-start cleanup KVM test: {error}"
+                ));
                 return;
             }
         };
@@ -13745,7 +13761,9 @@ mod tests {
         match Kvm::new() {
             Ok(_) => {}
             Err(error) if matches!(error.errno(), libc::ENOENT | libc::EACCES | libc::EPERM) => {
-                eprintln!("skipping KVM slot-release test: cannot open /dev/kvm: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "KVM slot-release test: cannot open /dev/kvm: {error}"
+                ));
                 return;
             }
             Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -13858,7 +13876,9 @@ mod tests {
                     std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                     "worker exec action test requires /dev/kvm: {error}"
                 );
-                eprintln!("skipping KVM worker exec action test: cannot open /dev/kvm: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "KVM worker exec action test: cannot open /dev/kvm: {error}"
+                ));
                 return;
             }
             Err(error) => panic!("failed to probe /dev/kvm: {error}"),

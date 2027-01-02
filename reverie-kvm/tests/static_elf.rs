@@ -6134,7 +6134,7 @@ fn kvm_available(test: &str) -> bool {
             if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                 panic!("{test} requires usable /dev/kvm: {error}");
             }
-            eprintln!("skipping {test}: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!("{test}: cannot open /dev/kvm: {error}"));
             false
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -6458,7 +6458,9 @@ fn static_elf_faults_are_reported_by_direct_and_tool_runtimes() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM exception test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM exception test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -6716,7 +6718,9 @@ fn static_elf_vmware_probe_reports_non_vmware_in_direct_and_tool_runtimes() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM VMware probe test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM VMware probe test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -6822,7 +6826,9 @@ fn static_elf_cannot_copy_supervisor_bootstrap_memory() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM bootstrap access test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM bootstrap access test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -6895,7 +6901,9 @@ fn static_elf_forks_execs_and_waits_for_child() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM multiprocess test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM multiprocess test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -7020,7 +7028,9 @@ fn setpriority_is_refused_without_changing_the_host_nice_value() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM setpriority refusal test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM setpriority refusal test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -7089,7 +7099,9 @@ fn static_elf_self_abort_terminates_instead_of_faulting() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM self-abort test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM self-abort test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -7604,7 +7616,9 @@ fn static_elf_clone_tid_side_effects_reach_guest_memory() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM clone TID test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM clone TID test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -7727,7 +7741,9 @@ fn static_elf_runs_glibc_clone3_thread_and_restores_parent_state() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM clone3 thread test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM clone3 thread test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -7931,7 +7947,9 @@ fn host_owned_worker_descriptors_keep_read_and_readv_backend_owned() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM Host-owned descriptor test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM Host-owned descriptor test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8054,7 +8072,9 @@ fn real_glibc_get_robust_list_tracks_fork_and_thread_lifecycles() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM robust-list lifecycle test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM robust-list lifecycle test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8230,7 +8250,9 @@ fn real_glibc_scm_rights_translate_across_thread_and_fork_tables() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM SCM_RIGHTS test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM SCM_RIGHTS test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8369,7 +8391,9 @@ fn worker_exit_group_terminates_the_root_with_its_status() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM worker exit_group test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM worker exit_group test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8475,7 +8499,9 @@ fn real_bash_redirects_builtin_output_through_f_dupfd() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM Bash redirection test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM Bash redirection test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8502,7 +8528,9 @@ fn real_bash_small_pipeline_uses_legacy_process_clone_tid_flags() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM Bash pipeline test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM Bash pipeline test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8529,7 +8557,9 @@ fn real_coreutils_complete_file_mutation_workflow() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM coreutils test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM coreutils test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -8579,7 +8609,9 @@ fn static_elf_executes_syscall_and_exits() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM static ELF test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM static ELF test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -9388,7 +9420,9 @@ fn static_elf_executes_avx_instruction() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM AVX test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM AVX test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -9535,7 +9569,9 @@ fn static_elf_receives_argv_and_envp() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM argv/envp test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM argv/envp test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -9597,7 +9633,9 @@ fn tool_receives_post_exec_with_guest_auxv() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM post-exec test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM post-exec test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -9874,7 +9912,9 @@ fn canonical_initial_execveat_does_not_reload_installed_image() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM canonical initial exec test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM canonical initial exec test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10012,7 +10052,9 @@ fn tool_receives_post_exec_after_root_execve() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM post-exec replacement test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM post-exec replacement test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10085,7 +10127,9 @@ fn tool_executes_from_thread_start_before_initial_entry() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM thread-start exec test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM thread-start exec test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10143,7 +10187,9 @@ fn regular_injected_forks_complete_before_return() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM regular fork injection test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM regular fork injection test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10176,7 +10222,9 @@ fn malformed_exec_is_rejected_during_preflight_without_resetting_image() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM malformed exec test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM malformed exec test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10259,7 +10307,9 @@ fn post_exec_failure_runs_tool_exit_lifecycle() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM post-exec failure test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM post-exec failure test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10288,7 +10338,9 @@ fn strace_tool_logs_syscalls_from_static_elf() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM strace-ELF test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM strace-ELF test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10344,7 +10396,9 @@ fn tool_rpc_response_reaches_intercepted_static_elf_syscall() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM RPC round-trip test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM RPC round-trip test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10400,7 +10454,9 @@ fn counter_tools_aggregate_intercepted_static_elf_syscalls() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM counter-ELF test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM counter-ELF test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10498,7 +10554,9 @@ fn real_make_runs_a_shell_recipe_through_clone3_vfork() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM make test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM make test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10535,7 +10593,9 @@ fn real_gcc_compiles_an_object_through_child_processes() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM gcc test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM gcc test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10611,7 +10671,9 @@ fn real_patch_applies_exact_hunk_with_absent_xattrs() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM patch test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM patch test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -10639,7 +10701,9 @@ fn real_grep_uses_synthetic_process_maps_for_stack_discovery() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM grep test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM grep test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -11459,7 +11523,9 @@ fn child_waitability_callback_and_auto_reap_are_observed_on_real_kvm() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM child-lifecycle test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM child-lifecycle test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -12122,7 +12188,9 @@ fn direct_fork_orphaned_by_a_peer_exit_group_completes_detached_on_real_kvm() {
     match Kvm::new() {
         Ok(_) => {}
         Err(error) if kvm_is_unavailable(&error) => {
-            eprintln!("skipping KVM detached direct-fork test: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!(
+                "KVM detached direct-fork test: cannot open /dev/kvm: {error}"
+            ));
             return;
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),
@@ -13445,8 +13513,9 @@ fn repair_prctl_required_kvm_is_not_optional() {
                 .unwrap();
             assert!(optional.status.success(), "{optional:?}");
             assert!(
-                String::from_utf8_lossy(&optional.stderr)
-                    .contains(&format!("skipping {test}: cannot open /dev/kvm")),
+                String::from_utf8_lossy(&optional.stderr).contains(&format!(
+                    "REVERIE_SKIP: {test}: {test}: cannot open /dev/kvm"
+                )),
                 "{optional:?}"
             );
             eprintln!("\ndevice-denial contract {test}: required=101 optional=0");
@@ -25240,7 +25309,9 @@ fn guard_regions_fault_kernel_copies_like_native() {
     assert_eq!(native.status.code(), Some(0), "{native:?}");
     assert!(native.stderr.is_empty(), "{native:?}");
     if native.stdout == b"guard: unsupported\n" {
-        eprintln!("skipping {TEST}: the host kernel has no guard regions");
+        reverie::cargo_layout::report_skip(&format!(
+            "{TEST}: the host kernel has no guard regions"
+        ));
         return;
     }
     assert!(

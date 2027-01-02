@@ -162,6 +162,24 @@ pub fn cargo_sibling_artifact_candidates(
     candidates
 }
 
+/// Records that the running test didn't run, by its own name.
+///
+/// `eprintln!` in a passing test is captured by libtest, so a test that
+/// prints and returns reads as a pass. This writes the counted runner's
+/// line straight to stderr instead, and it panics where skips are forbidden.
+pub fn report_skip(reason: &str) {
+    use std::io::Write;
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unnamed test")
+        .to_owned();
+    if std::env::var_os("REVERIE_FORBID_SKIPS").is_some_and(|value| value == "1") {
+        panic!("{test} cannot complete and REVERIE_FORBID_SKIPS forbids skips: {reason}");
+    }
+    let line = format!("\nREVERIE_SKIP: {test}: {reason}\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
 #[cfg(test)]
 mod cargo_layout_tests {
     use std::path::Path;

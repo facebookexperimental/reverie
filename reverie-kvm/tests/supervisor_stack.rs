@@ -169,7 +169,7 @@ fn kvm_available() -> bool {
             if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                 panic!("{TEST} requires usable /dev/kvm: {error}");
             }
-            eprintln!("skipping {TEST}: cannot open /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!("{TEST}: cannot open /dev/kvm: {error}"));
             false
         }
         Err(error) => panic!("failed to probe /dev/kvm: {error}"),

@@ -39,7 +39,7 @@ fn new_backend(test: &str, memory_size: usize) -> Option<KvmBackend> {
             if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                 panic!("{test} requires usable /dev/kvm: {error}");
             }
-            eprintln!("skipping {test}: cannot use /dev/kvm: {error}");
+            reverie::cargo_layout::report_skip(&format!("{test}: cannot use /dev/kvm: {error}"));
             None
         }
         Err(error) => panic!("failed to create KVM example-tool backend: {error}"),

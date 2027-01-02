@@ -20,7 +20,7 @@ fn exec_host_resources_backend() -> Option<(KvmBackend, ElfExecutor)> {
             if std::env::var_os("REVERIE_REQUIRE_KVM").is_some() {
                 panic!("KVM is required: {error}");
             }
-            eprintln!("skipping exec host-resources KVM test: {error}");
+            reverie::cargo_layout::report_skip(&format!("exec host-resources KVM test: {error}"));
             return None;
         }
     };

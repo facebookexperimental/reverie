@@ -270,7 +270,9 @@ mod blocking_wait_guest_tests {
                     std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                     "{test} requires /dev/kvm: {error}"
                 );
-                eprintln!("skipping {test}: cannot open /dev/kvm: {error}");
+                reverie::cargo_layout::report_skip(&format!(
+                    "{test}: cannot open /dev/kvm: {error}"
+                ));
                 return false;
             }
             Err(error) => panic!("cannot probe KVM: {error}"),

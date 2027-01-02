@@ -437,7 +437,7 @@ mod tests {
                     std::env::var_os("REVERIE_REQUIRE_KVM").is_none(),
                     "KVM required: {error}"
                 );
-                eprintln!("skipping IA32_XSS KVM test: {error}");
+                reverie::cargo_layout::report_skip(&format!("IA32_XSS KVM test: {error}"));
                 return;
             }
         };
