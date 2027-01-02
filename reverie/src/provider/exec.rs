@@ -27,7 +27,9 @@
 //! keeps whatever guarantee it had — a shadow address space, for one —
 //! rather than trading it for a cleaner story.
 
+use goblin::container::Ctx;
 use goblin::elf::Elf;
+use goblin::elf::Header;
 use goblin::elf::header::EI_CLASS;
 use goblin::elf::header::EI_DATA;
 use goblin::elf::header::ELFCLASS64;
@@ -969,6 +971,106 @@ fn align_up(value: u64, alignment: u64) -> Result<u64> {
         .ok_or_else(|| unsupported("address alignment overflow"))
 }
 
+/// An image's ELF header, whose program-header table hasn't been read yet.
+///
+/// A caller that holds the file rather than its bytes reads the first
+/// [`Self::BYTES`], then [`Self::program_header_table`], and never the rest
+/// of a file that can be very large. [`plan_image`] takes the same two steps
+/// over an image already in memory, so both answer alike.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageHeader {
+    header: Header,
+    context: Ctx,
+}
+
+impl ImageHeader {
+    /// How many of a file's first bytes [`Self::parse`] reads.
+    pub const BYTES: usize = 64;
+
+    /// Checks the ELF header at the start of `head` and the shape of the
+    /// program-header table it describes.
+    ///
+    /// The table is accepted, as Linux accepts it, only with 56-byte entries,
+    /// and only when it is not empty and at most 64 KiB long.
+    pub fn parse(head: &[u8]) -> Result<Self> {
+        let header = Elf::parse_header(head)?;
+        let count = usize::from(header.e_phnum);
+        if usize::from(header.e_phentsize) != ELF64_PROGRAM_HEADER_SIZE
+            || count == 0
+            || count * ELF64_PROGRAM_HEADER_SIZE > MAX_PROGRAM_HEADER_TABLE
+        {
+            return Err(unsupported(format!(
+                "program header table of {count} entries of {} bytes: Linux loads only \
+                 {ELF64_PROGRAM_HEADER_SIZE}-byte entries, at least one and at most \
+                 {MAX_PROGRAM_HEADER_TABLE} bytes of them",
+                header.e_phentsize
+            )));
+        }
+        let context = Ctx::new(header.container()?, header.endianness()?);
+        Ok(Self { header, context })
+    }
+
+    /// Where the program-header table starts in the file, and its length.
+    pub fn program_header_table(&self) -> (u64, usize) {
+        (
+            self.header.e_phoff,
+            usize::from(self.header.e_phnum) * ELF64_PROGRAM_HEADER_SIZE,
+        )
+    }
+
+    /// Checks the header and `table`, the bytes that
+    /// [`Self::program_header_table`] names, as an image of this `kind`.
+    pub fn plan(&self, table: &[u8], kind: ImageKind) -> Result<ImagePlan> {
+        let header = &self.header;
+        let program_headers = goblin::elf::program_header::ProgramHeader::parse(
+            table,
+            0,
+            usize::from(header.e_phnum),
+            self.context,
+        )?;
+        if header.e_ident[EI_CLASS] != ELFCLASS64
+            || header.e_ident[EI_DATA] != ELFDATA2LSB
+            || header.e_machine != EM_X86_64
+        {
+            return Err(unsupported("expected a little-endian ELF64 x86-64 image"));
+        }
+        if header.e_type != ET_EXEC && header.e_type != ET_DYN {
+            return Err(unsupported("only ET_EXEC and ET_DYN images are supported"));
+        }
+        if kind == ImageKind::Interpreter
+            && program_headers
+                .iter()
+                .any(|header| header.p_type == PT_INTERP)
+        {
+            return Err(unsupported("nested PT_INTERP is not supported"));
+        }
+        if !program_headers
+            .iter()
+            .any(|header| header.p_type == PT_LOAD)
+        {
+            return Err(unsupported("image contains no PT_LOAD segments"));
+        }
+        Ok(ImagePlan {
+            image_type: header.e_type,
+            entry: header.e_entry,
+            program_header_offset: header.e_phoff,
+            program_header_size: header.e_phentsize,
+            program_headers: program_headers
+                .iter()
+                .map(|header| ProgramHeader {
+                    p_type: header.p_type,
+                    p_flags: header.p_flags,
+                    p_offset: header.p_offset,
+                    p_vaddr: header.p_vaddr,
+                    p_filesz: header.p_filesz,
+                    p_memsz: header.p_memsz,
+                    p_align: header.p_align,
+                })
+                .collect(),
+        })
+    }
+}
+
 /// Checks `image`'s ELF header and program headers, and nothing else.
 ///
 /// Linux's ELF loader reads exactly these, and never a section header or a
@@ -976,74 +1078,19 @@ fn align_up(value: u64, alignment: u64) -> Result<u64> {
 /// full parse would also build the section-header table and an index of every
 /// string table, both sized by the file and allocated infallibly, so a host
 /// short of memory would abort the process rather than refuse the exec. This
-/// parse allocates only the program-header table, which, as Linux does, it
-/// accepts only with 56-byte entries, and only when it is not empty and at
-/// most 64 KiB long.
+/// parse allocates only the program-header table, whose size
+/// [`ImageHeader::parse`] bounds.
 pub fn plan_image(image: &[u8], kind: ImageKind) -> Result<ImagePlan> {
-    let header = Elf::parse_header(image)?;
-    let mut elf = Elf::lazy_parse(header)?;
-    let count = usize::from(header.e_phnum);
-    let table = count * ELF64_PROGRAM_HEADER_SIZE;
-    if usize::from(header.e_phentsize) != ELF64_PROGRAM_HEADER_SIZE
-        || count == 0
-        || table > MAX_PROGRAM_HEADER_TABLE
-    {
-        return Err(unsupported(format!(
-            "program header table of {count} entries of {} bytes: Linux loads only \
-             {ELF64_PROGRAM_HEADER_SIZE}-byte entries, at least one and at most \
-             {MAX_PROGRAM_HEADER_TABLE} bytes of them",
-            header.e_phentsize
-        )));
-    }
-    let offset = usize::try_from(header.e_phoff)
-        .map_err(|_| unsupported("program header offset overflow"))?;
-    let ctx = goblin::container::Ctx::new(header.container()?, header.endianness()?);
-    elf.program_headers =
-        goblin::elf::program_header::ProgramHeader::parse(image, offset, count, ctx)?;
-
-    if elf.header.e_ident[EI_CLASS] != ELFCLASS64
-        || elf.header.e_ident[EI_DATA] != ELFDATA2LSB
-        || elf.header.e_machine != EM_X86_64
-    {
-        return Err(unsupported("expected a little-endian ELF64 x86-64 image"));
-    }
-    if elf.header.e_type != ET_EXEC && elf.header.e_type != ET_DYN {
-        return Err(unsupported("only ET_EXEC and ET_DYN images are supported"));
-    }
-    if kind == ImageKind::Interpreter
-        && elf
-            .program_headers
-            .iter()
-            .any(|header| header.p_type == PT_INTERP)
-    {
-        return Err(unsupported("nested PT_INTERP is not supported"));
-    }
-    if !elf
-        .program_headers
-        .iter()
-        .any(|header| header.p_type == PT_LOAD)
-    {
-        return Err(unsupported("image contains no PT_LOAD segments"));
-    }
-    Ok(ImagePlan {
-        image_type: elf.header.e_type,
-        entry: elf.entry,
-        program_header_offset: elf.header.e_phoff,
-        program_header_size: elf.header.e_phentsize,
-        program_headers: elf
-            .program_headers
-            .iter()
-            .map(|header| ProgramHeader {
-                p_type: header.p_type,
-                p_flags: header.p_flags,
-                p_offset: header.p_offset,
-                p_vaddr: header.p_vaddr,
-                p_filesz: header.p_filesz,
-                p_memsz: header.p_memsz,
-                p_align: header.p_align,
-            })
-            .collect(),
-    })
+    let header = ImageHeader::parse(image)?;
+    let (offset, length) = header.program_header_table();
+    let table = usize::try_from(offset)
+        .ok()
+        .and_then(|start| image.get(start..start.checked_add(length)?))
+        .ok_or(goblin::error::Error::BufferTooShort(
+            length / ELF64_PROGRAM_HEADER_SIZE,
+            "program headers",
+        ))?;
+    header.plan(table, kind)
 }
 
 /// How much of a file Linux reads to recognize its format, and so the most of
@@ -1871,5 +1918,76 @@ mod tests {
             "the main image does not fit its PIE window",
             "image past its window",
         );
+    }
+
+    /// A caller that reads only the header and the table a file holds gets
+    /// the answer `plan_image` gives for the whole file: cut off at any
+    /// length, and with any one byte of its header or table changed.
+    #[test]
+    fn a_header_and_its_table_plan_as_the_whole_image_does() {
+        fn from_file(file: &[u8], kind: ImageKind) -> Result<ImagePlan> {
+            let header = ImageHeader::parse(&file[..file.len().min(ImageHeader::BYTES)])?;
+            let (offset, length) = header.program_header_table();
+            // What a short read of a file returns: the bytes that are there.
+            let start = usize::try_from(offset).unwrap().min(file.len());
+            let end = start.saturating_add(length).min(file.len());
+            header.plan(&file[start..end], kind)
+        }
+        let mut image = test_elf();
+        add_header(&mut image, 1, PT_INTERP, 4, 0x200, 0, 8, 8);
+        image[0x200..0x208].copy_from_slice(b"/ld.so.\0");
+        put16(&mut image, 56, 2);
+        let table_end = 64 + 2 * ELF64_PROGRAM_HEADER_SIZE;
+        let mut planned = 0;
+        let mut same = |file: &[u8], what: String| {
+            for kind in [ImageKind::Main, ImageKind::Interpreter] {
+                let whole = plan_image(file, kind);
+                let parts = from_file(file, kind);
+                match (&whole, &parts) {
+                    (Ok(whole), Ok(parts)) => {
+                        assert_eq!(format!("{whole:?}"), format!("{parts:?}"), "{what}");
+                        planned += 1;
+                    }
+                    (Err(ExecImageError::Parse(_)), Err(ExecImageError::Parse(_))) => {}
+                    (Err(whole), Err(parts)) => {
+                        assert_eq!(whole.to_string(), parts.to_string(), "{what}");
+                    }
+                    _ => panic!("{what}: {whole:?} whole, {parts:?} from its parts"),
+                }
+            }
+        };
+        for length in 0..=table_end {
+            same(&image[..length], format!("cut off at {length}"));
+        }
+        for at in 0..table_end {
+            for value in [0, 1, 2, 0x7f, 0xff] {
+                let mut changed = image.clone();
+                changed[at] = value;
+                same(&changed, format!("byte {at} is {value:#x}"));
+            }
+        }
+        assert!(planned > 100, "only {planned} images were planned");
+    }
+
+    /// The header says where the table is, and it is read there, wherever
+    /// that is in the file.
+    #[test]
+    fn a_program_header_table_is_read_where_the_header_says() {
+        let near = test_elf();
+        let mut far = near.clone();
+        far.copy_within(64..64 + ELF64_PROGRAM_HEADER_SIZE, 0x400);
+        far[64..64 + ELF64_PROGRAM_HEADER_SIZE].fill(0);
+        put64(&mut far, 32, 0x400);
+        let header = ImageHeader::parse(&far[..ImageHeader::BYTES]).unwrap();
+        assert_eq!(
+            header.program_header_table(),
+            (0x400, ELF64_PROGRAM_HEADER_SIZE)
+        );
+        let (near, far) = (
+            plan_image(&near, ImageKind::Main).unwrap(),
+            plan_image(&far, ImageKind::Main).unwrap(),
+        );
+        assert_eq!(far.program_headers(), near.program_headers());
+        assert_eq!(far.program_header_offset(), 0x400);
     }
 }

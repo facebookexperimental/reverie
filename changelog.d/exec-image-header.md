@@ -1,0 +1,1 @@
+- `reverie::provider::exec::ImageHeader` checks an ELF image from its header and program-header table alone, so a backend that holds a file needn't read all of it. `plan_image` is built on it and accepts the same images.
