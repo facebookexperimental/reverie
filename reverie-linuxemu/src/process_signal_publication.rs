@@ -1243,12 +1243,302 @@ impl ProcessSignalRegistry {
 }
 
 /// Retaining a control does not retain executors, descriptors, or GlobalState.
+#[derive(Clone)]
 pub(super) struct ProcessSignalControl(Weak<ProcessSignalRegistry>);
 
 impl std::fmt::Debug for ProcessSignalControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProcessSignalControl")
             .finish_non_exhaustive()
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review the one timer thread a standalone run owns.
+/// The standalone timers of one run, behind one lock and one thread.
+///
+/// Every arming used to start a host thread that slept the whole
+/// delay, so a guest calling `alarm(3600)` in a loop left a thread
+/// per call and a periodic timer never ended. Here the entries sit
+/// in a map with a heap of their deadlines, and the thread the
+/// first arming starts waits on a condition variable for the
+/// earliest one. Arming, cancelling, deleting, exec and process
+/// exit all change the entries under the lock, and expiry checks
+/// its entry and publishes under that same lock: a guest whose
+/// `alarm(0)` returned can't still get SIGALRM from a thread that
+/// read the old deadline first. Periodic entries move on by
+/// deadline plus interval rather than by the time the thread woke,
+/// so they don't drift. The service lives in the task table, and
+/// dropping the table stops the thread.
+///
+/// The lock order is the timer lock, then the process's signal
+/// transaction, then the lifecycle. The timer thread publishes
+/// under its lock and publication takes the other two, so exec
+/// deletes POSIX timers before it takes the transaction, after
+/// its last step that can fail, and exit removes timers only
+/// after dropping the transaction.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TimerKind {
+    Interval,
+}
+
+#[derive(Clone)]
+pub(crate) struct TimerEntry {
+    pub(crate) process: SignalProcessId,
+    pub(crate) deadline: Option<std::time::Instant>,
+    pub(crate) interval: std::time::Duration,
+    pub(crate) signal: i32,
+}
+
+#[derive(Default)]
+struct TimerState {
+    entries: BTreeMap<(i32, u64, TimerKind), TimerEntry>,
+    heap: std::collections::BTreeSet<(std::time::Instant, (i32, u64, TimerKind))>,
+    control: Option<ProcessSignalControl>,
+    threads_started: u64,
+    #[cfg(test)]
+    publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+type TimerShared = Arc<(Mutex<TimerState>, std::sync::Condvar, AtomicBool)>;
+
+pub(crate) struct TimerService {
+    state: TimerShared,
+}
+
+impl std::fmt::Debug for TimerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimerService").finish_non_exhaustive()
+    }
+}
+
+impl Default for TimerService {
+    fn default() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(TimerState::default()),
+                std::sync::Condvar::new(),
+                AtomicBool::new(false),
+            )),
+        }
+    }
+}
+
+impl Drop for TimerService {
+    fn drop(&mut self) {
+        // The timer thread may drop the last table reference while
+        // it holds the timer lock itself, so this doesn't take it.
+        // Every wait there is capped at a second, which bounds a
+        // lost wake.
+        self.state.2.store(true, Ordering::SeqCst);
+        self.state.1.notify_all();
+    }
+}
+
+impl TimerService {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TimerState> {
+        self.state.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_publish_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.lock().publish_hook = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn threads_started(&self) -> u64 {
+        self.lock().threads_started
+    }
+
+    pub(crate) fn get(&self, key: (i32, u64, TimerKind)) -> Option<TimerEntry> {
+        self.lock().entries.get(&key).cloned()
+    }
+
+    /// Start the run's timer thread if this is the first arming.
+    /// A failed start is EAGAIN for the guest, never a panic, and
+    /// the next arming tries again.
+    pub(super) fn ensure_thread(&self, control: ProcessSignalControl) -> Result<(), ()> {
+        let mut state = self.lock();
+        if state.control.is_some() {
+            return Ok(());
+        }
+        let shared = self.state.clone();
+        let started = crate::supervisor_thread::builder()
+            .name("standalone-timer".into())
+            .spawn(move || timer_thread(&shared));
+        let Ok(started) = started else {
+            return Err(());
+        };
+        let _ = started;
+        state.control = Some(control);
+        state.threads_started += 1;
+        Ok(())
+    }
+
+    /// One lock for a read-modify-write the caller decides.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut TimerEntries<'_>) -> R) -> R {
+        let result = f(&mut TimerEntries { state: self.lock() });
+        self.state.1.notify_all();
+        result
+    }
+
+    /// An exec deletes the process's POSIX timers and keeps its
+    /// interval timer.
+    pub(crate) fn after_exec(&self, process: (i32, u64)) {
+        let mut state = self.lock();
+        state.entries.retain(|(tgid, generation, kind), _| {
+            (*tgid, *generation) != process || *kind == TimerKind::Interval
+        });
+        let keys: std::collections::BTreeSet<_> = state.entries.keys().copied().collect();
+        state.heap.retain(|(_, key)| keys.contains(key));
+        self.state.1.notify_all();
+    }
+
+    /// A process that ends takes every timer with it.
+    pub(crate) fn after_exit(&self, process: (i32, u64)) {
+        let mut state = self.lock();
+        state
+            .entries
+            .retain(|(tgid, generation, _), _| (*tgid, *generation) != process);
+        let keys: std::collections::BTreeSet<_> = state.entries.keys().copied().collect();
+        state.heap.retain(|(_, key)| keys.contains(key));
+        self.state.1.notify_all();
+    }
+}
+
+pub(crate) struct TimerEntries<'a> {
+    state: std::sync::MutexGuard<'a, TimerState>,
+}
+
+impl TimerEntries<'_> {
+    pub(crate) fn get(&self, key: (i32, u64, TimerKind)) -> Option<TimerEntry> {
+        self.state.entries.get(&key).cloned()
+    }
+    pub(crate) fn put(&mut self, key: (i32, u64, TimerKind), entry: TimerEntry) {
+        if let Some(old) = self.state.entries.get(&key).and_then(|e| e.deadline) {
+            self.state.heap.remove(&(old, key));
+        }
+        if let Some(deadline) = entry.deadline {
+            self.state.heap.insert((deadline, key));
+        }
+        self.state.entries.insert(key, entry);
+    }
+}
+
+fn timer_thread(shared: &TimerShared) {
+    let (lock, wake, stopped) = &**shared;
+    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        if stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((deadline, key)) = state.heap.first().copied() else {
+            // Never without a time limit: a lost wake at the end of
+            // the run would otherwise park this thread forever.
+            state = wake
+                .wait_timeout(state, std::time::Duration::from_secs(1))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            continue;
+        };
+        let now = std::time::Instant::now();
+        if deadline > now {
+            state = wake
+                .wait_timeout(state, (deadline - now).min(std::time::Duration::from_secs(1)))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            continue;
+        }
+        state.heap.pop_first();
+        let Some(mut entry) = state.entries.get(&key).cloned() else {
+            continue;
+        };
+        if entry.deadline != Some(deadline) {
+            continue;
+        }
+        // Periodic timers move on from their own deadline. Missed
+        // periods come from one division, never a loop under the
+        // lock, and a period shorter than a millisecond still
+        // leaves the guest a chance to cancel, below.
+        let mut missed = 0i32;
+        entry.deadline = None;
+        if !entry.interval.is_zero() {
+            let period = entry.interval.max(std::time::Duration::from_millis(1));
+            let elapsed = now.duration_since(deadline);
+            let periods = (elapsed.as_nanos() / period.as_nanos()) as u64;
+            missed = i32::try_from(periods).unwrap_or(i32::MAX);
+            entry.deadline = deadline.checked_add(period.checked_mul(u32::try_from(periods + 1).unwrap_or(u32::MAX)).unwrap_or(std::time::Duration::from_secs(9_000_000_000)));
+        }
+        let Some(control) = state.control.clone() else {
+            continue;
+        };
+        // Publish before letting the lock go, then let it go even
+        // where the next deadline has passed: a one-microsecond
+        // period must not keep alarm(0) out forever.
+        #[cfg(test)]
+        if let Some(hook) = state.publish_hook.take() {
+            hook();
+        }
+        let outcome = publish_timer(&control, key.2, &entry);
+        match outcome {
+            TimerOutcome::Stale => {
+                state.entries.remove(&key);
+            }
+            TimerOutcome::ChangedImage => {
+                // An exec is swapping the image. Give the entry a
+                // deadline a moment later and let the lock go, rather
+                // than retrying under it or losing a one-shot alarm.
+                entry.deadline =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(10));
+                state.heap.insert((entry.deadline.unwrap(), key));
+                state.entries.insert(key, entry);
+            }
+            TimerOutcome::Published(coalesced) => {
+                let _ = (missed, coalesced);
+                if let Some(next) = entry.deadline {
+                    state.heap.insert((next, key));
+                }
+                state.entries.insert(key, entry);
+            }
+        }
+        drop(state);
+        std::thread::yield_now();
+        state = lock.lock().unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+enum TimerOutcome {
+    Stale,
+    ChangedImage,
+    Published(bool),
+}
+
+fn publish_timer(control: &ProcessSignalControl, kind: TimerKind, entry: &TimerEntry) -> TimerOutcome {
+    let mut info = [0; reverie::SIGNAL_INFO_SIZE];
+    info[..4].copy_from_slice(&entry.signal.to_ne_bytes());
+    match kind {
+        TimerKind::Interval => {
+            info[8..12].copy_from_slice(&libc::SI_KERNEL.to_ne_bytes());
+        }
+    }
+    let Ok(event) = SignalEvent::new(
+        entry.signal,
+        info,
+        reverie::SignalTarget::Process { pid: entry.process.tgid },
+    ) else {
+        return TimerOutcome::Stale;
+    };
+    match control.publish_active_alarm(entry.process, event) {
+        ProcessPublication::Committed(receipt) => {
+            TimerOutcome::Published(receipt.change == PendingChange::Coalesced)
+        }
+        ProcessPublication::FailedAfterCommit(failure) => {
+            TimerOutcome::Published(failure.receipt.change == PendingChange::Coalesced)
+        }
+        ProcessPublication::Rejected(PublicationRejection::ChangedImage | PublicationRejection::Backend(_)) => {
+            TimerOutcome::ChangedImage
+        }
+        ProcessPublication::Rejected(_) => TimerOutcome::Stale,
     }
 }
 

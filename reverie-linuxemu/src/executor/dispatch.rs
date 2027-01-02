@@ -1142,6 +1142,31 @@ fn execute_basic_syscall_inner<
             // TODO-HUMAN-REVIEW(PR-232): Review task-local robust-list registration.
             set_robust_list(state, args)
         }
+        _ if number == libc::SYS_alarm as u64
+            || number == libc::SYS_setitimer as u64
+            || number == libc::SYS_getitimer as u64 =>
+        {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            match standalone_interval_timer(&mut view, state, number, args) {
+                Some(result) => result,
+                None => {
+                    use crate::extension::ExtensionOutcome;
+                    use crate::extension::SyscallFallback;
+                    match crate::extension::execute_extension_syscall(owner, state, number, args)
+                    {
+                        Some(ExtensionOutcome::Handled(result)) => result,
+                        Some(outcome @ ExtensionOutcome::Refused(refusal)) => {
+                            state.syscall_fallback = Some(SyscallFallback::Refused(refusal));
+                            outcome.result()
+                        }
+                        None => {
+                            state.syscall_fallback = Some(SyscallFallback::Unanswered);
+                            negative_errno(libc::ENOSYS)
+                        }
+                    }
+                }
+            }
+        }
         _ => {
             // Every call no core route answered, the ones in
             // `TOOL_DECIDED_SYSCALLS` and `ALWAYS_REFUSED_SYSCALLS`

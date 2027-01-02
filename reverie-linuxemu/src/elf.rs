@@ -532,6 +532,9 @@ pub struct TaskLifecycleTable {
     /// doesn't go backwards when a worker dies, and reaped children'
     /// totals by parent. A reap removes the child's entry as it moves.
     exited_cpu: std::collections::BTreeMap<(i32, u64), (u64, u64)>,
+    /// The run's standalone timers and their one thread. Callers
+    /// clone the Arc and let the lifecycle go before they lock it.
+    pub(crate) timers: std::sync::Arc<crate::executor::process_signal_publication::TimerService>,
     children_cpu: std::collections::BTreeMap<(i32, u64), (u64, u64)>,
     pub(crate) parent_death: parent_death::ParentDeathState,
     /// Thread-group id of the root guest the table was created for.

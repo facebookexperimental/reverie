@@ -1,0 +1,1 @@
+- LinuxEmu: `alarm` and real `setitimer` publish SIGALRM in a standalone run, ending the wait they were armed for.

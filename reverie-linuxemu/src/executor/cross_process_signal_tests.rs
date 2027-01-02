@@ -2058,3 +2058,340 @@ fn readiness_beats_a_pending_signal_and_sigtimedwait_takes_it() {
         i64::from(libc::SIGCHLD)
     );
 }
+
+#[test]
+fn a_standalone_alarm_publishes_sigalrm_and_ends_a_wait() {
+    let root = TestDir::new();
+    let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111])).build());
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    // alarm(1), then a futex wait the alarm should end.
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_alarm as u64, [1, 0, 0, 0, 0, 0]), &memory), 0);
+    let started = std::time::Instant::now();
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_futex as u64, [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0]), &memory), negative_errno(libc::EINTR));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(executor.take_pending_signal_for_delivery().unwrap().expect("SIGALRM").event.signal(), libc::SIGALRM);
+    // setitimer with a short real timer, and getitimer reads it back.
+    let mut timer = [0u8; 32]; timer[24..32].copy_from_slice(&50_000i64.to_ne_bytes()); memory.write(0x200, &timer).unwrap();
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0x200, 0, 0, 0, 0]), &memory), 0);
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_futex as u64, [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0]), &memory), negative_errno(libc::EINTR));
+}
+
+#[test]
+fn an_armed_interval_timer_says_so() {
+    let root = TestDir::new();
+    let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111])).build());
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap(); memory.enable_user_access();
+    let mut set = [0u8; 32]; set[16..24].copy_from_slice(&5i64.to_ne_bytes()); memory.write(0x200, &set).unwrap();
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0x200, 0, 0, 0, 0]), &memory), 0);
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_getitimer as u64, [0, 0x300, 0, 0, 0, 0]), &memory), 0);
+    let mut now = [0u8; 32]; memory.read(0x300, &mut now).unwrap();
+    assert!(i64::from_ne_bytes(now[16..24].try_into().unwrap()) > 0);
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0x200, 0x300, 0, 0, 0]), &memory), 0);
+    memory.read(0x300, &mut now).unwrap();
+    assert!(i64::from_ne_bytes(now[16..24].try_into().unwrap()) > 0, "the old one was armed");
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_alarm as u64, [7, 0, 0, 0, 0, 0]), &memory), 5);
+    assert_eq!(executor.execute(&SyscallRequest::new(libc::SYS_alarm as u64, [0; 6]), &memory), 7);
+}
+
+#[test]
+fn standalone_timers_share_one_thread_and_cancellation_wins() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    macro_rules! call {
+        ($executor:expr, $number:expr, $args:expr) => {
+            $executor.execute(&SyscallRequest::new($number as u64, $args), &memory)
+        };
+    }
+    // A shell rearms its alarm in a loop. Ten thousand calls start
+    // one thread, not ten thousand sleeping ones.
+    for _ in 0..10_000 {
+        assert!(call!(&mut executor, libc::SYS_alarm, [3600, 0, 0, 0, 0, 0]) >= 0);
+    }
+    let timers = executor.state.task_lifecycle.lock().unwrap().timers.clone();
+    assert_eq!(timers.threads_started(), 1);
+    assert_eq!(call!(&mut executor, libc::SYS_alarm, [0; 6]), 3600);
+    // Cancellation right at expiry, ten thousand times. Whatever
+    // the timer thread did, no SIGALRM arrives after alarm(0)
+    // returned and the pending queue was drained.
+    let mut timer = [0u8; 32];
+    timer[24..32].copy_from_slice(&1_000i64.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    for _ in 0..10_000 {
+        assert_eq!(
+            call!(&mut executor, libc::SYS_setitimer, [0, 0x200, 0, 0, 0, 0]),
+            0
+        );
+        assert!(call!(&mut executor, libc::SYS_alarm, [0; 6]) >= 0);
+        while executor.take_pending_signal_for_delivery().unwrap().is_some() {}
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        executor.take_pending_signal_for_delivery().unwrap().is_none(),
+        "a cancelled timer published"
+    );
+    // A periodic timer moves on from its own deadline. After three
+    // periods the rest is still inside one period, never negative
+    // and never a fresh full delay from a late wake.
+    let mut timer = [0u8; 32];
+    timer[8..16].copy_from_slice(&50_000i64.to_ne_bytes());
+    timer[24..32].copy_from_slice(&50_000i64.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    assert_eq!(
+        call!(&mut executor, libc::SYS_setitimer, [0, 0x200, 0, 0, 0, 0]),
+        0
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            call!(
+                &mut executor,
+                libc::SYS_futex,
+                [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0]
+            ),
+            negative_errno(libc::EINTR)
+        );
+        assert_eq!(
+            executor
+                .take_pending_signal_for_delivery()
+                .unwrap()
+                .expect("SIGALRM")
+                .event
+                .signal(),
+            libc::SIGALRM
+        );
+    }
+    assert_eq!(
+        call!(&mut executor, libc::SYS_getitimer, [0, 0x300, 0, 0, 0, 0]),
+        0
+    );
+    let mut now = [0u8; 32];
+    memory.read(0x300, &mut now).unwrap();
+    let rest = i64::from_ne_bytes(now[24..32].try_into().unwrap());
+    assert!((0..=50_000).contains(&rest), "rest {rest}");
+    assert_eq!(timers.threads_started(), 1);
+    // Limits: alarm takes an unsigned int, an enormous setitimer
+    // clamps, and the rest rounds to the nearest second.
+    assert!(call!(&mut executor, libc::SYS_alarm, [u64::MAX, 0, 0, 0, 0, 0]) >= 0);
+    assert!(call!(&mut executor, libc::SYS_alarm, [0; 6]) > 0);
+    let mut timer = [0u8; 32];
+    timer[16..24].copy_from_slice(&i64::MAX.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    assert_eq!(
+        call!(&mut executor, libc::SYS_setitimer, [0, 0x200, 0, 0, 0, 0]),
+        0
+    );
+    let mut timer = [0u8; 32];
+    timer[16..24].copy_from_slice(&1i64.to_ne_bytes());
+    timer[24..32].copy_from_slice(&400_000i64.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    assert_eq!(
+        call!(&mut executor, libc::SYS_setitimer, [0, 0x200, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(call!(&mut executor, libc::SYS_alarm, [0; 6]), 1, "1.4s rounds down");
+}
+
+#[test]
+fn a_tiny_period_still_lets_the_guest_cancel_and_exit() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = executor.fork_child(executor.state.pid + 1, false, false).unwrap();
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let mut timer = [0u8; 32];
+    timer[8..16].copy_from_slice(&1i64.to_ne_bytes());
+    timer[24..32].copy_from_slice(&1i64.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    // A one-microsecond period, then a cancellation that has to
+    // get the lock, and an exit while another such timer fires.
+    for who in [&mut executor, &mut child] {
+        assert_eq!(
+            who.execute(
+                &SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0x200, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cancelled = executor.execute(
+            &SyscallRequest::new(libc::SYS_alarm as u64, [0; 6]),
+            &memory,
+        );
+        child.retire_current_thread(reverie::ExitStatus::Exited(0), true);
+        let _ = done.send(cancelled);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("cancellation and exit deadlocked or starved");
+}
+
+#[test]
+fn an_exit_during_timer_publication_does_not_deadlock() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    // Stop the timer thread with the timer lock held, before it
+    // takes the child's transaction.
+    let (paused, stopped) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let resumed = std::sync::Mutex::new(resumed);
+    child.state.task_lifecycle.lock().unwrap().timers.set_publish_hook(Arc::new(move || {
+            let _ = paused.send(());
+            let _ = resumed.lock().unwrap().recv();
+        }));
+    let mut timer = [0u8; 32];
+    timer[24..32].copy_from_slice(&20_000i64.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0x200, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    stopped
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("timer thread never reached publication");
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        child.retire_current_thread(reverie::ExitStatus::Exited(0), true);
+        let _ = done.send(());
+    });
+    // Give the exit time to take and drop the transaction; it then
+    // waits for the timer lock, which is the order that works.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    resume.send(()).unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("exit deadlocked against timer publication");
+}
+
+#[test]
+fn an_exec_during_timer_publication_does_not_deadlock() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    // Stop the timer thread with the timer lock held, before it
+    // takes the child's transaction. The exec deletes POSIX timers
+    // before that transaction, so it waits for the timer lock
+    // instead of holding the transaction against publication.
+    let (paused, stopped) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let resumed = std::sync::Mutex::new(resumed);
+    child.state.task_lifecycle.lock().unwrap().timers.set_publish_hook(Arc::new(move || {
+            let _ = paused.send(());
+            let _ = resumed.lock().unwrap().recv();
+        }));
+    let mut timer = [0u8; 32];
+    timer[24..32].copy_from_slice(&20_000i64.to_ne_bytes());
+    memory.write(0x200, &timer).unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0x200, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    stopped
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("timer thread never reached publication");
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = child.replace_after_exec(native_loaded_state(std::path::Path::new("/tmp")));
+        // Linux keeps the alarm over the exec, so its signal is
+        // there for the new image rather than deleted with it.
+        let start = std::time::Instant::now();
+        let pending = loop {
+            if let Some(pending) = child.take_pending_signal_for_delivery().unwrap() {
+                break Some(pending.event.signal());
+            }
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let _ = done.send((result.is_ok(), pending));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    resume.send(()).unwrap();
+    let (execed, pending) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("exec deadlocked against timer publication");
+    assert!(execed);
+    assert_eq!(pending, Some(libc::SIGALRM), "the alarm survived the exec");
+}
+
+#[test]
+fn a_null_setitimer_disarms() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut executor = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(libc::SYS_alarm as u64, [30, 0, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    assert_eq!(
+        executor.execute(
+            &SyscallRequest::new(libc::SYS_setitimer as u64, [0, 0, 0x300, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    let mut old = [0u8; 32];
+    memory.read(0x300, &mut old).unwrap();
+    assert!(i64::from_ne_bytes(old[16..24].try_into().unwrap()) > 0);
+    assert_eq!(
+        executor.execute(&SyscallRequest::new(libc::SYS_alarm as u64, [0; 6]), &memory),
+        0
+    );
+}

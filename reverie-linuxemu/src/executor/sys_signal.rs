@@ -2481,7 +2481,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         // the locked path below would return None without changing anything.
         self.exit_status?;
         let transaction = self.state.signal_transaction.clone();
-        let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
+        let transaction_guard = transaction.lock().unwrap_or_else(|p| p.into_inner());
         let mut status = self.exit_status.take()?;
         // The frame-failure provenance describes this executor's own
         // status; if the committed or published status ends up being a
@@ -2649,6 +2649,11 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             record.close(close);
         } else {
             self.exit_cause = None;
+        }
+        drop(transaction_guard);
+        if family_status.is_some() {
+            let timers = self.state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner()).timers.clone();
+            timers.after_exit((self.state.pid, self.process_generation));
         }
         Some(ProcessExit { status, group })
     }

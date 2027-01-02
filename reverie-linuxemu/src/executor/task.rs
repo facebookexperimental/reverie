@@ -2878,6 +2878,19 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         // close or dup2 since may have replaced some (`PrivateCopies`), whose
         // placeholders the new image must neither inherit nor publish.
         files.install(&mut self.state)?;
+        // POSIX timers don't survive an exec. Delete them here, after
+        // the last step that can fail and before the transaction: the
+        // order is timer, transaction, lifecycle.
+        {
+            let (timers, generation) = {
+                let table = self.state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    table.timers.clone(),
+                    table.get(self.state.tid).map_or(0, |t| t.process_generation),
+                )
+            };
+            timers.after_exec((self.state.pid, generation));
+        }
         let transaction = self.state.signal_transaction.clone();
         let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
         let previous = std::mem::replace(&mut self.state, state);

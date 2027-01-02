@@ -664,3 +664,162 @@ pub(super) fn time<
     }
     seconds as i64
 }
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review standalone alarm and interval timers.
+
+/// Linux clamps an enormous timer instead of refusing it. A guest
+/// passing LONG_MAX seconds gets a timer that outlives the run, and
+/// the host deadline never wraps.
+pub(super) fn timer_deadline(delay: std::time::Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_add(delay.min(std::time::Duration::from_secs(9_000_000_000)))
+        .unwrap_or(now)
+}
+
+pub(super) fn timer_process<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Option<(
+    reverie::SignalProcessId,
+    std::sync::Arc<process_signal_publication::TimerService>,
+)> {
+    let table = state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+    let generation = table.get(state.tid)?.process_generation;
+    Some((
+        reverie::SignalProcessId {
+            tgid: reverie::Pid::from_raw(state.pid),
+            generation,
+        },
+        table.timers.clone(),
+    ))
+}
+
+fn write_itimerval<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
+    memory: &mut M,
+    at: u64,
+    interval: std::time::Duration,
+    value: std::time::Duration,
+) -> i64 {
+    let mut bytes = [0u8; 32];
+    for (offset, duration) in [(0, interval), (16, value)] {
+        bytes[offset..offset + 8].copy_from_slice(&(duration.as_secs() as i64).to_ne_bytes());
+        bytes[offset + 8..offset + 16]
+            .copy_from_slice(&(duration.subsec_micros() as i64).to_ne_bytes());
+    }
+    if memory.write_exact(at, &bytes).is_ok() {
+        0
+    } else {
+        negative_errno(libc::EFAULT)
+    }
+}
+
+/// `alarm`, `setitimer(ITIMER_REAL)` and `getitimer` for a run with
+/// no tool above it, as ordinary dispatch arms. Timeout arms an
+/// alarm and waits in sigsuspend, and shells rearm theirs in a
+/// loop; both now change one entry in the run's timer service,
+/// whose single thread publishes the expiry. A later call cancels
+/// or replaces the earlier timer, an exec keeps it, and process
+/// exit removes it. None where the call isn't ours, so a
+/// tool-hosted run keeps the tool's answers.
+pub(super) fn standalone_interval_timer<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &mut M,
+    state: &LoadedStaticElf<S>,
+    number: u64,
+    args: &[u64; 6],
+) -> Option<i64> {
+    if state.extension_table.mode() != crate::extension::CompositionMode::Standalone {
+        return None;
+    }
+    if number != libc::SYS_alarm as u64 && args[0] != 0 {
+        return None;
+    }
+    let (process, timers) = timer_process(state)?;
+    let key = (
+        process.tgid.as_raw(),
+        process.generation,
+        process_signal_publication::TimerKind::Interval,
+    );
+    let remaining = |entry: &Option<process_signal_publication::TimerEntry>| {
+        entry.as_ref().map_or(std::time::Duration::ZERO, |entry| {
+            entry.deadline.map_or(std::time::Duration::ZERO, |deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .max(std::time::Duration::from_micros(1))
+            })
+        })
+    };
+    if number == libc::SYS_getitimer as u64 {
+        let entry = timers.get(key);
+        let interval = entry.as_ref().map_or(std::time::Duration::ZERO, |e| e.interval);
+        return Some(write_itimerval(memory, args[1], interval, remaining(&entry)));
+    }
+    let (delay, interval) = if number == libc::SYS_setitimer as u64 && args[1] == 0 {
+        (std::time::Duration::ZERO, std::time::Duration::ZERO)
+    } else if number == libc::SYS_alarm as u64 {
+        // alarm takes an unsigned int, whatever the guest put above it.
+        (
+            std::time::Duration::from_secs(u64::from(args[0] as u32)),
+            std::time::Duration::ZERO,
+        )
+    } else {
+        let mut bytes = [0u8; 32];
+        if memory.read_exact(args[1], &mut bytes).is_err() {
+            return Some(negative_errno(libc::EFAULT));
+        }
+        let field = |at: usize| i64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+        if [0, 8, 16, 24].iter().any(|&at| field(at) < 0)
+            || field(8) >= 1_000_000
+            || field(24) >= 1_000_000
+        {
+            return Some(negative_errno(libc::EINVAL));
+        }
+        (
+            std::time::Duration::new(field(16) as u64, (field(24) * 1000) as u32),
+            std::time::Duration::new(field(0) as u64, (field(8) * 1000) as u32),
+        )
+    };
+    if !delay.is_zero() {
+        let Some(registry) = state.children.registry() else {
+            return Some(negative_errno(libc::EAGAIN));
+        };
+        if timers.ensure_thread(registry.control()).is_err() {
+            return Some(negative_errno(libc::EAGAIN));
+        }
+    }
+    let old = timers.with(|entries| {
+        let old = entries.get(key);
+        entries.put(
+            key,
+            process_signal_publication::TimerEntry {
+                process,
+                deadline: (!delay.is_zero()).then(|| timer_deadline(delay)),
+                interval: if delay.is_zero() { std::time::Duration::ZERO } else { interval.min(std::time::Duration::from_secs(9_000_000_000)) },
+                signal: libc::SIGALRM,
+            },
+        );
+        old
+    });
+    let left = remaining(&old);
+    if number == libc::SYS_setitimer as u64 && args[2] != 0 {
+        // The new timer is already running. Linux reports a failed
+        // old-value store without taking the timer back.
+        let interval = old.as_ref().map_or(std::time::Duration::ZERO, |e| e.interval);
+        let written = write_itimerval(memory, args[2], interval, left);
+        if written != 0 {
+            return Some(written);
+        }
+    }
+    Some(if number == libc::SYS_alarm as u64 {
+        // The rest to the nearest second, at least one while armed.
+        if left.is_zero() {
+            0
+        } else {
+            (left.as_secs() + u64::from(left.subsec_millis() >= 500)).max(1) as i64
+        }
+    } else {
+        0
+    })
+}
