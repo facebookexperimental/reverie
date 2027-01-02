@@ -680,4 +680,217 @@ mod fd_authority_tests {
         );
         assert!(table.description(0).is_some() && table.description(2).is_some());
     }
+    /// A slot can't lack an entry, whoever put the file there. The
+    /// table makes one when it builds the slot, and install carries it
+    /// back into the task, so a fixture and a guest agree.
+    #[test]
+    fn a_directly_inserted_file_still_gets_an_entry() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        std::fs::write(root.0.join("direct"), "x").unwrap();
+        state
+            .files
+            .insert(7, std::fs::File::open(root.0.join("direct")).unwrap());
+        let mut table = FileTableState::try_from_elf(&state).unwrap();
+        let description = table
+            .description(7)
+            .expect("a slot without an entry shouldn't exist");
+        table.install(&mut state).unwrap();
+        assert!(Arc::ptr_eq(
+            &description,
+            &state.fd_entry_ids[&7].description
+        ));
+        table.update_from_elf(&state).unwrap();
+        assert!(Arc::ptr_eq(&description, &table.description(7).unwrap()));
+    }
+
+    /// Two captures of one foreign fixture file name one description,
+    /// because the slot carried its entry from the start.
+    #[test]
+    fn two_foreign_captures_share_one_description() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut child = parent.fork_child(2, false, false).unwrap();
+        std::fs::write(root.0.join("foreign"), "x").unwrap();
+        child
+            .state
+            .files
+            .insert(7, std::fs::File::open(root.0.join("foreign")).unwrap());
+        child
+            .file_table
+            .lock()
+            .unwrap()
+            .update_from_elf(&child.state)
+            .unwrap();
+        let pidfd = super::pidfd_test_open(&mut parent, &memory, 2, 0);
+        assert!(pidfd >= 0, "pidfd_open: {pidfd}");
+        let capture = |parent: &mut ElfExecutor| {
+            call(
+                parent,
+                &memory,
+                libc::SYS_pidfd_getfd,
+                [pidfd as u64, 7, 0, 0, 0, 0],
+            ) as i32
+        };
+        let first = capture(&mut parent);
+        let second = capture(&mut parent);
+        assert!(first >= 0 && second > first, "getfd: {first} {second}");
+        let table = parent.file_table.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(
+                &table.description(first).unwrap(),
+                &table.description(second).unwrap()
+            ),
+            "two captures of one foreign file split its description"
+        );
+    }
+
+    /// A minted entry survives the next publication even though no
+    /// install carried it back into the task, and a sibling that
+    /// installed it keeps a usable copy. Publication used to build a
+    /// fresh table it couldn't see the published one from, so the
+    /// second update minted again and revoked the sibling's copy for
+    /// a descriptor the guest never closed.
+    #[test]
+    fn an_entry_the_table_minted_survives_a_second_publication() {
+        use std::os::unix::fs::FileExt as _;
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        std::fs::write(root.0.join("direct"), "x").unwrap();
+        state
+            .files
+            .insert(7, std::fs::File::open(root.0.join("direct")).unwrap());
+        let mut table = FileTableState::try_from_elf(&state).unwrap();
+        let description = table.description(7).unwrap();
+        let mut sibling = test_state(&root.0);
+        sibling.tid = 99;
+        table.install(&mut sibling).unwrap();
+        // No install into `state`: it still lacks the entry.
+        assert!(!state.fd_entry_ids.contains_key(&7));
+        table.update_from_elf(&state).unwrap();
+        table.update_from_elf(&state).unwrap();
+        assert!(
+            Arc::ptr_eq(&description, &table.description(7).unwrap()),
+            "the second publication re-minted the description"
+        );
+        let copy = sibling
+            .files
+            .get(&7)
+            .expect("the sibling's copy was revoked for an open descriptor");
+        let mut byte = [0_u8; 1];
+        assert_eq!(copy.read_at(&mut byte, 0).unwrap(), 1);
+        assert_eq!(&byte, b"x");
+        // A directly replaced file isn't the same description, so it
+        // doesn't inherit the entry the table minted for the first.
+        std::fs::write(root.0.join("other"), "y").unwrap();
+        state
+            .files
+            .insert(7, std::fs::File::open(root.0.join("other")).unwrap());
+        table.update_from_elf(&state).unwrap();
+        assert!(
+            !Arc::ptr_eq(&description, &table.description(7).unwrap()),
+            "a replaced file kept the replaced description"
+        );
+    }
+
+    /// Captures on either side of a second publication, with no
+    /// install in between, still name one description.
+    #[test]
+    fn foreign_captures_agree_across_a_second_publication() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut child = parent.fork_child(2, false, false).unwrap();
+        std::fs::write(root.0.join("foreign"), "x").unwrap();
+        child
+            .state
+            .files
+            .insert(7, std::fs::File::open(root.0.join("foreign")).unwrap());
+        child
+            .file_table
+            .lock()
+            .unwrap()
+            .update_from_elf(&child.state)
+            .unwrap();
+        let pidfd = super::pidfd_test_open(&mut parent, &memory, 2, 0);
+        assert!(pidfd >= 0, "pidfd_open: {pidfd}");
+        let capture = |parent: &mut ElfExecutor| {
+            call(parent, &memory, libc::SYS_pidfd_getfd, [pidfd as u64, 7, 0, 0, 0, 0]) as i32
+        };
+        let first = capture(&mut parent);
+        child
+            .file_table
+            .lock()
+            .unwrap()
+            .update_from_elf(&child.state)
+            .unwrap();
+        let second = capture(&mut parent);
+        assert!(first >= 0 && second > first, "getfd: {first} {second}");
+        let table = parent.file_table.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(&table.description(first).unwrap(), &table.description(second).unwrap()),
+            "a publication between captures split the description"
+        );
+    }
+
+    /// A bare table gives its open standard descriptors slots, with
+    /// no executor having made their entries first.
+    #[test]
+    fn a_bare_table_slots_its_standard_descriptors() {
+        let root = TestDir::new();
+        let state = test_state(&root.0);
+        assert!(state.fd_entry_ids.is_empty());
+        let table = FileTableState::try_from_elf(&state).unwrap();
+        for fd in 0..=2 {
+            assert!(
+                table.description(fd).is_some(),
+                "open standard descriptor {fd} has no slot"
+            );
+        }
+    }
+
+    /// A descriptor received as rights and duped back onto its
+    /// original number is one open file description, but it isn't
+    /// unchanged. The receive dropped its native-poll binding and
+    /// the dup retired the original, so publication mustn't
+    /// resurrect a record by resemblance.
+    #[test]
+    fn a_received_alias_does_not_resurrect_retired_records() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let eventfd = call(&mut executor, &memory, libc::SYS_eventfd2, [0; 6]);
+        assert!(eventfd >= 0, "eventfd2: {eventfd}");
+        assert!(
+            executor
+                .file_table
+                .lock()
+                .unwrap()
+                .slot(eventfd as i32)
+                .unwrap()
+                .native_poll
+                .is_some(),
+            "the premise needs a binding to lose"
+        );
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[eventfd as i32]),
+            1
+        );
+        let (result, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!((result, rights.len()), (1, 1), "receive: {result} {rights:?}");
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_dup2, [rights[0] as u64, eventfd as u64, 0, 0, 0, 0]),
+            eventfd
+        );
+        let table = executor.file_table.lock().unwrap();
+        assert!(
+            table.slot(eventfd as i32).unwrap().native_poll.is_none(),
+            "publication resurrected the retired binding"
+        );
+    }
 }

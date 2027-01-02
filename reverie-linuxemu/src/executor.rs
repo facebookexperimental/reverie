@@ -4290,6 +4290,10 @@ mod tests {
         let mut state = test_state(&root.0);
         let mut memory = GuestMemory::new(0, (BOOT_RESERVED_END + 2 * PAGE_SIZE) as usize).unwrap();
         let fd = open_with_flags(&mut memory, &mut state, "ordinary", libc::O_PATH);
+        // As an executor does before it builds the first table: a bare
+        // table now mints standard entries the task hasn't got, so the
+        // two wouldn't match until an install carried them back.
+        state.ensure_standard_entries();
         let mut shared = FileTableState::try_from_elf(&state).unwrap();
         assert!(shared.installed_matches(&state));
         // Installing over an equal state keeps every entry and its host fd.

@@ -34,10 +34,10 @@ pub(super) enum Carrier {
 /// `files`, whose host-fd identity facts readers depend on) and its
 /// per-slot flags (still the alias/cloexec sets). Derived from the side
 /// maps at every mutation point until a later slice flips authority.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct FdSlot {
     pub(super) carrier: Carrier,
-    pub(super) entry_id: Option<Arc<crate::elf::FdEntry>>,
+    pub(super) entry_id: Arc<crate::elf::FdEntry>,
     pub(super) native_poll: Option<Arc<NativePollBinding>>,
     pub(super) pipe_owner: Option<Arc<pipe_owner::PipeOwner>>,
     pub(super) host_pty: Option<Arc<crate::r#unsafe::HostPty>>,
@@ -139,26 +139,14 @@ impl FileTableState {
 
     /// The published entry identity for `fd` (slot-owned since slice 16).
     pub(super) fn entry_id(&self, fd: i32) -> Option<&Arc<crate::elf::FdEntry>> {
-        self.slots.get(&fd).and_then(|slot| slot.entry_id.as_ref())
+        self.slots.get(&fd).map(|slot| &slot.entry_id)
     }
 
-    /// The output stream `fd`'s slot names, if it names one. A
-    /// descriptor without a slot yet -- an open standard output with
-    /// no entry -- keeps the sets' answer.
+    /// The output stream `fd`'s slot names, if it names one.
     pub(super) fn output_alias(&self, fd: i32) -> Option<OutputAlias> {
-        match self.slots.get(&fd) {
-            Some(slot) => match slot.carrier {
-                Carrier::Output(alias) => Some(alias),
-                Carrier::Host | Carrier::StandardInput => None,
-            },
-            None => output_alias_from_sets(
-                fd,
-                &self.stdout_alias_fds,
-                &self.stderr_alias_fds,
-                (fd == libc::STDOUT_FILENO || fd == libc::STDERR_FILENO)
-                    && !self.closed_standard_fds.contains(&fd)
-                    && !self.files.contains_key(&fd),
-            ),
+        match self.slots.get(&fd)?.carrier {
+            Carrier::Output(alias) => Some(alias),
+            Carrier::Host | Carrier::StandardInput => None,
         }
     }
 
@@ -168,9 +156,53 @@ impl FileTableState {
         self.slots.get(&fd)
     }
 
-    fn rebuild_slots(&mut self, state: Option<&LoadedStaticElf>) {
+    /// Builds the slots from `state` and this table's files, carrying
+    /// what `published` held where the guest didn't change it. The
+    /// published table has to be given rather than read from `self`,
+    /// because a prepare builds a fresh table and an update replaces
+    /// this one before it rebuilds: neither can otherwise see what
+    /// the table held before the publication started, so an entry the
+    /// table minted would be minted again by the next publication
+    /// that no install came between.
+    ///
+    /// A published slot carries over only where its file is still the
+    /// description at that number. Entry identity says that where
+    /// the task has one, and a comparison by open file description
+    /// says it where a fixture inserted the file directly, so a
+    /// directly replaced file gets a fresh entry rather than the
+    /// replaced one's. That fixture half needs the host to answer
+    /// `kcmp` or `F_DUPFD_QUERY`; where neither answers a second
+    /// publication mints again, while production entries match by
+    /// identity and don't care.
+    fn rebuild_slots(&mut self, state: &LoadedStaticElf, published: Option<&Self>) {
         let mut slots: std::collections::BTreeMap<i32, FdSlot> = Default::default();
-        for &fd in self.files.keys() {
+        for (&fd, file) in &self.files {
+            // Only the entry carries over, and only where the task
+            // hasn't got one. Same description isn't unchanged: a
+            // descriptor received as rights and duped back onto its
+            // original number is one open file description whose
+            // records the receive deliberately dropped, so side
+            // records come from the task alone.
+            let prior_entry = (!state.fd_entry_ids.contains_key(&fd)).then(|| {
+                self.slots
+                    .get(&fd)
+                    .map(|slot| slot.entry_id.clone())
+                    .or_else(|| {
+                        published.and_then(|published| {
+                            let slot = published.slots.get(&fd)?;
+                            published
+                                .files
+                                .get(&fd)
+                                .is_some_and(|previous| {
+                                    super::mapping_list::compare_descriptions(
+                                        previous.as_raw_fd(),
+                                        file.as_raw_fd(),
+                                    ) == Some(true)
+                                })
+                                .then(|| slot.entry_id.clone())
+                        })
+                    })
+            });
             slots.insert(
                 fd,
                 FdSlot {
@@ -183,79 +215,92 @@ impl FileTableState {
                         Some(alias) => Carrier::Output(alias),
                         None => Carrier::Host,
                     },
+                    // The table makes an entry no route made, so a slot
+                    // can't lack one. Production insertion always did;
+                    // this covers a fixture that inserted directly, and
+                    // install carries the entry back into the task.
                     entry_id: state
-                        .and_then(|state| state.fd_entry_ids.get(&fd).cloned())
-                        .or_else(|| self.slots.get(&fd).and_then(|slot| slot.entry_id.clone())),
-                    native_poll: state
-                        .and_then(|state| state.native_poll_fds.get(&fd).cloned())
-                        .or_else(|| {
-                            self.slots
-                                .get(&fd)
-                                .and_then(|slot| slot.native_poll.clone())
+                        .fd_entry_ids
+                        .get(&fd)
+                        .cloned()
+                        .or_else(|| prior_entry.flatten())
+                        .unwrap_or_else(|| {
+                            Arc::new(crate::elf::FdEntry::sharing(state.mint_description()))
                         }),
-                    pipe_owner: state
-                        .and_then(|state| state.pipe_owners.get(&fd).cloned())
-                        .or_else(|| self.slots.get(&fd).and_then(|slot| slot.pipe_owner.clone())),
-                    host_pty: state
-                        .and_then(|s| s.host_ptys.get(&fd).cloned())
-                        .or_else(|| self.slots.get(&fd).and_then(|s| s.host_pty.clone())),
+                    native_poll: state.native_poll_fds.get(&fd).cloned(),
+                    pipe_owner: state.pipe_owners.get(&fd).cloned(),
+                    host_pty: state.host_ptys.get(&fd).cloned(),
                     guest_pidfd: state
-                        .and_then(|state| {
-                            state
-                                .guest_pidfds
-                                .get(&fd)
-                                .and_then(std::sync::Weak::upgrade)
-                        })
-                        .or_else(|| {
-                            self.slots
-                                .get(&fd)
-                                .and_then(|slot| slot.guest_pidfd.clone())
-                        }),
-                    proc_inode: state
-                        .and_then(|state| state.proc_files.get(&fd).copied())
-                        .or_else(|| self.slots.get(&fd).and_then(|slot| slot.proc_inode)),
-                    fdinfo: state
-                        .and_then(|state| state.fdinfo_files.get(&fd).cloned())
-                        .or_else(|| self.slots.get(&fd).and_then(|slot| slot.fdinfo.clone())),
-                    object_inode: state
-                        .and_then(|state| state.fd_object_inodes.get(&fd).cloned())
-                        .or_else(|| {
-                            self.slots
-                                .get(&fd)
-                                .and_then(|slot| slot.object_inode.clone())
-                        }),
+                        .guest_pidfds
+                        .get(&fd)
+                        .and_then(std::sync::Weak::upgrade),
+                    proc_inode: state.proc_files.get(&fd).copied(),
+                    fdinfo: state.fdinfo_files.get(&fd).cloned(),
+                    object_inode: state.fd_object_inodes.get(&fd).cloned(),
                 },
             );
         }
         // Standard descriptors the guest hasn't closed or replaced.
         // They have no file in the map, and that's the point of the
         // carrier: the resolvers keep falling through to stdin's copy
-        // or the supervisor's stream, while identity lives here.
+        // or the supervisor's stream, while identity lives here. An
+        // open one always gets its slot, minted here where no route
+        // provided an entry, exactly as a file does.
         for fd in 0..=2 {
             let open = !self.files.contains_key(&fd)
                 && !self.closed_standard_fds.contains(&fd)
                 && (fd != libc::STDIN_FILENO || self.stdin.is_some());
-            let entry_id = state
-                .and_then(|state| state.fd_entry_ids.get(&fd).cloned())
-                .or_else(|| self.slots.get(&fd).and_then(|slot| slot.entry_id.clone()));
-            if open && let Some(entry_id) = entry_id {
-                slots.insert(
-                    fd,
-                    FdSlot {
-                        carrier: if fd == libc::STDIN_FILENO {
-                            Carrier::StandardInput
-                        } else if fd == libc::STDOUT_FILENO {
-                            Carrier::Output(OutputAlias::Stdout)
-                        } else {
-                            Carrier::Output(OutputAlias::Stderr)
-                        },
-                        entry_id: Some(entry_id),
-                        ..Default::default()
-                    },
-                );
+            if !open {
+                continue;
             }
+            let prior = self.slots.get(&fd).or_else(|| {
+                published.and_then(|published| {
+                    (!published.files.contains_key(&fd)).then(|| published.slots.get(&fd))?
+                })
+            });
+            slots.insert(
+                fd,
+                FdSlot {
+                    carrier: if fd == libc::STDIN_FILENO {
+                        Carrier::StandardInput
+                    } else if fd == libc::STDOUT_FILENO {
+                        Carrier::Output(OutputAlias::Stdout)
+                    } else {
+                        Carrier::Output(OutputAlias::Stderr)
+                    },
+                    entry_id: state
+                        .fd_entry_ids
+                        .get(&fd)
+                        .cloned()
+                        .or_else(|| prior.map(|slot| slot.entry_id.clone()))
+                        .unwrap_or_else(|| {
+                            Arc::new(crate::elf::FdEntry::sharing(state.mint_description()))
+                        }),
+                    native_poll: None,
+                    pipe_owner: None,
+                    host_pty: None,
+                    guest_pidfd: None,
+                    proc_inode: None,
+                    fdinfo: None,
+                    object_inode: None,
+                },
+            );
         }
         self.slots = slots;
+    }
+
+    /// Puts `file` in the table at `fd` and builds its slot, for a
+    /// fixture that needs a descriptor no guest call opened. A file
+    /// inserted into `files` alone leaves openness and identity
+    /// disagreeing, which is the state the slot exists to prevent.
+    #[cfg(test)]
+    pub(super) fn insert_fixture(&mut self, state: &LoadedStaticElf, fd: i32, file: std::fs::File) {
+        assert!(
+            !self.files.contains_key(&fd),
+            "a fixture at an occupied number would keep the old entry"
+        );
+        self.files.insert(fd, file);
+        self.rebuild_slots(state, None);
     }
 
     pub(super) fn try_from_elf(state: &LoadedStaticElf) -> std::io::Result<Self> {
@@ -357,7 +402,7 @@ impl FileTableState {
         // could not be replaced (the limits fell after the check) stays in its
         // task's record, and ends the run.
         let retired = std::mem::replace(self, next);
-        self.rebuild_slots(Some(state));
+        self.rebuild_slots(state, Some(&retired));
         retired.retire(&state.file_retirement);
         match unreplaced.into_iter().next() {
             None => Ok(()),
@@ -387,12 +432,20 @@ impl FileTableState {
             .iter()
             .filter(|&(fd, _)| {
                 !published.is_some_and(|published| {
-                    published.files.contains_key(fd)
-                        && state
+                    published.files.get(fd).is_some_and(|previous| {
+                        state
                             .fd_entry_ids
                             .get(fd)
                             .zip(published.entry_id(*fd))
                             .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous))
+                            || (!state.fd_entry_ids.contains_key(fd)
+                                && state.files.copies().get(fd).is_some_and(|file| {
+                                    super::mapping_list::compare_descriptions(
+                                        previous.as_raw_fd(),
+                                        file.as_raw_fd(),
+                                    ) == Some(true)
+                                }))
+                    })
                 })
             })
             .map(|(&fd, file)| Ok((fd, state.file_retirement.stage_clone(file)?)))
@@ -423,7 +476,19 @@ impl FileTableState {
             slots: Default::default(),
             private_copies: PrivateCopies::default(),
         };
-        table.rebuild_slots(Some(state));
+        table.rebuild_slots(state, published);
+        // An unchanged entry's file stays in the published table for
+        // the caller to move over, so its slot comes with the prepare
+        // rather than being rebuilt from a table the move emptied.
+        if let Some(published) = published {
+            for fd in state.files.copies().keys() {
+                if !table.files.contains_key(fd)
+                    && let Some(slot) = published.slots.get(fd)
+                {
+                    table.slots.insert(*fd, slot.clone());
+                }
+            }
+        }
         Ok(table)
     }
 
@@ -460,7 +525,7 @@ impl FileTableState {
                 let slot_ids: Vec<_> = self
                     .slots
                     .iter()
-                    .filter_map(|(&fd, slot)| slot.entry_id.as_ref().map(|id| (fd, id)))
+                    .map(|(&fd, slot)| (fd, &slot.entry_id))
                     .collect();
                 slot_ids.len() == state.fd_entry_ids.len()
                     && slot_ids
@@ -636,7 +701,7 @@ impl FileTableState {
         state.fd_entry_ids = self
             .slots
             .iter()
-            .filter_map(|(&fd, slot)| slot.entry_id.clone().map(|id| (fd, id)))
+            .map(|(&fd, slot)| (fd, slot.entry_id.clone()))
             .collect();
         state.epoll_domain.clone_from(&self.epoll_domain);
         state.poll_table_id.clone_from(&self.poll_table_id);
@@ -720,7 +785,7 @@ impl FileTableState {
         let fd_entry_ids: std::collections::BTreeMap<_, _> = self
             .slots
             .iter()
-            .filter_map(|(&fd, slot)| slot.entry_id.clone().map(|id| (fd, id)))
+            .map(|(&fd, slot)| (fd, slot.entry_id.clone()))
             .collect();
         let native_poll_fds: std::collections::BTreeMap<_, _> = self
             .slots

@@ -1792,8 +1792,8 @@ impl LoadedStaticElf {
     /// test fixture inserted the file directly. Production insertion
     /// always made one, and storing it here means later aliases share
     /// it rather than minting per dup on the routes dispatch
-    /// publishes (dup, dup2/dup3, fcntl); a foreign table's fixture
-    /// file still mints at capture.
+    /// publishes (dup, dup2/dup3, fcntl). A table's slot always
+    /// carries its entry, so a foreign capture reads that instead.
     pub(crate) fn entry_description(&mut self, fd: i32) -> std::sync::Arc<OpenDescription> {
         if let Some(entry) = self.fd_entry_ids.get(&fd) {
             return entry.description.clone();

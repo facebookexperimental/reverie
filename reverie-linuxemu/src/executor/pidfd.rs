@@ -776,12 +776,11 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             pipe_owner: slot.and_then(|slot| slot.pipe_owner.clone()),
             host_pty: slot.and_then(|slot| slot.host_pty.clone()),
             guest_pidfd: slot.and_then(|slot| slot.guest_pidfd.clone()),
-            // A fixture may have put a file straight in a foreign
-            // table; production slots always carry their entry.
             description: slot
-                .and_then(|slot| slot.entry_id.as_ref())
-                .map(|entry| entry.description.clone())
-                .unwrap_or_else(|| state.mint_description()),
+                .expect("an open descriptor has a slot")
+                .entry_id
+                .description
+                .clone(),
         };
         (duplicate, source, exported_eventfd)
     };

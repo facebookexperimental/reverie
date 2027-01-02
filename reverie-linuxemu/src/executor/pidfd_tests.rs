@@ -823,12 +823,14 @@ fn pidfd_getfd_reads_the_target_table_not_the_callers() {
     };
     child_write.write_all(b"c").unwrap();
     drop(child_write);
+    let mut child = child;
+    assert!(child.state.insert_file(42, child_read).is_empty());
     child
         .file_table
         .lock()
         .unwrap()
-        .files
-        .insert(42, child_read);
+        .update_from_elf(&child.state)
+        .unwrap();
     // The parent's own 42 is a different pipe, holding "p".
     let mut parent_ends = [0; 2];
     // SAFETY: pipe writes two owned descriptors into `parent_ends`.
@@ -1402,7 +1404,7 @@ fn pidfd_getfd_rechecks_the_target_under_its_table() {
             };
             write_end.write_all(b"x").unwrap();
             drop(write_end);
-            child.file_table.lock().unwrap().files.insert(42, read_end);
+            child.file_table.lock().unwrap().insert_fixture(&child.state, 42, read_end);
         }))
     });
     assert_eq!(
@@ -1439,7 +1441,14 @@ fn pidfd_getfd_keeps_a_siblings_change_in_the_unlocked_window() {
     };
     write_end.write_all(b"x").unwrap();
     drop(write_end);
-    child.file_table.lock().unwrap().files.insert(20, read_end);
+    let mut child = child;
+    assert!(child.state.insert_file(20, read_end).is_empty());
+    child
+        .file_table
+        .lock()
+        .unwrap()
+        .update_from_elf(&child.state)
+        .unwrap();
     let parent = std::rc::Rc::new(std::cell::RefCell::new(parent));
     let pidfd = pidfd_test_open(&mut parent.borrow_mut(), &memory, 2, 0);
     let mut thread = parent.borrow().thread_child(9).unwrap();
@@ -2151,7 +2160,7 @@ fn pidfd_getfd_recheck_denies_a_zombie_whose_credentials_changed_in_the_hook() {
         };
         write_end.write_all(b"x").unwrap();
         drop(write_end);
-        child.file_table.lock().unwrap().files.insert(42, read_end);
+        child.file_table.lock().unwrap().insert_fixture(&child.state, 42, read_end);
         let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
         assert!(pidfd >= 0, "pidfd_open of the child: {pidfd}");
         if autoreap {

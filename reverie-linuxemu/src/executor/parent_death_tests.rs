@@ -2056,12 +2056,11 @@ fn pdeath_finite_domain_rejects_unmodeled_io_and_shared_task_creation_before_eff
     // a regular file and the kernel still decides the advice.
     let path = root.0.join("enrolled-fadvise");
     std::fs::write(&path, b"ordinary").unwrap();
-    executor
-        .file_table
-        .lock()
-        .unwrap()
-        .files
-        .insert(7, std::fs::File::open(&path).unwrap());
+    executor.file_table.lock().unwrap().insert_fixture(
+        &executor.state,
+        7,
+        std::fs::File::open(&path).unwrap(),
+    );
     for (advice, expected) in [(0, 0), (99, -i64::from(libc::EINVAL))] {
         assert_eq!(
             executor
@@ -2093,10 +2092,10 @@ fn pdeath_close_replacement_and_exec_cloexec_require_owned_completion_authority(
     {
         let mut table = executor.file_table.lock().unwrap();
         // SAFETY: transfer ownership of the real socket descriptor to File.
-        table.files.insert(5, unsafe {
+        table.insert_fixture(&executor.state, 5, unsafe {
             std::fs::File::from_raw_fd(socket.into_raw_fd())
         });
-        table.files.insert(7, std::fs::File::open(&path).unwrap());
+        table.insert_fixture(&executor.state, 7, std::fs::File::open(&path).unwrap());
         table.cloexec_fds.insert(5);
     }
     let site = executor.begin_signal_callback().unwrap();
