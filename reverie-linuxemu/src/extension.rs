@@ -553,13 +553,25 @@ pub struct ExtensionCtx<'a> {
     limits: Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
     clock_nanos: u64,
     peak_rss: u64,
-    memory: ProviderMemory<'a>,
+    read_exact: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<()>,
+    copy_from: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<usize>,
+    write_exact: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
+    copy_to: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
+    copy_to_prefix: &'a dyn Fn(u64, &[u8]) -> crate::Result<usize>,
+    put_i32: &'a dyn Fn(u64, i32) -> crate::Result<()>,
+    put_u64: &'a dyn Fn(u64, u64) -> crate::Result<()>,
     state: &'a mut dyn ExtensionState,
 }
 
 impl<'a> ExtensionCtx<'a> {
     pub(crate) fn new<S: reverie::provider::AddressSpaceOwner>(
-        memory: &'a GuestMemory,
+        read_exact: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<()>,
+        copy_from: &'a dyn Fn(u64, &mut [u8]) -> crate::Result<usize>,
+        write_exact: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
+        copy_to: &'a dyn Fn(u64, &[u8]) -> crate::Result<()>,
+        copy_to_prefix: &'a dyn Fn(u64, &[u8]) -> crate::Result<usize>,
+        put_i32: &'a dyn Fn(u64, i32) -> crate::Result<()>,
+        put_u64: &'a dyn Fn(u64, u64) -> crate::Result<()>,
         state: &'a mut LoadedStaticElf<S>,
         slot: ExtensionSlotId,
         number: u64,
@@ -589,7 +601,13 @@ impl<'a> ExtensionCtx<'a> {
             limits,
             clock_nanos,
             peak_rss,
-            memory: ProviderMemory(memory),
+            read_exact,
+            copy_from,
+            write_exact,
+            copy_to,
+            copy_to_prefix,
+            put_i32,
+            put_u64,
             state: slot,
         })
     }
@@ -724,7 +742,7 @@ impl<'a> ExtensionCtx<'a> {
 
     /// `copy_from_user`, all or nothing.
     pub fn read_exact(&self, address: u64, destination: &mut [u8]) -> crate::Result<()> {
-        self.memory.read_exact(address, destination)
+        (self.read_exact)(address, destination)
     }
 
     /// `copy_from_user` of the longest readable prefix.
@@ -733,33 +751,33 @@ impl<'a> ExtensionCtx<'a> {
         address: u64,
         destination: &mut [u8],
     ) -> crate::Result<usize> {
-        self.memory.copy_from_user_prefix(address, destination)
+        (self.copy_from)(address, destination)
     }
 
     /// Stores all of `source` if every byte is mapped user memory.
     pub fn write_exact(&self, address: u64, source: &[u8]) -> crate::Result<()> {
-        self.memory.write_exact(address, source)
+        (self.write_exact)(address, source)
     }
 
     /// Linux `copy_to_user`: the writable prefix stays stored even
     /// when the whole copy faults.
     pub fn copy_to_user(&self, address: u64, source: &[u8]) -> crate::Result<()> {
-        self.memory.copy_to_user(address, source)
+        (self.copy_to)(address, source)
     }
 
     /// [`Self::copy_to_user`], returning the stored prefix length.
     pub fn copy_to_user_prefix(&self, address: u64, source: &[u8]) -> crate::Result<usize> {
-        self.memory.copy_to_user_prefix(address, source)
+        (self.copy_to_prefix)(address, source)
     }
 
     /// Linux `put_user` of a 32-bit value.
     pub fn put_user_i32(&self, address: u64, value: i32) -> crate::Result<()> {
-        self.memory.put_user_i32(address, value)
+        (self.put_i32)(address, value)
     }
 
     /// Linux `put_user` of a 64-bit value.
     pub fn put_user_u64(&self, address: u64, value: u64) -> crate::Result<()> {
-        self.memory.put_user_u64(address, value)
+        (self.put_u64)(address, value)
     }
 }
 
@@ -802,7 +820,9 @@ fn comm_bytes(name: &[u8; TASK_COMM_LEN]) -> Vec<u8> {
 }
 
 impl ProcFacts {
-    pub(crate) fn of_state<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Self {
+    pub(crate) fn of_state<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
+    ) -> Self {
         let leader_name = {
             let name = state
                 .thread_group_leader_name
@@ -886,8 +906,8 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 /// Answers `number` from `state`'s extension table, or `None` when
 /// no extension registered it. Called only from the core dispatch's
 /// default arm, so a core arm always wins over an extension.
-pub(crate) fn execute_extension_syscall<S: reverie::provider::AddressSpaceOwner>(
-    memory: &GuestMemory,
+pub(crate) fn execute_extension_syscall<O: reverie::provider::AddressSpaceOwner<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+    memory: &O,
     state: &mut LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
@@ -897,7 +917,15 @@ pub(crate) fn execute_extension_syscall<S: reverie::provider::AddressSpaceOwner>
     }
     let table = state.extension_table.clone();
     let (slot, handler) = table.syscall(number)?;
-    let mut ctx = ExtensionCtx::new(memory, state, slot, number, *args)?;
+    let view = memory.view();
+    let read_exact = |a, d: &mut [u8]| view.read_exact(a, d);
+    let copy_from = |a, d: &mut [u8]| view.copy_from_user_prefix(a, d);
+    let write_exact = |a, s: &[u8]| view.write_exact(a, s);
+    let copy_to = |a, s: &[u8]| view.copy_to_user(a, s);
+    let copy_to_prefix = |a, s: &[u8]| view.copy_to_user_prefix(a, s);
+    let put_i32 = |a, v| view.put_user_i32(a, v);
+    let put_u64 = |a, v| view.put_user_u64(a, v);
+    let mut ctx = ExtensionCtx::new(&read_exact, &copy_from, &write_exact, &copy_to, &copy_to_prefix, &put_i32, &put_u64, state, slot, number, *args)?;
     Some(handler(&mut ctx))
 }
 

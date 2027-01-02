@@ -1,0 +1,1 @@
+- LinuxEmu extensions run their checked copies through any address-space owner without changing `ExtensionCtx`.
