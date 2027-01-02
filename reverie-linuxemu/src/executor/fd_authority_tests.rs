@@ -317,7 +317,7 @@ mod fd_authority_tests {
         table.update_from_elf(&state).unwrap();
         assert_eq!(table.files.len(), 3);
         for fd in table.files.keys().copied().collect::<Vec<_>>() {
-            let state_description = &state.fd_entry_ids[&fd].description;
+            let state_description = &state.slots[&fd].entry.description;
             assert!(
                 Arc::ptr_eq(state_description, &table.description(fd).unwrap()),
                 "descriptor {fd} doesn't carry the state's description"
@@ -358,7 +358,7 @@ mod fd_authority_tests {
             None,
         );
         assert_eq!(reused, i64::from(fd), "the number should come back");
-        assert_ne!(executor.state.fd_entry_ids[&fd].description.id, first);
+        assert_ne!(executor.state.slots[&fd].entry.description.id, first);
     }
     /// Standard descriptors are descriptors. Each one the guest hasn't
     /// closed or replaced has a slot and a description, and the three
@@ -377,7 +377,7 @@ mod fd_authority_tests {
                 .description(fd)
                 .unwrap_or_else(|| panic!("standard descriptor {fd} has no description"));
             assert!(
-                Arc::ptr_eq(&description, &executor.state.fd_entry_ids[&fd].description),
+                Arc::ptr_eq(&description, &executor.state.slots[&fd].entry.description),
                 "the task's entry for {fd} isn't the table's"
             );
             description
@@ -386,6 +386,26 @@ mod fd_authority_tests {
         assert!(!Arc::ptr_eq(&descriptions[1], &descriptions[2]));
         assert_ne!(descriptions[0].id, descriptions[1].id);
         assert_ne!(descriptions[1].id, descriptions[2].id);
+        assert_eq!(executor.state.slots[&1].carrier, Carrier::Output(OutputAlias::Stdout));
+        assert_eq!(executor.state.carriers().len(), 3, "equality sees standard carriers");
+        assert_eq!(table.carriers(), executor.state.carriers());
+    }
+
+    #[test]
+    fn untouched_captured_standard_survives_fork_and_thread() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let parent = ElfExecutor::new(test_state(&root.0), true);
+        let mut child = parent.fork_child(2, false, false).unwrap();
+        let mut thread = parent.thread_child(3).unwrap();
+        for executor in [&mut child, &mut thread] {
+            for fd in [1u64,2] {
+                assert!(call(executor,&memory,libc::SYS_fstat,[fd,0x100,0,0,0,0]) >= 0);
+                let dup = call(executor,&memory,libc::SYS_dup,[fd,0,0,0,0,0]);
+                assert!(dup > 2);
+                assert_eq!(executor.state.slots[&(dup as i32)].carrier, Carrier::Output(if fd==1 {OutputAlias::Stdout} else {OutputAlias::Stderr}));
+            }
+        }
     }
 
     /// The hole D2.1's reviewer named: duping a standard descriptor
@@ -508,7 +528,7 @@ mod fd_authority_tests {
             None,
         );
         assert_eq!(reused, 1);
-        assert_ne!(executor.state.fd_entry_ids[&1].description.id, stdout.id);
+        assert_ne!(executor.state.slots[&1].entry.description.id, stdout.id);
         assert!(
             executor.state.closed_standard_fds.contains(&1),
             "a reused number must not revive the supervisor stream"
@@ -526,7 +546,7 @@ mod fd_authority_tests {
         state
             .files
             .insert(7, std::fs::File::open(root.0.join("direct")).unwrap());
-        assert!(!state.fd_entry_ids.contains_key(&7));
+        assert!(!state.slots.contains_key(&7));
         let mut executor = ElfExecutor::new(state, false);
         let first = call(&mut executor, &memory, libc::SYS_dup, [7, 0, 0, 0, 0, 0]) as i32;
         let second = call(&mut executor, &memory, libc::SYS_dup, [7, 0, 0, 0, 0, 0]) as i32;
@@ -698,7 +718,7 @@ mod fd_authority_tests {
         table.install(&mut state).unwrap();
         assert!(Arc::ptr_eq(
             &description,
-            &state.fd_entry_ids[&7].description
+            &state.slots[&7].entry.description
         ));
         table.update_from_elf(&state).unwrap();
         assert!(Arc::ptr_eq(&description, &table.description(7).unwrap()));
@@ -767,7 +787,7 @@ mod fd_authority_tests {
         sibling.tid = 99;
         table.install(&mut sibling).unwrap();
         // No install into `state`: it still lacks the entry.
-        assert!(!state.fd_entry_ids.contains_key(&7));
+        assert!(!state.slots.contains_key(&7));
         table.update_from_elf(&state).unwrap();
         table.update_from_elf(&state).unwrap();
         assert!(
@@ -840,7 +860,7 @@ mod fd_authority_tests {
     fn a_bare_table_slots_its_standard_descriptors() {
         let root = TestDir::new();
         let state = test_state(&root.0);
-        assert!(state.fd_entry_ids.is_empty());
+        assert!(state.slots.is_empty());
         let table = FileTableState::try_from_elf(&state).unwrap();
         for fd in 0..=2 {
             assert!(
@@ -1396,7 +1416,7 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let mut state = test_state(&root.0);
         state.stdin = None;
-        state.fd_entry_ids.remove(&0);
+        state.slots.remove(&0);
         let mut executor = ElfExecutor::new(state, false);
         assert!(executor.file_table.lock().unwrap().closed_standard_fds().contains(&0));
         std::fs::write(root.0.join("zero"), "x").unwrap();

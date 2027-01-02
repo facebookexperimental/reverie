@@ -855,12 +855,11 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         host_ptys: Default::default(),
         guest_pidfds: Default::default(),
         pidfd_holds: Vec::new(),
-        fd_entry_ids: std::collections::BTreeMap::new(),
+        slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),
         poll_table_id: Default::default(),
         native_poll_fds: Default::default(),
         retired_epolls: Vec::new(),
-        carriers: std::collections::BTreeMap::new(),
         cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: ChildWaitContext::default(),
@@ -1024,7 +1023,7 @@ mod tests {
         };
         let read_copy = read_end.try_clone().unwrap();
         state.insert_file(7, write_end);
-        let entry = state.fd_entry_ids[&7].clone();
+        let entry = state.slots[&7].entry.clone();
         assert_eq!(
             ensure_writable_entry(Some(&entry), &state.files[&7]),
             Ok(())
@@ -1034,7 +1033,7 @@ mod tests {
             Err(negative_errno(libc::EBADF))
         );
         drop(state.insert_file(7, read_copy));
-        let replacement = state.fd_entry_ids[&7].clone();
+        let replacement = state.slots[&7].entry.clone();
         assert!(!Arc::ptr_eq(&entry, &replacement));
         assert_eq!(
             ensure_writable_entry(Some(&replacement), &state.files[&7]),
@@ -4327,6 +4326,30 @@ mod tests {
         assert!(shared.installed_matches(&state));
     }
 
+    /// The fast path promises install would change nothing, so a task
+    /// marker for a descriptor with no slot can't pass it. No current
+    /// call leaves one behind, since closing and reopening move files
+    /// and slots too, but the guard has to be total: a stale marker
+    /// that slipped through would survive every later install.
+    #[test]
+    fn a_stale_marker_without_a_slot_forces_a_full_install() {
+        let root = TestDir::new();
+        let mut state = test_state(&root.0);
+        state.ensure_standard_entries();
+        let mut shared = FileTableState::try_from_elf(&state).unwrap();
+        assert!(shared.installed_matches(&state));
+        state.synthetic_proc_nofollow_fds.insert(99);
+        assert!(!shared.installed_matches(&state));
+        shared.install(&mut state).unwrap();
+        assert!(!state.synthetic_proc_nofollow_fds.contains(&99));
+        assert!(shared.installed_matches(&state));
+        state.cloexec_fds.insert(98);
+        assert!(!shared.installed_matches(&state));
+        shared.install(&mut state).unwrap();
+        assert!(!state.cloexec_fds.contains(&98));
+        assert!(shared.installed_matches(&state));
+    }
+
     #[test]
     fn a_file_without_an_entry_identity_is_always_reinstalled() {
         use std::os::fd::AsRawFd;
@@ -4343,7 +4366,7 @@ mod tests {
         state
             .files
             .insert(fd, std::fs::File::open(&a_path).unwrap());
-        state.fd_entry_ids.remove(&fd);
+        state.slots.remove(&fd);
         let mut shared = FileTableState::try_from_elf(&state).unwrap();
         let a_inode = inode(&state.files[&fd]);
         // The task now holds a different file under the same fd. Identical
@@ -14770,7 +14793,7 @@ mod tests {
             .iter()
             .map(|(&fd, file)| (fd, file.as_raw_fd()))
             .collect::<Vec<_>>();
-        let aliases_before = state.carriers.clone();
+        let aliases_before = state.carriers();
         let identity_before = output.identities.clone();
         let bytes_before = {
             let inner = output.inner.lock().unwrap();
@@ -14791,7 +14814,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             files_before
         );
-        assert_eq!(state.carriers, aliases_before);
+        assert_eq!(state.carriers(), aliases_before);
         assert!(Arc::ptr_eq(&output.identities, &identity_before));
         let inner = output.inner.lock().unwrap();
         assert_eq!(
@@ -22983,6 +23006,7 @@ mod tests {
                 .open(&path)
                 .unwrap(),
         );
+        state.entry_description(3);
         set_output_alias(&mut state, 3, Some(OutputAlias::Stdout));
         state.proc_files.insert(3, 0x1234);
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
@@ -24988,7 +25012,7 @@ mod tests {
             let old_local = f.executor.state.files[&(target as i32)].as_raw_fd();
             let old_shared =
                 f.executor.file_table.lock().unwrap().files[&(target as i32)].as_raw_fd();
-            let old_entry = f.executor.state.fd_entry_ids[&(target as i32)].clone();
+            let old_entry = f.executor.state.slots[&(target as i32)].entry.clone();
             let observed = observe_unlocked_retirement(&f.executor);
             let args = match number {
                 libc::SYS_close => [HIGH_WORD | target as u64, 0, 0, 0, 0, 0],
@@ -25026,11 +25050,11 @@ mod tests {
                         .files
                         .contains_key(&(target as i32))
                 );
-                assert!(!f.executor.state.fd_entry_ids.contains_key(&(target as i32)));
+                assert!(!f.executor.state.slots.contains_key(&(target as i32)));
             } else {
                 assert!(!Arc::ptr_eq(
                     &old_entry,
-                    &f.executor.state.fd_entry_ids[&(target as i32)]
+                    &f.executor.state.slots[&(target as i32)].entry
                 ));
                 assert_eq!(f.seek(source, 7, libc::SEEK_SET), 7);
                 assert_eq!(f.seek(target, 0, libc::SEEK_CUR), 7);
@@ -25090,7 +25114,7 @@ mod tests {
             }
             assert!(f.executor.state.stdin.is_none());
             assert!(!f.executor.state.files.contains_key(&(target as i32)));
-            assert!(!f.executor.state.fd_entry_ids.contains_key(&(target as i32)));
+            assert!(!f.executor.state.slots.contains_key(&(target as i32)));
             assert!(
                 !f.executor
                     .file_table
@@ -25125,7 +25149,7 @@ mod tests {
             }
             assert!(f.executor.process_action.is_none());
             assert!(f.executor.state.files.is_empty());
-            assert!(f.executor.state.fd_entry_ids.is_empty());
+            assert!(f.executor.state.slots.is_empty());
             assert!(f.executor.state.stdin.is_none());
         }
     }
@@ -25318,7 +25342,7 @@ mod tests {
             assert_eq!(replaced_between_installs.load(Ordering::SeqCst), 1);
             if fail_second_install {
                 assert!(Arc::ptr_eq(
-                    &f.executor.state.fd_entry_ids[&(target as i32)],
+                    &f.executor.state.slots[&(target as i32)].entry,
                     &first_installed_id
                 ));
                 assert!(!Arc::ptr_eq(
@@ -25359,7 +25383,7 @@ mod tests {
                 );
             } else {
                 assert!(Arc::ptr_eq(
-                    &f.executor.state.fd_entry_ids[&(target as i32)],
+                    &f.executor.state.slots[&(target as i32)].entry,
                     f.executor
                         .file_table
                         .lock()
@@ -25368,7 +25392,7 @@ mod tests {
                         .expect("entry identity")
                 ));
                 assert!(!Arc::ptr_eq(
-                    &f.executor.state.fd_entry_ids[&(target as i32)],
+                    &f.executor.state.slots[&(target as i32)].entry,
                     &first_installed_id
                 ));
                 assert!(result > server);
@@ -25666,11 +25690,11 @@ mod tests {
             .iter()
             .map(|(&fd, &raw)| (fd, flags(raw)))
             .collect();
-        let old_entries = f.executor.state.fd_entry_ids.clone();
+        let old_entries = f.executor.state.entries();
         let old_objects = f.executor.state.fd_object_inodes.clone();
         let metadata = |state: &LoadedStaticElf| {
             (
-                state.carriers.clone(),
+                state.carriers(),
                 state.cloexec_fds.clone(),
                 state.closed_standard_fds.clone(),
                 state.proc_files.clone(),
@@ -25765,9 +25789,9 @@ mod tests {
         for (&fd, &raw) in &old_handles {
             assert_eq!(flags(raw), old_flags[&fd]);
         }
-        assert_eq!(f.executor.state.fd_entry_ids.len(), old_entries.len());
+        assert_eq!(f.executor.state.slots.len(), old_entries.len());
         for (&fd, identity) in &old_entries {
-            assert!(Arc::ptr_eq(&f.executor.state.fd_entry_ids[&fd], identity));
+            assert!(Arc::ptr_eq(&f.executor.state.slots[&fd].entry, identity));
         }
         assert_eq!(f.executor.state.fd_object_inodes.len(), old_objects.len());
         for (&fd, identity) in &old_objects {
@@ -25835,7 +25859,7 @@ mod tests {
             );
             assert_ne!(flags(raw).0 & libc::O_APPEND, 0);
             assert!(Arc::ptr_eq(
-                &f.executor.state.fd_entry_ids[&(fd as i32)],
+                &f.executor.state.slots[&(fd as i32)].entry,
                 authoritative.entry_id(fd as i32).expect("entry identity")
             ));
         }
@@ -31276,7 +31300,7 @@ mod tests {
                         }
                         3
                     };
-                    let entry_ids = state.fd_entry_ids.clone();
+                    let entry_ids = state.entries();
                     let mut memory = read_zero_memory();
                     let registry =
                         std::sync::Arc::new(crate::terminal_read::ReadRegistry::default());
@@ -31331,7 +31355,7 @@ mod tests {
                                 state.files.get(&3)
                             };
                             assert_eq!(retained.map(AsRawFd::as_raw_fd), raw);
-                            assert!(same_entries(&state.fd_entry_ids, &entry_ids));
+                            assert!(same_entries(&state.entries(), &entry_ids));
                             assert_read_zero_canaries(&memory);
                             registry.teardown_result().unwrap();
                             registry.rearm_after_exec();

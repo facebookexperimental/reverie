@@ -808,7 +808,7 @@ pub(super) fn write<M: GuestMemoryAccess<Error = crate::Error>>(
         state.files.get(&fd)
     };
     let entry = (!standard)
-        .then(|| state.fd_entry_ids.get(&fd))
+        .then(|| state.entry(fd))
         .flatten()
         .map(|entry| &**entry);
     if let Some(descriptor) = descriptor
@@ -1638,7 +1638,7 @@ pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
         }
         return Ok(host_read_zero(file.as_raw_fd(), args[1]));
     }
-    let entry = state.fd_entry_ids.get(&fd).map(|entry| &**entry);
+    let entry = state.entry(fd).map(|entry| &**entry);
     if let Err(error) = ensure_read_capable_entry(entry, file) {
         return Ok(error);
     }

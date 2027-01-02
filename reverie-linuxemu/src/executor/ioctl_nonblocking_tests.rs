@@ -30,7 +30,7 @@ impl FionbioFixture {
         let mut state = test_state(&root.0);
         state.files.insert(1, carrier);
         state.cloexec_fds.insert(1);
-        set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
+        state.entry_description(1); set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
         Self {
             executor: ElfExecutor::new(state, true),
             memory: GuestMemory::new(0, PAGE_SIZE as usize).unwrap(),

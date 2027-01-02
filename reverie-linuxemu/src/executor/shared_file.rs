@@ -715,9 +715,10 @@ mod tests {
             call(&mut memory, &mut state, invalid, false).unwrap(),
             negative_errno(libc::EINVAL)
         );
+        state.entry_description(4);
         state
-            .carriers
-            .insert(4, Carrier::Output(OutputAlias::Stdout));
+            .set_carrier(4, Carrier::Output(OutputAlias::Stdout))
+            .unwrap();
         let mut captured = base;
         captured[4] = 4;
         assert!(matches!(

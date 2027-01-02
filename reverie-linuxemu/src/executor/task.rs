@@ -1992,7 +1992,7 @@ impl ElfExecutor {
         // cleanup service closes with the task's other descriptors: it reads
         // each one's description, so they keep theirs until it closes them.
         self.state.private_copy_gate.close(std::iter::empty());
-        self.state.fd_entry_ids.clear();
+        self.state.slots.clear();
         self.state.native_poll_fds.clear();
         self.state.retired_epolls.clear();
         self.state.pipe_owners.clear();
@@ -2084,7 +2084,7 @@ impl ElfExecutor {
         self.state
             .private_copy_gate
             .close(retired.values().chain(stdin.as_ref()));
-        self.state.fd_entry_ids.clear();
+        self.state.slots.clear();
         // Snapshot retirement is not a logical close in a surviving table.
         self.state.native_poll_fds.clear();
         self.state.retired_epolls.clear();

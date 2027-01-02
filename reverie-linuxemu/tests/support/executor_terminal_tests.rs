@@ -58,7 +58,7 @@ fn terminal_cleanup_preserves_live_shared_table_and_does_not_wait_for_its_lock_b
         .iter()
         .map(|(fd, file)| (*fd, file.as_raw_fd()))
         .collect();
-    let original_entry = peer.state.fd_entry_ids[&guest_fd].clone();
+    let original_entry = peer.state.entry(guest_fd).unwrap().clone();
     let (sent, received) = std::sync::mpsc::channel();
     let mut owner = fixture.executor;
     let thread = std::thread::spawn(move || {
@@ -88,7 +88,7 @@ fn terminal_cleanup_preserves_live_shared_table_and_does_not_wait_for_its_lock_b
     assert!(owner.state.files.is_empty());
     assert!(owner.file_table.lock().unwrap().files.is_empty());
     assert!(Arc::ptr_eq(
-        &peer.state.fd_entry_ids[&guest_fd],
+        peer.state.entry(guest_fd).unwrap(),
         &original_entry
     ));
     let mut byte = [0u8; 1];

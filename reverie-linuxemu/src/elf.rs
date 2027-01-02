@@ -1476,6 +1476,21 @@ impl Default for SystemIdentity {
     }
 }
 
+/// One open descriptor in a task's snapshot. Records join it one
+/// map per diff; a closed descriptor has no slot, so it can hold
+/// no fact.
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotSlot {
+    pub(crate) entry: std::sync::Arc<FdEntry>,
+    pub(crate) carrier: crate::executor::Carrier,
+}
+
+/// A setter met a closed descriptor. Callers end the call with
+/// EBADF rather than dropping the fact.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct ClosedDescriptor;
+
 #[derive(Debug)]
 pub struct LoadedStaticElf {
     pub entry_point: u64,
@@ -1657,7 +1672,7 @@ pub struct LoadedStaticElf {
     /// Identity of each descriptor entry, independent of its filesystem object.
     /// Insertion, including a dup destination, creates a new identity. Table
     /// snapshots and fork copies retain it so unchanged host handles stay stable.
-    pub fd_entry_ids: std::collections::BTreeMap<i32, std::sync::Arc<FdEntry>>,
+    pub(crate) slots: std::collections::BTreeMap<i32, SnapshotSlot>,
     pub(crate) epoll_domain: std::sync::Arc<std::sync::Mutex<crate::executor::EpollDomain>>,
     pub(crate) poll_table_id: std::sync::Arc<crate::executor::NativePollTable>,
     pub(crate) native_poll_fds:
@@ -1667,9 +1682,6 @@ pub struct LoadedStaticElf {
     /// ends, after its publication has left any copy of them that another
     /// thread's call reached to that call (`CopyLedger::retire_copy`).
     pub(crate) retired_epolls: Vec<crate::executor::EpollHold>,
-    /// What carries each file's bytes, where it isn't the host file
-    /// itself. A standard descriptor's carrier is its number's.
-    pub(crate) carriers: std::collections::BTreeMap<i32, crate::executor::Carrier>,
     // AUTONOMOUS-BOT-IMPLEMENTED: Model guest close-on-exec state independently.
     // TODO-HUMAN-REVIEW(#86): Review descriptor and signal inheritance across exec.
     pub cloexec_fds: std::collections::BTreeSet<i32>,
@@ -1755,7 +1767,7 @@ impl LoadedStaticElf {
 
     #[allow(dead_code)]
     pub(crate) fn fd_entry(&self, fd: i32) -> Option<&std::sync::Arc<FdEntry>> {
-        self.fd_entry_ids.get(&fd)
+        self.entry(fd)
     }
 
     #[allow(dead_code)]
@@ -1765,18 +1777,16 @@ impl LoadedStaticElf {
 
     #[allow(dead_code)]
     pub(crate) fn is_stdout_alias(&self, fd: i32) -> bool {
-        self.carriers.get(&fd)
-            == Some(&crate::executor::Carrier::Output(
-                crate::executor::OutputAlias::Stdout,
-            ))
+        self.slot(fd).is_some_and(|s| {
+            s.carrier == crate::executor::Carrier::Output(crate::executor::OutputAlias::Stdout)
+        })
     }
 
     #[allow(dead_code)]
     pub(crate) fn is_stderr_alias(&self, fd: i32) -> bool {
-        self.carriers.get(&fd)
-            == Some(&crate::executor::Carrier::Output(
-                crate::executor::OutputAlias::Stderr,
-            ))
+        self.slot(fd).is_some_and(|s| {
+            s.carrier == crate::executor::Carrier::Output(crate::executor::OutputAlias::Stderr)
+        })
     }
 
     /// The value reported by `getppid(2)` and procfs for this process.
@@ -1792,6 +1802,51 @@ impl LoadedStaticElf {
     /// and transfer records resolved before insertion, and the order
     /// (file table, signal transaction, identity table) is the one those
     /// paths already used.
+    pub(crate) fn slot(&self, fd: i32) -> Option<&SnapshotSlot> {
+        self.slots.get(&fd)
+    }
+    pub fn entry(&self, fd: i32) -> Option<&std::sync::Arc<FdEntry>> {
+        self.slots.get(&fd).map(|s| &s.entry)
+    }
+    /// The entries by descriptor, for fork facts and comparisons.
+    pub fn entries(&self) -> std::collections::BTreeMap<i32, std::sync::Arc<FdEntry>> {
+        self.slots
+            .iter()
+            .map(|(&fd, s)| (fd, s.entry.clone()))
+            .collect()
+    }
+    pub(crate) fn carriers(&self) -> std::collections::BTreeMap<i32, crate::executor::Carrier> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| s.carrier != crate::executor::Carrier::Host)
+            .map(|(&fd, s)| (fd, s.carrier))
+            .collect()
+    }
+    /// Guest-facing callers answer EBADF on refusal.
+    pub(crate) fn set_carrier(
+        &mut self,
+        fd: i32,
+        carrier: crate::executor::Carrier,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.carrier = carrier)
+            .ok_or(ClosedDescriptor)
+    }
+    pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
+        if let Some(s) = self.slots.get_mut(&fd) {
+            s.entry = entry;
+        } else {
+            self.slots.insert(
+                fd,
+                SnapshotSlot {
+                    entry,
+                    carrier: Default::default(),
+                },
+            );
+        }
+    }
+
     pub(crate) fn mint_description(&self) -> std::sync::Arc<OpenDescription> {
         let mut table = self
             .file_identity_table
@@ -1812,14 +1867,31 @@ impl LoadedStaticElf {
     /// publishes (dup, dup2/dup3, fcntl). A table's slot always
     /// carries its entry, so a foreign capture reads that instead.
     pub(crate) fn entry_description(&mut self, fd: i32) -> std::sync::Arc<OpenDescription> {
-        if let Some(entry) = self.fd_entry_ids.get(&fd) {
+        if let Some(entry) = self.entry(fd) {
             return entry.description.clone();
         }
         let description = self.mint_description();
-        self.fd_entry_ids.insert(
+        self.set_entry(
             fd,
             std::sync::Arc::new(FdEntry::sharing(description.clone())),
         );
+        if (0..=2).contains(&fd)
+            && !self.files.contains_key(&fd)
+            && !self.closed_standard_fds.contains(&fd)
+            && (fd != 0 || self.stdin.is_some())
+        {
+            self.set_carrier(
+                fd,
+                if fd == 0 {
+                    crate::executor::Carrier::StandardInput
+                } else if fd == 1 {
+                    crate::executor::Carrier::Output(crate::executor::OutputAlias::Stdout)
+                } else {
+                    crate::executor::Carrier::Output(crate::executor::OutputAlias::Stderr)
+                },
+            )
+            .expect("a lazy standard carrier is set on its new slot");
+        }
         description
     }
 
@@ -1832,10 +1904,20 @@ impl LoadedStaticElf {
             let open = !self.closed_standard_fds.contains(&fd)
                 && !self.files.contains_key(&fd)
                 && (fd != libc::STDIN_FILENO || self.stdin.is_some());
-            if open && !self.fd_entry_ids.contains_key(&fd) {
+            if open && !self.slots.contains_key(&fd) {
                 let description = self.mint_description();
-                self.fd_entry_ids
-                    .insert(fd, std::sync::Arc::new(FdEntry::sharing(description)));
+                self.set_entry(fd, std::sync::Arc::new(FdEntry::sharing(description)));
+                self.set_carrier(
+                    fd,
+                    if fd == 0 {
+                        crate::executor::Carrier::StandardInput
+                    } else if fd == 1 {
+                        crate::executor::Carrier::Output(crate::executor::OutputAlias::Stdout)
+                    } else {
+                        crate::executor::Carrier::Output(crate::executor::OutputAlias::Stderr)
+                    },
+                )
+                .expect("a standard carrier is set on its new slot");
             }
         }
     }
@@ -1853,8 +1935,8 @@ impl LoadedStaticElf {
             retired.extend(self.take_stdin());
         }
         let description = self.mint_description();
-        self.fd_entry_ids
-            .insert(fd, std::sync::Arc::new(FdEntry::sharing(description)));
+        self.slots.remove(&fd);
+        self.set_entry(fd, std::sync::Arc::new(FdEntry::sharing(description)));
         retired
     }
 
@@ -1908,7 +1990,7 @@ impl LoadedStaticElf {
         self.host_ptys.remove(&fd);
         self.guest_pidfds.remove(&fd);
         let file = self.files.remove(&fd);
-        self.fd_entry_ids.remove(&fd);
+        self.slots.remove(&fd);
         file
     }
 
@@ -1936,14 +2018,14 @@ impl LoadedStaticElf {
             files,
             stdin,
             stdin_entry_id,
-            fd_entry_ids,
+            fd_entry_ids: entries,
+            carriers,
             epoll_domain,
             poll_table_id,
             native_poll_fds,
             pipe_owners,
             host_ptys,
             guest_pidfds,
-            carriers,
             cloexec_fds,
             closed_standard_fds,
             proc_files,
@@ -2027,12 +2109,22 @@ impl LoadedStaticElf {
             host_ptys,
             guest_pidfds: pidfd_names,
             pidfd_holds: guest_pidfds.into_values().collect(),
-            fd_entry_ids,
+            slots: entries
+                .into_iter()
+                .map(|(fd, entry)| {
+                    (
+                        fd,
+                        SnapshotSlot {
+                            entry,
+                            carrier: carriers.get(&fd).copied().unwrap_or_default(),
+                        },
+                    )
+                })
+                .collect(),
             epoll_domain,
             poll_table_id,
             native_poll_fds,
             retired_epolls: Vec::new(),
-            carriers,
             cloexec_fds,
             closed_standard_fds,
             children: crate::executor::ChildWaitContext::default(),
@@ -2123,8 +2215,8 @@ impl LoadedStaticElf {
                 }
             })
             .collect();
-        let fd_entry_ids = previous
-            .fd_entry_ids
+        let slots = previous
+            .slots
             .into_iter()
             .filter(|(fd, _)| {
                 files.contains_key(fd)
@@ -2147,11 +2239,6 @@ impl LoadedStaticElf {
             .guest_pidfds
             .into_iter()
             .filter(|(fd, _)| files.contains_key(fd))
-            .collect();
-        let carriers = previous
-            .carriers
-            .into_iter()
-            .filter(|(fd, _)| !cloexec_fds.contains(fd) && files.contains_key(fd))
             .collect();
         let proc_files: std::collections::BTreeMap<_, _> = previous
             .proc_files
@@ -2288,11 +2375,10 @@ impl LoadedStaticElf {
         self.pipe_owners = pipe_owners;
         self.host_ptys = host_ptys;
         self.guest_pidfds = guest_pidfds;
-        self.fd_entry_ids = fd_entry_ids;
+        self.slots = slots;
         self.epoll_domain = previous.epoll_domain;
         self.poll_table_id = previous.poll_table_id;
         self.native_poll_fds = native_poll_fds;
-        self.carriers = carriers;
         self.cloexec_fds = std::collections::BTreeSet::new();
         self.closed_standard_fds = closed_standard_fds;
         self.children = previous.children;
@@ -3191,12 +3277,11 @@ fn load_executable(
         host_ptys: Default::default(),
         guest_pidfds: Default::default(),
         pidfd_holds: Vec::new(),
-        fd_entry_ids: std::collections::BTreeMap::new(),
+        slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),
         poll_table_id: Default::default(),
         native_poll_fds: Default::default(),
         retired_epolls: Vec::new(),
-        carriers: std::collections::BTreeMap::new(),
         cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: crate::executor::ChildWaitContext::default(),

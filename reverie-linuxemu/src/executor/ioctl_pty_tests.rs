@@ -896,7 +896,7 @@ fn a_terminal_backed_capture_alias_stays_enotty() {
     state
         .files
         .insert(1, unsafe { std::fs::File::from_raw_fd(master) });
-    set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
+    state.entry_description(1); set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
     let mut executor = ElfExecutor::new(state, true);
     assert_eq!(
         pty_ioctl(&mut executor, &mut memory, 1, libc::TCFLSH, 0),

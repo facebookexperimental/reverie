@@ -1459,11 +1459,7 @@ pub(super) fn register_description_transfer(
     socket: RawFd,
     route: &mut Option<RouteReliance>,
 ) -> Result<DescriptionRight, i64> {
-    let Some(description) = state
-        .fd_entry_ids
-        .get(&guest_fd)
-        .map(|entry| entry.description.clone())
-    else {
+    let Some(description) = state.entry(guest_fd).map(|entry| entry.description.clone()) else {
         // Entries are unconditional, so this is a broken invariant
         // rather than a route: refuse instead of minting quietly.
         return Err(negative_errno(libc::ENOSYS));
@@ -2619,12 +2615,12 @@ pub(super) fn install_received_rights(
                         previous.as_raw_fd(),
                         file.as_file().as_raw_fd(),
                     ) == Some(true))
-                    .then(|| state.fd_entry_ids[&installed_fd].description.clone())
+                    .then(|| state.slots[&installed_fd].entry.description.clone())
                 })
             });
         let retired = state.insert_file(guest_fd, file.into_file());
         if let Some(description) = description {
-            state.fd_entry_ids.insert(
+            state.set_entry(
                 guest_fd,
                 Arc::new(crate::elf::FdEntry::sharing(description)),
             );

@@ -2518,7 +2518,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         state.fdinfo_files.remove(&fd);
         state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
-        set_output_alias(state, fd, None);
         drop(_transaction);
         state.file_retirement.retire([retired]);
         return 0;
@@ -2530,12 +2529,11 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
             None
         };
         state.closed_standard_fds.insert(fd);
-        state.fd_entry_ids.remove(&fd);
+        state.slots.remove(&fd);
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
         state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
-        set_output_alias(state, fd, None);
         drop(_transaction);
         state.file_retirement.retire(retired);
         return 0;

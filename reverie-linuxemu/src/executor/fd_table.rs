@@ -108,7 +108,7 @@ impl FileTableState {
     pub(super) fn carriers(&self) -> std::collections::BTreeMap<i32, Carrier> {
         self.slots
             .iter()
-            .filter(|(fd, slot)| self.files.contains_key(fd) && slot.carrier != Carrier::Host)
+            .filter(|(_, slot)| slot.carrier != Carrier::Host)
             .map(|(&fd, slot)| (fd, slot.carrier))
             .collect()
     }
@@ -207,7 +207,8 @@ impl FileTableState {
             // original number is one open file description whose
             // records the receive deliberately dropped, so side
             // records come from the task alone.
-            let prior_entry = (!state.fd_entry_ids.contains_key(&fd)).then(|| {
+            let task = state.slot(fd);
+            let prior_entry = task.is_none().then(|| {
                 self.slots
                     .get(&fd)
                     .map(|slot| slot.entry_id.clone())
@@ -230,16 +231,14 @@ impl FileTableState {
             slots.insert(
                 fd,
                 FdSlot {
-                    carrier: state.carriers.get(&fd).copied().unwrap_or_default(),
+                    carrier: task.map(|s| s.carrier).unwrap_or_default(),
                     cloexec: state.cloexec_fds.contains(&fd),
                     // The table makes an entry no route made, so a slot
                     // can't lack one. Production insertion always did;
                     // this covers a fixture that inserted directly, and
                     // install carries the entry back into the task.
-                    entry_id: state
-                        .fd_entry_ids
-                        .get(&fd)
-                        .cloned()
+                    entry_id: task
+                        .map(|s| s.entry.clone())
                         .or_else(|| prior_entry.flatten())
                         .unwrap_or_else(|| {
                             Arc::new(crate::elf::FdEntry::sharing(state.mint_description()))
@@ -270,6 +269,7 @@ impl FileTableState {
             if !open {
                 continue;
             }
+            let task = state.slot(fd);
             let prior = self.slots.get(&fd).or_else(|| {
                 published.and_then(|published| {
                     (!published.files.contains_key(&fd)).then(|| published.slots.get(&fd))?
@@ -286,10 +286,8 @@ impl FileTableState {
                         Carrier::Output(OutputAlias::Stderr)
                     },
                     cloexec: state.cloexec_fds.contains(&fd),
-                    entry_id: state
-                        .fd_entry_ids
-                        .get(&fd)
-                        .cloned()
+                    entry_id: task
+                        .map(|s| s.entry.clone())
                         .or_else(|| prior.map(|slot| slot.entry_id.clone()))
                         .unwrap_or_else(|| {
                             Arc::new(crate::elf::FdEntry::sharing(state.mint_description()))
@@ -452,11 +450,10 @@ impl FileTableState {
                 !published.is_some_and(|published| {
                     published.files.get(fd).is_some_and(|previous| {
                         state
-                            .fd_entry_ids
-                            .get(fd)
+                            .entry(*fd)
                             .zip(published.entry_id(*fd))
                             .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous))
-                            || (!state.fd_entry_ids.contains_key(fd)
+                            || (state.entry(*fd).is_none()
                                 && state.files.copies().get(fd).is_some_and(|file| {
                                     super::mapping_list::compare_descriptions(
                                         previous.as_raw_fd(),
@@ -510,138 +507,80 @@ impl FileTableState {
     /// they are: the same entries by identity (so every host fd is kept) and
     /// the same descriptor facts. Reads only; allocates nothing.
     pub(super) fn installed_matches(&self, state: &LoadedStaticElf) -> bool {
-        // Destructured without `..`, so a field added to the table fails to
-        // compile here until it is either compared or shown not to be
-        // installed.
+        fn same<T>(table: Option<&Arc<T>>, task: Option<&Arc<T>>) -> bool {
+            match (table, task) {
+                (Some(table), Some(task)) => Arc::ptr_eq(table, task),
+                (None, None) => true,
+                _ => false,
+            }
+        }
         let Self {
-            stdin: _,
+            stdin,
             stdin_entry_id: _,
             files,
             epoll_domain,
             poll_table_id,
             synthetic_proc_nofollow_fds,
-            // install never writes the task's signalfd set.
             signalfd_fds: _,
-            // Derived from the side maps at every mutation (rebuild_slots).
-            slots: _,
-            // A record of the task's copies, not a descriptor fact; install
-            // keeps it current either way.
+            slots,
             private_copies: _,
         } = self;
-        // same_stdin_entry compares stdin and stdin_entry_id.
+        let task_closed = |fd: i32| {
+            state.closed_standard_fds.contains(&fd)
+                || (fd == libc::STDIN_FILENO && stdin.is_none() && !files.contains_key(&fd))
+        };
         self.same_stdin_entry(state)
             && files.keys().eq(state.files.copies().keys())
-            && {
-                let slot_ids: Vec<_> = self
-                    .slots
-                    .iter()
-                    .map(|(&fd, slot)| (fd, &slot.entry_id))
-                    .collect();
-                slot_ids.len() == state.fd_entry_ids.len()
-                    && slot_ids
-                        .into_iter()
-                        .zip(&state.fd_entry_ids)
-                        .all(|((fa, va), (fb, vb))| fa == *fb && Arc::ptr_eq(va, vb))
-            }
-            // install keeps a task's file only when both sides carry the same
-            // entry identity; a file without one is always reinstalled.
-            && files.keys().all(|fd| self.entry_id(*fd).is_some())
+            && files.keys().all(|fd| slots.contains_key(fd))
             && Arc::ptr_eq(epoll_domain, &state.epoll_domain)
             && Arc::ptr_eq(poll_table_id, &state.poll_table_id)
-            && {
-                let slot_poll: Vec<_> = self
-                    .slots
-                    .iter()
-                    .filter_map(|(&fd, slot)| slot.native_poll.as_ref().map(|b| (fd, b)))
-                    .collect();
-                slot_poll.len() == state.native_poll_fds.len()
-                    && slot_poll
-                        .into_iter()
-                        .zip(&state.native_poll_fds)
-                        .all(|((fa, va), (fb, vb))| fa == *fb && Arc::ptr_eq(va, vb))
-            }
-            && {
-                let slot_owners: Vec<_> = self
-                    .slots
-                    .iter()
-                    .filter_map(|(&fd, slot)| slot.pipe_owner.as_ref().map(|o| (fd, o)))
-                    .collect();
-                slot_owners.len() == state.pipe_owners.len()
-                    && slot_owners
-                        .into_iter()
-                        .zip(&state.pipe_owners)
-                        .all(|((fa, va), (fb, vb))| fa == *fb && Arc::ptr_eq(va, vb))
-            }
-            && self.slots.iter().filter_map(|(&fd,s)| s.host_pty.as_ref().map(|o|(fd,o))).count() == state.host_ptys.len() && state.host_ptys.iter().all(|(fd,p)| self.slots.get(fd).and_then(|s| s.host_pty.as_ref()).is_some_and(|q| Arc::ptr_eq(p,q)))
-            && {
-                let slot_pidfds: Vec<_> = self
-                    .slots
-                    .iter()
-                    .filter_map(|(&fd, slot)| slot.guest_pidfd.as_ref().map(|p| (fd, p)))
-                    .collect();
-                slot_pidfds.len() == state.guest_pidfds.len()
-                    && slot_pidfds
-                        .into_iter()
-                        .zip(&state.guest_pidfds)
-                        .all(|((fa, va), (fb, vb))| {
-                            fa == *fb && std::ptr::eq(Arc::as_ptr(va), vb.as_ptr())
-                        })
-            }
-            && self.carriers() == state.carriers
-            // Against the open descriptors only: the task's set can
-            // still name a closed one, and that stale fact isn't a
-            // difference an install should act on.
-            && self.cloexec_fds()
-                == state
-                    .cloexec_fds
-                    .iter()
-                    .copied()
-                    .filter(|fd| self.slots.contains_key(fd))
-                    .collect::<std::collections::BTreeSet<_>>()
-            && self.closed_standard_fds()
-                == state
-                    .closed_standard_fds
-                    .iter()
-                    .copied()
-                    .chain((self.stdin.is_none() && !self.files.contains_key(&0)).then_some(0))
-                    .collect::<std::collections::BTreeSet<_>>()
-            && {
-                let slot_inodes: Vec<_> = self
-                    .slots
-                    .iter()
-                    .filter_map(|(&fd, slot)| slot.proc_inode.map(|ino| (fd, ino)))
-                    .collect();
-                slot_inodes.len() == state.proc_files.len()
-                    && slot_inodes
-                        .into_iter()
-                        .zip(&state.proc_files)
-                        .all(|((fa, va), (fb, vb))| fa == *fb && va == *vb)
-            }
-            && *synthetic_proc_nofollow_fds == state.synthetic_proc_nofollow_fds
-            && {
-                let slot_fdinfo: Vec<_> = self
-                    .slots
-                    .iter()
-                    .filter_map(|(&fd, slot)| slot.fdinfo.as_ref().map(|d| (fd, d)))
-                    .collect();
-                slot_fdinfo.len() == state.fdinfo_files.len()
-                    && slot_fdinfo
-                        .into_iter()
-                        .zip(&state.fdinfo_files)
-                        .all(|((fa, va), (fb, vb))| fa == *fb && Arc::ptr_eq(va, vb))
-            }
-            && {
-                let slot_inodes: Vec<_> = self
-                    .slots
-                    .iter()
-                    .filter_map(|(&fd, slot)| slot.object_inode.as_ref().map(|id| (fd, id)))
-                    .collect();
-                slot_inodes.len() == state.fd_object_inodes.len()
-                    && slot_inodes
-                        .into_iter()
-                        .zip(&state.fd_object_inodes)
-                        .all(|((fa, va), (fb, vb))| fa == *fb && Arc::ptr_eq(va, vb))
-            }
+            && (0..=2).all(|fd| slots.contains_key(&fd) != task_closed(fd))
+            && synthetic_proc_nofollow_fds
+                .iter()
+                .all(|fd| slots.contains_key(fd))
+            && state
+                .synthetic_proc_nofollow_fds
+                .iter()
+                .all(|fd| slots.contains_key(fd))
+            && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
+            && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
+            && state
+                .native_poll_fds
+                .keys()
+                .all(|fd| slots.contains_key(fd))
+            && state.pipe_owners.keys().all(|fd| slots.contains_key(fd))
+            && state.guest_pidfds.keys().all(|fd| slots.contains_key(fd))
+            && state.proc_files.keys().all(|fd| slots.contains_key(fd))
+            && state.fdinfo_files.keys().all(|fd| slots.contains_key(fd))
+            && state
+                .fd_object_inodes
+                .keys()
+                .all(|fd| slots.contains_key(fd))
+            && slots.len() == state.slots.len()
+            && slots
+                .iter()
+                .zip(&state.slots)
+                .all(|((fd, slot), (task_fd, task))| {
+                    fd == task_fd
+                        && slot.carrier == task.carrier
+                        && slot.cloexec == state.cloexec_fds.contains(fd)
+                        && synthetic_proc_nofollow_fds.contains(fd)
+                            == state.synthetic_proc_nofollow_fds.contains(fd)
+                        && slot.proc_inode == state.proc_files.get(fd).copied()
+                        && Arc::ptr_eq(&slot.entry_id, &task.entry)
+                        && same(slot.native_poll.as_ref(), state.native_poll_fds.get(fd))
+                        && same(slot.pipe_owner.as_ref(), state.pipe_owners.get(fd))
+                        && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
+                        && same(slot.fdinfo.as_ref(), state.fdinfo_files.get(fd))
+                        && same(slot.object_inode.as_ref(), state.fd_object_inodes.get(fd))
+                        && match (&slot.guest_pidfd, state.guest_pidfds.get(fd)) {
+                            (Some(table), Some(task)) => {
+                                std::ptr::eq(Arc::as_ptr(table), task.as_ptr())
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
     }
 
     // TODO-HUMAN-REVIEW(PR-235): Review stable host-fd preservation during table sync.
@@ -687,8 +626,7 @@ impl FileTableState {
                 .get(&fd)
                 .is_some_and(|copy| !revoked.contains(&copy.as_raw_fd()))
                 && state
-                    .fd_entry_ids
-                    .get(&fd)
+                    .entry(fd)
                     .zip(self.entry_id(fd))
                     .is_some_and(|(previous, shared)| Arc::ptr_eq(previous, shared));
             if !same_entry {
@@ -722,10 +660,18 @@ impl FileTableState {
                 .into_iter()
                 .chain(previous_files.into_values()),
         );
-        state.fd_entry_ids = self
+        state.slots = self
             .slots
             .iter()
-            .map(|(&fd, slot)| (fd, slot.entry_id.clone()))
+            .map(|(&fd, slot)| {
+                (
+                    fd,
+                    crate::elf::SnapshotSlot {
+                        entry: slot.entry_id.clone(),
+                        carrier: slot.carrier,
+                    },
+                )
+            })
             .collect();
         state.epoll_domain.clone_from(&self.epoll_domain);
         state.poll_table_id.clone_from(&self.poll_table_id);
@@ -751,7 +697,6 @@ impl FileTableState {
             .iter()
             .filter_map(|(&fd, slot)| slot.guest_pidfd.as_ref().map(|p| (fd, Arc::downgrade(p))))
             .collect();
-        state.carriers = self.carriers();
         state.cloexec_fds = self.cloexec_fds();
         state.closed_standard_fds = self.closed_standard_fds();
         state.proc_files = self
@@ -951,14 +896,14 @@ impl ForkDescriptors {
             state.stdin_entry_id.clone(),
             &state.file_retirement,
             ForkFacts {
-                fd_entry_ids: &state.fd_entry_ids,
+                fd_entry_ids: &state.entries(),
                 epoll_domain: &state.epoll_domain,
                 poll_table_id: &state.poll_table_id,
                 native_poll_fds: &state.native_poll_fds,
                 pipe_owners: &state.pipe_owners,
                 host_ptys: &state.host_ptys,
                 guest_pidfds: &guest_pidfds,
-                carriers: &state.carriers,
+                carriers: &state.carriers(),
                 cloexec_fds: &state.cloexec_fds,
                 closed_standard_fds: &state.closed_standard_fds,
                 proc_files: &state.proc_files,
@@ -1114,9 +1059,7 @@ impl PrivateCopies {
                 files: state
                     .files
                     .iter()
-                    .map(|(&fd, file)| {
-                        (fd, (state.fd_entry_ids.get(&fd).cloned(), file.as_raw_fd()))
-                    })
+                    .map(|(&fd, file)| (fd, (state.entry(fd).cloned(), file.as_raw_fd())))
                     .collect(),
             },
         );
@@ -2095,7 +2038,7 @@ pub(crate) enum OutputAlias {
 }
 
 pub(super) fn output_alias(state: &LoadedStaticElf, fd: libc::c_int) -> Option<OutputAlias> {
-    match state.carriers.get(&fd) {
+    match state.slot(fd).map(|s| &s.carrier) {
         Some(Carrier::Output(alias)) => Some(*alias),
         Some(_) => None,
         None if is_open_standard(state, fd) && fd == libc::STDOUT_FILENO => {
@@ -2115,10 +2058,14 @@ pub(super) fn set_output_alias(
 ) {
     match alias {
         Some(alias) => {
-            state.carriers.insert(fd, Carrier::Output(alias));
+            state
+                .set_carrier(fd, Carrier::Output(alias))
+                .expect("a carrier is set on a descriptor the call just installed");
         }
         None => {
-            state.carriers.remove(&fd);
+            state
+                .set_carrier(fd, Carrier::Host)
+                .expect("a carrier is set on a descriptor the call just installed");
         }
     }
 }
@@ -2519,7 +2466,7 @@ pub(super) fn duplicate_fd_at_or_above(
     // SAFETY: fcntl returned a new owned descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
     let retired = state.insert_file(fd, file);
-    state.fd_entry_ids.insert(
+    state.set_entry(
         fd,
         Arc::new(crate::elf::FdEntry::sharing(source.description)),
     );
@@ -2640,7 +2587,7 @@ pub(super) fn duplicate_fd(
     let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
     if let Some(new_fd) = new_fd {
         let retired = state.insert_file(new_fd, file);
-        state.fd_entry_ids.insert(
+        state.set_entry(
             new_fd,
             Arc::new(crate::elf::FdEntry::sharing(source_description)),
         );
@@ -2696,7 +2643,7 @@ pub(super) fn duplicate_fd(
     } else {
         let new_fd = insert_file_with_flags(state, file, close_on_exec, source_alias);
         if new_fd >= 0 {
-            state.fd_entry_ids.insert(
+            state.set_entry(
                 new_fd as i32,
                 Arc::new(crate::elf::FdEntry::sharing(source_description)),
             );

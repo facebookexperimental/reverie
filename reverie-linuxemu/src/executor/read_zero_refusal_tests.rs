@@ -36,7 +36,7 @@ mod read_zero_refusal_tests {
                     state.files.insert(3, file);
                     3
                 };
-                let entries = state.fd_entry_ids.clone();
+                let entries = state.entries();
                 let mut memory = read_zero_memory();
                 let registry = Arc::new(crate::terminal_read::ReadRegistry::default());
                 for high in [0, READ_ZERO_HIGH_FD] {
@@ -78,7 +78,7 @@ mod read_zero_refusal_tests {
                         };
                         assert_eq!(retained.as_raw_fd(), raw);
                         assert_eq!(file_status_flags(retained).unwrap(), flags);
-                        assert!(same_entries(&state.fd_entry_ids, &entries));
+                        assert!(same_entries(&state.entries(), &entries));
                         assert_read_zero_canaries(&memory);
                     }
                 }
@@ -132,11 +132,10 @@ mod read_zero_refusal_tests {
                         } else {
                             state.files.insert(3, file);
                             state
-                                .fd_entry_ids
-                                .insert(3, Arc::new(crate::elf::FdEntry::default()));
+                                .set_entry(3, Arc::new(crate::elf::FdEntry::default()));
                             3
                         };
-                        let entries = state.fd_entry_ids.clone();
+                        let entries = state.entries();
                         let stdin_entry = state.stdin_entry_id.clone();
                         let mut memory = read_zero_memory();
                         let registry = Arc::new(crate::terminal_read::ReadRegistry::default());
@@ -216,10 +215,10 @@ mod read_zero_refusal_tests {
                                         unsafe { libc::fcntl(raw, libc::F_GETFD) },
                                         descriptor_flags
                                     );
-                                    assert_eq!(state.fd_entry_ids.len(), entries.len());
+                                    assert_eq!(state.slots.len(), entries.len());
                                     for (entry_fd, original) in &entries {
                                         assert!(Arc::ptr_eq(
-                                            &state.fd_entry_ids[entry_fd],
+                                            &state.slots[entry_fd].entry,
                                             original
                                         ));
                                     }
@@ -841,8 +840,7 @@ mod read_zero_refusal_tests {
                     } else {
                         state.files.insert(3, alias);
                         state
-                            .fd_entry_ids
-                            .insert(3, Arc::new(crate::elf::FdEntry::default()));
+                            .set_entry(3, Arc::new(crate::elf::FdEntry::default()));
                         3
                     };
                     let mut memory = read_zero_memory();

@@ -86,7 +86,7 @@ mod file_table_publish_tests {
         for fd in [3, 4, 6] {
             assert!(Arc::ptr_eq(
                 table.entry_id(fd).expect("entry identity"),
-                &state.fd_entry_ids[&fd]
+                &state.slots[&fd].entry
             ));
         }
     }

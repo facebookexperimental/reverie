@@ -60,7 +60,7 @@ impl ReadZeroEntry {
             raw,
             status_flags,
             descriptor_flags,
-            entry: state.fd_entry_ids[&fd].clone(),
+            entry: state.slots[&fd].entry.clone(),
             object: state.fd_object_inodes.get(&fd).cloned(),
             cloexec: state.cloexec_fds.contains(&fd),
             closed_standard: state.closed_standard_fds.contains(&fd),
@@ -93,7 +93,7 @@ impl ReadZeroEntry {
             unsafe { libc::fcntl(self.raw, libc::F_GETFD) },
             self.descriptor_flags
         );
-        assert!(Arc::ptr_eq(&state.fd_entry_ids[&fd], &self.entry));
+        assert!(Arc::ptr_eq(&state.slots[&fd].entry, &self.entry));
         match (&self.object, state.fd_object_inodes.get(&fd)) {
             (Some(before), Some(after)) => assert!(Arc::ptr_eq(before, after)),
             (None, None) => {}
@@ -380,7 +380,7 @@ fn read_zero_count_alias_test_admission_restore_does_not_resurrect_sibling_repla
                 ),
                 fd as i64
             );
-            *replaced.lock().unwrap() = Some(sibling.state.fd_entry_ids[&fd].clone());
+            *replaced.lock().unwrap() = Some(sibling.state.slots[&fd].entry.clone());
             stop.request_exit_group(reverie::ExitStatus::Exited(37));
         }
         std::task::Poll::Pending
@@ -421,7 +421,7 @@ fn read_zero_count_alias_test_admission_restore_does_not_resurrect_sibling_repla
         executor.execute(&request, &memory),
         negative_errno(libc::EINVAL)
     );
-    assert!(Arc::ptr_eq(&executor.state.fd_entry_ids[&fd], &replacement));
+    assert!(Arc::ptr_eq(&executor.state.slots[&fd].entry, &replacement));
     assert_eq!(
         executor.execute(
             &SyscallRequest::new(
@@ -459,7 +459,7 @@ fn read_zero_count_private_endpoint_guard_unwind_and_unreturned_owner_control() 
     };
     assert!(!executor.state.files.contains_key(&fd));
     assert!(Arc::ptr_eq(
-        &executor.state.fd_entry_ids[&fd],
+        &executor.state.slots[&fd].entry,
         &before.entry
     ));
     assert_eq!(retained.as_raw_fd(), before.raw);

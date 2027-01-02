@@ -109,7 +109,7 @@ pub(super) fn blocking_inotify_vectored_read(
     // Linux consumes only the low 32-bit descriptor word.
     let guest_fd = args[0] as libc::c_int;
     let host = host_fd(state, guest_fd)?;
-    let mode = match state.fd_entry_ids.get(&guest_fd) {
+    let mode = match state.entry(guest_fd) {
         Some(entry) => entry.file_type(|| fd_mode(host)),
         None => fd_mode(host),
     }
