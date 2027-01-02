@@ -1626,3 +1626,50 @@ fn a_standalone_thread_that_signals_its_process_leaves_the_sibling_waiting() {
         (negative_errno(libc::EINTR), Some(libc::SIGUSR2))
     );
 }
+
+/// Publication wakes too, not only a guest's kill: an alarm the run
+/// publishes ends a futex wait, which is what an event loop needs.
+#[test]
+fn a_published_alarm_ends_a_standalone_futex_wait() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut child = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let control = child.backend_signal_control().process;
+    let process = child.signal_task_identity().unwrap().process;
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+        memory.enable_user_access();
+        let _ = done.send(child.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+            ),
+            &memory,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut info = [0; reverie::SIGNAL_INFO_SIZE];
+    info[..4].copy_from_slice(&libc::SIGALRM.to_ne_bytes());
+    info[8..12].copy_from_slice(&libc::SI_KERNEL.to_ne_bytes());
+    let event = reverie::SignalEvent::new(
+        libc::SIGALRM,
+        info,
+        reverie::SignalTarget::Process { pid: process.tgid },
+    )
+    .unwrap();
+    assert!(matches!(
+        control.publish_alarm(process, event),
+        reverie::ProcessSignalPublicationResult::Committed(_)
+    ));
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        negative_errno(libc::EINTR)
+    );
+}

@@ -1,0 +1,1 @@
+- LinuxEmu: a published timer, alarm or child exit now ends a standalone guest's host wait, just as another guest's kill does.

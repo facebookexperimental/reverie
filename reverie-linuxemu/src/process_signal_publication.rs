@@ -1459,6 +1459,35 @@ impl ProcessSignalControl {
         independent_carriers: bool,
         parent_death: Option<&crate::elf::parent_death::ParentDeathEvent>,
     ) -> ProcessPublication {
+        let result = self.publish_inner(
+            target,
+            event,
+            completion,
+            independent_carriers,
+            parent_death,
+        );
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW: Review waking host waits at publication.
+        // A timer, an alarm or a child's exit queues here rather than
+        // through a guest call, so the wake belongs here too. Marks
+        // only exist in a standalone run, and the eligibility check
+        // keeps a blocked or ignored signal from ending a wait.
+        if matches!(result, ProcessPublication::Committed(_))
+            && let Some(registry) = self.0.upgrade()
+        {
+            registry.wake_process(target.tgid.as_raw(), None);
+        }
+        result
+    }
+
+    fn publish_inner(
+        &self,
+        target: SignalProcessId,
+        event: SignalEvent,
+        completion: Option<&reverie::ChildExitCompletion>,
+        independent_carriers: bool,
+        parent_death: Option<&crate::elf::parent_death::ParentDeathEvent>,
+    ) -> ProcessPublication {
         use ProcessPublication::Rejected;
         use PublicationRejection::*;
         let Some(registry) = self.0.upgrade() else {
