@@ -34,6 +34,8 @@ doesn't confine them: run only programs you would run directly.
   They share the one range of addresses, so one of them runs at a time. A
   process that waits in a system call lets the others run. A `vfork` child runs
   in its parent's memory while the parent waits.
+- **Time.** Guests read the host's clock, because a build compares it with the
+  dates of its files, and those are the host's.
 
 ## What it needs
 

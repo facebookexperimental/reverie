@@ -195,7 +195,9 @@ fn load(
             memory: MEMORY_BYTES as u64,
             ..FixedMachine::standalone()
         })
-        .map_err(|error| refused("describing the guests' machine", &error))?;
+        .map_err(|error| refused("describing the guests' machine", &error))?
+        // The files guests write carry this host's dates.
+        .with_host_clock();
     reverie_linuxemu_ext_standalone::register(&mut builder)
         .map_err(|error| refused("registering the standalone calls", &error))?;
     reverie_linuxemu_ext_procfs::register(&mut builder)

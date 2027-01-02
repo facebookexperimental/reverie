@@ -186,6 +186,7 @@ mod random;
 use random::*;
 mod time;
 use time::*;
+pub(crate) use time::monotonic_nanos;
 mod sys_signal;
 pub use sys_signal::*;
 mod wait;

@@ -83,11 +83,18 @@ fn executor_configured(
     effective: u64,
     machine: reverie_linuxemu::machine::FixedMachine,
 ) -> ElfExecutor {
+    let builder = standalone_builder()
+        .with_machine(machine)
+        .expect("a machine a guest can name");
+    executor_composed(effective, builder)
+}
+
+fn standalone_builder() -> ExtensionTableBuilder {
+    ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]))
+}
+
+fn executor_composed(effective: u64, mut builder: ExtensionTableBuilder) -> ElfExecutor {
     host_nofile_at_start();
-    let mut builder =
-        ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]))
-            .with_machine(machine)
-            .expect("a machine a guest can name");
     reverie_linuxemu_ext_standalone::register(&mut builder).expect("standalone handlers register");
     reverie_linuxemu_ext_procfs::register(&mut builder)
         .expect("procfs claims compose in the same table");
@@ -1164,6 +1171,67 @@ fn cpu_accounting_readings_agree_and_uptime_is_the_runs() {
             "syscall {number}"
         );
     }
+}
+
+/// A run with the host's clock reads it and really sleeps, and what its calls
+/// cost stays the guest's own account.
+#[test]
+fn a_run_with_the_hosts_clock_reads_it_and_sleeps() {
+    let memory = guest_memory();
+    let mut executor = executor_composed(0, standalone_builder().with_host_clock());
+    let mut answer = |number: libc::c_long, args: [u64; 6]| {
+        let (result, refusal) = call(&mut executor, &memory, number, args);
+        assert!(
+            result >= 0 && refusal.is_none(),
+            "{number}: {result} {refusal:?}"
+        );
+        result as u64
+    };
+    let nanos = |seconds: i64, nanos: i64| seconds as u64 * 1_000_000_000 + nanos as u64;
+    let host = |clock: libc::clockid_t| {
+        // SAFETY: the time is writable for the call.
+        let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::clock_gettime(clock, &mut time) }, 0);
+        nanos(time.tv_sec, time.tv_nsec)
+    };
+    let word = |address: u64| {
+        let mut bytes = [0; 8];
+        memory.read_raw(address, &mut bytes).unwrap();
+        i64::from_ne_bytes(bytes)
+    };
+    for clock in [
+        libc::CLOCK_REALTIME,
+        libc::CLOCK_MONOTONIC,
+        libc::CLOCK_BOOTTIME,
+    ] {
+        let before = host(clock);
+        answer(libc::SYS_clock_gettime, [clock as u64, 0x800, 0, 0, 0, 0]);
+        let guest = nanos(word(0x800), word(0x808));
+        assert!((before..=host(clock)).contains(&guest), "clock {clock}");
+    }
+    let before = host(libc::CLOCK_MONOTONIC) / 10_000_000;
+    let ticks = answer(libc::SYS_times, [0x800, 0, 0, 0, 0, 0]);
+    let after = host(libc::CLOCK_MONOTONIC) / 10_000_000;
+    assert!(
+        (before..=after).contains(&ticks),
+        "{before} {ticks} {after}"
+    );
+
+    // Every call costs the guest a millisecond of each kind, and a sleep
+    // costs no more than another call.
+    let mut cpu_time = || {
+        let clock = libc::CLOCK_PROCESS_CPUTIME_ID as u64;
+        answer(libc::SYS_clock_gettime, [clock, 0x800, 0, 0, 0, 0]);
+        let used = nanos(word(0x800), word(0x808));
+        let request = [0_i64, 20_000_000].map(i64::to_ne_bytes).concat();
+        memory.write_raw(0x900, &request).unwrap();
+        let start = std::time::Instant::now();
+        answer(libc::SYS_nanosleep, [0x900, 0, 0, 0, 0, 0]);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+        used
+    };
+    let first = cpu_time();
+    assert_eq!(cpu_time() - first, 4_000_000);
 }
 
 /// No reap, no children time, and a child this fixture forked,

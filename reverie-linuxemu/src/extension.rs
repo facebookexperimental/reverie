@@ -332,6 +332,7 @@ pub struct ExtensionTable {
     mode: CompositionMode,
     identity: Option<Arc<LauncherIdentity>>,
     machine: crate::machine::FixedMachine,
+    host_clock: bool,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
@@ -353,6 +354,14 @@ impl ExtensionTable {
     /// makes one choice.
     pub fn identity(&self) -> Option<&LauncherIdentity> {
         self.identity.as_deref()
+    }
+
+    /// Whether this run has a clock of its own, which only its guests'
+    /// calls and sleeps move. Otherwise guests read the host's clock: a
+    /// tool-hosted run's, whose tool answers time itself, and those of a
+    /// run built [with the host's clock](ExtensionTableBuilder::with_host_clock).
+    pub fn has_logical_clock(&self) -> bool {
+        self.identity.is_some() && !self.host_clock
     }
 
     /// The machine this guest is told it runs on.
@@ -408,6 +417,7 @@ pub struct ExtensionTableBuilder {
     mode: CompositionMode,
     identity: Option<Arc<LauncherIdentity>>,
     machine: crate::machine::FixedMachine,
+    host_clock: bool,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
@@ -436,6 +446,16 @@ impl ExtensionTableBuilder {
     /// Which kind of run the table under construction composes.
     pub const fn mode(&self) -> CompositionMode {
         self.mode
+    }
+
+    /// Let the guests of a standalone run read the host's clock and really
+    /// sleep, instead of keeping a clock that starts at a fixed date. The
+    /// files a guest writes carry the host's dates either way, and a build
+    /// compares the two: `make` takes a file dated after the present for a
+    /// broken clock. What a call charges to a task's CPU time stays as it is.
+    pub fn with_host_clock(mut self) -> Self {
+        self.host_clock = true;
+        self
     }
 
     /// Describe the machine this run's guest reads. Without it the
@@ -528,6 +548,7 @@ impl ExtensionTableBuilder {
             mode: self.mode,
             identity: self.identity,
             machine: self.machine,
+            host_clock: self.host_clock,
             extensions: self.extensions,
             syscalls: self.syscalls,
             proc_claims: self.proc_claims,
@@ -596,9 +617,7 @@ impl<'a> ExtensionCtx<'a> {
         let limits = state.resource_limits.clone();
         let lifecycle = state.task_lifecycle.clone();
         let peak_rss = state.peak_rss.load(std::sync::atomic::Ordering::SeqCst);
-        let clock_nanos = state
-            .logical_clock
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let clock_nanos = crate::executor::monotonic_nanos(state);
         let slot = state.extensions.get_mut(slot.get())?.as_deref_mut()?;
         Some(Self {
             number,
@@ -716,10 +735,11 @@ impl<'a> ExtensionCtx<'a> {
             .cpu_totals(self.tid)
     }
 
-    /// The run's logical clock and process count.
+    /// The guest's monotonic clock, in nanoseconds.
     pub const fn clock_nanos(&self) -> u64 {
         self.clock_nanos
     }
+    /// The run's process count.
     pub fn processes(&self) -> usize {
         self.lifecycle
             .lock()

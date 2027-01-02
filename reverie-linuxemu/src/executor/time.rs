@@ -58,8 +58,10 @@ fn host_clock_id(clock_id: libc::clockid_t) -> Result<libc::clockid_t, i64> {
 /// the canonical image's `__vdso_clock_gettime` is a syscall stub, so
 /// glibc's reading arrives here as a call. File times are, and they're
 /// still the host's. A guest's clock says 2026 while `stat` reports
-/// the host's date, and builds compare exactly those two, so closing
-/// that divergence is its own slice rather than a line here.
+/// the host's date, and builds compare exactly those two. A run that
+/// builds takes the host's clock instead
+/// (`ExtensionTableBuilder::with_host_clock`), which the forwards above
+/// then answer.
 const LOGICAL_USER_NANOS: u64 = 1_000_000;
 const LOGICAL_SYSTEM_NANOS: u64 = 1_000_000;
 /// A standalone run's date at its epoch, 2026-01-01 UTC. Fixed, so a
@@ -90,7 +92,9 @@ pub(super) fn charge_logical_call<S: reverie::provider::AddressSpaceOwner>(
     }
     // The clock moves first, so a sibling can't read more CPU time
     // than monotonic time between the two updates.
-    advance_logical_clock(state, LOGICAL_USER_NANOS + LOGICAL_SYSTEM_NANOS);
+    if state.extension_table.has_logical_clock() {
+        advance_logical_clock(state, LOGICAL_USER_NANOS + LOGICAL_SYSTEM_NANOS);
+    }
     state
         .task_lifecycle
         .lock()
@@ -104,10 +108,24 @@ pub(super) fn charge_logical_call<S: reverie::provider::AddressSpaceOwner>(
 pub(super) fn logical_nanos<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
 ) -> Option<u64> {
-    state.extension_table.identity().map(|_| {
+    state.extension_table.has_logical_clock().then(|| {
         state
             .logical_clock
             .load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+/// The guest's monotonic clock, in nanoseconds: the run's own, or the
+/// host's where the run has none.
+pub(crate) fn monotonic_nanos<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> u64 {
+    logical_nanos(state).unwrap_or_else(|| {
+        nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).map_or(0, |now| {
+            (now.tv_sec() as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(now.tv_nsec() as u64)
+        })
     })
 }
 
@@ -178,7 +196,7 @@ pub(super) fn logical_wait_timed_out<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     target: u64,
 ) {
-    if state.extension_table.identity().is_some() {
+    if state.extension_table.has_logical_clock() {
         state
             .logical_clock
             .fetch_max(target, std::sync::atomic::Ordering::SeqCst);
@@ -269,7 +287,7 @@ pub(super) fn nanosleep<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    if state.extension_table.identity().is_some() {
+    if state.extension_table.has_logical_clock() {
         return logical_sleep(memory, state, args[0], args[1]);
     }
     host_sleep(memory, None, 0, args[0], args[1])
@@ -287,7 +305,7 @@ pub(super) fn clock_nanosleep<
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
-    if state.extension_table.identity().is_some() {
+    if state.extension_table.has_logical_clock() {
         // Linux also sleeps on the process CPU clock and TAI. This
         // backend doesn't, so those sleeps answer EOPNOTSUPP with no
         // refusal recorded, which is a named gap rather than a
@@ -395,10 +413,30 @@ pub(super) fn clock_gettime<
         Ok(clock_id) => clock_id,
         Err(error) => return error,
     };
+    // The CPU clocks read the caller's own counter, never the run's
+    // clock: a sleep moves that one by seconds the guest didn't spend,
+    // and another process's calls move it too. The host's counter would
+    // be this process's, with every guest in it.
+    if state.extension_table.identity().is_some()
+        && matches!(
+            clock_id,
+            libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID
+        )
+    {
+        let (thread, process, _) = state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cpu_totals(state.tid);
+        let (user, system) = if clock_id == libc::CLOCK_THREAD_CPUTIME_ID {
+            thread
+        } else {
+            process
+        };
+        let nanos = user.saturating_add(system);
+        return write_struct(memory, args[1], &logical_timespec(nanos, false));
+    }
     if let Some(nanos) = logical_nanos(state) {
-        // The CPU clocks read the caller's own counter, never the
-        // run's clock: a sleep moves that one by seconds the guest
-        // didn't spend, and another process's calls move it too.
         let (nanos, realtime) = match clock_id {
             libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE | libc::CLOCK_REALTIME_ALARM => {
                 (nanos, true)
@@ -410,19 +448,6 @@ pub(super) fn clock_gettime<
             | libc::CLOCK_MONOTONIC_RAW
             | libc::CLOCK_BOOTTIME
             | libc::CLOCK_BOOTTIME_ALARM => (nanos, false),
-            libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => {
-                let (thread, process, _) = state
-                    .task_lifecycle
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .cpu_totals(state.tid);
-                let (user, system) = if clock_id == libc::CLOCK_THREAD_CPUTIME_ID {
-                    thread
-                } else {
-                    process
-                };
-                (user.saturating_add(system), false)
-            }
             _ => return negative_errno(libc::EINVAL),
         };
         return write_struct(memory, args[1], &logical_timespec(nanos, realtime));

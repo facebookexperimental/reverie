@@ -13,6 +13,7 @@
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
+use std::time::SystemTime;
 
 const RUNNER: &str = env!("CARGO_BIN_EXE_reverie-window");
 
@@ -55,6 +56,21 @@ fn guests_take_turns() {
         "i=0; while [ $i -lt 300 ]; do echo $i; i=$((i + 1)); done |
          while read number; do echo got $number; done",
     );
+}
+
+/// A build compares its clock with the dates of files, and those are the
+/// host's.
+#[test]
+fn a_guest_reads_the_hosts_clock() {
+    let now = || {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        now.expect("the clock is past 1970").as_secs()
+    };
+    let before = now();
+    let output = guest("date +%s");
+    let said = String::from_utf8_lossy(&output.stdout);
+    let time: u64 = said.trim().parse().expect("date prints a number");
+    assert!((before..=now()).contains(&time), "{output:?}");
 }
 
 #[test]
