@@ -58,7 +58,7 @@ pub(super) fn register_proc_transfer(
             entry.insert(ProcTransfer {
                 description: description.clone(),
                 proc_inode,
-                nofollow: state.synthetic_proc_nofollow_fds.contains(&guest_fd),
+                nofollow: state.synthetic_nofollow(guest_fd),
                 // SAFETY: successful F_DUPFD_CLOEXEC transfers ownership.
                 _pin: unsafe { std::fs::File::from_raw_fd(pin) },
                 in_flight: 1,
@@ -675,9 +675,13 @@ pub(super) fn open_synthetic_proc(
             .set_proc_inode(guest_fd, Some(inode))
             .expect("a proc inode is set on a descriptor the call just installed");
         if guest_status_flags & libc::O_NOFOLLOW != 0 {
-            state.synthetic_proc_nofollow_fds.insert(guest_fd);
+            state
+                .set_synthetic_nofollow(guest_fd, true)
+                .expect("a synthetic mark is set on a descriptor the call just installed");
         } else {
-            state.synthetic_proc_nofollow_fds.remove(&guest_fd);
+            state
+                .set_synthetic_nofollow(guest_fd, false)
+                .expect("a synthetic mark is cleared on a descriptor the call just installed");
         }
     }
     guest_fd

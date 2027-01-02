@@ -474,7 +474,7 @@ impl FileTableState {
             files,
             epoll_domain: state.epoll_domain.clone(),
             poll_table_id: state.poll_table_id.clone(),
-            synthetic_proc_nofollow_fds: state.synthetic_proc_nofollow_fds.clone(),
+            synthetic_proc_nofollow_fds: state.synthetic_proc_nofollow_fds(),
             signalfd_fds: state
                 .process_signals
                 .lock()
@@ -537,10 +537,6 @@ impl FileTableState {
             && synthetic_proc_nofollow_fds
                 .iter()
                 .all(|fd| slots.contains_key(fd))
-            && state
-                .synthetic_proc_nofollow_fds
-                .iter()
-                .all(|fd| slots.contains_key(fd))
             && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
             && slots.len() == state.slots.len()
@@ -551,8 +547,7 @@ impl FileTableState {
                     fd == task_fd
                         && slot.carrier == task.carrier
                         && slot.cloexec == state.cloexec_fds.contains(fd)
-                        && synthetic_proc_nofollow_fds.contains(fd)
-                            == state.synthetic_proc_nofollow_fds.contains(fd)
+                        && synthetic_proc_nofollow_fds.contains(fd) == task.synthetic_nofollow
                         && slot.proc_inode == task.proc_inode
                         && Arc::ptr_eq(&slot.entry_id, &task.entry)
                         && same(slot.native_poll.as_ref(), task.native_poll.as_ref())
@@ -662,6 +657,7 @@ impl FileTableState {
                         pipe_owner: slot.pipe_owner.clone(),
                         fdinfo: slot.fdinfo.clone(),
                         object_inode: slot.object_inode.clone(),
+                        synthetic_nofollow: self.synthetic_proc_nofollow_fds.contains(&fd),
                     },
                 )
             })
@@ -675,9 +671,6 @@ impl FileTableState {
             .collect();
         state.cloexec_fds = self.cloexec_fds();
         state.closed_standard_fds = self.closed_standard_fds();
-        state
-            .synthetic_proc_nofollow_fds
-            .clone_from(&self.synthetic_proc_nofollow_fds);
         self.private_copies.register(state);
         state.private_copy_gate.installed(&revoked);
         Ok(())
@@ -868,7 +861,7 @@ impl ForkDescriptors {
                 cloexec_fds: &state.cloexec_fds,
                 closed_standard_fds: &state.closed_standard_fds,
                 proc_files: &state.proc_files(),
-                synthetic_proc_nofollow_fds: &state.synthetic_proc_nofollow_fds,
+                synthetic_proc_nofollow_fds: &state.synthetic_proc_nofollow_fds(),
                 fdinfo_files: &state.fdinfo_files(),
                 fd_object_inodes: &state.fd_object_inodes(),
             },
@@ -2475,9 +2468,13 @@ pub(super) fn duplicate_fd_at_or_above(
             .expect("a proc inode is set on a descriptor the call just installed");
     }
     if source.synthetic_proc_nofollow {
-        state.synthetic_proc_nofollow_fds.insert(fd);
+        state
+            .set_synthetic_nofollow(fd, true)
+            .expect("a synthetic mark is set on a descriptor the call just installed");
     } else {
-        state.synthetic_proc_nofollow_fds.remove(&fd);
+        state
+            .set_synthetic_nofollow(fd, false)
+            .expect("a synthetic mark is cleared on a descriptor the call just installed");
     }
     if let Some(description) = source.fdinfo {
         state
@@ -2513,7 +2510,7 @@ pub(super) fn duplicate_fd(
     let old_fd = raw_old_fd as libc::c_int;
     let source_alias = output_alias(state, old_fd);
     let source_proc_inode = state.proc_inode(old_fd);
-    let source_synthetic_proc_nofollow = state.synthetic_proc_nofollow_fds.contains(&old_fd);
+    let source_synthetic_proc_nofollow = state.synthetic_nofollow(old_fd);
     let source_fdinfo = state.fdinfo(old_fd);
     let source_native_poll = native_poll_description(state, old_fd);
     let source_signalfd_mask = signalfd_mask(state, old_fd);
@@ -2620,9 +2617,13 @@ pub(super) fn duplicate_fd(
                 .expect("a proc inode is set on a descriptor the call just installed");
         }
         if source_synthetic_proc_nofollow {
-            state.synthetic_proc_nofollow_fds.insert(new_fd);
+            state
+                .set_synthetic_nofollow(new_fd, true)
+                .expect("a synthetic mark is set on a descriptor the call just installed");
         } else {
-            state.synthetic_proc_nofollow_fds.remove(&new_fd);
+            state
+                .set_synthetic_nofollow(new_fd, false)
+                .expect("a synthetic mark is cleared on a descriptor the call just installed");
         }
         drop(_transaction);
         state.file_retirement.retire(retired);
@@ -2666,8 +2667,8 @@ pub(super) fn duplicate_fd(
             }
             if source_synthetic_proc_nofollow {
                 state
-                    .synthetic_proc_nofollow_fds
-                    .insert(new_fd as libc::c_int);
+                    .set_synthetic_nofollow(new_fd as libc::c_int, true)
+                    .expect("a synthetic mark is set on a descriptor the call just installed");
             }
         }
         if new_fd >= 0

@@ -861,7 +861,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: ChildWaitContext::default(),
         consumed_child_wait: None,
-        synthetic_proc_nofollow_fds: std::collections::BTreeSet::new(),
         regular_create_directory_policy: initialize_regular_create_directory_policy()
             .expect("test KVM state requires a supported host open policy"),
         host_vm_facts: vm_flags::HostVmFacts::UNCAPTURED,
@@ -3353,9 +3352,9 @@ mod tests {
             ) & i64::from(libc::O_NOFOLLOW),
             0
         );
-        assert!(state.synthetic_proc_nofollow_fds.contains(&(fd as i32)));
+        assert!(state.synthetic_nofollow(fd as i32));
         assert_eq!(close(&mut state, fd as u64), 0);
-        assert!(!state.synthetic_proc_nofollow_fds.contains(&(fd as i32)));
+        assert!(!state.synthetic_nofollow(fd as i32));
 
         let fd = open_with_flags(
             &mut memory,
@@ -3394,7 +3393,7 @@ mod tests {
         ) as libc::c_int;
         assert_ne!(observed & libc::O_PATH, 0);
         assert_eq!(observed & (retained | libc::O_DIRECT | libc::O_TRUNC), 0);
-        assert!(!state.synthetic_proc_nofollow_fds.contains(&(fd as i32)));
+        assert!(!state.synthetic_nofollow(fd as i32));
         assert_eq!(close(&mut state, fd as u64), 0);
 
         let nofollow = open_with_flags(
@@ -3419,11 +3418,7 @@ mod tests {
             file_mode(&state.files[&(nofollow as i32)]).unwrap() & libc::S_IFMT,
             libc::S_IFREG
         );
-        assert!(
-            state
-                .synthetic_proc_nofollow_fds
-                .contains(&(nofollow as i32))
-        );
+        assert!(state.synthetic_nofollow(nofollow as i32));
 
         let duplicate = syscall_result(
             &mut memory,
@@ -3432,11 +3427,7 @@ mod tests {
             [nofollow as u64, 0, 0, 0, 0, 0],
         );
         assert_eq!(duplicate, 4);
-        assert!(
-            state
-                .synthetic_proc_nofollow_fds
-                .contains(&(duplicate as i32))
-        );
+        assert!(state.synthetic_nofollow(duplicate as i32));
         assert_ne!(
             syscall_result(
                 &mut memory,
@@ -3453,11 +3444,7 @@ mod tests {
             [nofollow as u64, libc::F_DUPFD as u64, 6, 0, 0, 0],
         );
         assert_eq!(fcntl_copy, 6);
-        assert!(
-            state
-                .synthetic_proc_nofollow_fds
-                .contains(&(fcntl_copy as i32))
-        );
+        assert!(state.synthetic_nofollow(fcntl_copy as i32));
         assert_ne!(
             syscall_result(
                 &mut memory,
@@ -3475,18 +3462,10 @@ mod tests {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         );
         assert_eq!(cloexec_nofollow, 5);
-        assert!(
-            state
-                .synthetic_proc_nofollow_fds
-                .contains(&(cloexec_nofollow as i32))
-        );
+        assert!(state.synthetic_nofollow(cloexec_nofollow as i32));
 
         let mut child = state.try_clone_for_fork(2).unwrap();
-        assert!(
-            child
-                .synthetic_proc_nofollow_fds
-                .contains(&(nofollow as i32))
-        );
+        assert!(child.synthetic_nofollow(nofollow as i32));
         assert_ne!(
             syscall_result(
                 &mut memory,
@@ -3498,22 +3477,10 @@ mod tests {
         );
         let mut replacement = test_state(&root.0);
         replacement.inherit_process_state(child);
-        assert!(
-            replacement
-                .synthetic_proc_nofollow_fds
-                .contains(&(nofollow as i32))
-        );
-        assert!(
-            replacement
-                .synthetic_proc_nofollow_fds
-                .contains(&(fcntl_copy as i32))
-        );
+        assert!(replacement.synthetic_nofollow(nofollow as i32));
+        assert!(replacement.synthetic_nofollow(fcntl_copy as i32));
         assert!(!replacement.files.contains_key(&(cloexec_nofollow as i32)));
-        assert!(
-            !replacement
-                .synthetic_proc_nofollow_fds
-                .contains(&(cloexec_nofollow as i32))
-        );
+        assert!(!replacement.synthetic_nofollow(cloexec_nofollow as i32));
         assert_ne!(
             syscall_result(
                 &mut memory,
@@ -4332,11 +4299,6 @@ mod tests {
         state.ensure_standard_entries();
         let mut shared = FileTableState::try_from_elf(&state).unwrap();
         assert!(shared.installed_matches(&state));
-        state.synthetic_proc_nofollow_fds.insert(99);
-        assert!(!shared.installed_matches(&state));
-        shared.install(&mut state).unwrap();
-        assert!(!state.synthetic_proc_nofollow_fds.contains(&99));
-        assert!(shared.installed_matches(&state));
         state.cloexec_fds.insert(98);
         assert!(!shared.installed_matches(&state));
         shared.install(&mut state).unwrap();
@@ -4397,7 +4359,7 @@ mod tests {
             [marked as u64, 5, 0, 0, 0, 0],
         );
         assert_eq!(marked_copy, 5);
-        assert!(state.synthetic_proc_nofollow_fds.contains(&5));
+        assert!(state.synthetic_nofollow(5));
 
         assert_eq!(
             syscall_result(
@@ -4408,7 +4370,7 @@ mod tests {
             ),
             marked
         );
-        assert!(!state.synthetic_proc_nofollow_fds.contains(&(marked as i32)));
+        assert!(!state.synthetic_nofollow(marked as i32));
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -4418,11 +4380,7 @@ mod tests {
             ),
             unmarked
         );
-        assert!(
-            state
-                .synthetic_proc_nofollow_fds
-                .contains(&(unmarked as i32))
-        );
+        assert!(state.synthetic_nofollow(unmarked as i32));
 
         for (fd, expected) in [
             (marked, 0),
@@ -4444,13 +4402,13 @@ mod tests {
         let mut shared = FileTableState::try_from_elf(&state).unwrap();
         assert_eq!(
             shared.synthetic_proc_nofollow_fds,
-            state.synthetic_proc_nofollow_fds
+            state.synthetic_proc_nofollow_fds()
         );
         let mut round_trip = test_state(&root.0);
         shared.install(&mut round_trip).unwrap();
         assert_eq!(
-            round_trip.synthetic_proc_nofollow_fds,
-            state.synthetic_proc_nofollow_fds
+            round_trip.synthetic_proc_nofollow_fds(),
+            state.synthetic_proc_nofollow_fds()
         );
         for (fd, expected) in [
             (marked, 0),
@@ -4477,13 +4435,16 @@ mod tests {
         let mut memory = GuestMemory::new(0, (BOOT_RESERVED_END + 2 * PAGE_SIZE) as usize).unwrap();
         let next_fd = 3;
         assert!(!state.files.contains_key(&next_fd));
-        state.synthetic_proc_nofollow_fds.insert(next_fd);
+        assert!(
+            state.set_synthetic_nofollow(next_fd, true).is_err(),
+            "a vacant descriptor refuses a stale mark"
+        );
 
         let fd = open_with_flags(&mut memory, &mut state, "/proc/self/status", libc::O_RDONLY);
         assert_eq!(fd, i64::from(next_fd));
         assert!(state.proc_inode(next_fd).is_some());
         assert!(
-            !state.synthetic_proc_nofollow_fds.contains(&next_fd),
+            !state.synthetic_nofollow(next_fd),
             "a non-O_NOFOLLOW allocation must clear stale metadata for its reused fd"
         );
         assert_eq!(

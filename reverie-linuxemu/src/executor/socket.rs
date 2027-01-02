@@ -2629,7 +2629,9 @@ pub(super) fn install_received_rights(
         state
             .set_object_inode(guest_fd, Some(object_inode))
             .expect("an object identity is set on a descriptor the call just installed");
-        state.synthetic_proc_nofollow_fds.remove(&guest_fd);
+        state
+            .set_synthetic_nofollow(guest_fd, false)
+            .expect("a synthetic mark is cleared on a descriptor the call just installed");
         if let Some((description, inode, nofollow)) = transfer {
             // The received descriptor shares the sender's open description.
             state
@@ -2639,7 +2641,9 @@ pub(super) fn install_received_rights(
                 .set_proc_inode(guest_fd, Some(inode))
                 .expect("a proc inode is set on a descriptor the call just installed");
             if nofollow {
-                state.synthetic_proc_nofollow_fds.insert(guest_fd);
+                state
+                    .set_synthetic_nofollow(guest_fd, true)
+                    .expect("a synthetic mark is set on a descriptor the call just installed");
             }
         } else {
             state

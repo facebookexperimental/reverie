@@ -1489,6 +1489,7 @@ pub(crate) struct SnapshotSlot {
     pub pipe_owner: Option<std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
     pub fdinfo: Option<std::sync::Arc<crate::executor::FdinfoDescription>>,
     pub object_inode: Option<std::sync::Arc<GuestFileIdentity>>,
+    pub synthetic_nofollow: bool,
 }
 
 /// A setter met a closed descriptor. Callers end the call with
@@ -1702,7 +1703,6 @@ pub struct LoadedStaticElf {
     /// Synthetic proc descriptions opened with O_NOFOLLOW. The private carrier
     /// must be opened through a followed supervisor proc-fd link, so retain
     /// this guest-visible status bit independently of the host OFD.
-    pub synthetic_proc_nofollow_fds: std::collections::BTreeSet<i32>,
     /// Host-kernel ordering for O_CREAT|O_DIRECTORY on an existing regular
     /// procfs entry, established before this image can execute.
     pub regular_create_directory_policy: RegularCreateDirectoryPolicy,
@@ -1963,6 +1963,26 @@ impl LoadedStaticElf {
             .map(|s| s.object_inode = i)
             .ok_or(ClosedDescriptor)
     }
+    pub fn synthetic_proc_nofollow_fds(&self) -> std::collections::BTreeSet<i32> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| s.synthetic_nofollow)
+            .map(|(&fd, _)| fd)
+            .collect()
+    }
+    pub fn synthetic_nofollow(&self, fd: i32) -> bool {
+        self.slot(fd).is_some_and(|s| s.synthetic_nofollow)
+    }
+    pub(crate) fn set_synthetic_nofollow(
+        &mut self,
+        fd: i32,
+        v: bool,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.synthetic_nofollow = v)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
         if let Some(s) = self.slots.get_mut(&fd) {
             s.entry = entry;
@@ -1978,6 +1998,7 @@ impl LoadedStaticElf {
                     pipe_owner: None,
                     fdinfo: None,
                     object_inode: None,
+                    synthetic_nofollow: false,
                 },
             );
         }
@@ -2253,6 +2274,7 @@ impl LoadedStaticElf {
                             pipe_owner: pipe_owners.get(&fd).cloned(),
                             fdinfo: fdinfo_files.get(&fd).cloned(),
                             object_inode: fd_object_inodes.get(&fd).cloned(),
+                            synthetic_nofollow: synthetic_proc_nofollow_fds.contains(&fd),
                         },
                     )
                 })
@@ -2264,7 +2286,6 @@ impl LoadedStaticElf {
             closed_standard_fds,
             children: crate::executor::ChildWaitContext::default(),
             consumed_child_wait: None,
-            synthetic_proc_nofollow_fds,
             regular_create_directory_policy: self.regular_create_directory_policy,
             host_vm_facts: self.host_vm_facts,
             system_identity: self.system_identity.clone(),
@@ -2355,11 +2376,6 @@ impl LoadedStaticElf {
             .host_ptys
             .into_iter()
             .filter(|(fd, _)| files.contains_key(fd))
-            .collect();
-        let synthetic_proc_nofollow_fds = previous
-            .synthetic_proc_nofollow_fds
-            .into_iter()
-            .filter(|fd| files.contains_key(fd))
             .collect();
         let task_lifecycle = previous.task_lifecycle.clone();
         let file_identity_table = previous.file_identity_table.clone();
@@ -2480,7 +2496,6 @@ impl LoadedStaticElf {
         self.cloexec_fds = std::collections::BTreeSet::new();
         self.closed_standard_fds = closed_standard_fds;
         self.children = previous.children;
-        self.synthetic_proc_nofollow_fds = synthetic_proc_nofollow_fds;
         self.regular_create_directory_policy = regular_create_directory_policy;
         self.host_vm_facts = host_vm_facts;
         self.system_identity = system_identity;
@@ -3378,7 +3393,6 @@ fn load_executable(
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: crate::executor::ChildWaitContext::default(),
         consumed_child_wait: None,
-        synthetic_proc_nofollow_fds: std::collections::BTreeSet::new(),
         regular_create_directory_policy: initialize_regular_create_directory_policy()?,
         host_vm_facts: crate::executor::vm_flags::HostVmFacts::UNCAPTURED,
         system_identity: SystemIdentity::default(),

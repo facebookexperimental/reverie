@@ -577,7 +577,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
                 source: DuplicateFdSource {
                     output_alias: output_alias(state, targetfd),
                     proc_inode: state.proc_inode(targetfd),
-                    synthetic_proc_nofollow: state.synthetic_proc_nofollow_fds.contains(&targetfd),
+                    synthetic_proc_nofollow: state.synthetic_nofollow(targetfd),
                     fdinfo: state.fdinfo(targetfd),
                     object_inode: guest_fd_object_identity(state, targetfd),
                     signalfd_mask,

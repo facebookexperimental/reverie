@@ -2168,7 +2168,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
     let guest_fd = args[0] as libc::c_int;
     let source_alias = output_alias(state, guest_fd);
     let source_proc_inode = state.proc_inode(guest_fd);
-    let source_synthetic_proc_nofollow = state.synthetic_proc_nofollow_fds.contains(&guest_fd);
+    let source_synthetic_proc_nofollow = state.synthetic_nofollow(guest_fd);
     let source_fdinfo = state.fdinfo(guest_fd);
     let source_native_poll = native_poll_description(state, guest_fd);
     let source_signalfd_mask = signalfd_mask(state, guest_fd);
@@ -2513,7 +2513,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         }
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
-        state.synthetic_proc_nofollow_fds.remove(&fd);
         cleanup_fd_object_inodes(state);
         drop(_transaction);
         state.file_retirement.retire([retired]);
