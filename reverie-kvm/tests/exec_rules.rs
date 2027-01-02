@@ -13,92 +13,15 @@
 
 #[path = "fixtures/exec_rules.rs"]
 mod exec_rules;
+#[path = "fixtures/exec_rules_linuxemu_gaps.rs"]
+mod exec_rules_linuxemu_gaps;
 
 use exec_rules::ExecTool;
-use exec_rules::Gap;
 use exec_rules::Mode;
 use exec_rules::Programs;
 use exec_rules::Start;
+use exec_rules_linuxemu_gaps::GAPS;
 use reverie_kvm::KvmBackend;
-
-const TIMERS: &str = "the executor has no interval or POSIX timers";
-const DEATH_SIGNAL: &str = "the executor refuses PR_SET_PDEATHSIG for this process, by name";
-const SHARED_PENDING: &str =
-    "a process with two threads gets no process-wide signal: nothing picks the thread yet";
-const WORKER: &str = "an exec by a thread that isn't the first is refused, by name";
-
-const GAPS: &[Gap] = &[
-    Gap {
-        rule: "set-up-pending-process",
-        answer: "-38",
-        why: SHARED_PENDING,
-    },
-    Gap {
-        rule: "before-pending",
-        answer: "16384",
-        why: SHARED_PENDING,
-    },
-    Gap {
-        rule: "after-pending",
-        answer: "16384",
-        why: SHARED_PENDING,
-    },
-    Gap {
-        rule: "set-up-death-signal",
-        answer: "-38",
-        why: DEATH_SIGNAL,
-    },
-    Gap {
-        rule: "before-death-signal",
-        answer: "0",
-        why: DEATH_SIGNAL,
-    },
-    Gap {
-        rule: "after-death-signal",
-        answer: "0",
-        why: DEATH_SIGNAL,
-    },
-    Gap {
-        rule: "set-up-itimer",
-        answer: "-38",
-        why: TIMERS,
-    },
-    Gap {
-        rule: "before-itimer",
-        answer: "-38",
-        why: TIMERS,
-    },
-    Gap {
-        rule: "after-itimer",
-        answer: "-38",
-        why: TIMERS,
-    },
-    Gap {
-        rule: "set-up-posix-timer",
-        answer: "-38",
-        why: TIMERS,
-    },
-    Gap {
-        rule: "before-posix-timer",
-        answer: "-38",
-        why: TIMERS,
-    },
-    Gap {
-        rule: "after-posix-timer",
-        answer: "-38",
-        why: TIMERS,
-    },
-    Gap {
-        rule: "worker-exec",
-        answer: "-38",
-        why: WORKER,
-    },
-    Gap {
-        rule: "worker-tid",
-        answer: "0",
-        why: WORKER,
-    },
-];
 
 #[test]
 fn a_kvm_guest_keeps_and_loses_over_an_exec_what_linux_says() {

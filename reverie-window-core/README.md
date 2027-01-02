@@ -13,7 +13,8 @@ with LinuxEmu (`reverie-linuxemu`) for the answers.
 - **`processor`** makes the three into processors for `reverie-kvm`'s run loop
   (`KvmBackend::new_hosted`). Its guests then run under a Tool as KVM's guests
   do, without a virtual machine. `tests/run_loop.rs` runs the same guests on
-  both and compares every event.
+  both and compares every event. `tests/exec_rules.rs` compares what a program
+  keeps and loses over an exec with Linux's own answers.
 
 The program that uses it has to be linked above 0x7d0000000000. The README of
 `reverie-window` says what the processor and the kernel need to offer.

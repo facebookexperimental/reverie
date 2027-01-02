@@ -1412,45 +1412,58 @@ rust_library(
     ],
 )
 
-# The crate's Cargo integration test: the same guests on reverie-kvm's run loop
-# with KVM and with this crate's processors. Linked above the guests' addresses,
-# as :reverie-window-runner is.
-rust_unittest(
-    name = "reverie-window-core-run-loop-test",
-    srcs = ["reverie-window-core/tests/run_loop.rs"],
-    allocator = "malloc",
-    autocargo = {"ignore_rule": True},
-    crate = "run_loop",
-    crate_root = "reverie-window-core/tests/run_loop.rs",
-    # Run by :reverie-window-core-run-loop-test-gated (fb-only/gated_tests).
-    labels = run_gated_only(),
-    link_style = "static_pic",
-    linker_flags = [
-        "-Wl,--no-pie",
-        "-Wl,--image-base=0x7e0000000000",
-    ],
-    named_deps = {"reverie": ":reverie"},
-    run_env = {"REVERIE_REQUIRE_KVM": "1"},
-    rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
-    target_compatible_with = [
-        "ovr_config//cpu:x86_64",
-        "ovr_config//os:linux",
-    ],
-    deps = [
-        "fbsource//third-party/rust:futures",
-        ":reverie-kvm",
-        ":reverie-kvm-core",
-        ":reverie-window-core",
-    ],
-)
+# The crate's Cargo integration tests, one target each: the same guests on
+# reverie-kvm's run loop with KVM and with this crate's processors (run_loop),
+# and the exec rules on these processors (exec_rules), whose guest and known
+# gaps are reverie-kvm's. Linked above the guests' addresses, as
+# :reverie-window-runner is.
+_WINDOW_CORE_TESTS = {
+    "exec_rules": glob(["reverie-kvm/tests/fixtures/exec_rules*"]),
+    "run_loop": [],
+}
 
-gated_test(
-    name = "reverie-window-core-run-loop-test-gated",
-    env = {"REVERIE_REQUIRE_KVM": "1"},
-    guest_clock_probe = True,
-    pmu_probe = True,
-    test = "//hermetic_infra/reverie:reverie-window-core-run-loop-test",
-)
+[
+    rust_unittest(
+        name = "reverie-window-core-{}-test".format(test.replace("_", "-")),
+        srcs = ["reverie-window-core/tests/{}.rs".format(test)] + fixtures,
+        allocator = "malloc",
+        autocargo = {"ignore_rule": True},
+        crate = test,
+        crate_root = "reverie-window-core/tests/{}.rs".format(test),
+        # Run by the gated test of the same name (fb-only/gated_tests).
+        labels = run_gated_only(),
+        link_style = "static_pic",
+        linker_flags = [
+            "-Wl,--no-pie",
+            "-Wl,--image-base=0x7e0000000000",
+        ],
+        named_deps = {"reverie": ":reverie"},
+        run_env = {"REVERIE_REQUIRE_KVM": "1"},
+        rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
+        target_compatible_with = [
+            "ovr_config//cpu:x86_64",
+            "ovr_config//os:linux",
+        ],
+        deps = [
+            "fbsource//third-party/rust:futures",
+            ":reverie-kvm",
+            ":reverie-kvm-core",
+            ":reverie-window-core",
+        ],
+    )
+    for test, fixtures in _WINDOW_CORE_TESTS.items()
+]
+
+[
+    gated_test(
+        name = "reverie-window-core-{}-test-gated".format(test.replace("_", "-")),
+        env = {"REVERIE_REQUIRE_KVM": "1"},
+        guest_clock_probe = True,
+        pmu_probe = True,
+        test = "//hermetic_infra/reverie:reverie-window-core-{}-test".format(test.replace("_", "-")),
+    )
+    for test in _WINDOW_CORE_TESTS
+]
 
 # The runner's library: guest processes over reverie-window-core and LinuxEmu.
 rust_library(
