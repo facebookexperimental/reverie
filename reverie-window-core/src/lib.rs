@@ -1,0 +1,87 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! Runs a guest's instructions in the calling process.
+//!
+//! A guest's pages are mapped at the guest's own addresses in a range this
+//! process keeps free for them ([`window`]), and its instructions run there
+//! directly. A system call made from that range never reaches the host kernel:
+//! a filter on the instruction pointer turns it into a signal, and the signal
+//! handler returns to the host code that entered the guest ([`trap`]). The
+//! caller answers the call, and the guest goes on from a processor state
+//! ([`cpu`]) that the kernel restores whole.
+//!
+//! What the calls do, which guests there are and who starts them is the
+//! caller's. `reverie-window` is such a caller.
+//!
+//! This doesn't confine its guests: they run with the host process's own
+//! rights to memory, and a guest that jumps into host code gets there. It runs
+//! programs that are trusted to be what they say, such as a compiler.
+
+#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod cpu;
+#[expect(
+    unsafe_code,
+    reason = "the crate's unsafe operations live only in this module, each behind a safe function whose soundness the module argues"
+)]
+mod r#unsafe;
+pub mod window;
+
+use std::io;
+
+pub use r#unsafe::trap;
+
+/// Why a run ended without an exit status of its guest's.
+#[derive(Debug)]
+pub enum Error {
+    /// The host refused something this process needs to run guests.
+    Host {
+        /// What this process was doing.
+        operation: &'static str,
+        /// What the host answered.
+        error: io::Error,
+    },
+    /// A guest did something this runner doesn't implement.
+    Unsupported(String),
+    /// LinuxEmu ended the run.
+    Emulation(reverie_kvm_core::Error),
+}
+
+/// The result of an operation that can end a run.
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// The last host error, as what `operation` failed with.
+    fn last(operation: &'static str) -> Self {
+        Self::Host {
+            operation,
+            error: io::Error::last_os_error(),
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host { operation, error } => write!(formatter, "{operation}: {error}"),
+            Self::Unsupported(what) => write!(formatter, "not supported in this runner: {what}"),
+            Self::Emulation(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<reverie_kvm_core::Error> for Error {
+    fn from(error: reverie_kvm_core::Error) -> Self {
+        Self::Emulation(error)
+    }
+}

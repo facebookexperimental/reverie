@@ -2053,8 +2053,8 @@ const COMPILED_RV_LOCATION_FILES: [&str; 7] = [
 const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     (
         "Cargo.toml",
-        1269,
-        "c9bc91251b23d60f766910d88ec9fd30a393821c78ce2eb42911a4bd916008b3",
+        1296,
+        "2dbce947e6a22a3c22a776f9d66fc5ba0d2555a67cde4fbcca2cb2635b430880",
     ),
     (
         "reverie-inguest/Cargo.toml",
@@ -45034,6 +45034,11 @@ mod tests {
             "c9bc91251b23d60f766910d88ec9fd30a393821c78ce2eb42911a4bd916008b3",
         ),
         (
+            "Cargo.toml",
+            1296,
+            "2dbce947e6a22a3c22a776f9d66fc5ba0d2555a67cde4fbcca2cb2635b430880",
+        ),
+        (
             "reverie-inguest/Cargo.toml",
             6494,
             "ca20b0547879c0d9cd83916f89783efcd2890983e0eabdd8e0932a9b4f13b232",
@@ -46652,6 +46657,12 @@ mod tests {
             1269,
             "c9bc91251b23d60f766910d88ec9fd30a393821c78ce2eb42911a4bd916008b3",
             "5568bcbdf84510a2c8013749b6bb920334a3ebf6ef6a18e8e73249591eec6ce6",
+        ),
+        (
+            "Cargo.toml",
+            1296,
+            "2dbce947e6a22a3c22a776f9d66fc5ba0d2555a67cde4fbcca2cb2635b430880",
+            "ae909019767ab9ac2b0824867488c774326cfe91e6ea1e29aa17a946b41f5ec0",
         ),
         (
             "reverie-inguest/Cargo.toml",
@@ -49928,6 +49939,11 @@ mod tests {
             "c9bc91251b23d60f766910d88ec9fd30a393821c78ce2eb42911a4bd916008b3",
         ),
         (
+            "Cargo.toml",
+            1296,
+            "2dbce947e6a22a3c22a776f9d66fc5ba0d2555a67cde4fbcca2cb2635b430880",
+        ),
+        (
             "reverie-inguest/Cargo.toml",
             6803,
             "6704c20842f0c4f8ecb7b084eb3aa9abb281da41dca3f6e537bfc9c4c8198cdd",
@@ -52044,6 +52060,11 @@ mod tests {
                 "Cargo.toml",
                 1230,
                 "3965364f06e147ed9b9cce38659dd43c7b2ad3a745afa90dccfd29087743b63c",
+            ),
+            (
+                "Cargo.toml",
+                1269,
+                "c9bc91251b23d60f766910d88ec9fd30a393821c78ce2eb42911a4bd916008b3",
             ),
             (
                 "Cargo.toml",
@@ -86351,6 +86372,7 @@ pub mod private_static {
         "reverie-syscalls",
         "reverie-test-support",
         "reverie-util",
+        "reverie-window-core",
         "riptrace-rpc",
         "safeptrace",
     ];

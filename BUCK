@@ -1377,6 +1377,32 @@ rust_library(
     ],
 )
 
+# Runs a guest's instructions in the calling process, at the guest's own
+# addresses. It has no LinuxEmu in it, so a caller brings its own.
+rust_library(
+    name = "reverie-window-core",
+    srcs = glob(["reverie-window-core/src/**/*.rs"]),
+    autocargo = {
+        "cargo_toml_config": {
+            "package": {
+                "description": "Lower layer of reverie-window: the addresses guests run at in the calling process, and the way in and out of a guest.",
+            },
+        },
+        "cargo_toml_dir": "reverie-window-core",
+    },
+    named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":reverie-kvm-core",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal",
+    ],
+)
+
 rust_library(
     name = "reverie-kvm",
     srcs = glob([

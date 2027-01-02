@@ -49,6 +49,8 @@ rust_library(
         "//hermetic_infra/reverie:reverie-linuxemu-unittest",
         "//hermetic_infra/reverie:reverie-perf-fixture",
         "//hermetic_infra/reverie:reverie-unittest",
+        "//hermetic_infra/reverie:reverie-window-core",
+        "//hermetic_infra/reverie:reverie-window-core-unittest",
     ],
     deps = [
         "fbsource//third-party/rust:libc",

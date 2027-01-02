@@ -1,0 +1,19 @@
+[package]
+name = "reverie-window-core"
+description = "Lower layer of reverie-window: the addresses guests run at in the calling process, and the way in and out of a guest."
+version = "0.5.8"
+authors = ["Meta Platforms"]
+edition = "2024"
+repository = "https://github.com/facebookexperimental/reverie"
+license = "BSD-2-Clause"
+readme = "README.md"
+homepage = "https://hermetic-infra.org"
+documentation = "https://docs.rs/reverie-window-core"
+keywords = ["linux", "emulation", "instrumentation"]
+categories = ["development-tools::debugging", "os::linux-apis"]
+
+[dependencies]
+libc = "0.2.186"
+reverie = { version = "0.5.8", path = "../reverie", package = "reverie-core" }
+reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core" }
+reverie-signal = { version = "0.5.8", path = "../reverie-signal" }

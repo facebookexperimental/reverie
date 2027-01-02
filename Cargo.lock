@@ -1777,6 +1777,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reverie-window-core"
+version = "0.5.8"
+dependencies = [
+ "libc",
+ "reverie-core",
+ "reverie-kvm-core",
+ "reverie-signal",
+]
+
+[[package]]
 name = "riptrace-rpc"
 version = "0.5.8"
 dependencies = [
