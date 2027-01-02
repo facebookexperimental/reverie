@@ -802,7 +802,7 @@ fn comm_bytes(name: &[u8; TASK_COMM_LEN]) -> Vec<u8> {
 }
 
 impl ProcFacts {
-    pub(crate) fn of_state(state: &LoadedStaticElf) -> Self {
+    pub(crate) fn of_state<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Self {
         let leader_name = {
             let name = state
                 .thread_group_leader_name
@@ -831,7 +831,7 @@ impl ProcFacts {
     }
 }
 
-impl LoadedStaticElf {
+impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
     /// Installs `table` as this task's extension composition and
     /// creates its slots from the factories. Composition installs a
     /// table on the loaded state before handing it to a backend, or

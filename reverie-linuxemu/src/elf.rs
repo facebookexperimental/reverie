@@ -517,7 +517,7 @@ impl TaskLifecycleTable {
         generation
     }
 
-    pub(crate) fn register_child(&mut self, state: &LoadedStaticElf) -> u64 {
+    pub(crate) fn register_child<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) -> u64 {
         let generation = self.register_with_signals(
             state.tid,
             state.pid,
@@ -529,7 +529,7 @@ impl TaskLifecycleTable {
         generation
     }
 
-    pub(crate) fn ensure_registered_task(&mut self, state: &LoadedStaticElf) -> u64 {
+    pub(crate) fn ensure_registered_task<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) -> u64 {
         let generation = self.ensure_registered(state.tid, state.pid, state.pgid, state.dumpable);
         self.signal_targets
             .insert(state.tid, state.thread_signals.downgrade());
@@ -1659,7 +1659,7 @@ pub(crate) struct SnapshotSlot {
 pub(crate) struct ClosedDescriptor;
 
 #[derive(Debug)]
-pub struct LoadedStaticElf {
+pub struct LoadedStaticElf<S: reverie::provider::AddressSpaceOwner = GuestMemory> {
     pub entry_point: u64,
     pub stack_pointer: u64,
     /// Whether the main image asks for an executable stack: its last
@@ -1838,7 +1838,7 @@ pub struct LoadedStaticElf {
     // destroyed.
     pub task_lifecycle: std::sync::Arc<std::sync::Mutex<TaskLifecycleTable>>,
     /// Weak map observers, shared by the run and separate from lifecycle.
-    pub(crate) address_spaces: std::sync::Arc<std::sync::Mutex<crate::executor::AddressSpaces>>,
+    pub(crate) address_spaces: std::sync::Arc<std::sync::Mutex<crate::executor::AddressSpaces<S>>>,
     /// This task's private copies of its descriptor table's entries, looked
     /// up through `private_copy_gate`'s ledger ([`crate::executor::PrivateFiles`]).
     pub files: crate::executor::PrivateFiles,
@@ -1929,7 +1929,7 @@ pub struct LoadedStaticElf {
     pub(crate) pending_terminal_error: Option<crate::Error>,
 }
 
-impl LoadedStaticElf {
+impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
     // R2 compatibility accessors: the single read path for descriptor facts
     // while entry consolidation proceeds. Frozen consumers (signal, proc)
     // may keep field access; migrated callers use these so the storage can

@@ -2096,7 +2096,7 @@ fn an_executor_can_own_the_second_memory() {
     let directory = std::env::temp_dir();
     let memory = TestMemory::new();
     let mut executor =
-        ElfExecutor::<TestMemory>::new(test_state(&directory), false);
+        ElfExecutor::<TestMemory>::new(test_state_for(&directory), false);
     executor.address_space = Some(memory.clone());
     assert!(executor.address_space.is_some());
     drop(executor);
@@ -2107,10 +2107,49 @@ fn an_executor_can_own_the_second_memory() {
 #[test]
 fn memory_independent_facts_answer_over_the_second_memory() {
     let executor =
-        ElfExecutor::<TestMemory>::new(test_state(&std::env::temp_dir()), false);
+        ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
     assert!(executor.signal_sets(executor.state.tid).is_ok());
     assert!(executor.descriptor_status(-1).is_err());
     assert!(executor
         .link_path(executor.state.tid, reverie::PathLink::Descriptor(-1))
         .is_err());
+}
+
+impl reverie::provider::AddressSpaceOwner for TestMemory {
+    type Error = crate::Error;
+    type View<'a> = Self;
+    type Weak = (std::sync::Weak<TestShared>, u64);
+    fn view(&self) -> Self {
+        self.clone()
+    }
+    fn space_id(&self) -> reverie::provider::SpaceId {
+        reverie::provider::SpaceId::new(Arc::as_ptr(&self.inner) as u64)
+    }
+    fn downgrade(&self) -> Self::Weak {
+        (Arc::downgrade(&self.inner), self.base)
+    }
+    fn upgrade(weak: &Self::Weak) -> Option<Self> {
+        Some(Self {
+            inner: weak.0.upgrade()?,
+            base: weak.1,
+        })
+    }
+}
+
+#[test]
+fn another_processs_map_answers_over_the_second_memory() {
+    let executor = ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let memory = TestMemory::new();
+    let mut state = test_state_for(&std::env::temp_dir());
+    state.pid = executor.state.pid + 40;
+    state.tid = state.pid;
+    state.pgid = state.pid;
+    state.task_lifecycle = executor.state.task_lifecycle.clone();
+    state.address_spaces = executor.state.address_spaces.clone();
+    let mut other = ElfExecutor::<TestMemory>::new(state, false);
+    let other_memory = TestMemory::new();
+    other.address_space = Some(other_memory.clone());
+    other.record_address_space();
+    assert!(executor.memory_map(&memory, other.state.tid).is_ok());
+    assert!(executor.memory_map_overlaps(&memory, other.state.tid, 0, 1).is_ok());
 }

@@ -90,20 +90,28 @@ const FDINFO_LIMIT: u64 = 1024 * 1024;
 /// Weak observer handles for every process's address space. Lifecycle owns
 /// membership; this table only lets one process read another's map, and a
 /// dead handle leaves on lookup.
-#[derive(Debug, Default)]
-pub(crate) struct AddressSpaces(
+pub(crate) struct AddressSpaces<S: reverie::provider::AddressSpaceOwner = GuestMemory>(
     pub(crate)  std::collections::BTreeMap<
         (i32, u64),
         (
-            crate::memory::WeakGuestMemory,
+            S::Weak,
             reverie::provider::SpaceId,
             super::mapping_list::ImageMapFacts,
         ),
     >,
 );
+impl<S: reverie::provider::AddressSpaceOwner> Default for AddressSpaces<S> {
+    fn default() -> Self { Self(Default::default()) }
+}
+impl<S: reverie::provider::AddressSpaceOwner> std::fmt::Debug for AddressSpaces<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressSpaces").field("processes", &self.0.len()).finish()
+    }
+}
 
 
-impl<S> ElfExecutor<S> {
+
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// Read the file creation mask of a live thread in this run. A pending
     /// exit can still answer until the lifecycle table retires the task.
     pub fn task_umask(&self, tid: libc::pid_t) -> std::result::Result<u16, reverie::FactError> {
@@ -249,7 +257,7 @@ fn read_own_fdinfo(host: RawFd) -> std::io::Result<Option<Vec<u8>>> {
     Ok((text.len() as u64 <= FDINFO_LIMIT).then_some(text))
 }
 
-impl<S> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// `reverie::Guest::signal_sets` for thread `tid`, a live task of this
     /// run in any process, from the signal state the executor delivers from,
     /// in the shape of Linux's `task_sig` (fs/proc/array.c):
@@ -356,7 +364,7 @@ enum LinkOwner {
     Sibling,
 }
 
-impl<S> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// `reverie::Guest::link_path` for link `link` of thread `tid`: the name
     /// Linux's `readlink(2)` gives for it, from the state the executor keeps.
     ///
@@ -542,7 +550,10 @@ impl<S> ElfExecutor<S> {
     }
 }
 
-impl ElfExecutor {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S>
+where
+    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+{
     /// `reverie::Guest::memory_map` for thread `tid`, a live thread of this
     /// task's process, from the address space `memory` the process's
     /// syscalls change: the mappings the executor can list exactly as Linux
@@ -645,23 +656,20 @@ impl ElfExecutor {
     /// share, which only ever loses certainty.
     pub fn memory_map(
         &self,
-        memory: &GuestMemory,
+        memory: &S,
         tid: libc::pid_t,
     ) -> std::result::Result<reverie::MemoryMap, reverie::FactError> {
         match self.link_owner(tid) {
             // A thread of this process: the address space its syscalls change.
             Ok(_) => super::mapping_list::list_mappings(
-                &crate::provider_memory::ProviderMemory(memory),
+                &memory.view(),
                 &super::mapping_list::ImageMapFacts::of(&self.state),
             ),
             // A live thread of another process: its process's address space,
             // as the run recorded it, while that process's threads hold it.
             Err(reverie::FactError::NotProvided) => {
                 let (other, space, image) = self.other_process_address_space(tid)?;
-                let answer = super::mapping_list::list_mappings(
-                    &crate::provider_memory::ProviderMemory(&other),
-                    &image,
-                );
+                let answer = super::mapping_list::list_mappings(&other.view(), &image);
                 if other.space_id() != space {
                     return Err(reverie::FactError::NotProvided);
                 }
@@ -679,7 +687,7 @@ impl ElfExecutor {
     /// a list that fails).
     pub fn memory_map_overlaps(
         &self,
-        memory: &GuestMemory,
+        memory: &S,
         tid: libc::pid_t,
         start: u64,
         end: u64,
@@ -689,19 +697,15 @@ impl ElfExecutor {
         }
         match self.link_owner(tid) {
             Ok(_) => super::mapping_list::lists_a_mapping_in(
-                &crate::provider_memory::ProviderMemory(memory),
+                &memory.view(),
                 &super::mapping_list::ImageMapFacts::of(&self.state),
                 start,
                 end,
             ),
             Err(reverie::FactError::NotProvided) => {
                 let (other, space, image) = self.other_process_address_space(tid)?;
-                let answer = super::mapping_list::lists_a_mapping_in(
-                    &crate::provider_memory::ProviderMemory(&other),
-                    &image,
-                    start,
-                    end,
-                );
+                let answer =
+                    super::mapping_list::lists_a_mapping_in(&other.view(), &image, start, end);
                 if other.space_id() != space {
                     return Err(reverie::FactError::NotProvided);
                 }
@@ -721,7 +725,7 @@ impl ElfExecutor {
         tid: libc::pid_t,
     ) -> std::result::Result<
         (
-            GuestMemory,
+            S,
             reverie::provider::SpaceId,
             super::mapping_list::ImageMapFacts,
         ),
@@ -744,7 +748,7 @@ impl ElfExecutor {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (memory, space, image) = spaces.0.get(&key).ok_or(reverie::FactError::NotProvided)?;
         let (space, image) = (*space, *image);
-        let Some(memory) = memory.upgrade() else {
+        let Some(memory) = S::upgrade(memory) else {
             spaces.0.remove(&key);
             return Err(reverie::FactError::NotProvided);
         };
@@ -769,7 +773,7 @@ impl ElfExecutor {
             return;
         };
         let mut spaces = self.state.address_spaces.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        spaces.0.retain(|_, (memory, _, _)| memory.upgrade().is_some());
+        spaces.0.retain(|_, (memory, _, _)| S::upgrade(memory).is_some());
         spaces.0.insert(
                 (self.state.pid, self.process_generation),
                 (

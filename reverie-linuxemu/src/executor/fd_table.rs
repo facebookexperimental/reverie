@@ -196,7 +196,7 @@ impl FileTableState {
     /// `kcmp` or `F_DUPFD_QUERY`; where neither answers a second
     /// publication mints again, while production entries match by
     /// identity and don't care.
-    fn rebuild_slots(&mut self, state: &LoadedStaticElf, published: Option<&Self>) {
+    fn rebuild_slots<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>, published: Option<&Self>) {
         let mut slots: std::collections::BTreeMap<i32, FdSlot> = Default::default();
         for (&fd, file) in &self.files {
             // Only the entry carries over, and only where the task
@@ -316,7 +316,7 @@ impl FileTableState {
         self.rebuild_slots(state, None);
     }
 
-    pub(super) fn try_from_elf(state: &LoadedStaticElf) -> std::io::Result<Self> {
+    pub(super) fn try_from_elf<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> std::io::Result<Self> {
         // Open the placeholder now, while this process can spare a
         // descriptor: a retirement may run when it cannot.
         revoked_copy_placeholder()?;
@@ -326,7 +326,7 @@ impl FileTableState {
         Ok(table)
     }
 
-    fn same_stdin_entry(&self, state: &LoadedStaticElf) -> bool {
+    fn same_stdin_entry<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> bool {
         self.stdin.is_some() == state.stdin.is_some()
             && Arc::ptr_eq(&self.stdin_entry_id, &state.stdin_entry_id)
     }
@@ -334,7 +334,7 @@ impl FileTableState {
     /// Publishes `state`'s descriptors as the table's, after a call of its
     /// task changed them. The change has already happened in the task, so a
     /// failure here cannot answer the guest: it is a run-ending refusal.
-    pub(super) fn update_from_elf(&mut self, state: &LoadedStaticElf) -> crate::Result<()> {
+    pub(super) fn update_from_elf<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) -> crate::Result<()> {
         let same_stdin = self.same_stdin_entry(state);
         // Stage every required clone before taking an authoritative handle.
         // A failed clone leaves the entire previous table intact. An entry
@@ -425,8 +425,8 @@ impl FileTableState {
 
     /// The table for `state`. With `published`, entries whose identity
     /// matches its own are left out of `files` for the caller to move over.
-    fn prepare_from_elf(
-        state: &LoadedStaticElf,
+    fn prepare_from_elf<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
         preserve_stdin: bool,
         published: Option<&Self>,
     ) -> std::io::Result<Self> {
@@ -855,7 +855,7 @@ impl ForkDescriptors {
 
     /// `state`'s own descriptors, as of its last install, for a thread it
     /// makes: the thread installs the table they share before it runs.
-    pub(crate) fn of_state(state: &LoadedStaticElf) -> std::io::Result<Self> {
+    pub(crate) fn of_state<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> std::io::Result<Self> {
         let guest_pidfds = state
             .guest_pidfds()
             .iter()
@@ -1017,7 +1017,7 @@ impl UnreplacedCopy {
 impl PrivateCopies {
     /// Records `state`'s copies as its task's, in place of any earlier
     /// record, and forgets the tasks whose state is gone.
-    fn register(&mut self, state: &LoadedStaticElf) {
+    fn register<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) {
         self.tasks.retain(|_, task| task.gate.strong_count() > 0);
         self.tasks.insert(
             state.tid,
@@ -1045,7 +1045,7 @@ impl PrivateCopies {
     }
 
     /// Registers `state` unless its record is already this state's.
-    fn ensure_registered(&mut self, state: &LoadedStaticElf) {
+    fn ensure_registered<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) {
         let current = self.tasks.get(&state.tid).is_some_and(|task| {
             std::ptr::eq(task.gate.as_ptr(), Arc::as_ptr(&state.private_copy_gate.0))
         });

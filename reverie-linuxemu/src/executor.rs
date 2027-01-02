@@ -587,8 +587,8 @@ fn guest_host_address<M: GuestMemoryAccess<Error = crate::Error>>(
 /// base update (from `arch_prctl`) and the exit code (from `exit`/`exit_group`).
 /// This lets a Reverie tool's `tail_inject` drive the same guest-kernel that
 /// `reverie_kvm::KvmBackend::run_static_elf` uses directly.
-pub struct ElfExecutor<S = GuestMemory> {
-    pub state: LoadedStaticElf,
+pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error = crate::Error> = GuestMemory> {
+    pub state: LoadedStaticElf<S>,
     task_generation: u64,
     process_generation: u64,
     pub signal_registry: Arc<ProcessSignalRegistry>,
@@ -782,7 +782,9 @@ const fn negative_errno(errno: libc::c_int) -> i64 {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
-pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
+pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf { native_loaded_state_for(cwd) }
+#[cfg(any(test, feature = "test-support", feature = "native-test-support"))]
+pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(cwd: &std::path::Path) -> LoadedStaticElf<S> {
     let private_copy_gate = PrivateCopyGate::default();
     // As a loaded guest's (`load_static_elf`).
     mapping_list::comparison_probe();
@@ -894,8 +896,10 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn test_state(cwd: &std::path::Path) -> LoadedStaticElf {
-    let mut state = native_loaded_state(cwd);
+pub fn test_state(cwd: &std::path::Path) -> LoadedStaticElf { test_state_for(cwd) }
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_state_for<S: reverie::provider::AddressSpaceOwner>(cwd: &std::path::Path) -> LoadedStaticElf<S> {
+    let mut state = native_loaded_state_for(cwd);
     state.children = ChildWaitContext::test_root();
     state
 }

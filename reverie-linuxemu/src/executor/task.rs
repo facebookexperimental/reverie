@@ -609,9 +609,9 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl<S> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new(state: LoadedStaticElf, capture_output: bool) -> Self {
+    pub fn new(state: LoadedStaticElf<S>, capture_output: bool) -> Self {
         let output = capture_output.then(CapturedOutput::default);
         Self::with_output(state, output)
     }
@@ -622,7 +622,7 @@ impl<S> ElfExecutor<S> {
     /// now, before the guest's first instruction, and logs them at INFO
     /// under the caller's subscriber, once for the run: the run's forks,
     /// clones and execs keep them.
-    pub fn with_output(state: LoadedStaticElf, output: Option<CapturedOutput>) -> Self {
+    pub fn with_output(state: LoadedStaticElf<S>, output: Option<CapturedOutput>) -> Self {
         let identity = state.system_identity.clone();
         Self::with_output_and_system_identity(state, output, identity)
     }
@@ -630,7 +630,7 @@ impl<S> ElfExecutor<S> {
     /// [`Self::with_output`] for a run whose guests are told they run on
     /// `identity`, which its forks, clones and execs keep.
     pub fn with_output_and_system_identity(
-        mut state: LoadedStaticElf,
+        mut state: LoadedStaticElf<S>,
         output: Option<CapturedOutput>,
         identity: crate::elf::SystemIdentity,
     ) -> Self {
@@ -3504,7 +3504,7 @@ impl Drop for DroppedRunReaper {
     }
 }
 
-impl<S> Drop for ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> Drop for ElfExecutor<S> {
     fn drop(&mut self) {
         if self.terminal_cleanup.is_some() {
             self.release_files_on_exit();

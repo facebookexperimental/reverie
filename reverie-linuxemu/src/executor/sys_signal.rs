@@ -4065,8 +4065,8 @@ pub(super) fn terminating_signal_status_for(
 
 /// Resolves the effective disposition of `signal`, honoring any installed
 /// handler before falling back to the kernel default action.
-pub(super) fn installed_signal_action(
-    state: &LoadedStaticElf,
+pub(super) fn installed_signal_action<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
     signal: libc::c_int,
 ) -> Option<KernelSigaction> {
     state
@@ -4105,7 +4105,7 @@ pub(crate) fn signal_disposition_with_action(
 /// ignores SIGCHLD or installs SA_NOCLDWAIT. The default SIGCHLD disposition is
 /// also "ignore", but unlike an explicit SIG_IGN it still leaves a waitable
 /// zombie, so inspect the installed action rather than the effective disposition.
-pub(super) fn sigchld_auto_reaps(state: &LoadedStaticElf) -> bool {
+pub(super) fn sigchld_auto_reaps<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
     installed_signal_action(state, libc::SIGCHLD).is_some_and(|action| {
         action.handler == libc::SIG_IGN as u64 || action.flags & libc::SA_NOCLDWAIT as u64 != 0
     })

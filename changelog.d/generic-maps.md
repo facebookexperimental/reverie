@@ -1,0 +1,1 @@
+- LinuxEmu reads memory maps and weak observers through any address-space owner, with KVM still the default.

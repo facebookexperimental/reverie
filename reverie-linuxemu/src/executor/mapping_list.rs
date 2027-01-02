@@ -417,7 +417,7 @@ pub(crate) struct ImageMapFacts {
 }
 
 impl ImageMapFacts {
-    pub(crate) fn of(state: &crate::elf::LoadedStaticElf) -> Self {
+    pub(crate) fn of<S: reverie::provider::AddressSpaceOwner>(state: &crate::elf::LoadedStaticElf<S>) -> Self {
         Self {
             start_stack: state.stack_pointer,
             start_brk: state.mm.heap_base,
