@@ -261,6 +261,64 @@ pub enum SyncStep<Plan, Error> {
     Unstarted,
 }
 
+/// What the issuing continuation does with an outcome.
+pub enum Resumption<Plan> {
+    /// Resume it with this raw Linux word.
+    Resume(i64),
+    /// Apply the segment base, then resume.
+    Segment {
+        /// Raw result.
+        result: i64,
+        /// Register to apply.
+        register: SegmentRegister,
+        /// New base.
+        base: u64,
+    },
+    /// Complete the process action before resuming anything.
+    Process {
+        /// Raw result.
+        result: i64,
+        /// Action the backend completes.
+        plan: Plan,
+    },
+    /// The task ended; retire it rather than resuming.
+    Exited {
+        /// Whether the group ends.
+        group: bool,
+        /// Committed status.
+        status: crate::ExitStatus,
+    },
+    /// The task was cancelled.
+    Cancelled,
+    /// A peer already committed the group exit.
+    GroupAlreadyExited(crate::ExitStatus),
+    /// Nothing ran, so the backend may retry or report interruption.
+    InterruptedBeforeEntry,
+}
+
+impl<Plan> ProviderOutcome<Plan> {
+    /// Names how the continuation proceeds.
+    pub fn resumption(self) -> Resumption<Plan> {
+        match self {
+            Self::Return(raw) => Resumption::Resume(raw),
+            Self::SegmentBase {
+                result,
+                register,
+                base,
+            } => Resumption::Segment {
+                result,
+                register,
+                base,
+            },
+            Self::Process { result, plan } => Resumption::Process { result, plan },
+            Self::Exited { group, status } => Resumption::Exited { group, status },
+            Self::Cancelled => Resumption::Cancelled,
+            Self::ThreadGroupExited { status } => Resumption::GroupAlreadyExited(status),
+            Self::Interrupted => Resumption::InterruptedBeforeEntry,
+        }
+    }
+}
+
 /// A segment register whose base a task can set
 /// ([`ProviderOutcome::SegmentBase`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,5 +689,59 @@ impl LifecycleSink {
             }
             None => Some(record),
         }
+    }
+}
+
+#[cfg(test)]
+mod resumption_tests {
+    use super::*;
+    #[test]
+    fn resumption_retains_plan_and_no_entry() {
+        assert!(matches!(
+            ProviderOutcome::Process { result: 3, plan: 9 }.resumption(),
+            Resumption::Process { result: 3, plan: 9 }
+        ));
+        assert!(matches!(
+            ProviderOutcome::<()>::Interrupted.resumption(),
+            Resumption::InterruptedBeforeEntry
+        ));
+        assert!(matches!(
+            ProviderOutcome::<()>::Return(-11).resumption(),
+            Resumption::Resume(-11)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    struct AsyncOnly(u64);
+    #[async_trait::async_trait]
+    impl LinuxProvider for AsyncOnly {
+        type Context = ();
+        type Plan = ();
+        type Error = ();
+        async fn execute(
+            &mut self,
+            _t: crate::Tid,
+            _r: &SyscallRequest,
+            _c: &mut (),
+        ) -> Result<ProviderOutcome<()>, ()> {
+            self.0 += 1;
+            Ok(ProviderOutcome::Return(-11))
+        }
+    }
+    #[test]
+    fn default_unstarted_runs_nothing() {
+        let mut p = AsyncOnly(0);
+        assert!(matches!(
+            p.try_execute_sync(
+                crate::Tid::from_raw(1),
+                &SyscallRequest::new(39, [0; 6]),
+                &mut ()
+            ),
+            SyncStep::Unstarted
+        ));
+        assert_eq!(p.0, 0);
     }
 }

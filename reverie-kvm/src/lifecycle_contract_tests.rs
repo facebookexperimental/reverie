@@ -278,10 +278,7 @@ fn expected(scenario: Scenario) -> Expected {
             row: row(1, 1, 1, true, &["root", "exec-root"], &[(0, 0), (0, 0)], 14),
         },
         Scenario::Exit => Expected {
-            gap: Some((
-                "the exit effect is noted at the reporting hook, after take_exit closes the record, and an exit is still taken separately from the provider outcome",
-                "L5 common provider types",
-            )),
+            gap: None,
             // The record closes at take_exit, before the hook notes the effect.
             row: row(1, 1, 1, false, &["root"], &[(0, 0)], 14),
         },

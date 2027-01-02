@@ -1592,8 +1592,7 @@ impl StaticElfSyscallExecutor<'_> {
             Err(error) => return provider_disposition(error),
         };
         self.last_result = Some(result);
-        if (request.number() == libc::SYS_exit as u64
-            || request.number() == libc::SYS_exit_group as u64)
+        if self.executor.has_pending_exit()
             && let Some(exit) = self.executor.commit_exit()
         {
             return Ok(ProviderOutcome::Exited { group: exit.group, status: exit.status });
@@ -2778,12 +2777,12 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
         let outcome = provider
             .execute(self.tid, request.as_provider(), &mut self.memory)
             .await;
-        let (raw, plan) = match outcome {
-            Ok(ProviderOutcome::Return(raw)) => {
+        let (raw, plan) = match outcome.map(|outcome| outcome.resumption()) {
+            Ok(reverie::provider::Resumption::Resume(raw)) => {
                 self.unsupported_refusal = provider.take_unsupported_refusal();
                 (raw, None)
             }
-            Ok(ProviderOutcome::Process { result, plan }) => {
+            Ok(reverie::provider::Resumption::Process { result, plan }) => {
                 self.unsupported_refusal = provider.take_unsupported_refusal();
                 if raw_to_result(result).is_err() {
                     // The provider contract: a process action accompanies
@@ -2796,7 +2795,7 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
                 }
                 (result, Some(plan))
             }
-            Ok(ProviderOutcome::SegmentBase {
+            Ok(reverie::provider::Resumption::Segment {
                 result,
                 register,
                 base,
@@ -2817,7 +2816,7 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
                 }
                 (result, None)
             }
-            Ok(ProviderOutcome::ThreadGroupExited { status }) => {
+            Ok(reverie::provider::Resumption::GroupAlreadyExited(status)) => {
                 // The group exit is already committed, not a request to cancel
                 // an ordinary callback. Preserve its status across owned future
                 // destruction and terminal signal-boundary settlement.
@@ -2825,8 +2824,8 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
                 return std::future::pending().await;
             }
 
-            Ok(ProviderOutcome::Exited { .. }) => (0, None),
-            Ok(ProviderOutcome::Interrupted) => {
+            Ok(reverie::provider::Resumption::Exited { .. }) => (0, None),
+            Ok(reverie::provider::Resumption::InterruptedBeforeEntry) => {
                 // Only a provider whose kernel is the host kernel can report
                 // a call that a signal stopped before it ran. KVM's provider
                 // runs every call itself and never reports one, so this is a
@@ -2836,7 +2835,7 @@ impl<'a, T: Tool> KvmGuest<'a, T> {
                 )));
                 return std::future::pending().await;
             }
-            Ok(ProviderOutcome::Cancelled) => {
+            Ok(reverie::provider::Resumption::Cancelled) => {
                 // Reuse the existing nonreturning cancellation disposition,
                 // including parked/dequeue ownership. No syscall result or
                 // signal-effect wrapper may be manufactured for this call: a
@@ -5911,16 +5910,26 @@ impl KvmBackend {
                 reverie::provider::SyncStep::Unstarted => unreachable!("KVM always runs synchronously"),
             }
         };
-        match outcome {
-            ProviderOutcome::Return(raw) | ProviderOutcome::Process { result: raw, .. } => Ok(raw),
-            ProviderOutcome::SegmentBase { result, register, base } => {
+        match outcome.resumption() {
+            reverie::provider::Resumption::Resume(raw) => Ok(raw),
+            reverie::provider::Resumption::Process { result, plan } => {
+                // The loop takes the staged action itself, but the plan
+                // still has to name that exact action.
+                if plan.key() != executor.staged_call_key() {
+                    return Err(Error::UnexpectedVcpuExit(
+                        "KVM process plan doesn't name the staged action".to_owned(),
+                    ));
+                }
+                Ok(result)
+            }
+            reverie::provider::Resumption::Segment { result, register, base } => {
                 self.stage_segment(Some((register.into(), base)));
                 Ok(result)
             }
-            ProviderOutcome::Cancelled => Err(Error::TerminalReadCancelled),
-            ProviderOutcome::ThreadGroupExited { status } => Err(Error::ChildWaitGroupExit { status }),
-            ProviderOutcome::Exited { .. } => Ok(0),
-            ProviderOutcome::Interrupted => Err(Error::UnexpectedVcpuExit(
+            reverie::provider::Resumption::Cancelled => Err(Error::TerminalReadCancelled),
+            reverie::provider::Resumption::GroupAlreadyExited(status) => Err(Error::ChildWaitGroupExit { status }),
+            reverie::provider::Resumption::Exited { .. } => Ok(0),
+            reverie::provider::Resumption::InterruptedBeforeEntry => Err(Error::UnexpectedVcpuExit(
                 "KVM provider reported an outcome the guest loop can't take".to_owned())),
         }
     }

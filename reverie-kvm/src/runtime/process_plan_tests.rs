@@ -716,4 +716,59 @@ fn synchronous_entry_runs_the_call_it_answers() {
     assert!(
         matches!(step, reverie::provider::SyncStep::Ready(Ok(ProviderOutcome::Return(raw))) if raw > 0)
     );
+    let _ = <StaticElfSyscallExecutor<'_> as LinuxProvider>::try_execute_sync(
+        &mut e,
+        task,
+        SyscallRequest::new(
+            libc::SYS_pipe2 as u64,
+            [0x200, libc::O_NONBLOCK as u64, 0, 0, 0, 0],
+        )
+        .as_provider(),
+        &mut memory,
+    );
+    let step = <StaticElfSyscallExecutor<'_> as LinuxProvider>::try_execute_sync(
+        &mut e,
+        task,
+        SyscallRequest::new(libc::SYS_read as u64, [3, 0x300, 1, 0, 0, 0]).as_provider(),
+        &mut memory,
+    );
+    assert!(matches!(
+        step,
+        reverie::provider::SyncStep::Ready(Ok(ProviderOutcome::Return(-11)))
+    ));
+}
+
+#[test]
+fn fatal_signal_and_eagain_cross_synchronously() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let mut memory = GuestMemory::new(0, 4096).unwrap();
+    let task = Pid::from_raw(executor.task_tid());
+    let mut completed = false;
+    let mut e = StaticElfSyscallExecutor {
+        backend: &mut backend,
+        executor: &mut executor,
+        memory: memory.clone(),
+        process_context: ProcessExecutionContext::GuestSyscall,
+        callback_site: None,
+        original_syscall: None,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
+        last_result: None,
+        polled_read_attempt: None,
+        process_completed: &mut completed,
+    };
+    let step = <StaticElfSyscallExecutor<'_> as LinuxProvider>::try_execute_sync(
+        &mut e,
+        task,
+        SyscallRequest::new(
+            libc::SYS_kill as u64,
+            [task.as_raw() as u64, libc::SIGKILL as u64, 0, 0, 0, 0],
+        )
+        .as_provider(),
+        &mut memory,
+    );
+    assert!(matches!(
+        step,
+        reverie::provider::SyncStep::Ready(Ok(ProviderOutcome::Exited { group: true, .. }))
+    ));
 }
