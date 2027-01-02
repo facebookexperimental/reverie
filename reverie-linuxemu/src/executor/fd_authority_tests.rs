@@ -881,6 +881,14 @@ mod fd_authority_tests {
         }
     }
 
+    #[test]
+    fn publication_refuses_a_signalfd_record_without_a_slot() {
+        let root = TestDir::new();
+        let state = test_state(&root.0);
+        state.process_signals.lock().unwrap().signalfd_masks.insert(99, SharedSignalFdMask::new(KernelSigset::default()));
+        assert!(FileTableState::try_from_elf(&state).unwrap_err().to_string().contains("signalfd 99"));
+    }
+
     /// A descriptor received as rights and duped back onto its
     /// original number is one open file description, but it isn't
     /// unchanged. The receive dropped its native-poll binding and

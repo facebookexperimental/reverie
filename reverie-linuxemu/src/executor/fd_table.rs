@@ -497,6 +497,26 @@ impl FileTableState {
                 }
             }
         }
+        {
+            let signals = state
+                .process_signals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for fd in signals
+                .signalfd_masks
+                .keys()
+                .chain(signals.signalfd_carriers.keys())
+            {
+                if !table.slots.contains_key(fd)
+                    || !signals.signalfd_masks.contains_key(fd)
+                    || !signals.signalfd_carriers.contains_key(fd)
+                {
+                    return Err(std::io::Error::other(format!(
+                        "publication: signalfd {fd} lacks its slot, mask or carrier"
+                    )));
+                }
+            }
+        }
         Ok(table)
     }
 

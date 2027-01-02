@@ -264,6 +264,7 @@ pub struct SocketDescription {
 }
 
 impl SocketDescription {
+    #[cfg(test)]
     pub fn new(file: std::fs::File) -> Self {
         Self { file }
     }
@@ -301,6 +302,7 @@ pub struct EpollDescription {
 }
 
 impl EpollDescription {
+    #[cfg(test)]
     pub fn new(file: std::fs::File) -> Self {
         Self { file }
     }
@@ -321,13 +323,17 @@ impl FileDescription for EpollDescription {
     }
 }
 macro_rules! event_kind {
-    ($name:ident, $doc:literal) => {
+    ($name:ident, $doc:literal) => { event_kind!(@ $name, $doc,); };
+    ($name:ident, $doc:literal, no_new) => { event_kind!(@ $name, $doc, #[cfg(any())]); };
+    (@ $name:ident, $doc:literal, $($gate:tt)*) => {
         #[doc = $doc]
         #[derive(Debug)]
         pub struct $name {
             file: std::fs::File,
         }
         impl $name {
+            $($gate)*
+            #[cfg(test)]
             pub fn new(file: std::fs::File) -> Self {
                 Self { file }
             }
@@ -350,9 +356,17 @@ macro_rules! event_kind {
 }
 
 event_kind!(EventFdDescription, "An eventfd (gVisor: fsimpl/eventfd).");
-event_kind!(TimerFdDescription, "A timerfd (gVisor: fsimpl/timerfd).");
+event_kind!(
+    TimerFdDescription,
+    "A timerfd (gVisor: fsimpl/timerfd).",
+    no_new
+);
 event_kind!(
     InotifyDescription,
     "An inotify instance (gVisor: vfs/inotify)."
 );
-event_kind!(SignalFdDescription, "A signalfd (gVisor: fsimpl/signalfd).");
+event_kind!(
+    SignalFdDescription,
+    "A signalfd (gVisor: fsimpl/signalfd).",
+    no_new
+);
