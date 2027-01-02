@@ -1,0 +1,1 @@
+- reverie-linuxemu: `wait4` accepts WCONTINUED, alone or with WUNTRACED and WNOHANG. No child can stop in this executor, so none can continue either, and the flag adds no event; parallel link-time optimisation waits this way and used to get EINVAL.

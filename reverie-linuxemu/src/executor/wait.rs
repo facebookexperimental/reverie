@@ -20,9 +20,10 @@ pub(super) fn wait4_options_supported(raw: u64) -> bool {
     // observe_parked_signal_impl also refuse a remaining Stop disposition.
     // Adding stopped children requires extending wait4 before changing the
     // wait4_wuntraced_requires_unsupported_stopped_children contract test.
-    // WCONTINUED remains unsupported.
+    // WCONTINUED adds continued-child eligibility on the same terms: no
+    // child can stop here, so none can continue either.
     let options = raw as libc::c_int;
-    options & !(libc::WNOHANG | libc::WUNTRACED) == 0
+    options & !(libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED) == 0
 }
 
 pub(super) fn wait_group_exit_status<S: reverie::provider::AddressSpaceOwner>(

@@ -44007,7 +44007,7 @@ mod tests {
         const STATUS: u64 = 0x100;
         const USAGE: u64 = 0x200;
         let root = TestDir::new();
-        for low in [libc::WUNTRACED, libc::WUNTRACED | libc::WNOHANG] {
+        for low in [libc::WUNTRACED, libc::WCONTINUED, libc::WUNTRACED | libc::WCONTINUED, libc::WUNTRACED | libc::WCONTINUED | libc::WNOHANG] {
             for high in [0, 0xdead_beef_u64 << 32] {
                 for selected in [7, u64::from(u32::MAX)] {
                     for terminal in [
@@ -44072,8 +44072,8 @@ mod tests {
     #[test]
     fn wait4_rejects_invalid_low_options_without_consuming_or_writing() {
         let root = TestDir::new();
-        // These low bits are invalid for Linux wait4 as well. WCONTINUED and
-        // clone-class flags are a separate, inherited backend-policy refusal.
+        // These low bits are invalid for Linux wait4 as well. Clone-class
+        // flags are a separate, inherited backend-policy refusal.
         for low in [0x40, 0x40 | libc::WNOHANG, libc::WEXITED, libc::WNOWAIT] {
             for high in [0, 0xdead_beef_u64 << 32] {
                 let mut state = test_state(&root.0);
