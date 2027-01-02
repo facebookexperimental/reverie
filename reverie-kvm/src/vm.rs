@@ -3618,13 +3618,6 @@ impl KvmBackend {
         }
     }
 
-    /// Moves a base the executor staged during a direct call (one that did
-    /// not go through the provider trait) into the backend's slot. Called
-    /// after every such call, before any reader.
-    pub(crate) fn harvest_segment(&mut self, executor: &mut ElfExecutor) {
-        self.stage_segment(executor.take_segment());
-    }
-
     /// Takes the staged base, to apply it to the vCPU.
     pub(crate) fn take_pending_segment(&mut self) -> Option<(SegmentBase, u64)> {
         self.pending_segment.take()
@@ -7148,7 +7141,7 @@ impl KvmBackend {
                         )?;
                         executor.set_current_user_stack_pointer(userspace.rsp);
                         let result =
-                            match self.execute_static_elf_syscall(executor, &request, &self.memory)
+                            match self.execute_guest_syscall(executor, &request, &self.memory.clone()).await
                             {
                                 Ok(result) => result,
                                 Err(Error::ChildWaitGroupExit { status }) => {
@@ -7167,7 +7160,6 @@ impl KvmBackend {
                                 Err(error) => return Err(error),
                             };
                         SyscallRequest::write_result(&mut self.memory, frame_address, result)?;
-                        self.harvest_segment(executor);
                         (
                             self.take_pending_segment(),
                             executor.take_process_action(),

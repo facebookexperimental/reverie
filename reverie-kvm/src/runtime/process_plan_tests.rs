@@ -635,3 +635,12 @@ fn a_fork_after_a_dropped_exit_is_recorded_as_already_ending() {
         vec![(false, CallClose::Refused(RefusalReason::AlreadyEnding))]
     );
 }
+
+#[test]
+fn guest_syscall_stages_a_process_action() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let memory = GuestMemory::new(0, 4096).unwrap();
+    assert!(futures::executor::block_on(backend.execute_guest_syscall(&mut executor, &fork(), &memory)).unwrap() > 0);
+    assert!(executor.has_process_action());
+}

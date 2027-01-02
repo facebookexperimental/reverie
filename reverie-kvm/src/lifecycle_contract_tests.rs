@@ -14,9 +14,8 @@
 //! witness independent. The guest's own lines adjudicate both, and each
 //! row asserts every closed record in the run by kind, ending and linkage.
 //!
-//! Two limits stay named in the table rather than in this comment alone.
-//! An unsubscribed call runs on the executor and never crosses
-//! `LinuxProvider`, so nothing here witnesses that boundary. An exit's
+//! One limit stays named in the table rather than in this comment alone.
+//! An exit's
 //! effect is noted at the reporting hook, after `take_exit` has closed
 //! the record, which is why that row isn't ordered. A real dequeue or
 //! exec-commit hook injecting during leftover finishing isn't driven
@@ -222,18 +221,12 @@ impl Tool for LifecycleTool {
 
 /// Today's KVM table. The guest behaves the same in every mode; only the
 /// asked leg moves, plus the gaps counts can't show.
-fn expected(mode: Mode, scenario: Scenario) -> Expected {
-    // Every mode records the call now, because the executor is the
-    // provider here. That isn't the trait boundary, so an unsubscribed
-    // row keeps its gap: the record opening is the asked leg now, and
-    // nothing witnesses LinuxProvider being crossed.
-    let unsubscribed = (mode == Mode::Nothing).then_some((
-        "an unsubscribed call runs on the executor and never crosses LinuxProvider",
-        "L5 common provider types",
-    ));
+fn expected(scenario: Scenario) -> Expected {
+    // The provider witness above is independent of the record, and it
+    // now sees unsubscribed calls cross LinuxProvider.
     match scenario {
         Scenario::Fork => Expected {
-            gap: unsubscribed,
+            gap: None,
             row: row(
                 1,
                 1,
@@ -245,7 +238,7 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::Vfork => Expected {
-            gap: unsubscribed,
+            gap: None,
             row: row(
                 1,
                 1,
@@ -257,7 +250,7 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::ForkExec => Expected {
-            gap: unsubscribed,
+            gap: None,
             row: row(
                 1,
                 1,
@@ -269,7 +262,7 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::ExecFailed => Expected {
-            gap: unsubscribed,
+            gap: None,
             row: row(
                 1,
                 0,
@@ -281,7 +274,7 @@ fn expected(mode: Mode, scenario: Scenario) -> Expected {
             ),
         },
         Scenario::ExecRoot => Expected {
-            gap: unsubscribed,
+            gap: None,
             row: row(1, 1, 1, true, &["root", "exec-root"], &[(0, 0), (0, 0)], 14),
         },
         Scenario::Exit => Expected {
@@ -351,6 +344,9 @@ fn lifecycle_contract_kvm() {
             )
             .unwrap_or_else(|error| panic!("KVM {} {}: {error}", mode.name(), scenario.name()));
             let observations = take();
+            let provider_calls = PROVIDER_ENTRIES.lock().unwrap().clone();
+            let lifecycle_calls = [Kind::Fork, Kind::Vfork, Kind::Exec, Kind::Exit]
+                .map(|kind| provider_calls.iter().filter(|entry| **entry == kind).count());
             let witness = parse_witness(&stdout);
             assert!(
                 !witness.is_empty(),
@@ -366,30 +362,17 @@ fn lifecycle_contract_kvm() {
                 &observations,
                 &witness,
                 code,
-                &expected(mode, scenario),
-            );
-            // Exec rows cross twice: the initial image, then the scenario's exec.
-            let provider_entries = PROVIDER_ENTRIES
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|kind| **kind == scenario.kind())
-                .count();
-            assert_eq!(
-                provider_entries,
-                if mode == Mode::Nothing {
-                    0
-                } else if scenario.kind() == Kind::Exec {
-                    2
-                } else {
-                    1
-                },
-                "KVM {} {} provider entries={provider_entries} for {:?}",
-                mode.name(),
-                scenario.name(),
-                scenario.kind()
+                &expected(scenario),
             );
             let mut records = closed.lock().unwrap().clone();
+            let mut expected_calls = [" Fork ", " Vfork ", " Exec ", " Exit "].map(|k| records.iter().filter(|r| r.contains(" call ") && r.contains(k)).count());
+            // A subscribed Tool also receives one synthetic initial execve.
+            // Records call its task “start of run” rather than opening an Exec
+            // call, so the provider witness has exactly that extra crossing.
+            if mode != Mode::Nothing {
+                expected_calls[2] += 1;
+            }
+            assert_eq!(lifecycle_calls, expected_calls, "KVM {} {} provider={lifecycle_calls:?} calls={provider_calls:?} records={records:?}", mode.name(), scenario.name());
             records.sort();
             assert_eq!(
                 records,
@@ -399,7 +382,7 @@ fn lifecycle_contract_kvm() {
                 scenario.name()
             );
             println!(
-                "KVM {:8} {:12} asked={} effect={} closed={} ordered={} witness={} exit={}",
+                "KVM {:8} {:12} asked={} effect={} closed={} ordered={} witness={} exit={} provider={lifecycle_calls:?} expected={expected_calls:?} calls={provider_calls:?}",
                 mode.name(),
                 scenario.name(),
                 actual.asked,

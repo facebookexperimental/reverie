@@ -1110,6 +1110,9 @@ enum ProcessExecutionContext<'a> {
     SignalBoundary(&'a CompletedSyscallBoundary),
     FaultBoundary(Box<UserTrap>),
     SyscallBoundary(&'a CompletedSyscallBoundary),
+    /// A syscall the guest itself issued, with no Tool callback. It isn't
+    /// an injection, so callback admission doesn't apply.
+    GuestSyscall,
 }
 
 impl ProcessExecutionContext<'_> {
@@ -1391,10 +1394,9 @@ fn provider_disposition(error: Error) -> Result<ProviderOutcome> {
 ///   in a host call is ended only by the interrupt signal, and that wake can
 ///   be lost (https://github.com/rrnewton/hermit/issues/4823). A
 ///   staged exit is still left in the executor's side channel, consumed
-///   after `execute` by the vCPU loop. The vCPU loop's own direct executor
-///   calls (an unsubscribed syscall, and runs with no Tool) still take
-///   process actions from the executor themselves, and move any staged base
-///   into the backend's slot with `KvmBackend::harvest_segment`.
+///   after `execute` by the vCPU loop. Guest-issued calls cross this
+///   adapter too, without callback admission; their loop then takes
+///   process actions from the executor itself.
 /// - `execute` still performs three backend admission checks before the
 ///   executor sees the request (the signal guard and prepared-signal state,
 ///   the lifecycle signal-mask preflight, and whether the callback context
@@ -1462,7 +1464,8 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         // A refusal left by a syscall the guest issued without an injection
         // describes that syscall, not this one.
         let _stale = self.executor.take_unsupported_refusal();
-        if !self.signal_injection_allowed(request) {
+        let guest = matches!(self.process_context, ProcessExecutionContext::GuestSyscall);
+        if !guest && !self.signal_injection_allowed(request) {
             self.executor
                 .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
                     reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
@@ -1499,7 +1502,7 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
             }
             return Ok(ProviderOutcome::Return(result));
         }
-        if !self.process_context.injected_signal_allowed(request) {
+        if !guest && !self.process_context.injected_signal_allowed(request) {
             self.executor
                 .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
                     reverie::provider::lifecycle::RefusalReason::NotAllowedInCallback,
@@ -1533,7 +1536,7 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
             self.process_context = ProcessExecutionContext::InitialExecCompleted;
             return Ok(ProviderOutcome::Return(0));
         }
-        if self.thread_ended_by_its_group() {
+        if !guest && self.thread_ended_by_its_group() {
             self.executor
                 .set_lifecycle_ending(reverie::provider::lifecycle::CallClose::Refused(
                     reverie::provider::lifecycle::RefusalReason::AlreadyEnding,
@@ -2237,6 +2240,9 @@ where
                                 .to_owned(),
                         ))
                     }
+                    ProcessExecutionContext::GuestSyscall => unreachable!(
+                        "the vCPU loop takes guest process actions itself"
+                    ),
                 }
             }
             .await;
@@ -5853,6 +5859,49 @@ mod unstarted_cleanup_panic_tests {
 }
 
 impl KvmBackend {
+    /// Runs a guest-issued call through the same `LinuxProvider` adapter a
+    /// callback uses. The loops keep taking process actions and exits from
+    /// the executor, so this only translates the outcome back to their
+    /// raw result and dispositional errors.
+    pub(crate) async fn execute_guest_syscall(
+        &mut self,
+        executor: &mut ElfExecutor,
+        request: &SyscallRequest,
+        memory: &GuestMemory,
+    ) -> Result<i64> {
+        let mut process_completed = false;
+        let mut memory = memory.clone();
+        let outcome = {
+            let mut adapter = StaticElfSyscallExecutor {
+                backend: self,
+                executor,
+                memory: memory.clone(),
+                process_context: ProcessExecutionContext::GuestSyscall,
+                callback_site: None,
+                original_syscall: Some(*request),
+                signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
+                last_result: None,
+                polled_read_attempt: None,
+                process_completed: &mut process_completed,
+            };
+            let task = Pid::from_raw(adapter.executor.task_tid());
+            <StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
+                &mut adapter, task, request.as_provider(), &mut memory,
+            ).await?
+        };
+        match outcome {
+            ProviderOutcome::Return(raw) | ProviderOutcome::Process { result: raw, .. } => Ok(raw),
+            ProviderOutcome::SegmentBase { result, register, base } => {
+                self.stage_segment(Some((register.into(), base)));
+                Ok(result)
+            }
+            ProviderOutcome::Cancelled => Err(Error::TerminalReadCancelled),
+            ProviderOutcome::ThreadGroupExited { status } => Err(Error::ChildWaitGroupExit { status }),
+            ProviderOutcome::Exited { .. } | ProviderOutcome::Interrupted => Err(Error::UnexpectedVcpuExit(
+                "KVM provider reported an outcome the guest loop can't take".to_owned())),
+        }
+    }
+
     fn finish_tool_execution_completion<R>(
         &self,
         caught: crate::failure::owned_future::CaughtFuture<Result<R>>,
@@ -9171,7 +9220,7 @@ impl KvmBackend {
                     executor.reserve_signal_effects(64).map_err(|errno| {
                         executor.with_signal_effects(Error::Reverie(errno.into()), None)
                     })?;
-                    let raw = match self.execute_static_elf_syscall(executor, &request, &memory) {
+                    let raw = match self.execute_guest_syscall(executor, &request, &memory).await {
                         Ok(raw) => raw,
                         Err(Error::ChildWaitGroupExit { status }) => {
                             return self.wait_group_exit_status(executor, status);
@@ -9181,9 +9230,6 @@ impl KvmBackend {
                         }
                         Err(error) => return Err(executor.with_signal_effects(error, None)),
                     };
-                    // A direct call, not through the provider: move any base it
-                    // staged into the backend's slot before anything reads it.
-                    self.harvest_segment(executor);
                     flush_pending_signal_effects_with_tool(
                         self,
                         executor,
