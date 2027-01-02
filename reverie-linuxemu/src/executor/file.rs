@@ -464,6 +464,62 @@ pub(super) fn creat<
 /// ENOSYS on purpose, because that's the answer programs already fall
 /// back from; answering EINVAL or quietly ignoring RESOLVE_BENEATH
 /// would both be worse.
+fn prepare_openat2<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &M,
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+    unlocked: bool,
+) -> PreparedOpen {
+    if args[3] < 24 {
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
+    }
+    if args[3] > 4096 {
+        return PreparedOpen::Done(negative_errno(libc::E2BIG));
+    }
+    let mut raw = [0u8; 24];
+    if memory.read_exact(args[2], &mut raw).is_err() {
+        return PreparedOpen::Done(negative_errno(libc::EFAULT));
+    }
+    let field = |at: usize| u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap());
+    let (flags, mode, resolve) = (field(0), field(8), field(16));
+    if args[3] > 24 {
+        let mut tail = vec![0u8; (args[3] - 24) as usize];
+        if memory.read_exact(args[2] + 24, &mut tail).is_err() {
+            return PreparedOpen::Done(negative_errno(libc::EFAULT));
+        }
+        if tail.iter().any(|byte| *byte != 0) {
+            return PreparedOpen::Done(negative_errno(libc::E2BIG));
+        }
+    }
+    if flags & !LEGACY_OPEN_FLAGS != 0 || resolve & !0x3f != 0 {
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
+    }
+    if mode & !0o7777 != 0
+        || (mode != 0 && flags & libc::O_CREAT as u64 == 0 && flags & LEGACY_O_TMPFILE_PRIVATE == 0)
+    {
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
+    }
+    if resolve & 0x08 != 0 && resolve & 0x10 != 0 {
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
+    }
+    if flags & libc::O_PATH as u64 != 0 && flags & !LEGACY_O_PATH_FLAGS != 0 {
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
+    }
+    if resolve & !RESOLVE_NO_MAGICLINKS != 0 {
+        return PreparedOpen::Done(negative_errno(libc::ENOSYS));
+    }
+    if resolve & RESOLVE_NO_MAGICLINKS != 0
+        && let Ok(path) = read_c_string(memory, args[1], 4096)
+        && crate::proc_mechanics::parse_fd_link(&path, state.pid, state.tid).is_some()
+    {
+        return PreparedOpen::Done(negative_errno(libc::ELOOP));
+    }
+    prepare_open_file(memory, state, args[0] as libc::c_int, args[1], flags, mode, unlocked)
+}
+
 pub(super) fn openat2<
     M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
@@ -472,51 +528,38 @@ pub(super) fn openat2<
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    if args[3] < 24 {
-        return negative_errno(libc::EINVAL);
+    match prepare_openat2(memory, state, args, false) {
+        PreparedOpen::Done(result) => result,
+        PreparedOpen::Host(open) | PreparedOpen::Locked(open) => match run_host_open(state, &open) {
+            Ok((file, created)) => finish_host_open(state, &open, file, created),
+            Err(error) => error,
+        },
     }
-    if args[3] > 4096 {
-        return negative_errno(libc::E2BIG);
-    }
-    let mut raw = [0u8; 24];
-    if memory.read_exact(args[2], &mut raw).is_err() {
-        return negative_errno(libc::EFAULT);
-    }
-    let field = |at: usize| u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap());
-    let (flags, mode, resolve) = (field(0), field(8), field(16));
-    if args[3] > 24 {
-        let mut tail = vec![0u8; (args[3] - 24) as usize];
-        if memory.read_exact(args[2] + 24, &mut tail).is_err() {
-            return negative_errno(libc::EFAULT);
-        }
-        if tail.iter().any(|byte| *byte != 0) {
-            return negative_errno(libc::E2BIG);
-        }
-    }
-    if flags & !LEGACY_OPEN_FLAGS != 0 || resolve & !0x3f != 0 {
-        return negative_errno(libc::EINVAL);
-    }
-    if mode & !0o7777 != 0
-        || (mode != 0 && flags & libc::O_CREAT as u64 == 0 && flags & LEGACY_O_TMPFILE_PRIVATE == 0)
-    {
-        return negative_errno(libc::EINVAL);
-    }
-    if resolve & 0x08 != 0 && resolve & 0x10 != 0 {
-        return negative_errno(libc::EINVAL);
-    }
-    if flags & libc::O_PATH as u64 != 0 && flags & !LEGACY_O_PATH_FLAGS != 0 {
-        return negative_errno(libc::EINVAL);
-    }
-    if resolve & !RESOLVE_NO_MAGICLINKS != 0 {
-        return negative_errno(libc::ENOSYS);
-    }
-    if resolve & RESOLVE_NO_MAGICLINKS != 0
-        && let Ok(path) = read_c_string(memory, args[1], 4096)
-        && crate::proc_mechanics::parse_fd_link(&path, state.pid, state.tid).is_some()
-    {
-        return negative_errno(libc::ELOOP);
-    }
-    open_file(memory, state, args[0] as libc::c_int, args[1], flags, mode)
+}
+
+pub(super) enum PreparedOpen {
+    Done(i64),
+    Host(HostOpen),
+    // No directory copy was possible, so this one keeps the lock.
+    Locked(HostOpen),
+}
+
+/// A host open ready to run with no table lock held: everything the call
+/// decided from the table, and a clone of its directory where it has one,
+/// so a sibling closing that descriptor can't change where the path goes.
+pub(super) struct HostOpen {
+    host_dirfd: RawFd,
+    _dirfd: Option<std::fs::File>,
+    path: CString,
+    flags: u64,
+    host_flags: u64,
+    mode: u64,
+    uses_mode: bool,
+    named_create: bool,
+    tmpfile: bool,
+    path_only: bool,
+    guest_cloexec: bool,
+    admits_tool_directory: bool,
 }
 
 fn open_file<
@@ -530,27 +573,89 @@ fn open_file<
     raw_flags: u64,
     raw_mode: u64,
 ) -> i64 {
+    match prepare_open_file(memory, state, guest_dirfd, path_address, raw_flags, raw_mode, false) {
+        PreparedOpen::Done(result) => result,
+        PreparedOpen::Host(open) | PreparedOpen::Locked(open) => match run_host_open(state, &open) {
+            Ok((file, created)) => finish_host_open(state, &open, file, created),
+            Err(error) => error,
+        },
+    }
+}
+
+pub(super) fn prepare_open_request<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &M,
+    state: &mut LoadedStaticElf<S>,
+    request: &SyscallRequest,
+) -> Option<PreparedOpen> {
+    let args = request.args();
+    if !matches!(
+        request.number(),
+        n if n == libc::SYS_open as u64
+            || n == libc::SYS_openat as u64
+            || n == libc::SYS_creat as u64
+            || n == libc::SYS_openat2 as u64
+    ) {
+        return None;
+    }
+    if request.number() == libc::SYS_openat2 as u64 {
+        return Some(prepare_openat2(memory, state, args, true));
+    }
+    let (dirfd, path, flags, mode) = match request.number() {
+        n if n == libc::SYS_open as u64 => (libc::AT_FDCWD, args[0], args[1], args[2]),
+        n if n == libc::SYS_openat as u64 => (args[0] as libc::c_int, args[1], args[2], args[3]),
+        n if n == libc::SYS_creat as u64 => (
+            libc::AT_FDCWD,
+            args[0],
+            (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64,
+            args[1],
+        ),
+        _ => return None,
+    };
+    Some(prepare_open_file(memory, state, dirfd, path, flags, mode, true))
+}
+
+fn prepare_open_file<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
+    memory: &M,
+    state: &mut LoadedStaticElf<S>,
+    guest_dirfd: libc::c_int,
+    path_address: u64,
+    raw_flags: u64,
+    raw_mode: u64,
+    unlocked: bool,
+) -> PreparedOpen {
     let flags = u64::from(raw_flags as libc::c_int as u32) & LEGACY_OPEN_FLAGS;
     let path_only = flags & libc::O_PATH as u64 != 0;
     // Legacy open/openat validates every non-O_PATH __O_TMPFILE spelling before
     // copying the pathname: O_DIRECTORY is required, O_CREAT is forbidden, and
     // the access mode must include write permission (including mode 3).
     if invalid_legacy_tmpfile_flags(flags) {
-        return negative_errno(libc::EINVAL);
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
     }
     if !path_only
         && state.regular_create_directory_policy == RegularCreateDirectoryPolicy::EarlyEinval
         && flags & (libc::O_CREAT | libc::O_DIRECTORY) as u64
             == (libc::O_CREAT | libc::O_DIRECTORY) as u64
     {
-        return negative_errno(libc::EINVAL);
+        return PreparedOpen::Done(negative_errno(libc::EINVAL));
     }
     let path = match read_c_string(memory, path_address, 4096) {
         Ok(path) => path,
-        Err(error) => return read_c_string_errno(error),
+        Err(error) => return PreparedOpen::Done(read_c_string_errno(error)),
     };
     if path.is_empty() {
-        return negative_errno(libc::ENOENT);
+        return PreparedOpen::Done(negative_errno(libc::ENOENT));
+    }
+    // Linux reads the path and checks the flags before it reserves
+    // a number, so those errors win. EMFILE still comes before the
+    // host open and anything it would create, on both ways.
+    if free_guest_descriptor(state).is_none() {
+        return PreparedOpen::Done(negative_errno(libc::EMFILE));
     }
     let path = path.as_slice();
     let close_on_exec = flags & libc::O_CLOEXEC as u64 != 0;
@@ -576,27 +681,27 @@ fn open_file<
             && flags & (libc::O_CREAT | libc::O_DIRECTORY) as u64
                 == (libc::O_CREAT | libc::O_DIRECTORY) as u64
         {
-            return negative_errno(synthetic_proc_create_directory_errno(
+            return PreparedOpen::Done(negative_errno(synthetic_proc_create_directory_errno(
                 state.regular_create_directory_policy,
                 flags,
-            ));
+            )));
         }
         if flags & libc::O_DIRECTORY as u64 != 0 {
-            return negative_errno(libc::ENOTDIR);
+            return PreparedOpen::Done(negative_errno(libc::ENOTDIR));
         }
         if !path_only {
             if flags & (libc::O_CREAT | libc::O_EXCL) as u64
                 == (libc::O_CREAT | libc::O_EXCL) as u64
             {
-                return negative_errno(libc::EEXIST);
+                return PreparedOpen::Done(negative_errno(libc::EEXIST));
             }
             if flags & libc::O_TRUNC as u64 != 0
                 || flags & libc::O_ACCMODE as u64 != libc::O_RDONLY as u64
             {
-                return negative_errno(libc::EACCES);
+                return PreparedOpen::Done(negative_errno(libc::EACCES));
             }
             if flags & libc::O_DIRECT as u64 != 0 {
-                return negative_errno(libc::EINVAL);
+                return PreparedOpen::Done(negative_errno(libc::EINVAL));
             }
         }
         let normalized = normalized_self
@@ -604,33 +709,33 @@ fn open_file<
             .expect("a synthesized /proc path always normalizes");
         if let Some(file) = process_file {
             if !path_only {
-                return open_process_proc(state, normalized, file, flags, close_on_exec);
+                return PreparedOpen::Done(open_process_proc(state, normalized, file, flags, close_on_exec));
             }
             // An O_PATH handle has no content. Keep its backing empty, like
             // the readable description's, so fstat agrees with path stat.
-            return open_synthetic_proc(
+            return PreparedOpen::Done(open_synthetic_proc(
                 state,
                 normalized,
                 b"",
                 close_on_exec,
                 true,
                 flags as libc::c_int,
-            );
+            ));
         }
-        return open_synthetic_proc(
+        return PreparedOpen::Done(open_synthetic_proc(
             state,
             normalized,
             &content,
             close_on_exec,
             path_only,
             flags as libc::c_int,
-        );
+        ));
     }
     let guest_cloexec = close_on_exec;
     if let Some(crate::proc_mechanics::FdLinkPath::Exact(guest_fd)) =
         crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid)
     {
-        return open_guest_fd_path(state, guest_fd, flags, guest_cloexec);
+        return PreparedOpen::Done(open_guest_fd_path(state, guest_fd, flags, guest_cloexec));
     }
     let guest_path = path;
     // Resolution failures are EBADF, except ENOENT (a deleted working
@@ -638,8 +743,10 @@ fn open_file<
     // reaching the host), which Linux also answers for those cases.
     let (host_dirfd, path) = match host_dirfd_and_path(state, guest_dirfd, path) {
         Ok(resolved) => resolved,
-        Err(error) if error == negative_errno(libc::ENOENT) => return error,
-        Err(_) => return negative_errno(libc::EBADF),
+        Err(error) if error == negative_errno(libc::ENOENT) => {
+            return PreparedOpen::Done(error)
+        }
+        Err(_) => return PreparedOpen::Done(negative_errno(libc::EBADF)),
     };
     // Legacy open/openat reduce every O_PATH request to O_PATH_FLAGS before
     // strict openat2 validation, as Linux's build_open_how does ("O_PATH
@@ -671,14 +778,80 @@ fn open_file<
             .tool_directory
             .as_ref()
             .is_some_and(|reserved| reserved.is_spelled(guest_path));
+    let mut locked = false;
+    let dirfd = if unlocked && host_dirfd >= 0 {
+        // The copy sits at or above the soft limit. Equal limits leave
+        // no room above it, and a failed copy gives none either, so
+        // those opens keep the lock and the old number.
+        match nofile_limit()
+            .filter(|limit| limit.rlim_cur < limit.rlim_max)
+            .and_then(|limit| libc::c_int::try_from(limit.rlim_cur).ok())
+        {
+            Some(minimum) => match with_hard_nofile_limit(|| {
+                crate::r#unsafe::host_clone_descriptor(host_dirfd, minimum)
+            }) {
+                Ok(clone) => Some(clone),
+                Err(_) => {
+                    locked = true;
+                    None
+                }
+            },
+            None => {
+                locked = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let open = HostOpen {
+        host_dirfd: dirfd.as_ref().map_or(host_dirfd, |f| f.as_raw_fd()),
+        _dirfd: dirfd,
+        path,
+        flags,
+        host_flags,
+        mode,
+        uses_mode,
+        named_create,
+        tmpfile,
+        path_only,
+        guest_cloexec,
+        admits_tool_directory,
+    };
+    if locked {
+        PreparedOpen::Locked(open)
+    } else {
+        PreparedOpen::Host(open)
+    }
+}
+
+/// The host half of an open, which may wait (a fifo with no writer), run
+/// with no table lock held. It installs nothing.
+pub(super) fn run_host_open<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    open: &HostOpen,
+) -> Result<(std::fs::File, bool), i64> {
+    let &HostOpen {
+        host_dirfd,
+        ref path,
+        flags,
+        host_flags,
+        mode,
+        uses_mode,
+        named_create,
+        tmpfile,
+        path_only,
+        admits_tool_directory,
+        ..
+    } = open;
     // A creation in the Tool's reserved directory is refused before the
     // kernel looks: a named creation whose spelled parent is the directory,
     // and an O_TMPFILE in it (`ensure_not_creating_in_tool_directory`).
     if uses_mode
         && let Err(error) =
-            ensure_not_creating_in_tool_directory(state, host_dirfd, &path, host_flags, tmpfile)
+            ensure_not_creating_in_tool_directory(state, host_dirfd, path, host_flags, tmpfile)
     {
-        return error;
+        return Err(error);
     }
     // Hermit requires a stable external filesystem. This follow-target probe
     // distinguishes an existing target from a dangling symlink before the
@@ -696,20 +869,20 @@ fn open_file<
         && host_flags & libc::O_DIRECTORY as u64 == 0
         && !(named_create && host_flags & libc::O_EXCL as u64 != 0)
         && let Some(answer) =
-            open_host_path(host_dirfd, &path, host_flags & libc::O_NOFOLLOW as u64 != 0)
+            open_host_path(host_dirfd, path, host_flags & libc::O_NOFOLLOW as u64 != 0)
                 .ok()
                 .and_then(|o| host_stat(o.as_raw_fd()))
                 .and_then(|s| terminal_open_answer(state, &s, flags))
     {
-        return answer;
+        return Err(answer);
     }
     let target_existed = if named_create {
         let nofollow = host_flags & (libc::O_EXCL | libc::O_NOFOLLOW) as u64 != 0;
-        match open_host_path(host_dirfd, &path, nofollow)
+        match open_host_path(host_dirfd, path, nofollow)
             .and_then(|object| classify_path_object(state, object.as_raw_fd()))
         {
             Ok(PathObject::Ordinary) => true,
-            Ok(PathObject::ToolDirectory) => return PathObject::ToolDirectory.refusal(),
+            Ok(PathObject::ToolDirectory) => return Err(PathObject::ToolDirectory.refusal()),
             Ok(PathObject::Procfs) | Err(_) => false,
         }
     } else {
@@ -739,11 +912,11 @@ fn open_file<
         } else {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::EEXIST) || host_flags & libc::O_EXCL as u64 != 0 {
-                return io_error(error);
+                return Err(io_error(error));
             }
             let host_fd = open_with_flags(host_flags);
             if host_fd < 0 {
-                return io_error(std::io::Error::last_os_error());
+                return Err(io_error(std::io::Error::last_os_error()));
             }
             (host_fd, !target_existed)
         }
@@ -760,11 +933,11 @@ fn open_file<
             let nofollow = host_flags & libc::O_NOFOLLOW as u64 != 0;
             if !path_only
                 && !admits_tool_directory
-                && reaches_tool_directory(state, host_dirfd, &path, nofollow)
+                && reaches_tool_directory(state, host_dirfd, path, nofollow)
             {
-                return PathObject::ToolDirectory.refusal();
+                return Err(PathObject::ToolDirectory.refusal());
             }
-            return io_error(error);
+            return Err(io_error(error));
         }
         (
             host_fd,
@@ -772,15 +945,24 @@ fn open_file<
         )
     };
     // SAFETY: openat2 returned a new owned descriptor on success.
-    let file = unsafe { std::fs::File::from_raw_fd(host_fd as RawFd) };
+    Ok((unsafe { std::fs::File::from_raw_fd(host_fd as RawFd) }, created))
+}
+
+/// Installs a host open's file in the table as it is now.
+pub(super) fn finish_host_open<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    open: &HostOpen,
+    file: std::fs::File,
+    created: bool,
+) -> i64 {
     finish_open_file(
         state,
         file,
-        uses_mode && created,
-        mode,
-        guest_cloexec,
-        admits_tool_directory,
-        flags,
+        open.uses_mode && created,
+        open.mode,
+        open.guest_cloexec,
+        open.admits_tool_directory,
+        open.flags,
     )
 }
 

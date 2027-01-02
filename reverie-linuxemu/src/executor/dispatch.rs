@@ -1575,14 +1575,67 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             && request.args()[1] != 0)
             .then(|| installed_signal_action(&self.state, libc::SIGCHLD));
         let identity = self.admitted_signal_identity();
-        let mut action = execute_basic_syscall_with_read_context(
-            &mut memory,
-            &mut self.state,
-            request,
-            self.current_user_stack_pointer,
-            self.output.as_mut(),
-            terminal_read.map(|context| (context, identity)),
-        );
+        // An open's host half runs with the table lock released, as
+        // pidfd_getfd's capture does: a fifo with no writer would
+        // otherwise stop every sibling, whichever open spelling the
+        // guest used. It installs only under the lock again, in the
+        // table as it is then, so a sibling's change is never
+        // overwritten.
+        let mut preset = None;
+        // Only a table another task shares takes this way. A program
+        // with one thread opens exactly as before, at the old cost.
+        if shared_files.is_some()
+            && self
+                .file_table_task_owner
+                .as_ref()
+                .is_some_and(|owner| Arc::strong_count(owner) > 1)
+            && let Some(prepared) =
+                prepare_open_request(&memory.view(), &mut self.state, request)
+        {
+                preset = Some(match prepared {
+                    PreparedOpen::Done(result) => result,
+                    PreparedOpen::Locked(open) => match run_host_open(&mut self.state, &open) {
+                        Ok((file, created)) => {
+                            finish_host_open(&mut self.state, &open, file, created)
+                        }
+                        Err(error) => error,
+                    },
+                    PreparedOpen::Host(open) => {
+                        shared_files.take();
+                        self.state.file_retirement.drain_unlocked();
+                        #[cfg(test)]
+                        run_one_shot_test_hook(&TABLE_RELEASED_TEST_HOOK);
+                        let opened = run_host_open(&mut self.state, &open);
+                        let mut guard =
+                            file_table.lock().expect("KVM file-table lock poisoned");
+                        let result = match guard.install(&mut self.state) {
+                            Ok(()) => match opened {
+                                Ok((file, created)) => {
+                                    finish_host_open(&mut self.state, &open, file, created)
+                                }
+                                Err(error) => error,
+                            },
+                            Err(error) => io_error(error),
+                        };
+                        shared_files = Some(guard);
+                        result
+                    }
+                });
+        }
+        let mut action = match preset {
+            Some(result) => SyscallAction::Continue {
+                result,
+                segment: None,
+            },
+            None => execute_basic_syscall_with_read_context(
+                &mut memory,
+                &mut self.state,
+                request,
+                self.current_user_stack_pointer,
+                self.output.as_mut(),
+                terminal_read.map(|context| (context, identity)),
+            ),
+        };
         if let Some(before) = sigchld_action_before {
             let after = installed_signal_action(&self.state, libc::SIGCHLD);
             if after != before {

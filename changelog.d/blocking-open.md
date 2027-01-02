@@ -1,0 +1,1 @@
+- reverie-linuxemu: opening a fifo no longer holds the descriptor table while it waits for a writer.

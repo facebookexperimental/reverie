@@ -369,8 +369,18 @@ impl FileTableState {
         // published for it, as install keeps a thread's own host fd: the same
         // entry identity is the same open description, so a fresh clone would
         // only add a dup now and a close when the old one retires.
-        let mut next =
-            Self::prepare_from_elf(state, same_stdin, Some(self)).map_err(publication_error)?;
+        // These copies are the backend's own. Where the soft limit
+        // leaves no room for one, the hard limit serves, as it does a
+        // receive; only that failure retries, so ordinary calls pay
+        // no limit change.
+        let prepared = Self::prepare_from_elf(state, same_stdin, Some(self));
+        let prepared = match prepared {
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                with_hard_nofile_limit(|| Self::prepare_from_elf(state, same_stdin, Some(self)))
+            }
+            prepared => prepared,
+        };
+        let mut next = prepared.map_err(publication_error)?;
         // What this publication retires: each published entry the guest
         // closed or replaced (one the task no longer has, or has anew in
         // `next`), and stdin when it changed. Every other task's copy of one
@@ -2207,6 +2217,13 @@ fn allocate_fd_object_identity<S: reverie::provider::AddressSpaceOwner>(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review descriptor insertion and identity allocation.
+pub(super) fn free_guest_descriptor<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Option<libc::c_int> {
+    (0..state_nofile_limit(state))
+        .find(|fd| !is_open_standard(state, *fd) && !state.files.copies().contains_key(fd))
+}
+
 pub(super) fn insert_file_with_flags<S: reverie::provider::AddressSpaceOwner>(
     state: &mut LoadedStaticElf<S>,
     file: std::fs::File,
@@ -2231,8 +2248,7 @@ pub(super) fn insert_file_with_identity<S: reverie::provider::AddressSpaceOwner>
 ) -> i64 {
     // Allocation runs under the table lock, where no copy is replaced, so
     // the search reads the copies without reaching any.
-    let Some(fd) = (0..state_nofile_limit(state))
-        .find(|fd| !is_open_standard(state, *fd) && !state.files.copies().contains_key(fd))
+    let Some(fd) = free_guest_descriptor(state)
     else {
         state.file_retirement.retire([file]);
         return negative_errno(libc::EMFILE);

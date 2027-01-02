@@ -568,6 +568,16 @@ pub(crate) fn host_vmsplice_read(fd: RawFd, buffers: &mut [Vec<u8>], flags: libc
     unsafe { libc::syscall(libc::SYS_vmsplice, fd, iovecs.as_ptr(), iovecs.len(), flags) }
 }
 
+/// A close-on-exec clone of a live descriptor, owned by the caller.
+pub(crate) fn host_clone_descriptor(fd: RawFd, minimum: RawFd) -> std::io::Result<std::fs::File> {
+    // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a clone this call owns.
+    let cloned = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };
+    if cloned < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(cloned) })
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;
@@ -618,3 +628,4 @@ mod host_pty_tests {
         );
     }
 }
+
