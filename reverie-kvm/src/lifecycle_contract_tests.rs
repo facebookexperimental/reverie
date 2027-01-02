@@ -44,6 +44,17 @@ use reverie::syscalls::Syscall;
 
 use crate::KvmBackend;
 
+static PROVIDER_ENTRIES: std::sync::Mutex<Vec<Kind>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts a lifecycle call crossing `LinuxProvider::execute`, apart
+/// from its record. A bypass that still opens a record can't satisfy
+/// this witness by doing so.
+pub(crate) fn provider_entry(number: u64) {
+    if let Ok(kind) = Kind::try_from(number as i64) {
+        PROVIDER_ENTRIES.lock().unwrap().push(kind);
+    }
+}
+
 /// Notes the backend preparing a forked or vforked process.
 pub(crate) fn effect_fork(share_address_space: bool, task: i32, child: i32) {
     let kind = if share_address_space {
@@ -333,6 +344,7 @@ fn lifecycle_contract_kvm() {
                 .unwrap();
             let closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             backend.set_lifecycle_observer(record_observer(closed.clone()));
+            PROVIDER_ENTRIES.lock().unwrap().clear();
             arm();
             let (_, code, stdout, stderr) = futures::executor::block_on(
                 backend.run_static_elf_with_tool::<LifecycleTool>(index as u8, true),
@@ -355,6 +367,21 @@ fn lifecycle_contract_kvm() {
                 &witness,
                 code,
                 &expected(mode, scenario),
+            );
+            // Exec rows cross twice: the initial image, then the scenario's exec.
+            let provider_entries = PROVIDER_ENTRIES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| **kind == scenario.kind())
+                .count();
+            assert_eq!(
+                provider_entries,
+                if mode == Mode::Nothing { 0 } else if scenario.kind() == Kind::Exec { 2 } else { 1 },
+                "KVM {} {} provider entries={provider_entries} for {:?}",
+                mode.name(),
+                scenario.name(),
+                scenario.kind()
             );
             let mut records = closed.lock().unwrap().clone();
             records.sort();

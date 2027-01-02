@@ -1439,6 +1439,8 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
         request: &ProviderRequest,
         memory: &mut GuestMemory,
     ) -> Result<ProviderOutcome> {
+        #[cfg(test)]
+        crate::lifecycle_contract_tests::provider_entry(request.number());
         // This adapter is bound to one task's executor, so a call for any
         // other task is a broken backend invariant, never a syscall result.
         // Every KvmGuest is built with the tid its executor was created with
