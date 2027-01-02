@@ -12052,7 +12052,7 @@ mod process_owner_tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(super) fn tls_module_images() -> Vec<TlsModuleImage> {
+    fn tls_module_images() -> Vec<TlsModuleImage> {
         unsafe extern "C" fn visit(
             info: *mut libc::dl_phdr_info,
             _size: usize,
