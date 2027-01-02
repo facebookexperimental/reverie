@@ -81,6 +81,11 @@ pub use notif::*;
 use syscalls::Errno;
 use syscalls::Sysno;
 
+/// One instruction-pointer range where the syscall number decides:
+/// the range, the numbers that take the first action, the number
+/// above which every call takes it too, and the action for the rest.
+type IpSyscallRange = (u64, u64, Vec<u32>, Option<u32>, Action, Action);
+
 /// Builder for creating seccomp filters.
 #[derive(Debug, Clone)]
 pub struct FilterBuilder {
@@ -96,12 +101,23 @@ pub struct FilterBuilder {
     /// Ranges of instruction pointer values.
     ip_ranges: Vec<(u64, u64, Action)>,
 
+    /// Ranges where the syscall number decides between two actions,
+    /// checked before `ip_ranges`.
+    ip_syscall_ranges: Vec<IpSyscallRange>,
+
     /// Exact instruction pointer values, checked before `ip_ranges`.
     instruction_pointers: Vec<(u64, Action)>,
 
     /// A second architecture whose syscalls take an action instead of killing
     /// the process.
     alternate_arch: Option<(TargetArch, Action)>,
+
+    /// Syscalls that take an action only where one argument is one of a
+    /// few values, checked before the plain syscall rules.
+    argument_rules: Vec<(Sysno, u32, Vec<u32>, Action)>,
+
+    /// Ranges of raw syscall numbers, checked before `argument_rules`.
+    syscall_number_ranges: Vec<(u32, u32, Action)>,
 }
 
 /// The target architecture.
@@ -219,8 +235,11 @@ impl FilterBuilder {
             default_action: Action::KillThread,
             syscalls: Default::default(),
             ip_ranges: Default::default(),
+            ip_syscall_ranges: Default::default(),
             instruction_pointers: Default::default(),
             alternate_arch: None,
+            argument_rules: Vec::new(),
+            syscall_number_ranges: Vec::new(),
         }
     }
 
@@ -267,6 +286,39 @@ impl FilterBuilder {
         self
     }
 
+    /// Takes `action` for `syscall` only where the low 32 bits of its
+    /// argument `index` are one of `values`, and leaves every other call
+    /// of that number to the plain syscall rules.
+    ///
+    /// This is how a filter traces the few `ioctl` requests it cares
+    /// about without stopping for every `ioctl` a guest makes. The
+    /// instruction-pointer rules still come first, so a call from an
+    /// allowed range stays allowed whatever its arguments are.
+    pub fn syscall_when_arg_is(
+        &mut self,
+        syscall: Sysno,
+        index: u32,
+        values: &[u32],
+        action: Action,
+    ) -> &mut Self {
+        self.argument_rules
+            .push((syscall, index, values.to_vec(), action));
+        self
+    }
+
+    /// Takes `action` for a raw syscall number in `begin <= nr < end`,
+    /// before the argument and plain syscall rules and after the
+    /// instruction-pointer ones.
+    ///
+    /// Raw numbers are the point: a whole foreign table, such as x32
+    /// under an x86-64 audit architecture, sits in one range that no
+    /// [`Sysno`] names, and listing its numbers one by one would go
+    /// stale as the kernel grows it.
+    pub fn syscall_number_range(&mut self, begin: u32, end: u32, action: Action) -> &mut Self {
+        self.syscall_number_ranges.push((begin, end, action));
+        self
+    }
+
     /// Lets syscalls of a second architecture take `action` instead of killing
     /// the process.
     ///
@@ -307,6 +359,31 @@ impl FilterBuilder {
         self
     }
 
+    /// In the range `begin <= ip < end`, takes `listed` for a syscall
+    /// number in `numbers` or above `above`, and `otherwise` for every
+    /// other number.
+    ///
+    /// This is how a filter lets its own injections run untraced from
+    /// one instruction while still stopping for the numbers a guest
+    /// must not be able to make from there. The plain syscall rules
+    /// can't say it, since the instruction-pointer rules come first and
+    /// a traced number would then stop at every address. Rules added
+    /// with this method are checked before every
+    /// [`FilterBuilder::ip_range`] rule, and a match is decided here.
+    pub fn ip_range_syscall_numbers(
+        &mut self,
+        begin: u64,
+        end: u64,
+        numbers: Vec<u32>,
+        above: Option<u32>,
+        listed: Action,
+        otherwise: Action,
+    ) -> &mut Self {
+        self.ip_syscall_ranges
+            .push((begin, end, numbers, above, listed, otherwise));
+        self
+    }
+
     /// Adds multiple IP ranges. This is equivalent to calling
     /// [`FilterBuilder::ip_range`] multiple times.
     pub fn ip_ranges<I>(&mut self, ranges: I) -> &mut Self
@@ -330,11 +407,26 @@ impl FilterBuilder {
             }
         }
 
-        if !self.instruction_pointers.is_empty() || !self.ip_ranges.is_empty() {
+        if !self.instruction_pointers.is_empty()
+            || !self.ip_ranges.is_empty()
+            || !self.ip_syscall_ranges.is_empty()
+        {
             LOAD_SYSCALL_IP().into_bpf(&mut filter);
 
             for (ip, action) in &self.instruction_pointers {
                 IP_EQ(*ip, (*action).into()).into_bpf(&mut filter);
+            }
+
+            for (begin, end, numbers, above, listed, otherwise) in &self.ip_syscall_ranges {
+                IP_RANGE_SYSCALL_NUMBERS(
+                    *begin,
+                    *end,
+                    numbers.clone(),
+                    *above,
+                    (*listed).into(),
+                    (*otherwise).into(),
+                )
+                .into_bpf(&mut filter);
             }
 
             for (begin, end, action) in &self.ip_ranges {
@@ -342,9 +434,21 @@ impl FilterBuilder {
             }
         }
 
-        if !self.syscalls.is_empty() {
+        if !self.syscall_number_ranges.is_empty()
+            || !self.argument_rules.is_empty()
+            || !self.syscalls.is_empty()
+        {
             // Load the syscall number.
             LOAD_SYSCALL_NR.into_bpf(&mut filter);
+
+            for (begin, end, action) in &self.syscall_number_ranges {
+                SYSCALL_NUMBER_RANGE(*begin, *end, (*action).into()).into_bpf(&mut filter);
+            }
+
+            for (syscall, index, values, action) in &self.argument_rules {
+                SYSCALL_ARG_EQ(*syscall, *index, values.clone(), (*action).into())
+                    .into_bpf(&mut filter);
+            }
 
             for (syscall, action) in &self.syscalls {
                 SYSCALL(*syscall, (*action).into()).into_bpf(&mut filter);
@@ -439,6 +543,31 @@ mod tests {
             .ip_range(0x7100_0002, 0x7100_0003, Action::Allow);
         let range_only = self::words(&range_only.build());
         assert_eq!(words[12..], range_only[7..]);
+    }
+
+    /// A raw-number range sits between the number load and the plain
+    /// rules, and a filter without one emits nothing new.
+    #[test]
+    fn a_syscall_number_range_is_exact_and_unset_emits_nothing_new() {
+        let mut plain = FilterBuilder::new();
+        plain
+            .target_arch(TargetArch::x86_64)
+            .default_action(Action::Allow)
+            .syscall(Sysno::getpid, Action::Trace(0));
+        let mut ranged = plain.clone();
+        ranged.syscall_number_range(0x4000_0000, 0x8000_0000, Action::Errno(Errno::ENOSYS));
+        let plain = words(&plain.build());
+        let ranged = words(&ranged.build());
+        assert_eq!(ranged[..4], plain[..4], "arch check and number load");
+        assert_eq!(
+            ranged[4..7],
+            [
+                (0x35, 0, 2, 0x4000_0000),
+                (0x35, 1, 0, 0x8000_0000),
+                (0x06, 0, 0, 0x0005_0000 | Errno::ENOSYS.into_raw() as u32),
+            ]
+        );
+        assert_eq!(ranged[7..], plain[4..]);
     }
 
     #[cfg(target_arch = "x86_64")]

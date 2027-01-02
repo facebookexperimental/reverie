@@ -49,7 +49,6 @@ const SECCOMP_DATA_OFFSET_ARCH: u32 = 4;
 const SECCOMP_DATA_OFFSET_IP: u32 = 8;
 
 /// Offset of `seccomp_data::args` in bytes.
-#[allow(unused)]
 const SECCOMP_DATA_OFFSET_ARGS: u32 = 16;
 
 #[cfg(target_endian = "little")]
@@ -422,7 +421,15 @@ instruction! {
         action;
     }
 
-    fn IP_RANGE64(blo: u32, bhi: u32, elo: u32, ehi: u32, action: sock_filter) {
+}
+
+/// `IP_RANGE`'s comparison, with `on_match` as the instructions a match
+/// runs. Every instruction of `on_match` must return from the filter or
+/// jump within the block, since the instruction after it is the
+/// no-match exit. The jump offsets that reach that exit grow with the
+/// block, which is why the block's length is part of the comparison.
+fn IP_RANGE64(blo: u32, bhi: u32, elo: u32, ehi: u32, on_match: Vec<sock_filter>) -> impl ByteCode {
+    move |filter: &mut Filter| {
         // Most of the complexity below is caused by seccomp-bpf only being able
         // to operate on `u32` values. We also can't reuse `JGE64` and `JLE64`
         // because the jump offsets would be incorrect.
@@ -431,39 +438,112 @@ instruction! {
         // M[0] and M[1] hold `ip.lo` and `ip.hi`. Every exit restores
         // `ip.hi` to the accumulator for the next rule. The instructions are
         // numbered in the comments; a jump offset `n` from instruction `i`
-        // lands on `i + 1 + n`.
+        // lands on `i + 1 + n`. NOMATCH sits at `10 + on_match.len()`, so
+        // each offset that reaches it carries `extra`.
+        // The largest offset is `9 + extra`, and a jump offset is a
+        // byte, so the block may hold at most 247 instructions. Each
+        // offset is added with a check rather than trusted to that
+        // arithmetic: a release build would otherwise wrap a longer
+        // block's jumps and build a wrong filter silently.
+        let extra = u8::try_from(
+            on_match
+                .len()
+                .checked_sub(1)
+                .expect("a match block of at least one instruction"),
+        )
+        .expect("a match block of at most 247 instructions");
+        let nomatch = |offset: u8| {
+            offset
+                .checked_add(extra)
+                .expect("a match block of at most 247 instructions")
+        };
 
         // STEP1: if (ip < begin) goto NOMATCH;
 
         // 0: if (ip.hi > begin.hi) goto STEP2;
-        BPF_JUMP(BPF_JMP + BPF_JGT + BPF_K, bhi, 4 /* goto STEP2 */, 0);
+        BPF_JUMP(BPF_JMP + BPF_JGT + BPF_K, bhi, 4 /* goto STEP2 */, 0).into_bpf(filter);
         // 1: if (ip.hi != begin.hi) goto NOMATCH; (ip.hi < begin.hi)
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, bhi, 0, 9 /* goto NOMATCH */);
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, bhi, 0, nomatch(9)).into_bpf(filter);
         // 2: Load M[0] to operate on the low bits of the IP.
-        BPF_STMT(BPF_LD + BPF_MEM, 0);
+        BPF_STMT(BPF_LD + BPF_MEM, 0).into_bpf(filter);
         // 3: if (ip.lo < begin.lo) goto NOMATCH;
-        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, blo, 0, 7 /* goto NOMATCH */);
+        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, blo, 0, nomatch(7)).into_bpf(filter);
         // 4: Load M[1] because STEP2 expects the high bits of the IP.
-        BPF_STMT(BPF_LD + BPF_MEM, 1);
+        BPF_STMT(BPF_LD + BPF_MEM, 1).into_bpf(filter);
 
         // STEP2: if (ip >= end) goto NOMATCH;
 
         // 5: if (ip.hi > end.hi) goto NOMATCH;
-        BPF_JUMP(BPF_JMP + BPF_JGT + BPF_K, ehi, 5 /* goto NOMATCH */, 0);
+        BPF_JUMP(BPF_JMP + BPF_JGT + BPF_K, ehi, nomatch(5), 0).into_bpf(filter);
         // 6: if (ip.hi != end.hi) goto MATCH; (ip.hi < end.hi)
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ehi, 0, 3 /* goto MATCH */);
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ehi, 0, 3 /* goto MATCH */).into_bpf(filter);
         // 7: Load M[0]: the high halves are equal, so compare the low halves.
-        BPF_STMT(BPF_LD + BPF_MEM, 0);
+        BPF_STMT(BPF_LD + BPF_MEM, 0).into_bpf(filter);
         // 8: if (ip.lo >= end.lo) goto NOMATCH;
-        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, elo, 2 /* goto NOMATCH */, 0);
+        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, elo, nomatch(2), 0).into_bpf(filter);
         // 9: Load M[1] again after we loaded M[0].
-        BPF_STMT(BPF_LD + BPF_MEM, 1);
+        BPF_STMT(BPF_LD + BPF_MEM, 1).into_bpf(filter);
 
-        // 10: MATCH: Take the action.
-        action;
+        // 10: MATCH.
+        for instruction in on_match {
+            instruction.into_bpf(filter);
+        }
 
-        // 11: NOMATCH: Load M[1], the high bits of the IP, for the next rule.
-        BPF_STMT(BPF_LD + BPF_MEM, 1);
+        // NOMATCH: Load M[1], the high bits of the IP, for the next rule.
+        BPF_STMT(BPF_LD + BPF_MEM, 1).into_bpf(filter);
+    }
+}
+
+/// Takes `action` where the accumulator holds a raw syscall number in
+/// `begin <= nr < end`. Anything else falls through with the number
+/// still in the accumulator, so the rules after this one still decide
+/// it.
+///
+/// Precondition: the syscall number must be loaded first.
+pub fn SYSCALL_NUMBER_RANGE(begin: u32, end: u32, action: sock_filter) -> impl ByteCode {
+    move |filter: &mut Filter| {
+        // if (nr < begin) goto NEXT;
+        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, begin, 0, 2).into_bpf(filter);
+        // if (nr >= end) goto NEXT;
+        BPF_JUMP(BPF_JMP + BPF_JGE + BPF_K, end, 1, 0).into_bpf(filter);
+        action.into_bpf(filter);
+        // NEXT: the next rule, with nr still loaded.
+    }
+}
+
+/// Takes `action` where the accumulator names syscall `nr` and the low
+/// 32 bits of its argument `index` are one of `values`. Anything else
+/// falls through with the syscall number in the accumulator again, so
+/// the plain syscall rules still decide it.
+///
+/// The low half is the right half to compare: an argument this rule is
+/// for, such as an `ioctl` request, is an `unsigned int` in the kernel,
+/// and a guest that sets the high bits hasn't changed the request.
+///
+/// Precondition: the syscall number must be loaded first.
+pub fn SYSCALL_ARG_EQ(
+    nr: Sysno,
+    index: u32,
+    values: Vec<u32>,
+    action: sock_filter,
+) -> impl ByteCode {
+    move |filter: &mut Filter| {
+        // if (nr != wanted) goto NEXT; each value takes two instructions,
+        // and the argument load and the reload bracket them.
+        let skip =
+            u8::try_from(values.len() * 2 + 1).expect("an argument rule names at most 127 values");
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, nr as i32 as u32, 0, skip).into_bpf(filter);
+        #[cfg(target_endian = "little")]
+        let offset = SECCOMP_DATA_OFFSET_ARGS + index * 8;
+        #[cfg(target_endian = "big")]
+        let offset = SECCOMP_DATA_OFFSET_ARGS + index * 8 + 4;
+        BPF_STMT(BPF_LD + BPF_W + BPF_ABS, offset).into_bpf(filter);
+        for value in values {
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, value, 0, 1).into_bpf(filter);
+            action.into_bpf(filter);
+        }
+        // NEXT: the syscall number again, for the rules after this one.
+        LOAD_SYSCALL_NR.into_bpf(filter);
     }
 }
 
@@ -508,7 +588,43 @@ pub fn IP_RANGE(begin: u64, end: u64, action: sock_filter) -> impl ByteCode {
     let end_lo = end as u32;
     let end_hi = (end >> 32) as u32;
 
-    IP_RANGE64(begin_lo, begin_hi, end_lo, end_hi, action)
+    IP_RANGE64(begin_lo, begin_hi, end_lo, end_hi, vec![action])
+}
+
+/// `IP_RANGE` with the syscall number read on a match: a number in
+/// `numbers`, or above `above` where one is given, takes `listed`, and
+/// every other number takes `otherwise`. Both actions return from the
+/// filter, so a match is decided here and nothing falls through to the
+/// plain syscall rules. Outside the range the filter goes on exactly
+/// as `IP_RANGE` leaves it.
+///
+/// Precondition: The instruction pointer must be loaded with
+/// [`LOAD_SYSCALL_IP`] first.
+pub fn IP_RANGE_SYSCALL_NUMBERS(
+    begin: u64,
+    end: u64,
+    numbers: Vec<u32>,
+    above: Option<u32>,
+    listed: sock_filter,
+    otherwise: sock_filter,
+) -> impl ByteCode {
+    let mut on_match = vec![LOAD_SYSCALL_NR];
+    if let Some(above) = above {
+        on_match.push(BPF_JUMP(BPF_JMP + BPF_JGT + BPF_K, above, 0, 1));
+        on_match.push(listed);
+    }
+    for nr in numbers {
+        on_match.push(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, nr, 0, 1));
+        on_match.push(listed);
+    }
+    on_match.push(otherwise);
+    IP_RANGE64(
+        begin as u32,
+        (begin >> 32) as u32,
+        end as u32,
+        (end >> 32) as u32,
+        on_match,
+    )
 }
 
 #[cfg(test)]
@@ -729,6 +845,30 @@ mod tests {
             run(&filter, nr, AUDIT_ARCH_X86_64 ^ 1, 0x7100_0002),
             libc::SECCOMP_RET_KILL_PROCESS
         );
+    }
+
+    /// A match block's jumps are bytes, so the longest block that fits
+    /// still lands on the no-match exit and the first one that doesn't
+    /// is refused while the filter is built. Without the checked
+    /// addition a release build wrapped `9 + extra` and built a filter
+    /// whose no-match jumps landed inside the block.
+    #[test]
+    fn a_match_block_that_would_wrap_a_jump_is_refused() {
+        let filter = |len: usize| {
+            let mut filter = Filter::new();
+            LOAD_SYSCALL_IP().into_bpf(&mut filter);
+            IP_RANGE64(0x7100_0002, 0, 0x7100_0003, 0, vec![ALLOW; len]).into_bpf(&mut filter);
+            BPF_STMT(BPF_RET + BPF_K, RET_MATCH).into_bpf(&mut filter);
+            filter
+        };
+        // 247 instructions: the largest offset is exactly 255, a match
+        // returns from the block, and a no-match lands past it.
+        let fits = filter(247);
+        assert_eq!(run(&fits, 0, AUDIT_ARCH_X86_64, 0x7100_0002), RET_ALLOW);
+        assert_eq!(run(&fits, 0, AUDIT_ARCH_X86_64, 0x40_1000), RET_MATCH);
+        assert_eq!(run(&fits, 0, AUDIT_ARCH_X86_64, 0x1_7100_0002), RET_MATCH);
+        let refused = std::panic::catch_unwind(|| filter(248));
+        assert!(refused.is_err(), "248 instructions would wrap a jump");
     }
 
     /// The kernel's verdict on `getppid` from return address `ip` under
