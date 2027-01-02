@@ -67,6 +67,10 @@ struct TestInner {
         (Option<u8>, u16, Option<reverie::provider::MappingIdentity>),
     >,
     identity_end: u64,
+    pending: Option<reverie::provider::MemoryFailure>,
+    deferred: usize,
+    queued_notifications: usize,
+    notifications: usize,
 }
 
 /// Test-only guest memory that shares through an `Arc`, so two executors can
@@ -158,6 +162,10 @@ impl TestMemory {
                     watched: false,
                     described: Default::default(),
                     identity_end: 0,
+                    pending: None,
+                    deferred: 0,
+                    queued_notifications: 0,
+                    notifications: 0,
                 }),
             }),
             base,
@@ -438,6 +446,11 @@ impl GuestMemoryAccess for TestMemory {
         }
         let length = self.prefix(&state, address, source.len(), true);
         self.copy_out(address, &source[..length]);
+        drop(state);
+        if length != 0 && self.pages_in(address, length as u64).iter().any(|&p| self.lock().shared_file[p]) {
+            let mut state = self.lock();
+            if state.deferred == 0 { state.notifications += 1; } else { state.queued_notifications += 1; }
+        }
         Ok(length)
     }
 
@@ -2196,11 +2209,11 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
     fn downgrade(&self) -> Self::Weak {
         (Arc::downgrade(&self.inner), self.base, self.geometry)
     }
-    type Deferred<'a> = ();
+    type Deferred<'a> = TestDeferred;
     fn rebind_from(&mut self, other: &Self) {
         *self = other.clone();
     }
-    fn defer_notifications(&self) {}
+    fn defer_notifications(&self) -> TestDeferred { self.lock().deferred += 1; TestDeferred(self.clone()) }
     fn empty_like(&self) -> Result<Self, TestMemoryError> {
         let mut m = Self::new();
         m.base = self.base;
@@ -2208,6 +2221,9 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         Ok(m)
     }
     fn capture_failure(&self, error: TestMemoryError) -> TestMemoryError {
+        if let Some(failure) = error.memory_failure().filter(|f| !f.is_guest_fault()) {
+            self.lock().pending.get_or_insert(failure);
+        }
         error
     }
     fn is_borrowed(&self) -> bool {
@@ -2218,7 +2234,7 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         Ok(None)
     }
     fn pending_failure(&self) -> Option<TestMemoryError> {
-        None
+        self.lock().pending.map(|_| TestMemoryError(crate::Error::SharedFileCapability { operation: "pending", reason: "the second memory captured a refusal" }))
     }
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         Some(Self {
@@ -2360,4 +2376,35 @@ fn checked_dispatch_runs_on_the_loaded_second_memory() {
         executor.execute_checked(&request, &memory).unwrap() as u64,
         expected
     );
+}
+
+struct TestDeferred(TestMemory);
+impl Drop for TestDeferred {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.deferred -= 1;
+        if state.deferred == 0 {
+            state.notifications += state.queued_notifications;
+            state.queued_notifications = 0;
+        }
+    }
+}
+
+#[test]
+fn the_second_memory_poisons_entry_and_defers_a_truncated_shared_copy() {
+    let memory = TestMemory::new();
+    let at = TEST_BASE + 4 * PAGE_SIZE;
+    memory.map(at, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    memory.lock().shared_file[4] = true;
+    {
+        let _scope = memory.defer_notifications();
+        assert_eq!(memory.copy_to_user_prefix(at + PAGE_SIZE - 2, b"wxyz").unwrap(), 2);
+        assert_eq!(memory.lock().notifications, 0, "notification waits for the scope");
+    }
+    assert_eq!(memory.lock().notifications, 1);
+    let refusal = TestMemoryError(crate::Error::SharedFileCapability { operation: "copy", reason: "test" });
+    let _ = memory.capture_failure(refusal);
+    let pending = memory.pending_failure().expect("entry stays poisoned");
+    assert_eq!(pending.memory_failure(), Some(reverie::provider::MemoryFailure::SharedFileCapability));
+    assert!(!pending.is_guest_fault());
 }
