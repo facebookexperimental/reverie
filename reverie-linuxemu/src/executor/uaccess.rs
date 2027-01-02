@@ -420,26 +420,83 @@ pub(super) fn read_c_string<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     address: u64,
     limit: usize,
 ) -> Result<Vec<u8>, ReadCStringError> {
-    // Aligned blocks never cross into the next page, which may not be mapped
-    // when the string ends before it.
-    const BLOCK: u64 = 64;
-    let mut result = Vec::new();
-    while result.len() < limit {
-        let address = address
-            .checked_add(result.len() as u64)
-            .ok_or(ReadCStringError::Fault)?;
-        let block = (BLOCK - address % BLOCK) as usize;
-        let start = result.len();
-        result.resize(start + block.min(limit - start), 0);
-        memory
-            .read_exact(address, &mut result[start..])
-            .map_err(|_| ReadCStringError::Fault)?;
-        if let Some(end) = result[start..].iter().position(|byte| *byte == 0) {
-            result.truncate(start + end);
-            return Ok(result);
+    PageReader::new(memory).c_string(address, limit)
+}
+
+/// Reads guest memory by the page, and keeps the last page. To find a page
+/// costs far more than to copy one, and the strings of an exec lie side by
+/// side. A page is readable as a whole or not at all, so that no string fails
+/// for a byte past its end.
+struct PageReader<'m, M> {
+    memory: &'m M,
+    /// The address of the page in `bytes`, if there is one.
+    page: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+impl<'m, M: GuestMemoryAccess<Error: crate::RunMemoryError>> PageReader<'m, M> {
+    fn new(memory: &'m M) -> Self {
+        Self {
+            memory,
+            page: None,
+            bytes: vec![0; PAGE_SIZE as usize],
         }
     }
-    Err(ReadCStringError::NameTooLong)
+
+    /// The bytes from `address` to the end of its page.
+    fn rest_of_page(&mut self, address: u64) -> Result<&[u8], M::Error> {
+        let offset = address % PAGE_SIZE;
+        let page = address - offset;
+        if self.page != Some(page) {
+            self.page = None;
+            self.memory.read_exact(page, &mut self.bytes)?;
+            self.page = Some(page);
+        }
+        Ok(&self.bytes[offset as usize..])
+    }
+
+    fn c_string(&mut self, address: u64, limit: usize) -> Result<Vec<u8>, ReadCStringError> {
+        let mut result = Vec::new();
+        while result.len() < limit {
+            let rest = address
+                .checked_add(result.len() as u64)
+                .and_then(|address| self.rest_of_page(address).ok())
+                .ok_or(ReadCStringError::Fault)?;
+            let rest = &rest[..rest.len().min(limit - result.len())];
+            let end = rest.iter().position(|byte| *byte == 0);
+            result.extend_from_slice(&rest[..end.unwrap_or(rest.len())]);
+            if end.is_some() {
+                return Ok(result);
+            }
+        }
+        Err(ReadCStringError::NameTooLong)
+    }
+
+    /// The pointers of a NULL-terminated array, E2BIG past `limit` of them. A
+    /// null `address` is an empty array, as Linux takes it for an exec.
+    fn pointers(&mut self, address: u64, limit: usize) -> Result<Vec<u64>, i64> {
+        let mut result = Vec::new();
+        if address == 0 {
+            return Ok(result);
+        }
+        let fault = || negative_errno(libc::EFAULT);
+        while result.len() <= limit {
+            let address = address
+                .checked_add(8 * result.len() as u64)
+                .ok_or_else(fault)?;
+            let rest = self.rest_of_page(address).map_err(|_| fault())?;
+            let pointer = match rest.first_chunk() {
+                Some(pointer) => u64::from_le_bytes(*pointer),
+                // It goes on in the next page.
+                None => read_guest_struct(self.memory, address)?,
+            };
+            if pointer == 0 {
+                return Ok(result);
+            }
+            result.push(pointer);
+        }
+        Err(negative_errno(libc::E2BIG))
+    }
 }
 
 /// The argument and environment strings of an exec of `filename`, within
@@ -459,16 +516,17 @@ pub(super) fn read_exec_strings<M: GuestMemoryAccess<Error: crate::RunMemoryErro
 
     let errno = |errno: reverie::Errno| negative_errno(errno.into_raw());
     let most = StringRoom::total(STACK_LIMIT) / 8;
-    let argv = read_pointers(memory, argv, most)?;
-    let envp = read_pointers(memory, envp, most)?;
+    let mut memory = PageReader::new(memory);
+    let argv = memory.pointers(argv, most)?;
+    let envp = memory.pointers(envp, most)?;
     let mut room = StringRoom::new(STACK_LIMIT, filename, argv.len(), envp.len()).map_err(errno)?;
     let mut read = |pointers: Vec<u64>| {
         let strings = pointers.into_iter().rev().map(|pointer| {
-            let bytes =
-                read_c_string(memory, pointer, room.next()).map_err(|error| match error {
-                    ReadCStringError::Fault => negative_errno(libc::EFAULT),
-                    ReadCStringError::NameTooLong => negative_errno(libc::E2BIG),
-                })?;
+            let string = memory.c_string(pointer, room.next());
+            let bytes = string.map_err(|error| match error {
+                ReadCStringError::Fault => negative_errno(libc::EFAULT),
+                ReadCStringError::NameTooLong => negative_errno(libc::E2BIG),
+            })?;
             room.take(bytes.len()).map_err(errno)?;
             String::from_utf8(bytes).map_err(|_| negative_errno(libc::EINVAL))
         });
@@ -484,34 +542,11 @@ pub(super) fn read_exec_strings<M: GuestMemoryAccess<Error: crate::RunMemoryErro
     Ok((argv, envp, room))
 }
 
-/// The pointers of a NULL-terminated array, E2BIG past `limit` of them. A null
-/// `address` is an empty array, as Linux takes it for an exec.
-fn read_pointers<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
-    memory: &M,
-    address: u64,
-    limit: usize,
-) -> Result<Vec<u64>, i64> {
-    let mut result = Vec::new();
-    if address == 0 {
-        return Ok(result);
-    }
-    while result.len() <= limit {
-        let pointer = address
-            .checked_add(8 * result.len() as u64)
-            .ok_or_else(|| negative_errno(libc::EFAULT))?;
-        match read_guest_struct::<u64>(memory, pointer)? {
-            0 => return Ok(result),
-            pointer => result.push(pointer),
-        }
-    }
-    Err(negative_errno(libc::E2BIG))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The reader takes blocks, and answers as one that takes single bytes.
+    /// The reader takes pages, and answers as one that takes single bytes.
     #[test]
     fn a_c_string_is_read_to_its_nul_and_no_further_than_its_page() {
         let size = 2 * PAGE_SIZE as usize;
@@ -546,6 +581,46 @@ mod tests {
             }
         }
         assert!(answers.iter().all(|count| *count > 10), "{answers:?}");
+    }
+
+    /// Strings and pointers that lie in one page cost one read of guest memory.
+    #[test]
+    fn a_page_reader_reads_again_only_for_another_page() {
+        let memory = GuestMemory::new(0, 0x4000).unwrap();
+        let write = |at: u64, bytes: &[u8]| {
+            assert_eq!(write_bytes(&ProviderMemory(&memory), at, bytes), 0);
+        };
+        write(0x1000, b"a\0bb\0");
+        write(0x2100, b"c\0");
+        // An array may start anywhere, so that a pointer lies in two pages.
+        let array: Vec<u8> = [0x1122_3344_5566_7788_u64, 7, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        write(0x1ffc, &array);
+
+        let view = ProviderMemory(&memory);
+        let mut reader = PageReader::new(&view);
+        let mut string = |at: u64| reader.c_string(at, 100).map_err(read_c_string_errno);
+        assert_eq!(string(0x1002), Ok(b"bb".to_vec()));
+        write(0x1000, b"x\0yy\0");
+        assert_eq!(string(0x1000), Ok(b"a".to_vec()));
+        assert_eq!(string(0x2100), Ok(b"c".to_vec()));
+        assert_eq!(string(0x1002), Ok(b"yy".to_vec()));
+        // A page that can't be read leaves none behind.
+        assert_eq!(string(0x4000), Err(negative_errno(libc::EFAULT)));
+        write(0x1000, b"z\0");
+        assert_eq!(string(0x1000), Ok(b"z".to_vec()));
+
+        assert_eq!(
+            reader.pointers(0x1ffc, 2),
+            Ok(vec![0x1122_3344_5566_7788, 7])
+        );
+        assert_eq!(reader.pointers(0x1ffc, 1), Err(negative_errno(libc::E2BIG)));
+        assert_eq!(
+            reader.pointers(0x3ffc, 10),
+            Err(negative_errno(libc::EFAULT))
+        );
     }
 
     /// The limits to the byte. Linux 7.1 was seen to start a program at each
