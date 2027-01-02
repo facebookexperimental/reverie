@@ -1625,3 +1625,6 @@ fn own_vdso_syscall_offset() -> io::Result<u64> {
         .ok_or_else(|| io::Error::other("no syscall instruction in the vDSO"))
 }
 
+#[cfg(test)]
+#[path = "exec_attach/real_exec_tests.rs"]
+mod real_exec_tests;
