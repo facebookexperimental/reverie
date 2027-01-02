@@ -12,7 +12,7 @@ use super::*;
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 pub(super) fn ioctl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -289,7 +289,7 @@ fn ficlone<S: reverie::provider::AddressSpaceOwner>(
     zero_or_errno(crate::r#unsafe::host_ficlone(dest_host, source_host))
 }
 
-fn fionbio<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn fionbio<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
@@ -370,7 +370,7 @@ const KERNEL_TERMIOS2_SIZE: usize = 44;
 // TODO-HUMAN-REVIEW(PR-332): Review forwarding fixed-size terminal-query
 // ioctls to the real host descriptor.
 fn forward_terminal_ioctl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -482,7 +482,7 @@ fn own_pty<S: reverie::provider::AddressSpaceOwner>(
 /// terminals only the master check is kept ahead of the copy, as the pty
 /// ioctl itself does it; other command-specific orders aren't claimed.
 fn forward_terminal_input<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

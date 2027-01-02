@@ -569,7 +569,7 @@ pub fn conventional_exit_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().expect("signaled status has a signal"))
 }
 
-fn guest_host_address<M: GuestMemoryAccess<Error = crate::Error>>(
+fn guest_host_address<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     guest_address: u64,
     length: usize,
@@ -588,7 +588,7 @@ fn guest_host_address<M: GuestMemoryAccess<Error = crate::Error>>(
 /// base update (from `arch_prctl`) and the exit code (from `exit`/`exit_group`).
 /// This lets a Reverie tool's `tail_inject` drive the same guest-kernel that
 /// `reverie_kvm::KvmBackend::run_static_elf` uses directly.
-pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error = crate::Error> = GuestMemory>
+pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError> = GuestMemory>
 {
     pub state: LoadedStaticElf<S>,
     task_generation: u64,

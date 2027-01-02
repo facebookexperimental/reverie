@@ -77,7 +77,7 @@ fn classify_shared_mmap_file<S: reverie::provider::AddressSpaceOwner>(
 // https://github.com/rrnewton/reverie/issues/891
 pub(super) fn mmap_with_shared_files<
     'a,
-    M: Mappings<Error = crate::Error> + AddressSpace,
+    M: Mappings<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &'a M,
@@ -310,7 +310,7 @@ pub(super) fn mmap_with_shared_files<
                 max_writable: status & libc::O_ACCMODE == libc::O_RDWR && !sealed_write,
                 cursors: Some(cursors),
             },
-        )?;
+        ).map_err(Into::into)?;
         // The view's protection, which the publication gave as access alone,
         // and what it maps, for the list of mappings (`mapping_list`).
         memory.describe_backed(
@@ -390,7 +390,7 @@ pub(super) fn mmap_with_shared_files<
                     shared_anonymous: is_anonymous && is_shared,
                 }),
             },
-        )?;
+        ).map_err(Into::into)?;
         memory.describe_backed(
             UserAddress::new(address),
             length as u64,

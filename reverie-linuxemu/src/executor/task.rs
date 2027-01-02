@@ -609,7 +609,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(state: LoadedStaticElf<S>, capture_output: bool) -> Self {
         let output = capture_output.then(CapturedOutput::default);
@@ -1384,7 +1384,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     /// Retain an unpolled child consumer. The outer owner must publish the
     /// parent failure before taking and polling these futures outside callbacks.
     pub fn retain_unstarted_tool_cleanup(&mut self, cleanup: UnstartedToolCleanup) {
@@ -1826,7 +1826,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                 Err(error) => {
                     return exec_image_load_error(
                         "reading the new image's program interpreter path",
-                        &error,
+                        &error.into(),
                         &mut self.unsupported_refusal,
                     );
                 }
@@ -1856,7 +1856,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
                     (reverie::provider::Arena::backing_end(&memory.view())
                         - reverie::provider::Arena::backing_base(&memory.view()))
                         as usize,
-                    &error,
+                    &error.into(),
                 ));
                 return negative_errno(libc::ENOMEM);
             }
@@ -2712,7 +2712,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             #[cfg(any(test, feature = "test-support"))]
             crate::memory::vfork_window_steps::note("clear");
         }
-        let wake = reverie::provider::AddressSpaceOwner::end_borrow(child)?;
+        let wake = reverie::provider::AddressSpaceOwner::end_borrow(child).map_err(Into::into)?;
         if let (Some(address), Some(parent)) = (clear_child_tid, wake) {
             let _ = futex(
                 &parent.view(),
@@ -3105,7 +3105,7 @@ pub(crate) struct ParkedChildren {
     pub(crate) orphans: Vec<i32>,
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ParkedRoot for ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ParkedRoot for ElfExecutor<S> {
     fn join_after_failure(&mut self) {
         let _ = self.join_child_processes_after_failure();
     }
@@ -3212,7 +3212,7 @@ impl RunAdmission {
         )
     }
 
-    pub fn root<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>>(
+    pub fn root<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
         &self,
         executor: ElfExecutor<S>,
     ) -> RunningRoot<S> {
@@ -3258,14 +3258,14 @@ impl Drop for RunAdmission {
 /// thread it has not reaped. Instead this releases the root's descriptors, as
 /// its exit would, so no child waits on them, and parks the executor, with
 /// every child it owns, in its backend's `AbandonedRuns`.
-pub struct RunningRoot<S: reverie::provider::AddressSpaceOwner<Error = crate::Error> = GuestMemory>
+pub struct RunningRoot<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError> = GuestMemory>
 {
     pub(super) executor: Option<ElfExecutor<S>>,
     pub(super) runs: Arc<Mutex<AbandonedRuns>>,
     pub(super) reaper: DroppedRunReaper,
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> RunningRoot<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> RunningRoot<S> {
     /// The run returned, so its root has already joined its children.
     pub fn returned(mut self) -> ElfExecutor<S> {
         self.executor
@@ -3274,7 +3274,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> RunningRoot<
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> std::ops::Deref
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> std::ops::Deref
     for RunningRoot<S>
 {
     type Target = ElfExecutor<S>;
@@ -3286,7 +3286,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> std::ops::De
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> std::ops::DerefMut
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> std::ops::DerefMut
     for RunningRoot<S>
 {
     fn deref_mut(&mut self) -> &mut ElfExecutor<S> {
@@ -3296,7 +3296,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> std::ops::De
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> Drop for RunningRoot<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> Drop for RunningRoot<S> {
     fn drop(&mut self) {
         if let Some(mut executor) = self.executor.take() {
             executor.release_files_on_exit();
@@ -3482,7 +3482,7 @@ impl Drop for DroppedRunReaper {
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> Drop for ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> Drop for ElfExecutor<S> {
     fn drop(&mut self) {
         if self.terminal_cleanup.is_some() {
             self.release_files_on_exit();
@@ -3612,7 +3612,7 @@ pub(super) struct CloneRequest {
     pub(super) tls: Option<u64>,
 }
 
-pub(super) fn read_clone3<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn read_clone3<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     size: u64,

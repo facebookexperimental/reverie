@@ -15,7 +15,7 @@ use super::*;
 // and its guest fd is allocated deterministically, so the result carries no host
 // pid/address/time; the host kernel validates flags and the name length.
 pub(super) fn memfd_create<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -139,7 +139,7 @@ pub(super) fn ftruncate<S: reverie::provider::AddressSpaceOwner>(
 
 // TODO-HUMAN-REVIEW(PR-136): Review held-descriptor path truncate delegation.
 pub(super) fn truncate<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -372,7 +372,7 @@ pub(super) fn sync_file_range<S: reverie::provider::AddressSpaceOwner>(
 }
 
 pub(super) fn open<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -383,7 +383,7 @@ pub(super) fn open<
 }
 
 pub(super) fn openat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -409,7 +409,7 @@ pub(super) fn openat<
 // existing create/procfs/umask handling so the behavior matches the equivalent
 // `open`/`openat` call exactly.
 pub(super) fn creat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -421,7 +421,7 @@ pub(super) fn creat<
 }
 
 fn open_file<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1371,7 +1371,7 @@ fn ensure_mutation_dirfd_not_synthetic_procfs<S: reverie::provider::AddressSpace
 }
 
 pub(super) fn read_path_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1391,7 +1391,7 @@ pub(super) fn read_path_at<
 }
 
 pub(super) fn mkdir_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1416,7 +1416,7 @@ pub(super) fn mkdir_at<
 
 // TODO-HUMAN-REVIEW(PR-136): Review last-link identity downgrade semantics.
 pub(super) fn unlink_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1461,7 +1461,7 @@ pub(super) fn unlink_at<
 
 // TODO-HUMAN-REVIEW(PR-136): Review rename-replacement identity downgrade semantics.
 pub(super) fn rename_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1537,7 +1537,7 @@ pub(super) fn rename_at<
 }
 
 pub(super) fn link_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1601,7 +1601,7 @@ pub(super) fn link_at<
 }
 
 pub(super) fn symlink_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1679,7 +1679,7 @@ fn mode_locked_carrier<S: reverie::provider::AddressSpaceOwner>(
 }
 
 pub(super) fn fchmodat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1779,7 +1779,7 @@ pub(super) fn fchmodat<
 }
 
 pub(super) fn mknod_at<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1815,7 +1815,7 @@ pub(super) fn mknod_at<
 pub(super) const DETERMINISTIC_METADATA_SECONDS: libc::time_t = 1_640_995_199;
 
 pub(super) fn utimensat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1950,7 +1950,7 @@ pub(super) fn utimensat<
 /// " (deleted)" suffix, and a zero link count tells that from a directory
 /// really named that way.
 pub(super) fn getcwd<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2004,7 +2004,7 @@ pub(super) fn getcwd<
 // last change for the synthetic /proc/self/cwd. An exec looks up a relative name
 // through the handle, never by that path (read_write.rs `exec_lookup`).
 pub(super) fn chdir<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -2152,7 +2152,7 @@ pub(super) fn read_fd_link_into(fd: RawFd, buffer: &mut [u8]) -> Result<usize, i
 }
 
 pub(super) fn getdents64<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2168,7 +2168,7 @@ pub(super) fn getdents64<
 /// directory iterator and one file position (fs/readdir.c), and so does this:
 /// only the host syscall that formats the records differs.
 pub(super) fn getdents<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2182,7 +2182,7 @@ pub(super) fn getdents<
 /// syscall `host_number` (`SYS_getdents64` or `SYS_getdents`), which formats
 /// the records.
 fn read_directory_entries<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     host_number: libc::c_long,
@@ -2291,7 +2291,7 @@ fn refuse_o_path_descriptor(host_fd: RawFd) -> Result<(), i64> {
 }
 
 pub(super) fn fcntl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -2752,7 +2752,7 @@ pub(super) fn close_range<S: reverie::provider::AddressSpaceOwner>(
 /// keeping today's narrower answer is deliberate, and widening it is its
 /// own fix with its own test.
 pub(super) fn arch_prctl<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2785,7 +2785,7 @@ pub(super) fn arch_prctl<
 
 // TODO-HUMAN-REVIEW(PR-136): Review shared readlink guest path handling.
 pub(super) fn readlink<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2797,7 +2797,7 @@ pub(super) fn readlink<
 
 // TODO-HUMAN-REVIEW(PR-136): Review readlinkat guest-dirfd and procfd semantics.
 pub(super) fn readlinkat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2841,7 +2841,7 @@ pub(super) fn readlinkat<
 // (stat, and exec of the retained image, via
 // `crate::proc_mechanics::classify_exe_path`) is not a readlink and stays.
 pub(super) fn readlink_at_impl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

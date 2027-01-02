@@ -176,7 +176,7 @@ fn ensure_host_socket(host_fd: RawFd) -> Result<(), i64> {
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded guest socket-option translation.
 pub(super) fn setsockopt<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -221,7 +221,7 @@ pub(super) fn setsockopt<
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-230): Review bounded SO_TYPE copy-out semantics.
 pub(super) fn getsockopt<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -411,7 +411,7 @@ pub(super) fn getsockopt<
 // TODO-HUMAN-REVIEW(PR-213): Review bounded host-backed AF_INET bind translation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX bind translation.
 pub(super) fn bind<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -472,7 +472,7 @@ pub(super) fn listen<S: reverie::provider::AddressSpaceOwner>(
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded getsockname copyback semantics.
 pub(super) fn getsockname<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -485,7 +485,7 @@ pub(super) fn getsockname<
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(kvm-socket-parity): Review peer-name error and copyout ordering.
 pub(super) fn getpeername<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -502,7 +502,7 @@ pub(super) enum SocketNameOperation {
 }
 
 fn socket_name<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -593,7 +593,7 @@ fn socket_name<
 
 // TODO-HUMAN-REVIEW(PR-218): Review blocking accept outside the shared descriptor-table lock.
 pub(super) fn accept_socket<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -676,7 +676,7 @@ pub(super) fn accept_socket<
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review socketpair descriptor ownership.
 pub(super) fn socketpair<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -997,7 +997,7 @@ fn admit_socket_export<S: reverie::provider::AddressSpaceOwner>(
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX connect translation.
 // TODO-HUMAN-REVIEW(PR-349): Review host-backed AF_INET/AF_INET6 connect translation.
 pub(super) fn connect<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1082,7 +1082,7 @@ pub(super) fn shutdown<S: reverie::provider::AddressSpaceOwner>(
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded guest sendto translation and SIGPIPE suppression.
 pub(super) fn sendto<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1147,7 +1147,7 @@ pub(super) fn sendto<
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded recvfrom buffer and peer-address copyback semantics.
 pub(super) fn recvfrom<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2750,7 +2750,7 @@ pub(super) fn install_received_rights<S: reverie::provider::AddressSpaceOwner>(
 // iovec payload and name and mapping SCM_RIGHTS descriptors — before forwarding
 // it to the host socket.
 pub(super) fn sendmsg<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -2946,7 +2946,7 @@ fn is_stream_socket(fd: RawFd) -> bool {
 // so the executor only faithfully performs the host receive and copies the
 // control/name bytes back into guest memory for Detcore to sanitize.
 pub(super) fn recvmsg<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -3286,7 +3286,7 @@ pub(super) fn recvmsg<
 /// caller's own header or payload keeps those bytes. Its length goes back in
 /// `msg_controllen`, which is what a reader of the buffer after the call
 /// reads. False if the bytes cannot be written.
-fn publish_received_control<M: GuestMemoryAccess<Error = crate::Error>>(
+fn publish_received_control<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     control: &[u8],
@@ -3300,7 +3300,7 @@ fn publish_received_control<M: GuestMemoryAccess<Error = crate::Error>>(
 /// then `msg_flags` and `msg_controllen` (`____sys_recvmsg`). The rest of the
 /// header stays as the guest left it, which a receive may have overwritten
 /// with its own payload. False if a field cannot be written.
-fn write_back_received_header<M: GuestMemoryAccess<Error = crate::Error>>(
+fn write_back_received_header<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     message: &libc::msghdr,
@@ -3330,7 +3330,7 @@ fn write_back_received_header<M: GuestMemoryAccess<Error = crate::Error>>(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-210): Review guest mmsghdr translation and nonblocking receive semantics.
 pub(super) fn recvmmsg<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -3750,7 +3750,7 @@ pub(super) fn recvmmsg<
 // pipe/FIFO can use this operation without that missing descriptor metadata, and
 // an actual host inotify instance, which ioctl serves with inotify_fionread.
 pub(super) fn pipe_fionread<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

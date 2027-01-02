@@ -21,7 +21,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     // TODO-HUMAN-REVIEW(PR-132): Review cooperative KVM thread context updates.
     /// Queues a backend-neutral event selected for this exact guest task.
     pub fn defer_signal_delivery(
@@ -2107,7 +2107,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     /// when its arguments are invalid, and `-ENOSYS` only when a valid mask
     /// change would make a pending signal eligible, so a caller can tell that
     /// refusal from an argument error by its errno.
-    pub fn lifecycle_signal_mask_preflight<M: GuestMemoryAccess<Error = crate::Error>>(
+    pub fn lifecycle_signal_mask_preflight<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
         &self,
         request: &SyscallRequest,
         memory: &M,
@@ -2763,7 +2763,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
 }
 
 pub(super) fn rt_sigaction<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2859,7 +2859,7 @@ pub(super) fn rt_sigaction<
     0
 }
 
-fn prospective_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
+fn prospective_sigprocmask<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     current: KernelSigset,
     args: &[u64; 6],
@@ -2884,7 +2884,7 @@ fn prospective_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 pub(super) fn rt_sigprocmask<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2907,7 +2907,7 @@ pub(super) fn rt_sigprocmask<
 
 // TODO-HUMAN-REVIEW(PR-543): Review shared/thread pending masks and bounded copyout.
 pub(super) fn rt_sigpending<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -3087,7 +3087,7 @@ fn known_siginfo_layout(signo: libc::c_int, code: libc::c_int) -> bool {
 /// `rt_sigqueueinfo` and `rt_tgsigqueueinfo`), so the layout is judged by it;
 /// `pidfd_send_signal` passes `None`, and the record's own `si_signo` judges.
 /// The rest of the returned record is zero.
-fn copy_siginfo_from_user<M: GuestMemoryAccess<Error = crate::Error>>(
+fn copy_siginfo_from_user<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     signal: Option<libc::c_int>,
@@ -3126,7 +3126,7 @@ fn copy_siginfo_from_user<M: GuestMemoryAccess<Error = crate::Error>>(
 /// `SIGCHLD`, stop signals, and another process unless the Tool asked for it)
 /// stays refused.
 pub(super) fn sigqueueinfo<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -3284,7 +3284,7 @@ pub(super) fn host_pidfd(fd: RawFd) -> bool {
 ///    send `kill` (thread-group scope) or `tgkill` (thread scope) makes, with
 ///    its refusals, signal 0 included.
 pub(super) fn pidfd_send_signal<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -3298,7 +3298,7 @@ pub(super) fn pidfd_send_signal<
 }
 
 fn pidfd_send<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -4159,7 +4159,7 @@ fn signal_is_blocked<S: reverie::provider::AddressSpaceOwner>(
 }
 
 pub(super) fn sigaltstack<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -4219,7 +4219,7 @@ pub(super) fn sigaltstack<
 /// domain is deterministic.
 // TODO-HUMAN-REVIEW(rrnewton/reverie#315): Review virtual rt_sigtimedwait dequeue semantics.
 pub(super) fn rt_sigtimedwait<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -4358,7 +4358,7 @@ pub(super) fn install_temporary_mask_for_delivery<S: reverie::provider::AddressS
 /// the schedule.
 // TODO-HUMAN-REVIEW(PR-1014)
 pub(super) fn rt_sigsuspend<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

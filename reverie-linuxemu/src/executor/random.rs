@@ -30,7 +30,7 @@ const CHUNK: usize = 1 << 20;
 /// A request longer than one chunk is filled by several host calls. A later
 /// one that stops short (Linux's own fill stops at a page boundary when a
 /// signal is pending) or fails ends the call with the bytes already stored.
-pub(super) fn getrandom<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn getrandom<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &mut M,
     address: u64,
     length: u64,

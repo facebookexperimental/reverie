@@ -16,7 +16,7 @@ use super::*;
 /// kernel still answers each time, as it always has. Either way EINVAL
 /// covers a negative size or one smaller than the group count, and size
 /// 0 asks for the count.
-pub(super) fn getgroups<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getgroups<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     memory: &mut M,
     args: &[u64; 6],
@@ -201,7 +201,7 @@ pub(super) struct ChownAt {
 }
 
 pub(super) fn fchownat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -277,7 +277,7 @@ pub(super) fn fchownat<
 // TODO-HUMAN-REVIEW(PR-92): Review the deterministic no-xattr KVM filesystem view.
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 pub(super) fn path_xattr_list<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     state: &LoadedStaticElf<S>,
@@ -301,7 +301,7 @@ pub(super) fn path_xattr_list<
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 pub(super) fn fd_xattr_list<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -321,7 +321,7 @@ pub(super) fn fd_xattr_list<
 // credentials.
 // TODO-HUMAN-REVIEW(PR-181): Review deterministic capability prctls.
 pub(super) fn prctl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -464,7 +464,7 @@ pub(super) fn publish_capabilities<S: reverie::provider::AddressSpaceOwner>(stat
 }
 
 fn set_prctl_name<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -535,7 +535,7 @@ pub(super) fn prctl_cap_ambient<S: reverie::provider::AddressSpaceOwner>(
 
 // TODO-HUMAN-REVIEW(PR-181): Review the virtual capability ABI and masks.
 pub(super) fn capget<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -628,7 +628,7 @@ pub(super) fn capget<
 
 // TODO-HUMAN-REVIEW(PR-181): Review deterministic capability mutation.
 pub(super) fn capset<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -675,7 +675,7 @@ pub(super) fn capset<
     0
 }
 
-fn read_capability_header<M: GuestMemoryAccess<Error = crate::Error>>(
+fn read_capability_header<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
 ) -> Result<(u32, i32), ()> {
@@ -712,7 +712,7 @@ pub(super) fn capability_data_bytes(effective: u64, permitted: u64, inheritable:
     bytes
 }
 
-fn read_capability_data<M: GuestMemoryAccess<Error = crate::Error>>(
+fn read_capability_data<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
 ) -> Result<(u64, u64, u64), ()> {
@@ -767,7 +767,7 @@ pub(super) fn personality<S: reverie::provider::AddressSpaceOwner>(
 /// sees the configured release where Linux would report its
 /// `2.6.<60 + minor>` form, which stays a documented gap.
 pub(super) fn uname<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

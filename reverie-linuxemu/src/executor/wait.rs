@@ -52,7 +52,7 @@ fn parent_terminated_wait<S: reverie::provider::AddressSpaceOwner>(
 /// refuses that capability before consuming a child. Ordinary permission faults
 /// retain Linux's existing consume-then-copyout behavior: they are NOT moved
 /// ahead of selection, and earlier faulting fields still win over later ones.
-pub(super) fn preflight_wait_scalar_outputs<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn preflight_wait_scalar_outputs<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     args: &[u64; 6],
     waitid_call: bool,
@@ -85,7 +85,7 @@ pub(super) fn preflight_wait_scalar_outputs<M: GuestMemoryAccess<Error = crate::
             Err(error) if reverie::provider::MemoryError::is_guest_fault(&error) => {
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
@@ -135,7 +135,7 @@ fn release_reaped_capabilities<S: reverie::provider::AddressSpaceOwner>(
 }
 
 pub(super) fn wait4_result<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -224,7 +224,7 @@ pub(super) fn waitid_options_supported(raw: u64) -> bool {
     options & libc::WEXITED != 0 && options & !allowed == 0
 }
 
-pub(super) fn finish_waitid<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn finish_waitid<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     args: &[u64; 6],
     event: Option<&GuestWaitidSiginfo>,
@@ -233,7 +233,7 @@ pub(super) fn finish_waitid<M: GuestMemoryAccess<Error = crate::Error>>(
     finish_waitid_with_usage(memory, args, event, result, (0, 0))
 }
 
-pub(super) fn finish_waitid_with_usage<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn finish_waitid_with_usage<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     args: &[u64; 6],
     event: Option<&GuestWaitidSiginfo>,
@@ -325,7 +325,7 @@ pub(super) fn pidfd_wait_target<S: reverie::provider::AddressSpaceOwner>(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-227): Review serialized-child waitid ABI emulation.
 pub(super) fn waitid_result<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

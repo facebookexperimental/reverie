@@ -311,7 +311,7 @@ impl FdinfoDescription {
 }
 
 impl FdinfoDescription {
-    pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error>>(
+    pub(super) fn read<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
         &self,
         memory: &mut M,
         args: &[u64; 6],

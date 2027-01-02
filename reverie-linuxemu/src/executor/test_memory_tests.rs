@@ -24,6 +24,23 @@ use reverie::provider::Arena as _;
 use reverie::provider::ProtectError;
 use reverie::provider::UserLayout;
 
+/// The second memory's own error type. It wraps the run error only so a
+/// captured failure can travel back, but dispatch sees a distinct type.
+#[derive(Debug)]
+struct TestMemoryError(crate::Error);
+impl reverie::provider::MemoryError for TestMemoryError {
+    fn memory_failure(&self) -> Option<reverie::provider::MemoryFailure> {
+        self.0.memory_failure()
+    }
+}
+impl From<crate::Error> for TestMemoryError {
+    fn from(error: crate::Error) -> Self { Self(error) }
+}
+impl From<TestMemoryError> for crate::Error {
+    fn from(error: TestMemoryError) -> Self { error.0 }
+}
+use reverie::provider::MemoryError as _;
+
 const TEST_BASE: u64 = 0x4000_0000;
 const TEST_PAGES: usize = 8;
 
@@ -166,22 +183,22 @@ impl TestMemory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn invalid(&self, address: u64, length: usize) -> crate::Error {
-        crate::Error::InvalidGuestAddress {
+    fn invalid(&self, address: u64, length: usize) -> TestMemoryError {
+        TestMemoryError(crate::Error::InvalidGuestAddress {
             address,
             length,
             guest_base: self.base,
             guest_end: self.end(),
-        }
+        })
     }
 
-    fn denied(address: u64, length: usize) -> crate::Error {
-        crate::Error::GuestMemoryAccessDenied { address, length }
+    fn denied(address: u64, length: usize) -> TestMemoryError {
+        TestMemoryError(crate::Error::GuestMemoryAccessDenied { address, length })
     }
 
     /// The offset of `address`, when `[address, address + length)` lies in
     /// this space. An empty range at the end counts, as it does on KVM.
-    fn offset(&self, address: u64, length: usize) -> Result<usize, crate::Error> {
+    fn offset(&self, address: u64, length: usize) -> Result<usize, TestMemoryError> {
         let end = address
             .checked_add(length as u64)
             .filter(|end| address >= self.base && *end <= self.end())
@@ -301,7 +318,7 @@ impl TestMemory {
         };
     }
 
-    fn store_whole(&self, address: u64, source: &[u8]) -> Result<(), crate::Error> {
+    fn store_whole(&self, address: u64, source: &[u8]) -> Result<(), TestMemoryError> {
         let state = self.lock();
         self.offset(address, 1)?;
         if self.prefix(&state, address, source.len(), true) != source.len() {
@@ -331,7 +348,7 @@ struct TestLentMut<'a> {
 }
 
 impl LentOperandMut for TestLentMut<'_> {
-    type Error = crate::Error;
+    type Error = TestMemoryError;
 
     fn host_pointer(&self) -> *mut libc::c_void {
         if self.mapping_length == 0 {
@@ -341,7 +358,7 @@ impl LentOperandMut for TestLentMut<'_> {
         (self.mapping + self.offset) as *mut libc::c_void
     }
 
-    fn finish(self) -> Result<(), crate::Error> {
+    fn finish(self) -> Result<(), TestMemoryError> {
         Ok(())
     }
 }
@@ -356,14 +373,14 @@ impl Drop for TestLentMut<'_> {
 }
 
 impl GuestMemoryAccess for TestMemory {
-    type Error = crate::Error;
+    type Error = TestMemoryError;
     type Lent = TestLent;
     type LentMut<'a>
         = TestLentMut<'a>
     where
         Self: 'a;
 
-    fn read_exact(&self, address: u64, destination: &mut [u8]) -> Result<(), crate::Error> {
+    fn read_exact(&self, address: u64, destination: &mut [u8]) -> Result<(), TestMemoryError> {
         let state = self.lock();
         self.offset(address, destination.len())?;
         if self.prefix(&state, address, destination.len(), false) != destination.len() {
@@ -377,7 +394,7 @@ impl GuestMemoryAccess for TestMemory {
         &self,
         address: u64,
         destination: &mut [u8],
-    ) -> Result<usize, crate::Error> {
+    ) -> Result<usize, TestMemoryError> {
         if destination.is_empty() {
             return Ok(0);
         }
@@ -393,7 +410,7 @@ impl GuestMemoryAccess for TestMemory {
 
     /// KVM's documented deviation, kept here on purpose: a mapped, accessible
     /// page accepts the store even when it isn't writable.
-    fn write_exact(&self, address: u64, source: &[u8]) -> Result<(), crate::Error> {
+    fn write_exact(&self, address: u64, source: &[u8]) -> Result<(), TestMemoryError> {
         let state = self.lock();
         self.offset(address, source.len())?;
         if self.prefix(&state, address, source.len(), false) != source.len() {
@@ -403,14 +420,14 @@ impl GuestMemoryAccess for TestMemory {
         Ok(())
     }
 
-    fn copy_to_user(&self, address: u64, source: &[u8]) -> Result<(), crate::Error> {
+    fn copy_to_user(&self, address: u64, source: &[u8]) -> Result<(), TestMemoryError> {
         if self.copy_to_user_prefix(address, source)? != source.len() {
             return Err(Self::denied(address, source.len()));
         }
         Ok(())
     }
 
-    fn copy_to_user_prefix(&self, address: u64, source: &[u8]) -> Result<usize, crate::Error> {
+    fn copy_to_user_prefix(&self, address: u64, source: &[u8]) -> Result<usize, TestMemoryError> {
         if source.is_empty() {
             return Ok(0);
         }
@@ -424,15 +441,15 @@ impl GuestMemoryAccess for TestMemory {
         Ok(length)
     }
 
-    fn put_user_i16(&self, address: u64, value: i16) -> Result<(), crate::Error> {
+    fn put_user_i16(&self, address: u64, value: i16) -> Result<(), TestMemoryError> {
         self.store_whole(address, &value.to_ne_bytes())
     }
 
-    fn put_user_i32(&self, address: u64, value: i32) -> Result<(), crate::Error> {
+    fn put_user_i32(&self, address: u64, value: i32) -> Result<(), TestMemoryError> {
         self.store_whole(address, &value.to_ne_bytes())
     }
 
-    fn put_user_u64(&self, address: u64, value: u64) -> Result<(), crate::Error> {
+    fn put_user_u64(&self, address: u64, value: u64) -> Result<(), TestMemoryError> {
         self.store_whole(address, &value.to_ne_bytes())
     }
 
@@ -442,7 +459,7 @@ impl GuestMemoryAccess for TestMemory {
         false
     }
 
-    fn preflight_atomic_store(&self, address: u64, length: usize) -> Result<(), crate::Error> {
+    fn preflight_atomic_store(&self, address: u64, length: usize) -> Result<(), TestMemoryError> {
         let state = self.lock();
         self.offset(address, length)?;
         if self.prefix(&state, address, length, true) != length {
@@ -456,7 +473,7 @@ impl GuestMemoryAccess for TestMemory {
         address: u64,
         length: usize,
         access: Access,
-    ) -> Result<usize, crate::Error> {
+    ) -> Result<usize, TestMemoryError> {
         if length == 0 {
             return Ok(0);
         }
@@ -470,7 +487,7 @@ impl GuestMemoryAccess for TestMemory {
         address: u64,
         current: u32,
         new: u32,
-    ) -> Result<u32, crate::Error> {
+    ) -> Result<u32, TestMemoryError> {
         if !address.is_multiple_of(4) {
             return Err(Self::denied(address, 4));
         }
@@ -489,7 +506,7 @@ impl GuestMemoryAccess for TestMemory {
             .unwrap_or_else(|held| held))
     }
 
-    fn lend(&self, address: u64, length: usize) -> Result<TestLent, crate::Error> {
+    fn lend(&self, address: u64, length: usize) -> Result<TestLent, TestMemoryError> {
         let mut probe = vec![0; length];
         self.read_exact(address, &mut probe)?;
         Ok(TestLent {
@@ -501,7 +518,7 @@ impl GuestMemoryAccess for TestMemory {
     /// A protected alias of the memfd: only writable pages are mapped, so a
     /// host syscall faults where Linux's copy would. The state lock stays
     /// held, which keeps mappings still for the loan's life.
-    fn lend_mut(&self, address: u64, length: usize) -> Result<TestLentMut<'_>, crate::Error> {
+    fn lend_mut(&self, address: u64, length: usize) -> Result<TestLentMut<'_>, TestMemoryError> {
         let guard = self.lock();
         let offset = (address % PAGE_SIZE) as usize;
         if length == 0 {
@@ -737,7 +754,7 @@ fn test_fixture() -> TestMemory {
 
 /// The copy contract, stated once. `raw` reads backing bytes without
 /// granting access, so a faulting copy's leavings stay visible.
-fn copy_cases<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+fn copy_cases<M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace>(
     memory: &M,
     raw: impl Fn(u64, usize) -> Vec<u8>,
     who: &str,
@@ -776,10 +793,7 @@ fn copy_cases<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
     memory.preflight_atomic_store(rw, 4).unwrap();
     for address in [ro - 2, ro, hole] {
         assert!(
-            matches!(
-                memory.preflight_atomic_store(address, 4),
-                Err(crate::Error::GuestMemoryAccessDenied { .. })
-            ),
+            memory.preflight_atomic_store(address, 4).is_err_and(|e| e.memory_failure() == Some(reverie::provider::MemoryFailure::GuestFault)),
             "{who} {address:#x}"
         );
         assert!(memory.put_user_i32(address, 0).is_err(), "{who}");
@@ -797,10 +811,7 @@ fn copy_cases<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
     );
     // Past the user limit, and empty ranges at a bad address.
     assert!(
-        matches!(
-            memory.read_exact(X86_64_GUEST_USER_LIMIT, &mut buffer[..1]),
-            Err(crate::Error::InvalidGuestAddress { .. })
-        ),
+        memory.read_exact(X86_64_GUEST_USER_LIMIT, &mut buffer[..1]).is_err_and(|e| e.memory_failure() == Some(reverie::provider::MemoryFailure::InvalidAddress)),
         "{who}"
     );
     assert_eq!(
@@ -902,7 +913,7 @@ fn both_memories_keep_the_copy_contract() {
 /// leaves exactly the writable prefix, whichever memory serves it.
 #[test]
 fn getcwd_keeps_its_prefix_on_both_memories() {
-    fn case<M: GuestMemoryAccess<Error = crate::Error>>(
+    fn case<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
         memory: &mut M,
         raw: impl Fn(u64, usize) -> Vec<u8>,
         who: &str,
@@ -1002,7 +1013,7 @@ fn a_writable_loan_aliases_only_writable_pages() {
 /// reaches `ENOMEM` rather than `EFAULT`.
 #[test]
 fn edits_past_the_end_apply_and_report_a_hole() {
-    fn case<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+    fn case<M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace>(
         memory: &M,
         raw: impl Fn(u64, usize) -> Vec<u8>,
         who: &str,
@@ -1412,7 +1423,7 @@ impl reverie::provider::Mappings for TestMemory {
         a.get() >= self.base && a.get().checked_add(l).is_some_and(|e| e <= self.end())
     }
 
-    type Error = crate::Error;
+    type Error = TestMemoryError;
     type Edit<'a>
         = ()
     where
@@ -1431,7 +1442,7 @@ impl reverie::provider::Mappings for TestMemory {
         &self,
         _e: (),
         plan: reverie::provider::SharedFilePlan,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), TestMemoryError> {
         if !self.backs(plan.address, plan.length as u64) {
             return Err(self.invalid(plan.address.get(), plan.length));
         }
@@ -1454,7 +1465,7 @@ impl reverie::provider::Mappings for TestMemory {
             )
         };
         if mapped == libc::MAP_FAILED {
-            return Err(crate::Error::HostIo(std::io::Error::last_os_error()));
+            return Err(TestMemoryError(crate::Error::HostIo(std::io::Error::last_os_error())));
         }
         self.map_protection(
             plan.address,
@@ -1483,7 +1494,7 @@ impl reverie::provider::Mappings for TestMemory {
         &self,
         _e: (),
         plan: reverie::provider::PrivatePlan<'_>,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), TestMemoryError> {
         if !self.backs(plan.address, plan.length as u64) {
             return Err(self.invalid(plan.address.get(), plan.length));
         }
@@ -1501,7 +1512,7 @@ impl reverie::provider::Mappings for TestMemory {
             )
         };
         if mapped == libc::MAP_FAILED {
-            return Err(crate::Error::HostIo(std::io::Error::last_os_error()));
+            return Err(TestMemoryError(crate::Error::HostIo(std::io::Error::last_os_error())));
         }
         {
             let mut s = self.lock();
@@ -1542,7 +1553,7 @@ impl reverie::provider::Mappings for TestMemory {
         a: reverie::provider::UserAddress,
         l: usize,
         f: i32,
-    ) -> Result<i64, crate::Error> {
+    ) -> Result<i64, TestMemoryError> {
         if !self.backs(a, l as u64) {
             return Err(self.invalid(a.get(), l));
         }
@@ -1652,14 +1663,14 @@ impl reverie::provider::Arena for TestMemory {
         b: u64,
         c: reverie::provider::UserAddress,
         d: reverie::provider::UserAddress,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), TestMemoryError> {
         self.lock().windows.push((a, b, c.get(), d.get()));
         Ok(())
     }
     fn set_identity_end(&self, b: u64) {
         self.lock().identity_end = b;
     }
-    fn map_stack_window(&self, l: u64) -> Result<reverie::provider::UserAddress, crate::Error> {
+    fn map_stack_window(&self, l: u64) -> Result<reverie::provider::UserAddress, TestMemoryError> {
         let user = (1_u64 << 47) - l;
         self.lock()
             .windows
@@ -1672,7 +1683,7 @@ impl reverie::provider::Arena for TestMemory {
     fn detach_stack_window_watch(&self) {
         self.lock().watched = false;
     }
-    fn map_identity(&self, s: u64, l: u64, a: bool) -> Result<(), crate::Error> {
+    fn map_identity(&self, s: u64, l: u64, a: bool) -> Result<(), TestMemoryError> {
         self.map_storage(
             s,
             l,
@@ -1682,7 +1693,7 @@ impl reverie::provider::Arena for TestMemory {
             },
         )
     }
-    fn protect_storage(&self, s: u64, l: u64, p: u8) -> Result<(), crate::Error> {
+    fn protect_storage(&self, s: u64, l: u64, p: u8) -> Result<(), TestMemoryError> {
         self.map_storage(
             s,
             l,
@@ -1719,7 +1730,7 @@ impl reverie::provider::Arena for TestMemory {
         s: u64,
         l: u64,
         w: reverie::provider::Reserved,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), TestMemoryError> {
         if s < self.backing_base() || s.checked_add(l).is_none_or(|e| e > self.backing_end()) {
             return Err(self.invalid(s, l as usize));
         }
@@ -1731,7 +1742,7 @@ impl reverie::provider::Arena for TestMemory {
         }
         Ok(())
     }
-    fn write_storage(&self, s: u64, b: &[u8]) -> Result<(), crate::Error> {
+    fn write_storage(&self, s: u64, b: &[u8]) -> Result<(), TestMemoryError> {
         let mut st = self.lock();
         for (i, &byte) in b.iter().enumerate() {
             let a = s + i as u64;
@@ -1741,7 +1752,7 @@ impl reverie::provider::Arena for TestMemory {
         }
         Ok(())
     }
-    fn zero_storage(&self, s: u64, l: usize) -> Result<(), crate::Error> {
+    fn zero_storage(&self, s: u64, l: usize) -> Result<(), TestMemoryError> {
         self.write_storage(s, &vec![0; l])
     }
     fn map_storage(
@@ -1749,7 +1760,7 @@ impl reverie::provider::Arena for TestMemory {
         s: u64,
         l: u64,
         p: reverie::provider::Permissions,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), TestMemoryError> {
         let mut st = self.lock();
         let mut a = s & !(PAGE_SIZE - 1);
         while a < s + l {
@@ -2173,7 +2184,7 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         may_move_break: false,
         may_create_threads: false,
     };
-    type Error = crate::Error;
+    type Error = TestMemoryError;
     type View<'a> = Self;
     type Weak = (std::sync::Weak<TestShared>, u64, (u64, u64));
     fn view(&self) -> Self {
@@ -2190,23 +2201,23 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         *self = other.clone();
     }
     fn defer_notifications(&self) {}
-    fn empty_like(&self) -> crate::Result<Self> {
+    fn empty_like(&self) -> Result<Self, TestMemoryError> {
         let mut m = Self::new();
         m.base = self.base;
         m.geometry = self.geometry;
         Ok(m)
     }
-    fn capture_failure(&self, error: crate::Error) -> crate::Error {
+    fn capture_failure(&self, error: TestMemoryError) -> TestMemoryError {
         error
     }
     fn is_borrowed(&self) -> bool {
         false
     }
     fn abandon_vfork(&self) {}
-    fn end_borrow(&self) -> crate::Result<Option<Self>> {
+    fn end_borrow(&self) -> Result<Option<Self>, TestMemoryError> {
         Ok(None)
     }
-    fn pending_failure(&self) -> Option<crate::Error> {
+    fn pending_failure(&self) -> Option<TestMemoryError> {
         None
     }
     fn upgrade(weak: &Self::Weak) -> Option<Self> {

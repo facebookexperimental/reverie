@@ -46,7 +46,7 @@ pub(super) const VFORK_CHILD_BREAK_REASON: &str = concat!(
 /// (`GuestMemory::return_vfork_changes`), so a mapping the child creates and
 /// removes in between, as a tool's scratch page is, goes on.
 pub(super) fn vfork_child_moves_break<
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     owner: &S,
     state: &LoadedStaticElf<S>,
@@ -87,7 +87,7 @@ pub(super) fn borrowed_thread_refused(borrowed: bool, may_create_threads: bool) 
 /// `clone3`'s flags are read here and again by the call itself: nothing else
 /// runs in the copy, whose only thread is this caller, so the two reads agree.
 pub(super) fn vfork_child_creates_thread<
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     memory: &S,
     number: u64,
@@ -117,7 +117,7 @@ pub(super) fn vfork_child_creates_thread<
 // clone-flag decoding regression tests below.
 #[cfg(test)]
 pub(crate) fn is_thread_clone_request<
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     request: &SyscallRequest,
     memory: &S,
@@ -135,7 +135,7 @@ pub(crate) fn is_thread_clone_request<
 
 #[cfg(test)]
 pub(crate) fn execute_basic_syscall<
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     memory: &mut S,
     state: &mut LoadedStaticElf<S>,
@@ -146,7 +146,7 @@ pub(crate) fn execute_basic_syscall<
 
 #[cfg(test)]
 pub(super) fn execute_basic_syscall_with_output<
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     memory: &mut S,
     state: &mut LoadedStaticElf<S>,
@@ -165,7 +165,7 @@ pub(super) fn execute_basic_syscall_with_output<
 }
 
 pub(super) fn execute_basic_syscall_with_read_context<
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     memory: &mut S,
     state: &mut LoadedStaticElf<S>,
@@ -193,7 +193,7 @@ pub(super) fn execute_basic_syscall_with_read_context<
     };
     let action = match action {
         SyscallAction::Failure(error) => SyscallAction::Failure(
-            reverie::provider::AddressSpaceOwner::capture_failure(memory, error),
+            reverie::provider::AddressSpaceOwner::capture_failure(memory, error.into()).into(),
         ),
         action => action,
     };
@@ -201,7 +201,7 @@ pub(super) fn execute_basic_syscall_with_read_context<
     // dispatch separately defers notifications only while its actual shared
     // descriptor-table guard remains held.
     if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(memory) {
-        return SyscallAction::Failure(failure);
+        return SyscallAction::Failure(failure.into());
     }
     action
 }
@@ -285,7 +285,7 @@ pub(super) fn layout_edit_boundaries(
     })
 }
 
-fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>>(
+fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
@@ -332,11 +332,11 @@ fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner<Error 
 
 fn execute_basic_syscall_inner<
     'a,
-    M: reverie::provider::Arena<Error = crate::Error>
-        + GuestMemoryAccess<Error = crate::Error>
+    M: reverie::provider::Arena<Error: crate::RunMemoryError>
+        + GuestMemoryAccess<Error: crate::RunMemoryError>
         + AddressSpace
         + Clone,
-    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
 >(
     (owner, memory): (&S, &'a M),
     edit: Option<&M::Edit<'a>>,
@@ -527,7 +527,7 @@ fn execute_basic_syscall_inner<
             // kernel I/O. Forward the already-published cause without poisoning a
             // second time or presenting its transport errno as a guest result.
             if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(owner) {
-                return SyscallAction::Failure(failure);
+                return SyscallAction::Failure(failure.into());
             }
             result
         }
@@ -1152,7 +1152,7 @@ fn execute_basic_syscall_inner<
     continue_with(result)
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     /// Every refusal this run has recorded so far, folded by call
     /// ([`crate::extension::RefusalLog`]). A tool-hosted run's is
     /// always empty.
@@ -1345,7 +1345,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         let staged_before = self.process_action.is_some();
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)
-            .map_err(|error| reverie::provider::AddressSpaceOwner::capture_failure(memory, error));
+            .map_err(|error| reverie::provider::AddressSpaceOwner::capture_failure(memory, error.into()).into());
         // After the call, so a mapping it made counts even where the
         // guest exits next. Only a standalone run pays for it, since
         // a tool answers its own accounting. Mapped bytes aren't
@@ -1368,7 +1368,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(memory) {
             // The local record drops here, so a run error found after
             // dispatch can't leave a staged record open.
-            return Err(failure);
+            return Err(failure.into());
         }
         let value = result?;
         ended?;
@@ -1846,7 +1846,7 @@ fn account_protection_change(
 // syscall function. Keep that concise surface while production dispatch uses
 // the fallible trait method and cannot turn a backend invariant into an errno.
 #[cfg(any(test, feature = "test-support"))]
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     pub fn execute(&mut self, request: &SyscallRequest, memory: &S) -> i64 {
         self.execute_checked(request, memory)
             .expect("unit-test syscall dispatch returned a backend failure")

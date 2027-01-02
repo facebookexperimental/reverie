@@ -10,7 +10,7 @@
 
 use super::*;
 
-pub(super) fn write_u64<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn write_u64<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     value: u64,
@@ -18,7 +18,7 @@ pub(super) fn write_u64<M: GuestMemoryAccess<Error = crate::Error>>(
     write_bytes(memory, address, &value.to_le_bytes())
 }
 
-pub(super) fn write_bytes<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn write_bytes<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     bytes: &[u8],
@@ -334,7 +334,7 @@ const _: () = {
 };
 
 pub(super) fn write_struct<T: GuestOut>(
-    memory: &impl GuestMemoryAccess<Error = crate::Error>,
+    memory: &impl GuestMemoryAccess<Error: crate::RunMemoryError>,
     address: u64,
     value: &T,
 ) -> i64 {
@@ -351,7 +351,7 @@ pub(super) fn write_struct<T: GuestOut>(
 }
 
 pub(super) fn read_guest_bytes<const N: usize>(
-    memory: &impl GuestMemoryAccess<Error = crate::Error>,
+    memory: &impl GuestMemoryAccess<Error: crate::RunMemoryError>,
     address: u64,
 ) -> Result<[u8; N], i64> {
     let mut bytes = [0; N];
@@ -362,7 +362,7 @@ pub(super) fn read_guest_bytes<const N: usize>(
 }
 
 pub(super) fn read_guest_struct<T>(
-    memory: &impl GuestMemoryAccess<Error = crate::Error>,
+    memory: &impl GuestMemoryAccess<Error: crate::RunMemoryError>,
     address: u64,
 ) -> Result<T, i64> {
     let mut value = std::mem::MaybeUninit::<T>::zeroed();
@@ -413,7 +413,7 @@ pub(super) fn read_c_string_errno(error: ReadCStringError) -> i64 {
     }
 }
 
-pub(super) fn read_c_string<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn read_c_string<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     limit: usize,
@@ -435,7 +435,7 @@ pub(super) fn read_c_string<M: GuestMemoryAccess<Error = crate::Error>>(
     Err(ReadCStringError::NameTooLong)
 }
 
-pub(super) fn read_string_array<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn read_string_array<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
 ) -> Result<Vec<String>, i64> {

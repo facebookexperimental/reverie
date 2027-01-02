@@ -20,7 +20,7 @@ use super::*;
 // than the guest. Linux still validates the target and attribute name before
 // either answer; preserve those observable path/fd/memory errors.
 fn validate_xattr_target_and_name<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -70,7 +70,7 @@ fn validate_xattr_target_and_name<
 
 /// Imports an attribute name as Linux's import_xattr_name does: a fault is
 /// EFAULT, and an empty or over-long name is ERANGE.
-fn read_xattr_name<M: GuestMemoryAccess<Error = crate::Error>>(
+fn read_xattr_name<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
 ) -> Result<Vec<u8>, i64> {
@@ -151,7 +151,7 @@ impl XattrTarget {
 pub(super) const XATTR_SIZE_MAX: usize = 65_536;
 
 pub(super) fn getxattr<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -186,7 +186,7 @@ pub(super) fn getxattr<
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1017): Review user-namespace xattr pass-through.
 pub(super) fn setxattr<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -263,7 +263,7 @@ pub(super) fn setxattr<
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1017): Review user-namespace xattr pass-through.
 pub(super) fn removexattr<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -286,7 +286,7 @@ pub(super) fn removexattr<
 /// sees (`validate_xattr_target_and_name`), written to the guest's list buffer
 /// with Linux's sizing rules: a zero size asks for the length, and a buffer too
 /// small for the list is ERANGE.
-pub(super) fn xattr_list<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn xattr_list<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &mut M,
     target: &XattrTarget,
     address: u64,

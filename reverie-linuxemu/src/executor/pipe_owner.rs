@@ -139,7 +139,7 @@ fn owner_pointer_valid(address: u64) -> bool {
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-910): Review creator-incarnation and permanent shared pipe guards.
 pub(super) fn fcntl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

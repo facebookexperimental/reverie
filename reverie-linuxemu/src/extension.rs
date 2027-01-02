@@ -919,7 +919,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 /// no extension registered it. Called only from the core dispatch's
 /// default arm, so a core arm always wins over an extension.
 pub(crate) fn execute_extension_syscall<
-    O: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+    O: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &O,
@@ -933,13 +933,13 @@ pub(crate) fn execute_extension_syscall<
     let table = state.extension_table.clone();
     let (slot, handler) = table.syscall(number)?;
     let view = memory.view();
-    let read_exact = |a, d: &mut [u8]| view.read_exact(a, d);
-    let copy_from = |a, d: &mut [u8]| view.copy_from_user_prefix(a, d);
-    let write_exact = |a, s: &[u8]| view.write_exact(a, s);
-    let copy_to = |a, s: &[u8]| view.copy_to_user(a, s);
-    let copy_to_prefix = |a, s: &[u8]| view.copy_to_user_prefix(a, s);
-    let put_i32 = |a, v| view.put_user_i32(a, v);
-    let put_u64 = |a, v| view.put_user_u64(a, v);
+    let read_exact = |a, d: &mut [u8]| view.read_exact(a, d).map_err(Into::into);
+    let copy_from = |a, d: &mut [u8]| view.copy_from_user_prefix(a, d).map_err(Into::into);
+    let write_exact = |a, s: &[u8]| view.write_exact(a, s).map_err(Into::into);
+    let copy_to = |a, s: &[u8]| view.copy_to_user(a, s).map_err(Into::into);
+    let copy_to_prefix = |a, s: &[u8]| view.copy_to_user_prefix(a, s).map_err(Into::into);
+    let put_i32 = |a, v| view.put_user_i32(a, v).map_err(Into::into);
+    let put_u64 = |a, v| view.put_user_u64(a, v).map_err(Into::into);
     let mut ctx = ExtensionCtx::new(
         ExtensionCopies {
             read_exact: &read_exact,

@@ -113,7 +113,7 @@ impl<S: reverie::provider::AddressSpaceOwner> std::fmt::Debug for AddressSpaces<
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     /// Read the file creation mask of a live thread in this run. A pending
     /// exit can still answer until the lifecycle table retires the task.
     pub fn task_umask(&self, tid: libc::pid_t) -> std::result::Result<u16, reverie::FactError> {
@@ -259,7 +259,7 @@ fn read_own_fdinfo(host: RawFd) -> std::io::Result<Option<Vec<u8>>> {
     Ok((text.len() as u64 <= FDINFO_LIMIT).then_some(text))
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     /// `reverie::Guest::signal_sets` for thread `tid`, a live task of this
     /// run in any process, from the signal state the executor delivers from,
     /// in the shape of Linux's `task_sig` (fs/proc/array.c):
@@ -366,7 +366,7 @@ enum LinkOwner {
     Sibling,
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     /// `reverie::Guest::link_path` for link `link` of thread `tid`: the name
     /// Linux's `readlink(2)` gives for it, from the state the executor keeps.
     ///
@@ -552,7 +552,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfExecutor<S> {
     /// `reverie::Guest::memory_map` for thread `tid`, a live thread of this
     /// task's process, from the address space `memory` the process's
     /// syscalls change: the mappings the executor can list exactly as Linux

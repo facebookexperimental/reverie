@@ -91,7 +91,7 @@ pub(super) fn set_signalfd_ready(file: &std::fs::File, ready: bool) -> Result<()
 
 // TODO-HUMAN-REVIEW(PR-235): Review virtual signalfd creation and mask updates.
 pub(super) fn signalfd<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -306,7 +306,7 @@ pub(super) struct GuestWriteCursor<'a> {
 }
 
 impl GuestWriteCursor<'_> {
-    fn write<M: GuestMemoryAccess<Error = crate::Error>>(
+    fn write<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
         &mut self,
         memory: &mut M,
         mut bytes: &[u8],
@@ -639,7 +639,7 @@ fn take_signalfd_event<S: reverie::provider::AddressSpaceOwner>(
 }
 
 pub(super) fn signalfd_read_stream<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -722,7 +722,7 @@ pub(super) fn signalfd_read_stream<
 
 // TODO-HUMAN-REVIEW(PR-235): Review virtual signalfd aggregate dequeue semantics.
 pub(super) fn signalfd_read<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -774,7 +774,7 @@ pub(super) fn timerfd_create<S: reverie::provider::AddressSpaceOwner>(
 
 // TODO-HUMAN-REVIEW(PR-235): Review host-backed KVM timerfd control semantics.
 pub(super) fn timerfd_settime<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -855,7 +855,7 @@ pub(super) fn timerfd_settime<
 
 // TODO-HUMAN-REVIEW(PR-235): Review host-backed KVM timerfd query semantics.
 pub(super) fn timerfd_gettime<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

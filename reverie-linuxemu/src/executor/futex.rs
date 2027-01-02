@@ -11,14 +11,14 @@
 use super::*;
 
 // TODO-HUMAN-REVIEW(PR-172): Review host-backed futex address and timeout translation.
-pub(super) fn futex<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn futex<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     args: &[u64; 6],
 ) -> i64 {
     futex_in_run::<_, crate::GuestMemory>(memory, None, args)
 }
 
-pub(super) fn futex_in_run<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn futex_in_run<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
     memory: &M,
     state: Option<&LoadedStaticElf<S>>,
     args: &[u64; 6],
@@ -223,7 +223,7 @@ pub(super) fn set_robust_list<S: reverie::provider::AddressSpaceOwner>(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-232): Review process-tree robust-list queries.
 pub(super) fn get_robust_list<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

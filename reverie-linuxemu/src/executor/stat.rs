@@ -11,7 +11,7 @@
 use super::*;
 
 pub(super) fn fstat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -111,7 +111,7 @@ fn synthetic_captured_output_statx(
 }
 
 pub(super) fn path_stat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -132,7 +132,7 @@ pub(super) fn path_stat<
 }
 
 pub(super) fn newfstatat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -152,7 +152,7 @@ pub(super) fn newfstatat<
 }
 
 fn fstatat_impl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -294,7 +294,7 @@ fn fstatat_impl<
 // timestamps therefore copies the fixed timestamps first, and copies the
 // stored ones only after that copy has shown the whole buffer is writable.
 fn copy_executable_stat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -335,7 +335,7 @@ fn copy_executable_stat<
 }
 
 pub(super) fn statx<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -510,7 +510,7 @@ pub(super) fn set_statx_timestamps(stat: &mut libc::statx, seconds: libc::time_t
 
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for statfs.
 pub(super) fn statfs<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -540,7 +540,7 @@ pub(super) fn statfs<
 }
 
 pub(super) fn fstatfs<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -555,7 +555,7 @@ pub(super) fn fstatfs<
     fstatfs_host(memory, host_fd, args[1])
 }
 
-fn fstatfs_host<M: GuestMemoryAccess<Error = crate::Error>>(
+fn fstatfs_host<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &mut M,
     host_fd: RawFd,
     output: u64,
@@ -584,7 +584,7 @@ fn fstatfs_host<M: GuestMemoryAccess<Error = crate::Error>>(
 }
 
 pub(super) fn access<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -608,7 +608,7 @@ pub(super) fn access<
 // `test -r/-w/-x` and program startup probes resolve correctly under the KVM
 // backend instead of falling through to ENOSYS.
 pub(super) fn faccessat<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -632,7 +632,7 @@ pub(super) fn faccessat<
 // C `access`/`euidaccess` helpers and the shell `test -r/-w/-x` operators
 // through faccessat2; without this arm every access probe returned ENOSYS.
 pub(super) fn faccessat2<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -664,7 +664,7 @@ pub(super) fn faccessat2<
 // answered.
 // TODO-HUMAN-REVIEW(PR-114): Review guest descriptor path resolution for access checks.
 fn faccessat_impl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

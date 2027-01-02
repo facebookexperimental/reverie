@@ -858,7 +858,7 @@ pub(super) fn has_eligible_pending_signal<S: reverie::provider::AddressSpaceOwne
 /// other valid execution forms remain explicitly unsupported, after Linux's
 /// original argument-validation order.
 pub(super) fn pselect6<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1053,7 +1053,7 @@ pub(super) fn pselect6<
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review deterministic select readiness and timeout semantics.
 pub(super) fn select<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1203,7 +1203,7 @@ fn fd_set_insert(set: &mut [u64], fd: libc::c_int) {
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review guest descriptor translation and deterministic nonblocking poll semantics.
 pub(super) fn poll<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1224,7 +1224,7 @@ pub(super) fn poll<
 
 // TODO-HUMAN-REVIEW(PR-172): Review host-blocking KVM ppoll timeout and signal-mask semantics.
 pub(super) fn ppoll<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1313,7 +1313,7 @@ pub(super) fn ppoll<
 }
 
 fn poll_with_timeout<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1623,7 +1623,7 @@ pub(super) fn epoll_create1<S: reverie::provider::AddressSpaceOwner>(
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 pub(super) fn epoll_ctl<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1875,7 +1875,7 @@ fn epoll_pwait2_missing_fd(output: u64, raw_count: u64) -> i64 {
 /// Unknown/imported/nested/escaped descriptions and changed registration
 /// bindings remain unsupported; this is not general epoll virtualization.
 pub(super) fn epoll_pwait2<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -1992,7 +1992,7 @@ pub(super) fn epoll_pwait2<
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 pub(super) fn epoll_wait<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

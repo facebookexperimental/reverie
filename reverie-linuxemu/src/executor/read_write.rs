@@ -789,7 +789,7 @@ fn read_capability_probe(file: &std::fs::File) -> Result<(), i64> {
 }
 
 pub(super) fn write<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -936,7 +936,7 @@ impl StagedWrite {
 /// shape it had in the guest, and the kernel decides the result for its
 /// object (a short count for a random device, EFAULT for some filesystems and
 /// for a pipe, for example), as for vectored writes.
-fn stage_guest_write<M: GuestMemoryAccess<Error = crate::Error>>(
+fn stage_guest_write<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     host_fd: RawFd,
     address: u64,
@@ -1204,7 +1204,7 @@ fn host_write(fd: RawFd, bytes: &[u8]) -> i64 {
     }
 }
 
-fn prepare_host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+fn prepare_host_read<M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace>(
     memory: &M,
     address: u64,
     length: usize,
@@ -1407,7 +1407,7 @@ fn host_read_zero(fd: RawFd, address: u64) -> i64 {
     }
 }
 
-pub(super) fn host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn host_read<M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace>(
     memory: &mut M,
     fd: RawFd,
     address: u64,
@@ -1472,7 +1472,7 @@ pub(super) fn host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpac
 /// read can wait for a message that another process sends meanwhile
 /// (`is_unix_socket`).
 fn guest_host_read<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1504,7 +1504,7 @@ fn guest_host_read<
     }
 }
 
-fn finish_host_read<M: GuestMemoryAccess<Error = crate::Error>>(
+fn finish_host_read<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &mut M,
     address: u64,
     bytes: &[u8],
@@ -1563,7 +1563,7 @@ impl Drop for ReadEndpoint<'_> {
 }
 
 pub(super) fn read<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1723,7 +1723,7 @@ pub(super) fn read<
 }
 
 pub(super) fn pread64<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -1811,7 +1811,7 @@ pub(super) fn pread64<
 }
 
 pub(super) fn pwrite64<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,
@@ -2253,7 +2253,7 @@ pub(super) fn validate_guest_iovec_address(address: u64, length: usize) -> Resul
     }
 }
 
-pub(super) fn decode_guest_iovecs<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn decode_guest_iovecs<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     address: u64,
     raw_count: u64,
@@ -2463,7 +2463,7 @@ fn invoke_vectored_read<S: reverie::provider::AddressSpaceOwner>(
     }
 }
 
-fn capture_vectored_write<M: GuestMemoryAccess<Error = crate::Error>>(
+fn capture_vectored_write<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     iovecs: &[GuestIoVec],
     destination: OutputAlias,
@@ -2495,7 +2495,7 @@ fn capture_vectored_write<M: GuestMemoryAccess<Error = crate::Error>>(
 // routing, direct-I/O alignment, partial guest-memory faults, captured output,
 // and SIGPIPE containment.
 pub(super) fn vectored_io<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2685,7 +2685,7 @@ pub(super) fn vectored_io<
 }
 
 fn staged_vectored_transfer<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2944,7 +2944,7 @@ fn resolve_sendfile_input<S: reverie::provider::AddressSpaceOwner>(
     Ok(in_file)
 }
 
-fn read_sendfile_offset<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+fn read_sendfile_offset<M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace>(
     memory: &M,
     offset_ptr: u64,
 ) -> Result<libc::off_t, i64> {
@@ -3028,7 +3028,7 @@ fn validate_sendfile_rejected_input<S: reverie::provider::AddressSpaceOwner>(
 // and non-regular/non-memfd inputs retain the ENOSYS mediated fallback rather
 // than forwarding an unsupported transfer to the host.
 pub(super) fn sendfile<
-    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

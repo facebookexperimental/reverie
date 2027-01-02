@@ -919,7 +919,7 @@ pub(super) fn munmap<M: AddressSpace>(memory: &mut M, address: u64, length: u64)
 // Ordinary shared views synchronize the retained host mappings. Private and
 // anonymous mappings retain Linux's mapped-range and flag validation behavior.
 pub(super) fn msync(
-    memory: &impl Mappings<Error = crate::Error>,
+    memory: &impl Mappings<Error: crate::RunMemoryError>,
     args: &[u64; 6],
 ) -> crate::Result<i64> {
     let address = args[0];
@@ -948,10 +948,10 @@ pub(super) fn msync(
     if !memory.backs(UserAddress::new(address), length as u64) {
         return Ok(negative_errno(libc::ENOMEM));
     }
-    memory.sync(UserAddress::new(address), length, flags)
+    memory.sync(UserAddress::new(address), length, flags).map_err(Into::into)
 }
 
-pub(super) fn munmap_shared_file<'a, M: Mappings<Error = crate::Error> + AddressSpace>(
+pub(super) fn munmap_shared_file<'a, M: Mappings<Error: crate::RunMemoryError> + AddressSpace>(
     memory: &'a M,
     address: u64,
     length: u64,
@@ -983,7 +983,7 @@ pub(super) fn munmap_shared_file<'a, M: Mappings<Error = crate::Error> + Address
             cursors: None,
             provenance: None,
         },
-    )?;
+    ).map_err(Into::into)?;
     Ok(0)
 }
 
@@ -1543,7 +1543,7 @@ pub(super) fn munlock_range(address: u64, length: u64) -> Option<(u64, u64)> {
 /// is the only one the guest sees. A run with no Tool that answers
 /// residency therefore gets no residency bytes from LinuxEmu; that is
 /// the named cost of keeping the policy in one place.
-pub(super) fn mincore<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
+pub(super) fn mincore<M: GuestMemoryAccess<Error: crate::RunMemoryError> + AddressSpace>(
     memory: &mut M,
     args: &[u64; 6],
 ) -> i64 {
@@ -1579,7 +1579,7 @@ pub(super) fn mincore<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
 /// transaction.
 pub(super) fn execute_layout_syscall<
     'a,
-    M: Mappings<Error = crate::Error> + AddressSpace,
+    M: Mappings<Error: crate::RunMemoryError> + AddressSpace,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &'a M,

@@ -2737,7 +2737,7 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
 // TODO-HUMAN-REVIEW(#54): Confirm guest-fd ownership and pipe2 flag boundaries.
 // TODO-HUMAN-REVIEW(PR-136): Review pipe object-identity allocation and cleanup.
 pub(super) fn pipe2<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,
@@ -2775,7 +2775,7 @@ pub(super) fn pipe2<
 
 // TODO-HUMAN-REVIEW(PR-205): Review paired guest-descriptor rollback and identity cleanup.
 pub(super) fn insert_file_pair<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &mut M,

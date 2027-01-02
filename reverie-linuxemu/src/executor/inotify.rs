@@ -139,7 +139,7 @@ pub(super) fn host_inotify_queued(host_fd: RawFd) -> Result<libc::c_int, i64> {
 /// as an int. `do_vfs_ioctl` (fs/ioctl.c) hands FIONREAD on an anonymous-inode
 /// file to `inotify_ioctl`, which stores the count with `put_user`, so a
 /// destination the guest cannot write is EFAULT.
-pub(super) fn inotify_fionread<M: GuestMemoryAccess<Error = crate::Error>>(
+pub(super) fn inotify_fionread<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     memory: &M,
     host_fd: RawFd,
     address: u64,
@@ -197,7 +197,7 @@ fn inotify_add_watch_preflight(host_fd: RawFd, mask: u32, valid: libc::c_int) ->
 }
 
 pub(super) fn inotify_add_watch<
-    M: GuestMemoryAccess<Error = crate::Error>,
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
 >(
     memory: &M,

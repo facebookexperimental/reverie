@@ -2745,7 +2745,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 // TODO-HUMAN-REVIEW(PR-92): Review script loading and executable resolution.
 /// Loads `image` as exec'd by the filename `argv[0]`; see
 /// [`load_static_elf_with_execfn`].
-pub fn load_static_elf<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+pub fn load_static_elf<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     image: &[u8],
     argv: &[&str],
@@ -2761,7 +2761,7 @@ pub fn load_static_elf<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
 /// script keeps it: for a script Linux still records the script's filename
 /// there, not the interpreter's. Given explicitly, it is also the script's
 /// own argument after the interpreter (bprm->interp), whatever `argv[0]` is.
-pub fn load_static_elf_with_execfn<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+pub fn load_static_elf_with_execfn<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     image: &[u8],
     execfn: Option<&[u8]>,
@@ -2860,7 +2860,7 @@ pub(crate) fn exec_interpreter_path(image: &[u8]) -> Result<Option<String>> {
 /// execing task's: the loader takes a duplicate of its working-directory
 /// handle and never reopens the directory by its recorded path.
 #[allow(clippy::too_many_arguments)]
-pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     image: &[u8],
     executable_file: Option<Arc<File>>,
@@ -2894,7 +2894,7 @@ pub fn load_static_elf_image_of<S: reverie::provider::AddressSpaceOwner<Error = 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     image: &[u8],
     executable_file: Option<Arc<File>>,
@@ -2934,7 +2934,7 @@ fn load_image_of<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
 
 /// Loads the image read from `file` as exec'd by the filename `argv[0]`; see
 /// [`load_static_elf_file_with_execfn`].
-pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     file: File,
     argv: &[&str],
@@ -2956,7 +2956,7 @@ pub fn load_static_elf_file<S: reverie::provider::AddressSpaceOwner<Error = Erro
 /// names it, by `execfn` as given, not by the path `file` resolves to; with
 /// no `execfn`, the path of `file` is the filename it is named by, as a
 /// native exec of that file under any `argv[0]` names it.
-pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     file: File,
     execfn: Option<&[u8]>,
@@ -2979,7 +2979,7 @@ pub fn load_static_elf_file_with_execfn<S: reverie::provider::AddressSpaceOwner<
 /// its identity into the stack before that stack exists. There's no
 /// version taking bytes, because a standalone run always has an open
 /// file and later checks need one.
-pub fn load_static_elf_file_composed<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+pub fn load_static_elf_file_composed<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     file: File,
     execfn: Option<&[u8]>,
@@ -3098,7 +3098,7 @@ fn resolve_load(
 // this only after its existing fatal point of no return.
 pub(crate) use reverie::provider::BootMap;
 pub(crate) fn begin_image(
-    memory: &impl reverie::provider::Arena<Error = Error>,
+    memory: &impl reverie::provider::Arena<Error: crate::RunMemoryError>,
     boot: &BootMap,
 ) -> Result<()> {
     // The new image is a new address space. A vfork child that shares its
@@ -3118,13 +3118,13 @@ pub(crate) fn begin_image(
             memory.backing_base(),
             end - memory.backing_base(),
             reverie::provider::Reserved::Bootstrap,
-        )?;
+        ).map_err(Into::into)?;
     }
     for (start, end) in boot.scratch {
         let start = start.max(memory.backing_base());
         let end = end.min(memory.backing_end());
         if start < end {
-            memory.reserve_backing(start, end - start, reverie::provider::Reserved::ToolScratch)?;
+            memory.reserve_backing(start, end - start, reverie::provider::Reserved::ToolScratch).map_err(Into::into)?;
         }
     }
     Ok(())
@@ -3153,7 +3153,7 @@ fn read_file_image(file: &File) -> std::io::Result<Vec<u8>> {
 /// passes it to a `#!` interpreter (bprm->interp): the exec filename, then
 /// each interpreter's name as its script's `#!` line gives it. `None` keeps
 /// the older rule: the retained file's path, else `argv[0]` resolved.
-fn load_executable<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
+fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
     memory: &mut S,
     image: &[u8],
     execfn: Option<&[u8]>,
@@ -3518,13 +3518,13 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
         PROGRAM_HEADERS_ADDRESS,
         PAGE_SIZE,
         reverie::provider::Reserved::ProgramHeaders,
-    )?;
-    view.write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers])?;
+    ).map_err(Into::into)?;
+    view.write_storage(PROGRAM_HEADERS_ADDRESS, &image[headers]).map_err(Into::into)?;
     if program_headers_address == PROGRAM_HEADERS_ADDRESS {
-        view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true)?;
+        view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true).map_err(Into::into)?;
     }
-    view.reserve_backing(stack_start, STACK_LIMIT, reverie::provider::Reserved::Stack)?;
-    let stack_window = view.map_stack_window(STACK_LIMIT)?;
+    view.reserve_backing(stack_start, STACK_LIMIT, reverie::provider::Reserved::Stack).map_err(Into::into)?;
+    let stack_window = view.map_stack_window(STACK_LIMIT).map_err(Into::into)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.
@@ -3540,7 +3540,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error = Error>>(
         view.backing_end() - STACK_LIMIT,
         STACK_LIMIT,
         stack_prot as u8,
-    )?;
+    ).map_err(Into::into)?;
     // The window as this image starts with it: from here on, every change to
     // it is counted (`GuestMemory::user_stack_window_pages`).
     reverie::provider::Arena::watch_stack_window(&view);
@@ -3859,7 +3859,7 @@ fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
 /// `vm_brk_flags` maps them, read-write and executable for an executable
 /// segment.
 pub(crate) fn install_segments(
-    memory: &impl reverie::provider::Arena<Error = Error>,
+    memory: &impl reverie::provider::Arena<Error: crate::RunMemoryError>,
     image: &[u8],
     placed: &RelocatedImagePlan,
     translate: &dyn Fn(u64) -> u64,
@@ -3876,10 +3876,10 @@ pub(crate) fn install_segments(
             reserved_start,
             reserved_end - reserved_start,
             reverie::provider::Reserved::Image,
-        )?;
-        memory.write_storage(segment_start, contents)?;
+        ).map_err(Into::into)?;
+        memory.write_storage(segment_start, contents).map_err(Into::into)?;
         let zero_start = segment_start + header.p_filesz;
-        memory.zero_storage(zero_start, segment.zero_len())?;
+        memory.zero_storage(zero_start, segment.zero_len()).map_err(Into::into)?;
         let mapped_start = segment_start & !(PAGE_SIZE - 1);
         let mapped_end = align_up(segment_end, PAGE_SIZE)?;
         let file_end = align_up(zero_start, PAGE_SIZE)?;
@@ -3891,7 +3891,7 @@ pub(crate) fn install_segments(
                     readable: true,
                     writable: header.p_flags & PF_W != 0,
                 },
-            )?;
+            ).map_err(Into::into)?;
             // The file-backed pages map the image file from the segment's
             // page-aligned offset, as Linux maps them.
             memory.record_storage_file(
@@ -3926,7 +3926,7 @@ pub(crate) fn install_segments(
                     readable: true,
                     writable: true,
                 },
-            )?;
+            ).map_err(Into::into)?;
             let exec = if header.p_flags & PF_X != 0 {
                 libc::PROT_EXEC
             } else {
@@ -4057,7 +4057,7 @@ pub struct LinuxLayout {
 /// static program (no `interpreter_span`) keeps the identity layout memory had
 /// before the mmap window (`None`); a dynamic one is refused.
 pub fn establish_linux_layout(
-    memory: &impl reverie::provider::Arena<Error = Error>,
+    memory: &impl reverie::provider::Arena<Error: crate::RunMemoryError>,
     main_end: u64,
     brk_headroom: u64,
     interpreter_span: Option<u64>,
@@ -4155,7 +4155,7 @@ fn plan_arena(
 /// Sets a planned arena's windows and identity end. Installing doesn't
 /// choose anything; a window the memory can't hold is still its refusal.
 fn install_arena(
-    memory: &impl reverie::provider::Arena<Error = Error>,
+    memory: &impl reverie::provider::Arena<Error: crate::RunMemoryError>,
     plan: &ArenaPlan,
 ) -> Result<()> {
     for window in &plan.windows {
@@ -4164,7 +4164,7 @@ fn install_arena(
             window.physical_end,
             reverie::provider::UserAddress::new(window.user_start),
             reverie::provider::UserAddress::new(window.user_end),
-        )?;
+        ).map_err(Into::into)?;
     }
     if let Some(end) = plan.identity_end {
         memory.set_identity_end(end);
@@ -4244,13 +4244,13 @@ fn plan_pie_window(
 /// Reserves the host vDSO pages' range ([`VDSO_GAP`]) just below physical
 /// `below`, inaccessible, so mappings are placed around it as on the host.
 pub(crate) fn reserve_vdso_gap(
-    memory: &impl reverie::provider::Arena<Error = Error>,
+    memory: &impl reverie::provider::Arena<Error: crate::RunMemoryError>,
     below: u64,
 ) -> Result<()> {
     let start = below
         .checked_sub(VDSO_GAP)
         .ok_or(Error::LongModeMemoryTooSmall)?;
-    memory.reserve_backing(start, VDSO_GAP, reverie::provider::Reserved::Gap)?;
+    memory.reserve_backing(start, VDSO_GAP, reverie::provider::Reserved::Gap).map_err(Into::into)?;
     memory.map_storage(
         start,
         VDSO_GAP,
@@ -4258,7 +4258,7 @@ pub(crate) fn reserve_vdso_gap(
             readable: false,
             writable: false,
         },
-    )?;
+    ).map_err(Into::into)?;
     // Not the guest's mapping: the list of mappings leaves it out.
     memory.record_storage_file(start, VDSO_GAP, None);
     memory.describe_storage(
