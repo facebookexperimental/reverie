@@ -18,6 +18,8 @@
 //! this one carries copies of those it uses, each marked as a copy. The
 //! answer page's offsets and expected bytes are literals here. One test also
 //! crosses a fork: its child forks before its execs ([`fork_and_wait`]).
+//! Another execs in the two ways that the Tool doesn't inject
+//! ([`exec_uninjected`]).
 //!
 //! Witness bytes on fd 0: I installed, E an installation error (its text
 //! follows), A the Tool kept the handoff and the answer it set, then one
@@ -30,7 +32,8 @@
 //! handoff or answer refused, 81 an exec that failed otherwise, 82 a third
 //! exec in one process, 84 an exec that returned other than -1, 85 a fork
 //! that failed or whose child did not exit 0, 86 a memfd made or refused
-//! against the file-size limit, 90 an installation error, 96,
+//! against the file-size limit, 87 an exec the Tool didn't inject that returned
+//! other than EOPNOTSUPP, 90 an installation error, 96,
 //! 97 the fixture, 125 a witness byte not written.
 
 use std::io::Read as _;
@@ -95,6 +98,7 @@ const BOUND: Duration = Duration::from_secs(60);
 const FAILED_EXEC: &str = "failed_exec_drops_the_declared_answer_and_handoff";
 const REACHED: &str = "exec_reaching_the_service_carries_the_declared_answer_and_handoff";
 const MEMFD: &str = "exec_names_a_refused_memfd_and_does_without_an_unknown_flag";
+const UNINJECTED: &str = "an_exec_the_tool_does_not_inject_reaches_the_service";
 const RECORDED: &str = "each_exec_on_the_route_leaves_one_lifecycle_record";
 const FORK: &str = "fork_child_exec_carries_neither_the_declared_answer_nor_the_handoff";
 /// The handoff the Tool sets.
@@ -114,6 +118,8 @@ static EXECS: AtomicU32 = AtomicU32::new(0);
 /// Whether [`ExecProbe`] has set the handoff and the answer (a fork child
 /// copies it).
 static SET: AtomicBool = AtomicBool::new(false);
+/// Whether [`ExecProbe`] tail-injects every call it sees, and does nothing else.
+static TAIL: AtomicBool = AtomicBool::new(false);
 
 /// The gate page's template bytes, as `trap/fixed_gates.rs` emits them (a
 /// copy of `successor_install_tests::template`).
@@ -341,6 +347,9 @@ impl Tool for ExecProbe {
         guest: &mut G,
         call: Syscall,
     ) -> Result<i64, reverie::Error> {
+        if TAIL.load(Ordering::Acquire) {
+            guest.tail_inject(call).await
+        }
         let fork = matches!(call, Syscall::Fork(_));
         if !fork && EXECS.fetch_add(1, Ordering::AcqRel) > 1 {
             exit(82);
@@ -394,7 +403,8 @@ impl Tool for ExecProbe {
 /// launcher leaves in a successor image ([`inherited_window_image`]) with a
 /// version 5 bootstrap whose record names the parent's stand-in exec service
 /// (the coordinator socket's path with the extension "exec") and whose answer
-/// page is undeclared, and installation with [`ExecProbe`]. For "fork", a fork
+/// page is undeclared, and installation with [`ExecProbe`]. For "uninjected",
+/// the two execs of [`exec_uninjected`] and no other. For "fork", a fork
 /// whose child execs once ([`fork_and_wait`]). For "memfd-refused" and
 /// "old-kernel", another kernel's answers to memfd_create from here on
 /// ([`answer_memfd_create`]). Then two execs of [`PROGRAM`]: the first in the
@@ -472,6 +482,10 @@ fn child(case: &str) -> ! {
         exit(90);
     }
     witness(b'I');
+    if case == "uninjected" {
+        exec_uninjected();
+        exit(0);
+    }
     if case == "fork" {
         fork_and_wait();
     }
@@ -702,6 +716,36 @@ fn exec(program: &core::ffi::CStr) {
     // SAFETY: a NUL-terminated path and two NULL-terminated arrays, all live.
     if unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) } != -1 {
         exit(84);
+    }
+}
+
+/// Two execs of [`PROGRAM`] outside the gates that [`ExecProbe`] doesn't
+/// inject: an execveat, which it doesn't subscribe to, so the runtime makes the
+/// call itself, and an execve, which it tail-injects. The service refuses the
+/// first and lets the second run. Exits 87 unless the first returns EOPNOTSUPP,
+/// the answer to an exec that is refused by name, and the second the kernel's
+/// ENOENT.
+fn exec_uninjected() {
+    TAIL.store(true, Ordering::Release);
+    let path = PROGRAM.as_ptr() as u64;
+    let argv = [PROGRAM.as_ptr(), core::ptr::null()];
+    let envp = [core::ptr::null::<libc::c_char>()];
+    let (argv, envp) = (argv.as_ptr() as u64, envp.as_ptr() as u64);
+    let here = libc::AT_FDCWD as u64;
+    for (number, args, errno) in [
+        (
+            libc::SYS_execveat,
+            [here, path, argv, envp, 0, 0],
+            libc::EOPNOTSUPP,
+        ),
+        (libc::SYS_execve, [path, argv, envp, 0, 0, 0], libc::ENOENT),
+    ] {
+        grow_arena();
+        // SAFETY: a NUL-terminated path and two NULL-terminated arrays, all
+        // live.
+        if unsafe { inline_syscall(number, args) } != -i64::from(errno) {
+            exit(87);
+        }
     }
 }
 
@@ -1083,30 +1127,28 @@ fn fork_child_exec_carries_neither_the_declared_answer_nor_the_handoff() {
     assert_eq!(carried, expected, "the service read {carried:?}");
 }
 
-/// The route's two execs where a lifecycle table is installed: the first,
-/// which the service refuses, is one refused record the kernel was never
-/// asked about, and the second, which runs and finds no program, is one
-/// issued record that closed with the kernel's errno.
-#[test]
-fn each_exec_on_the_route_leaves_one_lifecycle_record() {
-    use reverie::provider::lifecycle::CallClose;
-    use reverie::provider::lifecycle::CallKind;
-    use reverie::provider::lifecycle::RefusalReason;
-    if let Some(case) = std::env::var_os(CHILD) {
-        child(&case.to_string_lossy());
-    }
-    let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().join("table");
+/// What a lifecycle table says of each call: its kind, whether the kernel was
+/// asked, and how it closed.
+type Records = Vec<(
+    reverie::provider::lifecycle::CallKind,
+    bool,
+    Option<reverie::provider::lifecycle::CallClose>,
+)>;
+
+/// The child run of `test` in `case` with a lifecycle table, and what the table
+/// holds afterwards.
+fn records_of(test: &str, case: &str) -> (Outcome, Vec<Carried>, Records) {
+    // No tempfile here: only the launcher's feature has that crate.
+    let path = std::env::temp_dir().join(format!("fe{}{}.table", std::process::id(), &case[..1]));
+    let _ = std::fs::remove_file(&path);
     let mut options = std::fs::File::options();
     let file = options.read(true).write(true).create_new(true).open(&path);
     let table = crate::r#unsafe::lifecycle_table_file(&file.unwrap()).unwrap();
     assert_eq!(table.reserve_task(None), Some(0));
     table.claim_task(0, 1);
-    let (outcome, carried) = run_recorded_case(&libtest_name(RECORDED), "lifecycle", Some(&path));
-    let report = outcome.report();
-    assert_eq!(outcome.status.code(), Some(0), "{report}; {carried:?}");
-    assert_eq!(outcome.witnessed, "IARK", "{report}");
-    let records: Vec<_> = (0..table.used().1)
+    let (outcome, carried) = run_recorded_case(&libtest_name(test), case, Some(&path));
+    std::fs::remove_file(&path).unwrap();
+    let records = (0..table.used().1)
         .map(|slot| {
             (
                 table.call(slot).unwrap().1,
@@ -1115,20 +1157,59 @@ fn each_exec_on_the_route_leaves_one_lifecycle_record() {
             )
         })
         .collect();
-    assert_eq!(
-        records,
-        [
-            (
-                CallKind::Exec,
-                false,
-                Some(CallClose::Refused(RefusalReason::NotSupported))
-            ),
-            (
-                CallKind::Exec,
-                true,
-                Some(CallClose::Failed(-i64::from(libc::ENOENT)))
-            ),
-        ],
-        "{report}"
-    );
+    (outcome, carried, records)
+}
+
+/// The records of two execs on the route, where the service refuses the first
+/// and lets the second run, which finds no program: one refused record that the
+/// kernel was never asked about, and one issued record that closed with the
+/// kernel's errno.
+fn one_refused_and_one_failed() -> Records {
+    use reverie::provider::lifecycle::CallClose;
+    use reverie::provider::lifecycle::CallKind;
+    use reverie::provider::lifecycle::RefusalReason;
+    let refused = CallClose::Refused(RefusalReason::NotSupported);
+    let failed = CallClose::Failed(-i64::from(libc::ENOENT));
+    vec![
+        (CallKind::Exec, false, Some(refused)),
+        (CallKind::Exec, true, Some(failed)),
+    ]
+}
+
+/// Each exec that the Tool injects leaves one lifecycle record
+/// ([`one_refused_and_one_failed`]).
+#[test]
+fn each_exec_on_the_route_leaves_one_lifecycle_record() {
+    if let Some(case) = std::env::var_os(CHILD) {
+        child(&case.to_string_lossy());
+    }
+    let (outcome, carried, records) = records_of(RECORDED, "lifecycle");
+    let report = outcome.report();
+    assert_eq!(outcome.status.code(), Some(0), "{report}; {carried:?}");
+    assert_eq!(outcome.witnessed, "IARK", "{report}");
+    assert_eq!(records, one_refused_and_one_failed(), "{report}");
+}
+
+/// An exec that the Tool doesn't inject goes by the route too, as one that it
+/// injects does: the stand-in service sees a request for an exec that the Tool
+/// doesn't subscribe to, and one for an exec that it tail-injects, in this
+/// order ([`exec_uninjected`]), and each leaves one lifecycle record. A Tool
+/// that subscribes to few calls, or none, can therefore run a program that
+/// executes another one.
+#[test]
+fn an_exec_the_tool_does_not_inject_reaches_the_service() {
+    if let Some(case) = std::env::var_os(CHILD) {
+        child(&case.to_string_lossy());
+    }
+    let (outcome, carried, records) = records_of(UNINJECTED, "uninjected");
+    let report = outcome.report();
+    assert_eq!(outcome.status.code(), Some(0), "{report}; {carried:?}");
+    assert_eq!(outcome.witnessed, "I", "{report}");
+    assert!(outcome.connected, "no coordinator connection: {report}");
+    let expected = [
+        Carried::Undeclared(String::new()),
+        Carried::Undeclared(String::new()),
+    ];
+    assert_eq!(carried, expected, "the service read {carried:?}");
+    assert_eq!(records, one_refused_and_one_failed(), "{report}");
 }

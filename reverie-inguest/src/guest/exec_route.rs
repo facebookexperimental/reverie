@@ -10,12 +10,13 @@
 //!
 //! The route is armed in a process image when its launcher bound the exec
 //! socket beside the coordinator socket (or, in an image a process of the run
-//! executed, when its successor record names that socket). An exec the Tool
-//! injects then runs while the launcher's exec service holds the calling
-//! thread: the runtime hands the new image a version 5 bootstrap (the gate
-//! page, the exec window's answer page, the launch's fields, the successor
-//! record and the Tool's handoff), makes sure the new image's loader loads the
-//! runtime (`LD_PRELOAD`), asks the service, and executes through its gate.
+//! executed, when its successor record names that socket). An exec then runs
+//! while the launcher's exec service holds the calling thread, whether the Tool
+//! injects it, tail-injects it or doesn't subscribe to it: the runtime hands the
+//! new image a version 5 bootstrap (the gate page, the exec window's answer
+//! page, the launch's fields, the successor record and the Tool's handoff),
+//! makes sure the new image's loader loads the runtime (`LD_PRELOAD`), asks the
+//! service, and executes through its gate.
 //! The launcher maps the gate page and the answer page and installs the exec
 //! window's `SIGSYS` action in the new image before its first instruction; the
 //! new image's runtime adopts both pages.
@@ -193,7 +194,7 @@ fn connect(exec_socket: &Path) -> Result<GateFd, Unreachable> {
     }
 }
 
-/// Whether an exec the Tool injects in this process goes through the route.
+/// Whether an exec of this process goes through the route.
 pub(crate) fn open() -> bool {
     ROUTE.get().is_some() && !COPYING_VFORK_CHILD.load(Ordering::Acquire)
 }

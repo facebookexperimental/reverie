@@ -2079,8 +2079,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/host.rs",
-        806473,
-        "3cadecb8877845544c5cc5a6e3986f29c594152f911952c12f346c82fe9fd604",
+        807656,
+        "2949cf0a598a7d30d333efed05af4a4c63fb1dd330cf54faa64428d2273b9789",
     ),
     (
         "reverie-inguest/src/guest/host_linux.rs",
@@ -45260,6 +45260,11 @@ mod tests {
             "3cadecb8877845544c5cc5a6e3986f29c594152f911952c12f346c82fe9fd604",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            807656,
+            "2949cf0a598a7d30d333efed05af4a4c63fb1dd330cf54faa64428d2273b9789",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25125,
             "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
@@ -46903,6 +46908,12 @@ mod tests {
             806473,
             "3cadecb8877845544c5cc5a6e3986f29c594152f911952c12f346c82fe9fd604",
             "de423a43273724a94810108c28a8ca0d08a5c114707d654ed4e290f8288fdb4c",
+        ),
+        (
+            "reverie-inguest/src/guest/host.rs",
+            807656,
+            "2949cf0a598a7d30d333efed05af4a4c63fb1dd330cf54faa64428d2273b9789",
+            "3ec01c9dd08d44b87b70f6c90be5277722bd8cb2b95adb1cc60e526bba4f8b73",
         ),
         (
             "reverie-inguest/src/guest/host_linux.rs",
@@ -50020,6 +50031,11 @@ mod tests {
             "3cadecb8877845544c5cc5a6e3986f29c594152f911952c12f346c82fe9fd604",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            807656,
+            "2949cf0a598a7d30d333efed05af4a4c63fb1dd330cf54faa64428d2273b9789",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25576,
             "fcab8070cf1cc8af6b45efad537ad74f8fc61e8e552362924a2313446e49353e",
@@ -52266,6 +52282,11 @@ mod tests {
                 "reverie-inguest/src/guest/host.rs",
                 800406,
                 "776608618c737fbe59f81fb9fc732389151ed9263e6743f576875e7f41fc2f20",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                806473,
+                "3cadecb8877845544c5cc5a6e3986f29c594152f911952c12f346c82fe9fd604",
             ),
             (
                 "reverie-inguest/src/guest/host_linux.rs",

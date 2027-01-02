@@ -2140,10 +2140,15 @@ where
                 // instead of forwarding past it. No Tool callback
                 // runs on this route, so the name rides on the event
                 // itself for the dispatch consumer. Unwatched, the
-                // guard below keeps the historical refusal.
+                // launcher's route below makes the call where it is
+                // open, and the guard refuses it otherwise.
                 drop(exec_route::take_exec_state());
                 guest.event.unsupported_refusal = Some(refusal);
                 guest.event.result = -i64::from(Errno::EOPNOTSUPP.into_raw());
+                return;
+            } else if let Some((errno, refusal)) = guest.exec_by_route(number, args) {
+                guest.event.unsupported_refusal = refusal;
+                guest.event.result = -i64::from(errno.into_raw());
                 return;
             } else if let Some(refusal) = guest_perf_events_prctl_refusal(number, args) {
                 // Named refusal, as for exec above: the Tool learns which
@@ -3400,6 +3405,51 @@ impl<T: Tool, R: HostRuntime> InGuest<'_, T, R> {
         } else {
             None
         }
+    }
+
+    /// Makes an exec by the launcher's route (`exec_route`), where that is
+    /// open: the launcher holds this thread through the exec and prepares the
+    /// new image. `None` for any other call, or where the route isn't open.
+    /// Where the native route is open too and its watch is armed, that one
+    /// decides, and this makes no call.
+    ///
+    /// An exec that succeeds doesn't return. One that fails gives the kernel's
+    /// own errno, or the named refusal of an exec that the route can't serve;
+    /// either leaves one lifecycle record. The caller is inside this thread's
+    /// SIGSYS handler and has made every admission check of the exec. The
+    /// kernel reads the guest's strings with the handler's protection-key
+    /// rights, so a string that only the guest's own rights close is read
+    /// where Linux gives EFAULT.
+    fn exec_by_route(
+        &mut self,
+        number: i64,
+        args: [u64; 6],
+    ) -> Option<(Errno, Option<reverie::UnsupportedRefusal>)> {
+        let call = match number {
+            libc::SYS_execve => crate::r#unsafe::ExecCall::Execve,
+            libc::SYS_execveat => crate::r#unsafe::ExecCall::Execveat,
+            _ => return None,
+        };
+        if self.runtime.exec_watch_armed() || !exec_route::open() {
+            return None;
+        }
+        let reserved = self.runtime.reserved_signal_mask();
+        let guest_mask = self.resume_signal_mask().unwrap_or_else(|| {
+            // Without the delivery gate the handler runs under the
+            // guest's own mask, with SIGSYS added by the kernel.
+            crate::r#unsafe::signal_mask()
+        }) & !reserved
+            & !(1_u64 << (libc::SIGSYS - 1));
+        Some(match exec_route::forward(call, args, guest_mask) {
+            exec_route::ExecRouteFailure::Kernel(errno) => (errno, None),
+            exec_route::ExecRouteFailure::Refused(reason) => {
+                crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Exec);
+                let errno = Errno::EOPNOTSUPP;
+                let operation = reverie::UnsupportedOperation::Exec;
+                let refusal = reverie::UnsupportedRefusal::new(operation, errno, reason);
+                (errno, Some(refusal))
+            }
+        })
     }
 
     /// The named refusal for a watched tail-injected exec while the
@@ -6766,39 +6816,9 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                 drop(exec_route::take_exec_state());
                 return Err(Errno::EOPNOTSUPP);
             }
-            if !self.runtime.exec_watch_armed() && exec_route::open() {
-                // Attach-around-exec: the launcher holds this thread through
-                // the exec and prepares the new image (`exec_route`). A
-                // successful exec does not return; a failed one returns the
-                // genuine kernel errno, untagged.
-                let reserved = self.runtime.reserved_signal_mask();
-                let guest_mask = self.resume_signal_mask().unwrap_or_else(|| {
-                    // Without the delivery gate the handler runs under the
-                    // guest's own mask, with SIGSYS added by the kernel.
-                    crate::r#unsafe::signal_mask()
-                }) & !reserved
-                    & !(1_u64 << (libc::SIGSYS - 1));
-                // Inside this thread's SIGSYS handler, after every admission
-                // check above.
-                let call = if number == libc::SYS_execveat {
-                    crate::r#unsafe::ExecCall::Execveat
-                } else {
-                    crate::r#unsafe::ExecCall::Execve
-                };
-                return match exec_route::forward(call, raw_args, guest_mask) {
-                    exec_route::ExecRouteFailure::Kernel(errno) => Err(errno),
-                    exec_route::ExecRouteFailure::Refused(reason) => {
-                        crate::fork::lifecycle_table::refused(
-                            reverie::provider::lifecycle::CallKind::Exec,
-                        );
-                        self.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
-                            reverie::UnsupportedOperation::Exec,
-                            Errno::EOPNOTSUPP,
-                            reason,
-                        ));
-                        Err(Errno::EOPNOTSUPP)
-                    }
-                };
+            if let Some((errno, refusal)) = self.exec_by_route(number, raw_args) {
+                self.unsupported_refusal = refusal;
+                return Err(errno);
             }
             if !self.runtime.exec_watch_armed() {
                 // A typed refusal, so the Tool can tell this from an exec
@@ -7055,11 +7075,15 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             // re-spending) the admitted route. The name rides on the event, whose
             // terminal result this refusal is; the parked Tool
             // continuation can never take it from the guest view.
-            // Unwatched, the guard below refuses.
+            // Unwatched, the launcher's route below makes the call where
+            // it is open, and the guard refuses it otherwise.
             drop(exec_route::take_exec_state());
             self.event.unsupported_refusal = Some(refusal);
             self.tail
                 .set_result(-i64::from(Errno::EOPNOTSUPP.into_raw()));
+        } else if let Some((errno, refusal)) = self.exec_by_route(number, args) {
+            self.event.unsupported_refusal = refusal;
+            self.tail.set_result(-i64::from(errno.into_raw()));
         } else if self.admit_threads
             && creation_admission(number, args) == CreationAdmission::ThreadBirth
         {

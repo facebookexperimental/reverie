@@ -135,37 +135,9 @@ async fn run(
 async fn an_in_guest_program_keeps_and_loses_over_an_exec_what_linux_says() {
     let programs = Programs::new("in-guest", Start::Loader);
     for backend in BACKENDS {
-        let (name, code, stdout) = run(&programs, backend, Mode::Inject).await;
-        programs.check(&name, code, &stdout, GAPS);
-    }
-}
-
-/// The runtime makes an exec only for a tool that injects it. It refuses one
-/// that the tool tail-injects or doesn't subscribe to, so that no program runs
-/// outside the tool.
-#[tokio::test(flavor = "current_thread")]
-async fn an_exec_that_the_tool_does_not_inject_is_refused() {
-    let programs = Programs::new("in-guest-refused", Start::Loader);
-    for backend in BACKENDS {
         for mode in Mode::ALL {
-            if matches!(mode, Mode::Inject) {
-                continue;
-            }
             let (name, code, stdout) = run(&programs, backend, mode).await;
-            let text = String::from_utf8_lossy(&stdout);
-            let execs = |start: &str| -> Vec<&str> {
-                let lines = text.lines();
-                lines.filter_map(|line| line.strip_prefix(start)).collect()
-            };
-            let failing = execs("W failed-");
-            assert!(!failing.is_empty(), "{name}: {text}");
-            for exec in failing {
-                assert!(exec.ends_with(" errno=-95 changed=none"), "{name}: {exec}");
-            }
-            // The exec that succeeds on Linux returned too, and the guest
-            // exits with 24 for that.
-            assert_eq!(execs("W exec-returned "), ["-95"], "{name}");
-            assert_eq!(code, Some(24), "{name}");
+            programs.check(&name, code, &stdout, GAPS);
         }
     }
 }
