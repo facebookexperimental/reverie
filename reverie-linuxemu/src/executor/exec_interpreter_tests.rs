@@ -136,8 +136,16 @@ fn exec_interpreter_tests_log_the_effective_uid() {
 
 /// A program whose interpreter exits 0, named by its absolute path: native
 /// Linux runs it, and the exec stages exactly that file.
+/// The case runs alone in a child, because a fork beside it can hold the
+/// writable host descriptor while the program is being written, and the native
+/// exec then fails with `ETXTBSY`.
 #[test]
 fn an_interpreter_named_by_an_absolute_path_is_the_file_staged() {
+    if pidfd_test_run_isolated(
+        "an_interpreter_named_by_an_absolute_path_is_the_file_staged",
+    ) {
+        return;
+    }
     let root = TestDir::new();
     let interpreter = root.0.join("interpreter");
     exec_interpreter_write(&interpreter);
@@ -159,8 +167,16 @@ fn an_interpreter_named_by_an_absolute_path_is_the_file_staged() {
 /// A relative `PT_INTERP` resolves against the guest's working directory,
 /// as Linux opens it (fs/binfmt_elf.c `load_elf_binary` calls `open_exec`),
 /// not against the supervisor's.
+/// The case runs alone in a child, because a fork beside it can hold the
+/// writable host descriptor while the program is being written, and the native
+/// exec then fails with `ETXTBSY`.
 #[test]
 fn a_relative_interpreter_resolves_against_the_guest_working_directory() {
+    if pidfd_test_run_isolated(
+        "a_relative_interpreter_resolves_against_the_guest_working_directory",
+    ) {
+        return;
+    }
     let root = TestDir::new();
     let name = format!("relative-interpreter-{}", std::process::id());
     assert!(
@@ -390,9 +406,15 @@ fn an_interpreter_reaching_an_fd_link_indirectly_is_refused() {
 }
 
 /// An interpreter reached through a chain of ordinary symlinks is the file
-/// at its end, as on Linux; a symlink loop is ELOOP, as on Linux.
+/// at its end, as on Linux; a symlink loop is ELOOP, as on Linux. The case
+/// runs alone in a child, because a fork beside it can hold the writable
+/// host descriptor while the program is being written, and the native
+/// exec then fails with `ETXTBSY`.
 #[test]
 fn an_interpreter_symlink_chain_resolves_and_a_loop_is_eloop() {
+    if pidfd_test_run_isolated("an_interpreter_symlink_chain_resolves_and_a_loop_is_eloop") {
+        return;
+    }
     let root = TestDir::new();
     let interpreter = root.0.join("interpreter");
     exec_interpreter_write(&interpreter);
@@ -456,8 +478,14 @@ fn an_interpreter_below_an_unheld_directory_descriptor_is_enoent() {
 /// A FIFO named as the interpreter is EACCES at once, as on Linux, and is
 /// never opened, so the exec cannot wait for a writer. The exec runs on a
 /// thread with a bounded wait, so a regression fails instead of hanging.
+/// The case runs alone in a child, because a fork beside it can hold the
+/// writable host descriptor while the program is being written, and the
+/// native exec then answers `ETXTBSY` rather than `EACCES`.
 #[test]
 fn an_interpreter_that_is_a_fifo_is_eacces_and_never_opened() {
+    if pidfd_test_run_isolated("an_interpreter_that_is_a_fifo_is_eacces_and_never_opened") {
+        return;
+    }
     let root = TestDir::new();
     let fifo = root.0.join("fifo");
     let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -535,8 +563,16 @@ fn the_interpreter_of_a_scripts_program_is_resolved_in_the_guests_view() {
 /// Linux's own answer for this caller: EACCES for its owner, which a check
 /// for any execute bit would miss, while root, who may execute a file with
 /// any execute bit, runs it.
+/// The case runs alone in a child, because a fork beside it can hold the
+/// writable host descriptor while the program is being written, and the native
+/// exec then fails with `ETXTBSY`.
 #[test]
 fn an_interpreter_that_is_not_an_executable_regular_file_is_eacces() {
+    if pidfd_test_run_isolated(
+        "an_interpreter_that_is_not_an_executable_regular_file_is_eacces",
+    ) {
+        return;
+    }
     let root = TestDir::new();
     std::fs::create_dir(root.0.join("directory")).unwrap();
     let unexecutable = root.0.join("unexecutable");
@@ -591,6 +627,12 @@ fn an_execute_only_interpreter_is_eacces_where_linux_runs_it() {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("SKIPPED: running as root, which may read a mode-0111 file");
+        return;
+    }
+    // Alone in a child, because a fork beside the case can hold the
+    // writable host descriptor while the program is being written, and
+    // the native exec then fails with `ETXTBSY`.
+    if pidfd_test_run_isolated("an_execute_only_interpreter_is_eacces_where_linux_runs_it") {
         return;
     }
     let root = TestDir::new();

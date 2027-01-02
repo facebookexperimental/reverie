@@ -684,8 +684,16 @@ fn fcntl_owner_threads_and_exec_preserve_creator_and_cloexec_filtering() {
     );
 }
 
+/// The case runs alone in a child, because dropping the socket peer is only
+/// a last close where no fork beside the case holds the host descriptor, and
+/// the send that should fail with `EPIPE` otherwise goes through.
 #[test]
 fn fcntl_owner_failed_export_poison_is_shared_but_managed_export_delivers_nothing() {
+    if pidfd_test_run_isolated(
+        "fcntl_owner_failed_export_poison_is_shared_but_managed_export_delivers_nothing",
+    ) {
+        return;
+    }
     let root = TestDir::new();
     let mut state = test_state(&root.0);
     let [fresh, _] = owner_test_pipe(&mut state);

@@ -13181,8 +13181,14 @@ mod tests {
         }
     }
 
+    /// The case runs alone in a child, because closing the pipe reader is only
+    /// a last close where no fork beside the case holds the host descriptor,
+    /// and the write that should fail with `EPIPE` otherwise goes through.
     #[test]
     fn pipe_syscalls_create_owned_guest_descriptors() {
+        if pidfd_test_run_isolated("pipe_syscalls_create_owned_guest_descriptors") {
+            return;
+        }
         const PIPE_FDS: u64 = 0x100;
         const PAYLOAD: u64 = 0x200;
         const READ_BUFFER: u64 = 0x300;
@@ -23836,8 +23842,17 @@ mod tests {
         assert_eq!(*f.executor.state.thread_signals.lock(), thread);
     }
 
+    /// The case runs alone in a child, because closing the socket peer is
+    /// only a last close where no fork beside the case holds the host
+    /// descriptor, and the send that should fail with `EPIPE` otherwise
+    /// goes through.
     #[test]
     fn epoll_pwait2_scm_failed_export_invalidates_every_alias_and_future_registration() {
+        if pidfd_test_run_isolated(
+            "epoll_pwait2_scm_failed_export_invalidates_every_alias_and_future_registration",
+        ) {
+            return;
+        }
         for export_event in [false, true] {
             let mut f = FdinfoFixture::new(false);
             let (ep, event) = epoll_pwait2_test_interest(&mut f, 1);
@@ -25223,8 +25238,14 @@ mod tests {
         assert_eq!(f.call(libc::SYS_getpid, [0; 6]), 1);
     }
 
+    /// The case runs alone in a child, because the client only sees end
+    /// of file where no fork beside the case holds a copy of the accepted
+    /// socket that failed cleanup closes.
     #[test]
     fn descriptor_retirement_accept_cleanup_releases_both_guards() {
+        if pidfd_test_run_isolated("descriptor_retirement_accept_cleanup_releases_both_guards") {
+            return;
+        }
         for fail_second_install in [false, true] {
             let mut f = FdinfoFixture::new(false);
             let socket_path = f.root.0.join("retire-accept.sock");
@@ -33478,8 +33499,14 @@ mod tests {
     /// Linux's pipe_write does: SI_USER from the caller's own process, for
     /// write and for the vectored writes, beside the EPIPE result. An
     /// ignored, unblocked SIGPIPE is discarded at generation.
+    /// The case runs alone in a child, because the reader is only gone where no
+    /// fork beside the case holds a copy of it, and a write that goes through
+    /// raises no `SIGPIPE`.
     #[test]
     fn broken_pipe_writes_raise_sigpipe_in_the_writer() {
+        if pidfd_test_run_isolated("broken_pipe_writes_raise_sigpipe_in_the_writer") {
+            return;
+        }
         const MASK: u64 = 0x100;
         const PIPE_FDS: u64 = 0x140;
         const DATA: u64 = 0x180;

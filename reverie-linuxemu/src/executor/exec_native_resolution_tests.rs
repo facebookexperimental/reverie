@@ -1539,8 +1539,16 @@ fn native_resolution_refuse_openat2(errno: i32) {
 /// parent of the directory reached. Through an existing directory it is the
 /// file there; after a missing name it is ENOENT, where a lexical fold would
 /// find the file.
+/// The case runs alone in a child, because a fork beside it can hold the
+/// writable host descriptor while the program is being written, and the native
+/// exec then fails with `ETXTBSY`.
 #[test]
 fn an_interpreter_spelled_with_dot_dot_is_looked_up_physically() {
+    if pidfd_test_run_isolated(
+        "an_interpreter_spelled_with_dot_dot_is_looked_up_physically",
+    ) {
+        return;
+    }
     let root = TestDir::new();
     std::fs::create_dir(root.0.join("sub")).unwrap();
     let interpreter = root.0.join("interpreter");

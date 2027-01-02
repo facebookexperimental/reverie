@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 // Tests of this backend's typed refusal of host resources (refusal.rs): an
 // exec the host cannot give the memory or the descriptors it needs is refused
 // by name, never answered with an errno the guest would take for one of its
@@ -597,9 +605,17 @@ fn an_exec_whose_pt_interp_linux_refuses_is_enoexec_before_its_path_is_copied() 
 /// read tables of up to 64 KiB (1170 entries) since 6.17, which dropped the
 /// one-page bound (kernel commit 8030790477e8), and this loader follows it.
 /// A program whose interpreter has 74, or 1170, program headers runs natively
-/// (the interpreter exits 0) and its exec is published here.
+/// (the interpreter exits 0) and its exec is published here. The case runs
+/// alone in a child, because a fork beside it can hold the writable host
+/// descriptor while the program is being written, and the native exec then
+/// fails with `ETXTBSY`.
 #[test]
 fn an_exec_whose_interpreter_has_more_than_a_page_of_program_headers_runs() {
+    if pidfd_test_run_isolated(
+        "an_exec_whose_interpreter_has_more_than_a_page_of_program_headers_runs",
+    ) {
+        return;
+    }
     // mov eax, 60 (exit); xor edi, edi; syscall
     const EXIT_ZERO: [u8; 9] = [0xb8, 0x3c, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
     for headers in [74_u16, 1170] {

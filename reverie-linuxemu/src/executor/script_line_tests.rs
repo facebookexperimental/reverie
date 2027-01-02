@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 // Tests that an in-guest exec reads a `#!` line exactly as the host kernel
 // does (`load_script`, fs/binfmt_script.c): each script also runs natively,
 // under the host kernel's own script loader, and the two must agree.
@@ -32,8 +40,16 @@ fn script_line_resolve(path: &std::path::Path) -> Result<(std::path::PathBuf, Ve
 /// 256-byte buffer (whose argument Linux cuts at the buffer's end) and for
 /// trailing spaces and tabs (which Linux drops). The rewritten argv grows by
 /// at most two entries, whatever the line holds.
+/// The case runs alone in a child, because a fork beside it can hold the
+/// writable host descriptor while the script is being written, and the native
+/// exec then fails with `ETXTBSY`.
 #[test]
 fn a_script_line_resolves_as_the_host_kernel_resolves_it() {
+    if pidfd_test_run_isolated(
+        "a_script_line_resolves_as_the_host_kernel_resolves_it",
+    ) {
+        return;
+    }
     let printf = std::path::Path::new("/usr/bin/printf");
     assert!(printf.exists(), "this check runs printf from /usr/bin");
     let root = TestDir::new();

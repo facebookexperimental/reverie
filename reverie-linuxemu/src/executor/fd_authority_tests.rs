@@ -1003,8 +1003,15 @@ mod fd_authority_tests {
     /// Linux drops a descriptor whose receiver closes without
     /// reading it, so a pipe reader gets end of file. Native Linux
     /// answers 0 for stream, seqpacket and datagram pairs alike.
+    /// The case runs alone in a child, because that read only sees the end of
+    /// the pipe where no fork beside the case holds a copy of the writer.
     #[test]
     fn an_unseen_discard_gives_a_pipe_reader_end_of_file() {
+        if super::pidfd_test_run_isolated(
+            "fd_authority_tests::an_unseen_discard_gives_a_pipe_reader_end_of_file",
+        ) {
+            return;
+        }
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
@@ -1035,9 +1042,16 @@ mod fd_authority_tests {
     /// The same discard releases a lock and shows a hangup, as
     /// native Linux does: nothing here may keep the descriptor open
     /// once its queue is gone. The guest's own flock stays refused,
-    /// so the lock is a host one on its file.
+    /// so the lock is a host one on its file. The case runs alone in
+    /// a child, because its closes are only last closes where no
+    /// fork beside the case holds the host descriptors.
     #[test]
     fn an_unseen_discard_releases_a_lock_and_shows_a_hangup() {
+        if super::pidfd_test_run_isolated(
+            "fd_authority_tests::an_unseen_discard_releases_a_lock_and_shows_a_hangup",
+        ) {
+            return;
+        }
         use std::os::unix::io::AsRawFd as _;
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
@@ -1108,8 +1122,15 @@ mod fd_authority_tests {
     /// already queued on one still comes back inside the run, so its
     /// pin has to go with it: Linux gives the pipe's reader end of
     /// file once the received writer closes.
+    /// The case runs alone in a child, because that read only sees the end of
+    /// the pipe where no fork beside the case holds a copy of the writer.
     #[test]
     fn a_right_received_after_an_unrelated_export_releases_its_pin() {
+        if super::pidfd_test_run_isolated(
+            "fd_authority_tests::a_right_received_after_an_unrelated_export_releases_its_pin",
+        ) {
+            return;
+        }
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let mut state = test_state(&root.0);
@@ -1167,9 +1188,17 @@ mod fd_authority_tests {
     /// An end of a pair that crosses the run while no guest holds it comes
     /// back with a new identity and the same queue, so a right sent to it
     /// before or after it moved still releases its pin: Linux gives the
-    /// pipe's reader end of file once the received writer closes.
+    /// pipe's reader end of file once the received writer closes. The
+    /// case runs alone in a child, because that read only sees the end
+    /// of the pipe where no fork beside the case holds a copy of the
+    /// writer.
     #[test]
     fn a_right_sent_to_an_end_that_moved_unheld_releases_its_pin() {
+        if super::pidfd_test_run_isolated(
+            "fd_authority_tests::a_right_sent_to_an_end_that_moved_unheld_releases_its_pin",
+        ) {
+            return;
+        }
         for sent_before in [true, false] {
             let root = TestDir::new();
             let memory = super::pidfd_test_memory();
@@ -1315,9 +1344,17 @@ mod fd_authority_tests {
     }
 
     /// A pin whose last right went under an open peek window goes
-    /// when the window closes, so a pipe reaches end of file.
+    /// when the window closes, so a pipe reaches end of file. The
+    /// case runs alone in a child, because that read only sees the
+    /// end of the pipe where no fork beside the case holds a copy
+    /// of the writer.
     #[test]
     fn a_peek_window_releases_the_pin_it_kept() {
+        if super::pidfd_test_run_isolated(
+            "fd_authority_tests::a_peek_window_releases_the_pin_it_kept",
+        ) {
+            return;
+        }
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
