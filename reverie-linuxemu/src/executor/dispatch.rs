@@ -307,9 +307,9 @@ fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
     )
 }
 
-fn execute_basic_syscall_inner<S: reverie::provider::AddressSpaceOwner>(
+fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
     memory: &mut GuestMemory,
-    edit: Option<&crate::memory::AllocationGuard<'_>>,
+    edit: Option<&<ProviderMemory<'a> as reverie::provider::Mappings>::Edit<'a>>,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,

@@ -1,0 +1,1 @@
+- LinuxEmu dispatch names its layout transaction through the memory view, and generic executors construct from matching loaded state.
