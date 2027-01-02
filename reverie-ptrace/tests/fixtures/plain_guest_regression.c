@@ -5091,6 +5091,27 @@ static void say_attempts(const char* who) {
       sealed_at(0x71001000));
 }
 
+/* The first line where two maps readings differ, from each reading. One
+ * run differed only in maps-same and passed on retry, and a
+ * whole-file comparison can't name which mapping moved; the pair of
+ * lines at the first difference can, including where a mapping
+ * appeared or went away and shifted the rest. */
+static void say_first_maps_difference(const char* before, const char* after) {
+  while (*before || *after) {
+    const char* before_end = strchr(before, '\n');
+    const char* after_end = strchr(after, '\n');
+    size_t before_len = before_end ? (size_t)(before_end - before) : strlen(before);
+    size_t after_len = after_end ? (size_t)(after_end - after) : strlen(after);
+    if (before_len != after_len || memcmp(before, after, before_len)) {
+      say("overlay maps-differ-before %.*s\n", (int)before_len, before);
+      say("overlay maps-differ-after %.*s\n", (int)after_len, after);
+      return;
+    }
+    before += before_len + (before_end != NULL);
+    after += after_len + (after_end != NULL);
+  }
+}
+
 static void mode_sigtrap_scratch_overlay(void) {
   static char before[65536], after[65536];
   read_maps(before, sizeof before);
@@ -5107,8 +5128,11 @@ static void mode_sigtrap_scratch_overlay(void) {
   SITEM(SYS_getppid, 0, 0, 0, 0, 0, SHAPE_PRIVATE);
   read_maps(after, sizeof after);
   char tag[96];
-  snprintf(tag, sizeof tag, "overlay repaired maps-same=%d", !strcmp(before, after));
+  int maps_same = !strcmp(before, after);
+  snprintf(tag, sizeof tag, "overlay repaired maps-same=%d", maps_same);
   sigtrap_full_state(tag);
+  if (!maps_same)
+    say_first_maps_difference(before, after);
   pid_t pid = fork();
   if (pid < 0)
     die("fork");
