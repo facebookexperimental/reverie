@@ -169,9 +169,10 @@ mod file_table_publish_tests {
             vec![3, 4, 5, 6]
         );
     }
-    /// R2: publication derives a shared description per entry (same open
-    /// description as the published clone), and an unchanged entry keeps
-    /// the very same Arc across a republication.
+    /// Publication carries the entry's description, and an unchanged
+    /// entry keeps the very same Arc across a republication. The
+    /// description owns no host descriptor, so the kernel comparison
+    /// reads the table's file.
     #[test]
     fn publishing_derives_shared_descriptions() {
         let root = TestDir::new();
@@ -183,10 +184,10 @@ mod file_table_publish_tests {
                 .is_empty()
         );
         let mut table = FileTableState::try_from_elf(&state).unwrap();
-        let first = table.description(3).expect("description derived");
+        let first = table.description(3).expect("description carried");
         assert!(same_description(
-            super::super::vfs_file::FileDescription::raw_fd(&*first).unwrap(),
-            table.files[&3].as_raw_fd()
+            table.files[&3].as_raw_fd(),
+            state.files[&3].as_raw_fd()
         ));
         table.update_from_elf(&state).unwrap();
         let second = table.description(3).expect("description retained");
@@ -211,6 +212,8 @@ fn slots_mirror_side_maps_after_publishing() {
         slot.entry_id.as_ref().expect("entry identity in slot"),
         table.entry_id(3).expect("entry identity")
     ));
-    assert!(slot.description.is_some());
+    assert!(table.description(3).is_some());
     assert!(table.slot(99).is_none());
 }
+
+include!("fd_authority_tests.rs");

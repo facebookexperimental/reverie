@@ -874,6 +874,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         fd_object_inodes: std::collections::BTreeMap::new(),
         file_identity_table: Arc::new(std::sync::Mutex::new(crate::elf::GuestFileIdentityTable {
             next_inode: 0x2100_0000,
+            next_ofd_id: 1,
             objects: std::collections::BTreeMap::new(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),

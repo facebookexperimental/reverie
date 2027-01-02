@@ -2030,10 +2030,9 @@ impl ElfExecutor {
         // Nor the pidfds' records, whose shadows close here unless another
         // table holds them, nor the epolls' bindings, whose last one ends
         // the epoll's pidfd registrations. The slots go synchronously
-        // too, although the service closes the table's files: a derived
-        // description's duplicate was never handed to any service, so
-        // dropping it here is what lets a pipe end when the service
-        // closes the file, as it would have without the duplicate.
+        // too. A description holds no host descriptor, so this can't
+        // close anything the service owns; it just leaves an observer
+        // with no records for a table that has ended.
         drop(pidfds);
         drop(native_polls);
         drop(slots);
@@ -2123,8 +2122,7 @@ impl ElfExecutor {
         // The pidfds' records go with the table's descriptors, whoever else
         // holds the table; their shadows close here unless another table
         // holds them. So do the epolls' bindings, whose last one ends the
-        // epoll's pidfd registrations, and the slots, whose derived
-        // descriptions each duplicate an entry's host file. The retirement
+        // epoll's pidfd registrations, and the slots. The retirement
         // scope still covers the files themselves, so everything is closed
         // by the time this returns.
         drop(pidfds);

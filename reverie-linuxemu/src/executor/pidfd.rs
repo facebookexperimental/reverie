@@ -586,6 +586,10 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
                     pipe_owner: state.pipe_owners.get(&targetfd).cloned(),
                     host_pty: state.host_ptys.get(&targetfd).cloned(),
                     guest_pidfd: guest_pidfd(state, targetfd),
+                    description: state
+                        .fd_entry_ids
+                        .get(&targetfd)
+                        .map(|entry| entry.description.clone()),
                 },
                 exported_eventfd: None,
             });
@@ -763,6 +767,9 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             pipe_owner: slot.and_then(|slot| slot.pipe_owner.clone()),
             host_pty: slot.and_then(|slot| slot.host_pty.clone()),
             guest_pidfd: slot.and_then(|slot| slot.guest_pidfd.clone()),
+            description: slot
+                .and_then(|slot| slot.entry_id.as_ref())
+                .map(|entry| entry.description.clone()),
         };
         (duplicate, source, exported_eventfd)
     };

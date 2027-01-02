@@ -25,7 +25,6 @@ pub(super) struct FdSlot {
     pub(super) proc_inode: Option<u64>,
     pub(super) fdinfo: Option<Arc<FdinfoDescription>>,
     pub(super) object_inode: Option<Arc<GuestFileIdentity>>,
-    pub(super) description: Option<std::sync::Arc<dyn super::vfs_file::FileDescription>>,
 }
 
 #[derive(Debug, Default)]
@@ -76,14 +75,14 @@ impl FileTableState {
         retirement.retire(self.stdin.into_iter().chain(self.files.into_values()));
     }
 
-    /// The shared open description published for `fd`, if one was derived.
+    /// The open description `fd`'s entry names. An entry can't lack
+    /// one, so this is `None` only where the table has no entry.
+    #[cfg(test)]
     pub(super) fn description(
         &self,
         fd: i32,
-    ) -> Option<std::sync::Arc<dyn super::vfs_file::FileDescription>> {
-        self.slots
-            .get(&fd)
-            .and_then(|slot| slot.description.clone())
+    ) -> Option<std::sync::Arc<crate::elf::OpenDescription>> {
+        self.entry_id(fd).map(|entry| entry.description.clone())
     }
 
     /// Takes the table's pidfd records out (`GuestPidfd`), for the last
@@ -109,10 +108,9 @@ impl FileTableState {
 
     /// Takes the table's slots out, for the last task's exit, after
     /// [`Self::take_pidfds`] and [`Self::take_native_polls`] have taken
-    /// their records from them. A slot's derived description holds a
-    /// duplicate of its entry's host file, so leaving the slots in the
-    /// table would let whoever else holds it keep every open file
-    /// description alive past the exit. The caller drops them once it has
+    /// their records from them. Leaving the slots in the table would leave
+    /// an observer holding every record the exit was supposed to end,
+    /// descriptions included. The caller drops them once it has
     /// released the table, because closing a host descriptor under the
     /// table guard is what the surrounding exit code exists to prevent.
     pub(super) fn take_slots(&mut self) -> std::collections::BTreeMap<i32, FdSlot> {
@@ -177,10 +175,6 @@ impl FileTableState {
                                 .get(&fd)
                                 .and_then(|slot| slot.object_inode.clone())
                         }),
-                    description: self
-                        .slots
-                        .get(&fd)
-                        .and_then(|slot| slot.description.clone()),
                 },
             );
         }
@@ -285,20 +279,8 @@ impl FileTableState {
         // copies' fate: it has happened, as it has on Linux. A copy that still
         // could not be replaced (the limits fell after the check) stays in its
         // task's record, and ends the run.
-        let prior_descriptions: Vec<_> = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.description.clone().map(|d| (fd, d)))
-            .collect();
         let retired = std::mem::replace(self, next);
         self.rebuild_slots(Some(state));
-        for (fd, description) in prior_descriptions {
-            if let Some(slot) = self.slots.get_mut(&fd)
-                && slot.description.is_none()
-            {
-                slot.description = Some(description);
-            }
-        }
         retired.retire(&state.file_retirement);
         match unreplaced.into_iter().next() {
             None => Ok(()),
@@ -342,37 +324,6 @@ impl FileTableState {
             .into_iter()
             .map(|(fd, file)| (fd, file.into_file()))
             .collect();
-        // Derived descriptions: an unchanged entry keeps the published
-        // description (same entry identity, as for its host fd); a new or
-        // changed entry describes its freshly published clone. Best-effort:
-        // a failed dup or fstat leaves no description, never a failed
-        // publication.
-        let descriptions: std::collections::BTreeMap<
-            i32,
-            std::sync::Arc<dyn super::vfs_file::FileDescription>,
-        > = state
-            .files
-            .copies()
-            .keys()
-            .filter_map(|&fd| {
-                let unchanged = published.is_some_and(|published| {
-                    published.files.contains_key(&fd)
-                        && state
-                            .fd_entry_ids
-                            .get(&fd)
-                            .zip(published.entry_id(fd))
-                            .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous))
-                });
-                if unchanged
-                    && let Some(description) =
-                        published.and_then(|published| published.description(fd))
-                {
-                    return Some((fd, description));
-                }
-                let file = files.get(&fd)?.try_clone().ok()?;
-                Some((fd, describe(file)))
-            })
-            .collect();
         let mut table = Self {
             stdin: stdin.map(crate::elf::StagedFile::into_file),
             stdin_entry_id: state.stdin_entry_id.clone(),
@@ -396,11 +347,6 @@ impl FileTableState {
             private_copies: PrivateCopies::default(),
         };
         table.rebuild_slots(Some(state));
-        for (fd, description) in descriptions {
-            if let Some(slot) = table.slots.get_mut(&fd) {
-                slot.description = Some(description);
-            }
-        }
         Ok(table)
     }
 
@@ -2262,6 +2208,10 @@ pub(super) struct DuplicateFdSource {
     pub(super) pipe_owner: Option<Arc<pipe_owner::PipeOwner>>,
     pub(super) host_pty: Option<Arc<crate::r#unsafe::HostPty>>,
     pub(super) guest_pidfd: Option<Arc<GuestPidfd>>,
+    /// The description itself, held strongly from capture to
+    /// publication. `None` only for a standard descriptor, which has
+    /// no entry yet; those get slots in a later slice.
+    pub(super) description: Option<Arc<crate::elf::OpenDescription>>,
 }
 
 /// Stops supported generic writes from reaching the eventfd that privately
@@ -2424,6 +2374,11 @@ pub(super) fn duplicate_fd_at_or_above(
     // SAFETY: fcntl returned a new owned descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
     let retired = state.insert_file(fd, file);
+    if let Some(description) = source.description {
+        state
+            .fd_entry_ids
+            .insert(fd, Arc::new(crate::elf::FdEntry::sharing(description)));
+    }
     if let Some(owner) = source.pipe_owner {
         state.pipe_owners.insert(fd, owner);
     }
@@ -2502,6 +2457,10 @@ pub(super) fn duplicate_fd(
     let source_pipe_owner = state.pipe_owners.get(&old_fd).cloned();
     let source_host_pty = state.host_ptys.get(&old_fd).cloned();
     let source_pidfd = guest_pidfd(state, old_fd);
+    let source_description = state
+        .fd_entry_ids
+        .get(&old_fd)
+        .map(|entry| entry.description.clone());
     let Some(old_host_fd) = host_fd(state, old_fd) else {
         return negative_errno(libc::EBADF);
     };
@@ -2540,6 +2499,11 @@ pub(super) fn duplicate_fd(
     let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
     if let Some(new_fd) = new_fd {
         let retired = state.insert_file(new_fd, file);
+        if let Some(description) = source_description {
+            state
+                .fd_entry_ids
+                .insert(new_fd, Arc::new(crate::elf::FdEntry::sharing(description)));
+        }
         if let Some(owner) = source_pipe_owner {
             state.pipe_owners.insert(new_fd, owner);
         }
@@ -2592,6 +2556,12 @@ pub(super) fn duplicate_fd(
     } else {
         let new_fd = insert_file_with_flags(state, file, close_on_exec, source_alias);
         if new_fd >= 0 {
+            if let Some(description) = source_description {
+                state.fd_entry_ids.insert(
+                    new_fd as i32,
+                    Arc::new(crate::elf::FdEntry::sharing(description)),
+                );
+            }
             if let Some(owner) = source_pipe_owner {
                 state.pipe_owners.insert(new_fd as i32, owner);
             }
@@ -2721,40 +2691,4 @@ fn remove_inserted_file(state: &mut LoadedStaticElf, fd: libc::c_int) {
     state.fd_object_inodes.remove(&fd);
     state.cloexec_fds.remove(&fd);
     cleanup_fd_object_inodes(state);
-}
-
-/// The description kind for a published clone, by its file type.
-fn describe(file: std::fs::File) -> std::sync::Arc<dyn super::vfs_file::FileDescription> {
-    use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::io::AsRawFd;
-    match file.metadata() {
-        Ok(metadata) if metadata.file_type().is_fifo() => {
-            std::sync::Arc::new(super::vfs_file::PipeDescription::new(file))
-        }
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            std::sync::Arc::new(super::vfs_file::SocketDescription::new(file))
-        }
-        // Anonymous inodes have no file-type bits; the fd link name is the
-        // kind (anon_inode:[eventfd] and friends), as in inotify detection.
-        Ok(metadata) if metadata.mode() & libc::S_IFMT == 0 => {
-            let link = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if link.contains("[eventfd]") {
-                std::sync::Arc::new(super::vfs_file::EventFdDescription::new(file))
-            } else if link.contains("[timerfd]") {
-                std::sync::Arc::new(super::vfs_file::TimerFdDescription::new(file))
-            } else if link.contains("anon_inode:inotify") {
-                std::sync::Arc::new(super::vfs_file::InotifyDescription::new(file))
-            } else if link.contains("[signalfd]") {
-                std::sync::Arc::new(super::vfs_file::SignalFdDescription::new(file))
-            } else if link.contains("[eventpoll]") {
-                std::sync::Arc::new(super::vfs_file::EpollDescription::new(file))
-            } else {
-                std::sync::Arc::new(super::vfs_file::HostDescription::new(file))
-            }
-        }
-        _ => std::sync::Arc::new(super::vfs_file::HostDescription::new(file)),
-    }
 }

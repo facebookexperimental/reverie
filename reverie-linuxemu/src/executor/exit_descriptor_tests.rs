@@ -126,11 +126,10 @@ fn release_files_on_exit_does_not_wait_for_live_sibling_locks() {
 /// The last task's exit closes the table's descriptors whoever else holds
 /// the table, and the code says so: exit takes the files, the pidfd
 /// records, and the poll bindings out by hand, precisely so a transient
-/// observer can't defer them. The derived descriptions belong on that
-/// list too, because each one holds an extra duplicate of its open file
-/// description. Leaving them behind keeps a pipe writer open past the
-/// exit that should have ended it, and a reader waiting for end of file
-/// is the guest that notices.
+/// observer can't defer them. The slots belong on that list too: a
+/// description used to duplicate its entry's host file, which kept a
+/// pipe writer open past the exit, and an observer still has no
+/// business holding records for a table that has ended.
 #[test]
 fn last_task_exit_closes_descriptions_despite_an_observer() {
     if run_isolated("last_task_exit_closes_descriptions_despite_an_observer") {
@@ -142,7 +141,7 @@ fn last_task_exit_closes_descriptions_despite_an_observer() {
     let mut executor = ElfExecutor::new(state, false);
     assert!(
         executor.file_table.lock().unwrap().description(3).is_some(),
-        "the fixture needs a derived description, or this case proves nothing"
+        "the fixture needs a description, or this case proves nothing"
     );
     assert_eq!(
         read_byte(&reader).unwrap_err().raw_os_error(),

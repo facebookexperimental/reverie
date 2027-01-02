@@ -2175,6 +2175,10 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
     let source_signalfd_carrier = signalfd_carrier(state, guest_fd);
     let source_pipe_owner = state.pipe_owners.get(&guest_fd).cloned();
     let source_pidfd = guest_pidfd(state, guest_fd);
+    let source_description = state
+        .fd_entry_ids
+        .get(&guest_fd)
+        .map(|entry| entry.description.clone());
     let Some(host_fd) = host_fd(state, guest_fd) else {
         return negative_errno(libc::EBADF);
     };
@@ -2205,6 +2209,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
                 pipe_owner: source_pipe_owner,
                 host_pty: state.host_ptys.get(&guest_fd).cloned(),
                 guest_pidfd: source_pidfd,
+                description: source_description,
             },
         ),
         libc::F_DUPFD_CLOEXEC => duplicate_fd_at_or_above(
@@ -2224,6 +2229,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
                 pipe_owner: source_pipe_owner,
                 host_pty: state.host_ptys.get(&guest_fd).cloned(),
                 guest_pidfd: source_pidfd,
+                description: source_description,
             },
         ),
         libc::F_GETFL if output.is_some() && source_alias.is_some() => {

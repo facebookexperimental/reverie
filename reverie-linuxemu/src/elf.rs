@@ -307,6 +307,8 @@ impl GuestFileIdentityEntry {
 #[derive(Debug)]
 pub struct GuestFileIdentityTable {
     pub next_inode: u64,
+    /// The next open description identity (`OfdId`), never reused.
+    pub next_ofd_id: u64,
     pub objects: std::collections::BTreeMap<(libc::dev_t, libc::ino_t), GuestFileIdentityEntry>,
     /// Read-time procfs descriptions sent with SCM_RIGHTS and not yet received,
     /// keyed by their pinned backing memfd.
@@ -1050,60 +1052,102 @@ impl Drop for StagedFile {
     }
 }
 
-/// A guest descriptor entry: its identity in the file table (replaced by
-/// every insertion, see [`LoadedStaticElf::insert_file`]), and what probing
-/// its open file description has shown. Each fact is a property Linux fixes
-/// when the description is opened, so it holds for as long as this entry
-/// stands: the access mode and `O_PATH` (`F_GETFL`), the file type
-/// (`fstat`), and whether the description can be read at all
-/// (`FMODE_CAN_READ`, which a zero-iovec `readv` tests). Each is recorded
-/// only from a successful probe; a failing probe is repeated, so its error
-/// is reported as before.
-#[derive(Debug, Default)]
-pub struct FdEntry {
+/// A run-scoped identity for one open file description, never reused:
+/// an identity that survives being written down, and one a reused
+/// allocation can't imitate.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OfdId(pub u64);
+
+/// What every alias of one open shares, as Linux's `struct file` does.
+/// It holds no host descriptor, so naming a description never keeps the
+/// file open: each slot and each private copy keeps its own clone, and a
+/// reader waiting for end of file isn't deferred by an observer.
+///
+/// The probes live here because each fact is a property Linux fixes when
+/// the description is opened: the access mode and `O_PATH` (`F_GETFL`),
+/// the file type (`fstat`), and whether it can be read at all
+/// (`FMODE_CAN_READ`). Each is recorded only from a successful probe; a
+/// failing probe is repeated, so its error is reported as before.
+#[derive(Debug)]
+pub struct OpenDescription {
+    pub id: OfdId,
     access: std::sync::OnceLock<libc::c_int>,
     file_type: std::sync::OnceLock<libc::mode_t>,
     read_capable: std::sync::OnceLock<()>,
 }
 
+impl OpenDescription {
+    pub(crate) fn new(id: OfdId) -> Self {
+        Self {
+            id,
+            access: Default::default(),
+            file_type: Default::default(),
+            read_capable: Default::default(),
+        }
+    }
+}
+
+/// A guest descriptor entry: its identity in the file table, replaced by
+/// every insertion (`LoadedStaticElf::insert_file`), over the open
+/// description its slot names. Dup splits the entry and shares the
+/// description, which is the whole distinction.
+#[derive(Debug)]
+pub struct FdEntry {
+    pub description: std::sync::Arc<OpenDescription>,
+}
+
+#[cfg(test)]
+impl Default for FdEntry {
+    /// A description no run minted, for tests that probe an entry alone.
+    fn default() -> Self {
+        Self {
+            description: std::sync::Arc::new(OpenDescription::new(OfdId(0))),
+        }
+    }
+}
+
 impl FdEntry {
+    pub(crate) fn sharing(description: std::sync::Arc<OpenDescription>) -> Self {
+        Self { description }
+    }
+
     /// The access mode and `O_PATH` bits of `F_GETFL` (`probe`) for this
-    /// entry's host descriptor.
+    /// entry's description.
     pub(crate) fn access(
         &self,
         probe: impl FnOnce() -> std::result::Result<libc::c_int, i64>,
     ) -> std::result::Result<libc::c_int, i64> {
-        if let Some(access) = self.access.get() {
+        if let Some(access) = self.description.access.get() {
             return Ok(*access);
         }
         let access = probe()? & (libc::O_ACCMODE | libc::O_PATH);
-        Ok(*self.access.get_or_init(|| access))
+        Ok(*self.description.access.get_or_init(|| access))
     }
 
-    /// The file type bits (`S_IFMT`) of `fstat` (`probe`) for this entry's
-    /// host descriptor.
+    /// The file type bits (`S_IFMT`) of `fstat` (`probe`) for this
+    /// entry's description.
     pub(crate) fn file_type(
         &self,
         probe: impl FnOnce() -> std::result::Result<libc::mode_t, i64>,
     ) -> std::result::Result<libc::mode_t, i64> {
-        if let Some(file_type) = self.file_type.get() {
+        if let Some(file_type) = self.description.file_type.get() {
             return Ok(*file_type);
         }
         let file_type = probe()? & libc::S_IFMT;
-        Ok(*self.file_type.get_or_init(|| file_type))
+        Ok(*self.description.file_type.get_or_init(|| file_type))
     }
 
-    /// Runs the read-capability `probe` unless it has already succeeded for
-    /// this entry.
+    /// Runs the read-capability `probe` unless it has already succeeded
+    /// for this description.
     pub(crate) fn read_capable(
         &self,
         probe: impl FnOnce() -> std::result::Result<(), i64>,
     ) -> std::result::Result<(), i64> {
-        if self.read_capable.get().is_some() {
+        if self.description.read_capable.get().is_some() {
             return Ok(());
         }
         probe()?;
-        self.read_capable.get_or_init(|| ());
+        self.description.read_capable.get_or_init(|| ());
         Ok(())
     }
 }
@@ -1736,8 +1780,25 @@ impl LoadedStaticElf {
         if fd == libc::STDIN_FILENO {
             retired.extend(self.take_stdin());
         }
+        // A fresh description for a fresh insertion. Routes that alias
+        // an existing open replace this entry with one sharing the
+        // source's description, before anything publishes it. No caller
+        // holds the identity table here: object identities are allocated
+        // and transfer records resolved before insertion.
+        let description = {
+            let mut table = self
+                .file_identity_table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id = OfdId(table.next_ofd_id);
+            table.next_ofd_id = table
+                .next_ofd_id
+                .checked_add(1)
+                .expect("a run can't open 2^64 descriptions");
+            std::sync::Arc::new(OpenDescription::new(id))
+        };
         self.fd_entry_ids
-            .insert(fd, std::sync::Arc::new(FdEntry::default()));
+            .insert(fd, std::sync::Arc::new(FdEntry::sharing(description)));
         retired
     }
 
@@ -3095,6 +3156,7 @@ fn load_executable(
         fd_object_inodes: std::collections::BTreeMap::new(),
         file_identity_table: std::sync::Arc::new(std::sync::Mutex::new(GuestFileIdentityTable {
             next_inode: 0x2100_0000,
+            next_ofd_id: 1,
             objects: std::collections::BTreeMap::new(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),
