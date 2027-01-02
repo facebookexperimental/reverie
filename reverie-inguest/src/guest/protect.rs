@@ -55,6 +55,28 @@ pub(super) fn coordinator_fd() -> Option<libc::c_int> {
 
 /// An output descriptor the in-guest Tool owns; see [`reserve_tool_output_fd`].
 static TOOL_OUTPUT_FD: AtomicI32 = AtomicI32::new(-1);
+/// The write end of the pipe that says this run has ended. Each process
+/// keeps its own number: a fork inherits it, and a later move changes it
+/// only in the process that moved.
+static LIFECYCLE_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Takes the pipe's write end into the runtime's range, with plain
+/// `F_DUPFD`, because it has to survive an exec. Where no number is free
+/// it stays where it is and is protected there.
+pub fn adopt_lifecycle_pipe(fd: libc::c_int) {
+    let mut moved = -1;
+    for minimum in runtime_fd_minimums() {
+        moved = crate::r#unsafe::duplicate_descriptor_above(fd, minimum);
+        if moved >= 0 {
+            break;
+        }
+    }
+    let kept = if moved >= 0 { moved as i32 } else { fd };
+    LIFECYCLE_PIPE_FD.store(kept, Ordering::Release);
+    if kept != fd {
+        crate::r#unsafe::close_descriptor(fd);
+    }
+}
 /// The lowest number a runtime descriptor takes where `RLIMIT_NOFILE` leaves
 /// one free: the Tool output socket, the coordinator connection
 /// ([`place_runtime_fd`]) and the performance counters
@@ -592,7 +614,7 @@ pub fn close_inherited_runtime_fds() -> io::Result<()> {
         if (entry >> 32) as u32 == pid as u32 {
             continue;
         }
-        unsafe { raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+        crate::r#unsafe::close_descriptor(fd);
         if !descriptor_is_open(fd)? {
             let _ = slot.compare_exchange(entry, 0, Ordering::AcqRel, Ordering::Acquire);
         }
@@ -963,17 +985,17 @@ fn refuse_runtime_control(event: &mut SyscallEvent, process_forks_allowed: bool)
 /// native-exec leases.
 /// Returns the array and how many of its leading entries are in use.
 #[cfg(any(feature = "exec-native-injection", feature = "loader-private-runtime"))]
-const PROTECTED_FD_CAPACITY: usize = 9 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY;
+const PROTECTED_FD_CAPACITY: usize = 10 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY;
 #[cfg(not(any(feature = "exec-native-injection", feature = "loader-private-runtime")))]
-const PROTECTED_FD_CAPACITY: usize = 2 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY;
+const PROTECTED_FD_CAPACITY: usize = 3 + RECORDED_FD_CAPACITY + COORDINATOR_CONN_CAPACITY;
 
 fn protected_descriptors(guest_syscall: bool) -> ([u64; PROTECTED_FD_CAPACITY], usize) {
     let mut protected = [u64::MAX; PROTECTED_FD_CAPACITY];
     let mut count = 0;
     let slots: &[&AtomicI32] = if guest_syscall {
-        &[&COORDINATOR_FD, &TOOL_OUTPUT_FD]
+        &[&COORDINATOR_FD, &TOOL_OUTPUT_FD, &LIFECYCLE_PIPE_FD]
     } else {
-        &[&COORDINATOR_FD]
+        &[&COORDINATOR_FD, &LIFECYCLE_PIPE_FD]
     };
     for slot in slots {
         let fd = slot.load(Ordering::Acquire);
@@ -1772,14 +1794,32 @@ unsafe fn make_room_for_f_dupfd(event: &SyscallEvent, protected: &[u64]) -> Gues
 /// `EBADF`. Returns the negated errno when nothing moved.
 unsafe fn relocate_runtime_fd(fd: libc::c_int) -> Result<(), i64> {
     let _blocked = block_all_signals().map_err(errno_of)?;
-    if TOOL_OUTPUT_FD.load(Ordering::Acquire) == fd {
+    if LIFECYCLE_PIPE_FD.load(Ordering::Acquire) == fd {
+        // Never given up, as the Tool's socket may be: losing it loses
+        // the end of the run, so a failed move fails the table instead.
+        let mut moved = -1;
+        for minimum in runtime_fd_minimums() {
+            moved = crate::r#unsafe::duplicate_descriptor_above(fd, minimum);
+            if moved >= 0 {
+                break;
+            }
+        }
+        if moved < 0 {
+            if let Some(table) = crate::fork::lifecycle_table::table() {
+                table.fail(crate::fork::lifecycle_table::TableFailure::PipeLost);
+            }
+            return Err(-i64::from(libc::EMFILE));
+        }
+        LIFECYCLE_PIPE_FD.store(moved as i32, Ordering::Release);
+        crate::r#unsafe::close_descriptor(fd);
+    } else if TOOL_OUTPUT_FD.load(Ordering::Acquire) == fd {
         unsafe { relocate_tool_output(fd) };
     } else if COORDINATOR_FD.load(Ordering::Acquire) == fd || is_coordinator_conn_fd(fd) {
         relocate_coordinator(fd).map_err(errno_of)?;
-        unsafe { raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+        crate::r#unsafe::close_descriptor(fd);
     } else if is_recorded(fd) {
         if !relocate_counter(fd).map_err(errno_of)? {
-            unsafe { raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+            crate::r#unsafe::close_descriptor(fd);
             forget_recorded_fd(fd);
         }
     } else {
@@ -4682,7 +4722,7 @@ pub(crate) mod tests {
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 closes_held([fd, fd], [CloseAnswer::Hold; 2], || {
                     let _blocked = block_all_signals().unwrap();
-                    unsafe { raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+                    crate::r#unsafe::close_descriptor(fd);
                 })
             }));
             assert!(failed.is_err(), "the held close never timed out");

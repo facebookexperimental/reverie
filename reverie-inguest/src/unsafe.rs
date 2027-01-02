@@ -889,3 +889,15 @@ pub(crate) fn start_test_process() {
     let set = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
     assert_eq!((read, set), (0, 0), "{}", std::io::Error::last_os_error());
 }
+
+pub(crate) fn duplicate_descriptor_above(fd: i32, minimum: i32) -> i64 {
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_DUPFD as u64, minimum as u64, 0, 0, 0],
+        )
+    }
+}
+pub(crate) fn close_descriptor(fd: i32) {
+    unsafe { crate::trap::raw_syscall6(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+}

@@ -708,7 +708,8 @@ std::thread_local! { pub static CALLS: std::cell::Cell<u64> = const { std::cell:
 
 /// Installs a table a test made in shared memory. It must outlive the run.
 #[cfg(test)]
-pub fn install(table: &'static LifecycleTable) {
+pub fn install(table: &'static LifecycleTable, pipe: i32) {
+    crate::guest::protect::adopt_lifecycle_pipe(pipe);
     crate::r#unsafe::install_table(table);
 }
 /// The table, where a test made one.

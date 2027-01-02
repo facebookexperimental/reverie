@@ -776,7 +776,12 @@ fn the_table_records_a_fork() {
             )
         };
         assert_ne!(base, libc::MAP_FAILED);
-        install(unsafe { crate::r#unsafe::lifecycle_table_at(base.cast()) });
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        install(
+            unsafe { crate::r#unsafe::lifecycle_table_at(base.cast()) },
+            fds[1],
+        );
         let table = table().unwrap();
         let root = table.reserve_task(None).unwrap();
         claimed(root, std::process::id() as i32);
