@@ -693,6 +693,11 @@ _PTRACE_TESTS = [
 
 # Sources outside reverie-ptrace/tests that a test includes.
 _PTRACE_TEST_EXTRA_SRCS = {
+    # The exec rules and their guest, shared with reverie-kvm's test.
+    "exec_rules": [
+        "reverie-kvm/tests/fixtures/exec_rules.c",
+        "reverie-kvm/tests/fixtures/exec_rules.rs",
+    ],
     # link_path.rs include_str!s reverie-kvm's guest source.
     "link_path": ["reverie-kvm/tests/fixtures/link_path.c"],
 }
