@@ -605,8 +605,15 @@ fn opening_a_terminal_without_noctty_is_refused_by_path_and_link() {
     }
 }
 
+/// The case runs alone in a child through `pidfd_test_run_isolated`, the
+/// helper the descriptor cases already share, because closing the master is
+/// only a last close where no fork beside the case holds the host
+/// descriptor.
 #[test]
 fn drain_forms_are_named_and_a_hung_up_pty_keeps_its_errno() {
+    if pidfd_test_run_isolated("drain_forms_are_named_and_a_hung_up_pty_keeps_its_errno") {
+        return;
+    }
     let root = TestDir::new();
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let mut executor = pty_master_executor(&root);

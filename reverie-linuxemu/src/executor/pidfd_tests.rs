@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 // pidfds for guest processes (`executor/pidfd.rs`) and the shadow sockets that
 // show their readiness (`pidfd_shadow.rs`): Linux's answers from kernel/pid.c,
 // kernel/fork.c, kernel/exit.c, fs/pidfs.c and fs/eventpoll.c; the shadow's
@@ -5018,8 +5026,13 @@ fn an_epoll_closed_while_its_message_is_in_flight_keeps_its_pidfd_registration_f
 
 /// A send that the host refuses queues no right, so it leaves nothing in
 /// flight: the epoll ends with its last close, as an epoll never sent does.
+/// The case runs alone in a child, because closing the receiver is only a
+/// last close where no fork beside the case holds the host descriptor.
 #[test]
 fn a_failed_send_of_an_epoll_leaves_no_right_in_flight() {
+    if pidfd_test_run_isolated("a_failed_send_of_an_epoll_leaves_no_right_in_flight") {
+        return;
+    }
     let root = TestDir::new();
     let memory = pidfd_test_memory();
     let (mut parent, _child) = pidfd_test_family(&root, 2);
@@ -5461,8 +5474,10 @@ fn epolls_received_from_outside_the_run_have_identities_of_their_own_and_take_no
 /// Runs the calling test, `executor::tests::{test}`, alone in a child process
 /// of the test binary: true in the parent, once the child has passed, and
 /// false in the child, which runs the test's body. For a test whose census
-/// counts this process's descriptors, or that changes its descriptor limit,
-/// which tests running beside it in the same process would disturb.
+/// counts this process's descriptors, that changes its descriptor limit,
+/// or whose last close a fork beside it would defeat by holding the host
+/// descriptor, which tests running beside it in the same process would
+/// disturb.
 fn pidfd_test_run_isolated(test: &str) -> bool {
     const CHILD_ENV: &str = "REVERIE_PIDFD_ISOLATED_TEST";
     let test = format!("executor::tests::{test}");
