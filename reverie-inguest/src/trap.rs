@@ -2343,12 +2343,13 @@ const SUCCESSOR_FILTER_SELF_SIGNAL_FAILURE: &str = ", and one that does not read
 /// (attach-around-exec), the answer page it mapped after it, and the lineage
 /// filter the image inherited, in this order: verify and publish the gate
 /// page; check that the answer page is page 1 of this image's bootstrap
-/// (`record.answer_page`, mapped readable and byte for byte) and in its
-/// format, then make it read-only; keep the predecessor's record that one of
-/// the inherited filters is the guest's own (`record.guest_filter`); check
-/// that the image runs under the filters its predecessor recorded
-/// (`record.seccomp_filters`), and keep the runtime's filter instead of
-/// stacking another.
+/// (`record.answer_page`, private, made this process's own read-only copy, then
+/// byte for byte) and in
+/// its format; keep the predecessor's record that one of the inherited filters
+/// is the guest's own (`record.guest_filter`); check that the image runs under
+/// as many filters as its predecessor recorded (`record.seccomp_filters`), and,
+/// by one call outside the gates, that the runtime's own is among them; and keep
+/// that filter instead of stacking another.
 ///
 /// Called on the installing thread, first in installation, while the exec
 /// window's handler is the `SIGSYS` action.
@@ -2359,8 +2360,9 @@ const SUCCESSOR_FILTER_SELF_SIGNAL_FAILURE: &str = ", and one that does not read
     feature = "rcb-clock"
 ))]
 pub(crate) fn adopt_successor_gates(record: &crate::bootstrap::SuccessorRecord) -> io::Result<()> {
-    // SAFETY: each checks the process's own mappings before it reads its page,
-    // and publishes or protects only a page that then compared equal.
+    // SAFETY: the new image's only thread, in its exec window, where no Rust
+    // reference points into either page. The gate page is published only once it
+    // compared equal; the answer page becomes this process's own copy first.
     unsafe {
         fixed_gates::adopt_mapped_page()?;
         fixed_gates::adopt_successor_answer_page(&record.answer_page)?;
@@ -2407,6 +2409,14 @@ pub(crate) fn adopt_successor_gates(record: &crate::bootstrap::SuccessorRecord) 
                  tell its own filter from another"
             )));
         }
+    }
+    // The number of filters doesn't say whose they are.
+    if let Err(why) = crate::r#unsafe::probe_run_filter() {
+        return Err(io::Error::other(format!(
+            "none of this successor image's {count} seccomp filters is the runtime's own: a call \
+             outside the syscall gates did not reach the exec window ({why}), so none of the \
+             guest's calls would reach the Tool"
+        )));
     }
     crate::seccomp::inherit_runtime_filter(filters);
     Ok(())

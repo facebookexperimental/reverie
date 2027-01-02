@@ -110,6 +110,25 @@ fn map_zero_page() {
     }
 }
 
+/// `page`, shared with whoever else maps its file, where a launcher maps the
+/// bootstrap's page 1. Exits 97 if it is not mapped there.
+fn map_shared_page(page: &[u8; 4096]) {
+    let address = (FIXED_GATE_BASE + FIXED_GATE_BYTES) as *mut libc::c_void;
+    let flags = libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE;
+    // SAFETY: a live name and page, and a new mapping at an address nothing else
+    // uses.
+    let mapped = unsafe {
+        let file = libc::memfd_create(c"shared".as_ptr(), 0);
+        if libc::write(file, page.as_ptr().cast(), page.len()) != page.len() as isize {
+            exit(97);
+        }
+        libc::mmap(address, page.len(), libc::PROT_READ, flags, file, 0)
+    };
+    if mapped != address {
+        exit(97);
+    }
+}
+
 /// A probe whose constructor runs after adoption and the exec window's rearm,
 /// before the runtime's own SIGSYS action: there it makes the same install as
 /// the image's own call, which the window answers from the adopted answer
@@ -158,7 +177,7 @@ fn answer_child(case: &str) -> ! {
         stack_guest_filter(&mut program);
     }
     let page = match case {
-        "declared" | "adopted" | "other-page" => declared_answer_page(),
+        "declared" | "adopted" | "other-page" | "shared-page" => declared_answer_page(),
         "zero-errno" => {
             // A declared page whose errno for other flags is 0.
             let mut page = declared_answer_page();
@@ -174,10 +193,10 @@ fn answer_child(case: &str) -> ! {
     let created =
         super::super::test_successor_bootstrap(&path, filters, guest_filter, template(), &page);
     let inherited = created.unwrap_or_else(|_| exit(97)).into_raw_fd();
-    if case == "other-page" {
-        map_zero_page();
-    } else {
-        map_answer_page(inherited);
+    match case {
+        "other-page" => map_zero_page(),
+        "shared-page" => map_shared_page(&page),
+        _ => map_answer_page(inherited),
     }
     // SAFETY: as a preload constructor takes it, before installation.
     let taken = unsafe { take_preload_bootstrap() };
@@ -309,11 +328,11 @@ fn successor_filter_guest_filter_errno_holds_after_exec() {
 }
 
 /// Adoption ends the image, by name and before the coordinator connection, on an
-/// answer page outside its format (a declared errno of 0) and a page that is
+/// answer page outside its format (a declared errno of 0), a page that is
 /// not page 1 of the image's bootstrap (an anonymous zero page where the
-/// bootstrap's page declares answers). Neither case makes a call of its own
-/// before installation, and both run before any check, so a failure reports
-/// each case.
+/// bootstrap's page declares answers) and a page with the right bytes in a file
+/// that others can write. No case makes a call of its own before installation,
+/// and all run before any check, so a failure reports each case.
 #[test]
 fn successor_filter_adoption_refuses_a_bad_answer_page_by_name() {
     if let Some(case) = std::env::var_os(CHILD) {
@@ -328,6 +347,7 @@ fn successor_filter_adoption_refuses_a_bad_answer_page_by_name() {
             "other-page",
             &["not page 1 of this image's bootstrap", "its bytes differ"][..],
         ),
+        ("shared-page", &["not a private mapping"][..]),
     ]
     .map(|(case, refusals)| (case, refusals, run_child(&libtest_name(BAD_PAGE), case)));
     let every = outcomes

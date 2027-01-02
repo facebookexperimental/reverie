@@ -100,6 +100,7 @@ const REACHED: &str = "exec_reaching_the_service_carries_the_declared_answer_and
 const MEMFD: &str = "exec_names_a_refused_memfd_and_does_without_an_unknown_flag";
 const UNINJECTED: &str = "an_exec_the_tool_does_not_inject_reaches_the_service";
 const RECORDED: &str = "each_exec_on_the_route_leaves_one_lifecycle_record";
+const ANSWERED: &str = "exec_a_tool_answers_itself_leaves_nothing_for_the_next";
 const FORK: &str = "fork_child_exec_carries_neither_the_declared_answer_nor_the_handoff";
 /// The handoff the Tool sets.
 const TOOL_HANDOFF: &str = "first";
@@ -120,6 +121,8 @@ static EXECS: AtomicU32 = AtomicU32::new(0);
 static SET: AtomicBool = AtomicBool::new(false);
 /// Whether [`ExecProbe`] tail-injects every call it sees, and does nothing else.
 static TAIL: AtomicBool = AtomicBool::new(false);
+/// Whether [`ExecProbe`] answers the exec it sets them for itself.
+static ANSWER: AtomicBool = AtomicBool::new(false);
 
 /// The gate page's template bytes, as `trap/fixed_gates.rs` emits them (a
 /// copy of `successor_install_tests::template`).
@@ -321,7 +324,8 @@ fn undeclared_answer_page() -> [u8; 4096] {
 /// [`declared_answer_page`] writes (TSYNC admitted; EINVAL, EFAULT,
 /// EOPNOTSUPP, ENOSYS): A if the Tool keeps both, else exit 80. After each
 /// exec's injection it witnesses where the exec failed (T, C, F, M, R or K), or exits
-/// 81; a third exec in one process exits 82. A fork's injection returns here
+/// 81; a third exec in one process exits 82. With [`ANSWER`] it answers the exec
+/// it set them for with EACCES and injects nothing. A fork's injection returns here
 /// only in the forking process: the runtime finishes the fork child itself.
 #[derive(Default)]
 struct ExecProbe;
@@ -370,6 +374,9 @@ impl Tool for ExecProbe {
                 exit(80);
             }
             witness(b'A');
+            if ANSWER.load(Ordering::Acquire) {
+                return Err(Errno::EACCES.into());
+            }
         }
         if fork {
             return Ok(guest.inject(call).await?);
@@ -489,6 +496,7 @@ fn child(case: &str) -> ! {
     if case == "fork" {
         fork_and_wait();
     }
+    ANSWER.store(case == "answered", Ordering::Release);
     if matches!(case, "memfd-refused" | "old-kernel") {
         answer_memfd_create(case == "memfd-refused");
     }
@@ -1066,6 +1074,22 @@ fn exec_reaching_the_service_carries_the_declared_answer_and_handoff() {
         Carried::Declared(TOOL_HANDOFF.to_owned()),
         Carried::Undeclared(String::new()),
     ];
+    assert_eq!(carried, expected, "the service read {carried:?}");
+}
+
+/// A Tool that sets both for an exec and then answers the call itself, without
+/// executing, has failed that exec: the next one carries neither.
+#[test]
+fn exec_a_tool_answers_itself_leaves_nothing_for_the_next() {
+    if let Some(case) = std::env::var_os(CHILD) {
+        child(&case.to_string_lossy());
+    }
+    let (outcome, carried) = run_case(&libtest_name(ANSWERED), "answered");
+    let report = outcome.report();
+    assert_eq!(outcome.status.code(), Some(0), "{report}");
+    assert_eq!(outcome.witnessed, "IAR", "{report}");
+    assert!(outcome.connected, "no coordinator connection: {report}");
+    let expected = [Carried::Undeclared(String::new())];
     assert_eq!(carried, expected, "the service read {carried:?}");
 }
 

@@ -1146,6 +1146,61 @@ impl Drop for BlockedSignals {
     }
 }
 
+/// Whether a call outside both gates reaches the exec window, which only the
+/// run's own filter sends there; an error says what became of it instead.
+///
+/// The call blocks SIGSYS. The window carries it out and leaves SIGSYS out.
+/// Linux carries it out as it is. Any other filter's answer, whatever its
+/// errno, changes nothing. So the call must succeed, hand back the old mask,
+/// and not have blocked SIGSYS. Whatever it says, SIGSYS isn't blocked when this
+/// returns, so the caller's next call can still trap.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn probe_run_filter() -> Result<(), &'static str> {
+    let sigsys = 1_u64 << (libc::SIGSYS - 1);
+    let mask = || {
+        let mut mask = 0;
+        // SAFETY: only reads the mask, into a live word.
+        unsafe { crate::signal::raw_sigprocmask(libc::SIG_BLOCK, None, Some(&mut mask)) }
+            .map_err(|_| "the signal mask can't be read through the gate")?;
+        Ok(mask)
+    };
+    let before = mask()?;
+    if before & sigsys != 0 {
+        return Err("SIGSYS is blocked, so a trap would end the process");
+    }
+    let mut old = !before;
+    let result: i64;
+    // SAFETY: the kernel reads one live word and writes the other. It clobbers
+    // only rcx and r11, and the window restores every register but rax.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") libc::SYS_rt_sigprocmask => result,
+            in("rdi") libc::SIG_BLOCK as i64,
+            in("rsi") &raw const sigsys,
+            in("rdx") &raw mut old,
+            in("r10") size_of::<u64>(),
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    if mask()? != before {
+        // SAFETY: puts this thread's own mask back, from a live word.
+        unsafe { crate::signal::raw_sigprocmask(libc::SIG_SETMASK, Some(&before), None) }
+            .map_err(|_| "Linux carried it out, and SIGSYS can't be unblocked again")?;
+        return Err("Linux carried it out");
+    }
+    if result != 0 || old != before {
+        return Err("another filter answered it");
+    }
+    Ok(())
+}
+
 /// Puts the exec window's action back for SIGSYS, from the page that holds it.
 ///
 /// Only an image whose launcher mapped that page has one. Anywhere else the
@@ -1172,6 +1227,100 @@ pub(crate) fn install_window_action() -> i64 {
             ],
         )
     }
+}
+
+/// Whether the whole page at `page` lies in one mapping with `permissions`, as
+/// `/proc/self/maps` shows them.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    any(
+        feature = "exec-private-init",
+        all(feature = "coordinator-rpc", feature = "rcb-clock")
+    )
+))]
+pub(crate) fn page_is_mapped_as(page: u64, permissions: &str) -> bool {
+    // SAFETY: the scan reads the file into its own stack buffers, through the
+    // gate, and the closure neither allocates nor takes a lock.
+    let found = unsafe {
+        crate::guest::support::scan_own_maps(|line| {
+            let line = core::str::from_utf8(line).ok()?;
+            let mut fields = line.split_ascii_whitespace();
+            let (first, end) = fields.next()?.split_once('-')?;
+            let first = u64::from_str_radix(first, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            let shown = fields.next()?;
+            (first <= page && page < end)
+                .then_some(end >= page + crate::trap::FIXED_GATE_BYTES && shown == permissions)
+        })
+    };
+    found == Some(true)
+}
+
+/// Why the exec window's answer page isn't this process's own.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) enum NotOwn {
+    /// No page is mapped there, or there is nothing behind it.
+    Unmapped,
+    /// Others map the same page.
+    Shared,
+    /// The kernel's answer to a change of its protection.
+    Protection(i64),
+}
+
+/// Makes the exec window's answer page this process's own and read-only.
+///
+/// A private mapping of a file shows what others write to the file until this
+/// process writes to the page, so this writes its first byte back to itself.
+///
+/// # Safety
+/// The page after the gate page is the exec window's answer page, as the
+/// launcher mapped it for this image, or nothing. No Rust reference points into
+/// it, and no other thread writes to it or changes its mapping: a new image
+/// calls this in its exec window, where it has one thread.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) unsafe fn own_answer_page() -> Result<(), NotOwn> {
+    let page = crate::trap::FIXED_GATE_BASE + crate::trap::FIXED_GATE_BYTES;
+    let protect = |protection: libc::c_int| {
+        let args = [
+            page,
+            crate::trap::FIXED_GATE_BYTES,
+            protection as u64,
+            0,
+            0,
+            0,
+        ];
+        // SAFETY: the protection of one page that no Rust reference points to.
+        match unsafe { raw_syscall6(libc::SYS_mprotect, args) } {
+            0 => Ok(()),
+            rc if rc == -i64::from(libc::ENOMEM) => Err(NotOwn::Unmapped),
+            rc => Err(NotOwn::Protection(rc)),
+        }
+    };
+    protect(libc::PROT_READ | libc::PROT_WRITE)?;
+    if !page_is_mapped_as(page, "rw-p") {
+        return Err(NotOwn::Shared);
+    }
+    // The kernel reads it first: past the end of a file a page is mapped, but
+    // an access of this process's own would be a fault.
+    if read_own_memory(page, &mut [0]) != 1 {
+        return Err(NotOwn::Unmapped);
+    }
+    let byte = page as *mut u8;
+    // SAFETY: mapped and writable, it could be read, and nothing else in this
+    // process writes it.
+    unsafe { byte.write_volatile(byte.read_volatile()) };
+    protect(libc::PROT_READ)
 }
 
 /// Unmaps the exec window's answer page, which lies right after the gate page.

@@ -1996,6 +1996,7 @@ where
             guest.event.result = -i64::from(libc::ENOSYS);
             return;
         };
+        let _guest_exec = exec_route::GuestExec::of(guest.event.number);
         // Admission boundary: subscription by a classifying Tool.
         // A subscribed number is delivered to the Tool below, which
         // owns its semantics (Detcore answers `open_tree_attr`
@@ -2142,7 +2143,6 @@ where
                 // itself for the dispatch consumer. Unwatched, the
                 // launcher's route below makes the call where it is
                 // open, and the guard refuses it otherwise.
-                drop(exec_route::take_exec_state());
                 guest.event.unsupported_refusal = Some(refusal);
                 guest.event.result = -i64::from(Errno::EOPNOTSUPP.into_raw());
                 return;
@@ -2163,11 +2163,6 @@ where
                 self.admit_threads,
                 ForwardRights::Guest(guest_pkru),
             ) {
-                if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
-                    // A refused exec is a failed exec: it drops what the Tool
-                    // set for the next exec (`exec_route::take_exec_state`).
-                    drop(exec_route::take_exec_state());
-                }
                 guest.event.result = -i64::from(error.into_raw());
                 return;
             } else if let Some(result) = super::restorer::mapping_change_result(number, args) {

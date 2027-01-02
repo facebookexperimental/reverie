@@ -692,7 +692,9 @@ const OLDER_MPROTECT_EPERM: [libc::sock_filter; 4] = [
 
 #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 fn adoption_cannot_protect_its_page() {
-    let page = declared_answer_page();
+    // Not the page that is mapped there, which adoption doesn't compare before
+    // it has made it read-only.
+    let page = [0; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES];
     // SAFETY: the forked child is the installing thread of its own image,
     // with the gate and answer pages published by the harness.
     match unsafe { super::super::adopt_successor_answer_page(&page) } {
@@ -701,8 +703,8 @@ fn adoption_cannot_protect_its_page() {
     }
 }
 
-/// Adoption refuses by name when it can't make the answer page read-only,
-/// rather than trusting a page that stays writable.
+/// Adoption refuses by name when it can't make the answer page read-only, which
+/// it does first: what it compared could change after that otherwise.
 #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 #[test]
 fn adoption_refuses_a_page_it_cannot_make_read_only() {
@@ -711,6 +713,122 @@ fn adoption_refuses_a_page_it_cannot_make_read_only() {
         Some(&OLDER_MPROTECT_EPERM),
         adoption_cannot_protect_its_page,
     );
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "status {status:#x}"
+    );
+}
+
+/// Maps a file with `bytes` in it over the answer page, private, and returns the
+/// file, which stays writable.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+fn map_answer_file(bytes: &[u8]) -> u64 {
+    let name = c"answers".as_ptr() as u64;
+    let answer = FIXED_GATE_BASE + FIXED_GATE_BYTES;
+    let flags = (libc::MAP_PRIVATE | libc::MAP_FIXED) as u64;
+    // SAFETY: live operands. The new mapping replaces the harness's page, which
+    // no Rust reference points to.
+    unsafe {
+        let file = raw_syscall6(libc::SYS_memfd_create, [name, 0, 0, 0, 0, 0]) as u64;
+        let source = bytes.as_ptr() as u64;
+        let length = bytes.len() as u64;
+        if raw_syscall6(libc::SYS_write, [file, source, length, 0, 0, 0]) != length as i64 {
+            window_exit(42);
+        }
+        let map = [
+            answer,
+            FIXED_GATE_BYTES,
+            libc::PROT_READ as u64,
+            flags,
+            file,
+            0,
+        ];
+        if raw_syscall6(libc::SYS_mmap, map) != answer as i64 {
+            window_exit(43);
+        }
+        file
+    }
+}
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+fn adoption_takes_its_page_from_a_writable_file() {
+    let page = declared_answer_page();
+    let file = map_answer_file(&page);
+    // SAFETY: the forked child is the installing thread of its own image, with
+    // the gate and answer pages mapped.
+    if unsafe { super::super::adopt_successor_answer_page(&page) }.is_err() {
+        window_exit(44);
+    }
+    // What is written to the file now would show in a page that is still the
+    // file's.
+    let other = [0x5a_u8; 4096];
+    let write = [file, other.as_ptr() as u64, 4096, 0, 0, 0];
+    // SAFETY: live operands.
+    if unsafe { raw_syscall6(libc::SYS_pwrite64, write) } != 4096 {
+        window_exit(45);
+    }
+    let mut now = [0; 4096];
+    let read = crate::r#unsafe::read_own_memory(FIXED_GATE_BASE + FIXED_GATE_BYTES, &mut now);
+    if read != now.len() || now != page {
+        window_exit(46);
+    }
+}
+
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+fn adoption_finds_no_page_past_the_end_of_a_file() {
+    map_answer_file(&[]);
+    // SAFETY: as in the case before.
+    match unsafe { super::super::adopt_successor_answer_page(&declared_answer_page()) } {
+        Err(error) if error.to_string().contains("not mapped readable") => {}
+        _ => window_exit(47),
+    }
+}
+
+/// The adopted answer page doesn't change with the file that it was mapped
+/// from, and a mapping without a page behind it is refused, not touched.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+#[test]
+fn an_adopted_page_is_this_process_s_own() {
+    for body in [
+        adoption_takes_its_page_from_a_writable_file,
+        adoption_finds_no_page_past_the_end_of_a_file,
+    ] {
+        let status = in_answer_window(&declared_answer_page(), None, body);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "status {status:#x}"
+        );
+    }
+}
+
+/// Where no filter traps the probe of the run's filter, Linux blocks SIGSYS. The
+/// probe says so and unblocks it again, so that the calls that end the image by
+/// name can still trap.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+#[test]
+fn a_probe_that_linux_carries_out_leaves_sigsys_unblocked() {
+    // SAFETY: the child makes only raw calls and ends at once; the parent waits
+    // for its own child.
+    let status = unsafe {
+        let child = libc::fork();
+        assert!(child >= 0);
+        if child == 0 {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            if super::super::prepare().is_err() {
+                libc::_exit(90);
+            }
+            if crate::r#unsafe::probe_run_filter() != Err("Linux carried it out") {
+                libc::_exit(91);
+            }
+            let mut mask = !0_u64;
+            let read = libc::syscall(libc::SYS_rt_sigprocmask, 0, 0, &raw mut mask, 8);
+            let blocked = read != 0 || mask & (1 << (libc::SIGSYS - 1)) != 0;
+            libc::_exit(if blocked { 92 } else { 0 });
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(child, &mut status, 0), child);
+        status
+    };
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "status {status:#x}"

@@ -1263,7 +1263,7 @@ const ANSWER_PAGE_ADDRESS: u64 = FIXED_GATE_BASE + FIXED_GATE_BYTES;
 #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 #[derive(Clone, Copy, Debug)]
 enum AnswerPageRefusal {
-    /// Nothing readable is mapped at [`ANSWER_PAGE_ADDRESS`], so no page 1 of
+    /// Nothing is mapped at [`ANSWER_PAGE_ADDRESS`], so no page 1 of
     /// this image's bootstrap is there: the window's read of the page would
     /// fault while it blocks every signal, and Linux would end the process by
     /// SIGSEGV.
@@ -1279,9 +1279,12 @@ enum AnswerPageRefusal {
     /// admitted flags to answer), so the answer need not be the one its
     /// predecessor declared.
     BadFormat(&'static str),
-    /// The page couldn't be made read-only after the comparison, so a page
-    /// a constructor made writable would stay writable.
-    StillWritable(i64),
+    /// The page couldn't be made this process's own read-only copy, so its
+    /// bytes could change after they were compared.
+    NotOwn(i64),
+    /// The page isn't a private mapping, so whoever shares it could change its
+    /// bytes after they were compared.
+    NotPrivate,
 }
 
 #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
@@ -1306,29 +1309,46 @@ impl AnswerPageRefusal {
                  answers or forwards a seccomp filter install by that page, so the answer need \
                  not be the one its predecessor declared, until the runtime's own SIGSYS action"
             ),
-            Self::StillWritable(rc) => format!(
-                "the exec window's answer page could not be made read-only after adoption \
-                 compared it ({rc}): a writable page could change its answers later"
+            Self::NotOwn(rc) => format!(
+                "the exec window's answer page could not be made read-only, as a copy of this \
+                 process's own ({rc}): it could change its answers after adoption compared it"
+            ),
+            Self::NotPrivate => format!(
+                "the exec window's answer page at {ANSWER_PAGE_ADDRESS:#x} is not a private \
+                 mapping: whoever shares it could change its answers after adoption compared it"
             ),
         })
     }
 }
 
-/// A successor image's answer page, after [`adopt_mapped_page`]: mapped
-/// readable at [`ANSWER_PAGE_ADDRESS`], byte for byte `expected` (the copy its record read from the bootstrap memfd), and in its
-/// format, else [`AnswerPageRefusal`]; then made read-only, and a failure
-/// there refuses too, since a writable page could change its answers later.
+/// Adopts a successor image's answer page at [`ANSWER_PAGE_ADDRESS`], after
+/// [`adopt_mapped_page`]. It has to be private, and first becomes this
+/// process's own copy, read-only: whoever can write to the file it was mapped
+/// from no longer changes it. So it stays what is then compared: byte for byte
+/// `expected` (the copy its record read from the bootstrap memfd), in its
+/// format. Anything else is an [`AnswerPageRefusal`].
 ///
 /// # Safety
 /// The installing thread of a successor image, first in installation, with
-/// the gate page published.
+/// the gate page published. It is the image's only thread, and no Rust
+/// reference points into the page after the gate page.
 #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
 pub(super) unsafe fn adopt_successor_answer_page(
     expected: &[u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES],
 ) -> io::Result<()> {
+    use crate::r#unsafe::NotOwn;
+    // SAFETY: as this function's own contract says, and with one thread nobody
+    // else writes to the page.
+    unsafe { crate::r#unsafe::own_answer_page() }.map_err(|error| {
+        match error {
+            NotOwn::Unmapped => AnswerPageRefusal::Unmapped,
+            NotOwn::Shared => AnswerPageRefusal::NotPrivate,
+            NotOwn::Protection(rc) => AnswerPageRefusal::NotOwn(rc),
+        }
+        .into_error()
+    })?;
     let mut actual = [0_u8; crate::bootstrap::SUCCESSOR_ANSWER_PAGE_BYTES];
-    // The kernel copies the page, and stops short at one that isn't mapped
-    // readable.
+    // The kernel copies the page, and stops short where it can't be read.
     if crate::r#unsafe::read_own_memory(ANSWER_PAGE_ADDRESS, &mut actual) != actual.len() {
         return Err(AnswerPageRefusal::Unmapped.into_error());
     }
@@ -1337,23 +1357,6 @@ pub(super) unsafe fn adopt_successor_answer_page(
     }
     if let Some(what) = crate::bootstrap::answer_page_format_error(expected) {
         return Err(AnswerPageRefusal::BadFormat(what).into_error());
-    }
-    // SAFETY: protection of the launcher's mapping of page 1 only.
-    let rc = unsafe {
-        super::raw_syscall6(
-            libc::SYS_mprotect,
-            [
-                ANSWER_PAGE_ADDRESS,
-                FIXED_GATE_BYTES,
-                libc::PROT_READ as u64,
-                0,
-                0,
-                0,
-            ],
-        )
-    };
-    if rc != 0 {
-        return Err(AnswerPageRefusal::StillWritable(rc).into_error());
     }
     Ok(())
 }
@@ -1365,19 +1368,7 @@ pub(super) unsafe fn adopt_successor_answer_page(
     all(feature = "coordinator-rpc", feature = "rcb-clock")
 ))]
 pub(super) unsafe fn verify_initial_page() -> io::Result<()> {
-    let rx = unsafe {
-        crate::guest::support::scan_own_maps(|line| {
-            let line = core::str::from_utf8(line).ok()?;
-            let mut fields = line.split_ascii_whitespace();
-            let (first, end) = fields.next()?.split_once('-')?;
-            let first = u64::from_str_radix(first, 16).ok()?;
-            let end = u64::from_str_radix(end, 16).ok()?;
-            let permissions = fields.next()?;
-            (first <= FIXED_GATE_BASE && FIXED_GATE_BASE < end)
-                .then_some(end >= FIXED_GATE_BASE + FIXED_GATE_BYTES && permissions == "r-xp")
-        })
-    };
-    if rx != Some(true) {
+    if !crate::r#unsafe::page_is_mapped_as(FIXED_GATE_BASE, "r-xp") {
         return Err(io::Error::other("adopted fixed gate is not private RX"));
     }
     let bytes = template()?;

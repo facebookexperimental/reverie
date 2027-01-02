@@ -85,14 +85,18 @@ static ROUTE: OnceLock<Route> = OnceLock::new();
 /// the route stays closed there and the exec keeps its refusal.
 static COPYING_VFORK_CHILD: AtomicBool = AtomicBool::new(false);
 
-/// The Tool's handoff for the next exec of this process (`set_exec_handoff`).
-pub(crate) static HANDOFF: SpinMutex<Option<Vec<u8>>> = SpinMutex::new(None);
+/// What the Tool set for a thread's next exec, with that thread's ID. Linux lets
+/// one of a process's threads execute at a time, so there is one place for the
+/// process: what one thread sets replaces another's, whose exec then carries
+/// nothing.
+type ForNextExec<T> = SpinMutex<Option<(i32, T)>>;
 
-/// The Tool's answer to a seccomp filter install in the exec window of the
-/// next exec of this process (`set_exec_filter_install_answer`); unset means
-/// undeclared.
-pub(crate) static FILTER_INSTALL_ANSWER: SpinMutex<Option<FilterInstallAnswer>> =
-    SpinMutex::new(None);
+/// The Tool's handoff (`set_exec_handoff`).
+pub(crate) static HANDOFF: ForNextExec<Vec<u8>> = SpinMutex::new(None);
+
+/// The Tool's answer to a seccomp filter install in the new image's exec window
+/// (`set_exec_filter_install_answer`); unset means undeclared.
+pub(crate) static FILTER_INSTALL_ANSWER: ForNextExec<FilterInstallAnswer> = SpinMutex::new(None);
 
 /// Arm the route for this process image, once, after the coordinator
 /// connection exists: from the successor record when this image has one,
@@ -209,7 +213,7 @@ pub(crate) fn handoff_site() -> Option<ExecHandoffSite> {
     })
 }
 
-/// `Guest::set_exec_handoff`: keep `bytes` for the next exec of this process.
+/// `Guest::set_exec_handoff`: keep `bytes` for the next exec of this thread.
 pub(crate) fn set_handoff(bytes: Vec<u8>) -> Result<(), Errno> {
     if !open() {
         return Err(Errno::ENOSYS);
@@ -217,21 +221,21 @@ pub(crate) fn set_handoff(bytes: Vec<u8>) -> Result<(), Errno> {
     if bytes.len() > SUCCESSOR_HANDOFF_MAX_BYTES {
         return Err(Errno::E2BIG);
     }
-    *HANDOFF.lock() = Some(bytes);
+    *HANDOFF.lock() = Some((crate::r#unsafe::current_tid(), bytes));
     Ok(())
 }
 
 /// `Guest::set_exec_filter_install_answer`: keep `answer` for the next exec
-/// of this process, whose bootstrap carries it as its answer page.
+/// of this thread, whose bootstrap carries it as its answer page.
 pub(crate) fn set_filter_install_answer(answer: FilterInstallAnswer) -> Result<(), Errno> {
     if !open() {
         return Err(Errno::ENOSYS);
     }
-    *FILTER_INSTALL_ANSWER.lock() = Some(answer);
+    *FILTER_INSTALL_ANSWER.lock() = Some((crate::r#unsafe::current_tid(), answer));
     Ok(())
 }
 
-/// Takes what the Tool set for the next exec of this process (`set_handoff`,
+/// Takes what the Tool set for the next exec of this thread (`set_handoff`,
 /// `set_filter_install_answer`): the handoff, empty when none is set, and the
 /// answer, `FilterInstallAnswer::Undeclared` when none is set. Every exec
 /// attempt takes them once, so they are that attempt's alone: `forward` takes
@@ -239,24 +243,63 @@ pub(crate) fn set_filter_install_answer(answer: FilterInstallAnswer) -> Result<(
 /// and an exec that does not enter the route takes them where it fails or
 /// where another route takes it (host.rs). A failed exec thus drops them,
 /// and a later exec carries no handoff and an undeclared answer unless the
-/// Tool sets them again. A take, never a store: what another thread sets
-/// after the take stays for the next exec.
+/// Tool sets them again. What another thread set stays.
 pub(crate) fn take_exec_state() -> (Vec<u8>, FilterInstallAnswer) {
-    let handoff = HANDOFF.lock().take().unwrap_or_default();
-    let answer = FILTER_INSTALL_ANSWER.lock().take().unwrap_or_default();
+    let handoff = take_own(&HANDOFF).unwrap_or_default();
+    let answer = take_own(&FILTER_INSTALL_ANSWER).unwrap_or_default();
     (handoff, answer)
+}
+
+/// Takes what `place` holds for this thread.
+fn take_own<T>(place: &ForNextExec<T>) -> Option<T> {
+    let thread = crate::r#unsafe::current_tid();
+    let own = place.lock().take_if(|(setter, _)| *setter == thread);
+    own.map(|(_, set)| set)
+}
+
+/// A guest's exec call while the runtime handles it. Once it is answered it
+/// started no image, whether or not the Tool had it executed, so what the Tool
+/// set for it goes when this is dropped.
+pub(crate) struct GuestExec(());
+
+impl GuestExec {
+    /// The guest's call `number`, if that is an exec.
+    pub(crate) fn of(number: i64) -> Option<Self> {
+        matches!(number, libc::SYS_execve | libc::SYS_execveat).then_some(Self(()))
+    }
+}
+
+impl Drop for GuestExec {
+    fn drop(&mut self) {
+        drop(take_exec_state());
+    }
 }
 
 /// Sets a handoff as a Tool would, in a process that has no route.
 #[cfg(all(test, feature = "exec-native-injection"))]
 pub(crate) fn set_handoff_for_test() {
-    *HANDOFF.lock() = Some(vec![1]);
+    *HANDOFF.lock() = Some((crate::r#unsafe::current_tid(), vec![1]));
 }
 
-/// Whether a later exec would carry a handoff or an answer a Tool set.
+/// Whether this thread's next exec would carry a handoff or an answer a Tool
+/// set.
 #[cfg(all(test, feature = "exec-native-injection"))]
 pub(crate) fn exec_state_is_set() -> bool {
-    HANDOFF.lock().is_some() || FILTER_INSTALL_ANSWER.lock().is_some()
+    let thread = crate::r#unsafe::current_tid();
+    (HANDOFF.lock().as_ref()).is_some_and(|(setter, _)| *setter == thread)
+        || (FILTER_INSTALL_ANSWER.lock().as_ref()).is_some_and(|(setter, _)| *setter == thread)
+}
+
+/// What one thread set for its next exec is no other thread's to take.
+#[cfg(test)]
+#[test]
+fn what_a_tool_set_belongs_to_the_thread_it_was_set_for() {
+    static PLACE: ForNextExec<u8> = SpinMutex::new(None);
+    *PLACE.lock() = Some((crate::r#unsafe::current_tid(), 7));
+    let other = std::thread::spawn(|| take_own(&PLACE)).join();
+    assert_eq!(other.unwrap(), None);
+    assert_eq!(take_own(&PLACE), Some(7));
+    assert_eq!(take_own(&PLACE), None);
 }
 
 /// The answer page (page 1 of a version 5 bootstrap) for `answer`, in the
@@ -869,6 +912,7 @@ mod environment_tests {
 #[cfg(test)]
 mod before_exec_tests {
     use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -1008,6 +1052,15 @@ mod before_exec_tests {
         ));
         assert!(refused(held.as_raw_fd(), "", by_descriptor));
         assert!(!refused(held.as_raw_fd(), "", 0));
+        // Linux doesn't follow a descriptor of the link itself (ELOOP), nor does
+        // the check.
+        let link = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(at("link"));
+        let link = link.unwrap();
+        assert!(!refused(link.as_raw_fd(), "", by_descriptor));
+        assert!(!refused(link.as_raw_fd(), "", nofollow | by_descriptor));
         assert!(!refused(folder.as_raw_fd(), "link", nofollow));
         // A script found through a descriptor is ENOENT if the exec closes it,
         // and runs its interpreter if not. An absolute path uses no descriptor.
@@ -1081,6 +1134,8 @@ mod successor_install_tests {
     use std::process::Command;
     use std::process::ExitStatus;
     use std::process::Stdio;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1116,6 +1171,7 @@ mod successor_install_tests {
     const BOUND: Duration = Duration::from_secs(60);
     const GREEN: &str = "a_successor_install_completes_under_its_inherited_filter";
     const FOREIGN: &str = "a_filter_the_guest_stacked_before_exec_ends_the_successor_by_sigsys";
+    const UNRELATED: &str = "a_successor_without_the_runs_filter_ends_at_adoption_by_name";
     const GATE_ADDRESS: &str =
         "a_filter_keyed_on_the_gate_address_ends_the_successor_on_the_terminal_path";
     // Classic BPF and seccomp words (linux/filter.h, linux/seccomp.h).
@@ -1123,6 +1179,7 @@ mod successor_install_tests {
     const BPF_JMP_JEQ_K: u16 = 0x15;
     const BPF_RET_K: u16 = 0x06;
     const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
     unsafe extern "C" {
@@ -1223,13 +1280,17 @@ mod successor_install_tests {
         let target = (&raw mut got) as u64;
         // SAFETY: one byte from a live local into the new pipe.
         let wrote = unsafe { inline_syscall(libc::SYS_write, [write_end, source, 1, 0, 0, 0]) };
+        // An empty pipe would keep the read waiting.
+        if wrote != 1 {
+            return false;
+        }
         // SAFETY: one byte from the new pipe into a live local.
         let read = unsafe { inline_syscall(libc::SYS_read, [read_end, target, 1, 0, 0, 0]) };
         for fd in [read_end, write_end] {
             // SAFETY: closing this probe's own descriptor.
             unsafe { inline_syscall(libc::SYS_close, [fd, 0, 0, 0, 0, 0]) };
         }
-        wrote == 1 && read == 1 && got == byte
+        read == 1 && got == byte
     }
 
     fn sock_filter(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
@@ -1361,6 +1422,13 @@ mod successor_install_tests {
     /// exits 97 if any step fails. The answer page and the bootstrap are each
     /// case's own.
     fn inherited_window_image() -> PathBuf {
+        let path = window_image_without_a_filter();
+        install_run_filter();
+        path
+    }
+
+    /// [`inherited_window_image`] before its filter.
+    fn window_image_without_a_filter() -> PathBuf {
         crate::r#unsafe::start_test_process();
         // This test binary allocates through its System allocator, which
         // makes syscalls where a runtime's Tool heap makes none: grow this
@@ -1401,6 +1469,11 @@ mod successor_install_tests {
         if action != 0 || unblocked != 0 {
             exit(97);
         }
+        path
+    }
+
+    /// The run's filter, as an inherited one.
+    fn install_run_filter() {
         // The production filter as a published predecessor builds it: the
         // coordinates `trap::trusted_gate`, `trap::guest_syscall_gate` and
         // `signal::signal_restorer_return_ip` name once the page is
@@ -1420,12 +1493,44 @@ mod successor_install_tests {
         if unsafe { filter.install_as_inherited_for_test() }.is_err() {
             exit(97);
         }
-        path
     }
 
     /// The child: what a launcher leaves in a new image, then installation.
     fn child(case: &str) -> ! {
-        let path = inherited_window_image();
+        // As many filters as the record says, but none is the run's. Two answer
+        // for what the exec window would do: a call that changes the signal mask,
+        // and a mapping of nothing, except from the native gate.
+        let unrelated = match case {
+            "unrelated" => Some(None),
+            "unrelated-eperm" => Some(Some(libc::EPERM as u32)),
+            "unrelated-success" => Some(Some(0)),
+            _ => None,
+        };
+        let path = if let Some(answer) = unrelated {
+            let path = window_image_without_a_filter();
+            // SAFETY: sets this process's own flag, which the install needs.
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            let allow = sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW);
+            match answer {
+                None => stack_guest_filter(&mut [allow]),
+                Some(errno) => stack_guest_filter(&mut [
+                    sock_filter(BPF_LD_W_ABS, 0, 0, 0),
+                    sock_filter(BPF_JMP_JEQ_K, 0, 3, libc::SYS_rt_sigprocmask as u32),
+                    sock_filter(BPF_LD_W_ABS, 0, 0, 8),
+                    sock_filter(BPF_JMP_JEQ_K, 5, 0, (FIXED_GATE_BASE + 0x82) as u32),
+                    sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno),
+                    sock_filter(BPF_JMP_JEQ_K, 0, 3, libc::SYS_mmap as u32),
+                    // The protection, PROT_NONE.
+                    sock_filter(BPF_LD_W_ABS, 0, 0, 32),
+                    sock_filter(BPF_JMP_JEQ_K, 0, 1, 0),
+                    sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::EPERM as u32),
+                    allow,
+                ]),
+            }
+            path
+        } else {
+            inherited_window_image()
+        };
         // From here every call outside the gate traps, and the window
         // forwards it.
         if case == "foreign" {
@@ -1562,7 +1667,9 @@ mod successor_install_tests {
     /// coordinator, each wait within `BOUND`.
     fn run_child(test: &str, case: &str) -> Outcome {
         // A short name: sun_path holds 108 bytes with the terminating NUL.
-        let name = format!("si{}{}.sock", std::process::id(), &case[..1]);
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        let name = format!("si{}-{run}.sock", std::process::id());
         let path = std::env::temp_dir().join(name);
         assert!(
             path.as_os_str().len() < 108,
@@ -1660,6 +1767,35 @@ mod successor_install_tests {
         let told = [ExecAttachNotice::Started, ExecAttachNotice::Adopted];
         let told = told.map(|notice| (notice, String::new()));
         assert_eq!(outcome.notices, told, "{report}");
+    }
+
+    /// The image runs under as many filters as its predecessor recorded, but the
+    /// run's isn't among them, so no call of the guest's would trap. Adoption ends
+    /// it by name, before its coordinator connection, also where that other filter
+    /// answers the calls that the exec window would answer.
+    #[test]
+    fn a_successor_without_the_runs_filter_ends_at_adoption_by_name() {
+        if let Some(case) = std::env::var_os(CHILD) {
+            child(&case.to_string_lossy());
+        }
+        for (case, why) in [
+            ("unrelated", "Linux carried it out"),
+            ("unrelated-eperm", "another filter answered it"),
+            ("unrelated-success", "another filter answered it"),
+        ] {
+            let outcome = run_child(&libtest_name(UNRELATED), case);
+            let report = outcome.report();
+            assert_eq!(outcome.status.code(), Some(127), "{case}: {report}");
+            assert_eq!(outcome.witnessed, "", "{case}: {report}");
+            assert!(
+                !outcome.connected,
+                "{case}: the coordinator accepted: {report}"
+            );
+            let said = outcome.only_failure().unwrap_or_default();
+            for part in ["seccomp filters is the runtime's own", why] {
+                assert!(said.contains(part), "{case}: no {part:?}: {report}");
+            }
+        }
     }
 
     /// A filter the guest stacked before its exec traps socket, with data 0:
