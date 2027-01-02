@@ -451,6 +451,7 @@ use crate::provider::ProviderOutcome;
 use crate::provider::ProviderRequest;
 use crate::vm::CompletedBoundarySlot;
 use crate::vm::CompletedSyscallBoundary;
+use crate::vm::ExecCancellation;
 use crate::vm::ExecImage;
 use crate::vm::HandlerEntry;
 use crate::vm::ProcessActionContinuation;
@@ -4141,16 +4142,27 @@ where
     B: FnOnce() -> F,
     F: Future<Output = T>,
 {
-    drive_handler_completion_from_inner(build, handler_signal, pending_child_starts, failure, None)
-        .await
+    drive_handler_completion_from_inner(
+        build,
+        handler_signal,
+        pending_child_starts,
+        failure,
+        None,
+        None,
+    )
+    .await
 }
 
+/// `exec` is the calling thread's `KvmBackend::exec_cancellation`: a
+/// worker's callback still suspended when another thread's exec cancels the
+/// workers ends as `HandlerOutcome::ThreadCancelled` (see `ExecCancellation`).
 async fn drive_entry_handler_completion_from<B, F, T>(
     build: B,
     handler_signal: SharedHandlerSignal,
     pending_child_starts: SharedChildStarts,
     failure: impl Future<Output = ()>,
     watch: &crate::entry::driver::EntryDriverWatch,
+    exec: Option<&ExecCancellation>,
 ) -> crate::failure::owned_future::CaughtFuture<HandlerOutcome<T>>
 where
     B: FnOnce() -> F,
@@ -4162,6 +4174,7 @@ where
         pending_child_starts,
         failure,
         Some(watch),
+        exec,
     )
     .await
 }
@@ -4172,6 +4185,7 @@ async fn drive_handler_completion_from_inner<B, F, T>(
     pending_child_starts: SharedChildStarts,
     failure: impl Future<Output = ()>,
     watch: Option<&crate::entry::driver::EntryDriverWatch>,
+    exec: Option<&ExecCancellation>,
 ) -> crate::failure::owned_future::CaughtFuture<HandlerOutcome<T>>
 where
     B: FnOnce() -> F,
@@ -4219,6 +4233,7 @@ where
                 pending_child_starts,
                 failure,
                 watch,
+                exec,
                 HandlerFailureOrder::BeforeCallback,
             )
             .await
@@ -4264,6 +4279,7 @@ async fn drive_handler_completion<T>(
         pending_child_starts,
         failure,
         None,
+        None,
         HandlerFailureOrder::BeforeCallback,
     )
     .await
@@ -4282,6 +4298,7 @@ async fn drive_handler_completion_inner<T>(
     pending_child_starts: SharedChildStarts,
     failure: impl Future<Output = ()>,
     watch: Option<&crate::entry::driver::EntryDriverWatch>,
+    exec: Option<&ExecCancellation>,
     failure_order: HandlerFailureOrder,
 ) -> crate::failure::owned_future::CaughtFuture<HandlerOutcome<T>> {
     use std::panic::AssertUnwindSafe;
@@ -4333,6 +4350,24 @@ async fn drive_handler_completion_inner<T>(
             });
             let _ = private_failure.as_mut().poll(context);
         };
+    // A worker's exec wake (`ExecCancellation`) is likewise registered only
+    // once the callback suspends; before that the flag alone is checked.
+    // The group's cancellation wake fires for every cancellation, so one that
+    // has fired is replaced before it is polled again.
+    let mut exec_wake: Option<crate::vm::GuestCancellationSubscription> = None;
+    let mut exec_cancelled_after_wake = |context: &mut std::task::Context<'_>| {
+        let Some(exec) = exec else {
+            return false;
+        };
+        loop {
+            // Subscribe before the check: an exec after it still wakes us.
+            let wake = exec_wake.get_or_insert_with(|| exec.subscribe());
+            if Pin::new(wake).poll(context).is_pending() || exec.cancelled() {
+                return exec.cancelled();
+            }
+            exec_wake = None;
+        }
+    };
     let mut selected = None;
     let mut select = |outcome| {
         selected = Some(outcome);
@@ -4369,6 +4404,11 @@ async fn drive_handler_completion_inner<T>(
                 .is_ready()
         {
             return select(terminal());
+        }
+        // Another thread's exec has killed this worker: its callback is not
+        // polled again, as a thread SIGKILLed in a wait never runs on.
+        if exec.is_some_and(ExecCancellation::cancelled) {
+            return select(HandlerOutcome::ThreadCancelled);
         }
         let result = future
             .as_mut()
@@ -4418,6 +4458,9 @@ async fn drive_handler_completion_inner<T>(
                 // so a failure published after that recheck still wakes us.
                 if private_failure.is_none() {
                     register_private_wake(&mut private_failure, context);
+                }
+                if exec_cancelled_after_wake(context) {
+                    return select(HandlerOutcome::ThreadCancelled);
                 }
                 if matches!(failure_order, HandlerFailureOrder::AfterReadyCleanup)
                     && failure
@@ -4574,6 +4617,7 @@ where
         let mut _process_completed = false;
         let callback_scope = backend.begin_entry_callback()?;
         let callback_watch = backend.entry_driver_watch();
+        let exec_cancellation = backend.exec_cancellation();
         let callback_memory = backend.memory.clone();
         executor.bind_address_space(&callback_memory);
         let outcome = {
@@ -4617,6 +4661,7 @@ where
                 pending_child_starts.clone(),
                 wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
                 &callback_watch,
+                exec_cancellation.as_ref(),
             )
             .await
         };
@@ -4753,6 +4798,7 @@ where
     let mut _process_completed = false;
     let callback_scope = backend.begin_entry_callback()?;
     let callback_watch = backend.entry_driver_watch();
+    let exec_cancellation = backend.exec_cancellation();
     let callback_memory = backend.memory.clone();
     executor.bind_address_space(&callback_memory);
     let outcome = {
@@ -4795,6 +4841,7 @@ where
             pending_child_starts.clone(),
             wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
             &callback_watch,
+            exec_cancellation.as_ref(),
         )
         .await
     };
@@ -6459,6 +6506,7 @@ impl KvmBackend {
             expose_tool_scratch(&memory, tool_stack_top)?;
             let callback_scope = self.begin_entry_callback()?;
             let callback_watch = self.entry_driver_watch();
+            let exec_cancellation = self.exec_cancellation();
             let callback_memory = self.memory.clone();
             let start_outcome = {
                 let memory = callback_memory;
@@ -6492,6 +6540,7 @@ impl KvmBackend {
                     pending_child_starts,
                     wait_for_failure(&global_state, None),
                     &callback_watch,
+                    exec_cancellation.as_ref(),
                 )
                 .await
             };
@@ -6606,6 +6655,7 @@ impl KvmBackend {
                                 expose_tool_scratch(&memory, tool_stack_top)?;
                                 let callback_scope = self.begin_entry_callback()?;
                                 let callback_watch = self.entry_driver_watch();
+                                let exec_cancellation = self.exec_cancellation();
                                 let callback_memory = self.memory.clone();
                                 let outcome = {
                                     let memory = callback_memory;
@@ -6652,6 +6702,7 @@ impl KvmBackend {
                                         pending_child_starts,
                                         wait_for_failure(&global_state, None),
                                         &callback_watch,
+                                        exec_cancellation.as_ref(),
                                     )
                                     .await
                                 };
@@ -7114,6 +7165,7 @@ impl KvmBackend {
         expose_tool_scratch(memory, tool_stack_top)?;
         let callback_scope = self.begin_entry_callback()?;
         let callback_watch = self.entry_driver_watch();
+        let exec_cancellation = self.exec_cancellation();
         let callback_memory = self.memory.clone();
         executor.bind_address_space(&callback_memory);
         let result = {
@@ -7161,6 +7213,7 @@ impl KvmBackend {
                         pending_child_starts.clone(),
                         wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
                         &callback_watch,
+                        exec_cancellation.as_ref(),
                     )
                     .await;
                     map_handler_completion(completion, |result| {
@@ -7180,6 +7233,7 @@ impl KvmBackend {
                         pending_child_starts.clone(),
                         wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
                         &callback_watch,
+                        exec_cancellation.as_ref(),
                     )
                     .await;
                     map_handler_completion(completion, |result| {
@@ -7193,6 +7247,7 @@ impl KvmBackend {
                         pending_child_starts.clone(),
                         wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
                         &callback_watch,
+                        exec_cancellation.as_ref(),
                     )
                     .await;
                     map_handler_completion(completion, |()| {
@@ -7748,6 +7803,7 @@ impl KvmBackend {
             .map(|context| context.site);
         let callback_scope = self.begin_entry_callback()?;
         let callback_watch = self.entry_driver_watch();
+        let exec_cancellation = self.exec_cancellation();
         let callback_memory = self.memory.clone();
         executor.bind_address_space(&callback_memory);
         let outcome = {
@@ -7790,6 +7846,7 @@ impl KvmBackend {
                 pending_child_starts.clone(),
                 wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
                 &callback_watch,
+                exec_cancellation.as_ref(),
             )
             .await
         };
@@ -7996,6 +8053,7 @@ impl KvmBackend {
             expose_tool_scratch(&memory, tool_stack_top)?;
             let callback_scope = self.begin_entry_callback()?;
             let callback_watch = self.entry_driver_watch();
+            let exec_cancellation = self.exec_cancellation();
             let callback_memory = self.memory.clone();
             executor.bind_address_space(&callback_memory);
             let start_outcome = {
@@ -8037,6 +8095,7 @@ impl KvmBackend {
                     pending_child_starts.clone(),
                     wait_for_failure(global_state.as_ref(), failure_subscription.clone()),
                     &callback_watch,
+                    exec_cancellation.as_ref(),
                 )
                 .await
             };
@@ -8861,6 +8920,7 @@ impl KvmBackend {
                         };
                         let callback_scope = self.begin_entry_callback()?;
                         let callback_watch = self.entry_driver_watch();
+                        let exec_cancellation = self.exec_cancellation();
                         let callback_memory = self.memory.clone();
                         executor.bind_address_space(&callback_memory);
                         let outcome = {
@@ -8915,6 +8975,7 @@ impl KvmBackend {
                                 pending_child_starts.clone(),
                                 Pin::new(&mut callback_failure),
                                 &callback_watch,
+                                exec_cancellation.as_ref(),
                             )
                             .await
                         };
@@ -11525,6 +11586,9 @@ mod memory_map_tests;
 
 #[cfg(test)]
 mod callback_completion_tests;
+
+#[cfg(test)]
+mod exec_cancellation_tests;
 
 #[cfg(test)]
 mod signal_cleanup_completion_tests;

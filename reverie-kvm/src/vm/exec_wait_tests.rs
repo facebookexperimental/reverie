@@ -923,6 +923,21 @@ fn leader_backend_drop_physically_reaps_idle_exec_join_helper() {
         Poll::Pending => false,
     });
     assert!(group.worker_join_helper_state().0.is_some());
+    // The production exec entry marked the cancellation as its own, so a
+    // suspended sibling callback would end; the rearm clears that mark.
+    assert!(
+        ExecCancellation {
+            group: group.clone()
+        }
+        .cancelled()
+    );
+    group.rearm_after_exec();
+    assert!(
+        !ExecCancellation {
+            group: group.clone()
+        }
+        .cancelled()
+    );
     assert!(!group.worker_join_helper_state().1);
     assert!(group.worker_joins.lock().active.is_empty());
     drop(callback);

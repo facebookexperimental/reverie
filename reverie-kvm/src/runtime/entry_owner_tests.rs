@@ -78,6 +78,7 @@ fn private_entry_failure_wakes_pending_callback_before_scope_acknowledgement() {
         starts,
         std::future::pending(),
         &watch,
+        None,
     ));
     let waker = futures::task::waker(counts.clone());
     let mut cx = Context::from_waker(&waker);
@@ -176,6 +177,7 @@ fn existing_entry_failure_skips_factory_and_retains_both_destructor_payloads() {
             },
         },
         &watch,
+        None,
     ));
     assert_eq!(build_calls.load(Ordering::SeqCst), 0);
     assert_eq!(builder_drops.load(Ordering::SeqCst), 1);
@@ -230,6 +232,7 @@ fn ready_typed_error_survives_entry_failure_and_outer_mapping() {
         Arc::new(Mutex::new(Vec::new())),
         std::future::pending(),
         &watch,
+        None,
     ));
     let mut cx = Context::from_waker(Waker::noop());
     let Poll::Ready(completion) = driven.as_mut().poll(&mut cx) else {
