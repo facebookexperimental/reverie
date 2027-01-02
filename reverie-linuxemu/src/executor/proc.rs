@@ -103,7 +103,10 @@ pub(super) fn received_proc_transfer<S: reverie::provider::AddressSpaceOwner>(
 }
 
 /// Undoes registrations whose rights the host never queued.
-pub(super) fn release_proc_transfers<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, keys: &[(libc::dev_t, libc::ino_t)]) {
+pub(super) fn release_proc_transfers<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    keys: &[(libc::dev_t, libc::ino_t)],
+) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -528,7 +531,10 @@ pub(super) const SYNTHETIC_GUEST_FD_DEV_MINOR: u32 = 0xff02;
 #[cfg(test)]
 pub(super) const SYNTHETIC_REGULAR_PROC_PATHS: &[&[u8]] = &[b"/proc/self/status"];
 
-pub(super) fn live_thread_in_process<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, tid: i32) -> bool {
+pub(super) fn live_thread_in_process<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    tid: i32,
+) -> bool {
     state
         .task_lifecycle
         .lock()
@@ -546,7 +552,10 @@ pub(super) fn live_thread_in_process<S: reverie::provider::AddressSpaceOwner>(st
 /// spelling since the hoist routed production callers through
 /// [`synthetic_proc_served`] and [`synthetic_proc_stat_size`].
 #[cfg(test)]
-pub(super) fn synthetic_proc_content<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, path: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn synthetic_proc_content<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    path: &[u8],
+) -> Option<Vec<u8>> {
     let normalized = crate::proc_mechanics::normalize_self_path(path, state.pid)?;
     synthetic_proc_content_normalized(state, &normalized)
 }
@@ -567,7 +576,10 @@ pub(super) fn synthetic_proc_content_normalized<S: reverie::provider::AddressSpa
 /// process file (readable status seq, always served) or a path an
 /// installed extension claims. Existence/metadata gates use this so
 /// the core status surface never depends on a composition.
-pub(super) fn synthetic_proc_served<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, path: &[u8]) -> bool {
+pub(super) fn synthetic_proc_served<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    path: &[u8],
+) -> bool {
     let Some(normalized) = crate::proc_mechanics::normalize_self_path(path, state.pid) else {
         return false;
     };
@@ -594,7 +606,9 @@ pub(super) fn synthetic_proc_stat_size<S: reverie::provider::AddressSpaceOwner>(
 
 /// The thread-group leader's `comm`, without its terminating NUL byte.
 #[cfg(test)]
-pub(super) fn proc_comm<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Vec<u8> {
+pub(super) fn proc_comm<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Vec<u8> {
     ProcessProcView::of(state).comm()
 }
 
@@ -616,7 +630,9 @@ pub(super) fn synthetic_proc_path_size(normalized: &[u8], content: &[u8]) -> usi
 }
 
 #[cfg(test)]
-pub(super) fn proc_self_status_content<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Vec<u8> {
+pub(super) fn proc_self_status_content<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Vec<u8> {
     // Test oracle for the seq status description below; the guest
     // synthetic content path renders through the extension claim.
     ProcessProcView::of(state).status()

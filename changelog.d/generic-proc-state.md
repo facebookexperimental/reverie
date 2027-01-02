@@ -1,0 +1,1 @@
+- LinuxEmu's stat, wait, pidfd, event and proc handlers accept loaded state for any address-space owner.

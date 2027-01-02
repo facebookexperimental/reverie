@@ -19,7 +19,11 @@
 use super::*;
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn eventfd2<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, initial: u64, raw_flags: u64) -> i64 {
+pub(super) fn eventfd2<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    initial: u64,
+    raw_flags: u64,
+) -> i64 {
     let flags = raw_flags as libc::c_int;
     let allowed = libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE;
     if flags & !allowed != 0 || initial > u64::from(u32::MAX) {
@@ -86,7 +90,10 @@ pub(super) fn set_signalfd_ready(file: &std::fs::File, ready: bool) -> Result<()
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review virtual signalfd creation and mask updates.
-pub(super) fn signalfd<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn signalfd<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -399,7 +406,10 @@ pub(super) fn shared_queue_covers(
 /// signal is pending for it alone or for its whole process. Linux's
 /// signalfd_poll checks exactly these two queues of the polling task
 /// (fs/signalfd.c), and a read takes from them in that order.
-pub(super) fn signalfd_readable<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, mask: KernelSigset) -> bool {
+pub(super) fn signalfd_readable<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    mask: KernelSigset,
+) -> bool {
     let process = state
         .process_signals
         .lock()
@@ -412,11 +422,15 @@ pub(super) fn signalfd_readable<S: reverie::provider::AddressSpaceOwner>(state: 
         || shared_queue_covers(&process, mask)
 }
 
-pub(super) fn refresh_all_signalfd_readiness_locked<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Result<(), i64> {
+pub(super) fn refresh_all_signalfd_readiness_locked<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Result<(), i64> {
     refresh_signalfd_readiness_for_signal_locked(state, None)
 }
 
-pub(super) fn refresh_signalfd_readiness_for_signal_locked<S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn refresh_signalfd_readiness_for_signal_locked<
+    S: reverie::provider::AddressSpaceOwner,
+>(
     state: &LoadedStaticElf<S>,
     signal: Option<i32>,
 ) -> Result<(), i64> {
@@ -450,7 +464,9 @@ fn refresh_signalfd_readiness_from_files_locked<S: reverie::provider::AddressSpa
 /// Requires the process signal transaction. Only dedicated eventfd keepers
 /// cross this boundary, so no authoritative file-table acquisition or ordinary
 /// last-owner descriptor destruction can block a scheduler-selected return.
-pub(super) fn refresh_signalfd_readiness_from_carriers_locked<S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn refresh_signalfd_readiness_from_carriers_locked<
+    S: reverie::provider::AddressSpaceOwner,
+>(
     state: &LoadedStaticElf<S>,
     signal: Option<i32>,
 ) -> Result<(), i64> {
@@ -622,7 +638,10 @@ fn take_signalfd_event<S: reverie::provider::AddressSpaceOwner>(
     Ok(pending.map(|pending| pending.event))
 }
 
-pub(super) fn signalfd_read_stream<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn signalfd_read_stream<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     fd: libc::c_int,
@@ -702,7 +721,10 @@ pub(super) fn signalfd_read_stream<M: GuestMemoryAccess<Error = crate::Error>, S
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review virtual signalfd aggregate dequeue semantics.
-pub(super) fn signalfd_read<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn signalfd_read<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     fd: libc::c_int,
@@ -751,7 +773,10 @@ pub(super) fn timerfd_create<S: reverie::provider::AddressSpaceOwner>(
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review host-backed KVM timerfd control semantics.
-pub(super) fn timerfd_settime<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn timerfd_settime<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -829,7 +854,10 @@ pub(super) fn timerfd_settime<M: GuestMemoryAccess<Error = crate::Error>, S: rev
 }
 
 // TODO-HUMAN-REVIEW(PR-235): Review host-backed KVM timerfd query semantics.
-pub(super) fn timerfd_gettime<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn timerfd_gettime<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
