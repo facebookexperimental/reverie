@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
@@ -886,6 +887,38 @@ impl AddressSpaceState {
     /// established.
     fn stack_window(&self) -> Option<UserWindow> {
         stack_window_in(&self.windows, self.placement)
+    }
+
+    /// The physical pages among `first..end` that a copy of this address space
+    /// has to hold, as runs in address order.
+    ///
+    /// Once a loader has laid out a program, those are the reserved pages:
+    /// what the program maps, and what this implementation keeps for itself.
+    /// The others are free. Nothing reads them, and a page that is mapped
+    /// there later has to read as zeros, which a hole in the copy does. The
+    /// file behind them can hold data all the same: on a host that gives
+    /// memory files huge pages, the first touch of a 2 MiB block fills all of
+    /// it. Before there is a layout, a memory is written without reserving
+    /// anything, so every page counts.
+    fn runs_to_copy(&self, first: u64, end: u64) -> Vec<Range<u64>> {
+        #[cfg(any(test, feature = "test-support"))]
+        assert!(
+            self.pages
+                .range(first..end)
+                .all(|(page, _)| self.reservations.contains_key(page)),
+            "a mapped page isn't reserved, so a copy would lose it"
+        );
+        if self.identity_end.is_none() {
+            return std::iter::once(first..end).collect();
+        }
+        let mut runs: Vec<Range<u64>> = Vec::new();
+        for (&page, _) in self.reservations.range(first..end) {
+            match runs.last_mut() {
+                Some(run) if run.end == page => run.end += 1,
+                _ => runs.push(page..page + 1),
+            }
+        }
+        runs
     }
 
     /// The first and last physical page that `window`'s user addresses name.
@@ -2342,17 +2375,17 @@ impl GuestMemory {
 
         // The sparse copy requires whole, equal-sized files at offset zero. A
         // subset uses the existing view-relative copy without extending that
-        // contract or copying bytes outside the view. Without a separately
-        // backed page the base backing is the whole arena, and one sparse copy
-        // copies it; with some, each run of base pages and each separately
-        // backed page is copied from its own backing, by its data extents.
+        // contract or copying bytes outside the view. A memory that no loader
+        // has laid out and that has no separately backed page is copied whole,
+        // by one sparse copy of the base backing. In any other, each run of
+        // base pages that are in use and each separately backed page is copied
+        // from its own backing, by its data extents.
         let whole =
             self.mapping.slice.offset == 0 && self.len() == self.mapping.slice.backing.length;
         let copied_sparse = if !whole {
             false
-        } else if !user_access.backing_pages.is_empty() {
-            self.copy_sparse_snapshot(&snapshot, &user_access.backing_pages)
-                .is_ok()
+        } else if user_access.identity_end.is_some() || !user_access.backing_pages.is_empty() {
+            self.copy_sparse_snapshot(&snapshot, &user_access).is_ok()
         } else {
             let _source_guard = self
                 .mapping
@@ -2409,10 +2442,10 @@ impl GuestMemory {
         Ok(snapshot)
     }
 
-    /// Copies every page of this arena, which holds separately backed pages
-    /// (`backing_pages`) but no retained shared view, into `snapshot`, a new
-    /// arena of the same base and size, reading no hole: each run of base
-    /// pages by the data extents of the base backing
+    /// Copies the pages in use of this arena, which holds no retained shared
+    /// view and is in state `state`, into `snapshot`, a new arena of the same
+    /// base and size, reading no hole: each run of base pages by the data
+    /// extents of the base backing
     /// ([`GuestMemory::copy_sparse_base_run`]), and each separately backed
     /// page by the data extent of its own backing at that page
     /// ([`GuestMemory::copy_sparse_separate_run`]), into its place in the
@@ -2425,12 +2458,12 @@ impl GuestMemory {
     fn copy_sparse_snapshot(
         &self,
         snapshot: &GuestMemory,
-        backing_pages: &BTreeMap<u64, InstalledBackingPage>,
+        state: &AddressSpaceState,
     ) -> io::Result<()> {
         #[cfg(test)]
         tests::injected_sparse_snapshot_failure()?;
         let mut cursor = self.guest_base();
-        let mut separate = backing_pages.iter().peekable();
+        let mut separate = state.backing_pages.iter().peekable();
         while let Some((&page, installed)) = separate.next() {
             // A run of consecutive pages at consecutive offsets of one backing,
             // as one publication installs them.
@@ -2444,19 +2477,26 @@ impl GuestMemory {
                 separate.next();
             }
             let address = page * PAGE_SIZE as u64;
-            self.copy_sparse_base_run(snapshot, cursor, address)?;
+            self.copy_sparse_base_run(snapshot, state, cursor, address)?;
             self.copy_sparse_separate_run(snapshot, address, installed, pages)?;
             cursor = address + (pages * PAGE_SIZE) as u64;
         }
-        self.copy_sparse_base_run(snapshot, cursor, self.guest_end())
+        self.copy_sparse_base_run(snapshot, state, cursor, self.guest_end())
     }
 
     /// Copies the pages of `[start, end)` of this arena's base backing, none of
     /// them separately backed, into the same range of `child`'s base backing,
-    /// a new arena of the same base and size: their data extents only
-    /// (`copy_sparse_range`), so a hole is never read and stays a hole of the
-    /// child. An error can leave part of the range copied.
-    fn copy_sparse_base_run(&self, child: &GuestMemory, start: u64, end: u64) -> io::Result<()> {
+    /// a new arena of the same base and size. Of the pages that are in use in
+    /// `state` (`AddressSpaceState::runs_to_copy`) it copies the data extents
+    /// (`copy_sparse_range`). A hole is never read, and everything else stays a
+    /// hole of the child. An error can leave part of the range copied.
+    fn copy_sparse_base_run(
+        &self,
+        child: &GuestMemory,
+        state: &AddressSpaceState,
+        start: u64,
+        end: u64,
+    ) -> io::Result<()> {
         if start >= end {
             return Ok(());
         }
@@ -2478,13 +2518,18 @@ impl GuestMemory {
             .host_access
             .lock()
             .expect("guest memory lock poisoned");
-        copy_sparse_range(
-            self.mapping.slice.backing.fd.as_raw_fd(),
-            self.mapping.slice.offset + source,
-            child.mapping.slice.backing.fd.as_raw_fd(),
-            child.mapping.slice.offset + destination,
-            length,
-        )
+        let page = PAGE_SIZE as u64;
+        for run in state.runs_to_copy(start / page, end / page) {
+            let from_start = (run.start * page - start) as usize;
+            copy_sparse_range(
+                self.mapping.slice.backing.fd.as_raw_fd(),
+                self.mapping.slice.offset + source + from_start,
+                child.mapping.slice.backing.fd.as_raw_fd(),
+                child.mapping.slice.offset + destination + from_start,
+                (run.end - run.start) as usize * PAGE_SIZE,
+            )?;
+        }
+        Ok(())
     }
 
     /// Copies `pages` separately backed pages from `address` on, which
@@ -9437,6 +9482,91 @@ mod tests {
             .read_raw(separate_page(9000) + 8, &mut bytes[..13])
             .unwrap();
         assert_eq!(&bytes[..13], b"written later");
+    }
+
+    /// A fork of a program copies the pages in use, the program's own and those
+    /// this implementation keeps, and nothing else. The file can hold data in
+    /// other pages too, as it does where the host gives memory files huge pages.
+    /// Bytes written there stand for that here, whatever this host does. A
+    /// program that shares memory with its child takes another path to the
+    /// same copy.
+    #[test]
+    fn a_fork_of_a_program_copies_only_pages_in_use() {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        for shares_memory in [false, true] {
+            let memory = GuestMemory::new(0, 64 * MIB as usize).unwrap();
+            for (address, length, kind) in [
+                (0, 2 * PAGE, RegionKind::Bootstrap),
+                (4 * MIB, PAGE, RegionKind::ToolScratch),
+            ] {
+                memory
+                    .reserve_region(address, length, kind)
+                    .unwrap()
+                    .commit();
+            }
+            memory.set_user_identity_end(48 * MIB);
+            memory.map_user_protection(8 * MIB, 2 * PAGE, RW).unwrap();
+            memory
+                .map_user_protection(8 * MIB + 3 * PAGE, PAGE, R)
+                .unwrap();
+            if shares_memory {
+                memory.map_user_protection(12 * MIB, PAGE, RW).unwrap();
+                memory.record_page_backing(12 * MIB, PAGE, None, true);
+            }
+            memory.enable_user_access();
+            let used = [
+                0,
+                PAGE,
+                4 * MIB,
+                8 * MIB,
+                8 * MIB + PAGE,
+                8 * MIB + 3 * PAGE,
+            ];
+            // One between pages in use, and the rest in blocks of their own.
+            let free = [
+                8 * MIB + 2 * PAGE,
+                16 * MIB,
+                24 * MIB,
+                32 * MIB,
+                40 * MIB,
+                56 * MIB,
+            ];
+            for address in used.into_iter().chain(free) {
+                memory.write_raw(address, &address.to_le_bytes()).unwrap();
+                memory.write_raw(address + 8, b"written").unwrap();
+            }
+
+            let child = memory.snapshot().unwrap();
+            // At most a 2 MiB block for each of the three places in use.
+            let copied = allocated_bytes(child.mapping.slice.backing.fd.as_raw_fd());
+            assert!(copied <= 6 * MIB, "the copy takes {copied} bytes");
+            let mut bytes = [0; 15];
+            for address in used {
+                child.read_raw(address, &mut bytes).unwrap();
+                assert_eq!(bytes[..8], address.to_le_bytes(), "at {address:#x}");
+                assert_eq!(&bytes[8..], b"written", "at {address:#x}");
+            }
+            for address in free {
+                child.read_raw(address, &mut bytes).unwrap();
+                assert_eq!(bytes, [0; 15], "at {address:#x}");
+            }
+        }
+    }
+
+    /// Before a loader has laid out a program, nothing says which pages are in
+    /// use. So a copy of such a memory has the bytes of pages that nobody
+    /// reserved too.
+    #[test]
+    fn a_copy_of_a_memory_without_a_layout_has_every_page() {
+        let memory = GuestMemory::new(SEPARATE_BASE, 4 * PAGE_SIZE).unwrap();
+        give_own_backing(&memory, separate_page(1), 1, Some(b"on its own"));
+        memory
+            .write_raw(separate_page(2), b"reserved by nobody")
+            .unwrap();
+        let child = memory.snapshot().unwrap();
+        let bytes = arena_bytes(&child);
+        assert_eq!(bytes, arena_bytes(&memory));
+        assert!(bytes[2 * PAGE_SIZE..].starts_with(b"reserved by nobody"));
     }
 
     /// A sparse copy that cannot finish falls back to copying every byte,

@@ -1186,7 +1186,7 @@ impl GuestMemory {
             self.copy_private_snapshot_interval(
                 authority.closed.as_ref().unwrap(),
                 &child,
-                &parent_state.backing_pages,
+                &parent_state,
                 cursor,
                 address,
                 &mut buffer,
@@ -1197,7 +1197,7 @@ impl GuestMemory {
         self.copy_private_snapshot_interval(
             authority.closed.as_ref().unwrap(),
             &child,
-            &parent_state.backing_pages,
+            &parent_state,
             cursor,
             self.guest_end(),
             &mut buffer,
@@ -1294,8 +1294,8 @@ impl GuestMemory {
     /// shared page, into `child`, a new arena of the same size and base. The
     /// child's base backing is new, so it holds no data, and only data
     /// extents are copied: of each run of pages that live in this arena's base
-    /// backing (`copy_base_snapshot_run`), and of each page with a private
-    /// backing of its own, from that backing's descriptor
+    /// backing and are in use (`copy_base_snapshot_run`), and of each page
+    /// with a private backing of its own, from that backing's descriptor
     /// (`GuestMemory::copy_sparse_separate_run`). So a page the guest never
     /// wrote costs the child nothing and is not read, which would commit it.
     /// A run or page the sparse copy cannot finish is copied byte for byte,
@@ -1304,7 +1304,7 @@ impl GuestMemory {
         &self,
         closed: &Closed,
         child: &GuestMemory,
-        backing_pages: &BTreeMap<u64, InstalledBackingPage>,
+        state: &AddressSpaceState,
         address: u64,
         end: u64,
         buffer: &mut [u8],
@@ -1315,11 +1315,12 @@ impl GuestMemory {
         let page_size = PAGE_SIZE as u64;
         let mut cursor = address;
         if address < end {
-            for (&page, installed) in
-                backing_pages.range(address / page_size..end.div_ceil(page_size))
+            for (&page, installed) in state
+                .backing_pages
+                .range(address / page_size..end.div_ceil(page_size))
             {
                 let separate = page * page_size;
-                self.copy_base_snapshot_run(child, cursor, separate, buffer)?;
+                self.copy_base_snapshot_run(child, state, cursor, separate, buffer)?;
                 let copied = self.copy_sparse_separate_run(child, separate, installed, 1);
                 #[cfg(test)]
                 let copied = copied.and_then(|()| tests::injected_sparse_copy_failure());
@@ -1334,15 +1335,16 @@ impl GuestMemory {
                 cursor = separate + page_size;
             }
         }
-        self.copy_base_snapshot_run(child, cursor, end, buffer)
+        self.copy_base_snapshot_run(child, state, cursor, end, buffer)
     }
 
     /// Copies `[start, end)`, pages of this arena's base backing, into the
-    /// same range of `child`'s new base backing: its data extents only, or, if
-    /// that cannot finish, every byte.
+    /// same range of `child`'s new base backing: the data extents of the pages
+    /// that are in use in `state`, or, if that cannot finish, every byte.
     fn copy_base_snapshot_run(
         &self,
         child: &GuestMemory,
+        state: &AddressSpaceState,
         start: u64,
         end: u64,
         buffer: &mut [u8],
@@ -1353,7 +1355,7 @@ impl GuestMemory {
         let length = usize::try_from(end - start).expect("guest range must fit usize");
         self.checked_offset(start, length)?;
         child.checked_offset(start, length)?;
-        let sparse = self.copy_sparse_base_run(child, start, end);
+        let sparse = self.copy_sparse_base_run(child, state, start, end);
         #[cfg(test)]
         let sparse = sparse.and_then(|()| tests::injected_sparse_copy_failure());
         match sparse {
