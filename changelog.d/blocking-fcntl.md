@@ -1,0 +1,1 @@
+- reverie-linuxemu: waiting for a file lock no longer holds the descriptor table, so sibling threads keep working.

@@ -1505,7 +1505,16 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         // current table. Scalar dispatch below therefore retains its entry
         // description even if another thread closes/reuses that guest fd after
         // the release. It may then lock seq and its ONE original target table.
-        let mutating_file_table = mutates_file_table(request.number());
+        // Only fcntl commands that make a descriptor or change its
+        // close-on-exec mutate the table. A waiting lock (F_SETLKW) must
+        // run with the lock released, as a read does, or it stops every
+        // sibling for as long as the holder keeps it.
+        let mutating_file_table = mutates_file_table(request.number())
+            && !(request.number() == libc::SYS_fcntl as u64
+                && !matches!(
+                    request.args()[1] as libc::c_int,
+                    libc::F_DUPFD | libc::F_DUPFD_CLOEXEC | libc::F_SETFD
+                ));
         // `pidfd_getfd` of another process locks that process's table:
         // its capture runs with the caller's own table lock released, as
         // the cross-process readers in `facts.rs` release theirs first,

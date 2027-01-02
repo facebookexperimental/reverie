@@ -992,6 +992,7 @@ mod tests {
     include!("executor/pidfd_send_signal_tests.rs");
     include!("executor/signalfd_poll_tests.rs");
     include!("executor/test_memory_tests.rs");
+    include!("executor/blocking_table_tests.rs");
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::io::Seek;
