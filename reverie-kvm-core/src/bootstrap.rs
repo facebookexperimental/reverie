@@ -756,6 +756,7 @@ pub fn exception_from_halt(rip: u64) -> Option<u8> {
 }
 
 pub fn write_page_tables(memory: &mut GuestMemory) -> Result<()> {
+    memory.protect_bootstrap_page_tables();
     memory.zero_raw(FIRST_PAGE_TABLE_ADDRESS, PAGE_SIZE as usize)?;
     for index in 1..PAGE_SIZE / std::mem::size_of::<u64>() as u64 {
         write_u64(
@@ -858,6 +859,8 @@ impl TablePool {
 /// Linux. The tables come from a fixed pool in the boot area and are rebuilt
 /// whole each time, so repeating it changes nothing.
 pub(crate) fn install_user_windows(memory: &mut GuestMemory) -> Result<()> {
+    // The stack window can also be installed independently of write_page_tables.
+    memory.protect_bootstrap_page_tables();
     let (windows, identity_limit) = memory.user_layout();
     let entry = std::mem::size_of::<u64>() as u64;
     let entries = PAGE_SIZE / entry;

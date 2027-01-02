@@ -68,7 +68,37 @@ pub const WINDOW_TABLE_POOL_ADDRESS: u64 =
     THREAD_TOOL_STACK_AREA_START + TOOL_STACK_SIZE * MAX_GUEST_THREADS;
 pub const WINDOW_TABLE_POOL_PAGES: u64 = 15;
 pub const BOOT_RESERVED_END: u64 = WINDOW_TABLE_POOL_ADDRESS + WINDOW_TABLE_POOL_PAGES * PAGE_SIZE;
+
+/// The fixed paging pages, including directories and window tables that a
+/// later layout may need. The address is physical so aliases agree.
+pub(crate) fn is_bootstrap_page_table(physical: u64) -> bool {
+    let page = physical - physical % PAGE_SIZE;
+    matches!(page, FIRST_PAGE_TABLE_ADDRESS | PML4_ADDRESS | PDPT_ADDRESS)
+        || PAGE_DIRECTORY_ADDRESSES.contains(&page)
+        || (WINDOW_TABLE_POOL_ADDRESS..BOOT_RESERVED_END).contains(&page)
+}
+
 const _: () = {
+    // The disabled-permissions copy walk jumps to the end once its cursor
+    // reaches BOOT_RESERVED_END, so every page is_bootstrap_page_table names
+    // must end at or below that bound. The window pool needs no line here,
+    // because its end defines the bound, but a directory moved past it must
+    // fail to compile rather than silently reopen the copy hole. The named
+    // pages also have to stay page-aligned, since the check compares whole
+    // pages.
+    assert!(FIRST_PAGE_TABLE_ADDRESS.is_multiple_of(PAGE_SIZE));
+    assert!(PML4_ADDRESS.is_multiple_of(PAGE_SIZE));
+    assert!(PDPT_ADDRESS.is_multiple_of(PAGE_SIZE));
+    assert!(FIRST_PAGE_TABLE_ADDRESS + PAGE_SIZE <= BOOT_RESERVED_END);
+    assert!(PML4_ADDRESS + PAGE_SIZE <= BOOT_RESERVED_END);
+    assert!(PDPT_ADDRESS + PAGE_SIZE <= BOOT_RESERVED_END);
+    assert!(WINDOW_TABLE_POOL_ADDRESS.is_multiple_of(PAGE_SIZE));
+    let mut directory = 0;
+    while directory < PAGE_DIRECTORY_ADDRESSES.len() {
+        assert!(PAGE_DIRECTORY_ADDRESSES[directory].is_multiple_of(PAGE_SIZE));
+        assert!(PAGE_DIRECTORY_ADDRESSES[directory] + PAGE_SIZE <= BOOT_RESERVED_END);
+        directory += 1;
+    }
     assert!(TOOL_STACK_TOP <= THREAD_SYSCALL_AREA_START);
     assert!(
         THREAD_SYSCALL_AREA_START + THREAD_SYSCALL_AREA_STRIDE * MAX_GUEST_THREADS <= VDSO_ADDRESS

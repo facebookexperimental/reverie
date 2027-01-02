@@ -20,6 +20,7 @@ use std::sync::MutexGuard;
 
 use kvm_ioctls::Cap;
 use kvm_ioctls::Kvm;
+use reverie::provider::Access;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::RemoteIoVec;
@@ -538,6 +539,9 @@ struct AddressSpaceState {
     identity_end: Option<u64>,
     cursors: Option<AllocationCursors>,
     reservations: Versioned<BTreeMap<u64, RegionKind>>,
+    /// Once bootstrap starts, paging storage belongs to the address space
+    /// across image changes, even while the image's permissions are disabled.
+    bootstrap_page_tables: bool,
     enabled: bool,
     pages: UserPages,
     /// The file offset of each page a regular file was mapped into, by
@@ -828,6 +832,7 @@ impl AddressSpaceState {
             identity_end: None,
             cursors: None,
             reservations: Versioned::new(BTreeMap::new()),
+            bootstrap_page_tables: false,
             enabled: false,
             pages: UserPages::new(),
             file_pages: Versioned::new(BTreeMap::new()),
@@ -894,6 +899,40 @@ impl AddressSpaceState {
             return Ok((address, limit));
         }
         Err(self.invalid_address(address, length))
+    }
+
+    fn permits_user_page(&self, physical: u64, access: Access) -> bool {
+        if self.bootstrap_page_tables && crate::layout::is_bootstrap_page_table(physical) {
+            return false;
+        }
+        !self.enabled
+            || matches!(
+                self.pages.get(&(physical / PAGE_SIZE as u64)),
+                Some(UserPageState::Accessible { writable, .. })
+                    if access == Access::Read || *writable
+            )
+    }
+
+    /// Stop at the first inaccessible byte in the translated region. Keep
+    /// region geometry independent of permissions for mapping queries.
+    fn user_copy_prefix(&self, address: u64, length: usize, access: Access) -> Result<usize> {
+        let (start, limit) = self.user_extent(address, length)?;
+        let end = start.saturating_add(length as u64).min(limit);
+        let mut cursor = start;
+        while cursor < end {
+            if !self.enabled
+                && (!self.bootstrap_page_tables || cursor >= crate::layout::BOOT_RESERVED_END)
+            {
+                cursor = end;
+                break;
+            }
+            if !self.permits_user_page(cursor, access) {
+                break;
+            }
+            let page = PAGE_SIZE as u64;
+            cursor += (page - cursor % page).min(end - cursor);
+        }
+        Ok(usize::try_from(cursor - start).expect("guest memory prefix must fit usize"))
     }
 
     /// Whether a page of user `[address, end)` is mapped. The range is taken
@@ -2951,6 +2990,15 @@ impl GuestMemory {
             .translate(address, length)
     }
 
+    /// Reserve the paging pages before the builder's first raw store.
+    pub(crate) fn protect_bootstrap_page_tables(&self) {
+        self.mapping
+            .address_space
+            .lock()
+            .expect("guest memory access map lock poisoned")
+            .bootstrap_page_tables = true;
+    }
+
     // TODO-HUMAN-REVIEW(PR-132): Review the host-side KVM user mapping API.
     pub fn clear_user_access(&self) {
         if self.contains_retained_shared() {
@@ -4254,12 +4302,7 @@ impl GuestMemory {
                     continue;
                 };
                 let page = physical / PAGE_SIZE as u64;
-                if permissions.enabled
-                    && !matches!(
-                        permissions.pages.get(&page),
-                        Some(UserPageState::Accessible { writable: true, .. })
-                    )
-                {
+                if !permissions.permits_user_page(physical, Access::Write) {
                     continue;
                 }
                 let slice = match permissions.backing_pages.get(&page) {
@@ -4752,21 +4795,7 @@ impl UserMemory {
                 .address_space
                 .lock()
                 .expect("guest memory access map lock poisoned");
-            let (start, limit) = access.user_extent(guest_address, destination.len())?;
-            let end = start.saturating_add(destination.len() as u64).min(limit);
-            let mut cursor = start;
-            while cursor < end {
-                if access.enabled
-                    && !matches!(
-                        access.pages.get(&(cursor / PAGE_SIZE as u64)),
-                        Some(UserPageState::Accessible { .. })
-                    )
-                {
-                    break;
-                }
-                cursor = ((cursor / PAGE_SIZE as u64 + 1) * PAGE_SIZE as u64).min(end);
-            }
-            let length = (cursor - start) as usize;
+            let length = access.user_copy_prefix(guest_address, destination.len(), Access::Read)?;
             if length != 0 {
                 let physical = access.translate(guest_address, length)?;
                 let offset = self.memory.checked_offset(physical, length)?;
@@ -4850,12 +4879,7 @@ impl UserMemory {
             .lock()
             .expect("guest memory access map lock poisoned");
         let (start, _) = access.user_extent(guest_address, USER_WORD_LENGTH)?;
-        if access.enabled
-            && !matches!(
-                access.pages.get(&(start / PAGE_SIZE as u64)),
-                Some(UserPageState::Accessible { writable: true, .. })
-            )
-        {
+        if !access.permits_user_page(start, Access::Write) {
             return Err(denied);
         }
         let physical = access.translate(guest_address, USER_WORD_LENGTH)?;
@@ -4938,21 +4962,7 @@ impl UserMemory {
             .address_space
             .lock()
             .expect("guest memory access map lock poisoned");
-        let (start, limit) = access.user_extent(guest_address, source.len())?;
-        let end = start.saturating_add(source.len() as u64).min(limit);
-        let mut cursor = start;
-        while cursor < end {
-            if access.enabled
-                && !matches!(
-                    access.pages.get(&(cursor / PAGE_SIZE as u64)),
-                    Some(UserPageState::Accessible { writable: true, .. })
-                )
-            {
-                break;
-            }
-            cursor = ((cursor / PAGE_SIZE as u64 + 1) * PAGE_SIZE as u64).min(end);
-        }
-        let length = usize::try_from(cursor - start).expect("copyout prefix fits usize");
+        let length = access.user_copy_prefix(guest_address, source.len(), Access::Write)?;
         if length == source.len() || (mode == Copyout::Prefix && length != 0) {
             let physical = access.translate(guest_address, length)?;
             let offset = self.memory.checked_offset(physical, length)?;
@@ -5022,24 +5032,7 @@ impl UserMemory {
             .address_space
             .lock()
             .expect("guest memory access map lock poisoned");
-        let (start, limit) = access.user_extent(guest_address, length)?;
-        let end = start.saturating_add(length as u64).min(limit);
-        if !access.enabled {
-            return Ok(usize::try_from(end - start).expect("guest memory prefix must fit usize"));
-        }
-
-        let mut cursor = start;
-        while cursor < end {
-            if !matches!(
-                access.pages.get(&(cursor / PAGE_SIZE as u64)),
-                Some(UserPageState::Accessible { .. })
-            ) {
-                break;
-            }
-            let next_page = (cursor / PAGE_SIZE as u64 + 1) * PAGE_SIZE as u64;
-            cursor = next_page.min(end);
-        }
-        Ok(usize::try_from(cursor - start).expect("guest memory prefix must fit usize"))
+        access.user_copy_prefix(guest_address, length, Access::Read)
     }
 
     pub fn user_writable_prefix(&self, guest_address: u64, length: usize) -> Result<usize> {
@@ -5062,23 +5055,7 @@ impl UserMemory {
             .address_space
             .lock()
             .expect("guest memory access map lock poisoned");
-        let (start, limit) = access.user_extent(guest_address, length)?;
-        let end = start.saturating_add(length as u64).min(limit);
-        if !access.enabled {
-            return Ok(usize::try_from(end - start).expect("guest memory prefix must fit usize"));
-        }
-        let mut cursor = start;
-        while cursor < end {
-            if !matches!(
-                access.pages.get(&(cursor / PAGE_SIZE as u64)),
-                Some(UserPageState::Accessible { writable: true, .. })
-            ) {
-                break;
-            }
-            let next_page = (cursor / PAGE_SIZE as u64 + 1) * PAGE_SIZE as u64;
-            cursor = next_page.min(end);
-        }
-        Ok(usize::try_from(cursor - start).expect("guest memory prefix must fit usize"))
+        access.user_copy_prefix(guest_address, length, Access::Write)
     }
 }
 
@@ -6144,8 +6121,9 @@ mod user_copy_tests {
 impl MemoryAccess for UserMemory {
     /// Admission can wait for a closer. The caller must not already own this
     /// gate's CopyAccess/Closed token or a dependency needed by its closer.
-    /// Disabled user-access tracking retains copy_to_user's coverage-only
-    /// behavior; installed ELF guests enable tracking before execution.
+    /// Disabled user-access tracking leaves ordinary pages to coverage
+    /// alone, but a bootstrapped memory's paging pages stay refused either
+    /// way; installed ELF guests enable tracking before execution.
     fn write_with_user_access(
         &mut self,
         addr: reverie::syscalls::AddrMut<u8>,
@@ -8044,6 +8022,633 @@ mod tests {
         snapshot.user().copy_to_user(4096, b"changed").unwrap();
         memory.read_raw(4096, &mut bytes).unwrap();
         assert_eq!(&bytes, b"private");
+    }
+
+    #[test]
+    fn provider_cannot_copy_through_bootstrap_page_tables() {
+        use crate::bootstrap;
+        use crate::layout;
+        use crate::provider_memory::GuestMemoryAccess;
+        use crate::provider_memory::ProviderMemory;
+
+        // Bootstrap precedes activation of the image's user permission map.
+        // Even in that interval the provider must leave paging storage alone.
+        let mut memory = GuestMemory::new(0, 4 * 1024 * 1024).unwrap();
+        bootstrap::write_page_tables(&mut memory).unwrap();
+        bootstrap::map_user_stack_window(&mut memory, 4 * layout::PAGE_SIZE).unwrap();
+        let provider = ProviderMemory(&memory);
+        let mut normal = [0];
+        provider
+            .copy_to_user(layout::LARGE_PAGE_SIZE, &[0xa5])
+            .unwrap();
+        provider
+            .read_exact(layout::LARGE_PAGE_SIZE, &mut normal)
+            .unwrap();
+        assert_eq!(normal, [0xa5]);
+
+        let pool = (0..layout::WINDOW_TABLE_POOL_PAGES)
+            .map(|i| layout::WINDOW_TABLE_POOL_ADDRESS + i * layout::PAGE_SIZE);
+        let pages = [layout::PML4_ADDRESS, layout::PDPT_ADDRESS]
+            .into_iter()
+            .chain(layout::PAGE_DIRECTORY_ADDRESSES)
+            .chain([layout::FIRST_PAGE_TABLE_ADDRESS])
+            .chain(pool);
+        let mut exposed = Vec::new();
+        for page in pages {
+            let mut before = [0];
+            memory.read_raw(page, &mut before).unwrap();
+            let changed = [!before[0]];
+            let mut observed = changed;
+            let read = provider.read_exact(page, &mut observed);
+            let write = provider.copy_to_user(page, &changed);
+            let mut after = [0];
+            memory.read_raw(page, &mut after).unwrap();
+            // Preserve the evidence, then undo any write before the next probe.
+            if after != before {
+                memory.write_raw(page, &before).unwrap();
+            }
+            let denied = |result: &Result<()>| {
+                matches!(
+                    result,
+                    Err(Error::GuestMemoryAccessDenied { address, length: 1 }) if *address == page
+                )
+            };
+            if !denied(&read) || !denied(&write) || observed != changed || after != before {
+                exposed.push(format!(
+                    "{page:#x} read={read:?} copy={write:?} \
+                     before={before:?} observed={observed:?} after={after:?}"
+                ));
+            }
+        }
+        assert!(
+            exposed.is_empty(),
+            "provider_exposes_bootstrap_page_tables first={}",
+            exposed.join(", ")
+        );
+    }
+
+    #[test]
+    fn an_independently_installed_stack_window_protects_its_tables() {
+        use crate::bootstrap;
+        use crate::layout;
+        use crate::provider_memory::GuestMemoryAccess;
+        use crate::provider_memory::ProviderMemory;
+
+        let mut memory = GuestMemory::new(0, 4 * 1024 * 1024).unwrap();
+        bootstrap::map_user_stack_window(&mut memory, 4 * layout::PAGE_SIZE).unwrap();
+        let provider = ProviderMemory(&memory);
+        provider
+            .copy_to_user(layout::LARGE_PAGE_SIZE, &[0xa5])
+            .unwrap();
+        let mut normal = [0];
+        provider
+            .read_exact(layout::LARGE_PAGE_SIZE, &mut normal)
+            .unwrap();
+        assert_eq!(normal, [0xa5]);
+        for page in [
+            layout::PML4_ADDRESS,
+            layout::WINDOW_TABLE_POOL_ADDRESS,
+            layout::BOOT_RESERVED_END - layout::PAGE_SIZE,
+        ] {
+            let mut before = [0];
+            memory.read_raw(page, &mut before).unwrap();
+            let mut observed = [!before[0]];
+            assert!(matches!(
+                provider.read_exact(page, &mut observed),
+                Err(Error::GuestMemoryAccessDenied { address, length: 1 }) if address == page
+            ));
+            assert_eq!(observed, [!before[0]]);
+            assert!(matches!(
+                provider.copy_to_user(page, &[!before[0]]),
+                Err(Error::GuestMemoryAccessDenied { address, length: 1 }) if address == page
+            ));
+            let mut after = [0];
+            memory.read_raw(page, &mut after).unwrap();
+            assert_eq!(after, before);
+        }
+    }
+
+    /// A planted case on every copy route the reservation claims, not only
+    /// the prefix funnel the provider test exercises. The writable alias and
+    /// the atomic exchange call `permits_user_page` directly, so reverting
+    /// either check to its old enabled-only form has to turn a case here
+    /// red, in each permission state it could hide in.
+    ///
+    /// The boundary is three contiguous paging pages with ordinary RAM on
+    /// both sides: GDT, then PML4/PDPT/first directory, then the syscall
+    /// trampoline page. The test pins that geometry first, so a layout move
+    /// fails by name rather than quietly testing other pages. Ordinary
+    /// markers are 0xa5 and paging markers 0x5a; only raw stores, which stay
+    /// privileged by design, plant either one.
+    #[test]
+    fn bootstrap_paging_boundary_holds_on_every_copy_route() {
+        use crate::bootstrap;
+        use crate::layout;
+        use crate::provider_memory::Access;
+        use crate::provider_memory::GuestMemoryAccess;
+        use crate::provider_memory::ProviderMemory;
+
+        const PAGING: u64 = layout::PML4_ADDRESS;
+        const AFTER: u64 = layout::SYSCALL_TRAMPOLINE_ADDRESS;
+        assert_eq!(layout::GDT_ADDRESS + layout::PAGE_SIZE, PAGING);
+        assert_eq!(PAGING + layout::PAGE_SIZE, layout::PDPT_ADDRESS);
+        assert_eq!(
+            layout::PDPT_ADDRESS + layout::PAGE_SIZE,
+            layout::PAGE_DIRECTORY_ADDRESSES[0]
+        );
+        assert_eq!(
+            layout::PAGE_DIRECTORY_ADDRESSES[0] + layout::PAGE_SIZE,
+            AFTER
+        );
+        assert!(!layout::is_bootstrap_page_table(layout::GDT_ADDRESS));
+        assert!(!layout::is_bootstrap_page_table(AFTER));
+
+        fn seed(memory: &GuestMemory) {
+            memory.write_raw(PAGING - 16, &[0xa5; 16]).unwrap();
+            memory.write_raw(PAGING, &[0x5a; 16]).unwrap();
+            memory.write_raw(AFTER - 16, &[0x5a; 16]).unwrap();
+            memory.write_raw(AFTER, &[0xa5; 16]).unwrap();
+        }
+        fn raw(memory: &GuestMemory, address: u64, length: usize) -> Vec<u8> {
+            let mut bytes = vec![0; length];
+            memory.read_raw(address, &mut bytes).unwrap();
+            bytes
+        }
+        fn assert_denied<T: std::fmt::Debug>(
+            result: Result<T>,
+            address: u64,
+            length: usize,
+            what: &str,
+        ) {
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::GuestMemoryAccessDenied { address: denied, length: denied_length })
+                        if *denied == address && *denied_length == length
+                ),
+                "{what}: expected denial of {length} bytes at {address:#x}, got {result:?}"
+            );
+        }
+        /// The alias hole: ordinary pages on both sides take a kernel write,
+        /// and every paging page between them faults it.
+        fn check_alias(memory: &GuestMemory, state: &str) {
+            check_alias_at(memory, state, PAGING);
+        }
+        /// As [`check_alias`], naming the paging page by `paging_user`, so a
+        /// window alias of the same physical page takes the same case.
+        fn check_alias_at(memory: &GuestMemory, state: &str, paging_user: u64) {
+            seed(memory);
+            let view = ProviderMemory(memory);
+            let start = paging_user - 4;
+            let alias = view
+                .lend_mut(start, 4 + 3 * PAGE_SIZE + 4)
+                .unwrap_or_else(|error| panic!("{state}: alias refused: {error}"));
+            let zero = std::fs::File::open("/dev/zero").unwrap();
+            let kernel_write = |offset: usize| {
+                let destination = alias.address().cast::<u8>().wrapping_add(offset).cast();
+                // SAFETY: the alias retains its reservation and extents
+                // through each one-byte kernel copy; a hole faults rather
+                // than naming other memory.
+                let read = unsafe { libc::read(zero.as_raw_fd(), destination, 1) };
+                (read, io::Error::last_os_error().raw_os_error())
+            };
+            assert_eq!(kernel_write(0).0, 1, "{state}: ordinary page before");
+            for (what, offset) in [
+                ("PML4 first byte", 4),
+                ("PDPT first byte", 4 + PAGE_SIZE),
+                ("directory last byte", 4 + 3 * PAGE_SIZE - 1),
+            ] {
+                assert_eq!(
+                    kernel_write(offset),
+                    (-1, Some(libc::EFAULT)),
+                    "{state}: kernel write to the alias hole ({what})"
+                );
+            }
+            assert_eq!(
+                kernel_write(4 + 3 * PAGE_SIZE).0,
+                1,
+                "{state}: ordinary page after"
+            );
+            alias.finish().unwrap();
+            let mut before = [0xa5; 4];
+            before[0] = 0;
+            assert_eq!(raw(memory, PAGING - 4, 4), before, "{state}: alias before");
+            assert_eq!(
+                raw(memory, PAGING, 16),
+                [0x5a; 16],
+                "{state}: paging head survived the alias"
+            );
+            assert_eq!(
+                raw(memory, AFTER - 16, 16),
+                [0x5a; 16],
+                "{state}: paging tail survived the alias"
+            );
+            let mut after = [0xa5; 4];
+            after[0] = 0;
+            assert_eq!(raw(memory, AFTER, 4), after, "{state}: alias after");
+        }
+        /// Both vectored adapters, in both directions, plus the
+        /// permission-respecting single write each one exposes. A clean
+        /// first portion precedes the portion that meets the boundary, and
+        /// a copy that starts in a paging page faults outright.
+        fn check_vectored<M: MemoryAccess>(adapter: &mut M, memory: &GuestMemory, name: &str) {
+            seed(memory);
+            let mut output = [0xee; 14];
+            let source = [RemoteIoVec::from_raw((PAGING - 7) as usize, 14).unwrap()];
+            let (left, right) = output.split_at_mut(3);
+            assert_eq!(
+                adapter.read_remote_vectored(
+                    &source,
+                    &mut [io::IoSliceMut::new(left), io::IoSliceMut::new(right)],
+                ),
+                Ok(7),
+                "{name}: vectored read stops at the boundary"
+            );
+            assert_eq!(&output[..7], &[0xa5; 7], "{name}: vectored read bytes");
+            assert_eq!(&output[7..], &[0xee; 7], "{name}: vectored read suffix");
+            let mut denied = [0xee; 4];
+            assert_eq!(
+                adapter.read_remote_vectored(
+                    &[RemoteIoVec::from_raw(PAGING as usize, 4).unwrap()],
+                    &mut [io::IoSliceMut::new(&mut denied)],
+                ),
+                Err(Errno::EFAULT),
+                "{name}: vectored read starting in a paging page"
+            );
+            assert_eq!(denied, [0xee; 4], "{name}: denied vectored read bytes");
+
+            seed(memory);
+            assert_eq!(
+                adapter.write_remote_vectored(
+                    &[io::IoSlice::new(b"ABC"), io::IoSlice::new(b"DEFGHIJKLMN")],
+                    &[RemoteIoVec::from_raw((PAGING - 7) as usize, 14).unwrap()],
+                ),
+                Ok(7),
+                "{name}: vectored write stops at the boundary"
+            );
+            assert_eq!(
+                raw(memory, PAGING - 7, 14),
+                [b"ABCDEFG".as_slice(), &[0x5a; 7]].concat(),
+                "{name}: vectored write bytes"
+            );
+            assert_eq!(
+                adapter.write_remote_vectored(
+                    &[io::IoSlice::new(b"wxyz")],
+                    &[RemoteIoVec::from_raw(PAGING as usize, 4).unwrap()],
+                ),
+                Err(Errno::EFAULT),
+                "{name}: vectored write starting in a paging page"
+            );
+            assert_eq!(
+                raw(memory, PAGING, 4),
+                [0x5a; 4],
+                "{name}: denied vectored write bytes"
+            );
+
+            seed(memory);
+            assert_eq!(
+                adapter.write_with_user_access(
+                    AddrMut::from_raw((PAGING - 7) as usize).unwrap(),
+                    b"ABCDEFGHIJKLMN",
+                ),
+                Ok(7),
+                "{name}: write_with_user_access stops at the boundary"
+            );
+            assert_eq!(
+                raw(memory, PAGING - 7, 14),
+                [b"ABCDEFG".as_slice(), &[0x5a; 7]].concat(),
+                "{name}: write_with_user_access bytes"
+            );
+            assert_eq!(
+                adapter
+                    .write_with_user_access(AddrMut::from_raw(PAGING as usize).unwrap(), b"wxyz",),
+                Err(Errno::EFAULT),
+                "{name}: write_with_user_access in a paging page"
+            );
+        }
+        /// The denials a permission state has to preserve: the funnel, both
+        /// direct callers, and the lent operand that probes through it.
+        fn check_reservation(memory: &GuestMemory, state: &str) {
+            seed(memory);
+            let provider = ProviderMemory(memory);
+            let mut buffer = [0xee; 4];
+            assert_denied(provider.read_exact(PAGING, &mut buffer), PAGING, 4, state);
+            assert_eq!(buffer, [0xee; 4], "{state}: read destination");
+            assert_eq!(
+                provider
+                    .copy_to_user_prefix(PAGING - 7, b"ABCDEFGHIJKLMN")
+                    .unwrap(),
+                7,
+                "{state}: counted copyout"
+            );
+            assert_denied(
+                provider.compare_exchange_u32(PAGING, 0x5a5a_5a5a, 0),
+                PAGING,
+                4,
+                state,
+            );
+            assert_denied(provider.lend(PAGING, 4), PAGING, 4, state);
+            assert_eq!(raw(memory, PAGING, 16), [0x5a; 16], "{state}: paging bytes");
+            check_alias(memory, state);
+        }
+
+        let mut memory = GuestMemory::new(0, 4 * 1024 * 1024).unwrap();
+        bootstrap::write_page_tables(&mut memory).unwrap();
+        bootstrap::map_user_stack_window(&mut memory, 4 * layout::PAGE_SIZE).unwrap();
+        seed(&memory);
+        let provider = ProviderMemory(&memory);
+
+        // The prefix walk itself, in both accesses: a boundary inside the
+        // range, a range that starts in paging (including one that runs
+        // back into ordinary RAM, and the pool's last page against the
+        // fast path's bound), and ordinary controls on both sides of that
+        // bound.
+        for access in [Access::Read, Access::Write] {
+            for (what, address, length, expected) in [
+                ("into PML4", PAGING - 7, 14, 7),
+                ("starting in PML4", PAGING, 14, 0),
+                ("out of the directory", AFTER - 7, 14, 0),
+                ("ordinary after", AFTER, 14, 14),
+                (
+                    "into the window pool",
+                    layout::WINDOW_TABLE_POOL_ADDRESS - 7,
+                    14,
+                    7,
+                ),
+                (
+                    "pool tail against the bound",
+                    layout::BOOT_RESERVED_END - 7,
+                    14,
+                    0,
+                ),
+                ("at the bound", layout::BOOT_RESERVED_END, 14, 14),
+            ] {
+                assert_eq!(
+                    provider.accessible_prefix(address, length, access).unwrap(),
+                    expected,
+                    "prefix {what} ({access:?})"
+                );
+            }
+        }
+
+        // Counted copies stop exactly at the boundary and keep the ordinary
+        // prefix Linux would have moved; the legacy copyout reports the
+        // fault after the same prefix, while exact copies move nothing.
+        let mut buffer = [0xee; 14];
+        assert_eq!(
+            provider
+                .copy_from_user_prefix(PAGING - 7, &mut buffer)
+                .unwrap(),
+            7
+        );
+        assert_eq!(&buffer[..7], &[0xa5; 7]);
+        assert_eq!(&buffer[7..], &[0xee; 7]);
+        assert_eq!(
+            provider.copy_from_user_prefix(PAGING, &mut buffer).unwrap(),
+            0
+        );
+        assert_eq!(
+            provider
+                .copy_to_user_prefix(PAGING - 7, b"ABCDEFGHIJKLMN")
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            raw(&memory, PAGING - 7, 14),
+            [b"ABCDEFG".as_slice(), &[0x5a; 7]].concat()
+        );
+        assert_eq!(provider.copy_to_user_prefix(PAGING, b"wxyz").unwrap(), 0);
+        seed(&memory);
+        assert_denied(
+            provider.copy_to_user(PAGING - 2, b"wxyz"),
+            PAGING - 2,
+            4,
+            "legacy copyout",
+        );
+        assert_eq!(raw(&memory, PAGING - 2, 4), [b'w', b'x', 0x5a, 0x5a]);
+        seed(&memory);
+        assert_denied(
+            provider.write_exact(PAGING - 2, b"wxyz"),
+            PAGING - 2,
+            4,
+            "exact write straddling in",
+        );
+        let mut exact = [0xee; 4];
+        assert_denied(
+            provider.read_exact(PAGING - 2, &mut exact),
+            PAGING - 2,
+            4,
+            "exact read straddling in",
+        );
+        assert_eq!(exact, [0xee; 4]);
+        assert_eq!(raw(&memory, PAGING - 2, 4), [0xa5, 0xa5, 0x5a, 0x5a]);
+
+        // Scalars stay all-or-nothing at every width the provider exposes,
+        // in both directions; the eight-byte store takes the whole mode
+        // rather than the atomic one, so it needs its own case.
+        assert_denied(
+            provider.put_user_i16(PAGING - 1, 0),
+            PAGING - 1,
+            2,
+            "i16 straddling in",
+        );
+        assert_denied(
+            provider.put_user_i32(PAGING - 2, 0),
+            PAGING - 2,
+            4,
+            "i32 straddling in",
+        );
+        assert_denied(
+            provider.put_user_u64(PAGING - 4, 0),
+            PAGING - 4,
+            8,
+            "u64 straddling in",
+        );
+        assert_denied(
+            provider.put_user_i32(PAGING, 0),
+            PAGING,
+            4,
+            "i32 in a paging page",
+        );
+        assert_denied(
+            provider.put_user_i32(AFTER - 2, 0),
+            AFTER - 2,
+            4,
+            "i32 straddling out",
+        );
+        assert_eq!(
+            raw(&memory, PAGING - 4, 8),
+            [0xa5, 0xa5, 0xa5, 0xa5, 0x5a, 0x5a, 0x5a, 0x5a]
+        );
+        assert_eq!(raw(&memory, AFTER - 2, 4), [0x5a, 0x5a, 0xa5, 0xa5]);
+        provider.put_user_i32(AFTER, 0x0102_0304).unwrap();
+        assert_eq!(raw(&memory, AFTER, 4), 0x0102_0304_i32.to_ne_bytes());
+        seed(&memory);
+
+        // The aligned-word exchange, through the provider and through the
+        // Tool-facing adapter, with an ordinary control that really stores.
+        assert_denied(
+            provider.compare_exchange_u32(PAGING, 0x5a5a_5a5a, 0),
+            PAGING,
+            4,
+            "exchange in a paging page",
+        );
+        assert_eq!(raw(&memory, PAGING, 4), [0x5a; 4]);
+        assert_eq!(
+            provider
+                .compare_exchange_u32(AFTER, 0xa5a5_a5a5, 7)
+                .unwrap(),
+            0xa5a5_a5a5
+        );
+        assert_eq!(raw(&memory, AFTER, 4), 7_u32.to_ne_bytes());
+        seed(&memory);
+        let mut user = memory.user();
+        assert_eq!(
+            MemoryAccess::compare_exchange_u32(
+                &mut user,
+                AddrMut::<u32>::from_raw(PAGING as usize).unwrap(),
+                0x5a5a_5a5a,
+                0,
+            ),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(raw(&memory, PAGING, 4), [0x5a; 4]);
+
+        // The lent operand the futex path retains, and the writable alias.
+        assert_denied(provider.lend(PAGING, 4), PAGING, 4, "lend in a paging page");
+        assert_denied(
+            provider.lend(PAGING - 2, 4),
+            PAGING - 2,
+            4,
+            "lend straddling in",
+        );
+        drop(provider.lend(AFTER, 4).unwrap());
+        check_alias(&memory, "permissions disabled");
+
+        // GuestMemory's own read, write and zero, plus UserMemory's zero:
+        // each one checks the prefix before its raw bytes, so none of them
+        // moves a byte on either side.
+        seed(&memory);
+        let mut buffer = [0xee; 4];
+        assert_denied(
+            memory.read(PAGING - 2, &mut buffer),
+            PAGING - 2,
+            4,
+            "GuestMemory::read",
+        );
+        assert_eq!(buffer, [0xee; 4]);
+        assert_denied(
+            memory.write(PAGING - 2, b"wxyz"),
+            PAGING - 2,
+            4,
+            "GuestMemory::write",
+        );
+        assert_denied(
+            memory.zero(PAGING - 2, 4),
+            PAGING - 2,
+            4,
+            "GuestMemory::zero",
+        );
+        assert_denied(user.zero(PAGING - 2, 4), PAGING - 2, 4, "UserMemory::zero");
+        assert_eq!(raw(&memory, PAGING - 2, 4), [0xa5, 0xa5, 0x5a, 0x5a]);
+
+        let mut guest_adapter = memory.clone();
+        check_vectored(&mut guest_adapter, &memory, "GuestMemory");
+        check_vectored(&mut user, &memory, "UserMemory");
+
+        // The image map doesn't get a vote. It calls every page here
+        // accessible and writable, then it's cleared along with the layout,
+        // and each state keeps the same denials.
+        memory
+            .map_user_permissions(layout::GDT_ADDRESS, 5 * layout::PAGE_SIZE, true, true)
+            .unwrap();
+        memory.enable_user_access();
+        check_reservation(&memory, "image map accessible and enabled");
+        memory.clear_user_access();
+        check_reservation(&memory, "after clear_user_access");
+        memory.clear_user_layout();
+        check_reservation(&memory, "after clear_user_layout");
+
+        // Copies carry it: the plain snapshot, a vfork copy of that
+        // snapshot, and the shared-view snapshot branch, which the shared
+        // store below proves the copy really took.
+        let plain = memory.snapshot().unwrap();
+        assert!(!plain.contains_retained_shared());
+        check_reservation(&plain, "plain snapshot");
+        let vfork = plain.snapshot_sharing_address_space().unwrap();
+        assert!(vfork.shares_parent_address_space());
+        check_reservation(&vfork, "vfork copy");
+
+        memory
+            .map_user_permissions(layout::GDT_ADDRESS, 5 * layout::PAGE_SIZE, true, true)
+            .unwrap();
+        memory
+            .map_user_range(layout::LARGE_PAGE_SIZE, layout::PAGE_SIZE, false)
+            .unwrap();
+        memory.record_page_backing(layout::LARGE_PAGE_SIZE, layout::PAGE_SIZE, None, true);
+        memory.enable_user_access();
+        let shared = memory.snapshot().unwrap();
+        assert!(memory.contains_retained_shared());
+        assert!(shared.contains_retained_shared());
+        shared
+            .write_raw(layout::LARGE_PAGE_SIZE, b"shared")
+            .unwrap();
+        assert_eq!(
+            raw(&memory, layout::LARGE_PAGE_SIZE, 6),
+            b"shared",
+            "the snapshot took the shared-view branch"
+        );
+        check_reservation(&shared, "shared-view snapshot");
+
+        // Two user addresses for one physical page can't disagree about
+        // it. The check takes a physical address, so a window that names
+        // the same paging pages at a high user address -- which no loader
+        // here builds, but the public window API admits -- meets the same
+        // denials, alias hole included. A fresh memory keeps the window's
+        // effect on the identity limit out of the cases above.
+        let mut windowed = GuestMemory::new(0, 4 * 1024 * 1024).unwrap();
+        bootstrap::write_page_tables(&mut windowed).unwrap();
+        const WINDOW: u64 = 0x4000_0000;
+        windowed
+            .establish_user_window(UserWindow {
+                physical_start: layout::GDT_ADDRESS,
+                physical_end: AFTER + layout::PAGE_SIZE,
+                user_start: WINDOW,
+                user_end: WINDOW + AFTER + layout::PAGE_SIZE - layout::GDT_ADDRESS,
+            })
+            .unwrap();
+        let paging_user = WINDOW + PAGING - layout::GDT_ADDRESS;
+        seed(&windowed);
+        let provider = ProviderMemory(&windowed);
+        let mut buffer = [0xee; 4];
+        assert_denied(
+            provider.read_exact(paging_user, &mut buffer),
+            paging_user,
+            4,
+            "window alias read",
+        );
+        assert_eq!(buffer, [0xee; 4]);
+        assert_eq!(
+            provider
+                .copy_to_user_prefix(paging_user - 7, b"ABCDEFGHIJKLMN")
+                .unwrap(),
+            7,
+            "window alias counted copyout"
+        );
+        assert_denied(
+            provider.compare_exchange_u32(paging_user, 0x5a5a_5a5a, 0),
+            paging_user,
+            4,
+            "window alias exchange",
+        );
+        assert_denied(
+            provider.lend(paging_user, 4),
+            paging_user,
+            4,
+            "window alias lend",
+        );
+        assert_eq!(raw(&windowed, PAGING, 16), [0x5a; 16]);
+        check_alias_at(&windowed, "window alias", paging_user);
     }
 
     #[test]
