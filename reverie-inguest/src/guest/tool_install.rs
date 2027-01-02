@@ -323,9 +323,13 @@ where
     // the reporter can still name a filter that traps it, rather than after
     // the connect and clock setup.
     let pid = Pid::from_raw(unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) } as i32);
-    let rpc = fixed_install.reported(CoordinatorRpc::<T::GlobalState>::connect(
+    let rpc = fixed_install.reported(CoordinatorRpc::<T::GlobalState>::connect_placed(
         coordinator,
         crate::guest::protect::replace_coordinator_fd,
+        |fd| match &reporter {
+            Some(armed) => crate::guest::protect::place_runtime_fd_reported(fd, armed),
+            None => crate::guest::protect::place_runtime_fd(fd),
+        },
     ))?;
     // The coordinator supplies the actual typed configuration. Admit this
     // concrete Tool before selecting subscriptions, constructing it or

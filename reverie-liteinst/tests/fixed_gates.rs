@@ -263,6 +263,72 @@ fn an_inherited_filter_trapping_the_installation_is_named() {
     );
 }
 
+/// Every syscall number trapped in turn: no number dies without a message
+/// except rt_sigaction (13, it arms the reporter), rt_sigprocmask (14) and
+/// statx (332, the reporter itself uses both), and rt_sigreturn (15, trapped
+/// on the way out of a handler). exit_group (231) is named and then killed,
+/// because the reporter ends the process with it. fcntl (72) and prlimit64
+/// (302) are named: they run while the coordinator socket moves, with every
+/// signal but SIGSYS blocked. The set that finishes installation isn't
+/// pinned, because it can differ by host.
+#[test]
+fn no_trapped_installation_call_dies_without_a_message() {
+    use std::os::unix::process::ExitStatusExt;
+    let binary = env!("CARGO_BIN_EXE_reverie-liteinst-rpc-tool-guest");
+    let silent = [13, 14, 15, 332];
+    let results: Vec<(i64, Option<i32>, Option<i32>, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..472i64)
+            .collect::<Vec<_>>()
+            .chunks(24)
+            .map(|chunk| {
+                let chunk = chunk.to_vec();
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|number| {
+                            let directory = tempfile::tempdir().unwrap();
+                            let socket = directory.path().join("coordinator.sock");
+                            let _coordinator = start_coordinator(binary, &socket);
+                            let mut command = Command::new(binary);
+                            command
+                                .arg("fixed-gate-inherited-trap-number")
+                                .arg(&socket)
+                                .arg(number.to_string());
+                            let output = bounded_output(command);
+                            (
+                                number,
+                                output.status.code(),
+                                output.status.signal(),
+                                String::from_utf8_lossy(&output.stderr).into_owned(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    for (number, code, signal, stderr) in &results {
+        let named = stderr.contains(&format!("traps syscall {number} (filter data 42)"));
+        if stderr.trim().is_empty() {
+            assert!(
+                silent.contains(number),
+                "syscall {number} died without a message: code {code:?} signal {signal:?} {stderr:?}"
+            );
+        }
+        if [72, 302].contains(number) {
+            assert_eq!(*code, Some(127), "syscall {number}: {stderr:?}");
+            assert!(named, "syscall {number} wasn't named: {stderr:?}");
+        }
+        if *number == 231 {
+            assert!(named, "exit_group wasn't named: {stderr:?}");
+        }
+    }
+}
+
 /// A filter the process inherited that traps sigaltstack (number 131, the
 /// filter's data 44). Installation makes that call once, when it registers
 /// the SIGSYS handler's alternate stack: after preparing the guest's signal

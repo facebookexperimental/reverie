@@ -3663,6 +3663,15 @@ pub fn main() {
         Some("fixed-gate-inherited-trap-filter") => {
             fixed_gates_guest::inherited_trap_filter(Path::new(&path))
         }
+        Some("fixed-gate-inherited-trap-number") => fixed_gates_guest::inherited_trap_number(
+            Path::new(&path),
+            args.next()
+                .expect("syscall number")
+                .to_str()
+                .expect("UTF-8 syscall number")
+                .parse()
+                .expect("syscall number"),
+        ),
         Some("fixed-gate-inherited-late-trap-filter") => {
             fixed_gates_guest::inherited_late_trap_filter(Path::new(&path))
         }

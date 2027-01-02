@@ -234,9 +234,14 @@ pub fn replace_coordinator_fd(old: libc::c_int, new: libc::c_int) -> io::Result<
 /// the process. This is the one deliberate exception to
 /// [`crate::guest::signal::reserved_signal_mask`], which keeps those two
 /// signals unblocked everywhere else; it holds because nothing in a window
-/// raises either.
+/// raises either. The installer's placement is narrower: while its reporter
+/// holds SIGSYS and never returns, `place_runtime_fd_reported` leaves that
+/// one signal open so the reporter can name a trapped call.
 pub fn block_all_signals() -> io::Result<crate::guest::support::SignalInstallGuard> {
-    let all: u64 = !0;
+    block_signals(!0)
+}
+
+fn block_signals(all: u64) -> io::Result<crate::guest::support::SignalInstallGuard> {
     let mut previous: u64 = 0;
     crate::guest::support::raw_zero_result(unsafe {
         raw_syscall6(
@@ -332,11 +337,29 @@ pub fn place_runtime_fd_and(
     fd: libc::c_int,
     record: impl FnOnce(libc::c_int) -> io::Result<()>,
 ) -> io::Result<libc::c_int> {
+    place_with(fd, block_all_signals, record)
+}
+
+/// [`place_runtime_fd_and`] with SIGSYS left open, for a caller that holds the
+/// armed reporter: that handler never returns, so still no guest code runs.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn place_runtime_fd_reported(
+    fd: libc::c_int,
+    _armed: &crate::trap::inherited_filter::InstallReporter,
+) -> io::Result<libc::c_int> {
+    place_with(fd, || block_signals(!(1 << (libc::SIGSYS - 1))), |_| Ok(()))
+}
+
+fn place_with(
+    fd: libc::c_int,
+    block: impl FnOnce() -> io::Result<crate::guest::support::SignalInstallGuard>,
+    record: impl FnOnce(libc::c_int) -> io::Result<()>,
+) -> io::Result<libc::c_int> {
     // The one close attempt of a number this call still owns.
     let close = |number: libc::c_int| unsafe {
         raw_syscall6(libc::SYS_close, [number as u64, 0, 0, 0, 0, 0]);
     };
-    let _blocked = block_all_signals().inspect_err(|_| close(fd))?;
+    let _blocked = block().inspect_err(|_| close(fd))?;
     let moved = dup_into_runtime_range(fd);
     let placed = if moved < 0 {
         fd
@@ -5349,7 +5372,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// The same held check, with SIGSYS left open for the armed reporter:
+    /// every other signal still stays blocked, so the guest handler still
+    /// can't run between the close and the check. Removing the whole block
+    /// fails this, because the blocked set at the check wouldn't match.
+    #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+    #[test]
+    fn a_handler_cannot_run_between_the_close_and_the_check_with_sigsys_open() {
+        crate::run_isolated(
+            crate::isolated_name!(
+                a_handler_cannot_run_between_the_close_and_the_check_with_sigsys_open
+            ),
+            a_handler_cannot_run_between_the_close_and_the_check_with_sigsys_open_isolated,
+        );
+    }
+
+    #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+    fn a_handler_cannot_run_between_the_close_and_the_check_with_sigsys_open_isolated() {
+        a_handler_cannot_run_between_the_close_and_the_check_body(true);
+    }
+
     fn a_handler_cannot_run_between_the_close_and_the_check_isolated() {
+        a_handler_cannot_run_between_the_close_and_the_check_body(false);
+    }
+
+    fn a_handler_cannot_run_between_the_close_and_the_check_body(reported: bool) {
         use std::sync::atomic::AtomicI32;
         static HANDLER_FD: AtomicI32 = AtomicI32::new(-1);
         extern "C" fn open_from_handler(_: libc::c_int) {
@@ -5387,7 +5434,21 @@ pub(crate) mod tests {
                     if written != 8 {
                         return 12;
                     }
-                    let Ok(placed) = place_runtime_fd(number) else {
+                    let placed = if reported {
+                        #[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+                        {
+                            let Ok(armed) = crate::trap::inherited_filter::InstallReporter::arm()
+                            else {
+                                return 17;
+                            };
+                            place_runtime_fd_reported(number, &armed)
+                        }
+                        #[cfg(not(all(feature = "coordinator-rpc", feature = "rcb-clock")))]
+                        place_runtime_fd(number)
+                    } else {
+                        place_runtime_fd(number)
+                    };
+                    let Ok(placed) = placed else {
                         return 13;
                     };
                     if placed < RUNTIME_FD_MIN {
@@ -5473,8 +5534,16 @@ pub(crate) mod tests {
                 };
                 unsafe { libc::ioctl(listener as i32, libc::SECCOMP_IOCTL_NOTIF_SEND, &response) };
             };
-            // Every signal but SIGKILL and SIGSTOP, which the kernel never blocks.
-            assert_eq!(blocked_at_check.as_deref(), Some("fffffffffffbfeff"));
+            // Every signal but SIGKILL and SIGSTOP, which the kernel never
+            // blocks, and SIGSYS too when the reporter holds it.
+            assert_eq!(
+                blocked_at_check.as_deref(),
+                Some(if reported {
+                    "ffffffffbffbfeff"
+                } else {
+                    "fffffffffffbfeff"
+                })
+            );
             assert!(
                 libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
                 "guest status {status:#x}"

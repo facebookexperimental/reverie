@@ -229,6 +229,11 @@ pub fn inherited_trap_filter(path: &Path) {
     inherited_lying_filter(path, libc::SYS_getpid, libc::SECCOMP_RET_TRAP | 0x2a)
 }
 
+/// One number of the trap sweep: an inherited filter that traps `number`.
+pub fn inherited_trap_number(path: &Path, number: libc::c_long) {
+    inherited_lying_filter(path, number, libc::SECCOMP_RET_TRAP | 0x2a)
+}
+
 /// The caller supplies a live coordinator. An inherited filter that traps
 /// `sigaltstack` (filter data 0x2c), which installation makes once, when it
 /// registers the SIGSYS handler's alternate stack. That call runs after

@@ -525,6 +525,14 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
     /// leave the connection's descriptor open and unrecorded
     /// ([`place_runtime_fd_and`](crate::guest::protect::place_runtime_fd_and)).
     pub fn connect(path: impl AsRef<Path>, on_reconnect: ReconnectHook) -> io::Result<Self> {
+        Self::connect_placed(path, on_reconnect, crate::guest::protect::place_runtime_fd)
+    }
+
+    pub(crate) fn connect_placed(
+        path: impl AsRef<Path>,
+        on_reconnect: ReconnectHook,
+        place: impl FnOnce(libc::c_int) -> io::Result<libc::c_int>,
+    ) -> io::Result<Self> {
         // Path connect is the socket transport by definition; a mapped
         // selection here is a named mismatch, never a silent fallback.
         let transport = reverie_rpc_transport::RpcTransport::Socket;
@@ -534,7 +542,7 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         let path = path.as_ref().to_path_buf();
         let generation = FORK_GENERATION.load(Ordering::Acquire);
         let tid = current_id(libc::SYS_gettid)?;
-        let client = connect_ordinary::<G>(&path, tid, |_| Ok(()))
+        let client = connect_ordinary::<G>(&path, tid, place)
             .map_err(|error| io::Error::other(describe_rpc_error(&error)))?;
         let config = Arc::new(client.config().clone());
         let fd = client.as_raw_fd();
@@ -658,13 +666,15 @@ impl<G: GlobalTool> CoordinatorRpc<G> {
         } else {
             -1
         };
-        let client = connect_ordinary::<G>(path, Pid::from_raw(tid), |new_fd| {
-            if inherited_root >= 0 {
-                let old_fd = self.fd.swap(new_fd, Ordering::AcqRel);
-                (self.on_reconnect)(old_fd, new_fd)
-            } else {
-                crate::guest::protect::register_coordinator_conn_fd(new_fd)
-            }
+        let client = connect_ordinary::<G>(path, Pid::from_raw(tid), |fd| {
+            crate::guest::protect::place_runtime_fd_and(fd, |new_fd| {
+                if inherited_root >= 0 {
+                    let old_fd = self.fd.swap(new_fd, Ordering::AcqRel);
+                    (self.on_reconnect)(old_fd, new_fd)
+                } else {
+                    crate::guest::protect::register_coordinator_conn_fd(new_fd)
+                }
+            })
         })
         .unwrap_or_else(|_| rpc_fatal(reverie_rpc_transport::TOOL_RPC_FAILURE_EXIT_CODE));
         if inherited_root >= 0 {
@@ -878,7 +888,7 @@ pub fn describe_rpc_error(error: &reverie_rpc_transport::RpcError) -> String {
 fn connect_ordinary<G: GlobalTool>(
     path: &Path,
     tid: Pid,
-    record: impl FnOnce(libc::c_int) -> io::Result<()>,
+    place: impl FnOnce(libc::c_int) -> io::Result<libc::c_int>,
 ) -> Result<BlockingRpcClient<G, GuestRpcStream>, reverie_rpc_transport::RpcError> {
     // The connection goes to the runtime's numbers (protect::runtime_fd_minimums:
     // 1025, or just below a soft RLIMIT_NOFILE that leaves no number free
@@ -897,7 +907,7 @@ fn connect_ordinary<G: GlobalTool>(
     // handler precedes. Other authenticated initial-image callers, if any,
     // keep their own helper and descriptor contract.
     let connected = UnixStream::connect(path)?;
-    let placed = crate::guest::protect::place_runtime_fd_and(connected.into_raw_fd(), record)?;
+    let placed = place(connected.into_raw_fd())?;
     // SAFETY: `placed` is the connected socket's only descriptor, owned here.
     let stream = unsafe { UnixStream::from_raw_fd(placed) };
     BlockingRpcClient::from_connected_stream(GuestRpcStream::from(stream), tid)
