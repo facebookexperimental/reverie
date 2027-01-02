@@ -1,0 +1,1 @@
+- LinuxEmu binds and records any address-space owner, using `SpaceId` to notice a different space.

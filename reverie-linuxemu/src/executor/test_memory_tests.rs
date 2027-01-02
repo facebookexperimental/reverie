@@ -2129,6 +2129,7 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         (Arc::downgrade(&self.inner), self.base)
     }
     type Deferred<'a> = ();
+    fn rebind_from(&mut self, other: &Self) { *self = other.clone(); }
     fn defer_notifications(&self) {}
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         Some(Self {
@@ -2154,4 +2155,14 @@ fn another_processs_map_answers_over_the_second_memory() {
     other.record_address_space();
     assert!(executor.memory_map(&memory, other.state.tid).is_ok());
     assert!(executor.memory_map_overlaps(&memory, other.state.tid, 0, 1).is_ok());
+}
+
+#[test]
+fn binding_the_second_memory_records_its_observer() {
+    let mut executor =
+        ElfExecutor::<TestMemory>::new(test_state_for(&std::env::temp_dir()), false);
+    let memory = TestMemory::new();
+    executor.bind_address_space(&memory);
+    assert_eq!(executor.state.address_spaces.lock().unwrap().0.len(), 1);
+    assert_eq!(executor.heap_region().0, executor.state.mm.heap_base);
 }

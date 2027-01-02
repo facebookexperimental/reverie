@@ -925,6 +925,8 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
         Self: 'a;
     /// Defers memory notifications until the returned scope drops.
     fn defer_notifications(&self) -> Self::Deferred<'_>;
+    /// Rebinds this handle to another owner's space.
+    fn rebind_from(&mut self, other: &Self);
     /// Whether this space is a vfork copy.
     fn shares_parent(&self) -> bool {
         false

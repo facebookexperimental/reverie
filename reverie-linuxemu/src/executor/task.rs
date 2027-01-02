@@ -609,7 +609,10 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S>
+where
+    S: reverie::provider::AddressSpaceOwner<Error = crate::Error>,
+{
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(state: LoadedStaticElf<S>, capture_output: bool) -> Self {
         let output = capture_output.then(CapturedOutput::default);
@@ -940,10 +943,6 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         }
     }
 
-    /// Takes a staged action for a caller that will carry it out. The
-    /// record stays here, because this executor stays borrowed through
-    /// every runner and the runner closes it where the child exists or
-    /// the image is replaced. Cleanup that won't carry one out uses
     pub(super) fn admitted_signal_identity(&self) -> reverie::SignalTaskIdentity {
         reverie::SignalTaskIdentity {
             process: reverie::SignalProcessId {
@@ -954,18 +953,39 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
             task_generation: self.task_generation,
         }
     }
-    /// Lets go of a staged action nobody will carry out, closing its
-    /// record as backend failure in the same act. Cleanup uses this, so
-    /// an action and its record can't be stranded apart.
-    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
-        self.staged_result = None;
-        drop(self.staged_record.take());
-        self.process_action.take()
+    /// Leaves `address_space` equal to `Some(memory.clone())`; see
+    /// [`GuestMemory::rebind_from`] for why reusing unchanged parts is that.
+    pub fn bind_address_space(&mut self, memory: &S) {
+        let rebound = self
+            .address_space
+            .as_ref()
+            .is_none_or(|bound| bound.space_id() != memory.space_id());
+        match &mut self.address_space {
+            Some(bound) => reverie::provider::AddressSpaceOwner::rebind_from(bound, memory),
+            None => self.address_space = Some(memory.clone()),
+        }
+        // Another address space than before (this task's first, or a fork's
+        // copy): the run's record of this process's names it.
+        if rebound {
+            self.record_address_space();
+        }
     }
 
+    /// The brk-managed heap region `[heap_base, program_break)` of the loaded
+    /// guest. `heap_base` is the initial program break (`align_up(main_end)`),
+    /// so the returned range covers exactly the pages `brk()` has mapped; it is
+    /// empty when the guest has never grown its break.
+    pub fn heap_region(&self) -> (u64, u64) {
+        let program_break = self
+            .address_space
+            .as_ref()
+            .and_then(|m| m.view().cursors())
+            .map_or(self.state.mm.heap_base, |values| values.program_break.get());
+        (self.state.mm.heap_base, program_break)
+    }
 }
 
-impl ElfExecutor {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     /// Retain an unpolled child consumer. The outer owner must publish the
     /// parent failure before taking and polling these futures outside callbacks.
     pub fn retain_unstarted_tool_cleanup(&mut self, cleanup: UnstartedToolCleanup) {
@@ -985,36 +1005,6 @@ impl ElfExecutor {
         )
     }
 
-    /// Leaves `address_space` equal to `Some(memory.clone())`; see
-    /// [`GuestMemory::rebind_from`] for why reusing unchanged parts is that.
-    pub fn bind_address_space(&mut self, memory: &GuestMemory) {
-        let rebound = self
-            .address_space
-            .as_ref()
-            .is_none_or(|bound| !bound.same_address_space(memory));
-        match &mut self.address_space {
-            Some(bound) => bound.rebind_from(memory),
-            None => self.address_space = Some(memory.clone()),
-        }
-        // Another address space than before (this task's first, or a fork's
-        // copy): the run's record of this process's names it.
-        if rebound {
-            self.record_address_space();
-        }
-    }
-
-    /// The brk-managed heap region `[heap_base, program_break)` of the loaded
-    /// guest. `heap_base` is the initial program break (`align_up(main_end)`),
-    /// so the returned range covers exactly the pages `brk()` has mapped; it is
-    /// empty when the guest has never grown its break.
-    pub fn heap_region(&self) -> (u64, u64) {
-        let program_break = self
-            .address_space
-            .as_ref()
-            .and_then(GuestMemory::allocation_cursors)
-            .map_or(self.state.mm.heap_base, |values| values.program_break);
-        (self.state.mm.heap_base, program_break)
-    }
 
     pub(super) fn execute_accept(
         &mut self,
@@ -2759,6 +2749,12 @@ impl ElfExecutor {
     }
 
     /// [`Self::drain_process_action`] instead.
+    pub fn drain_process_action(&mut self) -> Option<ProcessAction> {
+        self.staged_result = None;
+        drop(self.staged_record.take());
+        self.process_action.take()
+    }
+
     pub fn take_process_action(&mut self) -> Option<ProcessAction> {
         self.process_action.take()
     }
@@ -2895,7 +2891,7 @@ impl ElfExecutor {
     /// Installs `state`, the image an exec loaded, in place of this task's,
     /// which it inherits from. The exec is past its point of no return, so a
     /// failure here ends the run.
-    pub fn replace_after_exec(&mut self, state: LoadedStaticElf) -> crate::Result<()> {
+    pub fn replace_after_exec(&mut self, state: LoadedStaticElf<S>) -> crate::Result<()> {
         let _retirement = self.state.file_retirement.hold();
         let file_table = self.file_table.clone();
         let mut files = file_table.lock().expect("KVM file-table lock poisoned");

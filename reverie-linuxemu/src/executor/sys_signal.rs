@@ -21,7 +21,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-impl ElfExecutor {
+impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<S> {
     // TODO-HUMAN-REVIEW(PR-132): Review cooperative KVM thread context updates.
     /// Queues a backend-neutral event selected for this exact guest task.
     pub fn defer_signal_delivery(
@@ -651,7 +651,7 @@ impl ElfExecutor {
         let memory = self.address_space.as_ref().ok_or_else(|| {
             Self::parent_death_exec_error("enrolled exec has no bound address space")
         })?;
-        let alias = read_c_string(&ProviderMemory(memory), path_address, 4096)
+        let alias = read_c_string(&memory.view(), path_address, 4096)
             .map_err(|_| Self::parent_death_exec_error("enrolled exec alias is not readable"))?;
         if crate::proc_mechanics::classify_exe_path(&alias, &|tid| {
             live_thread_in_process(&self.state, tid)

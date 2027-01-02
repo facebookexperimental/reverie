@@ -86,6 +86,9 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn defer_notifications(&self) -> Self::Deferred<'_> {
         GuestMemory::defer_notifications(self)
     }
+    fn rebind_from(&mut self, other: &Self) {
+        GuestMemory::rebind_from(self, other);
+    }
     fn shares_parent(&self) -> bool {
         self.shares_parent_address_space()
     }
