@@ -329,7 +329,9 @@ fn exec_lookup<S: reverie::provider::AddressSpaceOwner>(
                 // is ENOTDIR, as below any regular file.
                 return Err(negative_errno(libc::ENOTDIR));
             }
-            let Some(host_fd) = host_fd(state, guest_fd) else {
+            let Some(host_fd) =
+                host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+            else {
                 return Err(negative_errno(libc::ENOENT));
             };
             base = ExecBase::GuestDescriptor(host_fd);
@@ -482,7 +484,9 @@ fn open_exec_lookup<S: reverie::provider::AddressSpaceOwner>(
         ))
     }) {
         Some((_, crate::proc_mechanics::FdLinkPath::Exact(guest_fd)))
-            if host_fd(state, guest_fd).is_some() =>
+            if host_fd(state, crate::elf::GuestFd(guest_fd))
+                .map(crate::elf::HostFd::raw)
+                .is_some() =>
         {
             return Err(negative_errno(libc::ELOOP));
         }
@@ -2514,7 +2518,7 @@ pub(super) fn vectored_io<
         return negative_errno(libc::ENOSYS);
     }
     let descriptor = (!captured_output)
-        .then(|| host_fd(state, guest_fd))
+        .then(|| host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw))
         .flatten();
     if !captured_output && descriptor.is_none() {
         return negative_errno(libc::EBADF);
@@ -3284,12 +3288,12 @@ pub(super) fn splice<
     if output_alias(state, in_fd).is_some() {
         return negative_errno(libc::EBADF);
     }
-    let Some(in_host) = host_fd(state, in_fd) else {
+    let Some(in_host) = host_fd(state, crate::elf::GuestFd(in_fd)) else {
         return negative_errno(libc::EBADF);
     };
     // A socket input would discard descriptors in flight without the
     // accounting reads do, so it falls back through EINVAL.
-    if fd_mode(in_host).is_ok_and(|mode| mode & libc::S_IFMT == libc::S_IFSOCK) {
+    if fd_mode(in_host.raw()).is_ok_and(|mode| mode & libc::S_IFMT == libc::S_IFSOCK) {
         return negative_errno(libc::EINVAL);
     }
     let captured = output_alias(state, out_fd).filter(|_| output.is_some());
@@ -3297,14 +3301,14 @@ pub(super) fn splice<
     let out_host = if captured.is_some() {
         match std::io::pipe() {
             Ok(pipe) => {
-                let host = pipe.1.as_raw_fd();
+                let host = crate::elf::HostFd(pipe.1.as_raw_fd());
                 temporary = Some(pipe);
                 host
             }
             Err(error) => return io_error(error),
         }
     } else {
-        let Some(host) = host_fd(state, out_fd) else {
+        let Some(host) = host_fd(state, crate::elf::GuestFd(out_fd)) else {
             return negative_errno(libc::EBADF);
         };
         host
@@ -3313,7 +3317,7 @@ pub(super) fn splice<
     let length = match (captured, output.as_deref()) {
         (Some(alias), Some(output)) => output.reserve(
             matches!(alias, OutputAlias::Stderr),
-            (args[4] as usize).min(crate::r#unsafe::host_pipe_capacity(out_host)),
+            (args[4] as usize).min(crate::r#unsafe::host_pipe_capacity(out_host.raw())),
         ),
         _ => args[4] as usize,
     };
@@ -3322,9 +3326,9 @@ pub(super) fn splice<
     }
     let (moved, sigpipe) = suppress_host_sigpipe_reporting(None, || {
         crate::r#unsafe::host_splice(
-            in_host,
+            in_host.raw(),
             crate::r#unsafe::host_offset(&mut first[0], unreadable[0]),
-            out_host,
+            out_host.raw(),
             crate::r#unsafe::host_offset(&mut second[0], unreadable[1]),
             length,
             args[5] as libc::c_uint,
@@ -3410,14 +3414,17 @@ pub(super) fn copy_file_range<
     if output_alias(state, in_fd).is_some() || output_alias(state, out_fd).is_some() {
         return negative_errno(libc::EINVAL);
     }
-    let (Some(in_host), Some(out_host)) = (host_fd(state, in_fd), host_fd(state, out_fd)) else {
+    let (Some(in_host), Some(out_host)) = (
+        host_fd(state, crate::elf::GuestFd(in_fd)),
+        host_fd(state, crate::elf::GuestFd(out_fd)),
+    ) else {
         return negative_errno(libc::EBADF);
     };
     let (first, second) = offsets.split_at_mut(1);
     let moved = crate::r#unsafe::host_copy_file_range(
-        in_host,
+        in_host.raw(),
         crate::r#unsafe::host_offset(&mut first[0], unreadable[0]),
-        out_host,
+        out_host.raw(),
         crate::r#unsafe::host_offset(&mut second[0], unreadable[1]),
         args[4] as usize,
         args[5] as libc::c_uint,
@@ -3453,7 +3460,7 @@ pub(super) fn tee<S: reverie::provider::AddressSpaceOwner>(
     if output_alias(state, in_fd).is_some() {
         return negative_errno(libc::EBADF);
     }
-    let Some(in_host) = host_fd(state, in_fd) else {
+    let Some(in_host) = host_fd(state, crate::elf::GuestFd(in_fd)) else {
         return negative_errno(libc::EBADF);
     };
     let captured = output_alias(state, out_fd).filter(|_| output.is_some());
@@ -3461,14 +3468,14 @@ pub(super) fn tee<S: reverie::provider::AddressSpaceOwner>(
     let out_host = if captured.is_some() {
         match std::io::pipe() {
             Ok(pipe) => {
-                let host = pipe.1.as_raw_fd();
+                let host = crate::elf::HostFd(pipe.1.as_raw_fd());
                 temporary = Some(pipe);
                 host
             }
             Err(error) => return io_error(error),
         }
     } else {
-        let Some(host) = host_fd(state, out_fd) else {
+        let Some(host) = host_fd(state, crate::elf::GuestFd(out_fd)) else {
             return negative_errno(libc::EBADF);
         };
         host
@@ -3476,7 +3483,7 @@ pub(super) fn tee<S: reverie::provider::AddressSpaceOwner>(
     let length = match (captured, output.as_deref()) {
         (Some(alias), Some(output)) => output.reserve(
             matches!(alias, OutputAlias::Stderr),
-            (args[2] as usize).min(crate::r#unsafe::host_pipe_capacity(out_host)),
+            (args[2] as usize).min(crate::r#unsafe::host_pipe_capacity(out_host.raw())),
         ),
         _ => args[2] as usize,
     };
@@ -3484,7 +3491,12 @@ pub(super) fn tee<S: reverie::provider::AddressSpaceOwner>(
         return negative_errno(libc::EFBIG);
     }
     let (moved, sigpipe) = suppress_host_sigpipe_reporting(None, || {
-        crate::r#unsafe::host_tee(in_host, out_host, length, args[3] as libc::c_uint)
+        crate::r#unsafe::host_tee(
+            in_host.raw(),
+            out_host.raw(),
+            length,
+            args[3] as libc::c_uint,
+        )
     });
     let result = if moved < 0 {
         if let (Some(alias), Some(output)) = (captured, output.as_deref()) {
@@ -3530,10 +3542,10 @@ pub(super) fn vmsplice<
     if output_alias(state, fd).is_some() {
         return negative_errno(libc::EINVAL);
     }
-    let Some(host) = host_fd(state, fd) else {
+    let Some(host) = host_fd(state, crate::elf::GuestFd(fd)) else {
         return negative_errno(libc::EBADF);
     };
-    if fd_mode(host).map(|mode| mode & libc::S_IFMT) != Ok(libc::S_IFIFO) {
+    if fd_mode(host.raw()).map(|mode| mode & libc::S_IFMT) != Ok(libc::S_IFIFO) {
         return negative_errno(libc::EBADF);
     }
     let count = args[2] as usize;
@@ -3559,9 +3571,9 @@ pub(super) fn vmsplice<
     }
     // One call moves at most what the pipe holds, so staging stops there
     // however much the guest named.
-    let capacity = crate::r#unsafe::host_pipe_capacity(host);
+    let capacity = crate::r#unsafe::host_pipe_capacity(host.raw());
     let writing =
-        fd_status_flags(host).is_ok_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY);
+        fd_status_flags(host.raw()).is_ok_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY);
     let mut left = capacity;
     let mut buffers: Vec<Vec<u8>> = Vec::new();
     for (address, length) in &vectors {
@@ -3607,7 +3619,7 @@ pub(super) fn vmsplice<
             crate::r#unsafe::host_splice(
                 staged.as_raw_fd(),
                 crate::r#unsafe::HostOffset::None,
-                host,
+                host.raw(),
                 crate::r#unsafe::HostOffset::None,
                 total,
                 args[3] as libc::c_uint,
@@ -3615,7 +3627,8 @@ pub(super) fn vmsplice<
         });
         return with_guest_sigpipe(state, moved, sigpipe);
     }
-    let moved = crate::r#unsafe::host_vmsplice_read(host, &mut buffers, args[3] as libc::c_uint);
+    let moved =
+        crate::r#unsafe::host_vmsplice_read(host.raw(), &mut buffers, args[3] as libc::c_uint);
     if moved < 0 {
         return io_error(std::io::Error::last_os_error());
     }

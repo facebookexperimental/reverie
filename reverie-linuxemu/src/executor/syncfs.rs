@@ -15,7 +15,7 @@ pub(super) fn sync_filesystem<S: reverie::provider::AddressSpaceOwner>(
     // fs/sync.c's SYSCALL_DEFINE1(syncfs, int, fd) consumes the low int word;
     // fdget excludes O_PATH before performing any filesystem operation.
     let fd = raw_fd as libc::c_int;
-    let Some(host) = host_fd(state, fd) else {
+    let Some(host) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     let flags = match fd_status_flags(host) {

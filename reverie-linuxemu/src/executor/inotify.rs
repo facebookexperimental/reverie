@@ -108,7 +108,7 @@ pub(super) fn blocking_inotify_vectored_read<S: reverie::provider::AddressSpaceO
     }
     // Linux consumes only the low 32-bit descriptor word.
     let guest_fd = args[0] as libc::c_int;
-    let host = host_fd(state, guest_fd)?;
+    let host = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)?;
     let mode = match state.entry(guest_fd) {
         Some(entry) => entry.file_type(|| fd_mode(host)),
         None => fd_mode(host),
@@ -211,7 +211,8 @@ pub(super) fn inotify_add_watch<
     if let Err(error) = inotify_add_watch_preflight(-1, mask, libc::EBADF) {
         return error;
     }
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     // A non-inotify descriptor is EINVAL and an O_PATH descriptor EBADF, both
@@ -257,7 +258,9 @@ pub(super) fn inotify_rm_watch<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     // The kernel validates the descriptor type and the instance-local watch.

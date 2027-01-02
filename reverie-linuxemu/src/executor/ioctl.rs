@@ -22,7 +22,8 @@ pub(super) fn ioctl<
 ) -> i64 {
     let capture_output = output.is_some();
     let guest_fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     // ioctl looks its descriptor up with fdget, which refuses an O_PATH
@@ -277,7 +278,9 @@ fn ficlone<S: reverie::provider::AddressSpaceOwner>(
     // descriptor the guest hasn't got is EBADF whatever the destination
     // is. The argument is an int, taken by value.
     let source = argument as libc::c_int;
-    let Some(source_host) = host_fd(state, source) else {
+    let Some(source_host) =
+        host_fd(state, crate::elf::GuestFd(source)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let synthetic = |fd: libc::c_int| {
@@ -392,7 +395,9 @@ fn forward_terminal_ioctl<
         ) =>
         {
             crate::r#unsafe::InheritedTty::query_fd(
-                host_fd(state, guest_fd).unwrap_or(-1),
+                host_fd(state, crate::elf::GuestFd(guest_fd))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap_or(-1),
                 request,
                 &mut buf,
             )
@@ -469,7 +474,8 @@ fn own_pty<S: reverie::provider::AddressSpaceOwner>(
         return Ok(());
     }
     // An inherited terminal isn't a pipe and isn't ours to drive.
-    let inherited = host_fd(state, guest_fd)
+    let inherited = host_fd(state, crate::elf::GuestFd(guest_fd))
+        .map(crate::elf::HostFd::raw)
         .and_then(host_stat)
         .is_some_and(|s| terminal_device(s.st_mode, s.st_rdev));
     Err(negative_errno(if inherited {

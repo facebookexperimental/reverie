@@ -960,7 +960,7 @@ pub(super) fn pselect6<
         }
         // A pidfd for a guest process shows its readiness through its shadow
         // socket (`readiness_host_fd`).
-        let Some(host_fd) = readiness_host_fd(state, fd) else {
+        let Some(host_fd) = readiness_host_fd(state, crate::elf::GuestFd(fd)) else {
             return negative_errno(libc::EBADF);
         };
         captured_alias_selected |= capture_output && output_alias(state, fd).is_some();
@@ -975,7 +975,7 @@ pub(super) fn pselect6<
             EXCEPT | if membership[0] { READ } else { 0 } | if membership[1] { WRITE } else { 0 }
         };
         poll_fds.push(libc::pollfd {
-            fd: host_fd,
+            fd: host_fd.raw(),
             events,
             revents: 0,
         });
@@ -1107,7 +1107,7 @@ pub(super) fn select<
         if !membership.into_iter().any(|present| present) {
             continue;
         }
-        let Some(host_fd) = readiness_host_fd(state, guest_fd) else {
+        let Some(host_fd) = readiness_host_fd(state, crate::elf::GuestFd(guest_fd)) else {
             return negative_errno(libc::EBADF);
         };
         let signalfd = signalfd_mask(state, guest_fd);
@@ -1124,7 +1124,7 @@ pub(super) fn select<
             events |= libc::POLLPRI;
         }
         poll_fds.push(libc::pollfd {
-            fd: host_fd,
+            fd: host_fd.raw(),
             events,
             revents: 0,
         });
@@ -1379,8 +1379,8 @@ fn poll_with_timeout<
         if guest_pidfd(state, poll_fd.fd).is_some() {
             poll_fd.events &= PIDFD_POLL_EVENTS;
         }
-        match readiness_host_fd(state, poll_fd.fd) {
-            Some(host_fd) => poll_fd.fd = host_fd,
+        match readiness_host_fd(state, crate::elf::GuestFd(poll_fd.fd)) {
+            Some(host_fd) => poll_fd.fd = host_fd.raw(),
             None => {
                 poll_fd.fd = -1;
                 invalid[index] = true;
@@ -1630,12 +1630,16 @@ pub(super) fn epoll_ctl<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(epoll_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(epoll_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let guest_target = args[2] as libc::c_int;
     let pidfd = guest_pidfd(state, guest_target);
-    let Some(target_fd) = host_fd(state, guest_target) else {
+    let Some(target_fd) =
+        host_fd(state, crate::elf::GuestFd(guest_target)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let operation = args[1] as libc::c_int;
@@ -1908,7 +1912,8 @@ pub(super) fn epoll_pwait2<
         return negative_errno(libc::ENOSYS);
     }
     let guest_fd = args[0] as libc::c_int;
-    let Some(fd) = host_fd(state, guest_fd) else {
+    let Some(fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return epoll_pwait2_missing_fd(args[1], args[2]);
     };
     let count = args[2] as libc::c_int;
@@ -2009,7 +2014,9 @@ pub(super) fn epoll_wait<
             return negative_errno(libc::EFAULT);
         }
     }
-    let Some(epoll_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(epoll_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let Ok(max_events) = libc::c_int::try_from(args[2]) else {

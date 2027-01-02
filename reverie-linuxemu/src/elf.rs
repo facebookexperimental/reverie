@@ -1231,6 +1231,19 @@ impl Drop for StagedFile {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OfdId(pub u64);
 
+/// A descriptor number in the guest's table.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GuestFd(pub libc::c_int);
+/// A descriptor number in this host process. Only a table lookup
+/// turns a [`GuestFd`] into one.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct HostFd(pub(crate) std::os::fd::RawFd);
+impl HostFd {
+    pub fn raw(self) -> std::os::fd::RawFd {
+        self.0
+    }
+}
+
 /// What every alias of one open shares, as Linux's `struct file` does.
 /// It holds no host descriptor, so naming a description never keeps the
 /// file open: each slot and each private copy keeps its own clone, and a

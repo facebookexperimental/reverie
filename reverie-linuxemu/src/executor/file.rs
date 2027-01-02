@@ -70,7 +70,7 @@ pub(super) fn lseek<S: reverie::provider::AddressSpaceOwner>(
         // unrelated file position of the supervisor's inherited descriptor.
         return negative_errno(libc::ESPIPE);
     }
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     let Ok(whence) = i32::try_from(args[2]) else {
@@ -114,7 +114,7 @@ pub(super) fn ftruncate<S: reverie::provider::AddressSpaceOwner>(
     }
     // Linux syscall argument decoding consumes only the low descriptor word.
     let fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     let status = match fd_status_flags(host_fd) {
@@ -160,7 +160,9 @@ pub(super) fn truncate<
         if state.proc_inode(guest_fd).is_some() {
             return negative_errno(libc::EACCES);
         }
-        let Some(host_fd) = host_fd(state, guest_fd) else {
+        let Some(host_fd) =
+            host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+        else {
             return negative_errno(libc::ENOENT);
         };
         host_fd
@@ -192,7 +194,7 @@ pub(super) fn fallocate<S: reverie::provider::AddressSpaceOwner>(
 ) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.
     let fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     if let Err(error) = refuse_o_path_descriptor(host_fd) {
@@ -226,7 +228,7 @@ pub(super) fn sync_file<S: reverie::provider::AddressSpaceOwner>(
 ) -> i64 {
     // Linux consumes only the low unsigned-int descriptor word.
     let fd = raw_fd as libc::c_int;
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     // SAFETY: host_fd names a live descriptor. The host syscall validates its type.
@@ -255,7 +257,7 @@ pub(super) fn readahead<S: reverie::provider::AddressSpaceOwner>(
 ) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.
     let fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     if let Err(error) = refuse_o_path_descriptor(host_fd) {
@@ -311,7 +313,7 @@ pub(super) fn fadvise64<S: reverie::provider::AddressSpaceOwner>(
         }
         return negative_errno(libc::ESPIPE);
     }
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     if let Err(error) = refuse_o_path_descriptor(host_fd) {
@@ -345,7 +347,7 @@ pub(super) fn sync_file_range<S: reverie::provider::AddressSpaceOwner>(
 ) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.
     let fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     if let Err(error) = refuse_o_path_descriptor(host_fd) {
@@ -893,7 +895,8 @@ pub(super) fn guest_fd_metadata<S: reverie::provider::AddressSpaceOwner>(
     else {
         return Ok(None);
     };
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return Err(negative_errno(libc::ENOENT));
     };
     Ok(Some(GuestFdMetadata {
@@ -936,7 +939,9 @@ pub(super) fn open_guest_fd_path<S: reverie::provider::AddressSpaceOwner>(
     flags: u64,
     close_on_exec: bool,
 ) -> i64 {
-    let Some(source_host_fd) = host_fd(state, guest_fd) else {
+    let Some(source_host_fd) =
+        host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::ENOENT);
     };
     let source_proc_inode = state.proc_inode(guest_fd);
@@ -1700,7 +1705,8 @@ pub(super) fn fchmod<S: reverie::provider::AddressSpaceOwner>(
 ) -> i64 {
     // Linux syscall argument decoding consumes only the low descriptor word.
     let guest_fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let status = match fd_status_flags(host_fd) {
@@ -1919,7 +1925,9 @@ pub(super) fn utimensat<
         if let Err(error) = ensure_mutation_dirfd_not_synthetic_procfs(state, guest_fd, b"") {
             return error;
         }
-        let Some(host_fd) = host_fd(state, guest_fd) else {
+        let Some(host_fd) =
+            host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+        else {
             return negative_errno(libc::EBADF);
         };
         if let Err(error) = ensure_fd_not_procfs(host_fd) {
@@ -2328,8 +2336,9 @@ pub(super) fn host_description<S: reverie::provider::AddressSpaceOwner>(
 
 pub(super) fn host_fd<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
-    guest_fd: libc::c_int,
-) -> Option<RawFd> {
+    guest: crate::elf::GuestFd,
+) -> Option<crate::elf::HostFd> {
+    let guest_fd = guest.0;
     state
         .guest_file(guest_fd)
         .map(AsRawFd::as_raw_fd)
@@ -2342,6 +2351,7 @@ pub(super) fn host_fd<S: reverie::provider::AddressSpaceOwner>(
                 Some(guest_fd)
             }
         })
+        .map(crate::elf::HostFd)
 }
 
 // TODO-HUMAN-REVIEW(PR-52): Review KVM guest fcntl compatibility boundaries.
@@ -2377,7 +2387,8 @@ pub(super) fn fcntl<
     let source_signalfd_carrier = signalfd_carrier(state, guest_fd);
     let source_pipe_owner = state.pipe_owner(guest_fd);
     let source_pidfd = guest_pidfd(state, guest_fd);
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let source_description = state.entry_description(guest_fd);
@@ -2662,7 +2673,9 @@ pub(super) fn host_dirfd_and_path<S: reverie::provider::AddressSpaceOwner>(
                     // below one is ENOTDIR, as below any regular file.
                     return Err(negative_errno(libc::ENOTDIR));
                 }
-                let Some(host_fd) = host_fd(state, fd) else {
+                let Some(host_fd) =
+                    host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw)
+                else {
                     return Err(negative_errno(libc::ENOENT));
                 };
                 let rest = if rest.is_empty() { &b"."[..] } else { rest };
@@ -2691,7 +2704,9 @@ pub(super) fn host_dirfd_and_path<S: reverie::provider::AddressSpaceOwner>(
             .map(|path| (state.fs_context.cwd_fd.as_raw_fd(), path))
             .map_err(|_| negative_errno(libc::EINVAL));
     }
-    let Some(host_fd) = host_fd(state, guest_dirfd) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(guest_dirfd)).map(crate::elf::HostFd::raw)
+    else {
         return Err(negative_errno(libc::EBADF));
     };
     CString::new(path)
@@ -2940,7 +2955,9 @@ pub(super) fn readlink_at_impl<
         if guest_dirfd == libc::AT_FDCWD {
             return negative_errno(libc::ENOENT);
         }
-        let Some(host_fd) = host_fd(state, guest_dirfd) else {
+        let Some(host_fd) =
+            host_fd(state, crate::elf::GuestFd(guest_dirfd)).map(crate::elf::HostFd::raw)
+        else {
             return negative_errno(libc::EBADF);
         };
         host_fd

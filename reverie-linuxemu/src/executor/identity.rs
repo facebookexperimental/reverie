@@ -101,7 +101,11 @@ pub(super) fn flock<S: reverie::provider::AddressSpaceOwner>(
 ) -> i64 {
     // The kernel's flock takes `unsigned int fd, unsigned int cmd`.
     let operation = args[1] as u32;
-    if host_fd(state, args[0] as libc::c_int).is_some() && flock_takes_effect(operation) {
+    if host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .is_some()
+        && flock_takes_effect(operation)
+    {
         return negative_errno(libc::ENOSYS);
     }
     // SAFETY: flock takes no pointers, and fd -1 names no description.
@@ -154,7 +158,10 @@ fn chown_descriptor<S: reverie::provider::AddressSpaceOwner>(
     empty_path: bool,
 ) -> i64 {
     if state.extension_table.identity().is_none() {
-        return if host_fd(state, guest_fd).is_some() {
+        return if host_fd(state, crate::elf::GuestFd(guest_fd))
+            .map(crate::elf::HostFd::raw)
+            .is_some()
+        {
             0
         } else {
             negative_errno(libc::EBADF)
@@ -167,7 +174,8 @@ fn chown_descriptor<S: reverie::provider::AddressSpaceOwner>(
         let fd = state.fs_context.cwd_fd.as_raw_fd();
         return apply_chown(state, fd, uid, gid);
     }
-    let Some(fd) = host_fd(state, guest_fd) else {
+    let Some(fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     if state.proc_files().contains_key(&guest_fd)
@@ -322,7 +330,7 @@ pub(super) fn fd_xattr_list<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    match host_fd(state, args[0] as libc::c_int) {
+    match host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw) {
         Some(fd) => xattr_list(memory, &XattrTarget::Fd(fd), args[1], args[2]),
         None => negative_errno(libc::EBADF),
     }

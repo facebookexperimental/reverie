@@ -2574,7 +2574,9 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
     let source_pipe_owner = state.pipe_owner(old_fd);
     let source_host_pty = state.host_pty(old_fd);
     let source_pidfd = guest_pidfd(state, old_fd);
-    let Some(old_host_fd) = host_fd(state, old_fd) else {
+    let Some(old_host_fd) =
+        host_fd(state, crate::elf::GuestFd(old_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let source_description = state.entry_description(old_fd);

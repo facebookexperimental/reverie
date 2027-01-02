@@ -5003,7 +5003,9 @@ mod tests {
         // buffer: the first fits, the second's slot is out of range, and the
         // third is never reached. The host delivers the sender's open
         // description, as a dup does.
-        let host = super::super::host_fd(&child.state, status as i32).unwrap();
+        let host = super::super::host_fd(&child.state, crate::elf::GuestFd(status as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         // SAFETY: the guest's status descriptor keeps `host` open.
         let host = unsafe { std::os::fd::BorrowedFd::borrow_raw(host) };
         let install = |child: &mut ElfExecutor, peek: bool| {
@@ -5013,8 +5015,11 @@ mod tests {
                     file: host.try_clone_to_owned().unwrap().into(),
                 })
                 .into();
-            let receiving =
-                super::super::host_object(super::super::host_fd(&child.state, sockets[1]).unwrap());
+            let receiving = super::super::host_object(
+                super::super::host_fd(&child.state, crate::elf::GuestFd(sockets[1]))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap(),
+            );
             super::super::install_received_rights(
                 &mut child.state,
                 &mut [0; 8],

@@ -416,8 +416,15 @@ mod fd_authority_tests {
         assert!(!Arc::ptr_eq(&descriptions[1], &descriptions[2]));
         assert_ne!(descriptions[0].id, descriptions[1].id);
         assert_ne!(descriptions[1].id, descriptions[2].id);
-        assert_eq!(executor.state.slots[&1].carrier, Carrier::Output(OutputAlias::Stdout));
-        assert_eq!(executor.state.carriers().len(), 3, "equality sees standard carriers");
+        assert_eq!(
+            executor.state.slots[&1].carrier,
+            Carrier::Output(OutputAlias::Stdout)
+        );
+        assert_eq!(
+            executor.state.carriers().len(),
+            3,
+            "equality sees standard carriers"
+        );
         assert_eq!(table.carriers(), executor.state.carriers());
     }
 
@@ -429,11 +436,18 @@ mod fd_authority_tests {
         let mut child = parent.fork_child(2, false, false).unwrap();
         let mut thread = parent.thread_child(3).unwrap();
         for executor in [&mut child, &mut thread] {
-            for fd in [1u64,2] {
-                assert!(call(executor,&memory,libc::SYS_fstat,[fd,0x100,0,0,0,0]) >= 0);
-                let dup = call(executor,&memory,libc::SYS_dup,[fd,0,0,0,0,0]);
+            for fd in [1u64, 2] {
+                assert!(call(executor, &memory, libc::SYS_fstat, [fd, 0x100, 0, 0, 0, 0]) >= 0);
+                let dup = call(executor, &memory, libc::SYS_dup, [fd, 0, 0, 0, 0, 0]);
                 assert!(dup > 2);
-                assert_eq!(executor.state.slots[&(dup as i32)].carrier, Carrier::Output(if fd==1 {OutputAlias::Stdout} else {OutputAlias::Stderr}));
+                assert_eq!(
+                    executor.state.slots[&(dup as i32)].carrier,
+                    Carrier::Output(if fd == 1 {
+                        OutputAlias::Stdout
+                    } else {
+                        OutputAlias::Stderr
+                    })
+                );
             }
         }
     }
@@ -509,7 +523,6 @@ mod fd_authority_tests {
             "the sink's dup split its description"
         );
     }
-
 
     /// A descriptor taken from another process keeps the stream its
     /// slot names: `pidfd_getfd` of a captured stdout still writes to
@@ -866,7 +879,12 @@ mod fd_authority_tests {
         let pidfd = super::pidfd_test_open(&mut parent, &memory, 2, 0);
         assert!(pidfd >= 0, "pidfd_open: {pidfd}");
         let capture = |parent: &mut ElfExecutor| {
-            call(parent, &memory, libc::SYS_pidfd_getfd, [pidfd as u64, 7, 0, 0, 0, 0]) as i32
+            call(
+                parent,
+                &memory,
+                libc::SYS_pidfd_getfd,
+                [pidfd as u64, 7, 0, 0, 0, 0],
+            ) as i32
         };
         let first = capture(&mut parent);
         child
@@ -879,7 +897,10 @@ mod fd_authority_tests {
         assert!(first >= 0 && second > first, "getfd: {first} {second}");
         let table = parent.file_table.lock().unwrap();
         assert!(
-            Arc::ptr_eq(&table.description(first).unwrap(), &table.description(second).unwrap()),
+            Arc::ptr_eq(
+                &table.description(first).unwrap(),
+                &table.description(second).unwrap()
+            ),
             "a publication between captures split the description"
         );
     }
@@ -902,11 +923,20 @@ mod fd_authority_tests {
 
     #[test]
     fn closing_untouched_standard_descriptors_succeeds_once() {
-        for fd in [0u64,1,2] {
-            let root=TestDir::new(); let memory=GuestMemory::new(0,PAGE_SIZE as usize).unwrap(); let mut e=ElfExecutor::new(native_loaded_state(&root.0),true);
+        for fd in [0u64, 1, 2] {
+            let root = TestDir::new();
+            let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+            let mut e = ElfExecutor::new(native_loaded_state(&root.0), true);
             assert!(e.state.closed_standard_fds.is_empty());
-            assert_eq!(call(&mut e,&memory,libc::SYS_close,[fd,0,0,0,0,0]),0,"close {fd}");
-            assert_eq!(call(&mut e,&memory,libc::SYS_close,[fd,0,0,0,0,0]),negative_errno(libc::EBADF));
+            assert_eq!(
+                call(&mut e, &memory, libc::SYS_close, [fd, 0, 0, 0, 0, 0]),
+                0,
+                "close {fd}"
+            );
+            assert_eq!(
+                call(&mut e, &memory, libc::SYS_close, [fd, 0, 0, 0, 0, 0]),
+                negative_errno(libc::EBADF)
+            );
             assert!(e.state.closed_standard_fds.contains(&(fd as i32)));
         }
     }
@@ -915,8 +945,18 @@ mod fd_authority_tests {
     fn publication_refuses_a_signalfd_record_without_a_slot() {
         let root = TestDir::new();
         let state = test_state(&root.0);
-        state.process_signals.lock().unwrap().signalfd_masks.insert(99, SharedSignalFdMask::new(KernelSigset::default()));
-        assert!(FileTableState::try_from_elf(&state).unwrap_err().to_string().contains("signalfd 99"));
+        state
+            .process_signals
+            .lock()
+            .unwrap()
+            .signalfd_masks
+            .insert(99, SharedSignalFdMask::new(KernelSigset::default()));
+        assert!(
+            FileTableState::try_from_elf(&state)
+                .unwrap_err()
+                .to_string()
+                .contains("signalfd 99")
+        );
     }
 
     /// A descriptor received as rights and duped back onto its
@@ -949,11 +989,24 @@ mod fd_authority_tests {
             1
         );
         let (result, rights, _) = super::pidfd_test_receive_rights(
-            &mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY,
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
         );
-        assert_eq!((result, rights.len()), (1, 1), "receive: {result} {rights:?}");
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_dup2, [rights[0] as u64, eventfd as u64, 0, 0, 0, 0]),
+            (result, rights.len()),
+            (1, 1),
+            "receive: {result} {rights:?}"
+        );
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_dup2,
+                [rights[0] as u64, eventfd as u64, 0, 0, 0, 0]
+            ),
             eventfd
         );
         let table = executor.file_table.lock().unwrap();
@@ -972,10 +1025,20 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "sent");
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
-        let dup = call(&mut executor, &memory, libc::SYS_dup, [fd as u64, 0, 0, 0, 0, 0]);
+        let dup = call(
+            &mut executor,
+            &memory,
+            libc::SYS_dup,
+            [fd as u64, 0, 0, 0, 0, 0],
+        );
         assert!(dup > i64::from(fd), "dup: {dup}");
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_lseek, [fd as u64, 4, libc::SEEK_SET as u64, 0, 0, 0]),
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_lseek,
+                [fd as u64, 4, libc::SEEK_SET as u64, 0, 0, 0]
+            ),
             4
         );
         let description = executor.file_table.lock().unwrap().description(fd).unwrap();
@@ -990,17 +1053,33 @@ mod fd_authority_tests {
             super::pidfd_test_close(&mut executor, &memory, closing);
         }
         let (result, rights, _) = super::pidfd_test_receive_rights(
-            &mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY,
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
         );
-        assert_eq!((result, rights.len()), (1, 2), "receive: {result} {rights:?}");
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_lseek, [rights[0] as u64, 0, libc::SEEK_CUR as u64, 0, 0, 0]),
+            (result, rights.len()),
+            (1, 2),
+            "receive: {result} {rights:?}"
+        );
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_lseek,
+                [rights[0] as u64, 0, libc::SEEK_CUR as u64, 0, 0, 0]
+            ),
             4,
             "the offset is still the description's"
         );
         let table = executor.file_table.lock().unwrap();
         assert!(
-            Arc::ptr_eq(&table.description(rights[0]).unwrap(), &table.description(rights[1]).unwrap()),
+            Arc::ptr_eq(
+                &table.description(rights[0]).unwrap(),
+                &table.description(rights[1]).unwrap()
+            ),
             "one message's aliases should group"
         );
         assert!(
@@ -1018,15 +1097,30 @@ mod fd_authority_tests {
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let (sender, receiver) =
             super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]), 1);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]),
+            1
+        );
         let (result, peeked, _) = super::pidfd_test_receive_rights(
-            &mut executor, &memory, receiver, libc::MSG_PEEK, super::RIGHTS_CONTROL_CAPACITY,
+            &mut executor,
+            &memory,
+            receiver,
+            libc::MSG_PEEK,
+            super::RIGHTS_CONTROL_CAPACITY,
         );
         assert_eq!((result, peeked.len()), (1, 1), "peek: {result} {peeked:?}");
         let (result, rights, _) = super::pidfd_test_receive_rights(
-            &mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY,
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
         );
-        assert_eq!((result, rights.len()), (1, 1), "receive: {result} {rights:?}");
+        assert_eq!(
+            (result, rights.len()),
+            (1, 1),
+            "receive: {result} {rights:?}"
+        );
         assert_ne!(peeked[0], rights[0], "the peek left the right queued");
     }
 
@@ -1046,8 +1140,12 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_pipe2,
-                 [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]),
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_pipe2,
+                [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]
+            ),
             0
         );
         let mut ends = [0_u8; 8];
@@ -1056,18 +1154,24 @@ mod fd_authority_tests {
         let writer = i32::from_ne_bytes(ends[4..].try_into().unwrap());
         let (sender, receiver) =
             super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[writer]), 1);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[writer]),
+            1
+        );
         for closing in [i64::from(writer), receiver, sender] {
             super::pidfd_test_close(&mut executor, &memory, closing);
         }
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_read,
-                 [reader as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]),
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_read,
+                [reader as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+            ),
             0,
             "every writer is gone, so the reader should see end of file"
         );
     }
-
 
     /// The same discard releases a lock and shows a hangup, as
     /// native Linux does: nothing here may keep the descriptor open
@@ -1087,11 +1191,19 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "locked");
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
-        let host = host_fd(&executor.state, fd).unwrap();
-        assert_eq!(unsafe { libc::flock(host, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let host = host_fd(&executor.state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(host, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         let (sender, receiver) =
             super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]), 1);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]),
+            1
+        );
         for closing in [i64::from(fd), receiver, sender] {
             super::pidfd_test_close(&mut executor, &memory, closing);
         }
@@ -1117,8 +1229,12 @@ mod fd_authority_tests {
             super::pidfd_test_close(&mut executor, &memory, closing);
         }
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_read,
-                 [kept as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]),
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_read,
+                [kept as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+            ),
             0,
             "the peer should see the hangup as end of file"
         );
@@ -1137,7 +1253,10 @@ mod fd_authority_tests {
             let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]);
             let (sender, _receiver) =
                 super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
-            assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32]), 1);
+            assert_eq!(
+                super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32]),
+                1
+            );
             for _ in 0..4 {
                 assert_eq!(
                     super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd, fd]),
@@ -1312,7 +1431,9 @@ mod fd_authority_tests {
         let (state, fd) = state_with_file(&root, "exported");
         let executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let (outside, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let host = host_fd(&executor.state, fd).unwrap();
+        let host = host_fd(&executor.state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         let mut route = None;
         assert!(matches!(
             register_description_transfer(
@@ -1325,9 +1446,7 @@ mod fd_authority_tests {
             Ok(DescriptionRight::Unrecorded)
         ));
         assert_eq!(
-            description_rights_in_flight_in(
-                &executor.state.file_identity_table.lock().unwrap()
-            ),
+            description_rights_in_flight_in(&executor.state.file_identity_table.lock().unwrap()),
             0
         );
     }
@@ -1345,7 +1464,10 @@ mod fd_authority_tests {
             let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]);
             let (sender, _receiver) =
                 super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
-            assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32, fd]), 1);
+            assert_eq!(
+                super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32, fd]),
+                1
+            );
             assert_eq!(
                 super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll as i32]),
                 negative_errno(libc::ETOOMANYREFS)
@@ -1361,15 +1483,38 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         let epoll = call(&mut executor, &memory, libc::SYS_epoll_create1, [0; 6]) as i32;
-        let dup = call(&mut executor, &memory, libc::SYS_dup, [epoll as u64,0,0,0,0,0]) as i32;
-        let description = executor.file_table.lock().unwrap().description(epoll).unwrap();
-        let (sender, receiver) = super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll, dup]), 1);
-        let (result, rights, _) = super::pidfd_test_receive_rights(&mut executor, &memory, receiver, 0, super::RIGHTS_CONTROL_CAPACITY);
+        let dup = call(
+            &mut executor,
+            &memory,
+            libc::SYS_dup,
+            [epoll as u64, 0, 0, 0, 0, 0],
+        ) as i32;
+        let description = executor
+            .file_table
+            .lock()
+            .unwrap()
+            .description(epoll)
+            .unwrap();
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[epoll, dup]),
+            1
+        );
+        let (result, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
+        );
         assert_eq!((result, rights.len()), (1, 2));
         let table = executor.file_table.lock().unwrap();
         for right in rights {
-            assert!(Arc::ptr_eq(&description, &table.description(right).unwrap()));
+            assert!(Arc::ptr_eq(
+                &description,
+                &table.description(right).unwrap()
+            ));
         }
     }
 
@@ -1388,20 +1533,47 @@ mod fd_authority_tests {
         let root = TestDir::new();
         let memory = super::pidfd_test_memory();
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
-        assert_eq!(call(&mut executor, &memory, libc::SYS_pipe2, [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64,0,0,0,0]), 0);
-        let mut ends=[0_u8;8]; memory.read_raw(super::PIDFD_TEST_PAIR,&mut ends).unwrap();
-        let reader=i32::from_ne_bytes(ends[..4].try_into().unwrap());
-        let writer=i32::from_ne_bytes(ends[4..].try_into().unwrap());
-        let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[writer]),1);
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_pipe2,
+                [super::PIDFD_TEST_PAIR, libc::O_NONBLOCK as u64, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let mut ends = [0_u8; 8];
+        memory.read_raw(super::PIDFD_TEST_PAIR, &mut ends).unwrap();
+        let reader = i32::from_ne_bytes(ends[..4].try_into().unwrap());
+        let writer = i32::from_ne_bytes(ends[4..].try_into().unwrap());
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[writer]),
+            1
+        );
         let window = PeekWindow::open(&executor.state);
-        let (_, rights, _)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,super::RIGHTS_CONTROL_CAPACITY);
+        let (_, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
+        );
         for closing in [i64::from(writer), i64::from(rights[0]), receiver, sender] {
-            super::pidfd_test_close(&mut executor,&memory,closing);
+            super::pidfd_test_close(&mut executor, &memory, closing);
         }
         drop(window);
-        assert_eq!(call(&mut executor,&memory,libc::SYS_read,[reader as u64,super::PIDFD_TEST_BYTE,1,0,0,0]),0,
-            "every right was accounted, so the pipe ends");
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_read,
+                [reader as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+            ),
+            0,
+            "every right was accounted, so the pipe ends"
+        );
     }
 
     /// A truncated ordinary right leaves nothing behind, and a host
@@ -1412,14 +1584,28 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let (state, fd) = state_with_file(&root, "truncated");
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
-        let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]),1);
-        let (result, rights, flags)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,0);
-        assert_eq!((result, rights.len()),(1,0)); assert_ne!(flags & libc::MSG_CTRUNC,0);
-        assert!(executor.state.file_identity_table.lock().unwrap().description_transfers.is_empty());
-        mapping_list::DESCRIPTIONS_INCOMPARABLE_TEST_HOOK.with(|h|h.set(true));
-        let sent=super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]);
-        mapping_list::DESCRIPTIONS_INCOMPARABLE_TEST_HOOK.with(|h|h.set(false));
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]),
+            1
+        );
+        let (result, rights, flags) =
+            super::pidfd_test_receive_rights(&mut executor, &memory, receiver, 0, 0);
+        assert_eq!((result, rights.len()), (1, 0));
+        assert_ne!(flags & libc::MSG_CTRUNC, 0);
+        assert!(
+            executor
+                .state
+                .file_identity_table
+                .lock()
+                .unwrap()
+                .description_transfers
+                .is_empty()
+        );
+        mapping_list::DESCRIPTIONS_INCOMPARABLE_TEST_HOOK.with(|h| h.set(true));
+        let sent = super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]);
+        mapping_list::DESCRIPTIONS_INCOMPARABLE_TEST_HOOK.with(|h| h.set(false));
         assert_eq!(sent, 1, "an ordinary send needs no comparison");
         assert_eq!(executor.take_unsupported_refusal(), None);
     }
@@ -1436,22 +1622,58 @@ mod fd_authority_tests {
         state.insert_file(40, std::fs::File::from(std::os::fd::OwnedFd::from(inside)));
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         let description = executor.file_table.lock().unwrap().description(fd).unwrap();
-        let (sender, receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd]),1);
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd]),
+            1
+        );
         // The same description arrives from outside first, twice.
-        let host = host_fd(&executor.state, fd).unwrap();
+        let host = host_fd(&executor.state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         super::pidfd_test_native_send_rights(outside.as_raw_fd(), &[host, host]);
-        let (_, imported, _)=super::pidfd_test_receive_rights(&mut executor,&memory,40,0,super::RIGHTS_CONTROL_CAPACITY);
-        assert_eq!(imported.len(),2);
+        let (_, imported, _) = super::pidfd_test_receive_rights(
+            &mut executor,
+            &memory,
+            40,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!(imported.len(), 2);
         {
-            let table=executor.file_table.lock().unwrap();
-            assert!(Arc::ptr_eq(&table.description(imported[0]).unwrap(),&table.description(imported[1]).unwrap()),
-                "one message's aliases group");
-            assert!(!Arc::ptr_eq(&description,&table.description(imported[0]).unwrap()));
+            let table = executor.file_table.lock().unwrap();
+            assert!(
+                Arc::ptr_eq(
+                    &table.description(imported[0]).unwrap(),
+                    &table.description(imported[1]).unwrap()
+                ),
+                "one message's aliases group"
+            );
+            assert!(!Arc::ptr_eq(
+                &description,
+                &table.description(imported[0]).unwrap()
+            ));
         }
-        let (_, rights, _)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,super::RIGHTS_CONTROL_CAPACITY);
-        assert!(!Arc::ptr_eq(&description,&executor.file_table.lock().unwrap().description(rights[0]).unwrap()),
-            "an ordinary in-run right is unrecorded too");
+        let (_, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &description,
+                &executor
+                    .file_table
+                    .lock()
+                    .unwrap()
+                    .description(rights[0])
+                    .unwrap()
+            ),
+            "an ordinary in-run right is unrecorded too"
+        );
     }
 
     /// Proc aliases keep one description beside their facts.
@@ -1461,16 +1683,41 @@ mod fd_authority_tests {
         let memory = super::pidfd_test_memory();
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(test_state(&root.0), false);
         memory.write_raw(0x800, b"/proc/self/status\0").unwrap();
-        let fd = call(&mut executor,&memory,libc::SYS_openat,[libc::AT_FDCWD as u64,0x800,libc::O_RDONLY as u64,0,0,0]) as i32;
-        assert!(fd>=0,"open status: {fd}");
-        let dup=call(&mut executor,&memory,libc::SYS_dup,[fd as u64,0,0,0,0,0]) as i32;
-        let description=executor.file_table.lock().unwrap().description(fd).unwrap();
-        let (sender,receiver)=super::pidfd_test_socket_pair(&mut executor,&memory,libc::SOCK_STREAM);
-        assert_eq!(super::pidfd_test_send_rights(&mut executor,&memory,sender,&[fd,dup]),1);
-        let (_,rights,_)=super::pidfd_test_receive_rights(&mut executor,&memory,receiver,0,super::RIGHTS_CONTROL_CAPACITY);
-        assert_eq!(rights.len(),2);
-        let table=executor.file_table.lock().unwrap();
-        for right in rights { assert!(Arc::ptr_eq(&description,&table.description(right).unwrap())); }
+        let fd = call(
+            &mut executor,
+            &memory,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x800, libc::O_RDONLY as u64, 0, 0, 0],
+        ) as i32;
+        assert!(fd >= 0, "open status: {fd}");
+        let dup = call(
+            &mut executor,
+            &memory,
+            libc::SYS_dup,
+            [fd as u64, 0, 0, 0, 0, 0],
+        ) as i32;
+        let description = executor.file_table.lock().unwrap().description(fd).unwrap();
+        let (sender, receiver) =
+            super::pidfd_test_socket_pair(&mut executor, &memory, libc::SOCK_STREAM);
+        assert_eq!(
+            super::pidfd_test_send_rights(&mut executor, &memory, sender, &[fd, dup]),
+            1
+        );
+        let (_, rights, _) = super::pidfd_test_receive_rights(
+            &mut executor,
+            &memory,
+            receiver,
+            0,
+            super::RIGHTS_CONTROL_CAPACITY,
+        );
+        assert_eq!(rights.len(), 2);
+        let table = executor.file_table.lock().unwrap();
+        for right in rights {
+            assert!(Arc::ptr_eq(
+                &description,
+                &table.description(right).unwrap()
+            ));
+        }
     }
 
     /// A descriptor closed through the real path holds no
@@ -1483,15 +1730,48 @@ mod fd_authority_tests {
         let (state, fd) = state_with_file(&root, "closed");
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
         assert_eq!(
-            call(&mut executor, &memory, libc::SYS_fcntl, [fd as u64, libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0]),
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_fcntl,
+                [
+                    fd as u64,
+                    libc::F_SETFD as u64,
+                    libc::FD_CLOEXEC as u64,
+                    0,
+                    0,
+                    0
+                ]
+            ),
             0
         );
-        assert!(executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
+        assert!(
+            executor
+                .file_table
+                .lock()
+                .unwrap()
+                .cloexec_fds()
+                .contains(&fd)
+        );
         super::pidfd_test_close(&mut executor, &memory, i64::from(fd));
-        assert!(!executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
+        assert!(
+            !executor
+                .file_table
+                .lock()
+                .unwrap()
+                .cloexec_fds()
+                .contains(&fd)
+        );
         let reused = call(&mut executor, &memory, libc::SYS_dup, [0, 0, 0, 0, 0, 0]) as i32;
         assert_eq!(reused, fd, "the dup reuses the closed number");
-        assert!(!executor.file_table.lock().unwrap().cloexec_fds().contains(&fd));
+        assert!(
+            !executor
+                .file_table
+                .lock()
+                .unwrap()
+                .cloexec_fds()
+                .contains(&fd)
+        );
     }
 
     /// A missing stdin enters the snapshot as closed, and the guest
@@ -1504,11 +1784,31 @@ mod fd_authority_tests {
         state.stdin = None;
         state.slots.remove(&0);
         let mut executor = ElfExecutor::<crate::GuestMemory>::new(state, false);
-        assert!(executor.file_table.lock().unwrap().closed_standard_fds().contains(&0));
+        assert!(
+            executor
+                .file_table
+                .lock()
+                .unwrap()
+                .closed_standard_fds()
+                .contains(&0)
+        );
         std::fs::write(root.0.join("zero"), "x").unwrap();
         memory.write_raw(0x800, b"zero\0").unwrap();
-        let fd = call(&mut executor, &memory, libc::SYS_openat, [libc::AT_FDCWD as u64, 0x800, libc::O_RDONLY as u64, 0, 0, 0]);
+        let fd = call(
+            &mut executor,
+            &memory,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x800, libc::O_RDONLY as u64, 0, 0, 0],
+        );
         assert_eq!(fd, 0, "open should take descriptor zero");
-        assert_eq!(call(&mut executor, &memory, libc::SYS_read, [0, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]), 1);
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_read,
+                [0, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+            ),
+            1
+        );
     }
 }

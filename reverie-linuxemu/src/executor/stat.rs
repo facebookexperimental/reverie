@@ -38,7 +38,7 @@ pub(super) fn guest_object_stat<S: reverie::provider::AddressSpaceOwner>(
             state.identity_ids(),
         ));
     }
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return Err(negative_errno(libc::EBADF));
     };
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
@@ -374,7 +374,9 @@ pub(super) fn statx<
     } else if let Some(inode) = state.proc_inode(args[0] as libc::c_int) {
         // AT_EMPTY_PATH statx of a synthetic /proc descriptor: report the memfd's
         // (deterministic) size with synthesized identity.
-        let size = match host_fd(state, args[0] as libc::c_int) {
+        let size = match host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+        {
             Some(host_fd) => {
                 let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
                 // SAFETY: stat is writable and host_fd is a live memfd descriptor.
@@ -549,7 +551,8 @@ pub(super) fn fstatfs<
 ) -> i64 {
     // Linux descriptor lookup consumes only the low 32-bit word.
     let guest_fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     fstatfs_host(memory, host_fd, args[1])

@@ -462,7 +462,11 @@ fn an_interpreter_below_an_unheld_directory_descriptor_is_enoent() {
     exec_interpreter_write(&root.0.join("lib/interpreter"));
     let planted = exec_interpreter_plant(&std::fs::File::open(root.0.join("lib")).unwrap());
     let state = test_state(&root.0);
-    assert!(host_fd(&state, planted.as_raw_fd()).is_none());
+    assert!(
+        host_fd(&state, crate::elf::GuestFd(planted.as_raw_fd()))
+            .map(crate::elf::HostFd::raw)
+            .is_none()
+    );
     let program = root.0.join("program");
     exec_interpreter_write_program(
         &program,

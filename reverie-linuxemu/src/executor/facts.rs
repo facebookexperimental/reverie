@@ -169,7 +169,7 @@ fn descriptor_source(
     table: &FileTableState,
     fd: libc::c_int,
 ) -> std::result::Result<RawFd, reverie::FactError> {
-    let (host, _) = table_host_fd(table, fd)?;
+    let (host, _) = table_host_fd(table, crate::elf::GuestFd(fd)).map(|(h, b)| (h.raw(), b))?;
     if table.signalfd_fds.contains(&fd) {
         return Err(reverie::FactError::NotProvided);
     }
@@ -192,8 +192,9 @@ fn descriptor_source(
 /// supervisor's own. `EBADF` when the table does not hold `fd`.
 pub(super) fn table_host_fd(
     table: &FileTableState,
-    fd: libc::c_int,
-) -> std::result::Result<(RawFd, bool), reverie::FactError> {
+    guest: crate::elf::GuestFd,
+) -> std::result::Result<(crate::elf::HostFd, bool), reverie::FactError> {
+    let fd = guest.0;
     let open_standard = (0..=2).contains(&fd)
         && !table.files.contains_key(&fd)
         && !table.closed_standard_fds().contains(&fd)
@@ -205,7 +206,7 @@ pub(super) fn table_host_fd(
         // Standard output or error is the supervisor's own.
         None => Some(fd),
     };
-    host.map(|host| (host, open_standard))
+    host.map(|host| (crate::elf::HostFd(host), open_standard))
         .ok_or(reverie::FactError::Errno(reverie::Errno::EBADF))
 }
 
@@ -1182,7 +1183,7 @@ fn descriptor_link(
     fd: libc::c_int,
     capture: Option<CaptureMetadata>,
 ) -> std::result::Result<reverie::LinkPath, reverie::FactError> {
-    let (host, _) = table_host_fd(table, fd)?;
+    let (host, _) = table_host_fd(table, crate::elf::GuestFd(fd)).map(|(h, b)| (h.raw(), b))?;
     if let Some(capture) = capture
         && let Some(alias) = table.output_alias(fd)
     {

@@ -39,7 +39,8 @@ fn validate_xattr_target_and_name<
         let Ok(guest_fd) = libc::c_int::try_from(args[0]) else {
             return Err(negative_errno(libc::EBADF));
         };
-        let Some(fd) = host_fd(state, guest_fd) else {
+        let Some(fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+        else {
             return Err(negative_errno(libc::EBADF));
         };
         if fd_status_flags(fd)? & libc::O_PATH != 0 {

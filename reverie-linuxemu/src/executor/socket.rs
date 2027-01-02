@@ -183,7 +183,9 @@ pub(super) fn setsockopt<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     if let Err(error) = ensure_host_socket(host_fd) {
@@ -229,7 +231,8 @@ pub(super) fn getsockopt<
     args: &[u64; 6],
 ) -> i64 {
     let guest_fd = args[0] as libc::c_int;
-    let Some(host_fd) = host_fd(state, guest_fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(guest_fd)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     if let Err(error) = ensure_host_socket(host_fd) {
@@ -418,7 +421,9 @@ pub(super) fn bind<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let Ok(length) = libc::socklen_t::try_from(args[2]) else {
@@ -462,7 +467,9 @@ pub(super) fn listen<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     // SAFETY: host_fd belongs to the guest descriptor table; listen validates
@@ -510,7 +517,9 @@ fn socket_name<
     args: &[u64; 6],
     operation: SocketNameOperation,
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
 
@@ -605,7 +614,9 @@ pub(super) fn accept_socket<
     if flags & !allowed_flags != 0 {
         return Err(negative_errno(libc::EINVAL));
     }
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return Err(negative_errno(libc::EBADF));
     };
 
@@ -1004,7 +1015,9 @@ pub(super) fn connect<
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let Ok(length) = libc::socklen_t::try_from(args[2]) else {
@@ -1068,7 +1081,9 @@ pub(super) fn shutdown<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let how = args[1] as libc::c_int;
@@ -1092,7 +1107,7 @@ pub(super) fn sendto<
     let Ok(fd) = libc::c_int::try_from(args[0]) else {
         return negative_errno(libc::EBADF);
     };
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     let Ok(flags) = libc::c_int::try_from(args[3]) else {
@@ -1157,7 +1172,7 @@ pub(super) fn recvfrom<
     let Ok(fd) = libc::c_int::try_from(args[0]) else {
         return negative_errno(libc::EBADF);
     };
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return negative_errno(libc::EBADF);
     };
     let Ok(flags) = libc::c_int::try_from(args[3]) else {
@@ -1818,7 +1833,9 @@ fn check_outgoing_rights<S: reverie::provider::AddressSpaceOwner>(
         for offset in (message.data_offset..message.end).step_by(std::mem::size_of::<libc::c_int>())
         {
             let guest_fd = read_control_fd(control, offset)?;
-            let host_fd = host_fd(state, guest_fd).ok_or_else(|| negative_errno(libc::EBADF))?;
+            let host_fd = host_fd(state, crate::elf::GuestFd(guest_fd))
+                .map(crate::elf::HostFd::raw)
+                .ok_or_else(|| negative_errno(libc::EBADF))?;
             if state.guest_pidfd(guest_fd).is_some() {
                 // The receiver would get the supervisor's pidfd that stands
                 // in for it, which neither names the process nor shows its
@@ -2757,7 +2774,9 @@ pub(super) fn sendmsg<
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     if args[1] == 0 {
@@ -2953,7 +2972,9 @@ pub(super) fn recvmsg<
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let message_address = args[1];
@@ -3363,7 +3384,9 @@ pub(super) fn recvmmsg<
             return negative_errno(libc::EINVAL);
         }
     }
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let Ok(message_count) = usize::try_from(args[2]) else {

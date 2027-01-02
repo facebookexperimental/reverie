@@ -143,7 +143,13 @@ fn fcntl_owner_initial_self_clear_and_signal_width_match_native() {
     assert_eq!(read_struct::<[i32; 2]>(&memory, 0x200), [1, pid]);
     // The actual host pipe must never target the virtual guest PID.
     assert_eq!(
-        owner_native_call(host_fd(&state, read).unwrap(), libc::F_GETOWN, 0),
+        owner_native_call(
+            host_fd(&state, crate::elf::GuestFd(read))
+                .map(crate::elf::HostFd::raw)
+                .unwrap(),
+            libc::F_GETOWN,
+            0
+        ),
         0
     );
     assert_eq!(
@@ -155,7 +161,12 @@ fn fcntl_owner_initial_self_clear_and_signal_width_match_native() {
         0
     );
     assert_eq!(read_struct::<[i32; 2]>(&memory, 0x200), [1, 0]);
-    let flags = fd_status_flags(host_fd(&state, read).unwrap()).unwrap();
+    let flags = fd_status_flags(
+        host_fd(&state, crate::elf::GuestFd(read))
+            .map(crate::elf::HostFd::raw)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         owner_test_call(
             &mut memory,
@@ -167,7 +178,12 @@ fn fcntl_owner_initial_self_clear_and_signal_width_match_native() {
         negative_errno(libc::ENOSYS)
     );
     assert_eq!(
-        fd_status_flags(host_fd(&state, read).unwrap()).unwrap(),
+        fd_status_flags(
+            host_fd(&state, crate::elf::GuestFd(read))
+                .map(crate::elf::HostFd::raw)
+                .unwrap()
+        )
+        .unwrap(),
         flags
     );
 }
@@ -259,7 +275,13 @@ fn fcntl_owner_input_errors_preserve_state_and_linux_order() {
         LINUX_F_GETSIG,
     ] {
         assert_eq!(
-            owner_native_call(host_fd(&state, path_fd).unwrap(), command, u64::MAX),
+            owner_native_call(
+                host_fd(&state, crate::elf::GuestFd(path_fd))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap(),
+                command,
+                u64::MAX
+            ),
             negative_errno(libc::EBADF)
         );
         assert_eq!(
@@ -483,7 +505,10 @@ fn fcntl_owner_dup_close_reuse_and_snapshots_preserve_description_identity() {
     assert_eq!(close(&mut state, fd as u64), 0);
     let [replacement, _] = owner_test_pipe(&mut state);
     assert_eq!(replacement, fd);
-    assert!(!Arc::ptr_eq(&retained, &state.pipe_owner(replacement).unwrap()));
+    assert!(!Arc::ptr_eq(
+        &retained,
+        &state.pipe_owner(replacement).unwrap()
+    ));
     assert_eq!(
         owner_test_call(&mut memory, &mut state, replacement, libc::F_GETOWN, 0),
         0
@@ -559,7 +584,12 @@ fn fcntl_owner_fork_keeps_permanent_guards_after_creator_is_dropped() {
             negative_errno(libc::ENOSYS)
         );
     }
-    let flags = fd_status_flags(host_fd(&child, fd).unwrap()).unwrap();
+    let flags = fd_status_flags(
+        host_fd(&child, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         owner_test_call(
             &mut memory,
@@ -571,7 +601,12 @@ fn fcntl_owner_fork_keeps_permanent_guards_after_creator_is_dropped() {
         negative_errno(libc::ENOSYS)
     );
     assert_eq!(
-        fd_status_flags(host_fd(&child, fd).unwrap()).unwrap(),
+        fd_status_flags(
+            host_fd(&child, crate::elf::GuestFd(fd))
+                .map(crate::elf::HostFd::raw)
+                .unwrap()
+        )
+        .unwrap(),
         flags
     );
     assert_eq!(
@@ -827,7 +862,12 @@ fn fcntl_owner_unknown_reopened_async_and_unshare_histories_refuse() {
             negative_errno(libc::ENOSYS)
         );
     }
-    let flags = fd_status_flags(host_fd(&state, fd).unwrap()).unwrap();
+    let flags = fd_status_flags(
+        host_fd(&state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         owner_test_call(
             &mut memory,

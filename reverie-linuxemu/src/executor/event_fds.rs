@@ -781,7 +781,9 @@ pub(super) fn timerfd_settime<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let Ok(mut flags) = libc::c_int::try_from(args[1]) else {
@@ -862,7 +864,9 @@ pub(super) fn timerfd_gettime<
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
 ) -> i64 {
-    let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
+    let Some(host_fd) =
+        host_fd(state, crate::elf::GuestFd(args[0] as libc::c_int)).map(crate::elf::HostFd::raw)
+    else {
         return negative_errno(libc::EBADF);
     };
     let mut current = libc::itimerspec {

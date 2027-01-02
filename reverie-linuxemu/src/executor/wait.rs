@@ -303,7 +303,7 @@ pub(super) fn pidfd_wait_target<S: reverie::provider::AddressSpaceOwner>(
     if fd < 0 {
         return Err(libc::EINVAL);
     }
-    let Some(host_fd) = host_fd(state, fd) else {
+    let Some(host_fd) = host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) else {
         return Err(libc::EBADF);
     };
     let Some(pidfd) = guest_pidfd(state, fd) else {

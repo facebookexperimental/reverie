@@ -3333,7 +3333,7 @@ fn pidfd_send<
         fd => match guest_pidfd(state, fd) {
             Some(pidfd) => (PidfdNamed::Process(pidfd.target()), PidfdScope::ThreadGroup),
             None => {
-                return match host_fd(state, fd) {
+                return match host_fd(state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw) {
                     Some(host) if host_pidfd(host) => {
                         refuse_signal(refusal, SignalRefusal::PIDFD_WITHOUT_RECORD)
                     }

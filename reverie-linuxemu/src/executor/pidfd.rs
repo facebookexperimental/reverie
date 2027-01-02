@@ -324,11 +324,11 @@ pub(super) fn pidfd_inode(target: reverie::SignalProcessId) -> u64 {
 /// call ([`guest_pidfd`]).
 pub(super) fn readiness_host_fd<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
-    fd: libc::c_int,
-) -> Option<RawFd> {
-    let pidfd = guest_pidfd(state, fd);
+    fd: crate::elf::GuestFd,
+) -> Option<crate::elf::HostFd> {
+    let pidfd = guest_pidfd(state, fd.0);
     let host_fd = host_fd(state, fd)?;
-    Some(pidfd.map_or(host_fd, |pidfd| pidfd.readiness_fd()))
+    Some(pidfd.map_or(host_fd, |pidfd| crate::elf::HostFd(pidfd.readiness_fd())))
 }
 
 /// The events that poll and select ask a pidfd's shadow for: all that
@@ -463,7 +463,7 @@ pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(
         // A descriptor that is a host pidfd but has no guest-process
         // record (a stand-in for the caller's own process outside any
         // process family) is refused by name, not misnamed `EBADF`.
-        if let Some(host) = host_fd(state, pidfd)
+        if let Some(host) = host_fd(state, crate::elf::GuestFd(pidfd)).map(crate::elf::HostFd::raw)
             && host_pidfd(host)
         {
             state.pidfd_refusal = Some(GETFD_WITHOUT_RECORD_REFUSAL);
@@ -576,7 +576,9 @@ pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(
             state: &mut LoadedStaticElf<S>,
             targetfd: libc::c_int,
         ) -> i64 {
-            let Some(host) = host_fd(state, targetfd) else {
+            let Some(host) =
+                host_fd(state, crate::elf::GuestFd(targetfd)).map(crate::elf::HostFd::raw)
+            else {
                 return negative_errno(libc::EBADF);
             };
             // `host` is a live descriptor of the caller's table, as
@@ -744,7 +746,9 @@ pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(
             state.pidfd_refusal = Some(GETFD_EPOLL_REFUSAL);
             return negative_errno(libc::ENOSYS);
         }
-        let (host, _) = match super::facts::table_host_fd(&table, targetfd) {
+        let (host, _) = match super::facts::table_host_fd(&table, crate::elf::GuestFd(targetfd))
+            .map(|(h, b)| (h.raw(), b))
+        {
             Ok(found) => found,
             Err(_) => return negative_errno(libc::EBADF),
         };

@@ -270,7 +270,10 @@ fn pidfd_test_guest_fds(executor: &ElfExecutor) -> BTreeMap<i32, RawFd> {
 /// The record of `executor`'s guest descriptor `fd`, a pidfd for a guest
 /// process, which its table holds.
 fn pidfd_test_record(executor: &ElfExecutor, fd: i64) -> Arc<GuestPidfd> {
-    executor.state.guest_pidfd(fd as i32).unwrap()
+    executor
+        .state
+        .guest_pidfd(fd as i32)
+        .unwrap()
         .upgrade()
         .expect("the table holds the pidfd's record")
 }
@@ -1404,7 +1407,11 @@ fn pidfd_getfd_rechecks_the_target_under_its_table() {
             };
             write_end.write_all(b"x").unwrap();
             drop(write_end);
-            child.file_table.lock().unwrap().insert_fixture(&child.state, 42, read_end);
+            child
+                .file_table
+                .lock()
+                .unwrap()
+                .insert_fixture(&child.state, 42, read_end);
         }))
     });
     assert_eq!(
@@ -2160,7 +2167,11 @@ fn pidfd_getfd_recheck_denies_a_zombie_whose_credentials_changed_in_the_hook() {
         };
         write_end.write_all(b"x").unwrap();
         drop(write_end);
-        child.file_table.lock().unwrap().insert_fixture(&child.state, 42, read_end);
+        child
+            .file_table
+            .lock()
+            .unwrap()
+            .insert_fixture(&child.state, 42, read_end);
         let pidfd = pidfd_test_open(&mut parent, &memory, 2, 0);
         assert!(pidfd >= 0, "pidfd_open of the child: {pidfd}");
         if autoreap {
@@ -5155,11 +5166,17 @@ fn an_epoll_right_that_a_receive_drops_leaves_flight() {
         1
     );
     // The host descriptor such a receive gets: another of the same epoll.
-    let raw = host_fd(&parent.state, epoll as libc::c_int).unwrap();
+    let raw = host_fd(&parent.state, crate::elf::GuestFd(epoll as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     // SAFETY: raw is the parent's live host descriptor of the epoll;
     // F_DUPFD_CLOEXEC returns a new one, which this frame owns.
     let dropped = unsafe { std::fs::File::from_raw_fd(libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3)) };
-    let receiving = host_object(host_fd(&parent.state, receiver as libc::c_int).unwrap());
+    let receiving = host_object(
+        host_fd(&parent.state, crate::elf::GuestFd(receiver as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap(),
+    );
     release_dropped_rights(&parent.state, [&dropped], true, receiving);
     assert_eq!(
         epoll_rights_in_flight(&parent.state),
@@ -5269,7 +5286,10 @@ fn epoll_bound_case() {
     let [read_end, write_end]: [libc::c_int; 2] = read_struct(&memory, PIDFD_TEST_PAIR);
     // The bound is the tracked kinds' alone: a right this backend
     // doesn't track still goes.
-    assert_eq!(pidfd_test_send_rights(&mut parent, &memory, sender, &[read_end]), 1);
+    assert_eq!(
+        pidfd_test_send_rights(&mut parent, &memory, sender, &[read_end]),
+        1
+    );
     for closing in [
         i64::from(read_end),
         i64::from(write_end),
@@ -6510,7 +6530,11 @@ fn a_threads_exit_releases_the_epoll_that_its_unfinished_call_reached() {
     // The thread's call reaches its copy of the epoll, as epoll_wait's fdget
     // does, and has not ended when the thread exits.
     let scope = thread.state.private_copy_gate.call_scope();
-    assert!(host_fd(&thread.state, epoll as libc::c_int).is_some());
+    assert!(
+        host_fd(&thread.state, crate::elf::GuestFd(epoll as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .is_some()
+    );
     pidfd_test_close(&mut parent, &memory, epoll);
     let census = |parent: &ElfExecutor| {
         (
@@ -7374,7 +7398,9 @@ fn reviewer_two_consuming_receives_keep_each_epoll_until_its_binding_is_installe
     let first_table = parent.file_table.clone();
     let mut first_table = first_table.lock().unwrap();
     first_table.install(&mut parent.state).unwrap();
-    let receiver_raw = host_fd(&parent.state, receiver as libc::c_int).unwrap();
+    let receiver_raw = host_fd(&parent.state, crate::elf::GuestFd(receiver as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     let mut byte = [0_u8; 1];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -7531,7 +7557,9 @@ fn reviewer_peek_keeps_an_epoll_sent_after_its_transfer_snapshot() {
     let peek_table = peeker.file_table.clone();
     let mut peek_table = peek_table.lock().unwrap();
     peek_table.install(&mut peeker.state).unwrap();
-    let receiver_raw = host_fd(&peeker.state, receiver as libc::c_int).unwrap();
+    let receiver_raw = host_fd(&peeker.state, crate::elf::GuestFd(receiver as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
     // Adapted from ec54a6c4's selection, which sampled tracked rights and
     // held the epolls already in flight: recvmsg now asks a Unix socket for
@@ -7638,16 +7666,15 @@ fn reviewer_peek_keeps_an_epoll_sent_after_its_transfer_snapshot() {
     // holds until this point as recvmsg does, even though this sample was
     // empty; never manufacture another hold to hide the missing ownership.
     let receiving = host_object(receiver_raw);
-    let installed =
-        install_received_rights(
-            &mut peeker.state,
-            &mut control_bytes,
-            rights,
-            false,
-            true,
-            receiving,
-        )
-            .unwrap();
+    let installed = install_received_rights(
+        &mut peeker.state,
+        &mut control_bytes,
+        rights,
+        false,
+        true,
+        receiving,
+    )
+    .unwrap();
     assert_eq!(installed.len(), 1);
     let peeked = i64::from(installed[0]);
     assert_eq!(control_rights(&control_bytes), installed);
@@ -9052,7 +9079,10 @@ fn reviewer_faulting_datagram_receive_preserves_so_peek_off() {
                 // This backend does not expose SO_PEEK_OFF through guest
                 // getsockopt. Inspect the native value only as a diagnostic;
                 // the following guest PEEK is the observable oracle.
-                let receiver_raw = host_fd(&parent.state, receiver as libc::c_int).unwrap();
+                let receiver_raw =
+                    host_fd(&parent.state, crate::elf::GuestFd(receiver as libc::c_int))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap();
                 let mut offset: libc::c_int = -2;
                 let mut option_length: libc::socklen_t = 4;
                 // SAFETY: the socket remains live and both output buffers
@@ -9161,7 +9191,12 @@ fn reviewer_later_peek_windows_do_not_retain_completed_attempts_epolls() {
     ];
 
     fn native_empty_peek(executor: &ElfExecutor, receiver: i64) {
-        let raw = host_fd(&executor.state, receiver as libc::c_int).unwrap();
+        let raw = host_fd(
+            &executor.state,
+            crate::elf::GuestFd(receiver as libc::c_int),
+        )
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
         let mut byte = [0_u8; 1];
         let mut control = [0_u8; RIGHTS_CONTROL_CAPACITY];
         let mut iov = libc::iovec {
@@ -9934,7 +9969,9 @@ fn a_send_of_an_epoll_whose_pin_cannot_be_made_ends_the_run() {
     );
     pidfd_test_assert_run_ended_for_descriptors(result, "a send of an epoll");
     assert_eq!(epoll_rights_in_flight(&parent.state), 0);
-    let raw = host_fd(&parent.state, receiver as libc::c_int).unwrap();
+    let raw = host_fd(&parent.state, crate::elf::GuestFd(receiver as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     let mut byte = [0_u8; 1];
     // SAFETY: byte is writable for its one byte, and raw is a live socket.
     let peeked = unsafe {
@@ -10033,7 +10070,9 @@ fn pidfd_test_set_peek_offset(
 /// Guest socket `socket`'s peek offset (`SO_PEEK_OFF`), read from the host
 /// socket, since this backend does not answer a guest's getsockopt of it.
 fn pidfd_test_peek_offset(executor: &ElfExecutor, socket: i64) -> libc::c_int {
-    let raw = host_fd(&executor.state, socket as libc::c_int).unwrap();
+    let raw = host_fd(&executor.state, crate::elf::GuestFd(socket as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     let mut offset: libc::c_int = -2;
     let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: the socket is live, and offset and length are this frame's, of
@@ -11113,7 +11152,12 @@ fn an_older_peek_window_closing_first_keeps_the_hold_a_newer_one_may_need() {
     // The newer peek's native receive gets the epoll. Scheduling seam: its
     // frame has not looked the epoll up yet.
     let peeked = pidfd_test_native_take_right(
-        host_fd(&peekers[1].state, receiver as libc::c_int).unwrap(),
+        host_fd(
+            &peekers[1].state,
+            crate::elf::GuestFd(receiver as libc::c_int),
+        )
+        .map(crate::elf::HostFd::raw)
+        .unwrap(),
         libc::MSG_PEEK,
     );
     // The parent's receive takes the last right, and its descriptor closes.

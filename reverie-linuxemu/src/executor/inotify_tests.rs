@@ -190,7 +190,9 @@ mod inotify_tests {
         ] {
             let fd = syscall_result(&mut memory, &mut state, number, [flags, 0, 0, 0, 0, 0]);
             assert!(fd >= 3, "{number} with flags {flags:#x} returned {fd}");
-            let host = host_fd(&state, fd as i32).unwrap();
+            let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             assert_eq!(host_fd_is_inotify(host), Ok(true));
             assert_ne!(fd_status_flags(host).unwrap() & libc::O_NONBLOCK, 0);
             assert_ne!(
@@ -237,7 +239,9 @@ mod inotify_tests {
         let mut memory = GuestMemory::new(0, 4 * PAGE_SIZE as usize).unwrap();
         let native = native_instance();
         let fd = create(&mut state, &mut memory) as u64;
-        let host = host_fd(&state, fd as i32).unwrap();
+        let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         let root_bytes = root.0.as_os_str().as_bytes().to_vec();
         let wd = add_watch(&mut state, &mut memory, fd, &root_bytes, libc::IN_CREATE);
         assert_eq!(wd, native_watch(&native, &root.0, libc::IN_CREATE));
@@ -560,7 +564,9 @@ mod inotify_tests {
             rm(&mut state, &mut memory, regular, wd),
             negative_errno(libc::EINVAL)
         );
-        let host = host_fd(&state, fd as i32).unwrap();
+        let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         assert_eq!(drain(host), drain(native.as_raw_fd()));
         assert_eq!(
             syscall_result(
@@ -589,7 +595,9 @@ mod inotify_tests {
             let wd = add_watch(&mut state, &mut memory, fd, b"link", mask);
             assert_eq!(wd, native_watch(&native, &root.0.join("link"), mask));
             assert!(wd >= 1);
-            let host = host_fd(&state, fd as i32).unwrap();
+            let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             // Change the target, then the link itself.
             std::fs::set_permissions(
                 root.0.join("target"),
@@ -626,7 +634,9 @@ mod inotify_tests {
         let mut memory = GuestMemory::new(0, 4 * PAGE_SIZE as usize).unwrap();
         let native = native_instance();
         let fd = create(&mut state, &mut memory) as u64;
-        let host = host_fd(&state, fd as i32).unwrap();
+        let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         let mask = libc::IN_CREATE | libc::IN_MODIFY;
         assert_eq!(
             add_watch(
@@ -703,7 +713,9 @@ mod inotify_tests {
             );
             fd
         };
-        let host = host_fd(&state, fd as i32).unwrap();
+        let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         // Guest page 1 is writable and page 2 is inaccessible.
         let mut memory = GuestMemory::new(0, 4 * PAGE_SIZE as usize).unwrap();
         memory.write(PAGE_SIZE - 64, &[0xa5; 64]).unwrap();
@@ -858,7 +870,9 @@ mod inotify_tests {
         writable: usize,
         count: usize,
     ) -> i64 {
-        let host = host_fd(state, fd as i32).unwrap();
+        let host = host_fd(state, crate::elf::GuestFd(fd as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         let mut memory = fault_memory();
         let native_fault = NativeFaultBuffer::new();
         let guest_address = 2 * PAGE_SIZE - writable as u64;
@@ -907,7 +921,9 @@ mod inotify_tests {
         let mask = libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
         let wd = add_watch(&mut state, &mut setup, fd, &root_bytes, mask);
         assert_eq!(wd, native_watch(&native, &root.0, mask));
-        let host = host_fd(&state, fd as i32).unwrap();
+        let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         // Three renames queue six 32-byte events: every name has two
         // characters, which Linux pads to 16 bytes.
         std::fs::write(root.0.join("f0"), b"").unwrap();
@@ -1044,7 +1060,9 @@ mod inotify_tests {
                 add_watch(&mut state, &mut setup, fd, &root_bytes, mask),
                 native_watch(&native, &root.0, mask)
             );
-            let host = host_fd(&state, fd as i32).unwrap();
+            let host = host_fd(&state, crate::elf::GuestFd(fd as i32))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             let first = format!("c{index}");
             std::fs::write(root.0.join(&first), b"").unwrap();
             let mut name = first;

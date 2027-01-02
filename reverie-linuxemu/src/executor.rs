@@ -4333,10 +4333,14 @@ mod tests {
         let mut shared = FileTableState::try_from_elf(&state).unwrap();
         assert!(shared.installed_matches(&state));
         // Installing over an equal state keeps every entry and its host fd.
-        let host_before = host_fd(&state, fd as i32);
+        let host_before =
+            host_fd(&state, crate::elf::GuestFd(fd as i32)).map(crate::elf::HostFd::raw);
         shared.install(&mut state).unwrap();
         assert!(shared.installed_matches(&state));
-        assert_eq!(host_fd(&state, fd as i32), host_before);
+        assert_eq!(
+            host_fd(&state, crate::elf::GuestFd(fd as i32)).map(crate::elf::HostFd::raw),
+            host_before
+        );
         // A descriptor the table does not have makes the states differ, and
         // a full install removes it again.
         let copy = syscall_result(
@@ -4350,7 +4354,10 @@ mod tests {
         shared.install(&mut state).unwrap();
         assert!(shared.installed_matches(&state));
         assert!(!state.files.contains_key(&(copy as i32)));
-        assert_eq!(host_fd(&state, fd as i32), host_before);
+        assert_eq!(
+            host_fd(&state, crate::elf::GuestFd(fd as i32)).map(crate::elf::HostFd::raw),
+            host_before
+        );
         // So does a changed descriptor fact with the same entries.
         state
             .set_cloexec(fd as i32, true)
@@ -5775,7 +5782,9 @@ mod tests {
                 "{path}"
             );
             assert!(!state.proc_inode(fd).is_some(), "{path}");
-            let host_fd = host_fd(&state, fd).unwrap();
+            let host_fd = host_fd(&state, crate::elf::GuestFd(fd))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             let forwarded = std::fs::read(format!("/proc/self/fd/{host_fd}")).unwrap();
             assert_eq!(forwarded, host, "{path}");
             assert_eq!(close(&mut state, fd as u64), 0);
@@ -11012,7 +11021,9 @@ mod tests {
                     if (6..=9).contains(&route) {
                         assert!(output_alias(&state, fd).is_some());
                     }
-                    let translated = host_fd(&state, fd).unwrap();
+                    let translated = host_fd(&state, crate::elf::GuestFd(fd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap();
                     assert_eq!(unsafe { libc::lseek(translated, 5, libc::SEEK_SET) }, 5);
                     native.seek(SeekFrom::Start(5)).unwrap();
                     let args = [fd as u64, IOV, 2, offset, 0, 0];
@@ -11117,7 +11128,10 @@ mod tests {
                         ),
                         0
                     );
-                    assert_eq!(host_fd(&state, fd), None);
+                    assert_eq!(
+                        host_fd(&state, crate::elf::GuestFd(fd)).map(crate::elf::HostFd::raw),
+                        None
+                    );
                     assert!(output_alias(&state, fd).is_none());
                     let before_close_check = std::fs::read(&path).unwrap();
                     let mut expected_memory = vec![0; PAGE_SIZE as usize];
@@ -15204,7 +15218,12 @@ mod tests {
                 peer.write_all(b"x").unwrap();
             }
             assert_eq!(
-                pselect6_native_single_descriptor(host_fd(&state, FD).unwrap(), [true; 3]),
+                pselect6_native_single_descriptor(
+                    host_fd(&state, crate::elf::GuestFd(FD))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
+                    [true; 3]
+                ),
                 expected
             );
             for address in SETS {
@@ -15386,7 +15405,9 @@ mod tests {
                     .enqueue(local, 0)
                     .unwrap();
                 let native = pselect6_native_single_descriptor(
-                    host_fd(&state, 3).unwrap(),
+                    host_fd(&state, crate::elf::GuestFd(3))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
                     [true, false, false],
                 );
                 assert_eq!(native, (i64::from(regular), [regular, false, false]));
@@ -15572,7 +15593,9 @@ mod tests {
         );
         for (source, alias, expected_fd) in [(3, Some(OutputAlias::Stdout), 5), (4, None, 6)] {
             let path = open_host_fd_path(
-                host_fd(&state, source).unwrap(),
+                host_fd(&state, crate::elf::GuestFd(source))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap(),
                 (libc::O_PATH | libc::O_CLOEXEC) as u64,
             )
             .unwrap();
@@ -17663,7 +17686,9 @@ mod tests {
         // answer must preserve the host bytes for every field that cannot
         // change on an idle loopback connection between the two calls, so
         // fabricated or zeroed counters would fail here.
-        let client_host_fd = host_fd(&executor.state, client as libc::c_int).unwrap();
+        let client_host_fd = host_fd(&executor.state, crate::elf::GuestFd(client as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         // SAFETY: a zeroed tcp_info is a valid output buffer.
         let mut native: libc::tcp_info = unsafe { std::mem::zeroed() };
         let mut native_len = info_size as libc::socklen_t;
@@ -18023,7 +18048,9 @@ mod tests {
             guest_fd: libc::c_int,
             option: libc::c_int,
         ) -> libc::c_int {
-            let host_fd = host_fd(state, guest_fd).unwrap();
+            let host_fd = host_fd(state, crate::elf::GuestFd(guest_fd))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             let mut value = -1_i32;
             let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
             // SAFETY: both output pointers name initialized host storage and
@@ -18219,7 +18246,9 @@ mod tests {
             // These are not assigned SOL_SOCKET options. Confirm the
             // host itself refuses each one before requiring the executor
             // to publish neither its value nor its length.
-            let translated = host_fd(&state, socket_fd as libc::c_int).unwrap();
+            let translated = host_fd(&state, crate::elf::GuestFd(socket_fd as libc::c_int))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             let mut host_value = 0_i32;
             let mut host_length = std::mem::size_of_val(&host_value) as libc::socklen_t;
             // SAFETY: both output pointers name initialized host storage
@@ -18687,7 +18716,9 @@ mod tests {
                         guest >= 0,
                         "socket domain={domain} type={socket_type} protocol={protocol}: {guest}"
                     );
-                    let translated = host_fd(state, guest as libc::c_int).unwrap();
+                    let translated = host_fd(state, crate::elf::GuestFd(guest as libc::c_int))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap();
                     assert_eq!(
                         (
                             host_int_option(translated, libc::SOL_SOCKET, libc::SO_DOMAIN),
@@ -18764,7 +18795,9 @@ mod tests {
                     );
                     let pair: [libc::c_int; 2] = read_struct(memory, PAIR);
                     assert!(pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1]);
-                    let translated = host_fd(state, pair[0]).unwrap();
+                    let translated = host_fd(state, crate::elf::GuestFd(pair[0]))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap();
                     assert_eq!(
                         (
                             host_int_option(translated, libc::SOL_SOCKET, libc::SO_DOMAIN),
@@ -18972,7 +19005,9 @@ mod tests {
             [libc::AF_UNIX as u64, libc::SOCK_RAW as u64, 0, 0, 0, 0],
         );
         assert!(raw_fd >= 0, "AF_UNIX SOCK_RAW socket() returned {raw_fd}");
-        let raw_host = host_fd(&state, raw_fd as libc::c_int).unwrap();
+        let raw_host = host_fd(&state, crate::elf::GuestFd(raw_fd as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         assert_eq!(
             guest_option(
                 &mut memory,
@@ -19044,7 +19079,9 @@ mod tests {
             [libc::AF_INET as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
         );
         assert!(tcp_fd >= 0);
-        let tcp_host = host_fd(&state, tcp_fd as libc::c_int).unwrap();
+        let tcp_host = host_fd(&state, crate::elf::GuestFd(tcp_fd as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         for option in [
             libc::SO_SNDBUF,
             libc::SO_RCVBUF,
@@ -19190,7 +19227,9 @@ mod tests {
             tcp_fd, udp_fd, tcp6_fd, udp6_fd, unix_fd, raw_fd, netlink_fd,
         ] {
             assert!(guest_fd >= 0, "matrix socket guest_fd={guest_fd}");
-            let expected_host = host_fd(&state, guest_fd as libc::c_int).unwrap();
+            let expected_host = host_fd(&state, crate::elf::GuestFd(guest_fd as libc::c_int))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             for (level, option) in [
                 (999, libc::SO_TYPE),
                 (libc::IPPROTO_IP, 9999),
@@ -19214,7 +19253,9 @@ mod tests {
         }
         // SOL_NETLINK (270), NETLINK_CAP_ACK (10): a real positive answer
         // at a level the executor does not model.
-        let netlink_host = host_fd(&state, netlink_fd as libc::c_int).unwrap();
+        let netlink_host = host_fd(&state, crate::elf::GuestFd(netlink_fd as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         assert_guest_option_matches_host(
             &mut memory,
             &mut state,
@@ -19234,7 +19275,9 @@ mod tests {
         // Options that read their optval as input must see the guest's
         // bytes, not a zero-filled staging buffer: a zero filter is
         // EINVAL where the addressed filter is ENODEV/EADDRNOTAVAIL.
-        let udp_host = host_fd(&state, udp_fd as libc::c_int).unwrap();
+        let udp_host = host_fd(&state, crate::elf::GuestFd(udp_fd as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         let mut ip_msfilter = [0_u8; 24];
         ip_msfilter[..4].copy_from_slice(&[239, 1, 2, 3]);
         ip_msfilter[12..16].copy_from_slice(&1_u32.to_ne_bytes());
@@ -19626,7 +19669,14 @@ mod tests {
                 };
                 assert_eq!(result, 0, "real socket fd={fd:#x} syscall={number}");
                 if number == libc::SYS_setsockopt {
-                    assert_eq!(host_reuseaddr(host_fd(state, fd as i32).unwrap()), 1);
+                    assert_eq!(
+                        host_reuseaddr(
+                            host_fd(state, crate::elf::GuestFd(fd as i32))
+                                .map(crate::elf::HostFd::raw)
+                                .unwrap()
+                        ),
+                        1
+                    );
                 } else if number == libc::SYS_getsockopt {
                     assert_eq!(read_struct::<libc::c_int>(memory, VALUE), libc::SOCK_STREAM);
                     assert_eq!(read_struct::<libc::socklen_t>(memory, LENGTH), 4);
@@ -19654,7 +19704,9 @@ mod tests {
                 unsafe { std::fs::File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(socket)) };
             let fd = insert_file_with_flags(&mut state, file, false, Some(alias));
             assert!(fd >= 3);
-            let underlying_fd = host_fd(&state, fd as i32).unwrap();
+            let underlying_fd = host_fd(&state, crate::elf::GuestFd(fd as i32))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
 
             // The same labelled descriptor is a real socket without capture.
             // This prevents an ambient pipe from making the refusal pass.
@@ -19726,7 +19778,13 @@ mod tests {
             let path_fd = insert_file_with_flags(&mut state, path_file, true, Some(alias));
             assert!(path_fd >= 3);
             assert_ne!(
-                fd_status_flags(host_fd(&state, path_fd as i32).unwrap()).unwrap() & libc::O_PATH,
+                fd_status_flags(
+                    host_fd(&state, crate::elf::GuestFd(path_fd as i32))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap()
+                )
+                .unwrap()
+                    & libc::O_PATH,
                 0
             );
             for number in CALLS {
@@ -20202,7 +20260,9 @@ mod tests {
                 }
             };
             let args = arguments(
-                host_fd(state, fd).unwrap() as u64,
+                host_fd(state, crate::elf::GuestFd(fd))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap() as u64,
                 self.pointer(value) as u64,
                 self.pointer(length) as u64,
             );
@@ -20341,7 +20401,9 @@ mod tests {
                 unsafe {
                     libc::syscall(
                         number,
-                        host_fd(&state, fd).unwrap(),
+                        host_fd(&state, crate::elf::GuestFd(fd))
+                            .map(crate::elf::HostFd::raw)
+                            .unwrap(),
                         address.as_mut_ptr(),
                         std::ptr::from_mut(&mut length),
                     )
@@ -20443,7 +20505,9 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::getsockopt(
-                    host_fd(&state, fd).unwrap(),
+                    host_fd(&state, crate::elf::GuestFd(fd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
                     libc::IPPROTO_TCP,
                     libc::TCP_INFO,
                     info.as_mut_ptr().cast(),
@@ -20509,7 +20573,9 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::getsockopt(
-                    host_fd(&state, fd).unwrap(),
+                    host_fd(&state, crate::elf::GuestFd(fd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
                     libc::SOL_PACKET,
                     6,
                     stats.as_mut_ptr().cast(),
@@ -21119,7 +21185,9 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::getsockopt(
-                    host_fd(state, guest_fd).unwrap(),
+                    host_fd(state, crate::elf::GuestFd(guest_fd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
                     libc::SOL_SOCKET,
                     libc::SO_INCOMING_CPU,
                     std::ptr::from_mut(&mut value).cast(),
@@ -21141,7 +21209,9 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::getsockopt(
-                    host_fd(state, guest_fd).unwrap(),
+                    host_fd(state, crate::elf::GuestFd(guest_fd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
                     libc::SOL_SOCKET,
                     option,
                     std::ptr::from_mut(&mut value).cast(),
@@ -21691,7 +21761,9 @@ mod tests {
                             },
                             "{case:?}"
                         );
-                        let backing = host_fd(&state, fd).unwrap();
+                        let backing = host_fd(&state, crate::elf::GuestFd(fd))
+                            .map(crate::elf::HostFd::raw)
+                            .unwrap();
                         // SAFETY: backing is an owned, live descriptor; F_GETFD
                         // takes no pointer and must remain CLOEXEC for host safety.
                         let host_flags = unsafe { libc::fcntl(backing, libc::F_GETFD) };
@@ -21826,7 +21898,9 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::sendmsg(
-                    host_fd(&state, socket_fds[0]).unwrap(),
+                    host_fd(&state, crate::elf::GuestFd(socket_fds[0]))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
                     std::ptr::from_ref(&host_message),
                     libc::MSG_NOSIGNAL,
                 )
@@ -24145,7 +24219,9 @@ mod tests {
         let mut f = FdinfoFixture::new(false);
         let (ep, _) = epoll_pwait2_test_interest(&mut f, 1);
         let first_absent = f.executor.state.files.keys().copied().max().unwrap().max(2) + 1;
-        let host_epoll = host_fd(&f.executor.state, ep as i32).unwrap();
+        let host_epoll = host_fd(&f.executor.state, crate::elf::GuestFd(ep as i32))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         // Create an owned host alias at a number outside the guest table. No
         // standard descriptor or unrelated host descriptor is changed.
         // SAFETY: host_epoll is live; F_DUPFD_CLOEXEC allocates a new descriptor.
@@ -24153,7 +24229,11 @@ mod tests {
         assert!(raw >= first_absent);
         // SAFETY: raw is the newly returned, uniquely owned descriptor.
         let ambient = unsafe { std::fs::File::from_raw_fd(raw) };
-        assert!(host_fd(&f.executor.state, raw).is_none());
+        assert!(
+            host_fd(&f.executor.state, crate::elf::GuestFd(raw))
+                .map(crate::elf::HostFd::raw)
+                .is_none()
+        );
         let mut before = vec![0; PAGE_SIZE as usize];
         f.memory.read(0, &mut before).unwrap();
         for upper in [0, 0x5a5a_a5a5_u64 << 32] {
@@ -24202,7 +24282,9 @@ mod tests {
             let native_fd = if fd == -1 {
                 -1
             } else {
-                host_fd(&f.executor.state, fd as i32).unwrap()
+                host_fd(&f.executor.state, crate::elf::GuestFd(fd as i32))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap()
             };
             // SAFETY: zero is valid. Invalid output is a kernel-checked user
             // pointer; all interests are empty, so NULL is never dereferenced.
@@ -24508,8 +24590,9 @@ mod tests {
         // new wait rather than pretending the key was the registered one.
         let mut sibling = f.executor.thread_child(2).unwrap();
         assert_ne!(
-            host_fd(&sibling.state, event as i32),
-            host_fd(&f.executor.state, event as i32)
+            host_fd(&sibling.state, crate::elf::GuestFd(event as i32)).map(crate::elf::HostFd::raw),
+            host_fd(&f.executor.state, crate::elf::GuestFd(event as i32))
+                .map(crate::elf::HostFd::raw)
         );
         assert_eq!(
             sibling.execute(
@@ -26573,7 +26656,9 @@ mod tests {
             false,
             Some(OutputAlias::Stdout),
         ) as i32;
-        let host_fd = host_fd(&state, fd).unwrap();
+        let host_fd = host_fd(&state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         write_c_string(&mut memory, 0x100, &format!("/proc/self/fd/{fd}"));
         for (flags, mask) in [
             (0, 0),
@@ -28833,7 +28918,9 @@ mod tests {
         fixed: Option<libc::time_t>,
         what: &str,
     ) {
-        let host = host_fd(state, fd).expect("a host descriptor");
+        let host = host_fd(state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .expect("a host descriptor");
         let mut kernel = std::mem::MaybeUninit::<libc::statx>::zeroed();
         // SAFETY: the path is NUL-terminated, kernel is writable and host is live.
         assert_eq!(
@@ -29693,7 +29780,14 @@ mod tests {
         let mut kernel = std::mem::MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: kernel is writable and the eventfd's host descriptor is live.
         assert_eq!(
-            unsafe { libc::fstat(host_fd(&state, signal_fd).unwrap(), kernel.as_mut_ptr()) },
+            unsafe {
+                libc::fstat(
+                    host_fd(&state, crate::elf::GuestFd(signal_fd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
+                    kernel.as_mut_ptr(),
+                )
+            },
             0
         );
         // SAFETY: fstat initialized kernel on success.
@@ -29753,7 +29847,14 @@ mod tests {
         let mut kernel = std::mem::MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: kernel is writable and the pidfd's host descriptor is live.
         assert_eq!(
-            unsafe { libc::fstat(host_fd(&state, pidfd_guest).unwrap(), kernel.as_mut_ptr()) },
+            unsafe {
+                libc::fstat(
+                    host_fd(&state, crate::elf::GuestFd(pidfd_guest))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
+                    kernel.as_mut_ptr(),
+                )
+            },
             0
         );
         // SAFETY: fstat initialized kernel on success.
@@ -30144,7 +30245,14 @@ mod tests {
         let mut kernel = std::mem::MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: kernel is writable and the pidfd's host descriptor is live.
         assert_eq!(
-            unsafe { libc::fstat(host_fd(&state, pidfd).unwrap(), kernel.as_mut_ptr()) },
+            unsafe {
+                libc::fstat(
+                    host_fd(&state, crate::elf::GuestFd(pidfd))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
+                    kernel.as_mut_ptr(),
+                )
+            },
             0
         );
         // SAFETY: fstat initialized kernel on success.
@@ -30241,7 +30349,12 @@ mod tests {
         let path_only = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH)
-            .open(format!("/proc/self/fd/{}", host_fd(&state, fd).unwrap()))
+            .open(format!(
+                "/proc/self/fd/{}",
+                host_fd(&state, crate::elf::GuestFd(fd))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap()
+            ))
             .unwrap();
         // Every sender alias is gone, as for a right received late.
         guest_close(&mut memory, &mut state, fd);
@@ -33809,7 +33922,8 @@ mod tests {
         // real fd is readable the non-blocking guest poll is guaranteed to see
         // POLLIN. A large timeout bounds only a genuine kernel/logic bug so the
         // test fails loudly instead of hanging CI forever.
-        let real_timerfd = host_fd(&state, timerfd as libc::c_int)
+        let real_timerfd = host_fd(&state, crate::elf::GuestFd(timerfd as libc::c_int))
+            .map(crate::elf::HostFd::raw)
             .expect("guest timerfd must map to a live host descriptor");
         let mut host_poll = libc::pollfd {
             fd: real_timerfd,
@@ -35464,7 +35578,9 @@ mod tests {
                 0,
                 "blocking mode is reported"
             );
-            let host = host_fd(&state, fd as libc::c_int).unwrap();
+            let host = host_fd(&state, crate::elf::GuestFd(fd as libc::c_int))
+                .map(crate::elf::HostFd::raw)
+                .unwrap();
             assert_ne!(
                 fd_status_flags(host).unwrap() & libc::O_NONBLOCK,
                 0,
@@ -35537,7 +35653,9 @@ mod tests {
             read(&mut memory, &mut state, fcntl_alias),
             negative_errno(libc::ENOSYS)
         );
-        let host = host_fd(&state, signal_fd as libc::c_int).unwrap();
+        let host = host_fd(&state, crate::elf::GuestFd(signal_fd as libc::c_int))
+            .map(crate::elf::HostFd::raw)
+            .unwrap();
         assert_ne!(fd_status_flags(host).unwrap() & libc::O_NONBLOCK, 0);
         // FIONBIO through another alias makes every alias nonblocking again.
         assert_eq!(write_struct(&ProviderMemory(&memory), VALUE, &1_i32), 0);

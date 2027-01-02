@@ -43,7 +43,11 @@ fn syncfs_dispatch_one_translated_host_call_preserves_each_errno() {
     let fds = [memfd, pipe, socket, regular, directory];
     let hosts: Vec<_> = fds
         .iter()
-        .map(|fd| host_fd(&state, *fd as i32).unwrap())
+        .map(|fd| {
+            host_fd(&state, crate::elf::GuestFd(*fd as i32))
+                .map(crate::elf::HostFd::raw)
+                .unwrap()
+        })
         .collect();
     assert_ne!(
         hosts[0], fds[0] as i32,
@@ -102,7 +106,13 @@ fn syncfs_closed_and_path_only_precede_private_refusal_without_host_call() {
         let fd = open_with_flags(&mut memory, &mut state, path, libc::O_PATH);
         assert!(fd >= 0);
         assert_eq!(
-            unsafe { libc::syncfs(host_fd(&state, fd as i32).unwrap()) },
+            unsafe {
+                libc::syncfs(
+                    host_fd(&state, crate::elf::GuestFd(fd as i32))
+                        .map(crate::elf::HostFd::raw)
+                        .unwrap(),
+                )
+            },
             -1
         );
         assert_eq!(
@@ -333,10 +343,20 @@ fn syncfs_private_rights_remain_refused_after_sender_reuse_dup_fork_exec() {
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let original = open_readonly(&mut memory, &mut state, path) as i32;
     assert!(original >= 0, "{path}");
-    let original_key = host_file_key(host_fd(&state, original).unwrap()).unwrap();
+    let original_key = host_file_key(
+        host_fd(&state, crate::elf::GuestFd(original))
+            .map(crate::elf::HostFd::raw)
+            .unwrap(),
+    )
+    .unwrap();
     let received = syncfs_transfer_after_sender_close(&mut state, original, &replacement);
     assert_eq!(
-        host_file_key(host_fd(&state, received).unwrap()).unwrap(),
+        host_file_key(
+            host_fd(&state, crate::elf::GuestFd(received))
+                .map(crate::elf::HostFd::raw)
+                .unwrap()
+        )
+        .unwrap(),
         original_key
     );
     let alias = duplicate_fd(&mut state, received as u64, None, 0, false) as i32;
@@ -364,7 +384,9 @@ fn syncfs_private_rights_remain_refused_after_sender_reuse_dup_fork_exec() {
     drop(_hook);
     // Reusing the sender's guest slot for ordinary same-content storage
     // must not poison that slot, even while old aliases remain refused.
-    let expected = host_fd(&exec, original).unwrap();
+    let expected = host_fd(&exec, crate::elf::GuestFd(original))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     let _hook = install_syncfs_test_hook(move |host| {
         assert_eq!(host, expected);
         0
@@ -419,7 +441,12 @@ fn syncfs_owned_fork_snapshot_keeps_the_target_after_sender_close_reuse() {
     let mut state = test_state(&root.0);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let fd = insert_file_with_flags(&mut state, syncfs_memfd("old-ordinary"), false, None) as i32;
-    let original = host_file_key(host_fd(&state, fd).unwrap()).unwrap();
+    let original = host_file_key(
+        host_fd(&state, crate::elf::GuestFd(fd))
+            .map(crate::elf::HostFd::raw)
+            .unwrap(),
+    )
+    .unwrap();
     let mut child = state.try_clone_for_fork(2).unwrap();
     assert_eq!(close(&mut state, fd as u64), 0);
     assert_eq!(
@@ -427,7 +454,12 @@ fn syncfs_owned_fork_snapshot_keeps_the_target_after_sender_close_reuse() {
         i64::from(fd)
     );
     assert_ne!(
-        host_file_key(host_fd(&state, fd).unwrap()).unwrap(),
+        host_file_key(
+            host_fd(&state, crate::elf::GuestFd(fd))
+                .map(crate::elf::HostFd::raw)
+                .unwrap()
+        )
+        .unwrap(),
         original
     );
     let called = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -551,7 +583,14 @@ fn syncfs_capture_backings_and_missing_identity_fail_closed_but_replacements_wor
         }
         assert_eq!(
             *calls.borrow(),
-            vec![host_fd(&exec, 1).unwrap(), host_fd(&exec, 2).unwrap()]
+            vec![
+                host_fd(&exec, crate::elf::GuestFd(1))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap(),
+                host_fd(&exec, crate::elf::GuestFd(2))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap()
+            ]
         );
     }
     drop(stderr_restore);

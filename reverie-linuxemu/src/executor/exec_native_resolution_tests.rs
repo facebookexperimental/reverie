@@ -243,7 +243,11 @@ fn a_path_naming_descriptor_directories_is_not_searched() {
     std::fs::write(root.0.join("secret"), b"secret").unwrap();
     let planted = exec_interpreter_plant(&std::fs::File::open(root.0.join("secret")).unwrap());
     let state = test_state(&root.0);
-    assert!(host_fd(&state, planted.as_raw_fd()).is_none());
+    assert!(
+        host_fd(&state, crate::elf::GuestFd(planted.as_raw_fd()))
+            .map(crate::elf::HostFd::raw)
+            .is_none()
+    );
     let name = planted.as_raw_fd().to_string();
     for directory in ["/proc/self/fd", "/dev/fd", "/proc/thread-self/fd"] {
         let path = format!("PATH={directory}");
@@ -902,7 +906,9 @@ fn an_fd_link_followed_by_dot_dot_climbs_from_the_guests_file() {
     let mut memory = GuestMemory::new(0, 2 * PAGE_SIZE as usize).unwrap();
     let guest = guest_open(&mut memory, &mut state, "held", libc::O_RDONLY);
     assert!(guest >= 0, "open held: {guest}");
-    let host = host_fd(&state, guest as libc::c_int).expect("the guest's descriptor");
+    let host = host_fd(&state, crate::elf::GuestFd(guest as libc::c_int))
+        .map(crate::elf::HostFd::raw)
+        .expect("the guest's descriptor");
     let cwd = std::fs::File::open(&root.0).unwrap();
     let up = "../".repeat(native_resolution_depth(&root.0));
     for (guest_name, native_name) in [

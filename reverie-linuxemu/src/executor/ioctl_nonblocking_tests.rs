@@ -29,8 +29,12 @@ impl FionbioFixture {
             .unwrap();
         let mut state = test_state(&root.0);
         state.files.insert(1, carrier);
-        state.entry_description(1); state.set_cloexec(1,true).expect("close-on-exec is set on an open descriptor");
-        state.entry_description(1); set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
+        state.entry_description(1);
+        state
+            .set_cloexec(1, true)
+            .expect("close-on-exec is set on an open descriptor");
+        state.entry_description(1);
+        set_output_alias(&mut state, 1, Some(OutputAlias::Stdout));
         Self {
             executor: ElfExecutor::<GuestMemory>::new(state, true),
             memory: GuestMemory::new(0, PAGE_SIZE as usize).unwrap(),
@@ -65,8 +69,12 @@ impl FionbioFixture {
         // alias (append, O_LARGEFILE) isn't what the guest sees. Every other
         // description still has to agree with its physical descriptor.
         if output_alias(&self.executor.state, fd as i32).is_none() {
-            let physical =
-                fd_status_flags(host_fd(&self.executor.state, fd as i32).unwrap()).unwrap();
+            let physical = fd_status_flags(
+                host_fd(&self.executor.state, crate::elf::GuestFd(fd as i32))
+                    .map(crate::elf::HostFd::raw)
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 guest,
                 i64::from(physical),
@@ -285,11 +293,19 @@ fn ioctl_fionbio_preserves_pipe_owner_guards_and_endpoint_scope() {
         ),
         i64::from(pid)
     );
-    let host = host_fd(&f.executor.state, reader as i32).unwrap();
+    let host = host_fd(&f.executor.state, crate::elf::GuestFd(reader as i32))
+        .map(crate::elf::HostFd::raw)
+        .unwrap();
     // SAFETY: host is an owned pipe. F_GETOWN has no pointer argument and must
     // remain zero: this virtual owner must never configure a supervisor PID.
     assert_eq!(unsafe { libc::fcntl(host, libc::F_GETOWN) }, 0);
-    assert!(f.executor.state.pipe_owner(reader as i32).unwrap().configuration_available_for_test());
+    assert!(
+        f.executor
+            .state
+            .pipe_owner(reader as i32)
+            .unwrap()
+            .configuration_available_for_test()
+    );
 }
 
 #[test]
@@ -332,8 +348,12 @@ fn ioctl_fionbio_keeps_virtual_signalfd_physically_nonblocking() {
             i64::from(before & !libc::O_NONBLOCK),
             "guest flags of {observed}"
         );
-        let physical =
-            fd_status_flags(host_fd(&f.executor.state, observed as i32).unwrap()).unwrap();
+        let physical = fd_status_flags(
+            host_fd(&f.executor.state, crate::elf::GuestFd(observed as i32))
+                .map(crate::elf::HostFd::raw)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(physical, before, "physical flags of {observed}");
     }
     assert_eq!(f.set(fd, 1), 0);
