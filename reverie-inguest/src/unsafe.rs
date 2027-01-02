@@ -535,6 +535,199 @@ pub(crate) fn end_by_sigsys() -> ! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pidfds of the launcher's exec service (`launcher::exec_attach`). These run in
+// the launcher, never in a guest, so they are libc's calls.
+
+/// The launcher's requests on a thread it seized (`launcher::exec_attach`).
+///
+/// Each one names its request, and every pointer it gives the kernel is to a
+/// live local of the size that request reads or writes, so no caller can make
+/// the kernel touch other memory of this process. What a request does to the
+/// other process is that process's business: a thread this one doesn't trace,
+/// or has not stopped, answers ESRCH.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) mod tracee {
+    use std::io;
+
+    /// A request that carries only a number.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Command {
+        /// PTRACE_SEIZE with these options.
+        Seize(libc::c_int),
+        /// PTRACE_INTERRUPT.
+        Interrupt,
+        /// PTRACE_LISTEN.
+        Listen,
+        /// PTRACE_SYSCALL, delivering this signal, or none for 0.
+        ToSyscall(libc::c_int),
+        /// PTRACE_DETACH, delivering this signal, or none for 0.
+        Detach(libc::c_int),
+    }
+
+    pub(crate) fn command(command: Command, pid: libc::pid_t) -> io::Result<()> {
+        let (request, data) = match command {
+            Command::Seize(options) => (libc::PTRACE_SEIZE, options),
+            Command::Interrupt => (libc::PTRACE_INTERRUPT, 0),
+            Command::Listen => (libc::PTRACE_LISTEN, 0),
+            Command::ToSyscall(signal) => (libc::PTRACE_SYSCALL, signal),
+            Command::Detach(signal) => (libc::PTRACE_DETACH, signal),
+        };
+        // SAFETY: none of these requests reads or writes this process's memory.
+        let result = unsafe { libc::ptrace(request, pid, 0_usize, data as usize) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The word at `address` of the stopped thread.
+    pub(crate) fn peek(pid: libc::pid_t, address: u64) -> io::Result<libc::c_long> {
+        // SAFETY: the address is the other process's. glibc returns the word
+        // itself, which can be -1, and clears errno when the read succeeded.
+        let word = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, pid, address as usize, 0_usize) };
+        if word == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().is_some_and(|errno| errno != 0) {
+                return Err(error);
+            }
+        }
+        Ok(word)
+    }
+
+    pub(crate) fn registers(pid: libc::pid_t) -> io::Result<libc::user_regs_struct> {
+        let mut registers = core::mem::MaybeUninit::<libc::user_regs_struct>::zeroed();
+        // SAFETY: PTRACE_GETREGS fills one user_regs_struct, plain integers
+        // that are valid as the zeroes they start as.
+        unsafe {
+            if libc::ptrace(libc::PTRACE_GETREGS, pid, 0_usize, registers.as_mut_ptr()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(registers.assume_init())
+        }
+    }
+
+    pub(crate) fn set_registers(
+        pid: libc::pid_t,
+        registers: &libc::user_regs_struct,
+    ) -> io::Result<()> {
+        // SAFETY: PTRACE_SETREGS reads one user_regs_struct from the borrow.
+        let result =
+            unsafe { libc::ptrace(libc::PTRACE_SETREGS, pid, 0_usize, &raw const *registers) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_signal_mask(pid: libc::pid_t, mask: u64) -> io::Result<()> {
+        // SAFETY: PTRACE_SETSIGMASK reads the 8 bytes it is told of from this
+        // live local.
+        let result = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SETSIGMASK,
+                pid,
+                size_of::<u64>(),
+                &raw const mask,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The stop's `struct ptrace_syscall_info`, as bytes.
+    pub(crate) fn syscall_info(pid: libc::pid_t) -> io::Result<[u8; 88]> {
+        const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
+        let mut info = [0_u8; 88];
+        // SAFETY: the kernel writes no more than the length it is told, which
+        // is the live local's.
+        let result =
+            unsafe { libc::ptrace(PTRACE_GET_SYSCALL_INFO, pid, info.len(), info.as_mut_ptr()) };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    /// The next wait status of the traced thread `pid`, if there is one yet.
+    pub(crate) fn poll_status(pid: libc::pid_t) -> io::Result<Option<libc::c_int>> {
+        let mut status = 0;
+        // SAFETY: the kernel writes one int into this live local.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
+        match waited {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Ok(None),
+            _ => Ok(Some(status)),
+        }
+    }
+}
+
+/// The seals of `file`, none where it can't have any.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn file_seals(file: &std::fs::File) -> libc::c_int {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: F_GET_SEALS takes no argument and touches no memory.
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    seals.max(0)
+}
+
+/// Whether the process of `pidfd` still holds its ID: it lives, or it is a
+/// zombie nobody has reaped.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn pidfd_unreaped(pidfd: &std::os::fd::OwnedFd) -> bool {
+    // Signal 0 is only a check.
+    signal_process(pidfd, 0)
+}
+
+/// Sends `signal` to the process of `pidfd`; false when it could not be sent.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn signal_process(pidfd: &std::os::fd::OwnedFd, signal: libc::c_int) -> bool {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: numbers only, and there is no siginfo to read.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            signal,
+            core::ptr::null::<libc::siginfo_t>(),
+            0,
+        ) == 0
+    }
+}
+
+/// The wait status of the reaped process of `pidfd`, where Linux keeps it
+/// (`PIDFD_GET_INFO` with `PIDFD_INFO_EXIT`, include/uapi/linux/pidfd.h, from
+/// Linux 6.15). `None` on an older kernel, or before the reaping.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn pidfd_exit_status(pidfd: &std::os::fd::OwnedFd) -> Option<libc::c_int> {
+    use std::os::fd::AsRawFd as _;
+    const PIDFD_INFO_EXIT: u64 = 1 << 3;
+    // struct pidfd_info's first published size: the u64 mask first, and
+    // the i32 exit code last.
+    #[repr(C)]
+    struct Info {
+        mask: u64,
+        cgroup: u64,
+        ids: [u32; 11],
+        exit_code: i32,
+    }
+    const _: () = assert!(size_of::<Info>() == 64);
+    // _IOWR(0xFF, 11, struct pidfd_info)
+    const PIDFD_GET_INFO: libc::c_ulong = (3 << 30) | (64 << 16) | (0xff << 8) | 11;
+    let mut info = Info {
+        mask: PIDFD_INFO_EXIT,
+        cgroup: 0,
+        ids: [0; 11],
+        exit_code: 0,
+    };
+    // SAFETY: the request number carries the structure's size, which is the
+    // live local's, so the kernel writes no further.
+    let read = unsafe { libc::ioctl(pidfd.as_raw_fd(), PIDFD_GET_INFO, &raw mut info) };
+    (read == 0 && info.mask & PIDFD_INFO_EXIT != 0).then_some(info.exit_code)
+}
+
 // Offsets of the SIGSYS fields of a 64-bit Linux `siginfo_t`
 // (include/uapi/asm-generic/siginfo.h): `si_errno` at 4, then the union at
 // 16, whose `_sigsys` member is `_call_addr`, `_syscall` and `_arch`. For a
@@ -786,17 +979,434 @@ pub(crate) fn installed_table() -> Option<&'static crate::fork::lifecycle_table:
     (base != 0).then(|| unsafe { &*(base as *const crate::fork::lifecycle_table::LifecycleTable) })
 }
 
+/// Copy bytes at a guest-named address in this process without faulting.
+/// `process_vm_readv` on ourselves is the argument: the kernel decides
+/// every address a caller can name, an unreadable one simply reads short,
+/// and the only Rust memory written is `out` itself.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn read_own_memory(address: u64, out: &mut [u8]) -> usize {
+    let local = libc::iovec {
+        iov_base: out.as_mut_ptr().cast(),
+        iov_len: out.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: address as usize as *mut libc::c_void,
+        iov_len: out.len(),
+    };
+    // SAFETY: getpid takes no operands; the iovecs are live locals, the
+    // local one names `out` exactly, and the remote one is only an address
+    // the kernel validates.
+    let read = unsafe {
+        let pid = crate::trap::raw_syscall6(libc::SYS_getpid, [0; 6]);
+        crate::trap::raw_syscall6(
+            libc::SYS_process_vm_readv,
+            [
+                pid as u64,
+                (&raw const local) as u64,
+                1,
+                (&raw const remote) as u64,
+                1,
+                0,
+            ],
+        )
+    };
+    if read > 0 { read as usize } else { 0 }
+}
+
+/// A descriptor the runtime opened and nothing else owns. Dropping it closes it
+/// through the gate: the drop of an `OwnedFd` calls libc's `close`, which ends
+/// a thread whose SIGSYS is blocked.
+#[cfg(feature = "coordinator-rpc")]
+#[derive(Debug)]
+pub(crate) struct GateFd(i32);
+
+#[cfg(feature = "coordinator-rpc")]
+impl GateFd {
+    /// Takes the result of a call that makes a descriptor.
+    fn made(result: i64) -> Result<Self, i32> {
+        if result < 0 {
+            Err(-result as i32)
+        } else {
+            Ok(Self(result as i32))
+        }
+    }
+
+    pub(crate) fn number(&self) -> i32 {
+        self.0
+    }
+}
+
+#[cfg(feature = "coordinator-rpc")]
+impl From<std::os::fd::OwnedFd> for GateFd {
+    fn from(fd: std::os::fd::OwnedFd) -> Self {
+        Self(std::os::fd::IntoRawFd::into_raw_fd(fd))
+    }
+}
+
+#[cfg(feature = "coordinator-rpc")]
+impl Drop for GateFd {
+    fn drop(&mut self) {
+        // SAFETY: close takes only a number, and this value owned it.
+        unsafe { crate::trap::raw_syscall6(libc::SYS_close, [self.0 as u64, 0, 0, 0, 0, 0]) };
+    }
+}
+
+/// Which exec a guest asked for.
+#[cfg(feature = "coordinator-rpc")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExecCall {
+    Execve,
+    Execveat,
+}
+
+/// Executes a new image with the guest's own operands, through the gate.
+/// Returns the kernel's error, negated, when it did not.
+///
+/// The kernel reads the path and the two arrays itself, and a bad address
+/// fails the call. It writes nothing here: success replaces this whole image,
+/// so no Rust value outlives it, and a failure leaves everything as it was.
+/// Doing it at the wrong moment loses the process's work, not its soundness.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn execute_image(call: ExecCall, args: [u64; 6]) -> i64 {
+    let number = match call {
+        ExecCall::Execve => libc::SYS_execve,
+        ExecCall::Execveat => libc::SYS_execveat,
+    };
+    // SAFETY: argued above, for these two calls and no other.
+    unsafe { raw_syscall6(number, args) }
+}
+
+/// This thread's signal mask.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn signal_mask() -> u64 {
+    let mut current = 0_u64;
+    // SAFETY: a query into this live local, which the kernel can't refuse.
+    let _ = unsafe { crate::signal::raw_sigprocmask(libc::SIG_BLOCK, None, Some(&mut current)) };
+    current
+}
+
+/// Every signal is blocked in the thread that made this. Dropping it puts the
+/// thread's own mask back. No caller names a mask, so none can unblock a signal
+/// that other code keeps blocked.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) struct BlockedSignals {
+    previous: u64,
+    /// The mask is this thread's alone.
+    _thread: core::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn block_signals() -> Result<BlockedSignals, i32> {
+    let mut previous = 0_u64;
+    let all = u64::MAX;
+    // SAFETY: both masks are live locals of the 8 bytes the kernel uses.
+    unsafe { crate::signal::raw_sigprocmask(libc::SIG_SETMASK, Some(&all), Some(&mut previous)) }?;
+    Ok(BlockedSignals {
+        previous,
+        _thread: core::marker::PhantomData,
+    })
+}
+
+#[cfg(feature = "coordinator-rpc")]
+impl Drop for BlockedSignals {
+    fn drop(&mut self) {
+        // SAFETY: a live mask; the kernel can't refuse one it handed out.
+        let _ = unsafe {
+            crate::signal::raw_sigprocmask(libc::SIG_SETMASK, Some(&self.previous), None)
+        };
+    }
+}
+
+/// Puts the exec window's action back for SIGSYS, from the page that holds it.
+///
+/// Only an image whose launcher mapped that page has one. Anywhere else the
+/// kernel can't read the address and answers EFAULT.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) fn install_window_action() -> i64 {
+    // SAFETY: the kernel reads one sigaction at a fixed address, and asks for
+    // no old one. The action it holds runs only the gate page's own code.
+    unsafe {
+        raw_syscall6(
+            libc::SYS_rt_sigaction,
+            [
+                libc::SIGSYS as u64,
+                crate::trap::FIXED_WINDOW_PASS_ACTION,
+                0,
+                8,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Unmaps the exec window's answer page, which lies right after the gate page.
+///
+/// # Safety
+/// The page there is the answer page this image adopted, and nothing reads it
+/// any more. No Rust reference to it exists: adoption copies it through the
+/// kernel, and otherwise only the window's own code reads it.
+#[cfg(all(
+    feature = "fixed-syscall-gates",
+    target_arch = "x86_64",
+    feature = "coordinator-rpc",
+    feature = "rcb-clock"
+))]
+pub(crate) unsafe fn unmap_answer_page() {
+    // SAFETY: the caller's contract, for this one page.
+    let _ = unsafe {
+        raw_syscall6(
+            libc::SYS_munmap,
+            [
+                crate::trap::FIXED_GATE_BASE + crate::trap::FIXED_GATE_BYTES,
+                crate::trap::FIXED_GATE_BYTES,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+}
+
+/// A close-on-exec Unix stream socket, or the kernel's errno.
+/// Fixed number and numeric operands only.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn unix_stream_socket() -> Result<GateFd, i32> {
+    // SAFETY: as above.
+    GateFd::made(unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_socket,
+            [
+                libc::AF_UNIX as u64,
+                (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+    })
+}
+
+/// Connect a runtime-owned socket to a Unix path. The address is built
+/// here from the checked path, so no caller pointer reaches the kernel.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn connect_unix(socket: i32, path: &[u8]) -> Option<i64> {
+    // SAFETY: sockaddr_un is plain bytes.
+    let mut address: libc::sockaddr_un = unsafe { core::mem::zeroed() };
+    if path.len() >= address.sun_path.len() {
+        return None;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(path) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: the address is a live local of exactly the named size.
+    Some(unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_connect,
+            [
+                socket as u64,
+                (&raw const address) as u64,
+                core::mem::size_of::<libc::sockaddr_un>() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    })
+}
+
+/// Write or read one runtime-owned descriptor buffer exactly as named.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn write_descriptor(fd: i32, bytes: &[u8]) -> i64 {
+    // SAFETY: the slice is live and its length is the count named.
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_write,
+            [
+                fd as u64,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn read_descriptor(fd: i32, bytes: &mut [u8]) -> i64 {
+    // SAFETY: as above, for the mutable slice.
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_read,
+            [
+                fd as u64,
+                bytes.as_mut_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+/// Whether timestamp-counter reads fault in this thread.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn tsc_faulting() -> bool {
+    let mut tsc = 0_i32;
+    // SAFETY: PR_GET_TSC writes one int into this local.
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_prctl,
+            [libc::PR_GET_TSC as u64, (&raw mut tsc) as u64, 0, 0, 0, 0],
+        ) == 0
+            && tsc == libc::PR_TSC_SIGSEGV
+    }
+}
+
+/// Duplicate a runtime descriptor without close-on-exec, at or above 3, or the
+/// kernel's errno.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn duplicate_descriptor(fd: i32) -> Result<GateFd, i32> {
+    // SAFETY: fixed request, numeric operands only.
+    GateFd::made(unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_fcntl,
+            [fd as u64, libc::F_DUPFD as u64, 3, 0, 0, 0],
+        )
+    })
+}
+/// Whether a path exists. The buffer is built and terminated here.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn path_exists(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    bytes.push(0);
+    // SAFETY: a live NUL-terminated buffer, fixed request.
+    unsafe {
+        crate::trap::raw_syscall6(
+            libc::SYS_faccessat,
+            [
+                libc::AT_FDCWD as u64,
+                bytes.as_ptr() as u64,
+                libc::F_OK as u64,
+                0,
+                0,
+                0,
+            ],
+        ) == 0
+    }
+}
+
+/// Open a pidfd for the live process `pid`.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn open_pidfd(pid: libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: pidfd_open takes no pointers, and a nonnegative result is a
+    // descriptor this call created and nobody else owns.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as libc::c_int) })
+}
+/// Poll live descriptors until one is ready or `timeout` milliseconds pass,
+/// without a limit when it is negative.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn poll_descriptors(fds: &mut [libc::pollfd], timeout: libc::c_int) -> i32 {
+    // SAFETY: the slice is live and its length is the count named.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) }
+}
+
+/// The process at the other end of a Unix stream, from its credentials.
+#[cfg(all(feature = "launcher", target_arch = "x86_64"))]
+pub(crate) fn peer_process(
+    stream: &std::os::unix::net::UnixStream,
+) -> std::io::Result<libc::pid_t> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: ucred is plain integers, and SO_PEERCRED writes one into
+    // this live local with its exact size named.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut length,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(credentials.pid)
+}
+
+/// The file this library was loaded from, as its loader named it. The library
+/// can't be unloaded while its own code runs, so the name outlives the copy.
+#[cfg(all(feature = "coordinator-rpc", feature = "rcb-clock"))]
+pub(crate) fn own_library_path() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let address = own_library_path as *const libc::c_void;
+    // SAFETY: Dl_info is plain pointers, and dladdr fills this live local for
+    // an address in this library.
+    let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+    if unsafe { libc::dladdr(address, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: the loader's own NUL-terminated name of this loaded library.
+    let name = unsafe { core::ffi::CStr::from_ptr(info.dli_fname) };
+    (!name.to_bytes().is_empty())
+        .then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
+}
+
 /// A sealed executable memfd holding each of `parts` at its offset. The
-/// descriptor never escapes before it is sealed.
+/// descriptor never escapes before it is sealed. EFBIG where the process's
+/// RLIMIT_FSIZE is too small for it.
 pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd as _;
     // MFD_EXEC (include/uapi/linux/memfd.h): executable even where
     // vm.memfd_noexec makes memfds non-executable by default.
     const MFD_EXEC: libc::c_uint = 0x0010;
+    let ends = parts.iter().map(|(offset, bytes)| offset + bytes.len());
+    let size = ends.max().unwrap_or(0) as u64;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     // SAFETY: each pointer is a live slice's or the static name's, with that
-    // slice's own length; the descriptor is new and owned here only.
+    // slice's own length, or the live limit's; the descriptor is new and owned
+    // here only.
     unsafe {
-        let raw = crate::trap::raw_syscall6(
+        // The limit holds for a memfd too. A write past it raises SIGXFSZ, and
+        // the process would die of a write that isn't its own.
+        let read = crate::trap::raw_syscall6(
+            libc::SYS_prlimit64,
+            [
+                0,
+                libc::RLIMIT_FSIZE as u64,
+                0,
+                (&raw mut limit) as u64,
+                0,
+                0,
+            ],
+        );
+        if read < 0 {
+            return Err(std::io::Error::from_raw_os_error(-read as i32));
+        }
+        if limit.rlim_cur < size {
+            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+        }
+        let mut raw = crate::trap::raw_syscall6(
             libc::SYS_memfd_create,
             [
                 c"reverie-liteinst-successor".as_ptr() as u64,
@@ -807,6 +1417,21 @@ pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os:
                 0,
             ],
         );
+        if raw == -i64::from(libc::EINVAL) {
+            // A kernel before 6.3 doesn't know MFD_EXEC, and has no
+            // vm.memfd_noexec knob for it to override either.
+            raw = crate::trap::raw_syscall6(
+                libc::SYS_memfd_create,
+                [
+                    c"reverie-liteinst-successor".as_ptr() as u64,
+                    libc::MFD_ALLOW_SEALING as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+        }
         if raw < 0 {
             return Err(std::io::Error::from_raw_os_error(-raw as i32));
         }
