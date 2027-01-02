@@ -1043,7 +1043,7 @@ impl Runner {
                     .wait()
                     .map_err(|e| format!("reap exited {program}: {e}"))?;
             }
-            if killed_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(1)) {
+            if killed_at.is_some_and(|at| at.elapsed() >= KILLED_COMMAND_BACKSTOP) {
                 bounds_failure = Some(format!(
                     "{}; producer cleanup deadline; enclosing cgroup must reclaim child",
                     bounds_failure.unwrap_or_default()
@@ -1206,13 +1206,20 @@ fn enroll_in_cgroup(procs: libc::c_int) -> std::io::Result<()> {
     }
 }
 
+/// How long a killed command may take to disappear before its cleanup is
+/// refused. A hang backstop, not a work bound: a killed process still has to
+/// be scheduled to exit, and on a loaded host that alone can take seconds.
+/// Only a process the kernel can't end, such as one stuck in uninterruptible
+/// sleep, should ever reach it.
+const KILLED_COMMAND_BACKSTOP: Duration = Duration::from_secs(60);
+
 /// A fresh child of this process's cgroup holding one CPU-budgeted producer
 /// command and every process it starts. `cpu.stat` `usage_usec` is the CPU of
 /// the whole tree, including children already reaped and processes that left
 /// the command's process group or session; `cgroup.kill` kills all of them.
 /// The same per-attempt shape as a per-test CPU wrapper or a DAG runner's
 /// per-step cgroups. Dropping one that was not finished kills what is left in
-/// it, waits briefly for it to empty and removes it.
+/// it, waits for it to empty and removes it.
 struct CommandCgroup {
     path: PathBuf,
     cpu_stat: fs::File,
@@ -1220,6 +1227,9 @@ struct CommandCgroup {
     kill: fs::File,
     events: fs::File,
     removed: bool,
+    /// When this cgroup was first killed. Every wait for it to empty ends one
+    /// backstop after that, so a process that stays is waited for once.
+    killed: std::cell::Cell<Option<Instant>>,
     /// Accounting reads through `usage`, so a test can bound how often a
     /// budgeted run polls.
     #[cfg(test)]
@@ -1303,6 +1313,7 @@ impl CommandCgroup {
                 kill: open("cgroup.kill", true)?,
                 events: open("cgroup.events", false)?,
                 removed: false,
+                killed: std::cell::Cell::new(None),
                 #[cfg(test)]
                 reads: std::cell::Cell::new(0),
             };
@@ -1355,14 +1366,17 @@ impl CommandCgroup {
     fn kill(&self) -> Result<()> {
         (&self.kill)
             .write_all(b"1\n")
-            .map_err(|e| format!("cannot write cgroup.kill: {e}"))
+            .map_err(|e| format!("cannot write cgroup.kill: {e}"))?;
+        self.killed
+            .set(self.killed.get().or_else(|| Some(Instant::now())));
+        Ok(())
     }
 
     /// Kill what is left, wait (bounded) for the cgroup to empty, read the
     /// final CPU and remove the directory.
     fn finish(mut self) -> Result<Duration> {
         self.kill()?;
-        self.wait_empty()?;
+        self.wait_empty(KILLED_COMMAND_BACKSTOP)?;
         let used = self.usage()?;
         self.remove_dir()?;
         Ok(used)
@@ -1372,16 +1386,50 @@ impl CommandCgroup {
         self.remove_dir()
     }
 
-    fn wait_empty(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while self.populated()? {
-            require(
-                Instant::now() < deadline,
-                "command cgroup still populated 1 s after cgroup.kill",
-            )?;
+    /// Wait until `cgroup.events` says that no process is left. One that is
+    /// still there `limit` after the first kill is refused by name.
+    ///
+    /// The limit is sampled before each read, so a cgroup that emptied while
+    /// this thread was descheduled is never refused.
+    fn wait_empty(&self, limit: Duration) -> Result<()> {
+        let started = self.killed.get().unwrap_or_else(Instant::now);
+        loop {
+            let expired = started.elapsed() >= limit;
+            if !self.populated()? {
+                return Ok(());
+            }
+            if expired {
+                return Err(format!(
+                    "command cgroup still populated {} s after cgroup.kill: {}",
+                    limit.as_secs(),
+                    self.survivors()
+                ));
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
+    }
+
+    /// The processes still in the cgroup, each with its name and state, for a
+    /// refusal. Best effort: one of them may exit while this reads.
+    fn survivors(&self) -> String {
+        let Ok(pids) = fs::read_to_string(self.path.join("cgroup.procs")) else {
+            return "its processes can't be listed".to_owned();
+        };
+        let named = pids
+            .lines()
+            .map(|pid| {
+                // `pid (name) state ...`, where the name may hold anything.
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                match stat.rsplit_once(") ") {
+                    Some((name, rest)) => format!("{name}) {}", rest.get(..1).unwrap_or("?")),
+                    None => format!("{pid} (gone)"),
+                }
+            })
+            .collect::<Vec<_>>();
+        if named.is_empty() {
+            return "no process listed, so it is in a child cgroup or just left".to_owned();
+        }
+        named.join(", ")
     }
 
     fn remove_dir(&mut self) -> Result<()> {
@@ -1397,7 +1445,9 @@ impl Drop for CommandCgroup {
         if !self.removed {
             // An early return or a panic skipped finish(). Whatever fails
             // here is left to the enclosing cgroup.
-            let _ = self.kill().and_then(|()| self.wait_empty());
+            let _ = self
+                .kill()
+                .and_then(|()| self.wait_empty(KILLED_COMMAND_BACKSTOP));
             let _ = fs::remove_dir(&self.path);
         }
     }
@@ -91925,20 +91975,10 @@ mod runner_cpu_budget_tests {
                 && error.contains("of 1 s backstop; command wall "),
             "{error}"
         );
-        // The backstop fired at the budget (the error's command wall), and
-        // the call then returns through the product's own bounded cleanup:
-        // 1 s poll-loop cleanup deadline, 250 ms reader drain, and 1 s
-        // cgroup wait-empty. The elapsed bound is three times the sum of
-        // the budget and those bounds: each phase ends on a host wakeup,
-        // whose latency under load is the host's, not the product's, while
-        // three times that sum is still a third of the 30 s sleep the
-        // backstop had to cut short.
-        let cleanup_bounds =
-            Duration::from_secs(1) + Duration::from_millis(250) + Duration::from_secs(1);
-        assert!(
-            started.elapsed() < (wall_budget + cleanup_bounds) * 3,
-            "{error}"
-        );
+        // The backstop cut the 30 s sleep short. How soon after the budget the
+        // call returns depends on the host's wakeups, so a loaded host can
+        // only be held to ending before the sleep would have.
+        assert!(started.elapsed() < Duration::from_secs(30), "{error}");
         let used = runner.command_cpu.last().copied().flatten().unwrap();
         assert!(
             used < Duration::from_millis(500),
@@ -92533,6 +92573,89 @@ mod runner_cpu_budget_tests {
         );
         assert!(!marker.exists(), "the refused command ran");
         assert!(closed.commands.is_empty() && closed.command_cpu.is_empty());
+    }
+
+    /// A command cgroup holding one process that lives until its standard
+    /// input closes.
+    fn cgroup_with_a_waiting_process(scratch: &Scratch) -> (CommandCgroup, std::process::Child) {
+        let runner = Runner::new(scratch.0.join("logs"), Duration::from_secs(60), 1 << 20).unwrap();
+        let cgroup = CommandCgroup::create(&runner.cgroup_parent().unwrap()).unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        (&cgroup.procs)
+            .write_all(format!("{}\n", child.id()).as_bytes())
+            .unwrap();
+        assert!(cgroup.populated().unwrap());
+        (cgroup, child)
+    }
+
+    /// On a loaded host a process can take seconds to leave its cgroup. That
+    /// is no failure: cleanup waits for it. The process here leaves only after
+    /// 1.5 s, past the one second that cleanup used to allow.
+    #[test]
+    fn cleanup_waits_for_a_process_that_is_slow_to_leave() {
+        let scratch = Scratch::new("slowexit");
+        let (cgroup, mut child) = cgroup_with_a_waiting_process(&scratch);
+        let stdin = child.stdin.take().unwrap();
+        let held = Duration::from_millis(1500);
+        let started = Instant::now();
+        let release = thread::spawn(move || {
+            thread::sleep(held);
+            drop(stdin);
+        });
+        cgroup.wait_empty(KILLED_COMMAND_BACKSTOP).unwrap();
+        assert!(started.elapsed() >= held, "the process left too early");
+        release.join().unwrap();
+        child.wait().unwrap();
+        let path = cgroup.path.clone();
+        cgroup.finish().unwrap();
+        assert!(!path.exists(), "command cgroup {} was left", path.display());
+    }
+
+    /// A process that doesn't leave is still refused, and the refusal says
+    /// which one it is.
+    #[test]
+    fn cleanup_refuses_a_process_that_stays_and_names_it() {
+        let scratch = Scratch::new("survivor");
+        let (cgroup, mut child) = cgroup_with_a_waiting_process(&scratch);
+        let error = cgroup.wait_empty(Duration::ZERO).unwrap_err();
+        assert!(
+            error.starts_with("command cgroup still populated 0 s after cgroup.kill: ")
+                && error.contains(&format!("{} (sh) ", child.id())),
+            "{error}"
+        );
+        let path = cgroup.path.clone();
+        cgroup.finish().unwrap();
+        assert!(!path.exists(), "command cgroup {} was left", path.display());
+        child.wait().unwrap();
+    }
+
+    /// A process that stays is waited for once, not again when the refused
+    /// cgroup is dropped.
+    #[test]
+    fn a_refused_cleanup_does_not_wait_again() {
+        let scratch = Scratch::new("once");
+        let (mut cgroup, mut child) = cgroup_with_a_waiting_process(&scratch);
+        // Nothing survives a real cgroup.kill, so this one goes nowhere, and
+        // the first kill was one backstop ago.
+        cgroup.kill = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        cgroup
+            .killed
+            .set(Instant::now().checked_sub(KILLED_COMMAND_BACKSTOP));
+        let path = cgroup.path.clone();
+        let started = Instant::now();
+        let error = cgroup.finish().unwrap_err();
+        assert!(error.contains(" (sh) "), "{error}");
+        assert!(
+            started.elapsed() < KILLED_COMMAND_BACKSTOP,
+            "the refused cleanup waited again"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir(&path).unwrap();
     }
 
     /// A budgeted command that succeeds records its CPU, and accounting costs
