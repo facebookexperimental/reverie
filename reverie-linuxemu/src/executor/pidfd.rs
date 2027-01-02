@@ -586,10 +586,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
                     pipe_owner: state.pipe_owners.get(&targetfd).cloned(),
                     host_pty: state.host_ptys.get(&targetfd).cloned(),
                     guest_pidfd: guest_pidfd(state, targetfd),
-                    description: state
-                        .fd_entry_ids
-                        .get(&targetfd)
-                        .map(|entry| entry.description.clone()),
+                    description: state.entry_description(targetfd),
                 },
                 exported_eventfd: None,
             });
@@ -620,7 +617,24 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             Some(own_table) => {
                 let mut own_table = own_table.lock().expect("KVM file-table lock poisoned");
                 match own_table.install(state) {
-                    Ok(()) => capture_own(state, targetfd),
+                    Ok(()) => {
+                        let result = capture_own(state, targetfd);
+                        // Publish an entry the capture materialized, or
+                        // the dispatch's next install would drop it and
+                        // the source's next dup would split.
+                        if result < 0 {
+                            result
+                        } else {
+                            match own_table.update_from_elf(state) {
+                                Ok(()) => result,
+                                Err(error) => {
+                                    state.captured_getfd_install = None;
+                                    state.pending_terminal_error = Some(error);
+                                    negative_errno(libc::EIO)
+                                }
+                            }
+                        }
+                    }
                     Err(error) => io_error(error),
                 }
             }
@@ -712,7 +726,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             state.pidfd_refusal = Some(GETFD_EPOLL_REFUSAL);
             return negative_errno(libc::ENOSYS);
         }
-        let (host, open_standard) = match super::facts::table_host_fd(&table, targetfd) {
+        let (host, _) = match super::facts::table_host_fd(&table, targetfd) {
             Ok(found) => found,
             Err(_) => return negative_errno(libc::EBADF),
         };
@@ -740,12 +754,7 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             _ => None,
         };
         let source = DuplicateFdSource {
-            output_alias: output_alias_from_sets(
-                targetfd,
-                &table.stdout_alias_fds,
-                &table.stderr_alias_fds,
-                open_standard,
-            ),
+            output_alias: table.output_alias(targetfd),
             proc_inode: slot.and_then(|slot| slot.proc_inode),
             synthetic_proc_nofollow: table.synthetic_proc_nofollow_fds.contains(&targetfd),
             fdinfo: slot.and_then(|slot| slot.fdinfo.clone()),
@@ -767,9 +776,12 @@ pub(super) fn pidfd_getfd(state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
             pipe_owner: slot.and_then(|slot| slot.pipe_owner.clone()),
             host_pty: slot.and_then(|slot| slot.host_pty.clone()),
             guest_pidfd: slot.and_then(|slot| slot.guest_pidfd.clone()),
+            // A fixture may have put a file straight in a foreign
+            // table; production slots always carry their entry.
             description: slot
                 .and_then(|slot| slot.entry_id.as_ref())
-                .map(|entry| entry.description.clone()),
+                .map(|entry| entry.description.clone())
+                .unwrap_or_else(|| state.mint_description()),
         };
         (duplicate, source, exported_eventfd)
     };

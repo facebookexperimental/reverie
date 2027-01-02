@@ -10,6 +10,25 @@
 
 use super::*;
 
+/// What actually carries a slot's bytes. Captured output isn't a file,
+/// so a slot has to say so explicitly: one that pretended to be a host
+/// file would send a dup of captured stdout to the supervisor's
+/// terminal. `Output` names the stream either way, and the syscall
+/// decides sink or supervisor from whether the run captures.
+///
+/// The table's resolvers read this; the alias sets still route a
+/// task's writes until the authority slice. It names where a slot's
+/// bytes
+/// currently sit rather than a property of the description (a stdin
+/// dup is `Host`, as is a captured description received as rights).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Carrier {
+    #[default]
+    Host,
+    StandardInput,
+    Output(OutputAlias),
+}
+
 /// One published entry's side facts, consolidated (R2): everything the
 /// table knows about a descriptor except its host file itself (still in
 /// `files`, whose host-fd identity facts readers depend on) and its
@@ -17,6 +36,7 @@ use super::*;
 /// maps at every mutation point until a later slice flips authority.
 #[derive(Debug, Default)]
 pub(super) struct FdSlot {
+    pub(super) carrier: Carrier,
     pub(super) entry_id: Option<Arc<crate::elf::FdEntry>>,
     pub(super) native_poll: Option<Arc<NativePollBinding>>,
     pub(super) pipe_owner: Option<Arc<pipe_owner::PipeOwner>>,
@@ -122,6 +142,26 @@ impl FileTableState {
         self.slots.get(&fd).and_then(|slot| slot.entry_id.as_ref())
     }
 
+    /// The output stream `fd`'s slot names, if it names one. A
+    /// descriptor without a slot yet -- an open standard output with
+    /// no entry -- keeps the sets' answer.
+    pub(super) fn output_alias(&self, fd: i32) -> Option<OutputAlias> {
+        match self.slots.get(&fd) {
+            Some(slot) => match slot.carrier {
+                Carrier::Output(alias) => Some(alias),
+                Carrier::Host | Carrier::StandardInput => None,
+            },
+            None => output_alias_from_sets(
+                fd,
+                &self.stdout_alias_fds,
+                &self.stderr_alias_fds,
+                (fd == libc::STDOUT_FILENO || fd == libc::STDERR_FILENO)
+                    && !self.closed_standard_fds.contains(&fd)
+                    && !self.files.contains_key(&fd),
+            ),
+        }
+    }
+
     /// The consolidated slot for `fd`, as derived at the last mutation.
     #[cfg(test)]
     pub(super) fn slot(&self, fd: i32) -> Option<&FdSlot> {
@@ -134,6 +174,15 @@ impl FileTableState {
             slots.insert(
                 fd,
                 FdSlot {
+                    carrier: match output_alias_from_sets(
+                        fd,
+                        &self.stdout_alias_fds,
+                        &self.stderr_alias_fds,
+                        false,
+                    ) {
+                        Some(alias) => Carrier::Output(alias),
+                        None => Carrier::Host,
+                    },
                     entry_id: state
                         .and_then(|state| state.fd_entry_ids.get(&fd).cloned())
                         .or_else(|| self.slots.get(&fd).and_then(|slot| slot.entry_id.clone())),
@@ -177,6 +226,34 @@ impl FileTableState {
                         }),
                 },
             );
+        }
+        // Standard descriptors the guest hasn't closed or replaced.
+        // They have no file in the map, and that's the point of the
+        // carrier: the resolvers keep falling through to stdin's copy
+        // or the supervisor's stream, while identity lives here.
+        for fd in 0..=2 {
+            let open = !self.files.contains_key(&fd)
+                && !self.closed_standard_fds.contains(&fd)
+                && (fd != libc::STDIN_FILENO || self.stdin.is_some());
+            let entry_id = state
+                .and_then(|state| state.fd_entry_ids.get(&fd).cloned())
+                .or_else(|| self.slots.get(&fd).and_then(|slot| slot.entry_id.clone()));
+            if open && let Some(entry_id) = entry_id {
+                slots.insert(
+                    fd,
+                    FdSlot {
+                        carrier: if fd == libc::STDIN_FILENO {
+                            Carrier::StandardInput
+                        } else if fd == libc::STDOUT_FILENO {
+                            Carrier::Output(OutputAlias::Stdout)
+                        } else {
+                            Carrier::Output(OutputAlias::Stderr)
+                        },
+                        entry_id: Some(entry_id),
+                        ..Default::default()
+                    },
+                );
+            }
         }
         self.slots = slots;
     }
@@ -1930,7 +2007,7 @@ pub(super) fn accept_flags(request: &SyscallRequest) -> Option<Result<libc::c_in
 
 // AUTONOMOUS-BOT-IMPLEMENTED: Preserve captured stdio identity across descriptor duplication.
 // TODO-HUMAN-REVIEW(#91): Review output alias lifecycle across dup, close, fork, and exec.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OutputAlias {
     Stdout,
     Stderr,
@@ -2209,9 +2286,9 @@ pub(super) struct DuplicateFdSource {
     pub(super) host_pty: Option<Arc<crate::r#unsafe::HostPty>>,
     pub(super) guest_pidfd: Option<Arc<GuestPidfd>>,
     /// The description itself, held strongly from capture to
-    /// publication. `None` only for a standard descriptor, which has
-    /// no entry yet; those get slots in a later slice.
-    pub(super) description: Option<Arc<crate::elf::OpenDescription>>,
+    /// publication. Every descriptor a guest can name has an entry,
+    /// standard ones included, so there's no fallback to mint through.
+    pub(super) description: Arc<crate::elf::OpenDescription>,
 }
 
 /// Stops supported generic writes from reaching the eventfd that privately
@@ -2374,11 +2451,10 @@ pub(super) fn duplicate_fd_at_or_above(
     // SAFETY: fcntl returned a new owned descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
     let retired = state.insert_file(fd, file);
-    if let Some(description) = source.description {
-        state
-            .fd_entry_ids
-            .insert(fd, Arc::new(crate::elf::FdEntry::sharing(description)));
-    }
+    state.fd_entry_ids.insert(
+        fd,
+        Arc::new(crate::elf::FdEntry::sharing(source.description)),
+    );
     if let Some(owner) = source.pipe_owner {
         state.pipe_owners.insert(fd, owner);
     }
@@ -2457,13 +2533,10 @@ pub(super) fn duplicate_fd(
     let source_pipe_owner = state.pipe_owners.get(&old_fd).cloned();
     let source_host_pty = state.host_ptys.get(&old_fd).cloned();
     let source_pidfd = guest_pidfd(state, old_fd);
-    let source_description = state
-        .fd_entry_ids
-        .get(&old_fd)
-        .map(|entry| entry.description.clone());
     let Some(old_host_fd) = host_fd(state, old_fd) else {
         return negative_errno(libc::EBADF);
     };
+    let source_description = state.entry_description(old_fd);
     let source_object_inode = guest_fd_object_identity(state, old_fd);
     let close_on_exec = is_dup3 && flags & libc::O_CLOEXEC != 0;
 
@@ -2499,11 +2572,10 @@ pub(super) fn duplicate_fd(
     let file = unsafe { std::fs::File::from_raw_fd(duplicated) };
     if let Some(new_fd) = new_fd {
         let retired = state.insert_file(new_fd, file);
-        if let Some(description) = source_description {
-            state
-                .fd_entry_ids
-                .insert(new_fd, Arc::new(crate::elf::FdEntry::sharing(description)));
-        }
+        state.fd_entry_ids.insert(
+            new_fd,
+            Arc::new(crate::elf::FdEntry::sharing(source_description)),
+        );
         if let Some(owner) = source_pipe_owner {
             state.pipe_owners.insert(new_fd, owner);
         }
@@ -2556,12 +2628,10 @@ pub(super) fn duplicate_fd(
     } else {
         let new_fd = insert_file_with_flags(state, file, close_on_exec, source_alias);
         if new_fd >= 0 {
-            if let Some(description) = source_description {
-                state.fd_entry_ids.insert(
-                    new_fd as i32,
-                    Arc::new(crate::elf::FdEntry::sharing(description)),
-                );
-            }
+            state.fd_entry_ids.insert(
+                new_fd as i32,
+                Arc::new(crate::elf::FdEntry::sharing(source_description)),
+            );
             if let Some(owner) = source_pipe_owner {
                 state.pipe_owners.insert(new_fd as i32, owner);
             }

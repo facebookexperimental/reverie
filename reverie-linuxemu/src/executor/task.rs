@@ -686,6 +686,7 @@ impl ElfExecutor {
     ) -> Self {
         state.system_identity = identity;
         state.host_vm_facts = super::vm_flags::HostVmFacts::capture_for_run();
+        state.ensure_standard_entries();
         let file_table;
         let _retirement = state.file_retirement.hold();
         let transaction = state.signal_transaction.clone();

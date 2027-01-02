@@ -1728,6 +1728,8 @@ pub struct LoadedStaticElf {
     /// across fork or exec: fork and exec start with none, and the
     /// dispatch always takes it in the call that captured it.
     pub(crate) captured_getfd_install: Option<crate::executor::CapturedGetfdInstall>,
+    /// A terminal failure a syscall handler couldn't answer as an errno.
+    pub(crate) pending_terminal_error: Option<crate::Error>,
 }
 
 impl LoadedStaticElf {
@@ -1768,6 +1770,59 @@ impl LoadedStaticElf {
         }
     }
 
+    /// A fresh description identity from the run's allocator. No caller
+    /// holds the identity table here: object identities are allocated
+    /// and transfer records resolved before insertion, and the order
+    /// (file table, signal transaction, identity table) is the one those
+    /// paths already used.
+    pub(crate) fn mint_description(&self) -> std::sync::Arc<OpenDescription> {
+        let mut table = self
+            .file_identity_table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = OfdId(table.next_ofd_id);
+        table.next_ofd_id = table
+            .next_ofd_id
+            .checked_add(1)
+            .expect("a run can't open 2^64 descriptions");
+        std::sync::Arc::new(OpenDescription::new(id))
+    }
+
+    /// The description an open descriptor names, making its entry if a
+    /// test fixture inserted the file directly. Production insertion
+    /// always made one, and storing it here means later aliases share
+    /// it rather than minting per dup on the routes dispatch
+    /// publishes (dup, dup2/dup3, fcntl); a foreign table's fixture
+    /// file still mints at capture.
+    pub(crate) fn entry_description(&mut self, fd: i32) -> std::sync::Arc<OpenDescription> {
+        if let Some(entry) = self.fd_entry_ids.get(&fd) {
+            return entry.description.clone();
+        }
+        let description = self.mint_description();
+        self.fd_entry_ids.insert(
+            fd,
+            std::sync::Arc::new(FdEntry::sharing(description.clone())),
+        );
+        description
+    }
+
+    /// Entries for the standard descriptors this task still has, made
+    /// once when its executor is built. A closed or replaced one gets
+    /// none, and an entry already there (a fork's, an exec survivor's)
+    /// keeps its description.
+    pub(crate) fn ensure_standard_entries(&mut self) {
+        for fd in 0..=2 {
+            let open = !self.closed_standard_fds.contains(&fd)
+                && !self.files.contains_key(&fd)
+                && (fd != libc::STDIN_FILENO || self.stdin.is_some());
+            if open && !self.fd_entry_ids.contains_key(&fd) {
+                let description = self.mint_description();
+                self.fd_entry_ids
+                    .insert(fd, std::sync::Arc::new(FdEntry::sharing(description)));
+            }
+        }
+    }
+
     /// Return replaced descriptions, including inherited stdin at fd 0, so
     /// callers retire them after both the authoritative file-table and
     /// signal-transaction guards are released.
@@ -1780,23 +1835,7 @@ impl LoadedStaticElf {
         if fd == libc::STDIN_FILENO {
             retired.extend(self.take_stdin());
         }
-        // A fresh description for a fresh insertion. Routes that alias
-        // an existing open replace this entry with one sharing the
-        // source's description, before anything publishes it. No caller
-        // holds the identity table here: object identities are allocated
-        // and transfer records resolved before insertion.
-        let description = {
-            let mut table = self
-                .file_identity_table
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let id = OfdId(table.next_ofd_id);
-            table.next_ofd_id = table
-                .next_ofd_id
-                .checked_add(1)
-                .expect("a run can't open 2^64 descriptions");
-            std::sync::Arc::new(OpenDescription::new(id))
-        };
+        let description = self.mint_description();
         self.fd_entry_ids
             .insert(fd, std::sync::Arc::new(FdEntry::sharing(description)));
         retired
@@ -1967,6 +2006,7 @@ impl LoadedStaticElf {
             terminal_refusal: false,
             capability_refusal: None,
             captured_getfd_install: None,
+            pending_terminal_error: None,
             pipe_owners,
             host_ptys,
             guest_pidfds: pidfd_names,
@@ -2071,7 +2111,12 @@ impl LoadedStaticElf {
         let fd_entry_ids = previous
             .fd_entry_ids
             .into_iter()
-            .filter(|(fd, _)| files.contains_key(fd))
+            .filter(|(fd, _)| {
+                files.contains_key(fd)
+                    || ((0..=2).contains(fd)
+                        && !cloexec_fds.contains(fd)
+                        && !previous.closed_standard_fds.contains(fd))
+            })
             .collect();
         let pipe_owners = previous
             .pipe_owners
@@ -3132,6 +3177,7 @@ fn load_executable(
         terminal_refusal: false,
         capability_refusal: None,
         captured_getfd_install: None,
+        pending_terminal_error: None,
         pipe_owners: Default::default(),
         host_ptys: Default::default(),
         guest_pidfds: Default::default(),

@@ -1125,14 +1125,9 @@ fn descriptor_link(
     fd: libc::c_int,
     capture: Option<CaptureMetadata>,
 ) -> std::result::Result<reverie::LinkPath, reverie::FactError> {
-    let (host, open_standard) = table_host_fd(table, fd)?;
+    let (host, _) = table_host_fd(table, fd)?;
     if let Some(capture) = capture
-        && let Some(alias) = output_alias_from_sets(
-            fd,
-            &table.stdout_alias_fds,
-            &table.stderr_alias_fds,
-            open_standard,
-        )
+        && let Some(alias) = table.output_alias(fd)
     {
         // The pipe `fstat` describes (`synthetic_captured_output_stat`).
         let name = format!("pipe:[{}]", capture.identity(alias).inode);

@@ -1536,6 +1536,9 @@ impl ElfExecutor {
                     .store(sigchld_auto_reaps(&self.state), Ordering::SeqCst);
             }
         }
+        if let Some(error) = self.state.pending_terminal_error.take() {
+            return Err(error);
+        }
         if getfd_cross_process {
             // Install the capture the unlocked call made, if it made
             // one, in the caller's table as it is now: take the lock

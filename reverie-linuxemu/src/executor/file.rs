@@ -2175,13 +2175,10 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
     let source_signalfd_carrier = signalfd_carrier(state, guest_fd);
     let source_pipe_owner = state.pipe_owners.get(&guest_fd).cloned();
     let source_pidfd = guest_pidfd(state, guest_fd);
-    let source_description = state
-        .fd_entry_ids
-        .get(&guest_fd)
-        .map(|entry| entry.description.clone());
     let Some(host_fd) = host_fd(state, guest_fd) else {
         return negative_errno(libc::EBADF);
     };
+    let source_description = state.entry_description(guest_fd);
     let source_object_inode = guest_fd_object_identity(state, guest_fd);
     match args[1] as libc::c_int {
         // AUTONOMOUS-BOT-IMPLEMENTED
@@ -2209,7 +2206,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
                 pipe_owner: source_pipe_owner,
                 host_pty: state.host_ptys.get(&guest_fd).cloned(),
                 guest_pidfd: source_pidfd,
-                description: source_description,
+                description: source_description.clone(),
             },
         ),
         libc::F_DUPFD_CLOEXEC => duplicate_fd_at_or_above(
@@ -2229,7 +2226,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
                 pipe_owner: source_pipe_owner,
                 host_pty: state.host_ptys.get(&guest_fd).cloned(),
                 guest_pidfd: source_pidfd,
-                description: source_description,
+                description: source_description.clone(),
             },
         ),
         libc::F_GETFL if output.is_some() && source_alias.is_some() => {
@@ -2533,6 +2530,7 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
             None
         };
         state.closed_standard_fds.insert(fd);
+        state.fd_entry_ids.remove(&fd);
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
         state.fd_object_inodes.remove(&fd);

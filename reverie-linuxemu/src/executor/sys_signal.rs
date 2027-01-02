@@ -1215,13 +1215,7 @@ impl ElfExecutor {
         if captures_output
             && (standard || captures_aliases)
             && self.output.is_some()
-            && output_alias_from_sets(
-                fd,
-                &table.stdout_alias_fds,
-                &table.stderr_alias_fds,
-                standard,
-            )
-            .is_some()
+            && table.output_alias(fd).is_some()
         {
             return Ok(());
         }
@@ -1408,13 +1402,7 @@ impl ElfExecutor {
         if !standard && !table.files.contains_key(&fd) {
             return None;
         }
-        output_alias_from_sets(
-            fd,
-            &table.stdout_alias_fds,
-            &table.stderr_alias_fds,
-            standard,
-        )
-        .map(|_| site)
+        table.output_alias(fd).map(|_| site)
     }
 
     fn signal_site_is_current(&self, site: reverie::CallbackSignalSite) -> bool {

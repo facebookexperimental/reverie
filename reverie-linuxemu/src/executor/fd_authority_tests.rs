@@ -360,4 +360,324 @@ mod fd_authority_tests {
         assert_eq!(reused, i64::from(fd), "the number should come back");
         assert_ne!(executor.state.fd_entry_ids[&fd].description.id, first);
     }
+    /// Standard descriptors are descriptors. Each one the guest hasn't
+    /// closed or replaced has a slot and a description, and the three
+    /// are distinct opens.
+    #[test]
+    fn standard_descriptors_have_slots_and_descriptions() {
+        let root = TestDir::new();
+        let executor = ElfExecutor::new(test_state(&root.0), false);
+        let table = executor.file_table.lock().unwrap();
+        let descriptions = [0, 1, 2].map(|fd| {
+            assert!(
+                table.slot(fd).is_some(),
+                "standard descriptor {fd} has no slot"
+            );
+            let description = table
+                .description(fd)
+                .unwrap_or_else(|| panic!("standard descriptor {fd} has no description"));
+            assert!(
+                Arc::ptr_eq(&description, &executor.state.fd_entry_ids[&fd].description),
+                "the task's entry for {fd} isn't the table's"
+            );
+            description
+        });
+        assert!(!Arc::ptr_eq(&descriptions[0], &descriptions[1]));
+        assert!(!Arc::ptr_eq(&descriptions[1], &descriptions[2]));
+        assert_ne!(descriptions[0].id, descriptions[1].id);
+        assert_ne!(descriptions[1].id, descriptions[2].id);
+    }
+
+    /// The hole D2.1's reviewer named: duping a standard descriptor
+    /// twice gave two descriptions for one open, and a child's dup
+    /// shared with neither. A slot-presence case wouldn't catch that,
+    /// so this one checks identity across dup, dup again and fork.
+    #[test]
+    fn standard_dup_aliases_share_one_description_across_fork() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let mut aliases = Vec::new();
+        for fd in [0u64, 1, 2] {
+            let first = call(&mut executor, &memory, libc::SYS_dup, [fd, 0, 0, 0, 0, 0]);
+            let second = call(&mut executor, &memory, libc::SYS_dup, [fd, 0, 0, 0, 0, 0]);
+            assert!(first > 2 && second > first, "dup {fd}: {first} {second}");
+            aliases.push((fd as i32, first as i32, second as i32));
+        }
+        let mut child = executor.fork_child(2, false, false).unwrap();
+        let child_dup = call(&mut child, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]) as i32;
+        let table = executor.file_table.lock().unwrap();
+        for (fd, first, second) in &aliases {
+            let description = table.description(*fd).unwrap();
+            for alias in [first, second] {
+                assert!(
+                    Arc::ptr_eq(&description, &table.description(*alias).unwrap()),
+                    "dup of {fd} split its description"
+                );
+            }
+        }
+        assert!(
+            Arc::ptr_eq(
+                &table.description(1).unwrap(),
+                &child
+                    .file_table
+                    .lock()
+                    .unwrap()
+                    .description(child_dup)
+                    .unwrap()
+            ),
+            "a child's dup of stdout doesn't name the parent's description"
+        );
+    }
+
+    /// Captured output isn't a file, so the slot's carrier routes a
+    /// dup's writes into the sink.
+    #[test]
+    fn a_dup_of_captured_stdout_still_writes_to_the_sink() {
+        let root = TestDir::new();
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.write(0x100, b"sink").unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), true);
+        let dup = call(&mut executor, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]);
+        assert!(dup > 2, "dup captured stdout: {dup}");
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_write,
+                [dup as u64, 0x100, 4, 0, 0, 0]
+            ),
+            4
+        );
+        assert_eq!(executor.take_output(), (b"sink".to_vec(), Vec::new()));
+        let table = executor.file_table.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(
+                &table.description(1).unwrap(),
+                &table.description(dup as i32).unwrap()
+            ),
+            "the sink's dup split its description"
+        );
+    }
+
+
+    /// A descriptor taken from another process keeps the stream its
+    /// slot names: `pidfd_getfd` of a captured stdout still writes to
+    /// the sink, not to the supervisor's own stdout.
+    #[test]
+    fn pidfd_getfd_of_captured_stdout_still_writes_to_the_sink() {
+        let root = TestDir::new();
+        let memory = super::pidfd_test_memory();
+        let mut parent = ElfExecutor::new(test_state(&root.0), true);
+        let _child = parent.fork_child(2, false, false).unwrap();
+        let pidfd = super::pidfd_test_open(&mut parent, &memory, 2, 0);
+        assert!(pidfd >= 0, "pidfd_open of the child: {pidfd}");
+        let taken = super::pidfd_test_getfd(&mut parent, &memory, pidfd, 1);
+        assert!(taken > 2, "pidfd_getfd of captured stdout: {taken}");
+        memory.write_raw(super::PIDFD_TEST_BYTE, b"x").unwrap();
+        assert_eq!(
+            call(
+                &mut parent,
+                &memory,
+                libc::SYS_write,
+                [taken as u64, super::PIDFD_TEST_BYTE, 1, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(parent.take_output(), (b"x".to_vec(), Vec::new()));
+    }
+
+    /// Closing a standard descriptor ends its slot, and the number
+    /// coming back doesn't revive the supervisor stream or its id.
+    #[test]
+    fn closing_stdout_ends_its_slot_without_reviving_it() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), false);
+        let stdout = executor.file_table.lock().unwrap().description(1).unwrap();
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_close, [1, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert!(executor.file_table.lock().unwrap().slot(1).is_none());
+        std::fs::write(root.0.join("reused"), "x").unwrap();
+        let reused = insert_file_with_flags(
+            &mut executor.state,
+            std::fs::File::open(root.0.join("reused")).unwrap(),
+            false,
+            None,
+        );
+        assert_eq!(reused, 1);
+        assert_ne!(executor.state.fd_entry_ids[&1].description.id, stdout.id);
+        assert!(
+            executor.state.closed_standard_fds.contains(&1),
+            "a reused number must not revive the supervisor stream"
+        );
+    }
+    /// A fixture that puts a file straight in the map has no entry.
+    /// The first capture makes one and stores it, so later aliases
+    /// share a description instead of minting per dup.
+    #[test]
+    fn aliases_of_a_missing_entry_share_one_description() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut state = test_state(&root.0);
+        std::fs::write(root.0.join("direct"), "x").unwrap();
+        state
+            .files
+            .insert(7, std::fs::File::open(root.0.join("direct")).unwrap());
+        assert!(!state.fd_entry_ids.contains_key(&7));
+        let mut executor = ElfExecutor::new(state, false);
+        let first = call(&mut executor, &memory, libc::SYS_dup, [7, 0, 0, 0, 0, 0]) as i32;
+        let second = call(&mut executor, &memory, libc::SYS_dup, [7, 0, 0, 0, 0, 0]) as i32;
+        assert!(first > 2 && second > first);
+        let table = executor.file_table.lock().unwrap();
+        assert!(Arc::ptr_eq(
+            &table.description(7).unwrap(),
+            &table.description(first).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &table.description(first).unwrap(),
+            &table.description(second).unwrap()
+        ));
+    }
+
+    /// The resolvers trust the carrier, so these assertions pin its
+    /// meaning. It names where a slot's bytes sit, not a property of
+    /// the description.
+    #[test]
+    fn slots_record_what_carries_their_bytes() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), true);
+        let carrier = |executor: &ElfExecutor, fd: i32| {
+            executor
+                .file_table
+                .lock()
+                .unwrap()
+                .slot(fd)
+                .unwrap()
+                .carrier
+        };
+        assert_eq!(carrier(&executor, 0), Carrier::StandardInput);
+        assert_eq!(carrier(&executor, 1), Carrier::Output(OutputAlias::Stdout));
+        assert_eq!(carrier(&executor, 2), Carrier::Output(OutputAlias::Stderr));
+        let captured = call(&mut executor, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]) as i32;
+        assert_eq!(
+            carrier(&executor, captured),
+            Carrier::Output(OutputAlias::Stdout)
+        );
+        let stdin_dup = call(&mut executor, &memory, libc::SYS_dup, [0, 0, 0, 0, 0, 0]) as i32;
+        assert_eq!(
+            carrier(&executor, stdin_dup),
+            Carrier::Host,
+            "a stdin dup is a host file"
+        );
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_dup2, [1, 2, 0, 0, 0, 0]),
+            2
+        );
+        assert_eq!(
+            carrier(&executor, 2),
+            Carrier::Output(OutputAlias::Stdout),
+            "dup2 across standard numbers carries the source stream"
+        );
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_close, [1, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert!(executor.file_table.lock().unwrap().slot(1).is_none());
+        std::fs::write(root.0.join("reused"), "x").unwrap();
+        assert_eq!(
+            insert_file_with_flags(
+                &mut executor.state,
+                std::fs::File::open(root.0.join("reused")).unwrap(),
+                false,
+                None
+            ),
+            1
+        );
+        executor
+            .file_table
+            .lock()
+            .unwrap()
+            .update_from_elf(&executor.state)
+            .unwrap();
+        assert_eq!(
+            carrier(&executor, 1),
+            Carrier::Host,
+            "a reused number is a file"
+        );
+    }
+
+    /// Construction-time identity, in the ordering that proves it:
+    /// fork before any descriptor syscall, then dup in each process.
+    /// A first-dup fallback can't pass this, because each process would
+    /// materialize its own.
+    #[test]
+    fn fork_before_any_dup_shares_standard_descriptions() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut parent = ElfExecutor::new(test_state(&root.0), false);
+        let mut child = parent.fork_child(2, false, false).unwrap();
+        for fd in 0..=2 {
+            assert!(
+                Arc::ptr_eq(
+                    &parent.file_table.lock().unwrap().description(fd).unwrap(),
+                    &child.file_table.lock().unwrap().description(fd).unwrap()
+                ),
+                "the child's slot for {fd} isn't the parent's"
+            );
+        }
+        let parent_dup = call(&mut parent, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]) as i32;
+        let child_dup = call(&mut child, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]) as i32;
+        assert!(Arc::ptr_eq(
+            &parent
+                .file_table
+                .lock()
+                .unwrap()
+                .description(parent_dup)
+                .unwrap(),
+            &child
+                .file_table
+                .lock()
+                .unwrap()
+                .description(child_dup)
+                .unwrap()
+        ));
+    }
+
+    /// Exec keeps a surviving standard description, ends a
+    /// close-on-exec one without reviving it, and keeps an output alias
+    /// that outlives its standard number.
+    #[test]
+    fn exec_keeps_surviving_standard_descriptions() {
+        let root = TestDir::new();
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut executor = ElfExecutor::new(test_state(&root.0), true);
+        let stdout = executor.file_table.lock().unwrap().description(1).unwrap();
+        let alias = call(&mut executor, &memory, libc::SYS_dup, [1, 0, 0, 0, 0, 0]) as i32;
+        // stdout itself goes at exec; its alias survives.
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_fcntl,
+                [1, libc::F_SETFD as u64, libc::FD_CLOEXEC as u64, 0, 0, 0]
+            ),
+            0
+        );
+        executor.replace_after_exec(test_state(&root.0)).unwrap();
+        let table = executor.file_table.lock().unwrap();
+        assert!(table.slot(1).is_none(), "a close-on-exec stdout revived");
+        assert!(
+            Arc::ptr_eq(&stdout, &table.description(alias).unwrap()),
+            "the surviving alias lost its description"
+        );
+        assert_eq!(
+            table.slot(alias).unwrap().carrier,
+            Carrier::Output(OutputAlias::Stdout)
+        );
+        assert!(table.description(0).is_some() && table.description(2).is_some());
+    }
 }
