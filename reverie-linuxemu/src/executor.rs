@@ -129,6 +129,7 @@ pub use mapping_list::fail_file_names_for_test;
 mod refusal;
 pub use refusal::*;
 mod abi;
+pub(crate) use abi::NOFILE_LIMIT_ADJUSTMENT;
 use abi::*;
 mod dispatch;
 #[cfg(test)]
@@ -838,6 +839,9 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
                 real: true,
             },
         },
+        resource_limits: Arc::new(Mutex::new(
+            crate::credentials::ResourceLimits::from_launcher(false),
+        )),
         dumpable: true,
         process_signals: Arc::new(std::sync::Mutex::new(ProcessSignalState::default())),
         signal_transaction: Default::default(),
@@ -27494,6 +27498,42 @@ mod tests {
             matches!(&result, Err(crate::Error::GuestCallRefused(r)) if r.operation == crate::extension::UnsupportedOperation::CapabilitySets),
             "{result:?}"
         );
+    }
+
+    /// A standalone death's core flag follows stored CORE.
+    #[test]
+    fn a_standalone_deaths_core_flag_follows_the_stored_limit() {
+        let root = TestDir::new();
+        let (state, _) = standalone_status(&root);
+        // One byte is the only limit no core pattern dumps under: a
+        // piped core ignores 0, and a file core needs a whole page.
+        state.resource_limits.lock().unwrap().core.current = 1;
+        assert_eq!(
+            terminating_signal_status_for(&state, libc::SIGSEGV, true),
+            Some(ExitStatus::Signaled(Signal::SIGSEGV, false))
+        );
+        state.resource_limits.lock().unwrap().core.current = u64::MAX;
+        let dumped = crate::core_dump::guest_writes_core_under(libc::SIGSEGV, true, u64::MAX);
+        assert_eq!(
+            terminating_signal_status_for(&state, libc::SIGSEGV, true),
+            Some(ExitStatus::Signaled(Signal::SIGSEGV, dumped))
+        );
+        assert!(
+            dumped
+                || crate::core_dump::host_core_pattern() == crate::core_dump::CorePattern::NoDump
+        );
+        // Exec keeps the same limits, as Linux keeps rlim across it: a
+        // fresh image whose own values differ inherits the caller's
+        // cell itself, not a copy of its numbers.
+        state.resource_limits.lock().unwrap().core.current = 4096;
+        state.resource_limits.lock().unwrap().nofile.current = 6;
+        let limits = state.resource_limits.clone();
+        let mut replacement = test_state(&root.0);
+        replacement.resource_limits.lock().unwrap().core.current = 0;
+        replacement.inherit_process_state(state);
+        assert!(Arc::ptr_eq(&replacement.resource_limits, &limits));
+        let kept = replacement.resource_limits.lock().unwrap();
+        assert_eq!((kept.core.current, kept.nofile.current), (4096, 6));
     }
 
     #[test]

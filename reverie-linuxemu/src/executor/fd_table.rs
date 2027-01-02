@@ -2194,7 +2194,7 @@ pub(super) fn insert_file_with_identity(
 ) -> i64 {
     // Allocation runs under the table lock, where no copy is replaced, so
     // the search reads the copies without reaching any.
-    let Some(fd) = (0..guest_nofile_limit())
+    let Some(fd) = (0..state_nofile_limit(state))
         .find(|fd| !is_open_standard(state, *fd) && !state.files.copies().contains_key(fd))
     else {
         state.file_retirement.retire([file]);
@@ -2419,7 +2419,7 @@ pub(super) fn duplicate_fd_at_or_above(
     let transaction = state.signal_transaction.clone();
     let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     let minimum = raw_minimum as libc::c_int;
-    let limit = guest_nofile_limit();
+    let limit = state_nofile_limit(state);
     if !(0..limit).contains(&minimum) {
         return negative_errno(libc::EINVAL);
     }
@@ -2556,7 +2556,7 @@ pub(super) fn duplicate_fd(
                     i64::from(new_fd)
                 };
             }
-            if !(0..guest_nofile_limit()).contains(&new_fd) {
+            if !(0..state_nofile_limit(state)).contains(&new_fd) {
                 return negative_errno(libc::EBADF);
             }
             Some(new_fd)

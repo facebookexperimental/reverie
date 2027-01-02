@@ -844,3 +844,149 @@ mod exec_credential_tests {
         assert!(!check(0o755, 0, 0, false, false));
     }
 }
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review standalone resource limits and which ones
+// state enforces.
+
+/// One resource limit, in `prlimit64`'s units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceLimit {
+    pub current: u64,
+    pub maximum: u64,
+}
+
+/// A standalone process's limits: the two state enforces, the stack
+/// the layout maps, and the launcher's values for the rest.
+///
+/// The launcher seeds every resource, because a guest is a process
+/// its launcher spawned and NICE, MEMLOCK and the others aren't
+/// unlimited there. Only NOFILE and CORE change, though, since only
+/// those two are enforced here; a real change to anything else,
+/// including AS and DATA until the memory accounting settles, is a
+/// typed refusal rather than decoration. The stack isn't the
+/// launcher's: LinuxEmu maps 8 MiB of it whatever the launcher had,
+/// and reporting more would be a lie a program can catch by recursing.
+///
+/// Guest descriptors are host descriptors in this process, so a soft
+/// NOFILE above the host's own soft limit wouldn't be backed: the
+/// guest would hit the host's EMFILE first. `host_nofile` keeps that
+/// ceiling, and raising past it is refused by name.
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceLimits {
+    pub nofile: ResourceLimit,
+    pub core: ResourceLimit,
+    launcher: [ResourceLimit; 16],
+    host_nofile: u64,
+}
+
+impl ResourceLimits {
+    /// The limits a new process starts with.
+    pub fn from_launcher(standalone: bool) -> Self {
+        let limit = |resource: i32| {
+            let (current, maximum) =
+                crate::r#unsafe::host_limit(resource as libc::__rlimit_resource_t);
+            ResourceLimit { current, maximum }
+        };
+        let launcher = std::array::from_fn(|resource| limit(resource as i32));
+        let nofile = launcher[libc::RLIMIT_NOFILE as usize];
+        Self {
+            nofile: ResourceLimit {
+                current: nofile.current.min(1 << 20),
+                maximum: nofile.maximum.min(1 << 20),
+            },
+            core: launcher[libc::RLIMIT_CORE as usize],
+            launcher,
+            host_nofile: if standalone {
+                // Runtimes raise soft to hard at startup, so back that
+                // raise now rather than refusing a call Linux allows.
+                // Only a standalone run does this: a tool-hosted guest's
+                // bound is the live host limit and stays as it was. The
+                // adjustment lock keeps a copy's replacement, which
+                // saves and restores the soft limit, from undoing it.
+                // The runner loads one guest per process, so no second
+                // guest reads the raised limit as its launcher's.
+                let _adjustment = crate::executor::NOFILE_LIMIT_ADJUSTMENT
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                crate::r#unsafe::raise_host_nofile(nofile.maximum.min(1 << 20))
+            } else {
+                nofile.current
+            },
+        }
+    }
+
+    /// What a guest reads for `resource`, or `None` where Linux gives
+    /// EINVAL.
+    pub fn get(&self, resource: i32) -> Option<ResourceLimit> {
+        if !(0..=15).contains(&resource) {
+            return None;
+        }
+        Some(match resource {
+            x if x == libc::RLIMIT_NOFILE as i32 => self.nofile,
+            x if x == libc::RLIMIT_CORE as i32 => self.core,
+            x if x == libc::RLIMIT_STACK as i32 => ResourceLimit {
+                current: crate::elf::STACK_LIMIT,
+                maximum: u64::MAX,
+            },
+            x => self.launcher[x as usize],
+        })
+    }
+
+    /// Stores a validated change, and says whether state carries and
+    /// can back it.
+    pub fn set(&mut self, resource: i32, limit: ResourceLimit) -> bool {
+        match resource {
+            x if x == libc::RLIMIT_NOFILE as i32 => {
+                if limit.current > self.host_nofile {
+                    return false;
+                }
+                self.nofile = limit;
+            }
+            x if x == libc::RLIMIT_CORE as i32 => self.core = limit,
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// Guest descriptors live in this process, so a soft limit the
+    /// host wouldn't honour isn't stored. The ceiling is set by hand
+    /// here, because a CI host's soft and hard limits often agree and
+    /// the case would otherwise never discriminate.
+    #[test]
+    fn a_nofile_the_host_cant_back_isnt_stored() {
+        let mut limits = ResourceLimits::from_launcher(true);
+        limits.host_nofile = 8;
+        limits.nofile = ResourceLimit {
+            current: 8,
+            maximum: 64,
+        };
+        assert!(!limits.set(
+            libc::RLIMIT_NOFILE as i32,
+            ResourceLimit {
+                current: 9,
+                maximum: 64
+            }
+        ));
+        assert_eq!(limits.nofile.current, 8, "the refusal kept the limit");
+        assert!(limits.set(
+            libc::RLIMIT_NOFILE as i32,
+            ResourceLimit {
+                current: 8,
+                maximum: 32
+            }
+        ));
+        assert!(!limits.set(
+            libc::RLIMIT_AS as i32,
+            ResourceLimit {
+                current: 1,
+                maximum: 1
+            }
+        ));
+    }
+}

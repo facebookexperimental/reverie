@@ -667,7 +667,7 @@ pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>>(
     if socket_type & !(SOCK_TYPE_MASK | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) != 0 {
         return negative_errno(libc::EINVAL);
     }
-    let mut available = (0..guest_nofile_limit())
+    let mut available = (0..state_nofile_limit(state))
         .filter(|fd| !is_open_standard(state, *fd) && !state.files.copies().contains_key(fd));
     let (Some(first_reserved), Some(second_reserved)) = (available.next(), available.next()) else {
         return negative_errno(libc::EMFILE);
@@ -2539,7 +2539,7 @@ pub(super) fn install_received_rights(
             )
         })
         .collect();
-    let guest_fds = available_guest_fds_up_to(state, rights.len(), guest_nofile_limit());
+    let guest_fds = available_guest_fds_up_to(state, rights.len(), state_nofile_limit(state));
     let excess = rights.split_off(guest_fds.len().min(rights.len()));
     release_dropped_rights(
         state,

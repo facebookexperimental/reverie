@@ -38,11 +38,30 @@ pub(super) fn guest_nofile_limit() -> libc::c_int {
     let soft = libc::c_int::try_from(limit.rlim_cur).unwrap_or(libc::c_int::MAX);
     soft.min(GUEST_FD_TABLE_CAPACITY)
 }
+/// The bound for this guest. A standalone process has its own limits,
+/// seeded from the launcher's and changed by its own calls, so a
+/// lowered NOFILE really stops allocations. With a tool above it the
+/// host's limit stays the bound, exactly as before.
+pub(super) fn state_nofile_limit(state: &LoadedStaticElf) -> libc::c_int {
+    if state.extension_table.identity().is_none() {
+        return guest_nofile_limit();
+    }
+    let soft = state
+        .resource_limits
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .nofile
+        .current;
+    libc::c_int::try_from(soft)
+        .unwrap_or(libc::c_int::MAX)
+        .min(GUEST_FD_TABLE_CAPACITY)
+}
+
 /// Held while a retirement raises this process's soft `RLIMIT_NOFILE` for
 /// one `dup3` over a copy above it (`replace_copy` in fd_table.rs), and while
 /// the guest's limit is read (`guest_nofile_limit`), so that no guest
 /// allocation sees the raised value. Nothing is taken while it is held.
-pub(super) static NOFILE_LIMIT_ADJUSTMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static NOFILE_LIMIT_ADJUSTMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The one bound on tracked rights in flight, across every kind: the
 /// guest `RLIMIT_NOFILE`, as Linux counts a user's in-flight rights
 /// together. A case injects a small one, since a shared test process

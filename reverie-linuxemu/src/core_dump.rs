@@ -135,17 +135,17 @@ pub fn guest_writes_core(signal: libc::c_int, dumpable: bool) -> bool {
     if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } != 0 {
         return false;
     }
+    guest_writes_core_under(signal, dumpable, limit.rlim_cur)
+}
+
+/// The same decision under a guest's own soft `RLIMIT_CORE`, for a
+/// standalone process whose limits state carries.
+pub fn guest_writes_core_under(signal: libc::c_int, dumpable: bool, core_limit: u64) -> bool {
     // SAFETY: sysconf has no memory arguments.
     let Ok(page_size) = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) else {
         return false;
     };
-    linux_writes_core(
-        signal,
-        dumpable,
-        limit.rlim_cur,
-        host_core_pattern(),
-        page_size,
-    )
+    linux_writes_core(signal, dumpable, core_limit, host_core_pattern(), page_size)
 }
 
 #[cfg(test)]

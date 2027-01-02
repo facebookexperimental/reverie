@@ -71,6 +71,7 @@ fn executor_for_pid_2() -> ElfExecutor {
 /// effective set. The identity calls check that set, never the
 /// launcher's, so a test has to be able to choose it.
 fn executor_with_capabilities(effective: u64) -> ElfExecutor {
+    host_nofile_at_start();
     let mut builder =
         ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]));
     reverie_linuxemu_ext_standalone::register(&mut builder).expect("standalone handlers register");
@@ -524,5 +525,323 @@ fn a_capable_identity_change_ends_the_run_by_name() {
         )
         .0,
         errno(libc::EPERM)
+    );
+}
+
+fn write_limit(memory: &GuestMemory, address: u64, current: u64, maximum: u64) {
+    let mut bytes = current.to_ne_bytes().to_vec();
+    bytes.extend_from_slice(&maximum.to_ne_bytes());
+    memory.write_raw(address, &bytes).unwrap();
+}
+
+fn read_limit(memory: &GuestMemory, address: u64) -> (u64, u64) {
+    let mut bytes = [0; 16];
+    memory.read_raw(address, &mut bytes).unwrap();
+    (
+        u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
+        u64::from_ne_bytes(bytes[8..].try_into().unwrap()),
+    )
+}
+
+/// The host's descriptor limit before any standalone load raises it.
+/// Every executor in this process captures it first, so a case that
+/// runs later can't compare a guest against a limit another case moved.
+fn host_nofile_at_start() -> (u64, u64) {
+    static LIMIT: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| host_limit(libc::RLIMIT_NOFILE))
+}
+
+fn host_limit(resource: libc::__rlimit_resource_t) -> (u64, u64) {
+    // SAFETY: limit is writable for the call.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
+    (limit.rlim_cur, limit.rlim_max)
+}
+
+/// The limits builds read. NOFILE and CORE are the launcher's, because
+/// state enforces those; the stack is the layout's 8 MiB, whatever the
+/// launcher had, since that's what's mapped.
+#[test]
+fn standalone_limits_start_from_the_launcher_and_the_layout() {
+    let memory = guest_memory();
+    // Before the executor exists: a standalone load raises the host
+    // soft limit, so reading afterwards would compare against itself.
+    let host_nofile = host_nofile_at_start();
+    let mut executor = executor_for_pid_2();
+    for (resource, expected) in [
+        (libc::RLIMIT_NOFILE, {
+            let h = host_nofile;
+            (h.0.min(1 << 20), h.1.min(1 << 20))
+        }),
+        (libc::RLIMIT_CORE, host_limit(libc::RLIMIT_CORE)),
+        (libc::RLIMIT_STACK, (8 * 1024 * 1024, u64::MAX)),
+        // Finite on a real host, and unlimited would be invented.
+        (libc::RLIMIT_NICE, host_limit(libc::RLIMIT_NICE)),
+        (libc::RLIMIT_MEMLOCK, host_limit(libc::RLIMIT_MEMLOCK)),
+        (libc::RLIMIT_NPROC, host_limit(libc::RLIMIT_NPROC)),
+        (libc::RLIMIT_AS, host_limit(libc::RLIMIT_AS)),
+    ] {
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_prlimit64,
+                [0, resource as u64, 0, 0x800, 0, 0]
+            )
+            .0,
+            0,
+            "resource {resource}"
+        );
+        assert_eq!(read_limit(&memory, 0x800), expected, "resource {resource}");
+    }
+    // The legacy calls answer the same state.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getrlimit,
+            [libc::RLIMIT_STACK as u64, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(read_limit(&memory, 0x800).0, 8 * 1024 * 1024);
+}
+
+/// Linux's validation, and a lowered NOFILE that really bounds the
+/// descriptor table rather than decorating it.
+#[test]
+fn a_lowered_nofile_bounds_allocations_and_core_keeps_its_state() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    let host = host_nofile_at_start();
+    let nofile = (host.0.min(1 << 20), host.1.min(1 << 20));
+    for (args, expected) in [
+        ([0, 999, 0, 0x800, 0, 0], errno(libc::EINVAL)),
+        (
+            [999, libc::RLIMIT_NOFILE as u64, 0, 0x800, 0, 0],
+            errno(libc::ESRCH),
+        ),
+        (
+            [0, libc::RLIMIT_NOFILE as u64, 0, u64::MAX, 0, 0],
+            errno(libc::EFAULT),
+        ),
+    ] {
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_prlimit64, args).0,
+            expected,
+            "{args:?}"
+        );
+    }
+    // A thread naming itself gets its process's limits, since Linux
+    // looks the ID up as a task.
+    let mut thread = executor.thread_child(3).unwrap();
+    assert_eq!(
+        call(
+            &mut thread,
+            &memory,
+            libc::SYS_prlimit64,
+            [3, libc::RLIMIT_NOFILE as u64, 0, 0x800, 0, 0]
+        )
+        .0,
+        0
+    );
+    // The leader naming that sibling gets the same limits, because
+    // Linux accepts any thread ID here.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [3, libc::RLIMIT_NOFILE as u64, 0, 0x800, 0, 0]
+        )
+        .0,
+        0,
+        "a sibling thread's ID"
+    );
+    // A soft limit above the hard one is EINVAL; raising the hard one
+    // without CAP_SYS_RESOURCE is EPERM.
+    write_limit(&memory, 0x800, nofile.1.saturating_add(1), nofile.1);
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_NOFILE as u64, 0x800, 0, 0, 0]
+        )
+        .0,
+        errno(libc::EINVAL)
+    );
+    if nofile.1 != u64::MAX {
+        write_limit(&memory, 0x800, nofile.0, nofile.1 + 1);
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_prlimit64,
+                [0, libc::RLIMIT_NOFILE as u64, 0x800, 0, 0, 0]
+            )
+            .0,
+            errno(libc::EPERM)
+        );
+    }
+    // Lower it to 8. The old limit comes back, descriptors already
+    // open stay, and new allocations stop at the bound.
+    write_limit(&memory, 0x800, 8, nofile.1);
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_NOFILE as u64, 0x800, 0x900, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(read_limit(&memory, 0x900), nofile);
+    memory.write_raw(0x100, b"/dev/null\0").unwrap();
+    let mut opened = Vec::new();
+    loop {
+        let fd = call(
+            &mut executor,
+            &memory,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x100, libc::O_RDONLY as u64, 0, 0, 0],
+        )
+        .0;
+        if fd < 0 {
+            assert_eq!(
+                fd,
+                errno(libc::EMFILE),
+                "the lowered limit bounds allocations"
+            );
+            break;
+        }
+        assert!(fd < 8, "descriptor {fd} is at or above the lowered limit");
+        opened.push(fd);
+        assert!(opened.len() < 16, "allocations didn't stop");
+    }
+    // CORE is state too, so a value the host doesn't have reads
+    // back. A CI host's hard CORE limit is often zero, so this half
+    // runs with CAP_SYS_RESOURCE and raises the hard limit itself,
+    // which is the only way Linux would allow it either.
+    let mut executor = executor_with_capabilities(1 << 24);
+    write_limit(&memory, 0x800, 4096, u64::MAX);
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_setrlimit,
+            [libc::RLIMIT_CORE as u64, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_CORE as u64, 0, 0x900, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        read_limit(&memory, 0x900).0,
+        4096,
+        "a value the host doesn't have"
+    );
+    // A thread shares limits and a fork keeps its own.
+    let mut thread = executor.thread_child(3).unwrap();
+    write_limit(&memory, 0x800, 6, nofile.1);
+    assert_eq!(
+        call(
+            &mut thread,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_NOFILE as u64, 0x800, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_NOFILE as u64, 0, 0x900, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        read_limit(&memory, 0x900).0,
+        6,
+        "thread lowered it for its sibling"
+    );
+    let mut child = executor.fork_child(7, false, false).unwrap();
+    write_limit(&memory, 0x800, 5, nofile.1);
+    assert_eq!(
+        call(
+            &mut child,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_NOFILE as u64, 0x800, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_NOFILE as u64, 0, 0x900, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(read_limit(&memory, 0x900).0, 6, "fork kept its own copy");
+    // A limit nothing enforces yet isn't stored as decoration, and
+    // the refusal is typed: Linux would really make both changes, so
+    // a bare errno would hide them from the run's refusal list.
+    for resource in [libc::RLIMIT_AS, libc::RLIMIT_STACK] {
+        write_limit(&memory, 0x800, 1024 * 1024, 1024 * 1024);
+        let (result, refusal) = call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, resource as u64, 0x800, 0, 0, 0],
+        );
+        assert_eq!(result, errno(libc::ENOSYS), "resource {resource}");
+        assert_eq!(
+            operation(refusal),
+            Some(UnsupportedOperation::ResourceLimits),
+            "resource {resource} refused by name"
+        );
+    }
+    // The stack still reads as the layout's, so nothing was stored.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_STACK as u64, 0, 0x900, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(read_limit(&memory, 0x900).0, 8 * 1024 * 1024);
+    // A negative pid names nobody, as Linux has it.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_prlimit64,
+            [u64::MAX, libc::RLIMIT_NOFILE as u64, 0, 0x900, 0, 0]
+        )
+        .0,
+        errno(libc::ESRCH)
     );
 }

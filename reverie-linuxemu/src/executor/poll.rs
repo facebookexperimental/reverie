@@ -1286,7 +1286,7 @@ fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
     // Both Linux syscall entrypoints declare nfds as unsigned int, even on
     // x86-64 where the raw syscall register and host nfds_t are wider.
     let count = args[1] as u32 as usize;
-    if count > guest_nofile_limit() as usize {
+    if count > state_nofile_limit(state) as usize {
         return negative_errno(libc::EINVAL);
     }
     let Some(byte_length) = count.checked_mul(std::mem::size_of::<libc::pollfd>()) else {

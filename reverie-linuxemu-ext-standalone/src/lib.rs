@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use reverie_linuxemu::credentials::LauncherIdentity;
 use reverie_linuxemu::credentials::LauncherIdentityError;
+use reverie_linuxemu::credentials::ResourceLimit;
 use reverie_linuxemu::extension::Errno;
 use reverie_linuxemu::extension::ExtensionClone;
 use reverie_linuxemu::extension::ExtensionCtx;
@@ -294,6 +295,137 @@ fn setgroups(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review standalone resource limits, especially the
+// stack's layout number and the limits nothing enforces yet.
+
+const CAP_SYS_RESOURCE: u64 = 1 << 24;
+
+fn read_limit(ctx: &ExtensionCtx<'_>, address: u64) -> Option<ResourceLimit> {
+    let mut bytes = [0; 16];
+    ctx.read_exact(address, &mut bytes).ok()?;
+    Some(ResourceLimit {
+        current: u64::from_ne_bytes(bytes[..8].try_into().ok()?),
+        maximum: u64::from_ne_bytes(bytes[8..].try_into().ok()?),
+    })
+}
+
+fn write_limit(ctx: &ExtensionCtx<'_>, address: u64, limit: ResourceLimit) -> bool {
+    let mut bytes = limit.current.to_ne_bytes().to_vec();
+    bytes.extend_from_slice(&limit.maximum.to_ne_bytes());
+    ctx.copy_to_user(address, &bytes).is_ok()
+}
+
+/// One limit change in Linux's order: the resource, then the new
+/// limit's own shape, then permission to raise the hard one. A limit
+/// state doesn't carry refuses a real change rather than storing
+/// decoration, and AS and DATA are among those until the memory
+/// accounting settles.
+fn change_limit(
+    ctx: &mut ExtensionCtx<'_>,
+    resource: i32,
+    wanted: ResourceLimit,
+) -> Result<ResourceLimit, ExtensionOutcome> {
+    let mut limits = ctx
+        .resource_limits()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(previous) = limits.get(resource) else {
+        return Err(errno(libc::EINVAL));
+    };
+    if wanted.current > wanted.maximum {
+        return Err(errno(libc::EINVAL));
+    }
+    if wanted == previous {
+        return Ok(previous);
+    }
+    if resource == libc::RLIMIT_NOFILE as i32 && wanted.maximum > 1 << 20 {
+        return Err(errno(libc::EPERM));
+    }
+    if wanted.maximum > previous.maximum && ctx.effective_capabilities() & CAP_SYS_RESOURCE == 0 {
+        return Err(errno(libc::EPERM));
+    }
+    if limits.set(resource, wanted) {
+        Ok(previous)
+    } else {
+        // Linux would really make this change, so a bare errno would
+        // be a lie and the run's refusal list would never see it.
+        Err(ExtensionOutcome::Refused(UnsupportedRefusal::new(
+            UnsupportedOperation::ResourceLimits,
+            Errno::ENOSYS,
+            "a resource limit nothing enforces or the host can't back would change",
+        )))
+    }
+}
+
+fn prlimit64(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let pid = ctx.args()[0] as i32;
+    let resource = ctx.args()[1] as i32;
+    // Linux looks the ID up as a task, so any thread of this process
+    // names the same limits.
+    if pid != 0 && ctx.task_tgid(pid) != Some(ctx.pid()) {
+        if ctx.task_tgid(pid).is_none() {
+            return errno(libc::ESRCH);
+        }
+        // Another process of the run shares this identity, so Linux
+        // would allow it. The core keeps no table of other processes'
+        // limits yet, and that gap shouldn't read as ESRCH.
+        return ExtensionOutcome::Refused(UnsupportedRefusal::new(
+            UnsupportedOperation::ResourceLimits,
+            Errno::ENOSYS,
+            "another process's resource limits aren't kept yet",
+        ));
+    }
+    let previous = if ctx.args()[2] != 0 {
+        let Some(wanted) = read_limit(ctx, ctx.args()[2]) else {
+            return errno(libc::EFAULT);
+        };
+        match change_limit(ctx, resource, wanted) {
+            Ok(previous) => previous,
+            Err(outcome) => return outcome,
+        }
+    } else {
+        let limits = ctx
+            .resource_limits()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(previous) = limits.get(resource) else {
+            return errno(libc::EINVAL);
+        };
+        previous
+    };
+    if ctx.args()[3] != 0 && !write_limit(ctx, ctx.args()[3], previous) {
+        return errno(libc::EFAULT);
+    }
+    handled(0)
+}
+
+fn getrlimit(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let limits = ctx
+        .resource_limits()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(limit) = limits.get(ctx.args()[0] as i32) else {
+        return errno(libc::EINVAL);
+    };
+    drop(limits);
+    if write_limit(ctx, ctx.args()[1], limit) {
+        handled(0)
+    } else {
+        errno(libc::EFAULT)
+    }
+}
+
+fn setrlimit(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let Some(wanted) = read_limit(ctx, ctx.args()[1]) else {
+        return errno(libc::EFAULT);
+    };
+    match change_limit(ctx, ctx.args()[0] as i32, wanted) {
+        Ok(_) => handled(0),
+        Err(outcome) => outcome,
+    }
+}
+
 /// Registers the standalone handlers on `builder` and returns their
 /// slot. The builder has to be a standalone one, since these are
 /// exactly the calls a tool decides where a tool runs; a tool-hosted
@@ -323,6 +455,9 @@ pub fn register(
         (libc::SYS_setfsuid, setfsuid),
         (libc::SYS_setfsgid, setfsgid),
         (libc::SYS_setgroups, setgroups),
+        (libc::SYS_prlimit64, prlimit64),
+        (libc::SYS_getrlimit, getrlimit),
+        (libc::SYS_setrlimit, setrlimit),
     ] {
         builder.register_syscall(slot, number as u64, handler)?;
     }

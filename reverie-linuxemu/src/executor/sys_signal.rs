@@ -2404,7 +2404,9 @@ impl ElfExecutor {
     }
 
     pub fn force_signal_exit(&mut self, signal: libc::c_int) {
-        let Some(status) = terminating_signal_status(signal, self.current_dumpable()) else {
+        let Some(status) =
+            terminating_signal_status_for(&self.state, signal, self.current_dumpable())
+        else {
             return;
         };
         self.exit_status = Some(status);
@@ -3620,7 +3622,7 @@ fn send_signal(
 
     // SIGKILL can never be caught, blocked, or ignored.
     if signal == libc::SIGKILL {
-        return terminating_signal_status(signal, process_dumpable(state))
+        return terminating_signal_status_for(state, signal, process_dumpable(state))
             .map(|status| SyscallAction::Exit(status, PendingExitCause::Signal(signal)))
             .unwrap_or_else(|| refuse_signal(refusal, SignalRefusal::EXIT_STATUS));
     }
@@ -3848,7 +3850,7 @@ fn decide_thread_signal(
             if target != state.tid {
                 return refuse_signal(refusal, SignalRefusal::SIGKILL_SIBLING).into();
             }
-            return terminating_signal_status(signal, task.dumpable)
+            return terminating_signal_status_for(state, signal, task.dumpable)
                 .map(|status| SyscallAction::Exit(status, PendingExitCause::Signal(signal)))
                 .unwrap_or_else(|| refuse_signal(refusal, SignalRefusal::EXIT_STATUS))
                 .into();
@@ -4049,9 +4051,26 @@ pub(super) fn process_dumpable(state: &LoadedStaticElf) -> bool {
 
 /// The status of a death by `signal`, whose core flag says whether Linux
 /// would write a core for it (`crate::core_dump::guest_writes_core`).
-fn terminating_signal_status(signal: libc::c_int, dumpable: bool) -> Option<ExitStatus> {
+pub(super) fn terminating_signal_status_for(
+    state: &LoadedStaticElf,
+    signal: libc::c_int,
+    dumpable: bool,
+) -> Option<ExitStatus> {
     let signal_kind = Signal::try_from(signal).ok()?;
-    let core_dumped = crate::core_dump::guest_writes_core(signal, dumpable);
+    let core_dumped = if state.extension_table.identity().is_some() {
+        crate::core_dump::guest_writes_core_under(
+            signal,
+            dumpable,
+            state
+                .resource_limits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .core
+                .current,
+        )
+    } else {
+        crate::core_dump::guest_writes_core(signal, dumpable)
+    };
     Some(ExitStatus::Signaled(signal_kind, core_dumped))
 }
 

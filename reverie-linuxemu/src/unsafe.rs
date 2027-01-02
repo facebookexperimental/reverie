@@ -419,6 +419,36 @@ pub(crate) fn host_fchown(fd: std::os::unix::io::RawFd, uid: u32, gid: u32) -> s
     Ok(())
 }
 
+/// This process's limit for one resource, as the launcher had it.
+pub(crate) fn host_limit(resource: libc::__rlimit_resource_t) -> (u64, u64) {
+    // SAFETY: limit is writable for the call.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
+        return (u64::MAX, u64::MAX);
+    }
+    (limit.rlim_cur, limit.rlim_max)
+}
+
+/// Raise this process's soft descriptor limit to `soft`, keeping its
+/// hard limit. Guest descriptors are host descriptors here, so a
+/// guest raise the host didn't follow would hit the host's EMFILE.
+pub(crate) fn raise_host_nofile(soft: u64) -> u64 {
+    let (current, maximum) = host_limit(libc::RLIMIT_NOFILE);
+    let wanted = soft.min(maximum);
+    if wanted <= current {
+        return current;
+    }
+    let limit = libc::rlimit {
+        rlim_cur: wanted,
+        rlim_max: maximum,
+    };
+    // SAFETY: limit is live for the call and names only this process.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return current;
+    }
+    wanted
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;

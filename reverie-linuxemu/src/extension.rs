@@ -471,6 +471,8 @@ pub struct ExtensionCtx<'a> {
     pgid: i32,
     table: Arc<ExtensionTable>,
     effective_capabilities: u64,
+    limits: Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
+    lifecycle: Arc<std::sync::Mutex<crate::elf::TaskLifecycleTable>>,
     memory: ProviderMemory<'a>,
     state: &'a mut dyn ExtensionState,
 }
@@ -488,6 +490,8 @@ impl<'a> ExtensionCtx<'a> {
         let pgid = state.pgid;
         let table = state.extension_table.clone();
         let effective_capabilities = state.credentials.capability_effective;
+        let limits = state.resource_limits.clone();
+        let lifecycle = state.task_lifecycle.clone();
         let slot = state.extensions.get_mut(slot.get())?.as_deref_mut()?;
         Some(Self {
             number,
@@ -497,6 +501,8 @@ impl<'a> ExtensionCtx<'a> {
             pgid,
             table,
             effective_capabilities,
+            limits,
+            lifecycle,
             memory: ProviderMemory(memory),
             state: slot,
         })
@@ -536,6 +542,17 @@ impl<'a> ExtensionCtx<'a> {
         self.pgid
     }
 
+    /// The thread group a live task belongs to, or `None` where the
+    /// run has no such task. Linux looks most IDs up as tasks, so a
+    /// sibling thread's ID names its process.
+    pub fn task_tgid(&self, tid: i32) -> Option<i32> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tid)
+            .map(|task| task.tgid)
+    }
+
     /// Who a standalone guest is, and `None` where a tool hosts the
     /// run. Handlers for the identity calls only register in a
     /// standalone table, so they always find one.
@@ -548,6 +565,13 @@ impl<'a> ExtensionCtx<'a> {
     /// task, so a sibling's `capset` doesn't move it.
     pub const fn effective_capabilities(&self) -> u64 {
         self.effective_capabilities
+    }
+
+    /// This process's resource limits, which the core enforces from
+    /// inside descriptor allocation and core dumps. A handler changes
+    /// them here rather than keeping a second copy.
+    pub fn resource_limits(&self) -> &Arc<std::sync::Mutex<crate::credentials::ResourceLimits>> {
+        &self.limits
     }
 
     /// This task's own extension slot.
@@ -706,6 +730,11 @@ impl LoadedStaticElf {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_table_for_test(&mut self, table: Arc<ExtensionTable>) {
+        if table.identity().is_some() {
+            self.resource_limits = Arc::new(std::sync::Mutex::new(
+                crate::credentials::ResourceLimits::from_launcher(true),
+            ));
+        }
         self.extensions = table.new_slots();
         self.extension_table = table;
     }

@@ -206,6 +206,12 @@ pub enum UnsupportedOperation {
     /// call. Calls Linux itself refuses keep Linux's errno and aren't
     /// this refusal.
     Credentials,
+    /// A resource-limit change Linux would really make, on a backend
+    /// that doesn't enforce that resource or can't back the new value
+    /// with its own host resources. A backend that refuses one kept
+    /// every limit it had, so a later read never shows a value nothing
+    /// enforces. Changes Linux itself refuses keep Linux's errno.
+    ResourceLimits,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,

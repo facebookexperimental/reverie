@@ -1695,6 +1695,11 @@ pub struct LoadedStaticElf {
     pub pkey_zero_claimed: std::sync::Arc<AtomicBool>,
     /// Capability credentials (R1 Credentials group).
     pub credentials: Credentials,
+    /// This process's resource limits. Threads share them, a fork
+    /// takes a copy and exec keeps them, as Linux keeps `rlim` on the
+    /// thread group. The core reads them from inside descriptor
+    /// allocation and core dumps, so they can't live in an extension.
+    pub resource_limits: std::sync::Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
     // TODO-HUMAN-REVIEW(PR-235): Review virtual dumpability lifecycle semantics.
     // TODO(R1): join Credentials when the signal freeze lifts; frozen readers: executor/sys_signal.rs:3190,3260.
     pub dumpable: bool,
@@ -2327,6 +2332,12 @@ impl LoadedStaticElf {
                 self.pkey_zero_claimed.load(Ordering::SeqCst),
             )),
             credentials: self.credentials,
+            resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
+                *self
+                    .resource_limits
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            )),
             dumpable: self.dumpable,
             process_signals: std::sync::Arc::new(std::sync::Mutex::new(process_signals)),
             signal_transaction: Default::default(),
@@ -2564,6 +2575,7 @@ impl LoadedStaticElf {
         self.credentials.capability_bounding = capabilities.bounding;
         self.credentials.capability_ambient = capabilities.ambient;
         self.credentials.credential_root = previous.credentials.credential_root;
+        self.resource_limits = previous.resource_limits;
         self.dumpable = true;
         self.process_signals = std::sync::Arc::new(std::sync::Mutex::new(process_signals));
         self.signal_transaction = previous.signal_transaction;
@@ -3497,7 +3509,7 @@ fn load_executable(
         host_metadata_timestamps: false,
         tool_directory: None,
         extensions: table.new_slots(),
-        extension_table: table,
+        extension_table: table.clone(),
         thread_name,
         thread_group_leader_name: std::sync::Arc::new(std::sync::Mutex::new(thread_name)),
         thp_disabled: std::sync::Arc::new(AtomicU8::new(0)),
@@ -3511,6 +3523,9 @@ fn load_executable(
             capability_ambient: capabilities.ambient,
             credential_root: launcher.root,
         },
+        resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
+            crate::credentials::ResourceLimits::from_launcher(table.identity().is_some()),
+        )),
         dumpable: true,
         // The signals the launcher ignored stay ignored, as across exec.
         process_signals: std::sync::Arc::new(std::sync::Mutex::new(
