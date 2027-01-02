@@ -184,8 +184,8 @@ use pkeys::*;
 mod random;
 use random::*;
 mod time;
-use time::*;
 pub(crate) use time::monotonic_nanos;
+use time::*;
 mod sys_signal;
 pub use sys_signal::*;
 mod wait;
@@ -6801,9 +6801,7 @@ mod tests {
     /// writer it closed.
     #[test]
     fn sendfile_rejects_unusable_output_before_input_routing() {
-        if pidfd_test_run_isolated(
-            "sendfile_rejects_unusable_output_before_input_routing",
-        ) {
+        if pidfd_test_run_isolated("sendfile_rejects_unusable_output_before_input_routing") {
             return;
         }
         const HIGH_WORD: u64 = 0x5a5a_5a5a_0000_0000;
@@ -6987,9 +6985,7 @@ mod tests {
     /// writer it closed.
     #[test]
     fn sendfile_readonly_stdin_precedes_unsupported_input_routing() {
-        if pidfd_test_run_isolated(
-            "sendfile_readonly_stdin_precedes_unsupported_input_routing",
-        ) {
+        if pidfd_test_run_isolated("sendfile_readonly_stdin_precedes_unsupported_input_routing") {
             return;
         }
         let root = TestDir::new();
@@ -7181,9 +7177,7 @@ mod tests {
     /// writer it closed.
     #[test]
     fn sendfile_bad_outputs_preserve_regular_input_offset_errors() {
-        if pidfd_test_run_isolated(
-            "sendfile_bad_outputs_preserve_regular_input_offset_errors",
-        ) {
+        if pidfd_test_run_isolated("sendfile_bad_outputs_preserve_regular_input_offset_errors") {
             return;
         }
         const OFFSET: u64 = 0x100;
@@ -44488,7 +44482,12 @@ mod tests {
         const STATUS: u64 = 0x100;
         const USAGE: u64 = 0x200;
         let root = TestDir::new();
-        for low in [libc::WUNTRACED, libc::WCONTINUED, libc::WUNTRACED | libc::WCONTINUED, libc::WUNTRACED | libc::WCONTINUED | libc::WNOHANG] {
+        for low in [
+            libc::WUNTRACED,
+            libc::WCONTINUED,
+            libc::WUNTRACED | libc::WCONTINUED,
+            libc::WUNTRACED | libc::WCONTINUED | libc::WNOHANG,
+        ] {
             for high in [0, 0xdead_beef_u64 << 32] {
                 for selected in [7, u64::from(u32::MAX)] {
                     for terminal in [

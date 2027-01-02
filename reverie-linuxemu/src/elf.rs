@@ -3758,9 +3758,15 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             .map_err(Into::into)?;
     }
     let stack_mapped = user_space.stack_at_start(user_end - stack.pointer())?;
-    view.reserve_backing(memory_end - stack_mapped, stack_mapped, reverie::provider::Reserved::Stack)
+    view.reserve_backing(
+        memory_end - stack_mapped,
+        stack_mapped,
+        reverie::provider::Reserved::Stack,
+    )
+    .map_err(Into::into)?;
+    let stack_window = view
+        .map_stack_window(user_space.stack_room)
         .map_err(Into::into)?;
-    let stack_window = view.map_stack_window(user_space.stack_room).map_err(Into::into)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.

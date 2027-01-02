@@ -377,7 +377,13 @@ fn lifecycle_contract_kvm() {
                 .count();
             assert_eq!(
                 provider_entries,
-                if mode == Mode::Nothing { 0 } else if scenario.kind() == Kind::Exec { 2 } else { 1 },
+                if mode == Mode::Nothing {
+                    0
+                } else if scenario.kind() == Kind::Exec {
+                    2
+                } else {
+                    1
+                },
                 "KVM {} {} provider entries={provider_entries} for {:?}",
                 mode.name(),
                 scenario.name(),
