@@ -1,0 +1,69 @@
+# reverie-window
+
+Runs unmodified x86-64 Linux programs, and the processes they start, inside
+the calling process. There is no virtual machine, no `ptrace` and no second
+process. LinuxEmu (`reverie-linuxemu`) answers every system call the programs
+make, and none of them reaches the host kernel.
+
+```console
+$ reverie-window -- /bin/sh -c 'ls | cat'
+```
+
+This is a prototype. It shows that the approach can run real programs, and it
+doesn't confine them: run only programs you would run directly.
+
+## How it works
+
+- **Addresses.** The runner keeps the addresses from 0x10000 to 0x7d0000000000
+  free and is itself linked above them, at 0x7e0000000000. A guest's pages are
+  mapped there at the addresses the guest uses, each with the access the guest
+  gave it. LinuxEmu reads and writes the same pages through a mapping of its
+  own elsewhere.
+- **Leaving the guest.** A seccomp filter looks at the address each system call
+  comes from. A call from the guest's addresses, or from the kernel's old
+  `vsyscall` page, doesn't start: it raises `SIGSYS`. A fault raises its usual
+  signal. The handler runs on an alternate stack, puts the host's thread
+  pointer back, and returns to the host code that entered the guest. A thread
+  that runs guests blocks every other signal, so the runner's own signals go to
+  its main thread.
+- **Entering the guest.** The kernel saved the guest's whole state in the
+  signal's frame: every register, and all extended state the processor has,
+  AVX-512 included. The runner keeps a copy, puts the call's result in it, and
+  gives it to `rt_sigreturn`, which restores all of it at once.
+- **Processes.** Each guest process has a memory and a host thread of its own.
+  They share the one range of addresses, so one of them runs at a time. A
+  process that waits in a system call lets the others run. A `vfork` child runs
+  in its parent's memory while the parent waits.
+
+## What it needs
+
+- x86-64 Linux 5.9 or later, on a processor whose programs may set their
+  thread pointer themselves (`FSGSBASE`).
+- A finite stack limit. With `ulimit -s unlimited` Linux places libraries in
+  the range the guests need, and the runner refuses to start.
+
+## What it doesn't do yet
+
+- Guest threads. A program that starts one ends the run with a message.
+- Taking the processor away from a guest. One that computes without a system
+  call keeps the others waiting until its next one. No signal reaches it before
+  that, not even one from its own `alarm`, and a run doesn't end before all of
+  its processes have. Guests don't wait in a line for their turn either, so one
+  that makes many short calls can hold the others back for a while.
+- Runs that repeat. Besides the clock, `CPUID`, `RDTSC` and `RDRAND` give a
+  guest the host's answers, and the order in which processes run is the host's
+  too.
+- Interrupting a system call. A signal for a process that waits in one is
+  handled when the call has ended by itself. On Linux the handler runs at once,
+  and the call fails with `EINTR` or starts again.
+- Signals from one process to another. LinuxEmu refuses to send them.
+- More than 1 GiB of memory for a process. A program can map about 800 MiB of
+  it.
+- Guard pages set with `MADV_GUARD_INSTALL`, which stay accessible.
+
+## Options
+
+- `--refusals PATH` writes the system calls that LinuxEmu refused, one line for
+  each kind. An empty file means a clean run. A run with refusals exits 125.
+- `--counts` prints how often guests were entered, how often that changed the
+  process that runs, and how many ranges were mapped or unmapped for it.

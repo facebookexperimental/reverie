@@ -1403,6 +1403,112 @@ rust_library(
     ],
 )
 
+# The runner's library: guest processes over reverie-window-core and LinuxEmu.
+rust_library(
+    name = "reverie-window",
+    srcs = glob(
+        ["reverie-window/src/**/*.rs"],
+        exclude = ["reverie-window/src/main.rs"],
+    ),
+    autocargo = {
+        "cargo_toml_config": {
+            "package": {
+                "description": "Runs Linux guests in the calling process, over LinuxEmu, with no virtual machine and no tracer.",
+            },
+        },
+        "cargo_toml_dir": "reverie-window",
+    },
+    named_deps = {"reverie": ":reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:futures",
+        "fbsource//third-party/rust:libc",
+        ":reverie-kvm-core",
+        ":reverie-linuxemu",
+        ":reverie-linuxemu-ext-procfs",
+        ":reverie-linuxemu-ext-standalone",
+        ":reverie-window-core",
+        "//hermetic_infra/reverie/reverie-signal:reverie-signal",
+    ],
+)
+
+rust_binary(
+    name = "reverie-window-runner",
+    srcs = ["reverie-window/src/main.rs"],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_window_runner",
+    crate_root = "reverie-window/src/main.rs",
+    # The guests use every address below 0x7d0000000000, so the runner is a
+    # fixed-address program above them (reverie-window/build.rs for Cargo).
+    # Its code stays position-independent, which reaches any address. The
+    # linker itself is told, since the compiler driver's -pie comes later.
+    link_style = "static_pic",
+    linker_flags = [
+        "-Wl,--no-pie",
+        "-Wl,--image-base=0x7e0000000000",
+    ],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    unittests = False,
+    deps = [
+        ":reverie-linuxemu",
+        ":reverie-window",
+    ],
+)
+
+# reverie-window's Cargo integration tests: the runner over the test binary
+# itself as a guest, and over this machine's own programs, each compared with
+# its native run. They need no KVM device.
+rust_unittest(
+    name = "reverie-window-guests-test",
+    srcs = ["reverie-window/tests/guests.rs"],
+    # As a guest this binary has to have one thread, which fbcode's jemalloc
+    # doesn't promise, and no libraries but the system's: the runner doesn't
+    # tell a program its own path yet, so $ORIGIN means nothing to its loader.
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "guests",
+    crate_root = "reverie-window/tests/guests.rs",
+    link_style = "static_pic",
+    resources = [":reverie-window-runner"],
+    # Read by env! at compile time, and project-relative like the paths of
+    # :reverie-ptrace-unittest.
+    rustc_flags = ["--env-set=CARGO_BIN_EXE_reverie-window=$(location :reverie-window-runner)"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":reverie-window-core",
+    ],
+)
+
+rust_unittest(
+    name = "reverie-window-programs-test",
+    srcs = ["reverie-window/tests/programs.rs"],
+    autocargo = {"ignore_rule": True},
+    crate = "programs",
+    crate_root = "reverie-window/tests/programs.rs",
+    resources = [":reverie-window-runner"],
+    # Read by env! at compile time, and project-relative like the paths of
+    # :reverie-ptrace-unittest.
+    rustc_flags = ["--env-set=CARGO_BIN_EXE_reverie-window=$(location :reverie-window-runner)"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = ["fbsource//third-party/rust:libc"],
+)
+
 rust_library(
     name = "reverie-kvm",
     srcs = glob([

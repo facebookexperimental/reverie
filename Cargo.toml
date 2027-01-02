@@ -39,6 +39,7 @@ members = [
     "reverie-syscalls",
     "reverie-test-support",
     "reverie-util",
+    "reverie-window",
     "reverie-window-core",
     "safeptrace",
 ]

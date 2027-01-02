@@ -1,0 +1,25 @@
+[package]
+name = "reverie-window"
+description = "Runs Linux guests in the calling process, over LinuxEmu, with no virtual machine and no tracer."
+version = "0.5.8"
+authors = ["Meta Platforms"]
+edition = "2024"
+repository = "https://github.com/facebookexperimental/reverie"
+license = "BSD-2-Clause"
+readme = "README.md"
+homepage = "https://hermetic-infra.org"
+documentation = "https://docs.rs/reverie-window"
+keywords = ["linux", "emulation", "instrumentation"]
+categories = ["development-tools::debugging", "os::linux-apis"]
+build = "build.rs"
+
+[dependencies]
+futures = { version = "0.3.31", features = ["async-await"] }
+libc = "0.2.186"
+reverie = { version = "0.5.8", path = "../reverie", package = "reverie-core" }
+reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core" }
+reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu" }
+reverie-linuxemu-ext-procfs = { version = "0.5.8", path = "../reverie-linuxemu-ext-procfs" }
+reverie-linuxemu-ext-standalone = { version = "0.5.8", path = "../reverie-linuxemu-ext-standalone" }
+reverie-signal = { version = "0.5.8", path = "../reverie-signal" }
+reverie-window-core = { version = "0.5.8", path = "../reverie-window-core" }

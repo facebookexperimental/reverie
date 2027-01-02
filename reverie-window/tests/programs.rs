@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! This machine's own programs, run as guests and natively.
+
+#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
+
+const RUNNER: &str = env!("CARGO_BIN_EXE_reverie-window");
+
+fn finish(command: &mut Command) -> Output {
+    command
+        .stdin(Stdio::null())
+        .output()
+        .expect("start the program")
+}
+
+/// Runs `script` in a shell, as a guest.
+fn guest(script: &str) -> Output {
+    finish(Command::new(RUNNER).args(["--", "/bin/sh", "-c", script]))
+}
+
+/// Runs `script` in a shell, as a guest and natively, and compares all they
+/// say and how they end. The runner names a system call that LinuxEmu refused
+/// in its error output, so equal runs are also runs without one.
+#[track_caller]
+fn runs_as_natively(script: &str) {
+    let native = finish(Command::new("/bin/sh").args(["-c", script]));
+    assert_eq!(guest(script), native, "{script}");
+}
+
+#[test]
+fn a_pipeline_of_programs() {
+    runs_as_natively("ls / | sort -r | cat");
+}
+
+#[test]
+fn a_shell_collects_what_its_children_say() {
+    runs_as_natively("(exit 3); echo $?; x=$(echo a | tr a b); echo $x; no-such-program; echo $?");
+}
+
+/// The two ends of the pipe wait for each other again and again, and each
+/// wait shows the other's memory at the same addresses.
+#[test]
+fn guests_take_turns() {
+    runs_as_natively(
+        "i=0; while [ $i -lt 300 ]; do echo $i; i=$((i + 1)); done |
+         while read number; do echo got $number; done",
+    );
+}
+
+#[test]
+fn a_fatal_signal_gives_the_shells_exit_code() {
+    let output = guest("kill -SEGV $$");
+    assert_eq!(
+        output.status.code(),
+        Some(128 + libc::SIGSEGV),
+        "{output:?}"
+    );
+}

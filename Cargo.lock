@@ -1777,6 +1777,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "reverie-window"
+version = "0.5.8"
+dependencies = [
+ "futures 0.3.34",
+ "libc",
+ "reverie-core",
+ "reverie-kvm-core",
+ "reverie-linuxemu",
+ "reverie-linuxemu-ext-procfs",
+ "reverie-linuxemu-ext-standalone",
+ "reverie-signal",
+ "reverie-window-core",
+]
+
+[[package]]
 name = "reverie-window-core"
 version = "0.5.8"
 dependencies = [
