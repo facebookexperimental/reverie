@@ -21,6 +21,10 @@ fn inert_fixture(name: &str, body: impl FnOnce()) {
             "--test-threads=1",
         ])
         .env(FIXTURE, name)
+        // Buck's jemalloc likely starts its background thread between the
+        // resource counts, which failed these cases 28 times with one
+        // extra task and nothing else changed.
+        .env("MALLOC_CONF", "background_thread:false")
         .output()
         .unwrap();
     assert!(
