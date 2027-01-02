@@ -2426,3 +2426,28 @@ fn linuxemu_kvm_core_dependency_stays_named() {
     assert!(!dispatch.contains("Error = crate::Error"));
     assert!(dispatch.contains("RunMemoryError"));
 }
+
+#[test]
+fn the_second_memory_suite_runs_its_named_dispatch_table() {
+    let mut memory = TestMemory::for_loading();
+    let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
+    let mut state =
+        crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir())
+            .unwrap();
+    for (name, number) in [
+        ("brk", libc::SYS_brk),
+        ("getpid", libc::SYS_getpid),
+        ("gettid", libc::SYS_gettid),
+        ("getuid", libc::SYS_getuid),
+        ("getgid", libc::SYS_getgid),
+    ] {
+        let request = crate::SyscallRequest::new(number as u64, [0; 6]);
+        assert!(
+            matches!(
+                execute_basic_syscall(&mut memory, &mut state, &request),
+                SyscallAction::Continue { .. }
+            ),
+            "{name} didn't continue on the second memory"
+        );
+    }
+}
