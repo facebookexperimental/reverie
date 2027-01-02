@@ -135,8 +135,8 @@ impl ChildStartGate {
 
 #[derive(Default)]
 pub(super) struct OwnedChildProcesses {
-    pub(super) pending: std::collections::BTreeMap<i32, PendingProcess>,
-    pub(super) completed: Vec<ChildProcessHandle>,
+    pub(crate) pending: std::collections::BTreeMap<i32, PendingProcess>,
+    pub(crate) completed: Vec<ChildProcessHandle>,
 }
 
 pub(super) struct PendingProcess {
@@ -3052,7 +3052,7 @@ impl ElfExecutor {
 pub struct AbandonedRuns {
     pub(super) abandoned: bool,
     pub(super) reaper: Option<DroppedRunReaper>,
-    pub(super) roots: Vec<ElfExecutor>,
+    pub(super) roots: Vec<Box<dyn ParkedRoot>>,
 }
 
 impl AbandonedRuns {
@@ -3109,6 +3109,42 @@ impl AbandonedRuns {
             terminal: Vec::new(),
         });
         true
+    }
+}
+
+/// A dropped run's root as its reaper sees it. Retirement needs to join the
+/// children and then drop the owner; it doesn't need the executor type, so
+/// M4 can move address-space ownership without moving the reaper.
+pub(crate) trait ParkedRoot: Send {
+    fn join_after_failure(&mut self);
+    #[cfg(test)]
+    fn parked_children(&self) -> ParkedChildren;
+}
+
+#[cfg(test)]
+pub(crate) struct ParkedChildren {
+    pub(crate) pending: Vec<i32>,
+    pub(crate) completed: usize,
+    pub(crate) orphans: Vec<i32>,
+}
+
+impl ParkedRoot for ElfExecutor {
+    fn join_after_failure(&mut self) {
+        let _ = self.join_child_processes_after_failure();
+    }
+    #[cfg(test)]
+    fn parked_children(&self) -> ParkedChildren {
+        ParkedChildren {
+            pending: self.pending_processes.keys().copied().collect(),
+            completed: self.completed_processes.len(),
+            orphans: self
+                .namespace_orphanage
+                .lock()
+                .expect("the orphanage lock must not be poisoned")
+                .keys()
+                .copied()
+                .collect(),
+        }
     }
 }
 
@@ -3281,7 +3317,7 @@ impl Drop for RunningRoot {
             executor.release_files_on_exit();
             let mut runs = AbandonedRuns::lock(&self.runs);
             runs.abandon(&self.reaper);
-            runs.roots.push(executor);
+            runs.roots.push(Box::new(executor));
         }
     }
 }
@@ -3291,7 +3327,7 @@ impl Drop for RunningRoot {
 /// panics can be retried without dropping, and so detaching, anything.
 pub(crate) struct Retirement {
     pub(super) workers: Option<Arc<dyn GuestWorkers>>,
-    pub(super) roots: Vec<ElfExecutor>,
+    pub(super) roots: Vec<Box<dyn ParkedRoot>>,
     pub(super) terminal: Vec<ChildThread>,
 }
 
@@ -3316,7 +3352,7 @@ impl Retirement {
             reaper.injected_panic();
             // No caller remains to receive a dropped run's result. A child's
             // panic payload is already retained by its run.
-            let _ = root.join_child_processes_after_failure();
+            root.join_after_failure();
             drop(self.roots.remove(0));
         }
     }

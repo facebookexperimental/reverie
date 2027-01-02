@@ -1,0 +1,1 @@
+- LinuxEmu's dropped-run reaper now holds roots through a private trait, so retirement doesn't depend on the executor's concrete type.

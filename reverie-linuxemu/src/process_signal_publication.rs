@@ -5529,9 +5529,9 @@ mod tests {
                 1,
                 "{case}: the dropped run's root was not parked"
             );
-            let root = &parked.roots[0];
+            let root = parked.roots[0].parked_children();
             assert_eq!(
-                root.pending_processes.keys().copied().collect::<Vec<_>>(),
+                root.pending,
                 if matches!(awaited, AwaitedChild::Pending) {
                     vec![6]
                 } else {
@@ -5540,17 +5540,12 @@ mod tests {
                 "{case}: the dropped join lost a pending child",
             );
             assert_eq!(
-                root.completed_processes.len(),
+                root.completed,
                 usize::from(!matches!(awaited, AwaitedChild::Orphan)),
                 "{case}: the dropped join lost a collected child",
             );
             assert_eq!(
-                root.namespace_orphanage
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .copied()
-                    .collect::<Vec<_>>(),
+                root.orphans,
                 vec![8],
                 "{case}: the dropped join lost an orphan",
             );
@@ -5875,7 +5870,10 @@ mod tests {
         shared.lock().inject_panics = inject_panics;
         reaper.adopt(super::super::Retirement {
             workers: None,
-            roots,
+            roots: roots
+                .into_iter()
+                .map(|root| Box::new(root) as Box<dyn super::super::ParkedRoot>)
+                .collect(),
             terminal: Vec::new(),
         });
         drop(reaper);
