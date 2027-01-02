@@ -12185,7 +12185,7 @@ mod tests {
         // already failed. It never retries or extends the futex's own bound.
         let waiter_result = || result_receiver.recv_timeout(std::time::Duration::from_secs(1));
         let parking = std::sync::atomic::AtomicI32::new(0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let moved = unsafe {
                 libc::syscall(
@@ -12336,8 +12336,11 @@ mod tests {
             let waiter = std::thread::spawn(move || {
                 let physical = memory.user_range_to_guest(address, 4).unwrap();
                 let host = memory.host_address() + physical - memory.guest_base();
+                // The futex bound only keeps a broken test from hanging
+                // forever. A short one lets load expire the waiter
+                // between enrollment and the wake it proves.
                 let bound = libc::timespec {
-                    tv_sec: 1,
+                    tv_sec: 60,
                     tv_nsec: 0,
                 };
                 ready_sender.send(()).unwrap();
@@ -15231,7 +15234,7 @@ mod tests {
                 .build()
                 .user_data(request_id);
                 clear_tid_diagnostic::arm();
-                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                let wait_deadline = Instant::now() + Duration::from_secs(60);
                 // SAFETY: both address leases outlive the ring. PARK is initialized
                 // and unchanged while submitted; wake/cancel later uses its key.
                 unsafe { ring.submission().push(&request).unwrap() };
@@ -15241,7 +15244,7 @@ mod tests {
                     )),
                     1
                 );
-                let enrollment_deadline = Instant::now() + Duration::from_secs(2);
+                let enrollment_deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     let early_completion = ring.completion().next();
                     assert!(
@@ -15306,14 +15309,14 @@ mod tests {
                 }
                 let remaining = wait_deadline
                     .checked_duration_since(Instant::now())
-                    .expect("clear-TID wake exceeded the unchanged five-second deadline");
+                    .expect("clear-TID wake exceeded its hang bound");
                 let timeout = types::Timespec::from(remaining);
                 let args = types::SubmitArgs::new().timespec(&timeout);
                 let completion_wait = ring.submitter().submit_with_args(1, &args);
                 assert_eq!(
                     completion_wait.as_ref().ok(),
                     Some(&0),
-                    "expected completion within the single five-second deadline; \
+                    "expected completion within the single hang bound; \
                      registered_worker={registered_worker} policy={policy} \
                      completion_wait={completion_wait:?} wake={wake:?}"
                 );

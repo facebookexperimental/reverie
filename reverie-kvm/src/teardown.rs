@@ -691,6 +691,26 @@ mod tests {
             .map(str::to_owned)
     }
 
+    /// Whether two descriptors name one open file description.
+    /// Anon-inode descriptors all share one inode, so metadata can't
+    /// answer this; `kcmp(KCMP_FILE)` can. A closed descriptor gives
+    /// no answer and isn't the same file.
+    fn same_open_file(left: RawFd, right: RawFd) -> bool {
+        // SAFETY: getpid reads only this process's identity, and kcmp
+        // only compares two descriptors of this process.
+        let pid = libc::c_long::from(unsafe { libc::getpid() });
+        unsafe {
+            libc::syscall(
+                libc::SYS_kcmp,
+                pid,
+                pid,
+                0 as libc::c_long,
+                libc::c_long::from(left),
+                libc::c_long::from(right),
+            ) == 0
+        }
+    }
+
     #[derive(Default)]
     struct RecordingSink {
         bundles: Mutex<Vec<(OwnedFd, OwnedFd)>>,
@@ -707,9 +727,9 @@ mod tests {
 
     /// A dropped backend hands the sink live duplicates: the VM stays
     /// open in the sink after the backend is gone, and closing the
-    /// sink's copies is what finally removes it. Descriptor numbers are
-    /// checked individually so parallel tests creating their own VMs
-    /// cannot disturb this one.
+    /// sink's copies closes those descriptors. Open-file-description
+    /// identity keeps parallel tests creating their own VMs from
+    /// disturbing this one when a number is reused.
     #[test]
     fn backend_drop_defers_vm_close_to_the_sink() {
         let sink = Arc::new(RecordingSink::default());
@@ -732,15 +752,63 @@ mod tests {
         let vm_target = fd_target(vm_fd).expect("adopted vm fd closed early");
         assert!(vcpu_target.contains("kvm"), "vcpu fd target: {vcpu_target}");
         assert!(vm_target.contains("kvm-vm"), "vm fd target: {vm_target}");
-        // Closing the adopted copies is the last close: the VM goes away.
+        let vm_dup = {
+            use std::os::fd::BorrowedFd;
+            // SAFETY: the sink still owns vm_fd here.
+            unsafe { BorrowedFd::borrow_raw(vm_fd) }
+                .try_clone_to_owned()
+                .expect("duplicate adopted vm fd")
+        };
+        assert!(same_open_file(vm_fd, vm_dup.as_raw_fd()));
+        // Closing the adopted copies must close those descriptors. The
+        // duplicate keeps the VM itself alive only for this identity
+        // check, then goes away with the test.
         sink.bundles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        // Another parallel test may reuse this number for its own VM or
+        // another anon-inode descriptor before the check. Either way it
+        // isn't this VM's open file description.
         assert!(
-            fd_target(vm_fd).is_none_or(|target| !target.contains("kvm-vm")),
+            !same_open_file(vm_fd, vm_dup.as_raw_fd()),
             "vm fd still open after the sink closed it"
         );
+    }
+
+    /// The identity check itself, with the reuse planted safely in a
+    /// child: one anon-inode descriptor closes, another takes its exact
+    /// number, and kcmp still tells them apart.
+    #[test]
+    fn same_open_file_tells_reused_anon_inode_numbers_apart() {
+        // SAFETY: the child only opens and closes its own descriptors,
+        // then _exits without unwinding into the test harness.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            let ok = (|| {
+                // SAFETY: eventfd, fcntl and close take only integers.
+                unsafe {
+                    let first = libc::eventfd(0, libc::EFD_CLOEXEC);
+                    if first < 0 {
+                        return false;
+                    }
+                    let dup = libc::fcntl(first, libc::F_DUPFD_CLOEXEC, 0);
+                    if dup < 0 || !same_open_file(first, dup) {
+                        return false;
+                    }
+                    libc::close(first);
+                    let second = libc::eventfd(0, libc::EFD_CLOEXEC);
+                    second == first && !same_open_file(second, dup)
+                }
+            })();
+            // SAFETY: terminate the child immediately with the verdict.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        // SAFETY: wait for the exact child created above.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 
     /// A host-fork copy holds the reaper's queue and counts but none of

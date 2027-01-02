@@ -10,9 +10,13 @@ use super::*;
 #[test]
 fn shared_coherence_and_mapping_lifetime_match_native() {
     const TEST: &str = "msync_lifecycle::shared_coherence_and_mapping_lifetime_match_native";
-    // Keep the existing deadline and require libtest's exact completion record;
-    // a successful zero-test child is not evidence that the fixture executed.
-    if !leader_self_exec_bounded(TEST) {
+    // CPU decides this case, because load once starved it for the whole
+    // shared 30 s wall while it used 0.54 CPU-s and kept progressing.
+    // Passing runs use 0.39-0.47 CPU-s. Integral CPU seconds explain 2;
+    // the helper's 8x wall would still let a hot host decide the case
+    // before the CPU cap can, so 300 s only bounds a true hang.
+    // Libtest's exact completion record is still required.
+    if !leader_self_exec_bounded_capped(TEST, 2, 300) {
         return;
     }
     let directory = TestDirectory::new();
