@@ -297,8 +297,36 @@ enum InstallSource {
     /// A new shared view of the slice's backing, after first copying the
     /// target range's current bytes into that backing.
     CurrentContents,
-    /// A duplicate of this exact installed source VMA (fork only).
+    /// A duplicate of the installed source VMA at this address, over the
+    /// whole slice (fork only).
     Inherited(NonNull<u8>),
+}
+
+/// Consecutive shared pages a fork's child inherits with one publication:
+/// one object's, at consecutive offsets and with the same access.
+struct InheritedRun {
+    page: u64,
+    slice: BackingSlice,
+    /// The first page's view in the parent.
+    source: NonNull<u8>,
+    permissions: Option<(bool, bool)>,
+}
+
+impl InheritedRun {
+    /// Whether `page` continues this run. One publication maps a backing, and
+    /// all of it alike, so the views of one backing's pages differ in nothing
+    /// but their offsets, whatever was mapped over some of them since.
+    fn takes(
+        &self,
+        page: u64,
+        installed: &InstalledBackingPage,
+        permissions: Option<(bool, bool)>,
+    ) -> bool {
+        page == self.page + (self.slice.length / PAGE_SIZE) as u64
+            && Arc::ptr_eq(&installed._slice.backing, &self.slice.backing)
+            && installed._slice.offset == self.slice.offset + self.slice.length
+            && permissions == self.permissions
+    }
 }
 
 pub struct PrivateRangePlan<'a> {
@@ -1177,7 +1205,8 @@ impl GuestMemory {
         };
         let mut buffer = vec![0; (1024 * 1024).min(self.len())];
         let mut cursor = self.guest_base();
-        let mut inherited = Vec::new();
+        let mut inherited: Vec<InheritedRun> = Vec::new();
+        let mut guarded = Vec::new();
         for (&page, installed) in &parent_state.backing_pages {
             if !installed._slice.backing.kind.retained_shared() {
                 continue;
@@ -1191,8 +1220,30 @@ impl GuestMemory {
                 address,
                 &mut buffer,
             )?;
-            inherited.push((page, installed.clone()));
             cursor = address + PAGE_SIZE as u64;
+            let state = parent_state.pages.get(&page).copied();
+            // A guard page publishes with its access under the guard, and
+            // takes its guard back below: Linux copies guard markers into a
+            // fork's child (`copy_nonpresent_pte`, mm/memory.c).
+            if state.is_some_and(|state| state.is_guarded()) {
+                guarded.push(page);
+            }
+            let permissions = state.map(|state| match state.unguarded() {
+                UserPageState::Accessible { writable, .. } => (true, writable),
+                _ => (false, false),
+            });
+            if let Some(run) = inherited.last_mut()
+                && run.takes(page, installed, permissions)
+            {
+                run.slice.length += PAGE_SIZE;
+            } else {
+                inherited.push(InheritedRun {
+                    page,
+                    slice: installed._slice.clone(),
+                    source: installed.mapping,
+                    permissions,
+                });
+            }
         }
         self.copy_private_snapshot_interval(
             authority.closed.as_ref().unwrap(),
@@ -1202,7 +1253,7 @@ impl GuestMemory {
             self.guest_end(),
             &mut buffer,
         )?;
-        let mut child_state = parent_state.clone();
+        let mut child_state = parent_state;
         // A fork's child is another address space: it starts with the
         // parent's stack-window record, and the two record their own changes,
         // those the publications below make in the child included.
@@ -1213,63 +1264,21 @@ impl GuestMemory {
         // installed pointers are recreated only from actual child syscall results.
         child_state.backing_pages.clear_noting_keys();
         *child.mapping.address_space.lock().unwrap() = child_state;
-        // A guard page publishes with its access under the guard, and takes
-        // its guard back below: Linux copies guard markers into a fork's
-        // child (`copy_nonpresent_pte`, mm/memory.c).
-        let permissions =
-            |page: u64| match parent_state.pages.get(&page).map(|state| state.unguarded()) {
-                Some(UserPageState::Accessible { writable, .. }) => Some((true, writable)),
-                Some(_) => Some((false, false)),
-                None => None,
-            };
-        let guarded: Vec<u64> = inherited
-            .iter()
-            .map(|(page, _)| *page)
-            .filter(|page| {
-                parent_state
-                    .pages
-                    .get(page)
-                    .is_some_and(|state| state.is_guarded())
-            })
-            .collect();
-        let mut inherited = inherited.into_iter().peekable();
-        while let Some((page, installed)) = inherited.next() {
-            if installed._slice.backing.kind == BackingKind::SharedAnonymous {
+        for run in inherited {
+            let source = if run.slice.backing.kind == BackingKind::SharedAnonymous {
                 // The backend owns this memfd and never seals it, so a fresh
-                // shared view of the same pages is the same object. Map a run
-                // of consecutive pages of one object with one publication.
-                let mut slice = installed._slice;
-                let mut pages = 1;
-                while let Some((next, following)) = inherited.peek()
-                    && *next == page + pages
-                    && Arc::ptr_eq(&following._slice.backing, &slice.backing)
-                    && following._slice.offset == slice.offset + slice.length
-                    && permissions(*next) == permissions(page)
-                {
-                    slice.length += following._slice.length;
-                    pages += 1;
-                    inherited.next();
-                }
-                child.publish_range_from(
-                    child.allocation_guard(),
-                    page * PAGE_SIZE as u64,
-                    slice,
-                    permissions(page),
-                    None,
-                    InstallSource::Fresh,
-                    None,
-                )?;
-                continue;
-            }
-            // A page is always contained in one existing host VMA. Do not
-            // merge numerically adjacent publications into an unproved VMA.
+                // shared view of the same pages is the same object.
+                InstallSource::Fresh
+            } else {
+                InstallSource::Inherited(run.source)
+            };
             child.publish_range_from(
                 child.allocation_guard(),
-                page * PAGE_SIZE as u64,
-                installed._slice,
-                permissions(page),
+                run.page * PAGE_SIZE as u64,
+                run.slice,
+                run.permissions,
                 None,
-                InstallSource::Inherited(installed.mapping),
+                source,
                 None,
             )?;
         }
@@ -1762,7 +1771,9 @@ impl GuestMemory {
         // retaining its vm_file, vm_pgoff and flags. Unlike a fresh mmap, it
         // preserves an existing writable view after F_SEAL_FUTURE_WRITE.
         // https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/mm/mremap.c#L1683
-        // SAFETY: parent Closed+allocation retain this exact one-page source;
+        // The length is the caller's alone: a run whose source VMA has been
+        // split since it was mapped is duplicated whole.
+        // SAFETY: parent Closed+allocation retain the source's first page;
         // target belongs to the child's preallocated ownership ledger. FIXED
         // can unmap target before a later failure, so the caller marked it
         // ambiguous before entering this syscall and never retries that hole.
@@ -2878,6 +2889,79 @@ mod tests {
         }
     }
 
+    /// A fork duplicates a view once for each run of one mapping's pages with
+    /// one access. A page mapped over, a page whose access was changed and
+    /// another mapping of the file's next page each end a run, and every page
+    /// of the child is the page of the file it is in the parent.
+    #[test]
+    fn a_fork_duplicates_each_run_of_a_view_once() {
+        let mut memory = fixture(9);
+        let original = file(8);
+        install(&memory, &original, BASE + P, 6, P);
+        install(&memory, &original, BASE + 7 * P, 1, 7 * P);
+        replace(&memory, BASE + 3 * P, 1, Some(b"private"), true);
+        memory
+            .map_user_permissions(BASE + 5 * P, P, true, false)
+            .unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = calls.clone();
+        memory.test_shared_map = Some(Arc::new(move |target, length| {
+            record.lock().unwrap().push((target, length));
+            None
+        }));
+        let runs = |child: &GuestMemory| -> Vec<(usize, usize)> {
+            let base = child.mapping.base_address;
+            std::mem::take(&mut *calls.lock().unwrap())
+                .into_iter()
+                .map(|(target, length)| ((target - base) / PAGE_SIZE, length / PAGE_SIZE))
+                .collect()
+        };
+        let same_pages = |child: &GuestMemory, mark: u8| {
+            for page in [1, 2, 4, 5, 6, 7] {
+                let value = [mark, page as u8];
+                child.write_raw(BASE + page * P + 9, &value).unwrap();
+                assert_eq!(bytes(&original, page * P + 9, 2), value, "page {page}");
+                assert_eq!(read(&memory, BASE + page * P + 9, 2), value, "page {page}");
+            }
+            assert_eq!(read(child, BASE + 3 * P, 7), b"private");
+        };
+        let child = memory.snapshot().unwrap();
+        assert_eq!(runs(&child), [(1, 2), (4, 1), (5, 1), (6, 1), (7, 1)]);
+        same_pages(&child, 1);
+        for (page, writable) in [(1, true), (2, true), (4, true), (5, false), (6, true)] {
+            let stored = child.user().copy_to_user(BASE + page * P, b"x");
+            assert_eq!(stored.is_ok(), writable, "page {page}");
+        }
+        // The pages the first fork duplicated apart are one run again.
+        child
+            .map_user_permissions(BASE + 5 * P, P, true, true)
+            .unwrap();
+        let grandchild = child.snapshot().unwrap();
+        assert_eq!(runs(&grandchild), [(1, 2), (4, 3), (7, 1)]);
+        same_pages(&grandchild, 2);
+    }
+
+    /// A page continues a run only right behind it, both in memory and in the
+    /// file.
+    #[test]
+    fn a_run_of_a_view_grows_by_the_next_page_only() {
+        let memory = fixture(4);
+        install(&memory, &file(3), BASE, 3, 0);
+        let state = memory.mapping.address_space.lock().unwrap();
+        let first = BASE / P;
+        let installed = |page: u64| &state.backing_pages[&(first + page)];
+        let run = InheritedRun {
+            page: first,
+            slice: installed(0)._slice.clone(),
+            source: installed(0).mapping,
+            permissions: None,
+        };
+        assert!(run.takes(first + 1, installed(1), None));
+        assert!(!run.takes(first + 2, installed(1), None));
+        assert!(!run.takes(first + 1, installed(2), None));
+        assert!(!run.takes(first + 1, installed(1), Some((true, true))));
+    }
+
     #[test]
     fn snapshot_keeps_shared_storage_after_fd_reuse_and_parent_retirement() {
         let memory = fixture(3);
@@ -3060,7 +3144,9 @@ mod tests {
     fn snapshot_failed_duplication_preserves_parent_and_foreign_destination() {
         let mut memory = fixture(3);
         let original = file(2);
-        install(&memory, &original, BASE, 2, 0);
+        // Two mappings, so that the fork duplicates two views.
+        install(&memory, &original, BASE, 1, 0);
+        install(&memory, &original, BASE + P, 1, P);
         let before = bytes(&original, 0, 2 * PAGE_SIZE);
         let foreign = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
