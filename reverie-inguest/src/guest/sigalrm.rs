@@ -31,7 +31,7 @@
 //! LiteInst's own non-Tool process_syscall forwards compat, strace and
 //! passthrough calls with no sigaltstack guard at all, so a set there can
 //! still move the runtime's stack. Linux's state
-//! machine decides the call here ([`sigaltstack`]), a delivery frame saves
+//! machine decides the call here (`sigaltstack`), a delivery frame saves
 //! the stack as the thread holds it, and an edited `uc_stack` goes back
 //! through the same validator on return. What phase 1 still can't do is
 //! run a handler on that stack, so `SA_ONSTACK` beside a stack that would

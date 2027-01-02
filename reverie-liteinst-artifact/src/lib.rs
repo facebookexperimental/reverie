@@ -2139,8 +2139,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/sigalrm.rs",
-        102086,
-        "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
+        102084,
+        "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
     ),
     (
         "reverie-inguest/src/guest/signal.rs",
@@ -45396,6 +45396,11 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
+            102084,
+            "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
             102086,
             "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
         ),
@@ -46990,6 +46995,12 @@ mod tests {
             101981,
             "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
             "bf04143c39d145356b4093f2ab31c344f9781e30bc080109c9c57a4489686989",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
+            102084,
+            "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
+            "8c12ec6b8a92f2b674d66e1697d99df1bc6123c2db4693bed8e34a8b4aed5df1",
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
@@ -49931,6 +49942,11 @@ mod tests {
         ),
         (
             "reverie-inguest/src/guest/sigalrm.rs",
+            102084,
+            "4f5ea60ac9cb7d0dec33921210e7c40e13bcdfae712d487a9a235422901ffe63",
+        ),
+        (
+            "reverie-inguest/src/guest/sigalrm.rs",
             102086,
             "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
         ),
@@ -52156,6 +52172,11 @@ mod tests {
                 "reverie-inguest/src/guest/sigalrm.rs",
                 101981,
                 "21571abaab482f6309ca0d496cdca5524026a482bea912f8b6d22291c88584d5",
+            ),
+            (
+                "reverie-inguest/src/guest/sigalrm.rs",
+                102086,
+                "65d0a08936ff5ed567e552443417304a05d739e85703410d55c151b3be3bb3d1",
             ),
             (
                 "reverie-inguest/src/guest/tool_install.rs",

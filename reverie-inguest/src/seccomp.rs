@@ -9,7 +9,7 @@
 //! Classic-BPF seccomp filter for LD_PRELOAD instrumentation.
 //!
 //! The filter traps every real syscall entry with `SECCOMP_RET_TRAP` and the
-//! run's own data, [`RUN_TRAP_TAG`] (delivering a thread-directed `SIGSYS`)
+//! run's own data, `RUN_TRAP_TAG` (delivering a thread-directed `SIGSYS`)
 //! **except**:
 //!
 //! * `rt_sigreturn`, which must run to unwind the signal frame; and

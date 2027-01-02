@@ -13,7 +13,7 @@
 //! assertions; this binary only installs, serves, prints one
 //! evidence line, and exits on the installing thread.
 //!
-//! Usage: reverie-liteinst-trap-serve-guest <coordinator-socket>
+//! Usage: `reverie-liteinst-trap-serve-guest <coordinator-socket>`
 
 // Legacy embedded Tool root: intentionally retains scoped allocation behavior.
 reverie_liteinst::declare_legacy_scoped_tool_allocator!();

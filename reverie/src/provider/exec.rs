@@ -846,7 +846,7 @@ pub fn checked_program_headers(
 ///
 /// The layout follows fs/exec.c and `create_elf_tables` with address
 /// randomization off: from the stack's top down, an 8-byte NULL, the exec
-/// filename, the envp and argv strings, then below argv[0] rounded down to
+/// filename, the envp and argv strings, then below `argv[0]` rounded down to
 /// 16 bytes the platform string, the random bytes, and the aligned pointer
 /// arrays and auxiliary vector. Entries that describe the CPU or kernel
 /// carry [`crate::canonical_auxv_value`], so they don't depend on the host.
