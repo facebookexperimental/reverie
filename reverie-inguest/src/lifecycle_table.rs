@@ -579,7 +579,7 @@ mod tests {
             call,
             CallClose::TookEffect(ChildIdentity::Known(TaskKey::Minted {
                 tid: reverie::Tid::from_raw(7),
-                birth: 1,
+                birth: reverie::provider::lifecycle::TaskBirth::minted(1),
             })),
         );
     }

@@ -243,7 +243,7 @@ mod tests {
         TaskRecord::open(
             TaskKey::Minted {
                 tid: reverie::Pid::from_raw(tid),
-                birth: u64::try_from(tid).unwrap(),
+                birth: reverie::provider::lifecycle::TaskBirth::minted(1),
             },
             TaskOrigin::FirstSeen,
             Some(observer.clone()),

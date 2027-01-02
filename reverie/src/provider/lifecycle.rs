@@ -31,6 +31,23 @@ use crate::ExitStatus;
 use crate::Pid;
 use crate::Tid;
 
+/// A number a backend mints for one task and never reuses in a run.
+///
+/// It wraps rather than aliasing `u64` because a task ID isn't one: Linux
+/// reuses IDs, so a birth copied from a tid would name two tasks alike.
+/// A bare number no longer passes by accident, because every conversion
+/// has to say [`TaskBirth::minted`]. It can't stop someone wrapping an ID
+/// on purpose.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TaskBirth(u64);
+
+impl TaskBirth {
+    /// A birth from a backend's own never-reused counter.
+    pub fn minted(counter: u64) -> Self {
+        Self(counter)
+    }
+}
+
 /// How a backend names one task for its whole life.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TaskKey {
@@ -39,7 +56,7 @@ pub enum TaskKey {
         /// The task ID, which Linux may reuse after the task dies.
         tid: Tid,
         /// The birth number or generation that tells reused IDs apart.
-        birth: u64,
+        birth: TaskBirth,
     },
     /// A slot in a run's shared table. Slots aren't reused, so a child knows
     /// its key when it starts, with no system call.
@@ -612,7 +629,7 @@ mod tests {
                 CallState::Issued,
                 CallStep::Close(TookEffect(ChildIdentity::Known(TaskKey::Minted {
                     tid: Pid::from_raw(2),
-                    birth: 1
+                    birth: TaskBirth::minted(1)
                 })))
             ),
             Err(TransitionError::BadChild)
@@ -771,5 +788,18 @@ mod tests {
     #[should_panic(expected = "own call")]
     fn a_task_cannot_make_itself() {
         TaskRecord::open(TaskKey::Slot(1), TaskOrigin::Call(key()), None);
+    }
+    #[test]
+    fn a_reused_tid_with_a_new_birth_is_a_new_task() {
+        let tid = crate::Pid::from_raw(7);
+        let first = TaskKey::Minted {
+            tid,
+            birth: TaskBirth::minted(1),
+        };
+        let reused = TaskKey::Minted {
+            tid,
+            birth: TaskBirth::minted(2),
+        };
+        assert_ne!(first, reused);
     }
 }

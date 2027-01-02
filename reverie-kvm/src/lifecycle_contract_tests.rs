@@ -79,14 +79,13 @@ fn record_observer(
     };
     // Synthetic task numbers repeat, so tasks keep the order this run
     // first saw them in. That keeps linkage without flaky numbers.
-    let seen = std::sync::Mutex::new(Vec::<i32>::new());
-    let name = move |key: TaskKey, seen: &std::sync::Mutex<Vec<i32>>| {
-        let tid = task(key);
+    let seen = std::sync::Mutex::new(Vec::<TaskKey>::new());
+    let name = move |key: TaskKey, seen: &std::sync::Mutex<Vec<TaskKey>>| {
         let mut seen = seen.lock().unwrap();
-        match seen.iter().position(|t| *t == tid) {
+        match seen.iter().position(|t| *t == key) {
             Some(index) => index,
             None => {
-                seen.push(tid);
+                seen.push(key);
                 seen.len() - 1
             }
         }

@@ -678,7 +678,7 @@ impl<L: Tool + 'static> TracedTask<L> {
     pub(super) fn lifecycle_key(&self) -> reverie::provider::lifecycle::TaskKey {
         reverie::provider::lifecycle::TaskKey::Minted {
             tid: self.lifecycle_tid,
-            birth: self.lifecycle_birth,
+            birth: reverie::provider::lifecycle::TaskBirth::minted(self.lifecycle_birth),
         }
     }
 

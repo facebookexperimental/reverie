@@ -919,7 +919,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             self.task_record = Some(TaskRecord::open(
                 reverie::provider::lifecycle::TaskKey::Minted {
                     tid: reverie::Pid::from_raw(self.state.tid),
-                    birth: self.task_generation,
+                    birth: reverie::provider::lifecycle::TaskBirth::minted(self.task_generation),
                 },
                 origin,
                 self.lifecycle_observer.clone(),
@@ -2794,7 +2794,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     pub fn lifecycle_task_key(&self) -> reverie::provider::lifecycle::TaskKey {
         reverie::provider::lifecycle::TaskKey::Minted {
             tid: reverie::Pid::from_raw(self.state.tid),
-            birth: self.task_generation,
+            birth: reverie::provider::lifecycle::TaskBirth::minted(self.task_generation),
         }
     }
 

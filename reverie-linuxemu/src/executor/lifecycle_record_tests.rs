@@ -37,7 +37,7 @@ fn lifecycle_observer(executor: &mut ElfExecutor) -> LifecycleEvents {
 fn lifecycle_task(executor: &ElfExecutor) -> TaskKey {
     TaskKey::Minted {
         tid: reverie::Pid::from_raw(executor.state.tid),
-        birth: executor.task_generation,
+        birth: reverie::provider::lifecycle::TaskBirth::minted(executor.task_generation),
     }
 }
 

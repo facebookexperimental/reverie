@@ -2175,8 +2175,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/lifecycle_table.rs",
-        43182,
-        "46a9348ffdf5fafd574a52e2fd48734ea91900201453ee47784eb2072ea22af8",
+        43231,
+        "ed7537a3bfad194a72876d10fc5c7fc8fa667c9e30a03cf2a8f642f1cfbadc84",
     ),
     (
         "reverie-inguest/src/signal.rs",
@@ -45547,6 +45547,11 @@ mod tests {
             "46a9348ffdf5fafd574a52e2fd48734ea91900201453ee47784eb2072ea22af8",
         ),
         (
+            "reverie-inguest/src/lifecycle_table.rs",
+            43231,
+            "ed7537a3bfad194a72876d10fc5c7fc8fa667c9e30a03cf2a8f642f1cfbadc84",
+        ),
+        (
             "reverie-inguest/src/signal.rs",
             13338,
             "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
@@ -47113,6 +47118,12 @@ mod tests {
             43182,
             "46a9348ffdf5fafd574a52e2fd48734ea91900201453ee47784eb2072ea22af8",
             "81f965108679040f17d43f3e6a84ad3822383570984d6e3b527468d801789dfb",
+        ),
+        (
+            "reverie-inguest/src/lifecycle_table.rs",
+            43231,
+            "ed7537a3bfad194a72876d10fc5c7fc8fa667c9e30a03cf2a8f642f1cfbadc84",
+            "0e55f63a9112419060b7b2e13f8e1d8688a63655039a19cfbdc4e361cdc4d93e",
         ),
         (
             "reverie-inguest/src/signal.rs",
@@ -49865,6 +49876,11 @@ mod tests {
             "46a9348ffdf5fafd574a52e2fd48734ea91900201453ee47784eb2072ea22af8",
         ),
         (
+            "reverie-inguest/src/lifecycle_table.rs",
+            43231,
+            "ed7537a3bfad194a72876d10fc5c7fc8fa667c9e30a03cf2a8f642f1cfbadc84",
+        ),
+        (
             "reverie-inguest/src/signal.rs",
             16279,
             "2bda60c6e0f2e0056e2dd2fa193b572f8bba4282d076063533025cb5da1f5569",
@@ -52106,6 +52122,11 @@ mod tests {
                 "reverie-inguest/src/lifecycle_table.rs",
                 41636,
                 "8a08b6963831955eed544adbda43d0cd9830680c78bffb8f184c9993a646dbd4",
+            ),
+            (
+                "reverie-inguest/src/lifecycle_table.rs",
+                43182,
+                "46a9348ffdf5fafd574a52e2fd48734ea91900201453ee47784eb2072ea22af8",
             ),
             (
                 "reverie-inguest/src/signal.rs",
