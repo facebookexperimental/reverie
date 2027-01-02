@@ -40,6 +40,7 @@ use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 
+use reverie_kvm_core::hosted::Traps;
 use reverie_signal::altstack::GuestStack;
 use reverie_signal::frame::KernelSigset;
 use reverie_signal::frame::UCONTEXT_SIZE;
@@ -73,6 +74,15 @@ const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const VSYSCALL_PAGE: u64 = 0xffff_ffff_ff60_0000;
 /// `AT_HWCAP2`: programs may read and write the FS and GS bases.
 const HWCAP2_FSGSBASE: libc::c_ulong = 1 << 1;
+/// `arch_prctl`: whether the calling thread may run CPUID, which faults
+/// otherwise.
+const ARCH_SET_CPUID: c_int = 0x1012;
+/// The flags a program can change that `rt_sigreturn` doesn't take from its
+/// frame, but leaves as its caller has them: nested task and identification.
+const CALLER_FLAGS: u64 = 1 << 14 | 1 << 21;
+/// The flags of host code: interrupts on, and the bit that always reads as
+/// one.
+const HOST_FLAGS: u64 = 0x202;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -102,6 +112,8 @@ struct Lane {
     host_gs: u64,
     guest_fs: u64,
     guest_gs: u64,
+    /// [`HOST_FLAGS`] with the guest's [`CALLER_FLAGS`].
+    entry_flags: u64,
     signal: u64,
     info: *const [u8; 128],
     context: *const [u8; UCONTEXT_SIZE],
@@ -133,6 +145,8 @@ unsafe extern "C" fn enter_guest(lane: *mut Lane, context: *const [u8; UCONTEXT_
         "mov [rdi + {host_gs}], rax",
         "mov rax, [rdi + {guest_fs}]",
         "mov rcx, [rdi + {guest_gs}]",
+        "push qword ptr [rdi + {entry_flags}]",
+        "popfq",
         "mov qword ptr [rdi + {in_guest}], 1",
         "wrfsbase rax",
         "wrgsbase rcx",
@@ -146,6 +160,7 @@ unsafe extern "C" fn enter_guest(lane: *mut Lane, context: *const [u8; UCONTEXT_
         host_gs = const offset_of!(Lane, host_gs),
         guest_fs = const offset_of!(Lane, guest_fs),
         guest_gs = const offset_of!(Lane, guest_gs),
+        entry_flags = const offset_of!(Lane, entry_flags),
         in_guest = const offset_of!(Lane, in_guest),
         sigreturn = const libc::SYS_rt_sigreturn,
     )
@@ -177,7 +192,8 @@ unsafe extern "C" fn signal_entry() {
         "cmp qword ptr [rax + {in_guest}], 1",
         "jne 2f",
         "mov qword ptr [rax + {in_guest}], 0",
-        // The guest's alignment-check and identification flags stay with it.
+        // The guest's flags stay with it, alignment check and identification
+        // among them.
         "push {flags}",
         "popfq",
         "rdfsbase rcx",
@@ -208,7 +224,7 @@ unsafe extern "C" fn signal_entry() {
         blocks = const WINDOW_END >> BLOCKS_SHIFT,
         block = const -(BLOCK_SIZE as i64),
         lane = const LANE,
-        flags = const 0x202,
+        flags = const HOST_FLAGS,
         in_guest = const offset_of!(Lane, in_guest),
         host_stack = const offset_of!(Lane, host_stack),
         host_fs = const offset_of!(Lane, host_fs),
@@ -607,10 +623,15 @@ impl Thread {
     /// rt_sigreturn keeps it blocked until `blocked` is dropped, on every way
     /// out of here. So no push can reuse the alternate stack while anything is
     /// still read from it.
+    ///
+    /// `traps` are on this thread only while the guest runs. Nothing of the
+    /// host's comes between them and the guest, not even a look at the clock,
+    /// which reads the timestamp counter.
     pub(crate) fn run(
         &self,
         cpu: &mut Cpu,
         _: &Addresses,
+        traps: Traps,
         blocked: super::push::Blocked,
     ) -> Result<Trap> {
         let _blocked = blocked;
@@ -625,7 +646,10 @@ impl Thread {
         let (signal, info) = unsafe {
             (*lane).guest_fs = cpu.fs_base;
             (*lane).guest_gs = cpu.gs_base;
+            (*lane).entry_flags = HOST_FLAGS | cpu.registers.rflags & CALLER_FLAGS;
+            let armed = Armed::new(traps)?;
             enter_guest(lane, &frame.0);
+            drop(armed);
             let registers = Ucontext::decode(*(*lane).context).mcontext;
             let image: *const u8 = std::ptr::with_exposed_provenance(registers.fpstate as usize);
             let length = ExtendedState::image_size(&*image.cast());
@@ -697,8 +721,70 @@ impl Drop for Thread {
     }
 }
 
+/// The calling thread without the instructions that [`Traps`] names, until
+/// this is dropped.
+struct Armed(Traps);
+
+impl Armed {
+    fn new(traps: Traps) -> Result<Self> {
+        // Where the second one fails, dropping this allows the first again.
+        let mut armed = Self(Traps::default());
+        if traps.cpuid {
+            if !Self::allow_cpuid(false) {
+                return Err(Error::last("making a guest's CPUID stop it"));
+            }
+            armed.0.cpuid = true;
+        }
+        if traps.timestamp {
+            if !Self::allow_timestamp(false) {
+                return Err(Error::last("making a guest's RDTSC stop it"));
+            }
+            armed.0.timestamp = true;
+        }
+        Ok(armed)
+    }
+
+    /// Lets this thread run CPUID or not, and returns whether that worked.
+    fn allow_cpuid(allowed: bool) -> bool {
+        // SAFETY: this only changes which instructions this thread may run.
+        unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_CPUID, c_int::from(allowed)) == 0 }
+    }
+
+    /// The same for RDTSC and RDTSCP.
+    fn allow_timestamp(allowed: bool) -> bool {
+        let mode = if allowed {
+            libc::PR_TSC_ENABLE
+        } else {
+            libc::PR_TSC_SIGSEGV
+        };
+        // SAFETY: as in `allow_cpuid`.
+        unsafe { libc::prctl(libc::PR_SET_TSC, mode) == 0 }
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        let timestamp = !self.0.timestamp || Self::allow_timestamp(true);
+        let cpuid = !self.0.cpuid || Self::allow_cpuid(true);
+        assert!(timestamp && cpuid, "host code that can't read the time");
+    }
+}
+
+/// Whether this host can make CPUID stop a guest.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
+    )
+)]
+pub(crate) fn traps_cpuid() -> bool {
+    Armed::allow_cpuid(true)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::arch::asm;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicI32;
@@ -744,7 +830,11 @@ mod tests {
     }
 
     fn run(thread: &Thread, cpu: &mut Cpu) -> Result<Trap> {
-        thread.run(cpu, &Addresses::unreserved(), push::block())
+        run_with(thread, cpu, Traps::default())
+    }
+
+    fn run_with(thread: &Thread, cpu: &mut Cpu, traps: Traps) -> Result<Trap> {
+        thread.run(cpu, &Addresses::unreserved(), traps, push::block())
     }
 
     /// Runs a guest up to its `ud2`.
@@ -815,6 +905,64 @@ mod tests {
     #[unsafe(naked)]
     unsafe extern "C" fn stores_zmm16() {
         naked_asm!("vmovdqu64 [rdi], zmm16", "ud2")
+    }
+
+    const DIRECTION: u64 = 1 << 10;
+    const NESTED_TASK: u64 = 1 << 14;
+    const ALIGNMENT_CHECK: u64 = 1 << 18;
+    const IDENTIFICATION: u64 = 1 << 21;
+
+    /// Takes its flags from RSI, and has them in RAX when it goes on after its
+    /// stop.
+    #[unsafe(naked)]
+    unsafe extern "C" fn sets_flags() {
+        naked_asm!(
+            "mov rsp, rdi",
+            "push rsi",
+            "popfq",
+            "ud2",
+            "pushfq",
+            "pop rax",
+            "ud2",
+        )
+    }
+
+    /// Has the flags it began with in RAX.
+    #[unsafe(naked)]
+    unsafe extern "C" fn reads_flags() {
+        naked_asm!("mov rsp, rdi", "pushfq", "pop rax", "ud2")
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn reads_the_timestamp() {
+        naked_asm!("rdtsc", "ud2")
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn reads_cpuid() {
+        naked_asm!("xor eax, eax", "cpuid", "ud2")
+    }
+
+    /// The flags of the calling code.
+    fn flags() -> u64 {
+        let flags;
+        // SAFETY: this only reads the flags, through the stack.
+        unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
+        flags
+    }
+
+    /// Whether the calling thread may run RDTSC, and CPUID.
+    fn allowed() -> (bool, bool) {
+        /// `arch_prctl`: reads what [`ARCH_SET_CPUID`] sets.
+        const ARCH_GET_CPUID: c_int = 0x1011;
+        let mut timestamp: c_int = 0;
+        // SAFETY: the first call writes the integer it gets, and the second
+        // only returns one.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_GET_TSC, &mut timestamp), 0);
+            let cpuid = libc::syscall(libc::SYS_arch_prctl, ARCH_GET_CPUID, 0);
+            (timestamp == libc::PR_TSC_ENABLE, cpuid == 1)
+        }
     }
 
     /// The signals the calling thread blocks.
@@ -1030,6 +1178,62 @@ mod tests {
         fn push(&self) {
             SENT.fetch_add(1, Ordering::SeqCst);
             push::push(self.0);
+        }
+    }
+
+    /// Host code with alignment check on can't even fail an assertion, so that
+    /// flag comes last.
+    #[test]
+    fn a_guests_flags_stay_with_it() {
+        const ALL: u64 = DIRECTION | NESTED_TASK | IDENTIFICATION | ALIGNMENT_CHECK;
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let mut stack = [0_u64; 16];
+        let top = stack.as_mut_ptr_range().end as u64;
+        for flag in [DIRECTION, NESTED_TASK, IDENTIFICATION, ALIGNMENT_CHECK] {
+            let mut cpu = guest(sets_flags, top);
+            cpu.registers.rsi = HOST_FLAGS | flag;
+            run_to_the_end(&thread, &mut cpu);
+            assert_eq!(flags() & ALL, 0, "the host's after {flag:#x}");
+            assert_eq!(cpu.registers.rflags & ALL, flag);
+            cpu.registers.rip += 2;
+            run_to_the_end(&thread, &mut cpu);
+            assert_eq!(cpu.registers.rax & ALL, flag, "the guest's own");
+            let mut next = guest(reads_flags, top);
+            run_to_the_end(&thread, &mut next);
+            assert_eq!(next.registers.rax & ALL, 0, "the next guest's");
+        }
+    }
+
+    #[test]
+    fn only_a_guest_goes_without_an_instruction() {
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let before = allowed();
+        let timestamp = Traps {
+            timestamp: true,
+            ..Traps::default()
+        };
+        let cpuid = Traps {
+            cpuid: true,
+            ..Traps::default()
+        };
+        let cases: [(unsafe extern "C" fn(), _, _); 2] = [
+            (reads_the_timestamp, timestamp, true),
+            (reads_cpuid, cpuid, traps_cpuid()),
+        ];
+        for (code, traps, possible) in cases {
+            let mut cpu = guest(code, 0);
+            let trap = run_with(&thread, &mut cpu, traps);
+            let expected = match &trap {
+                Ok(Trap::Fault(fault)) => possible && fault.signal == libc::SIGSEGV,
+                Err(Error::Host { .. }) => !possible,
+                _ => false,
+            };
+            assert!(expected, "{traps:?}: {trap:?}");
+            assert_eq!(allowed(), before, "the host after {traps:?}");
+            // The same instruction runs if nobody asked for it.
+            run_to_the_end(&thread, &mut cpu);
         }
     }
 

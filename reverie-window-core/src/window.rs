@@ -29,6 +29,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use reverie_kvm_core::GuestMemory;
+use reverie_kvm_core::hosted::Traps;
 use reverie_kvm_core::memory::HostRange;
 use reverie_kvm_core::memory::HostRanges;
 use reverie_kvm_core::memory::Placement;
@@ -329,7 +330,8 @@ impl Turn<'_> {
         if guest.pushed() {
             return Ok(Trap::Pushed);
         }
-        thread.run(cpu, &self.window.addresses, blocked)
+        let traps = Traps::default();
+        thread.run(cpu, &self.window.addresses, traps, blocked)
     }
 
     /// Whether `memory` has changed since the guest was last let run. Another
