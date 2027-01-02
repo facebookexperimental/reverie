@@ -869,7 +869,6 @@ pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(
         syscall_fallback: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
-        host_ptys: Default::default(),
         pidfd_holds: Vec::new(),
         slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),
@@ -4421,7 +4420,7 @@ mod tests {
 
         let mut shared = FileTableState::try_from_elf(&state).unwrap();
         assert_eq!(
-            shared.synthetic_proc_nofollow_fds,
+            shared.synthetic_proc_nofollow_fds(),
             state.synthetic_proc_nofollow_fds()
         );
         let mut round_trip = test_state(&root.0);

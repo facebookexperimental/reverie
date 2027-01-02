@@ -1659,6 +1659,7 @@ pub(crate) struct SnapshotSlot {
     pub native_poll: Option<std::sync::Arc<crate::executor::NativePollBinding>>,
     pub guest_pidfd: Option<std::sync::Weak<crate::executor::GuestPidfd>>,
     pub pipe_owner: Option<std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
+    pub host_pty: Option<std::sync::Arc<crate::r#unsafe::HostPty>>,
     pub fdinfo: Option<std::sync::Arc<crate::executor::FdinfoDescription>>,
     pub object_inode: Option<std::sync::Arc<GuestFileIdentity>>,
     pub synthetic_nofollow: bool,
@@ -1858,7 +1859,6 @@ pub struct LoadedStaticElf<S: reverie::provider::AddressSpaceOwner = GuestMemory
     /// up through `private_copy_gate`'s ledger ([`crate::executor::PrivateFiles`]).
     pub files: crate::executor::PrivateFiles,
     pub file_retirement: FileRetirement,
-    pub(crate) host_ptys: std::collections::BTreeMap<i32, std::sync::Arc<crate::r#unsafe::HostPty>>,
     /// The pidfd records this task holds that no descriptor table holds yet:
     /// one its current call opened, until the call has published it, and a
     /// new task's, until its table holds them.
@@ -2118,6 +2118,27 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
             .map(|s| s.pipe_owner = o)
             .ok_or(ClosedDescriptor)
     }
+    pub(crate) fn host_ptys(
+        &self,
+    ) -> std::collections::BTreeMap<i32, std::sync::Arc<crate::r#unsafe::HostPty>> {
+        self.slots
+            .iter()
+            .filter_map(|(&fd, s)| s.host_pty.clone().map(|p| (fd, p)))
+            .collect()
+    }
+    pub(crate) fn host_pty(&self, fd: i32) -> Option<std::sync::Arc<crate::r#unsafe::HostPty>> {
+        self.slot(fd).and_then(|s| s.host_pty.clone())
+    }
+    pub(crate) fn set_host_pty(
+        &mut self,
+        fd: i32,
+        p: Option<std::sync::Arc<crate::r#unsafe::HostPty>>,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.host_pty = p)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn fdinfo_files(
         &self,
     ) -> std::collections::BTreeMap<i32, std::sync::Arc<crate::executor::FdinfoDescription>> {
@@ -2213,6 +2234,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
                     native_poll: None,
                     guest_pidfd: None,
                     pipe_owner: None,
+                    host_pty: None,
                     fdinfo: None,
                     object_inode: None,
                     synthetic_nofollow: false,
@@ -2302,7 +2324,6 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
     /// signal-transaction guards are released.
     pub fn insert_file(&mut self, fd: i32, file: std::fs::File) -> Vec<std::fs::File> {
         self.retire_native_poll(fd);
-        self.host_ptys.remove(&fd);
         let mut retired: Vec<_> = self.files.insert(fd, file).into_iter().collect();
         if fd == libc::STDIN_FILENO {
             retired.extend(self.take_stdin());
@@ -2359,7 +2380,6 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
 
     pub(crate) fn remove_file(&mut self, fd: i32) -> Option<std::fs::File> {
         self.retire_native_poll(fd);
-        self.host_ptys.remove(&fd);
         let file = self.files.remove(&fd);
         self.slots.remove(&fd);
         file
@@ -2489,7 +2509,6 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
             syscall_fallback: None,
             captured_getfd_install: None,
             pending_terminal_error: None,
-            host_ptys,
             pidfd_holds: guest_pidfds.into_values().collect(),
             slots: entries
                 .into_iter()
@@ -2503,6 +2522,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
                             native_poll: native_poll_fds.get(&fd).cloned(),
                             guest_pidfd: pidfd_names.get(&fd).cloned(),
                             pipe_owner: pipe_owners.get(&fd).cloned(),
+                            host_pty: host_ptys.get(&fd).cloned(),
                             fdinfo: fdinfo_files.get(&fd).cloned(),
                             object_inode: fd_object_inodes.get(&fd).cloned(),
                             synthetic_nofollow: synthetic_proc_nofollow_fds.contains(&fd),
@@ -2602,11 +2622,6 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
                         && !cloexec_fds.contains(fd)
                         && !previous.closed_standard_fds.contains(fd))
             })
-            .collect();
-        let host_ptys = previous
-            .host_ptys
-            .into_iter()
-            .filter(|(fd, _)| files.contains_key(fd))
             .collect();
         let task_lifecycle = previous.task_lifecycle.clone();
         let address_spaces = previous.address_spaces.clone();
@@ -2729,7 +2744,6 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
         retired.extend(self.files.replace_map(files).into_values());
         self.file_retirement = previous.file_retirement;
         self.pipe_owner_process = previous.pipe_owner_process;
-        self.host_ptys = host_ptys;
         self.slots = slots;
         self.epoll_domain = previous.epoll_domain;
         self.poll_table_id = previous.poll_table_id;
@@ -3671,7 +3685,6 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         syscall_fallback: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
-        host_ptys: Default::default(),
         pidfd_holds: Vec::new(),
         slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),

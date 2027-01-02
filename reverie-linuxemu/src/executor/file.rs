@@ -701,7 +701,7 @@ fn adopt_terminal<S: reverie::provider::AddressSpaceOwner>(
     }
     Ok((
         (flags & libc::O_NOCTTY as u64 != 0)
-            .then(|| state.host_ptys.values().find_map(|m| m.adopt_slave(file)))
+            .then(|| state.host_ptys().values().find_map(|m| m.adopt_slave(file)))
             .flatten(),
         true,
     ))
@@ -745,7 +745,7 @@ fn terminal_refused_before_open<S: reverie::provider::AddressSpaceOwner>(
         return false;
     }
     let own = state
-        .host_ptys
+        .host_ptys()
         .values()
         .any(|m| m.slave_identity() == (stat.st_dev, stat.st_ino, stat.st_rdev));
     !own || flags & libc::O_NOCTTY as u64 == 0
@@ -799,7 +799,11 @@ pub(super) fn finish_open_file<S: reverie::provider::AddressSpaceOwner>(
     if fd >= 0
         && let Some(p) = pty
     {
-        state.host_ptys.insert(fd as i32, std::sync::Arc::new(p));
+        state
+
+            .set_host_pty(fd as i32, Some(std::sync::Arc::new(p)))
+
+            .expect("a pty is set on a descriptor the call just installed");
     }
     fd
 }
@@ -984,8 +988,8 @@ pub(super) fn open_guest_fd_path<S: reverie::provider::AddressSpaceOwner>(
         && let Some(p) = pty
     {
         state
-            .host_ptys
-            .insert(new_fd as i32, std::sync::Arc::new(p));
+            .set_host_pty(new_fd as i32, Some(std::sync::Arc::new(p)))
+            .expect("a pty is set on a descriptor the call just installed");
     }
     if new_fd >= 0 {
         state
@@ -2338,7 +2342,7 @@ pub(super) fn fcntl<
                 signalfd_carrier: source_signalfd_carrier.clone(),
                 native_poll: source_native_poll,
                 pipe_owner: source_pipe_owner,
-                host_pty: state.host_ptys.get(&guest_fd).cloned(),
+                host_pty: state.host_pty(guest_fd),
                 guest_pidfd: source_pidfd,
                 description: source_description.clone(),
             },
@@ -2358,7 +2362,7 @@ pub(super) fn fcntl<
                 signalfd_carrier: source_signalfd_carrier,
                 native_poll: source_native_poll,
                 pipe_owner: source_pipe_owner,
-                host_pty: state.host_ptys.get(&guest_fd).cloned(),
+                host_pty: state.host_pty(guest_fd),
                 guest_pidfd: source_pidfd,
                 description: source_description.clone(),
             },

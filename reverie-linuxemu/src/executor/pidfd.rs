@@ -602,7 +602,7 @@ pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(
                     signalfd_carrier,
                     native_poll: native_poll_description(state, targetfd),
                     pipe_owner: state.pipe_owner(targetfd),
-                    host_pty: state.host_ptys.get(&targetfd).cloned(),
+                    host_pty: state.host_pty(targetfd),
                     guest_pidfd: guest_pidfd(state, targetfd),
                     description: state.entry_description(targetfd),
                 },
@@ -774,7 +774,7 @@ pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(
         let source = DuplicateFdSource {
             output_alias: table.output_alias(targetfd),
             proc_inode: slot.and_then(|slot| slot.proc_inode),
-            synthetic_proc_nofollow: table.synthetic_proc_nofollow_fds.contains(&targetfd),
+            synthetic_proc_nofollow: table.slots.get(&targetfd).is_some_and(|s| s.synthetic_nofollow),
             fdinfo: slot.and_then(|slot| slot.fdinfo.clone()),
             object_inode: slot
                 .and_then(|slot| slot.object_inode.clone())

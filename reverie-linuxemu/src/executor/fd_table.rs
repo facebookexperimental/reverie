@@ -44,6 +44,7 @@ pub(super) struct FdSlot {
     pub(super) proc_inode: Option<u64>,
     pub(super) fdinfo: Option<Arc<FdinfoDescription>>,
     pub(super) object_inode: Option<Arc<GuestFileIdentity>>,
+    pub(super) synthetic_nofollow: bool,
 }
 
 #[derive(Debug, Default)]
@@ -53,7 +54,6 @@ pub struct FileTableState {
     pub(super) files: std::collections::BTreeMap<i32, std::fs::File>,
     pub(super) epoll_domain: Arc<Mutex<EpollDomain>>,
     pub(super) poll_table_id: Arc<NativePollTable>,
-    pub(super) synthetic_proc_nofollow_fds: std::collections::BTreeSet<i32>,
     pub(super) signalfd_fds: std::collections::BTreeSet<i32>,
     /// The descriptors' side facts, by descriptor (see FdSlot).
     pub(super) slots: std::collections::BTreeMap<i32, FdSlot>,
@@ -113,6 +113,14 @@ impl FileTableState {
 
     /// The close-on-exec descriptors, from their slots: a closed
     /// descriptor has no slot, so it can hold no fact.
+    pub(super) fn synthetic_proc_nofollow_fds(&self) -> std::collections::BTreeSet<i32> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| s.synthetic_nofollow)
+            .map(|(&fd, _)| fd)
+            .collect()
+    }
+
     pub(super) fn cloexec_fds(&self) -> std::collections::BTreeSet<i32> {
         self.slots
             .iter()
@@ -246,13 +254,14 @@ impl FileTableState {
                         }),
                     native_poll: task.and_then(|s| s.native_poll.clone()),
                     pipe_owner: task.and_then(|s| s.pipe_owner.clone()),
-                    host_pty: state.host_ptys.get(&fd).cloned(),
+                    host_pty: task.and_then(|s| s.host_pty.clone()),
                     guest_pidfd: task
                         .and_then(|s| s.guest_pidfd.as_ref())
                         .and_then(std::sync::Weak::upgrade),
                     proc_inode: task.and_then(|s| s.proc_inode),
                     fdinfo: task.and_then(|s| s.fdinfo.clone()),
                     object_inode: task.and_then(|s| s.object_inode.clone()),
+                    synthetic_nofollow: task.is_some_and(|s| s.synthetic_nofollow),
                 },
             );
         }
@@ -299,6 +308,7 @@ impl FileTableState {
                     proc_inode: None,
                     fdinfo: None,
                     object_inode: None,
+                    synthetic_nofollow: false,
                 },
             );
         }
@@ -483,7 +493,6 @@ impl FileTableState {
             files,
             epoll_domain: state.epoll_domain.clone(),
             poll_table_id: state.poll_table_id.clone(),
-            synthetic_proc_nofollow_fds: state.synthetic_proc_nofollow_fds(),
             signalfd_fds: state
                 .process_signals
                 .lock()
@@ -551,7 +560,6 @@ impl FileTableState {
             files,
             epoll_domain,
             poll_table_id,
-            synthetic_proc_nofollow_fds,
             signalfd_fds: _,
             slots,
             private_copies: _,
@@ -566,10 +574,6 @@ impl FileTableState {
             && Arc::ptr_eq(epoll_domain, &state.epoll_domain)
             && Arc::ptr_eq(poll_table_id, &state.poll_table_id)
             && (0..=2).all(|fd| slots.contains_key(&fd) != task_closed(fd))
-            && synthetic_proc_nofollow_fds
-                .iter()
-                .all(|fd| slots.contains_key(fd))
-            && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
             && slots.len() == state.slots.len()
             && slots
                 .iter()
@@ -578,12 +582,12 @@ impl FileTableState {
                     fd == task_fd
                         && slot.carrier == task.carrier
                         && slot.cloexec == task.cloexec
-                        && synthetic_proc_nofollow_fds.contains(fd) == task.synthetic_nofollow
+                        && slot.synthetic_nofollow == task.synthetic_nofollow
                         && slot.proc_inode == task.proc_inode
                         && Arc::ptr_eq(&slot.entry_id, &task.entry)
                         && same(slot.native_poll.as_ref(), task.native_poll.as_ref())
                         && same(slot.pipe_owner.as_ref(), task.pipe_owner.as_ref())
-                        && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
+                        && same(slot.host_pty.as_ref(), task.host_pty.as_ref())
                         && same(slot.fdinfo.as_ref(), task.fdinfo.as_ref())
                         && same(slot.object_inode.as_ref(), task.object_inode.as_ref())
                         && match (&slot.guest_pidfd, task.guest_pidfd.as_ref()) {
@@ -689,9 +693,10 @@ impl FileTableState {
                         native_poll: slot.native_poll.clone(),
                         guest_pidfd: slot.guest_pidfd.as_ref().map(Arc::downgrade),
                         pipe_owner: slot.pipe_owner.clone(),
+                        host_pty: slot.host_pty.clone(),
                         fdinfo: slot.fdinfo.clone(),
                         object_inode: slot.object_inode.clone(),
-                        synthetic_nofollow: self.synthetic_proc_nofollow_fds.contains(&fd),
+                        synthetic_nofollow: slot.synthetic_nofollow,
                         cloexec: slot.cloexec,
                     },
                 )
@@ -699,11 +704,6 @@ impl FileTableState {
             .collect();
         state.epoll_domain.clone_from(&self.epoll_domain);
         state.poll_table_id.clone_from(&self.poll_table_id);
-        state.host_ptys = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, s)| s.host_pty.clone().map(|o| (fd, o)))
-            .collect();
         state.closed_standard_fds = self.closed_standard_fds();
         self.private_copies.register(state);
         state.private_copy_gate.installed(&revoked);
@@ -782,7 +782,7 @@ impl FileTableState {
                 cloexec_fds: &self.cloexec_fds(),
                 closed_standard_fds: &self.closed_standard_fds(),
                 proc_files: &proc_files,
-                synthetic_proc_nofollow_fds: &self.synthetic_proc_nofollow_fds,
+                synthetic_proc_nofollow_fds: &self.synthetic_proc_nofollow_fds(),
                 fdinfo_files: &fdinfo_files,
                 fd_object_inodes: &fd_object_inodes,
             },
@@ -891,7 +891,7 @@ impl ForkDescriptors {
                 poll_table_id: &state.poll_table_id,
                 native_poll_fds: &state.native_poll_fds(),
                 pipe_owners: &state.pipe_owners(),
-                host_ptys: &state.host_ptys,
+                host_ptys: &state.host_ptys(),
                 guest_pidfds: &guest_pidfds,
                 carriers: &state.carriers(),
                 cloexec_fds: &state.cloexec_fds(),
@@ -2479,7 +2479,11 @@ pub(super) fn duplicate_fd_at_or_above<S: reverie::provider::AddressSpaceOwner>(
             .expect("a pipe owner is set on a descriptor the call just installed");
     }
     if let Some(pty) = source.host_pty {
-        state.host_ptys.insert(fd, pty);
+        state
+
+            .set_host_pty(fd, Some(pty))
+
+            .expect("a pty is set on a descriptor the call just installed");
     }
     if let Some(pidfd) = source.guest_pidfd {
         state
@@ -2563,7 +2567,7 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
     let source_signalfd_mask = signalfd_mask(state, old_fd);
     let source_signalfd_carrier = signalfd_carrier(state, old_fd);
     let source_pipe_owner = state.pipe_owner(old_fd);
-    let source_host_pty = state.host_ptys.get(&old_fd).cloned();
+    let source_host_pty = state.host_pty(old_fd);
     let source_pidfd = guest_pidfd(state, old_fd);
     let Some(old_host_fd) = host_fd(state, old_fd) else {
         return negative_errno(libc::EBADF);
@@ -2614,7 +2618,11 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
                 .expect("a pipe owner is set on a descriptor the call just installed");
         }
         if let Some(pty) = source_host_pty.clone() {
-            state.host_ptys.insert(new_fd, pty);
+            state
+
+                .set_host_pty(new_fd, Some(pty))
+
+                .expect("a pty is set on a descriptor the call just installed");
         }
         if let Some(pidfd) = source_pidfd {
             state
@@ -2692,7 +2700,11 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
                     .expect("a pipe owner is set on a descriptor the call just installed");
             }
             if let Some(pty) = source_host_pty {
-                state.host_ptys.insert(new_fd as i32, pty);
+                state
+
+                    .set_host_pty(new_fd as i32, Some(pty))
+
+                    .expect("a pty is set on a descriptor the call just installed");
             }
             if let Some(pidfd) = source_pidfd {
                 state

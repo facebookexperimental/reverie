@@ -48,7 +48,7 @@ pub(super) fn ioctl<
         // host terminal can answer it. Capture aliases keep the pipe path,
         // which refuses them as the pipes they model.
         if !(capture_output && output_alias(state, guest_fd).is_some())
-            && state.host_ptys.contains_key(&guest_fd)
+            && state.host_pty(guest_fd).is_some()
         {
             return forward_terminal_ioctl(
                 memory,
@@ -381,7 +381,7 @@ fn forward_terminal_ioctl<
     out_len: usize,
 ) -> i64 {
     let mut buf = vec![0u8; out_len];
-    let result = match state.host_ptys.get(&guest_fd) {
+    let result = match state.host_pty(guest_fd).as_ref() {
         Some(pty) => pty.query(&state.files[&guest_fd], request, &mut buf),
         None if matches!(
             request,
@@ -462,7 +462,7 @@ fn own_pty<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     guest_fd: i32,
 ) -> Result<(), i64> {
-    if state.host_ptys.contains_key(&guest_fd) {
+    if state.host_pty(guest_fd).is_some() {
         return Ok(());
     }
     // An inherited terminal isn't a pipe and isn't ours to drive.
@@ -497,14 +497,14 @@ fn forward_terminal_input<
     }
     // The pty ioctl checks for a master before it copies the lock word, so a
     // slave with a bad buffer hears EIO rather than EFAULT.
-    if request == TIOCSPTLCK && !state.host_ptys[&guest_fd].is_master() {
+    if request == TIOCSPTLCK && !state.host_pty(guest_fd).expect("own_pty found it").is_master() {
         return negative_errno(libc::EIO);
     }
     let mut buf = vec![0u8; in_len];
     if memory.read_exact(in_addr, &mut buf).is_err() {
         return negative_errno(libc::EFAULT);
     }
-    let Some(ret) = state.host_ptys[&guest_fd].set(&state.files[&guest_fd], request, &mut buf)
+    let Some(ret) = state.host_pty(guest_fd).expect("own_pty found it").set(&state.files[&guest_fd], request, &mut buf)
     else {
         return negative_errno(libc::ENOTTY);
     };
@@ -531,10 +531,10 @@ fn open_pty_peer<S: reverie::provider::AddressSpaceOwner>(
     if let Err(error) = own_pty(state, guest_fd) {
         return error;
     }
-    if flags as libc::c_int & libc::O_NOCTTY == 0 && state.host_ptys[&guest_fd].is_master() {
+    if flags as libc::c_int & libc::O_NOCTTY == 0 && state.host_pty(guest_fd).expect("own_pty found it").is_master() {
         return negative_errno(libc::ENOSYS);
     }
-    let (pty, file) = match state.host_ptys[&guest_fd].peer(&state.files[&guest_fd], flags) {
+    let (pty, file) = match state.host_pty(guest_fd).expect("own_pty found it").peer(&state.files[&guest_fd], flags) {
         Ok(p) => p,
         Err(e) => return io_error(e),
     };
@@ -545,7 +545,11 @@ fn open_pty_peer<S: reverie::provider::AddressSpaceOwner>(
         None,
     );
     if fd >= 0 {
-        state.host_ptys.insert(fd as i32, std::sync::Arc::new(pty));
+        state
+
+            .set_host_pty(fd as i32, Some(std::sync::Arc::new(pty)))
+
+            .expect("a pty is set on a descriptor the call just installed");
     }
     fd
 }

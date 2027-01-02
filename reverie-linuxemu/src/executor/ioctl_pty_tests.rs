@@ -43,8 +43,12 @@ fn pty_ioctl(
 fn pty_master_state(root: &TestDir) -> LoadedStaticElf {
     let mut state = test_state(&root.0);
     let (pty, file) = crate::r#unsafe::HostPty::open_ptmx(libc::O_RDWR as u64).unwrap();
-    state.files.insert(3, file);
-    state.host_ptys.insert(3, std::sync::Arc::new(pty));
+    state.insert_file(3, file);
+    state
+
+        .set_host_pty(3, Some(std::sync::Arc::new(pty)))
+
+        .expect("a pty is set on a descriptor the call just installed");
     state
 }
 
@@ -952,7 +956,7 @@ fn an_inherited_terminal_keeps_base_queries() {
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let (_pty, file) = crate::r#unsafe::HostPty::open_ptmx(0).unwrap();
     let mut state = test_state(&root.0);
-    state.files.insert(3, file); // no recorded handle
+    state.insert_file(3, file); // no recorded handle
     let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     // Master/base and head agree: real pty stdin queries succeed, while
     // driving it through a setter refuses by name.
@@ -1012,8 +1016,8 @@ fn own_errors_master_link_and_random_keep_kernel_answers() {
     );
     assert!(linked > 3);
     assert_ne!(
-        executor.state.host_ptys[&(linked as i32)].number(),
-        executor.state.host_ptys[&3].number()
+        executor.state.host_pty(linked as i32).unwrap().number(),
+        executor.state.host_pty(3).unwrap().number()
     );
     assert_eq!(
         pty_ioctl(&mut executor, &mut memory, 9, libc::TCGETS, 0x100),
@@ -1071,8 +1075,12 @@ fn a_read_only_master_refuses_writes() {
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
     let mut state = test_state(&root.0);
     let (pty, file) = crate::r#unsafe::HostPty::open_ptmx(libc::O_RDONLY as u64).unwrap();
-    state.files.insert(3, file);
-    state.host_ptys.insert(3, std::sync::Arc::new(pty));
+    state.insert_file(3, file);
+    state
+
+        .set_host_pty(3, Some(std::sync::Arc::new(pty)))
+
+        .expect("a pty is set on a descriptor the call just installed");
     let mut executor = ElfExecutor::<GuestMemory>::new(state, false);
     // A missing descriptor is EBADF too, so show that this one is there.
     assert_eq!(
@@ -1180,10 +1188,10 @@ fn ordinary_open_flags_and_fifo() {
         );
         assert!(fd >= 0, "{path} {flags:#o} {fd}");
         if flags == libc::O_RDWR | libc::O_NOCTTY | libc::O_TRUNC {
-            assert!(executor.state.host_ptys.contains_key(&(fd as i32)));
+            assert!(executor.state.host_pty(fd as i32).is_some());
         }
         if flags == libc::O_PATH {
-            assert!(!executor.state.host_ptys.contains_key(&(fd as i32)));
+            assert!(!executor.state.host_pty(fd as i32).is_some());
         }
     }
 }
@@ -1230,7 +1238,7 @@ fn a_foreign_slave_refuses_without_touching_its_driver() {
 fn a_swapped_own_slave_without_noctty_refuses() {
     let root = TestDir::new();
     let mut state = pty_master_state(&root);
-    let pty = state.host_ptys[&3].clone();
+    let pty = state.host_pty(3).unwrap();
     assert_eq!(
         pty.set(&state.files[&3], crate::r#unsafe::TIOCSPTLCK, &mut [0u8; 4]),
         Some(0)

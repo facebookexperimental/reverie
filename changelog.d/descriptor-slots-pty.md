@@ -1,0 +1,1 @@
+- reverie-linuxemu: a descriptor's pty and its synthetic nofollow mark now live in the slot that owns it, in a task's snapshot and in the shared table alike. The task's pty map and the table's nofollow set are gone, so a closed descriptor can't hold either fact. No guest-visible behaviour changes.

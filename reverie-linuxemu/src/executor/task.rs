@@ -753,8 +753,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         self.state.private_copy_gate.close(std::iter::empty());
         self.state.slots.clear();
         self.state.retired_epolls.clear();
-        self.state.host_ptys.clear();
-        self.state.pidfd_holds.clear();
+                self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();
         self.state.epoll_domain = Default::default();
         let table = std::mem::replace(
@@ -844,8 +843,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         self.state.slots.clear();
         // Snapshot retirement is not a logical close in a surviving table.
         self.state.retired_epolls.clear();
-        self.state.host_ptys.clear();
-        self.state.pidfd_holds.clear();
+                self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();
         self.state.epoll_domain = Default::default();
         let table = std::mem::replace(
