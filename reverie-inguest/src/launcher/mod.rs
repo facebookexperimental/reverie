@@ -15,6 +15,11 @@ pub mod native;
 #[cfg(all(feature = "exec-native-injection", target_arch = "x86_64"))]
 pub mod native_frontend;
 
+// The exec service drives x86-64 registers and the x86-64 fixed gate page;
+// on aarch64 the route is never armed and an exec stays refused.
+#[cfg(target_arch = "x86_64")]
+mod exec_attach;
+
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -187,6 +192,115 @@ tokio::task_local! {
     static CONNECTION_ADMISSION: Arc<dyn ConnectionAdmission>;
 }
 
+/// How the launcher prepares each new image that a guest process executes
+/// through the exec service (see [`PreloadBackend::with_exec_attach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RearmPlan {
+    /// Map the gate page from the executing process's successor bootstrap
+    /// at the fixed gate address, install the exec window's `SIGSYS` action,
+    /// and let the new image's loader load the runtime through `LD_PRELOAD`;
+    /// the new image's runtime adopts the page and closes the window.
+    Preload,
+}
+
+/// What ended a run whose exec route could not start a new image faithfully.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExecAttachFailureKind {
+    /// The new image can't run under the runtime (it has no program
+    /// interpreter, say). It was ended before its first instruction.
+    ImageRefused,
+    /// The launcher and the executing process's runtime lost step, so that
+    /// process was ended.
+    CallerEnded,
+    /// The new image's runtime started and could not install.
+    InstallFailed,
+    /// The new image ended before its runtime started, so whatever it did, it
+    /// did outside the runtime. Linux alone can have ended it the same way (a
+    /// missing library, or a signal another process sent while it was
+    /// loading): the launcher can't tell that from an image whose loader
+    /// skipped the runtime. A loader that hangs is ended for it.
+    DiedBeforeRuntime,
+}
+
+/// Why a run started inside [`PreloadBackend::with_exec_attach`] ended: a
+/// guest process executed an image that the runtime did not take over, so the
+/// run's result does not describe that program under the tool. Extracted from the
+/// launch [`Error`] with [`exec_attach_failure`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecAttachFailure {
+    /// The process, by its ID in the launcher's PID namespace.
+    pub process: i32,
+    /// What ended the run.
+    pub kind: ExecAttachFailureKind,
+    /// The reason, for a person.
+    pub reason: String,
+}
+
+impl Display for ExecAttachFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            ExecAttachFailureKind::ImageRefused => "the image it executed was refused",
+            ExecAttachFailureKind::CallerEnded => "its exec was ended",
+            ExecAttachFailureKind::InstallFailed => {
+                "the runtime could not install in the image it executed"
+            }
+            ExecAttachFailureKind::DiedBeforeRuntime => {
+                "the image it executed died before its runtime started"
+            }
+        };
+        write!(f, "guest process {}: {what}: {}", self.process, self.reason)
+    }
+}
+
+impl std::error::Error for ExecAttachFailure {}
+
+/// Extracts the typed exec failure from a launch error, when one ended the
+/// run. Any other error returns `None`.
+pub fn exec_attach_failure(error: &Error) -> Option<ExecAttachFailure> {
+    let Error::Io(io_error) = error else {
+        return None;
+    };
+    io_error
+        .get_ref()?
+        .downcast_ref::<ExecAttachFailure>()
+        .cloned()
+}
+
+/// The first exec failure of one run, and the wake that ends its serve loop.
+#[derive(Default)]
+struct ExecAttachFailures {
+    first: std::sync::Mutex<Option<ExecAttachFailure>>,
+    recorded: tokio::sync::Notify,
+}
+
+impl ExecAttachFailures {
+    fn first(&self) -> Option<ExecAttachFailure> {
+        self.first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keeps the run's first failure and wakes its serve loop. Later ones
+    /// follow from the first.
+    #[cfg(target_arch = "x86_64")]
+    fn record(&self, failure: ExecAttachFailure) {
+        self.first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(failure);
+        self.recorded.notify_one();
+    }
+}
+
+tokio::task_local! {
+    /// The rearm plan every run started inside
+    /// [`PreloadBackend::with_exec_attach`] serves its exec requests with.
+    static EXEC_ATTACH: RearmPlan;
+}
+
 #[cfg(feature = "rpc-io-fixture")]
 struct RpcLaunchIssueCaptureForTest {
     connections: ConnectionMonitor,
@@ -243,6 +357,29 @@ impl PreloadBackend {
         future: F,
     ) -> F::Output {
         CONNECTION_ADMISSION.scope(admission, future).await
+    }
+
+    /// Runs `future` so that every run it starts with bootstrap data arms the
+    /// exec route: the launcher binds an exec socket beside the coordinator
+    /// socket, and a guest runtime that asks there before executing a new
+    /// image is held while it executes, and the new image is prepared by
+    /// `plan` before its first instruction (attach-around-exec). Runs started
+    /// outside such a scope, and every run on aarch64, leave the route
+    /// unarmed, so the runtime refuses an exec as before.
+    ///
+    /// An image the runtime doesn't take over ends the whole run with an error
+    /// that [`exec_attach_failure`] reads: it ran outside the tool, or died a
+    /// death Linux would not have given it. That includes an image whose
+    /// loader can't find a library, which on Linux ends with status 127 and
+    /// lets the run go on, and one whose loader still runs after two minutes,
+    /// not counting time it is stopped. The run's first process, the images the
+    /// runtime didn't take over and any process held for an exec are killed
+    /// then; the caller ends any other that remains.
+    /// Static, secure-execution and non-x86-64 images are
+    /// refused, and so is one that asks for an audit library. The coordinator's
+    /// tool hears of it first, through `GlobalTool::report_backend_failure`.
+    pub async fn with_exec_attach<F: Future>(plan: RearmPlan, future: F) -> F::Output {
+        EXEC_ATTACH.scope(plan, future).await
     }
 
     /// Runs `future` with the static-executable refusal disabled.
@@ -1468,10 +1605,42 @@ where
         (None, None, None)
     };
 
+    #[cfg(target_arch = "x86_64")]
+    let runtime = preload.clone();
     configure_in_guest_command_preload(&mut command, preload);
 
-    let wait = match tool_data {
+    let exec_failures = Arc::new(ExecAttachFailures::default());
+    let served = match tool_data {
         Some(tool_data) => {
+            // Armed before the guest starts, so the route exists for every
+            // process of the run.
+            #[cfg(target_arch = "x86_64")]
+            let exec_service = match EXEC_ATTACH.try_with(|plan| *plan) {
+                Ok(RearmPlan::Preload) => {
+                    // Weak, as the admission's reporter is: it must not keep
+                    // the global state past the run.
+                    let global = Arc::downgrade(&global);
+                    let failures = Arc::clone(&exec_failures);
+                    Some(exec_attach::ExecAttachService::bind(
+                        directory.path(),
+                        &runtime,
+                        Box::new(move |failure| {
+                            let process = reverie::Pid::from_raw(failure.process);
+                            // The cause first: the tool's transition can end
+                            // the serve loop, which then looks for it.
+                            failures.record(failure);
+                            if let Some(global) = global.upgrade() {
+                                global.report_backend_failure(reverie::BackendFailure {
+                                    pid: process,
+                                    tid: process,
+                                    phase: "attach-around-exec",
+                                });
+                            }
+                        }),
+                    )?)
+                }
+                Err(_) => None,
+            };
             // The site-patching selection the caller set on the command goes
             // in the bootstrap: the runtime honors it, and the guest neither
             // sees it in its environment nor can change it there.
@@ -1502,6 +1671,11 @@ where
             let mut child = child_command.spawn()?;
             drop(bootstrap);
             let wait = tokio::task::spawn_blocking(move || {
+                // The exec service runs on this leader-wait thread.
+                #[cfg(target_arch = "x86_64")]
+                if let Some(service) = exec_service {
+                    return service.serve_until_exit(child, capture_output);
+                }
                 if capture_output {
                     child.wait_with_output().map(ChildWait::Output)
                 } else {
@@ -1516,9 +1690,9 @@ where
                     wait.await
                         .map_err(|error| io::Error::other(error.to_string()))?
                 },
-                backend_failure(&global),
+                run_failure(&global, &exec_failures),
             )
-            .await?
+            .await
         }
         None => {
             let mut child_command = command.try_into_std()?;
@@ -1544,11 +1718,17 @@ where
                     wait.await
                         .map_err(|error| io::Error::other(error.to_string()))?
                 },
-                backend_failure(&global),
+                run_failure(&global, &exec_failures),
             )
-            .await?
+            .await
         }
     };
+    // The exec route's own cause outranks what followed from it: a completion
+    // error, a drain that ran out, or the tool's report of this same failure.
+    if let Some(failure) = exec_failures.first() {
+        return Err(io::Error::other(failure).into());
+    }
+    let wait = served?;
     if !connected.load(Ordering::Acquire) {
         return Err(pre_connect_error(&wait).into());
     }
@@ -1558,6 +1738,23 @@ where
         None => None,
     };
     Ok((wait, global, stats))
+}
+
+/// Completes when the run cannot go on: the coordinator's tool reported a
+/// backend failure, or the exec route recorded one of its own, which ends the
+/// run even where the tool watches for none.
+fn run_failure<G: GlobalTool + 'static>(
+    global: &Arc<G>,
+    exec: &Arc<ExecAttachFailures>,
+) -> impl Future<Output = ()> + use<G> {
+    let reported = backend_failure(global);
+    let exec = Arc::clone(exec);
+    async move {
+        tokio::select! {
+            () = reported => {}
+            () = exec.recorded.notified() => {}
+        }
+    }
 }
 
 /// Completes when the coordinator's tool reports a backend failure. It holds
