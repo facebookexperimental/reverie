@@ -1853,7 +1853,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error = crate::Error>> ElfExecutor<
         // space under RLIMIT_AS, for one) refused nothing the guest asked
         // for, so the guest's exec is refused by name rather than answered
         // with an errno Linux would give for the guest's own reasons.
-        let mut validation_memory = match GuestMemory::new(memory.guest_base(), memory.len()) {
+        let mut validation_memory = match reverie::provider::AddressSpaceOwner::empty_like(memory) {
             Ok(memory) => memory,
             Err(error) => {
                 self.unsupported_refusal =
