@@ -42,6 +42,7 @@ use goblin::elf::program_header::PT_GNU_STACK;
 use goblin::elf::program_header::PT_INTERP;
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::program_header::PT_PHDR;
+use reverie_syscalls::Errno;
 
 const PAGE_SIZE: u64 = 4096;
 const MAX_INTERPRETER_PATH: usize = libc::PATH_MAX as usize;
@@ -1187,11 +1188,117 @@ pub fn parse_script_line(image: &[u8]) -> std::result::Result<Option<ScriptLine>
     }))
 }
 
+/// Why [`follow_script_lines`] reached no program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptFailure<E> {
+    /// The scripts themselves break Linux's rules, which answer the exec with
+    /// this errno: ENOEXEC for a line [`parse_script_line`] can't use, ELOOP
+    /// for more than [`MAX_SCRIPT_LEVELS`] of them.
+    Rule(Errno),
+    /// The backend could not read a file or open an interpreter.
+    Backend(E),
+}
+
+/// The program that an exec of `file` runs, as Linux finds it (`exec_binprm`
+/// and `load_script`): `file` itself, or where it starts with a `#!` line, the
+/// interpreter the line names, which may be a script in turn.
+///
+/// `read_head` reads a file's first bytes into the buffer and returns how many
+/// there are. `open` opens the interpreter that a line names, as an exec
+/// opens a program: a file that isn't regular, or that the caller may not
+/// execute, is EACCES. It runs once per line, in order, so a backend that
+/// rewrites the argument vector does that there.
+pub fn follow_script_lines<F, E>(
+    mut file: F,
+    mut read_head: impl FnMut(&F, &mut [u8; BINPRM_BUF_SIZE]) -> std::result::Result<usize, E>,
+    mut open: impl FnMut(ScriptLine) -> std::result::Result<F, E>,
+) -> std::result::Result<F, ScriptFailure<E>> {
+    let mut levels = 0;
+    loop {
+        let mut head = [0; BINPRM_BUF_SIZE];
+        let length = read_head(&file, &mut head).map_err(ScriptFailure::Backend)?;
+        let line = parse_script_line(&head[..length.min(BINPRM_BUF_SIZE)])
+            .map_err(|ScriptLineError| ScriptFailure::Rule(Errno::ENOEXEC))?;
+        let Some(line) = line else {
+            return Ok(file);
+        };
+        file = open(line).map_err(ScriptFailure::Backend)?;
+        levels += 1;
+        if levels > MAX_SCRIPT_LEVELS {
+            return Err(ScriptFailure::Rule(Errno::ELOOP));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LOAD: u64 = 0x20_0000;
+
+    /// Follows `file` through `files`, each a name and its contents. Returns
+    /// the program's contents and the names opened on the way; a name that
+    /// isn't there fails as ENOENT.
+    fn follow<'a>(
+        files: &'a [(&str, &str)],
+        file: &'a str,
+    ) -> (
+        std::result::Result<&'a str, ScriptFailure<Errno>>,
+        Vec<String>,
+    ) {
+        let mut opened = Vec::new();
+        let program = follow_script_lines(
+            file,
+            |file, head| {
+                let length = file.len().min(head.len());
+                head[..length].copy_from_slice(&file.as_bytes()[..length]);
+                Ok(length)
+            },
+            |line| {
+                let name = String::from_utf8(line.interpreter).unwrap();
+                let found = files.iter().find(|(known, _)| *known == name);
+                opened.push(name);
+                found.map(|(_, contents)| *contents).ok_or(Errno::ENOENT)
+            },
+        );
+        (program, opened)
+    }
+
+    #[test]
+    fn script_lines_are_followed_to_the_program_or_linuxs_errno() {
+        let chain = [
+            ("/1", "#!/2"),
+            ("/2", "#! /3 -x"),
+            ("/3", "#!/4"),
+            ("/4", "#!/5"),
+            ("/5", "program"),
+            ("/empty", ""),
+            ("/bad", "#!  \n"),
+        ];
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let all = names(&["/1", "/2", "/3", "/4", "/5"]);
+        // A program is its own, and an empty file is for the format check.
+        assert_eq!(follow(&chain, "program"), (Ok("program"), names(&[])));
+        assert_eq!(follow(&chain, "#!/empty"), (Ok(""), names(&["/empty"])));
+        // Five lines are followed, as far as Linux goes.
+        assert_eq!(follow(&chain, "#!/1"), (Ok("program"), all));
+        // A sixth is ELOOP, once the interpreter it names has been opened.
+        let (program, opened) = follow(&[("/1", "#!/1")], "#!/1");
+        assert_eq!(program, Err(ScriptFailure::Rule(Errno::ELOOP)));
+        assert_eq!(opened.len(), MAX_SCRIPT_LEVELS + 1);
+        let six = [
+            ("/1", "#!/2"),
+            ("/2", "#!/3"),
+            ("/3", "#!/4"),
+            ("/4", "#!/5"),
+            ("/5", "#!/missing"),
+        ];
+        let missing = Err(ScriptFailure::Backend(Errno::ENOENT));
+        assert_eq!(follow(&six, "#!/1").0, missing);
+        // A line that names no interpreter opens nothing more.
+        let bad = Err(ScriptFailure::Rule(Errno::ENOEXEC));
+        assert_eq!(follow(&chain, "#!/bad"), (bad, names(&["/bad"])));
+    }
 
     /// Parses `image`'s `#!` line as UTF-8, for the assertions below.
     fn script_line(

@@ -1,0 +1,1 @@
+- `reverie::provider::exec::follow_script_lines` follows an executed file's `#!` lines to the program that runs, for every backend: it owns the five-line limit and the errnos, and the backend only reads and opens files. LinuxEmu's exec uses it and behaves as before.

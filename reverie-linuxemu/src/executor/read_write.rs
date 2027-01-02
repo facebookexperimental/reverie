@@ -8,8 +8,9 @@
 
 //! read, write and their positioned, vectored and sendfile forms (gVisor: pkg/sentry/syscalls/linux/sys_read_write.go).
 
-use reverie::provider::exec::MAX_SCRIPT_LEVELS;
-use reverie::provider::exec::parse_script_line;
+use reverie::provider::exec::BINPRM_BUF_SIZE;
+use reverie::provider::exec::ScriptFailure;
+use reverie::provider::exec::follow_script_lines;
 
 use super::*;
 
@@ -686,23 +687,27 @@ pub(super) fn resolve_guest_exec_image(
 ///
 /// The reverie-kvm ELF loader can only map ELF images, so a guest that execs a
 /// `#!`-script (for example a `sh` wrapper that execs another wrapper) must have
-/// its interpreter resolved here. Each line is read as Linux reads it
-/// ([`parse_script_line`]): only its first 256 bytes, the
+/// its interpreter resolved here. The lines are followed as Linux follows them
+/// ([`follow_script_lines`]): only the first 256 bytes of each, the
 /// interpreter, then at most one optional argument, the rest of the line,
 /// never split on its spaces. On success the returned image is the
 /// interpreter's file contents and `argv` is rewritten in kernel order:
 /// `[interp, optional argument, script_path, <original argv[1..]>]`. Each
 /// level therefore replaces `argv[0]` with at most two entries made from at
 /// most 253 bytes of the line each, and the script's path, and there are at
-/// most [`MAX_SCRIPT_LEVELS`] levels. Errors are returned as negative errnos.
+/// most five levels. Errors are returned as negative errnos.
 pub(super) fn resolve_exec_shebang(
     mut path: std::path::PathBuf,
-    mut image: Vec<u8>,
+    image: Vec<u8>,
     mut argv: Vec<String>,
     mut read_interpreter: impl FnMut(&std::path::Path) -> Result<Vec<u8>, i64>,
 ) -> Result<(std::path::PathBuf, Vec<u8>, Vec<String>), i64> {
-    let mut levels = 0;
-    while let Some(line) = parse_script_line(&image).map_err(|_| negative_errno(libc::ENOEXEC))? {
+    let read_head = |image: &Vec<u8>, head: &mut [u8; BINPRM_BUF_SIZE]| {
+        let length = image.len().min(head.len());
+        head[..length].copy_from_slice(&image[..length]);
+        Ok(length)
+    };
+    let image = follow_script_lines(image, read_head, |line| {
         let interpreter = std::path::PathBuf::from(std::ffi::OsString::from_vec(line.interpreter));
         // The guest's argv was read under the executor's limits (4096 entries,
         // 128 KiB in all); this level replaces argv[0] with at most two entries
@@ -725,14 +730,13 @@ pub(super) fn resolve_exec_shebang(
             rewritten.extend(argv.drain(1..));
         }
         argv = rewritten;
-
         path = interpreter;
-        image = read_interpreter(&path)?;
-        levels += 1;
-        if levels > MAX_SCRIPT_LEVELS {
-            return Err(negative_errno(libc::ELOOP));
-        }
-    }
+        read_interpreter(&path)
+    })
+    .map_err(|failure| match failure {
+        ScriptFailure::Rule(errno) => negative_errno(errno.into_raw()),
+        ScriptFailure::Backend(errno) => errno,
+    })?;
     Ok((path, image, argv))
 }
 
