@@ -3325,10 +3325,13 @@ mod owned_request_cancellation_tests {
             .await
             .unwrap();
         let before = issues.snapshot();
-        assert!(matches!(before.as_slice(), [ConnectionIssue {
+        assert!(
+            matches!(before.as_slice(), [ConnectionIssue {
             failure: ConnectionFailure::Transport(error), .. }]
             if matches!(error.as_ref(), RpcError::Io(error)
-                if error.raw_os_error() == Some(libc::EPIPE))));
+                if error.raw_os_error() == Some(libc::EPIPE))),
+            "{before:?}"
+        );
         cancellation.request(std::process::id() as i32).unwrap();
         assert!(cancellation.joined_outcomes().unwrap().is_empty());
         assert_eq!(issues.snapshot().len(), before.len());

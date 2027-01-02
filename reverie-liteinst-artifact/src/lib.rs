@@ -2320,8 +2320,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-rpc-transport/src/server.rs",
-        144917,
-        "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
+        144965,
+        "acbd049054cc91f883dea46bca90a334d380b0b304a9b18ea394d24b886fe7b2",
     ),
     (
         "reverie-rpc-transport/src/tool_activation.rs",
@@ -45952,6 +45952,11 @@ mod tests {
             "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
         ),
         (
+            "reverie-rpc-transport/src/server.rs",
+            144965,
+            "acbd049054cc91f883dea46bca90a334d380b0b304a9b18ea394d24b886fe7b2",
+        ),
+        (
             "reverie-rpc-transport/src/tool_activation.rs",
             17031,
             "3195980ecdb940374c21fe38ccb98839798d078aed929b69edb179283b87536c",
@@ -47537,6 +47542,12 @@ mod tests {
             144917,
             "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
             "680574cff5f2aa938c52dfd2121373821ffb20a5e33bed6e3b9c206687ea7731",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            144965,
+            "acbd049054cc91f883dea46bca90a334d380b0b304a9b18ea394d24b886fe7b2",
+            "7f47f1a04d3a22ef265b82a99a4bdef3ad925162dbc5663b30d52d6aff497ae8",
         ),
         (
             "reverie-rpc-transport/src/tool_activation.rs",
@@ -49683,6 +49694,11 @@ mod tests {
             "reverie-rpc-transport/src/server.rs",
             144917,
             "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
+        ),
+        (
+            "reverie-rpc-transport/src/server.rs",
+            144965,
+            "acbd049054cc91f883dea46bca90a334d380b0b304a9b18ea394d24b886fe7b2",
         ),
         (
             "reverie-syscalls/Cargo.toml",
@@ -52454,6 +52470,11 @@ mod tests {
                 "reverie-rpc-transport/src/server.rs",
                 138998,
                 "1cee90c1842b26182d6b79c42dcb0b34d6eca7eb59f53ec5f00ee0d5d74ce4a3",
+            ),
+            (
+                "reverie-rpc-transport/src/server.rs",
+                144917,
+                "7ab4201a59a36ddec274d3b100639ae14430d0ea67897c7746fae32fe0d2a528",
             ),
             (
                 "reverie-syscalls/Cargo.toml",
