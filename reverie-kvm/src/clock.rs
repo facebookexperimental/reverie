@@ -1806,6 +1806,14 @@ impl CounterBinding {
     /// from before the event blocked the kick signal.
     fn prepare_timer(&mut self, clock: u64, state: &TimerState) -> Result<Option<KernelSigset>> {
         let wanted = state.wanted_overflow(clock);
+        // A held kick leaves the event quiet; the clock and the exit that
+        // finds the request due behave exactly as they do in production.
+        #[cfg(any(test, feature = "native-test-support"))]
+        let wanted = if crate::preemption_timer::timer_kick_held() {
+            None
+        } else {
+            wanted
+        };
         let slack = state.arming_slack(clock);
         let mut opened = None;
         if self.timer.is_none() {

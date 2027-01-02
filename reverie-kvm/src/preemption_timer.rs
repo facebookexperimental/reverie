@@ -440,6 +440,24 @@ fn host_failure(operation: &str) -> Error {
     ))
 }
 
+/// Holds every timer kick back in this process, for the timer tests that
+/// isolate delivery at a syscall exit. The clock still counts and an exit
+/// still decides a due request, so only the overflow's interrupt is absent.
+/// A test sets this only inside its own bounded child process, because the
+/// flag is process-wide and a spinning guest would otherwise never preempt.
+#[cfg(any(test, feature = "native-test-support"))]
+static KICK_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "native-test-support"))]
+pub(crate) fn hold_timer_kick() {
+    KICK_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "native-test-support"))]
+pub(crate) fn timer_kick_held() -> bool {
+    KICK_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Serializes the tests that read or drain the process-global witness count
 /// (`reverie::take_skid_overshoot_count`), which a plain `cargo test` shares
 /// among the threads of one process.

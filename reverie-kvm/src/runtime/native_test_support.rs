@@ -30,6 +30,14 @@ pub fn check_reserved_entry_signal_handler() -> Result<()> {
     crate::entry::check_reserved_signal_handler()
 }
 
+/// Holds every timer kick back in this process, so a timer test can isolate
+/// delivery at a syscall exit from the overflow interrupt's host timing.
+/// Callers set this only inside one bounded child process.
+#[cfg(feature = "native-test-support")]
+pub fn hold_timer_kick() {
+    crate::preemption_timer::hold_timer_kick();
+}
+
 /// A callback expressed against the abstract Guest interface, including Tools
 /// whose concrete global request type is private to another crate.
 pub trait NativeToolCallback<T: Tool>: Send + Sync {

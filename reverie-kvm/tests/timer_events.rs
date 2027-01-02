@@ -129,6 +129,19 @@ fn bounded(test: &str) -> bool {
     bounded_with(test, &[])
 }
 
+/// [`bounded`], with the timer kick held back in the child alone. An
+/// ordinary timer races its overflow interrupt against the guest's next
+/// deterministic exit, and either may deliver it. A case that isolates
+/// delivery at that exit therefore removes the interrupt; it doesn't assert
+/// that production always chooses the exit.
+fn bounded_holding_kick(test: &str) -> bool {
+    if bounded(test) {
+        return true;
+    }
+    reverie_kvm::native_test_support::hold_timer_kick();
+    false
+}
+
 /// [`bounded`], with `env` set for the child.
 fn bounded_with(test: &str, env: &[(&str, &str)]) -> bool {
     if std::env::var_os("REVERIE_KVM_TIMER_TEST_CHILD").is_some() {
@@ -1447,17 +1460,16 @@ fn instruction_offsets_and_zero_counts_are_refused() {
 
 #[test]
 fn a_timer_event_reaches_a_guest_making_syscalls_the_tool_does_not_see() {
-    if bounded("a_timer_event_reaches_a_guest_making_syscalls_the_tool_does_not_see") {
+    if bounded_holding_kick("a_timer_event_reaches_a_guest_making_syscalls_the_tool_does_not_see") {
         return;
     }
     // A Tool that subscribes to no syscall, and a guest that makes 50,000
     // getpid calls, 4 RCBs apart, then the tail. The i-th call's exit is at
     // clock 4i + 3, so the first at or past the target of 100,000 is at
-    // 100,003. A kick lands about 100 RCBs after its overflow, after that
-    // call has left user mode (to land before it, it would have to come
-    // within 3 RCBs), so the request comes due at that exit and is delivered
-    // at that syscall's return. Left for a kick that finds the guest in user
-    // mode instead, it would wait for a rare early kick or for the last call.
+    // 100,003. The child holds the kick back, because in production the
+    // overflow interrupt may land within those three RCBs and deliver an
+    // ordinary timer in user mode instead. Here only the syscall exit can
+    // deliver it, which is the path this case proves.
     //
     // Before the loop, the guest keeps getpid's result in r13, its stack
     // pointer in r12 and the address after the loop's syscall in r14, and
@@ -1517,6 +1529,83 @@ fn a_timer_event_reaches_a_guest_making_syscalls_the_tool_does_not_see() {
         "requested {ticks} RCBs during {calls} unsubscribed syscalls, delivered at {} with {r:#x?}",
         clocks[0]
     );
+}
+
+#[test]
+fn an_ordinary_timer_over_unseen_syscalls_lands_where_its_contract_allows() {
+    if bounded("an_ordinary_timer_over_unseen_syscalls_lands_where_its_contract_allows") {
+        return;
+    }
+    // The kick-on sibling of
+    // `a_timer_event_reaches_a_guest_making_syscalls_the_tool_does_not_see`.
+    // An ordinary timer promises delivery at or past its target, not a
+    // place: here the overflow interrupt may stop the guest between the
+    // loop's instructions, or the getpid exit at 100,003 may find it due
+    // first. The shared landing checker refuses every other place and
+    // requires the clock, rbx and r15 to agree at the one reported.
+    let ticks = 100_000;
+    let program = Program::new(&format!(
+        "mov $39,%eax\nsyscall\nmov %rax,%r13\nlea 7f(%rip),%r14\n\
+         mov ${SYSCALL_RETURN_LOOP},%r15\n4:\nsr0: mov $3,%rbx\n5:\nsr1: dec %rbx\n\
+         sr2: jnz 5b\nsr3: mov $39,%eax\nsr4: syscall\n7:\nsr5: dec %r15\nsr6: jnz 4b\n{}{EXIT}",
+        branches(TAIL)
+    ));
+    let labels = ["sr0", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6"].map(|name| program.symbol(name));
+    let events = run(
+        &program,
+        Plan {
+            requests: vec![ticks],
+            no_syscalls: true,
+            registers: true,
+            ..Plan::default()
+        },
+    );
+    let clocks = timer_clocks(&events);
+    assert_eq!(clocks.len(), 1, "{events:?}");
+    let (requested_at, _) = last_request(&events);
+    let r = registers_of(&events);
+    let landing = syscall_return_landing("kvm", &r, &labels, requested_at, ticks, clocks[0])
+        .unwrap_or_else(|why| panic!("{why}: {events:?} {r:#x?}"));
+    assert_eq!((r.r14, r.rcx), (labels[5], labels[5]), "{r:#x?}");
+    assert_eq!(
+        r.rax,
+        if r.rip == labels[4] { 39 } else { r.r13 },
+        "rax at {landing}: {r:#x?}"
+    );
+    println!("ordinary timer delivered at {} ({landing})", clocks[0]);
+}
+
+#[test]
+fn a_precise_timer_over_unseen_syscalls_lands_on_the_same_instruction() {
+    if bounded("a_precise_timer_over_unseen_syscalls_lands_on_the_same_instruction") {
+        return;
+    }
+    // The same loop with a precise request, which does promise the
+    // instruction. The target is the boundary after the outer jnz that
+    // retires the 100,000th branch, at sr0 with 25,000 iterations left.
+    let ticks = 100_000;
+    let program = Program::new(&format!(
+        "mov $39,%eax\nsyscall\nmov %rax,%r13\nlea 7f(%rip),%r14\n\
+         mov ${SYSCALL_RETURN_LOOP},%r15\n4:\nsr0: mov $3,%rbx\n5:\nsr1: dec %rbx\n\
+         sr2: jnz 5b\nsr3: mov $39,%eax\nsr4: syscall\n7:\nsr5: dec %r15\nsr6: jnz 4b\n{}{EXIT}",
+        branches(TAIL)
+    ));
+    let labels = ["sr0", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6"].map(|name| program.symbol(name));
+    let events = run(
+        &program,
+        Plan {
+            requests: vec![ticks],
+            precise: true,
+            no_syscalls: true,
+            registers: true,
+            ..Plan::default()
+        },
+    );
+    let clocks = timer_clocks(&events);
+    assert_eq!(clocks, [ticks], "{events:?}");
+    let r = registers_of(&events);
+    assert_eq!((r.rip, r.rbx, r.r15), (labels[0], 0, 25_000), "{r:#x?}");
+    assert_eq!((r.rax, r.rcx, r.r14), (r.r13, labels[5], labels[5]), "{r:#x?}");
 }
 
 #[test]
@@ -2721,7 +2810,7 @@ fn a_blocked_signal_waits_at_the_timer_boundary_for_its_unblock() {
 
 #[test]
 fn a_signal_pending_at_a_syscall_return_timer_event_follows_it() {
-    if bounded("a_signal_pending_at_a_syscall_return_timer_event_follows_it") {
+    if bounded_holding_kick("a_signal_pending_at_a_syscall_return_timer_event_follows_it") {
         return;
     }
     // The guest of
@@ -2730,7 +2819,10 @@ fn a_signal_pending_at_a_syscall_return_timer_event_follows_it() {
     // runs while the timer event's callback, at the return of a getpid,
     // waits for it. The signal is delivered at that same return, after the
     // callback, as the getpid's own: the handler's frame holds the registers
-    // the timer event saw, with getpid's result and the loop's count.
+    // the timer event saw, with getpid's result and the loop's count. The
+    // child holds the kick back for the same reason as that case; the
+    // kick-on comparison is
+    // `a_signal_at_a_syscall_return_timer_event_matches_ptrace_but_for_where_it_lands`.
     let program = Program::new(&format!(
         "{SIBLING}lea 7f(%rip),%r14\nmov $50000,%r15\n4: mov $3,%rbx\n5: dec %rbx\njnz 5b\n\
          mov $39,%eax\nsyscall\n7: dec %r15\njnz 4b\n{WRITE_RECORD}{}",
@@ -7535,6 +7627,9 @@ fn syscall_return_landing(
         "between instructions"
     };
     let delay = timer_clock - requested_at;
+    if delay < ticks {
+        return Err(format!("{delay} RCBs after the request, before its target"));
+    }
     if backend == "kvm" {
         if delay > ticks + 3 {
             return Err(format!(
@@ -7592,6 +7687,12 @@ fn the_syscall_return_comparison_refuses_landings_kvm_cannot_make() {
         Err("sr6, after the getpid return that had to deliver it".to_owned())
     );
     assert_eq!(check("ptrace", &sr6, 100_003), Ok("between instructions"));
+    // Registers that fit one branch before the target. An ordinary timer
+    // promises delivery at or past it, on either backend.
+    let early = landing(6, 0, 25_000, u64::MAX);
+    assert_eq!(syscall_return_loop_rcbs(&early, &labels), Some(99_999));
+    assert!(check("kvm", &early, 99_999).is_err());
+    assert!(check("ptrace", &early, 99_999).is_err());
     // A later getpid's return, at the target plus 7, as a delivery that
     // missed the first due return would show.
     let later = landing(5, 0, 24_999, u64::MAX);
