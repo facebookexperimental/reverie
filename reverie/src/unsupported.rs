@@ -196,6 +196,16 @@ pub enum UnsupportedOperation {
     /// either, but a path swapped after the backend's check can be opened,
     /// never as a controlling terminal, and closed at once.
     Terminal,
+    /// A change to the caller's user ID, group ID or supplementary
+    /// groups that Linux would really make for a task holding the
+    /// capability, or an exec of a program whose set-ID bits or file
+    /// capabilities would change the guest's credentials, on a backend
+    /// whose guest keeps the identity of whoever launched it for the
+    /// whole run. A backend that refuses one changed no ID or group
+    /// and ran none of a new image; the refusal's diagnostic names the
+    /// call. Calls Linux itself refuses keep Linux's errno and aren't
+    /// this refusal.
+    Credentials,
 }
 
 /// A backend's refusal of an injected syscall, or of a `Guest` operation,

@@ -325,6 +325,100 @@ fn checked_terminal_query_fd(
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review the host identity reads admission uses.
+
+/// This thread's real, effective and saved user IDs, then its group
+/// IDs in the same order.
+pub(crate) fn host_res_ids() -> std::io::Result<([u32; 3], [u32; 3])> {
+    let (mut uid, mut gid) = ([0; 3], [0; 3]);
+    // SAFETY: both calls write three u32s through the pointers given.
+    let (users, groups) = unsafe {
+        (
+            libc::getresuid(&mut uid[0], &mut uid[1], &mut uid[2]),
+            libc::getresgid(&mut gid[0], &mut gid[1], &mut gid[2]),
+        )
+    };
+    if users != 0 || groups != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((uid, gid))
+}
+
+/// This thread's filesystem user and group IDs. Asking with -1 changes
+/// nothing, which is how Linux lets a program find out.
+pub(crate) fn host_fs_ids() -> (u32, u32) {
+    // SAFETY: neither call takes a pointer, and -1 changes nothing.
+    unsafe {
+        (
+            libc::setfsuid(u32::MAX) as u32,
+            libc::setfsgid(u32::MAX) as u32,
+        )
+    }
+}
+
+/// This thread's supplementary groups, exactly as the host returns
+/// them.
+pub(crate) fn host_groups() -> std::io::Result<Vec<u32>> {
+    let mut groups = vec![0; 65_536];
+    // SAFETY: groups is writable for its length, which bounds the count.
+    let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+    if count < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    groups.truncate(count as usize);
+    Ok(groups)
+}
+
+/// What an opened executable would do to credentials: its mode and
+/// owner, whether its mount ignores set-ID bits, and whether it
+/// carries file capabilities.
+pub(crate) fn host_executable_credentials(
+    file: &std::fs::File,
+) -> std::io::Result<(u32, u32, u32, bool, bool)> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: fd is live, and both structures are writable.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0
+        || unsafe { libc::fstatvfs(fd, vfs.as_mut_ptr()) } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both calls initialized their structure on success.
+    let (stat, vfs) = unsafe { (stat.assume_init(), vfs.assume_init()) };
+    let name = c"security.capability";
+    // SAFETY: name is NUL-terminated, and a null buffer with size 0
+    // only asks whether the attribute exists.
+    let attribute = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+    let capabilities = if attribute >= 0 {
+        true
+    } else {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => false,
+            _ => return Err(std::io::Error::last_os_error()),
+        }
+    };
+    Ok((
+        stat.st_mode,
+        stat.st_uid,
+        stat.st_gid,
+        vfs.f_flag & libc::ST_NOSUID != 0,
+        capabilities,
+    ))
+}
+
+/// `fchownat` on a held file with an empty path, so nothing is looked
+/// up twice.
+pub(crate) fn host_fchown(fd: std::os::unix::io::RawFd, uid: u32, gid: u32) -> std::io::Result<()> {
+    // SAFETY: the empty path is NUL-terminated and fd is live.
+    if unsafe { libc::fchownat(fd, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod host_pty_tests {
     use super::*;

@@ -225,6 +225,10 @@ pub(super) fn exec_image_load_error(
     error: &crate::Error,
     refusal: &mut Option<reverie::UnsupportedRefusal>,
 ) -> i64 {
+    if let crate::Error::GuestCallRefused(typed) = error {
+        *refusal = Some(*typed);
+        return negative_errno(libc::ENOSYS);
+    }
     match error.host_resource_exhaustion() {
         Some(exhaustion) => {
             *refusal = Some(exec_host_resource_refusal(step, error, &exhaustion));

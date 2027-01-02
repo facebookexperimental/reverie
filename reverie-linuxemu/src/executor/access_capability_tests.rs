@@ -639,3 +639,34 @@ fn access_capability_capset_the_host_refuses_is_refused_by_name() {
     );
     assert_eq!(state.capability_refusal, Some(CAPSET_CAPABILITY_REFUSAL));
 }
+
+/// A standalone guest holding a capability this process doesn't ends
+/// the run by name when access needs it, rather than reading ENOSYS.
+#[test]
+fn a_standalone_capability_sets_refusal_ends_the_run() {
+    let root = TestDir::new();
+    std::fs::write(root.0.join("ro"), b"x").unwrap();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut state = test_state_with_table(&root.0, table);
+    state.credentials.capability_effective = u64::MAX;
+    state.credentials.capability_permitted = u64::MAX;
+    let mut executor = ElfExecutor::new(state, false);
+    let mut memory = GuestMemory::new(0, 0x4000).unwrap();
+    write_c_string(&mut memory, ACCESS_CAPABILITY_PATH, "ro");
+    let result = executor.execute_checked(
+        &SyscallRequest::new(
+            libc::SYS_access as u64,
+            [ACCESS_CAPABILITY_PATH, libc::W_OK as u64, 0, 0, 0, 0],
+        ),
+        &memory,
+    );
+    assert!(
+        matches!(&result, Err(crate::Error::GuestCallRefused(r)) if r.operation == crate::extension::UnsupportedOperation::CapabilitySets),
+        "{result:?}"
+    );
+}

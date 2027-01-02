@@ -64,6 +64,13 @@ fn operation(refusal: Option<UnsupportedRefusal>) -> Option<UnsupportedOperation
 /// lifecycle table's root, so a group kill can tell its group (2)
 /// from the group a fork child would have if fork invented one (7).
 fn executor_for_pid_2() -> ElfExecutor {
+    executor_with_capabilities(0)
+}
+
+/// The fixture run with exactly `effective` in the calling task's
+/// effective set. The identity calls check that set, never the
+/// launcher's, so a test has to be able to choose it.
+fn executor_with_capabilities(effective: u64) -> ElfExecutor {
     let mut builder =
         ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]));
     reverie_linuxemu_ext_standalone::register(&mut builder).expect("standalone handlers register");
@@ -79,6 +86,8 @@ fn executor_for_pid_2() -> ElfExecutor {
     state.tid = 2;
     state.ppid = 1;
     state.task_lifecycle = Arc::new(Mutex::new(TaskLifecycleTable::with_root(2, 2, 2, true)));
+    state.credentials.capability_effective = effective;
+    state.credentials.capability_permitted = effective;
     ElfExecutor::new(state, false)
 }
 
@@ -205,10 +214,6 @@ fn unanswered_standalone_calls_keep_their_typed_names() {
             libc::SYS_getrusage,
             Some(UnsupportedOperation::UnimplementedSyscall),
         ),
-        (
-            libc::SYS_getuid,
-            Some(UnsupportedOperation::UnimplementedSyscall),
-        ),
         (libc::SYS_rseq, None),
     ] {
         let (result, refusal) = call(&mut executor, &memory, number, [0; 6]);
@@ -225,4 +230,299 @@ fn a_tool_hosted_builder_refuses_the_standalone_handlers() {
         Err(ExtensionRegistrationError::ToolDecidedSyscall { number })
             if number == libc::SYS_getpgrp as u64
     ));
+}
+
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+const MINUS_ONE: u64 = 0xffff_ffff;
+
+fn errno(error: libc::c_int) -> i64 {
+    -i64::from(error)
+}
+
+fn read_u32(memory: &GuestMemory, address: u64) -> u32 {
+    let mut bytes = [0; 4];
+    memory
+        .read_raw(address, &mut bytes)
+        .expect("read guest word");
+    u32::from_ne_bytes(bytes)
+}
+
+/// Every identity call an ordinary task can make, against the native
+/// run in the design's evidence. The fixture's IDs aren't this host's,
+/// so an answer borrowed from the host can't pass.
+#[test]
+fn identity_calls_without_capabilities_match_linux() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    for (number, expected) in [
+        (libc::SYS_getuid, 4321),
+        (libc::SYS_geteuid, 4321),
+        (libc::SYS_getgid, 8765),
+        (libc::SYS_getegid, 8765),
+    ] {
+        assert_eq!(
+            call(&mut executor, &memory, number, [0; 6]),
+            (expected, None),
+            "syscall {number}"
+        );
+    }
+    // Three stores in order: a bad second pointer leaves the first.
+    memory.write_raw(0x800, &[0xaa; 12]).unwrap();
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getresuid,
+            [0x800, 0x804, 0x808, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        [
+            read_u32(&memory, 0x800),
+            read_u32(&memory, 0x804),
+            read_u32(&memory, 0x808)
+        ],
+        [4321; 3]
+    );
+    memory.write_raw(0x800, &[0xaa; 12]).unwrap();
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getresgid,
+            [0x800, u64::MAX, 0x808, 0, 0, 0]
+        )
+        .0,
+        errno(libc::EFAULT)
+    );
+    assert_eq!(read_u32(&memory, 0x800), 8765, "the earlier store stays");
+    assert_eq!(
+        read_u32(&memory, 0x808),
+        0xaaaa_aaaa,
+        "the later one never ran"
+    );
+
+    for (number, args, expected) in [
+        (libc::SYS_setuid, [4321, 0, 0, 0, 0, 0], 0),
+        (libc::SYS_setuid, [4322, 0, 0, 0, 0, 0], errno(libc::EPERM)),
+        (
+            libc::SYS_setuid,
+            [MINUS_ONE, 0, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (libc::SYS_setgid, [8765, 0, 0, 0, 0, 0], 0),
+        (libc::SYS_setgid, [1111, 0, 0, 0, 0, 0], errno(libc::EPERM)),
+        (
+            libc::SYS_setgid,
+            [MINUS_ONE, 0, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (libc::SYS_setreuid, [MINUS_ONE, MINUS_ONE, 0, 0, 0, 0], 0),
+        (
+            libc::SYS_setreuid,
+            [MINUS_ONE, 4322, 0, 0, 0, 0],
+            errno(libc::EPERM),
+        ),
+        (libc::SYS_setregid, [MINUS_ONE, 8765, 0, 0, 0, 0], 0),
+        (
+            libc::SYS_setregid,
+            [8766, MINUS_ONE, 0, 0, 0, 0],
+            errno(libc::EPERM),
+        ),
+        // Make's exact calls, plus high register bits Linux ignores.
+        (
+            libc::SYS_setresuid,
+            [MINUS_ONE, 4321, MINUS_ONE, 0, 0, 0],
+            0,
+        ),
+        (
+            libc::SYS_setresgid,
+            [MINUS_ONE, 8765, MINUS_ONE, 0, 0, 0],
+            0,
+        ),
+        (
+            libc::SYS_setresuid,
+            [MINUS_ONE, 0xdead_0000_0000 | 4321, MINUS_ONE, 0, 0, 0],
+            0,
+        ),
+        (
+            libc::SYS_setresuid,
+            [MINUS_ONE, 4322, MINUS_ONE, 0, 0, 0],
+            errno(libc::EPERM),
+        ),
+        (
+            libc::SYS_setresgid,
+            [MINUS_ONE, 8766, MINUS_ONE, 0, 0, 0],
+            errno(libc::EPERM),
+        ),
+        (libc::SYS_setfsuid, [MINUS_ONE, 0, 0, 0, 0, 0], 4321),
+        (libc::SYS_setfsuid, [4322, 0, 0, 0, 0, 0], 4321),
+        (libc::SYS_setfsgid, [MINUS_ONE, 0, 0, 0, 0, 0], 8765),
+        (libc::SYS_setfsgid, [8766, 0, 0, 0, 0, 0], 8765),
+        // setgroups refuses before it looks at size or pointer.
+        (
+            libc::SYS_setgroups,
+            [MINUS_ONE, 0, 0, 0, 0, 0],
+            errno(libc::EPERM),
+        ),
+        (
+            libc::SYS_setgroups,
+            [1, u64::MAX, 0, 0, 0, 0],
+            errno(libc::EPERM),
+        ),
+    ] {
+        assert_eq!(
+            call(&mut executor, &memory, number, args).0,
+            expected,
+            "syscall {number} {args:?}"
+        );
+    }
+}
+
+/// A capable task's no-ops keep Linux's answers, and `setgroups`
+/// validates in Linux's order before anything is refused by name.
+#[test]
+fn capable_noops_and_setgroups_validation_match_linux() {
+    let memory = guest_memory();
+    let mut executor = executor_with_capabilities(CAP_SETUID | CAP_SETGID);
+    for (number, args, expected) in [
+        (
+            libc::SYS_setuid,
+            [MINUS_ONE, 0, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (
+            libc::SYS_setgid,
+            [MINUS_ONE, 0, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (libc::SYS_setuid, [4321, 0, 0, 0, 0, 0], 0),
+        (
+            libc::SYS_setresuid,
+            [MINUS_ONE, 4321, MINUS_ONE, 0, 0, 0],
+            0,
+        ),
+        (libc::SYS_setfsuid, [MINUS_ONE, 0, 0, 0, 0, 0], 4321),
+        (libc::SYS_setfsgid, [8765, 0, 0, 0, 0, 0], 8765),
+        (
+            libc::SYS_setgroups,
+            [65_537, u64::MAX, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (
+            libc::SYS_setgroups,
+            [MINUS_ONE, u64::MAX, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (
+            libc::SYS_setgroups,
+            [1, u64::MAX, 0, 0, 0, 0],
+            errno(libc::EFAULT),
+        ),
+    ] {
+        assert_eq!(
+            call(&mut executor, &memory, number, args).0,
+            expected,
+            "syscall {number} {args:?}"
+        );
+    }
+    // The same groups in another order change nothing; -1 in the list
+    // is EINVAL, and it wins over a later unreadable entry only by
+    // coming first.
+    let groups: Vec<u8> = [2222_u32, 1111]
+        .iter()
+        .flat_map(|g| g.to_ne_bytes())
+        .collect();
+    memory.write_raw(0x800, &groups).unwrap();
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_setgroups,
+            [2, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    let bad: Vec<u8> = [1111_u32, u32::MAX]
+        .iter()
+        .flat_map(|g| g.to_ne_bytes())
+        .collect();
+    memory.write_raw(0x800, &bad).unwrap();
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_setgroups,
+            [2, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        errno(libc::EINVAL)
+    );
+}
+
+/// A change Linux would really make ends the run by name, because a
+/// guest that read ENOSYS as an old kernel would carry on wrong.
+#[test]
+fn a_capable_identity_change_ends_the_run_by_name() {
+    let memory = guest_memory();
+    let changed: Vec<u8> = [1111_u32, 1111, 2222]
+        .iter()
+        .flat_map(|g| g.to_ne_bytes())
+        .collect();
+    memory.write_raw(0x800, &changed).unwrap();
+    for (caps, number, args) in [
+        (CAP_SETUID, libc::SYS_setuid, [4322, 0, 0, 0, 0, 0]),
+        (CAP_SETUID, libc::SYS_setfsuid, [4322, 0, 0, 0, 0, 0]),
+        (
+            CAP_SETUID,
+            libc::SYS_setresuid,
+            [MINUS_ONE, 4322, MINUS_ONE, 0, 0, 0],
+        ),
+        (CAP_SETGID, libc::SYS_setgid, [8766, 0, 0, 0, 0, 0]),
+        (CAP_SETGID, libc::SYS_setfsgid, [8766, 0, 0, 0, 0, 0]),
+        // A duplicated group is a change: Linux keeps both copies.
+        (CAP_SETGID, libc::SYS_setgroups, [3, 0x800, 0, 0, 0, 0]),
+        (CAP_SETGID, libc::SYS_setgroups, [0, 0, 0, 0, 0, 0]),
+    ] {
+        let mut executor = executor_with_capabilities(caps);
+        let error = executor
+            .execute_checked(&SyscallRequest::new(number as u64, args), &memory)
+            .expect_err("a real identity change must end the run");
+        assert!(
+            matches!(&error, reverie_linuxemu::Error::GuestCallRefused(r) if r.operation == UnsupportedOperation::Credentials),
+            "syscall {number}: {error:?}"
+        );
+    }
+    // A forked child ends the run the same way, because the check
+    // sits in the wrapper every route returns through.
+    let parent = executor_with_capabilities(CAP_SETUID);
+    let mut child = parent.fork_child(7, false, false).expect("fork child");
+    assert!(matches!(
+        child.execute_checked(&SyscallRequest::new(libc::SYS_setuid as u64, [4322, 0, 0, 0, 0, 0]), &memory),
+        Err(reverie_linuxemu::Error::GuestCallRefused(r)) if r.operation == UnsupportedOperation::Credentials
+    ));
+    let mut thread = parent.thread_child(3).expect("thread child");
+    assert!(
+        matches!(
+            thread.execute_checked(&SyscallRequest::new(libc::SYS_setuid as u64, [4322, 0, 0, 0, 0, 0]), &memory),
+            Err(reverie_linuxemu::Error::GuestCallRefused(r)) if r.operation == UnsupportedOperation::Credentials
+        ),
+        "a second thread ends the run too"
+    );
+    // The other capability doesn't cover it.
+    let mut executor = executor_with_capabilities(CAP_SETGID);
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_setuid,
+            [4322, 0, 0, 0, 0, 0]
+        )
+        .0,
+        errno(libc::EPERM)
+    );
 }

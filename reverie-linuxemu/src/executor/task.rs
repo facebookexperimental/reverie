@@ -1262,6 +1262,23 @@ impl ElfExecutor {
                 &mut self.unsupported_refusal,
             );
         }
+        // After the validation load and before staging, so EACCES and
+        // ENOEXEC still come first, and before the worker refusal below,
+        // so a worker's exec of such a program ends the run too. The
+        // wrapper that every route returns through does the ending.
+        if let Some(identity) = self.state.extension_table.identity() {
+            match crate::credentials::check_executable_credentials(
+                executable_file.as_deref(),
+                identity,
+            ) {
+                Ok(Some(refusal)) => {
+                    self.unsupported_refusal = Some(refusal);
+                    return negative_errno(libc::ENOSYS);
+                }
+                Ok(None) => {}
+                Err(error) => return io_error(error),
+            }
+        }
         // Linux makes a non-leader caller the new thread-group leader while it
         // tears down every sibling. The KVM backend does not yet implement that
         // promotion. Refuse after safe preflight but before publishing a

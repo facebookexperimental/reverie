@@ -596,9 +596,9 @@ mod tests {
 /// here, because those stay per task.
 ///
 /// Nobody can make one up. The fields are private, and the only public way
-/// in will be reading the calling thread once admission lands, since an
-/// identity anyone can fabricate is one that can claim to be root. Tests
-/// have their own constructor.
+/// in is [`LauncherIdentity::read`], since an identity anyone can
+/// fabricate is one that can claim to be root. Tests have their own
+/// constructor.
 #[derive(Debug, Eq, PartialEq)]
 pub struct LauncherIdentity {
     uid: u32,
@@ -632,5 +632,215 @@ impl LauncherIdentity {
             gid,
             groups: Arc::from(groups),
         })
+    }
+}
+
+/// Why a launcher can't be a standalone guest's identity.
+#[derive(Debug, thiserror::Error)]
+pub enum LauncherIdentityError {
+    /// The guest gets one number, so real and effective have to agree.
+    #[error("the launcher's real and effective IDs differ")]
+    RealAndEffectiveDiffer,
+    /// LinuxEmu's own threads open the guest's files, so the filesystem
+    /// ID decides access and who owns a new file.
+    #[error("the launcher's filesystem ID differs from its effective ID")]
+    FilesystemDiffers,
+    /// The cached credentials came from whichever thread asked first.
+    /// Otherwise the guest's IDs and capabilities could describe two
+    /// threads.
+    #[error("this thread's capabilities differ from the cached launcher credentials")]
+    CapabilitiesDiffer,
+    /// A host call failed.
+    #[error("reading the launcher's identity: {0}")]
+    Host(#[from] std::io::Error),
+}
+
+/// What admission saw, so its decision can be tested on states an
+/// ordinary user can't create.
+#[derive(Clone, Debug)]
+pub(crate) struct ObservedIdentity {
+    pub(crate) uid: [u32; 3],
+    pub(crate) gid: [u32; 3],
+    pub(crate) filesystem: (u32, u32),
+    pub(crate) groups: Vec<u32>,
+    pub(crate) capabilities: CapabilitySets,
+    pub(crate) cached: CapabilitySets,
+}
+
+/// The decision, with no host call in it. Saved IDs aren't checked,
+/// because Linux resets them on exec, and a root launcher is allowed:
+/// its guest is honestly root.
+pub(crate) fn admit(
+    seen: ObservedIdentity,
+) -> Result<Arc<LauncherIdentity>, LauncherIdentityError> {
+    if seen.uid[0] != seen.uid[1] || seen.gid[0] != seen.gid[1] {
+        return Err(LauncherIdentityError::RealAndEffectiveDiffer);
+    }
+    if seen.filesystem != (seen.uid[1], seen.gid[1]) {
+        return Err(LauncherIdentityError::FilesystemDiffers);
+    }
+    if seen.capabilities != seen.cached {
+        return Err(LauncherIdentityError::CapabilitiesDiffer);
+    }
+    Ok(Arc::new(LauncherIdentity {
+        uid: seen.uid[1],
+        gid: seen.gid[1],
+        groups: Arc::from(seen.groups),
+    }))
+}
+
+impl LauncherIdentity {
+    /// Reads the calling thread's identity, refusing a launcher whose
+    /// IDs don't describe one user. This isn't part of
+    /// [`LauncherCredentials::get`], because a tool-hosted run accepts
+    /// launchers this would refuse.
+    ///
+    /// A launcher inside a user namespace is a named limit: Linux
+    /// answers EINVAL for an ID with no mapping, and LinuxEmu doesn't
+    /// know about either.
+    pub fn read() -> Result<Arc<Self>, LauncherIdentityError> {
+        let (uid, gid) = crate::r#unsafe::host_res_ids()?;
+        admit(ObservedIdentity {
+            uid,
+            gid,
+            filesystem: crate::r#unsafe::host_fs_ids(),
+            groups: crate::r#unsafe::host_groups()?,
+            capabilities: read_capability_sets()?,
+            cached: LauncherCredentials::get()?.capabilities,
+        })
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    fn seen() -> ObservedIdentity {
+        let sets = CapabilitySets {
+            effective: 1,
+            permitted: 2,
+            inheritable: 3,
+            bounding: 4,
+            ambient: 5,
+        };
+        ObservedIdentity {
+            uid: [4321, 4321, 9999],
+            gid: [8765, 8765, 9999],
+            filesystem: (4321, 8765),
+            groups: vec![2222, 1111],
+            capabilities: sets,
+            cached: sets,
+        }
+    }
+
+    #[test]
+    fn admission_checks_each_id_and_accepts_a_different_saved_one() {
+        let identity = admit(seen()).expect("a differing saved ID is fine");
+        assert_eq!((identity.uid(), identity.gid()), (4321, 8765));
+        assert_eq!(identity.groups(), [2222, 1111], "the host's order stays");
+
+        for change in [
+            |s: &mut ObservedIdentity| s.uid[0] = 1,
+            |s: &mut ObservedIdentity| s.gid[0] = 1,
+        ] {
+            let mut bad = seen();
+            change(&mut bad);
+            assert!(matches!(
+                admit(bad),
+                Err(LauncherIdentityError::RealAndEffectiveDiffer)
+            ));
+        }
+        for filesystem in [(1, 8765), (4321, 1)] {
+            let mut bad = seen();
+            bad.filesystem = filesystem;
+            assert!(matches!(
+                admit(bad),
+                Err(LauncherIdentityError::FilesystemDiffers)
+            ));
+        }
+        let mut bad = seen();
+        bad.capabilities.effective = 0;
+        assert!(matches!(
+            admit(bad),
+            Err(LauncherIdentityError::CapabilitiesDiffer)
+        ));
+
+        let mut root = seen();
+        root.uid = [0, 0, 0];
+        root.gid = [0, 0, 0];
+        root.filesystem = (0, 0);
+        assert_eq!(admit(root).expect("root is honestly root").uid(), 0);
+    }
+}
+
+/// Whether Linux would change a guest's credentials by running this
+/// file. A standalone guest keeps its launcher's identity, so running
+/// one anyway would be safe and silently wrong.
+///
+/// A program the guest already owns isn't refused: Linux changes no
+/// ID, keeps the ambient set and leaves `AT_SECURE` at 0. This is
+/// stricter than Linux under `no_new_privs`, and for a capability
+/// attribute that grants nothing.
+pub(crate) fn exec_changes_credentials(
+    mode: u32,
+    owner: u32,
+    group: u32,
+    nosuid: bool,
+    capabilities: bool,
+    identity: &LauncherIdentity,
+) -> bool {
+    if nosuid {
+        return false;
+    }
+    capabilities
+        || (mode & libc::S_ISUID != 0 && owner != identity.uid())
+        || (mode & libc::S_ISGID != 0 && mode & 0o010 != 0 && group != identity.gid())
+}
+
+/// The refusal for such a program, or the host error that stopped the
+/// check. No file at all is refused too: a standalone run shouldn't
+/// be able to get there.
+pub(crate) fn check_executable_credentials(
+    file: Option<&std::fs::File>,
+    identity: &LauncherIdentity,
+) -> Result<Option<reverie::UnsupportedRefusal>, std::io::Error> {
+    let refused = |diagnostic| {
+        Some(reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Credentials,
+            reverie::Errno::ENOSYS,
+            diagnostic,
+        ))
+    };
+    let Some(file) = file else {
+        return Ok(refused("a standalone exec has no opened file to check"));
+    };
+    let (mode, owner, group, nosuid, capabilities) =
+        crate::r#unsafe::host_executable_credentials(file)?;
+    Ok(exec_changes_credentials(mode, owner, group, nosuid, capabilities, identity)
+        .then(|| refused("the program's set-ID bits or file capabilities would change the guest's credentials"))
+        .flatten())
+}
+
+#[cfg(test)]
+mod exec_credential_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_credential_change_is_refused() {
+        let identity = LauncherIdentity::for_test(4321, 8765, &[1111]);
+        let check = |mode, owner, group, nosuid, caps| {
+            exec_changes_credentials(mode, owner, group, nosuid, caps, &identity)
+        };
+        assert!(check(0o4755, 0, 8765, false, false));
+        assert!(
+            !check(0o4755, 4321, 8765, false, false),
+            "one's own program"
+        );
+        assert!(check(0o2755, 4321, 1111, false, false));
+        assert!(!check(0o2744, 4321, 1111, false, false), "no group execute");
+        assert!(!check(0o2755, 4321, 8765, false, false));
+        assert!(check(0o755, 4321, 8765, false, true));
+        assert!(!check(0o6755, 0, 0, true, true), "nosuid ignores all three");
+        assert!(!check(0o755, 0, 0, false, false));
     }
 }

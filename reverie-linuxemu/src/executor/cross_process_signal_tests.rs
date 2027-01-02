@@ -834,3 +834,35 @@ fn a_signal_through_another_processs_thread_id_waits_in_its_shared_queue() {
         Some((libc::SI_QUEUE, 0, 0))
     );
 }
+
+/// A standalone sender names the run's ID, not root. The standalone
+/// task registers first, because the registry learns the run's ID from
+/// whichever task registers first and a tool-hosted fixture would pin
+/// root over every fault in this batch.
+#[test]
+fn a_standalone_signal_to_another_process_names_the_stored_uid() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let _run = xsig_install(
+        &parent,
+        true,
+        reverie::BackendSignalControlMode::ToolControlled,
+    );
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let (pid, child_pid) = (parent.state.pid, child.state.pid);
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGUSR1), 0);
+    let _permit = xsig_permit(&child, 1);
+    let pending = child
+        .take_pending_signal_for_delivery()
+        .unwrap()
+        .expect("SIGUSR1");
+    assert_eq!(xsig_sender(&pending), (libc::SI_USER, pid, 4321));
+}

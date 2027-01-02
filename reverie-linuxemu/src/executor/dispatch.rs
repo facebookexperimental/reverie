@@ -832,20 +832,36 @@ fn execute_basic_syscall_inner(
         }
         _ if number == libc::SYS_fchown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fchown(state, args[0])
+            fchown(state, args, capture_output)
         }
         _ if number == libc::SYS_chown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fchownat(&ProviderMemory(memory), state, libc::AT_FDCWD, args[0], 0)
+            fchownat(
+                &ProviderMemory(memory),
+                state,
+                ChownAt {
+                    dirfd: libc::AT_FDCWD,
+                    path: args[0],
+                    uid: args[1] as u32,
+                    gid: args[2] as u32,
+                    flags: 0,
+                },
+                capture_output,
+            )
         }
         _ if number == libc::SYS_lchown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchownat(
                 &ProviderMemory(memory),
                 state,
-                libc::AT_FDCWD,
-                args[0],
-                libc::AT_SYMLINK_NOFOLLOW,
+                ChownAt {
+                    dirfd: libc::AT_FDCWD,
+                    path: args[0],
+                    uid: args[1] as u32,
+                    gid: args[2] as u32,
+                    flags: libc::AT_SYMLINK_NOFOLLOW,
+                },
+                capture_output,
             )
         }
         _ if number == libc::SYS_fchownat as u64 => {
@@ -853,9 +869,14 @@ fn execute_basic_syscall_inner(
             fchownat(
                 &ProviderMemory(memory),
                 state,
-                args[0] as libc::c_int,
-                args[1],
-                args[4] as libc::c_int,
+                ChownAt {
+                    dirfd: args[0] as libc::c_int,
+                    path: args[1],
+                    uid: args[2] as u32,
+                    gid: args[3] as u32,
+                    flags: args[4] as libc::c_int,
+                },
+                capture_output,
             )
         }
         _ if number == libc::SYS_listxattr as u64 => {
@@ -1377,6 +1398,23 @@ impl ElfExecutor {
         }
         let value = result?;
         ended?;
+        // One place ends a standalone run on these refusals, and it's
+        // the wrapper every route returns through. Where refusals are
+        // assembled won't do: accepts, waits, forks and every exec
+        // return before that, so a refused exec would carry on. Each
+        // of these comes before the call changed anything, so there's
+        // nothing to undo.
+        if self.state.extension_table.mode() == crate::extension::CompositionMode::Standalone
+            && let Some(refusal) = self.unsupported_refusal
+            && matches!(
+                refusal.operation,
+                reverie::UnsupportedOperation::Credentials
+                    | reverie::UnsupportedOperation::CapabilitySets
+            )
+        {
+            self.unsupported_refusal = None;
+            return Err(crate::Error::GuestCallRefused(refusal));
+        }
         if let Some(record) = lifecycle.take() {
             use reverie::provider::lifecycle::CallClose;
             if !staged_before && self.process_action.is_some() {
@@ -1657,9 +1695,9 @@ impl ElfExecutor {
                     .or_else(|| pidfd_epoll_refusal(&self.state, request, result))
                     .or_else(|| receive_descriptors_refusal(result))
                     .or_else(|| unwritable_record_buffer_refusal(result))
+                    .or_else(|| terminal_refusal(request, result))
                     .or_else(|| userfaultfd_refusal(request, result, fallback))
                     .or_else(|| unimplemented_syscall_refusal(request, result, fallback, mode))
-                    .or_else(|| terminal_refusal(request, result))
                 {
                     self.unsupported_refusal = Some(refusal);
                 }

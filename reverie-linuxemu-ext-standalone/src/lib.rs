@@ -17,10 +17,11 @@
 //! from what the core itself enforces, and a composition whose tool
 //! decides the calls never links this crate at all.
 //!
-//! One handler lives here so far, `getpgrp`. The credentials,
-//! limits, and topology handlers follow once the core state they
-//! read exists; until then a standalone run records those calls as
-//! unimplemented rather than answering them with invented values.
+//! It answers `getpgrp` and the identity calls: who the guest is,
+//! which groups it carries, and the changes Linux would refuse or
+//! apply as no-ops. Limits and topology follow once the core state
+//! they read exists; until then a standalone run records those calls
+//! as unimplemented rather than answering them with invented values.
 //! `seccomp` will never live here, because the core refuses it in
 //! every composition.
 
@@ -31,6 +32,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 use reverie_linuxemu::credentials::LauncherIdentity;
+use reverie_linuxemu::credentials::LauncherIdentityError;
+use reverie_linuxemu::extension::Errno;
 use reverie_linuxemu::extension::ExtensionClone;
 use reverie_linuxemu::extension::ExtensionCtx;
 use reverie_linuxemu::extension::ExtensionOutcome;
@@ -39,6 +42,8 @@ use reverie_linuxemu::extension::ExtensionSlotId;
 use reverie_linuxemu::extension::ExtensionState;
 use reverie_linuxemu::extension::ExtensionTable;
 use reverie_linuxemu::extension::ExtensionTableBuilder;
+use reverie_linuxemu::extension::UnsupportedOperation;
+use reverie_linuxemu::extension::UnsupportedRefusal;
 
 /// This extension keeps no per-task state yet: every answer it gives
 /// comes from core state the context exposes, which is the point of
@@ -72,6 +77,223 @@ fn getpgrp(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
     ExtensionOutcome::Handled(i64::from(ctx.pgid()))
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review the standalone identity calls against the
+// measured native runs, capable and incapable.
+
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+
+fn handled(value: i64) -> ExtensionOutcome {
+    ExtensionOutcome::Handled(value)
+}
+
+fn errno(error: libc::c_int) -> ExtensionOutcome {
+    handled(-i64::from(error))
+}
+
+/// A change Linux would really make. The core ends a standalone run
+/// on this name, since nobody else collects it.
+fn refused(diagnostic: &'static str) -> ExtensionOutcome {
+    ExtensionOutcome::Refused(UnsupportedRefusal::new(
+        UnsupportedOperation::Credentials,
+        Errno::ENOSYS,
+        diagnostic,
+    ))
+}
+
+/// The identity a handler here was registered under. Registration
+/// only succeeds on a standalone builder, and that builder requires
+/// one, so this can't be absent.
+fn identity<'a>(ctx: &'a ExtensionCtx<'_>) -> &'a LauncherIdentity {
+    ctx.identity()
+        .expect("standalone handlers have an identity")
+}
+
+fn getuid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    handled(i64::from(identity(ctx).uid()))
+}
+
+fn getgid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    handled(i64::from(identity(ctx).gid()))
+}
+
+/// Three stores in Linux's order, so a bad pointer leaves the earlier
+/// ones in place and never reaches the later ones.
+fn getres(ctx: &mut ExtensionCtx<'_>, id: u32) -> ExtensionOutcome {
+    for address in &ctx.args()[..3] {
+        if ctx.copy_to_user(*address, &id.to_ne_bytes()).is_err() {
+            return errno(libc::EFAULT);
+        }
+    }
+    handled(0)
+}
+
+fn getresuid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let id = identity(ctx).uid();
+    getres(ctx, id)
+}
+
+fn getresgid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let id = identity(ctx).gid();
+    getres(ctx, id)
+}
+
+/// One setter's decision. `wanted` holds the IDs the call named, with
+/// -1 already removed where it means "leave it"; -1 reaching here is
+/// a call Linux itself refuses.
+fn settle(
+    ctx: &ExtensionCtx<'_>,
+    current: u32,
+    capability: u64,
+    wanted: &[u32],
+    diagnostic: &'static str,
+) -> ExtensionOutcome {
+    if wanted.iter().all(|id| *id == current) {
+        return handled(0);
+    }
+    if ctx.effective_capabilities() & capability == 0 {
+        errno(libc::EPERM)
+    } else {
+        refused(diagnostic)
+    }
+}
+
+fn named(args: &[u64], count: usize) -> Vec<u32> {
+    args[..count]
+        .iter()
+        .map(|arg| *arg as u32)
+        .filter(|id| *id != u32::MAX)
+        .collect()
+}
+
+/// `setuid` and `setgid` don't take -1 as "leave it"; Linux gives
+/// EINVAL for it whoever asks.
+fn set_one(
+    ctx: &mut ExtensionCtx<'_>,
+    current: u32,
+    capability: u64,
+    diagnostic: &'static str,
+) -> ExtensionOutcome {
+    let wanted = ctx.args()[0] as u32;
+    if wanted == u32::MAX {
+        return errno(libc::EINVAL);
+    }
+    settle(ctx, current, capability, &[wanted], diagnostic)
+}
+
+fn setuid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let current = identity(ctx).uid();
+    set_one(
+        ctx,
+        current,
+        CAP_SETUID,
+        "setuid would change the guest's user ID",
+    )
+}
+
+fn setgid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let current = identity(ctx).gid();
+    set_one(
+        ctx,
+        current,
+        CAP_SETGID,
+        "setgid would change the guest's group ID",
+    )
+}
+
+macro_rules! setters {
+    ($($name:ident, $id:ident, $cap:expr, $count:expr, $why:expr);* $(;)?) => {
+        $(fn $name(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+            let current = identity(ctx).$id();
+            let wanted = named(&ctx.args(), $count);
+            settle(ctx, current, $cap, &wanted, $why)
+        })*
+    };
+}
+
+setters! {
+    setreuid, uid, CAP_SETUID, 2, "setreuid would change the guest's user ID";
+    setregid, gid, CAP_SETGID, 2, "setregid would change the guest's group ID";
+    setresuid, uid, CAP_SETUID, 3, "setresuid would change the guest's user ID";
+    setresgid, gid, CAP_SETGID, 3, "setresgid would change the guest's group ID";
+}
+
+/// Linux never reports an error here: an unprivileged caller simply
+/// gets its current ID back, which is also how programs ask. A
+/// capable change is real, though, so it's refused by name.
+fn setfs(
+    ctx: &mut ExtensionCtx<'_>,
+    current: u32,
+    capability: u64,
+    diagnostic: &'static str,
+) -> ExtensionOutcome {
+    let wanted = ctx.args()[0] as u32;
+    if wanted == u32::MAX || wanted == current || ctx.effective_capabilities() & capability == 0 {
+        handled(i64::from(current))
+    } else {
+        refused(diagnostic)
+    }
+}
+
+fn setfsuid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let current = identity(ctx).uid();
+    setfs(
+        ctx,
+        current,
+        CAP_SETUID,
+        "setfsuid would change the guest's filesystem user ID",
+    )
+}
+
+fn setfsgid(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let current = identity(ctx).gid();
+    setfs(
+        ctx,
+        current,
+        CAP_SETGID,
+        "setfsgid would change the guest's filesystem group ID",
+    )
+}
+
+/// `setgroups(2)` in Linux's order: permission first, then the count,
+/// then the entries one by one, so whichever of a bad entry and an
+/// unreadable one comes first decides the errno. The same groups in
+/// any order change nothing, because Linux sorts them; a duplicate
+/// is a change, because Linux keeps both copies.
+fn setgroups(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    if ctx.effective_capabilities() & CAP_SETGID == 0 {
+        return errno(libc::EPERM);
+    }
+    let count = ctx.args()[0] as i32;
+    if !(0..=65_536).contains(&count) {
+        return errno(libc::EINVAL);
+    }
+    let mut wanted = Vec::with_capacity(count as usize);
+    for index in 0..count as u64 {
+        let mut bytes = [0; 4];
+        let Some(address) = ctx.args()[1].checked_add(index * 4) else {
+            return errno(libc::EFAULT);
+        };
+        if ctx.read_exact(address, &mut bytes).is_err() {
+            return errno(libc::EFAULT);
+        }
+        let group = u32::from_ne_bytes(bytes);
+        if group == u32::MAX {
+            return errno(libc::EINVAL);
+        }
+        wanted.push(group);
+    }
+    let mut current = identity(ctx).groups().to_vec();
+    wanted.sort_unstable();
+    current.sort_unstable();
+    if wanted == current {
+        handled(0)
+    } else {
+        refused("setgroups would change the guest's supplementary groups")
+    }
+}
+
 /// Registers the standalone handlers on `builder` and returns their
 /// slot. The builder has to be a standalone one, since these are
 /// exactly the calls a tool decides where a tool runs; a tool-hosted
@@ -82,6 +304,28 @@ pub fn register(
 ) -> Result<ExtensionSlotId, ExtensionRegistrationError> {
     let slot = builder.register_extension("standalone", factory);
     builder.register_syscall(slot, libc::SYS_getpgrp as u64, getpgrp)?;
+    for (number, handler) in [
+        (
+            libc::SYS_getuid,
+            getuid as fn(&mut ExtensionCtx<'_>) -> ExtensionOutcome,
+        ),
+        (libc::SYS_geteuid, getuid),
+        (libc::SYS_getgid, getgid),
+        (libc::SYS_getegid, getgid),
+        (libc::SYS_getresuid, getresuid),
+        (libc::SYS_getresgid, getresgid),
+        (libc::SYS_setuid, setuid),
+        (libc::SYS_setgid, setgid),
+        (libc::SYS_setreuid, setreuid),
+        (libc::SYS_setregid, setregid),
+        (libc::SYS_setresuid, setresuid),
+        (libc::SYS_setresgid, setresgid),
+        (libc::SYS_setfsuid, setfsuid),
+        (libc::SYS_setfsgid, setfsgid),
+        (libc::SYS_setgroups, setgroups),
+    ] {
+        builder.register_syscall(slot, number as u64, handler)?;
+    }
     Ok(slot)
 }
 
@@ -94,6 +338,13 @@ pub fn extension_table(identity: Arc<LauncherIdentity>) -> Arc<ExtensionTable> {
     let mut builder = ExtensionTableBuilder::standalone(identity);
     register(&mut builder).expect("constant standalone registration is valid");
     Arc::new(builder.build())
+}
+
+/// The usual way in: this thread's identity, admitted, in a table
+/// carrying only this extension. Another composition may call
+/// [`LauncherIdentity::read`] itself and gets the same checks.
+pub fn launcher_table() -> Result<Arc<ExtensionTable>, LauncherIdentityError> {
+    Ok(extension_table(LauncherIdentity::read()?))
 }
 
 #[cfg(test)]

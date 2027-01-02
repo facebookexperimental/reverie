@@ -2,7 +2,7 @@
 
 The LinuxEmu standalone extension: syscall handlers for the calls
 the core leaves to a tool, for compositions where no tool runs.
-It answers `getpgrp` from the core's process-group state today.
+It answers `getpgrp` and the identity calls from core-owned state.
 Later handlers join it as the core state they read lands.
 
 A standalone composition registers it on a standalone extension

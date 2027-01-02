@@ -469,6 +469,8 @@ pub struct ExtensionCtx<'a> {
     pid: i32,
     tid: i32,
     pgid: i32,
+    table: Arc<ExtensionTable>,
+    effective_capabilities: u64,
     memory: ProviderMemory<'a>,
     state: &'a mut dyn ExtensionState,
 }
@@ -484,6 +486,8 @@ impl<'a> ExtensionCtx<'a> {
         let pid = state.pid;
         let tid = state.tid;
         let pgid = state.pgid;
+        let table = state.extension_table.clone();
+        let effective_capabilities = state.credentials.capability_effective;
         let slot = state.extensions.get_mut(slot.get())?.as_deref_mut()?;
         Some(Self {
             number,
@@ -491,6 +495,8 @@ impl<'a> ExtensionCtx<'a> {
             pid,
             tid,
             pgid,
+            table,
+            effective_capabilities,
             memory: ProviderMemory(memory),
             state: slot,
         })
@@ -528,6 +534,20 @@ impl<'a> ExtensionCtx<'a> {
     /// process groups are core state and no extension changes them.
     pub const fn pgid(&self) -> i32 {
         self.pgid
+    }
+
+    /// Who a standalone guest is, and `None` where a tool hosts the
+    /// run. Handlers for the identity calls only register in a
+    /// standalone table, so they always find one.
+    pub fn identity(&self) -> Option<&LauncherIdentity> {
+        self.table.identity()
+    }
+
+    /// The calling task's effective capability set. That's the set
+    /// Linux checks, not the launcher's, and capabilities are per
+    /// task, so a sibling's `capset` doesn't move it.
+    pub const fn effective_capabilities(&self) -> u64 {
+        self.effective_capabilities
     }
 
     /// This task's own extension slot.

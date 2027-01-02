@@ -2718,17 +2718,26 @@ pub fn load_static_elf_image_of(
     fs_context: &FsContext,
     table: std::sync::Arc<crate::extension::ExtensionTable>,
 ) -> Result<LoadedStaticElf> {
-    load_image_of(
+    let loaded = load_image_of(
         memory,
         image,
-        executable_file,
+        executable_file.clone(),
         InterpreterSource::Resolved(interpreter),
         execfn,
         argv,
         envp,
         CwdSource::Task(fs_context),
-        table,
-    )
+        table.clone(),
+    )?;
+    // After a successful load, so a malformed image keeps ENOEXEC
+    // first and exec preparation can preserve the typed refusal.
+    if let Some(identity) = table.identity()
+        && let Some(refusal) =
+            crate::credentials::check_executable_credentials(executable_file.as_deref(), identity)?
+    {
+        return Err(Error::GuestCallRefused(refusal));
+    }
+    Ok(loaded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2855,7 +2864,22 @@ pub fn load_static_elf_file_composed(
         table,
     );
     let mut loaded = match result {
-        Ok(loaded) => loaded,
+        Ok(loaded) => {
+            // Once the image has loaded, so a malformed one still gives
+            // its own error. The retained file is a script's final
+            // interpreter, whose bits are the ones Linux reads.
+            if let Some(identity) = loaded.extension_table.identity()
+                && let Some(refusal) = crate::credentials::check_executable_credentials(
+                    loaded.executable_file.as_deref(),
+                    identity,
+                )
+                .inspect_err(|_| memory.clear_user_access())?
+            {
+                memory.clear_user_access();
+                return Err(Error::GuestCallRefused(refusal));
+            }
+            loaded
+        }
         Err(error) => {
             memory.clear_user_access();
             return Err(error);
@@ -4520,6 +4544,58 @@ mod tests {
         let mut bytes = [0; 1];
         memory.read_raw(TEST_LOAD_ADDRESS, &mut bytes).unwrap();
         assert_eq!(bytes, [0]);
+    }
+
+    /// A composed load puts the table's identity in the stack and
+    /// keeps the table itself, slots included.
+    #[test]
+    fn a_composed_load_carries_its_identity_into_the_stack() {
+        let dir = std::env::temp_dir().join(format!("linuxemu-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prog");
+        std::fs::write(&path, test_static_elf(&[0x0f, 0x0b])).unwrap();
+        let mut builder = crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111, 2222]),
+        );
+        builder.register_extension("test", || {
+            #[derive(Debug)]
+            struct S;
+            impl crate::extension::ExtensionState for S {
+                fn on_clone(
+                    &self,
+                    _: crate::extension::ExtensionClone,
+                ) -> Box<dyn crate::extension::ExtensionState> {
+                    Box::new(S)
+                }
+                fn as_any(&self) -> &dyn std::any::Any {
+                    self
+                }
+                fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                    self
+                }
+            }
+            Box::new(S)
+        });
+        let table = std::sync::Arc::new(builder.build());
+        let mut memory = GuestMemory::new(0, TEST_MEMORY_SIZE).unwrap();
+        let loaded = load_static_elf_file_composed(
+            &mut memory,
+            File::open(&path).unwrap(),
+            None,
+            &["prog"],
+            &[],
+            &dir,
+            table.clone(),
+        )
+        .unwrap();
+        let value = |key| loaded.auxv.iter().find(|(k, _)| *k == key).unwrap().1;
+        assert_eq!(
+            [value(11), value(12), value(13), value(14)],
+            [4321, 4321, 8765, 8765]
+        );
+        assert!(std::sync::Arc::ptr_eq(&loaded.extension_table, &table));
+        assert_eq!(loaded.extensions.len(), 1, "the loader makes slots");
+        assert!(loaded.extensions[0].is_some());
     }
 
     #[test]

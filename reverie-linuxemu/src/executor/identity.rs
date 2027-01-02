@@ -102,23 +102,114 @@ pub(super) fn flock(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
     zero_or_errno(unsafe { libc::flock(-1, operation as libc::c_int) })
 }
 
-// TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn fchown(state: &LoadedStaticElf, raw_fd: u64) -> i64 {
-    if host_fd(state, raw_fd as libc::c_int).is_some() {
-        0
-    } else {
-        negative_errno(libc::EBADF)
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review standalone chown forwarding, its capability
+// plans and its descriptor table.
+
+/// A capability plan from the task's own sets, made before the host is
+/// asked anything.
+fn chown_plan(state: &mut LoadedStaticElf) -> Result<crate::credentials::CapabilityPlan, i64> {
+    crate::credentials::CapabilityPlan::new(
+        state.credentials.capability_effective,
+        state.credentials.capability_permitted,
+    )
+    .map_err(|error| refuse_capability_check(state, error))
+}
+
+/// The change itself, under a fresh plan because running one uses it up.
+fn apply_chown(state: &mut LoadedStaticElf, fd: RawFd, uid: u32, gid: u32) -> i64 {
+    let plan = match chown_plan(state) {
+        Ok(plan) => plan,
+        Err(error) => return error,
+    };
+    match plan.run(move || crate::r#unsafe::host_fchown(fd, uid, gid)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => io_error(error),
+        Err(error) => refuse_capability_check(state, error),
     }
 }
 
-// TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
+/// One descriptor. `empty_path` is `fchownat` with an empty path,
+/// which Linux allows on an `O_PATH` descriptor and on `AT_FDCWD`;
+/// plain `fchown` gives EBADF for both.
+fn chown_descriptor(
+    state: &mut LoadedStaticElf,
+    guest_fd: libc::c_int,
+    uid: u32,
+    gid: u32,
+    capture: bool,
+    empty_path: bool,
+) -> i64 {
+    if state.extension_table.identity().is_none() {
+        return if host_fd(state, guest_fd).is_some() {
+            0
+        } else {
+            negative_errno(libc::EBADF)
+        };
+    }
+    if guest_fd == libc::AT_FDCWD {
+        if !empty_path {
+            return negative_errno(libc::EBADF);
+        }
+        let fd = state.fs_context.cwd_fd.as_raw_fd();
+        return apply_chown(state, fd, uid, gid);
+    }
+    let Some(fd) = host_fd(state, guest_fd) else {
+        return negative_errno(libc::EBADF);
+    };
+    if state.proc_files().contains_key(&guest_fd)
+        || (capture && output_alias(state, guest_fd).is_some())
+    {
+        return negative_errno(libc::EPERM);
+    }
+    if !empty_path && fd_status_flags(fd).is_ok_and(|flags| flags & libc::O_PATH != 0) {
+        return negative_errno(libc::EBADF);
+    }
+    apply_chown(state, fd, uid, gid)
+}
+
+pub(super) fn fchown(state: &mut LoadedStaticElf, args: &[u64; 6], capture: bool) -> i64 {
+    chown_descriptor(
+        state,
+        args[0] as libc::c_int,
+        args[1] as u32,
+        args[2] as u32,
+        capture,
+        false,
+    )
+}
+
+/// `chown`, `lchown` and `fchownat`. In a standalone run the host
+/// decides, because the guest's IDs are the launcher's, so the change
+/// may really move a file's group within the launcher's own rights
+/// and no further. With no identity, today's no-op stays.
+///
+/// The steps are `access`'s with one difference: isolation is checked
+/// on the held file before the change, where `access` can check
+/// afterwards because it changes nothing. Linux lets you "change"
+/// your own `/proc` files to your own IDs; this refuses, which is a
+/// named difference.
+pub(super) struct ChownAt {
+    pub dirfd: libc::c_int,
+    pub path: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub flags: libc::c_int,
+}
+
 pub(super) fn fchownat<M: GuestMemoryAccess<Error = crate::Error>>(
     memory: &M,
-    state: &LoadedStaticElf,
-    guest_dirfd: libc::c_int,
-    path_address: u64,
-    flags: libc::c_int,
+    state: &mut LoadedStaticElf,
+    call: ChownAt,
+    capture: bool,
 ) -> i64 {
+    let ChownAt {
+        dirfd: guest_dirfd,
+        path: path_address,
+        uid,
+        gid,
+        flags,
+    } = call;
     let allowed = libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW;
     if flags & !allowed != 0 {
         return negative_errno(libc::EINVAL);
@@ -131,19 +222,51 @@ pub(super) fn fchownat<M: GuestMemoryAccess<Error = crate::Error>>(
         if flags & libc::AT_EMPTY_PATH == 0 {
             return negative_errno(libc::ENOENT);
         }
-        return fchown(state, guest_dirfd as u64);
+        return chown_descriptor(state, guest_dirfd, uid, gid, capture, true);
     }
-    match open_metadata_path(
-        state,
-        guest_dirfd,
-        &path,
-        flags & libc::AT_SYMLINK_NOFOLLOW != 0,
-    ) {
-        Ok(_) => 0,
-        Err(error) => error,
+    if state.extension_table.identity().is_none() {
+        return match open_metadata_path(
+            state,
+            guest_dirfd,
+            &path,
+            flags & libc::AT_SYMLINK_NOFOLLOW != 0,
+        ) {
+            Ok(_) => 0,
+            Err(error) => error,
+        };
     }
+    if synthetic_proc_served(state, &path) {
+        return negative_errno(libc::EPERM);
+    }
+    let guest_path = match guest_fd_metadata(state, &path, flags & libc::AT_SYMLINK_NOFOLLOW != 0) {
+        Ok(metadata) => metadata,
+        Err(error) => return error,
+    };
+    if let Some(metadata) = guest_path {
+        if metadata.no_follow {
+            return negative_errno(libc::EPERM);
+        }
+        return chown_descriptor(state, metadata.guest_fd, uid, gid, capture, true);
+    }
+    let (host_dirfd, host_path) = match host_dirfd_and_path(state, guest_dirfd, &path) {
+        Ok(resolved) => resolved,
+        Err(error) => return error,
+    };
+    let plan = match chown_plan(state) {
+        Ok(plan) => plan,
+        Err(error) => return error,
+    };
+    let nofollow = flags & libc::AT_SYMLINK_NOFOLLOW != 0;
+    let file = match plan.run(move || open_path_object(host_dirfd, &host_path, nofollow)) {
+        Ok(Ok(file)) => file,
+        Ok(Err(error)) => return error,
+        Err(error) => return refuse_capability_check(state, error),
+    };
+    if let Err(error) = ensure_path_object_allowed(state, &file) {
+        return error;
+    }
+    apply_chown(state, file.as_raw_fd(), uid, gid)
 }
-
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review the deterministic no-xattr KVM filesystem view.
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.

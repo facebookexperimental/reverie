@@ -2358,3 +2358,74 @@ fn pdeath_refusals_without_the_protocol_are_typed_and_named() {
     }
     assert!(!executor.parent_death_enrolled());
 }
+
+/// A standalone parent's death names the run's ID. The standalone task
+/// registers first, because the registry learns the run's ID from
+/// whichever task registers first.
+#[test]
+fn a_standalone_parent_death_names_the_stored_uid() {
+    let Some(cleanup) = crate::broker_library_tests::CleanupFixture::selected(
+        "executor::tests::a_standalone_parent_death_names_the_stored_uid",
+    ) else {
+        return;
+    };
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let leader = cleanup.executor(ElfExecutor::new(
+        test_state_with_table(&root.0, table),
+        true,
+    ));
+    let _run = pdeath_adopt(&leader);
+    let mut creator = leader.thread_child(2).unwrap();
+    let mut child = creator.fork_child(3, false, false).unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    assert_eq!(pdeath_set(&mut child, &memory, libc::SIGUSR1 as u64), 0);
+    let receipt = pdeath_publish_exit(&mut creator, false, 1);
+    assert_eq!(receipt.signals.len(), 1);
+    let _permit = pdeath_permit(&child, 2);
+    let pending = child
+        .take_pending_signal_for_delivery()
+        .unwrap()
+        .expect("death signal");
+    assert_eq!(
+        u32::from_ne_bytes(pending.event.siginfo()[20..24].try_into().unwrap()),
+        4321
+    );
+}
+
+/// The kept exec of a task with a parent-death signal still ends a
+/// standalone run when the retained program is set-user-ID, because
+/// the credential check sits in the wrapper that route returns through.
+#[test]
+fn pdeath_kept_exec_of_a_set_user_id_program_ends_a_standalone_run() {
+    let Some(cleanup) = crate::broker_library_tests::CleanupFixture::selected(
+        "executor::tests::pdeath_kept_exec_of_a_set_user_id_program_ends_a_standalone_run",
+    ) else {
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let (mut executor, memory, _run) = pdeath_exec_executor(&cleanup, &root);
+    std::fs::set_permissions(
+        root.0.join("retained-static"),
+        std::fs::Permissions::from_mode(0o4755),
+    )
+    .unwrap();
+    let identity = crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]);
+    executor.state.extension_table =
+        Arc::new(crate::extension::ExtensionTableBuilder::standalone(identity).build());
+    let original = SyscallRequest::new(libc::SYS_execve as u64, [0x100, 0, 0, 0, 0, 0]);
+    let site = executor.begin_signal_callback().unwrap();
+    let _ =
+        executor.parent_death_original_syscall_preflight(site, &original, Some(original), false);
+    let result = executor.execute_checked(&original, &memory);
+    assert!(
+        matches!(&result, Err(crate::Error::GuestCallRefused(r)) if r.operation == crate::extension::UnsupportedOperation::Credentials),
+        "{result:?}"
+    );
+}

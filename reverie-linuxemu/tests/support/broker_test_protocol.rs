@@ -14,6 +14,8 @@ pub fn selected(test: &str) -> bool {
             | "pdeathsig::enrolled_retained_image_exec_preserves_setting_and_actual_creator_delivery"
             | "pdeathsig::actual_creator_death_wakes_controlled_pause_and_nanosleep"
             | "pdeathsig::linger_process::creator_process_queued_tcp_exit_publishes_before_peer_drain"
+            | "executor::tests::a_standalone_parent_death_names_the_stored_uid"
+            | "executor::tests::pdeath_kept_exec_of_a_set_user_id_program_ends_a_standalone_run"
             | "executor::tests::terminal_cleanup_preserves_live_shared_table_and_does_not_wait_for_its_lock"
             | "executor::tests::terminal_cleanup_closes_descriptions_despite_an_observer"
             | "terminal_cleanup::tests::dropped_waiter_keeps_native_wait_and_owned_service_alive"

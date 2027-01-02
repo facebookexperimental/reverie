@@ -471,6 +471,12 @@ pub enum Error {
     #[error("a standalone extension table cannot be installed after load")]
     StandaloneTableAfterLoad,
 
+    /// A standalone run made a call the backend refused by name where
+    /// carrying on would be silently wrong, so the run ends with that
+    /// name instead of an errno a C library might shrug off.
+    #[error("guest call refused: {0:?}")]
+    GuestCallRefused(reverie::UnsupportedRefusal),
+
     /// Guest memory must be non-empty and page aligned.
     #[error("invalid guest memory layout: base={guest_base:#x}, size={size:#x}")]
     InvalidMemoryLayout {

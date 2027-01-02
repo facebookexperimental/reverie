@@ -26877,7 +26877,6 @@ mod tests {
         let mut executor_plain = ElfExecutor::new(test_state(&root.0), false);
         assert!(
             executor_plain
-                .state
                 .install_extension_table(table.clone())
                 .is_err()
         );
@@ -27121,6 +27120,380 @@ mod tests {
         );
         let proc: libc::stat = read_struct(&memory, 0x400);
         assert_eq!((proc.st_uid, proc.st_gid), (0, 0), "proc drops to root");
+    }
+
+    /// A refused exec ends the run, which is the case an ordinary
+    /// call can't prove: exec returns before refusals are assembled,
+    /// so only the wrapper every route returns through can end it.
+    /// The file is the test's own and the guest's identity isn't, so
+    /// it's set-user-ID to a different owner from the guest's view.
+    #[test]
+    fn a_refused_exec_ends_a_standalone_run_by_name() {
+        let root = TestDir::new();
+        let (state, _) = standalone_status(&root);
+        let program = root.0.join("setuid-prog");
+        std::fs::copy("/bin/true", &program).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let mut executor = ElfExecutor::new(state, false);
+        let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
+        let mut path = program.as_os_str().as_bytes().to_vec();
+        path.push(0);
+        memory.write(0x200, &path).unwrap();
+        memory.write(0x400, &0x200_u64.to_le_bytes()).unwrap();
+        memory.write(0x408, &0_u64.to_le_bytes()).unwrap();
+        memory.write(0x500, &0_u64.to_le_bytes()).unwrap();
+        let error = executor
+            .execute_checked(
+                &SyscallRequest::new(libc::SYS_execve as u64, [0x200, 0x400, 0x500, 0, 0, 0]),
+                &memory,
+            )
+            .expect_err("a set-user-ID exec must end the run");
+        assert!(
+            matches!(&error, crate::Error::GuestCallRefused(r) if r.operation == crate::extension::UnsupportedOperation::Credentials),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn waitid_names_the_stored_uid() {
+        let root = TestDir::new();
+        let (mut state, _) = standalone_status(&root);
+        state.children.insert(7, ExitStatus::Exited(3));
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        assert_eq!(
+            waitid(
+                &mut memory,
+                &mut state,
+                &[
+                    libc::P_PID as u64,
+                    7,
+                    0x100,
+                    (libc::WEXITED | libc::WNOWAIT) as u64,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let info: libc::siginfo_t = read_struct(&memory, 0x100);
+        // SAFETY: waitid writes the SIGCHLD variant.
+        assert_eq!(unsafe { info.si_uid() }, 4321);
+    }
+
+    /// A standalone guest's `chown` reaches the host, because its IDs
+    /// are the launcher's. This uses a temporary file of one's own and
+    /// says so when it can't run.
+    #[test]
+    fn a_standalone_chown_reaches_the_host_within_the_launchers_rights() {
+        // SAFETY: getuid takes no pointer.
+        if unsafe { libc::getuid() } == 0 {
+            eprintln!("skipped: as root a real chown of someone else's file would succeed");
+            return;
+        }
+        let root = TestDir::new();
+        let identity =
+            crate::credentials::LauncherIdentity::read().expect("this thread is admissible");
+        let (uid, gid) = (identity.uid(), identity.gid());
+        let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(identity).build());
+        let mut state = test_state_with_table(&root.0, table);
+        state.credentials.capability_effective = 0;
+        state.credentials.capability_permitted = 0;
+        let file = root.0.join("owned");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o6755)).unwrap();
+        let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let mut path = file.as_os_str().as_bytes().to_vec();
+        path.push(0);
+        memory.write(0x100, &path).unwrap();
+        let minus = u64::from(u32::MAX);
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chown,
+                [0x100, minus, minus, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o755,
+            "the set-ID bits clear"
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chown,
+                [0x100, u64::from(uid + 1), minus, 0, 0, 0]
+            ),
+            negative_errno(libc::EPERM)
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chown,
+                [0x100, u64::from(uid), u64::from(gid), 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fchown,
+                [999, minus, minus, 0, 0, 0]
+            ),
+            negative_errno(libc::EBADF)
+        );
+        memory.write(0x100, b"/proc/self/status\0").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chown,
+                [0x100, u64::from(uid), u64::from(gid), 0, 0, 0]
+            ),
+            negative_errno(libc::EPERM)
+        );
+        // A relative path resolves against the guest's directory, a
+        // dangling symlink changes itself under lchown.
+        memory.write(0x100, b"owned\0").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_chown,
+                [0x100, minus, minus, 0, 0, 0]
+            ),
+            0,
+            "AT_FDCWD relative"
+        );
+        std::os::unix::fs::symlink(root.0.join("missing"), root.0.join("link")).unwrap(); // dangling: following gives ENOENT
+        memory.write(0x100, b"link\0").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_lchown,
+                [0x100, minus, minus, 0, 0, 0]
+            ),
+            0,
+            "lchown"
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fchownat,
+                [
+                    libc::AT_FDCWD as u64,
+                    0x100,
+                    minus,
+                    minus,
+                    libc::AT_SYMLINK_NOFOLLOW as u64,
+                    0
+                ]
+            ),
+            0
+        );
+        memory.write(0x100, b"owned\0").unwrap();
+        let opath = syscall_result(
+            &mut memory,
+            &mut state,
+            libc::SYS_openat,
+            [libc::AT_FDCWD as u64, 0x100, libc::O_PATH as u64, 0, 0, 0],
+        );
+        assert!(opath >= 0, "O_PATH open {opath}");
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fchown,
+                [opath as u64, minus, minus, 0, 0, 0]
+            ),
+            negative_errno(libc::EBADF),
+            "O_PATH fchown"
+        );
+        memory.write(0x100, b"\0").unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fchownat,
+                [
+                    opath as u64,
+                    0x100,
+                    minus,
+                    minus,
+                    libc::AT_EMPTY_PATH as u64,
+                    0
+                ]
+            ),
+            0,
+            "empty path on O_PATH"
+        );
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut state,
+                libc::SYS_fchownat,
+                [
+                    libc::AT_FDCWD as u64,
+                    0x100,
+                    minus,
+                    minus,
+                    libc::AT_EMPTY_PATH as u64,
+                    0
+                ]
+            ),
+            0,
+            "empty path on AT_FDCWD changes the working directory"
+        );
+        // Captured output isn't a file the guest owns.
+        let mut output = CapturedOutput::default();
+        assert!(
+            matches!(execute_basic_syscall_with_output(&mut memory, &mut state, &SyscallRequest::new(libc::SYS_fchown as u64, [1, minus, minus, 0, 0, 0]), None, Some(&mut output)), SyscallAction::Continue { result, .. } if result == negative_errno(libc::EPERM))
+        );
+        // A supplementary group the launcher carries is within rights;
+        // say so when this thread carries no other group.
+        match crate::credentials::LauncherIdentity::read()
+            .unwrap()
+            .groups()
+            .iter()
+            .find(|g| **g != gid)
+        {
+            Some(other) => {
+                memory.write(0x100, b"owned\0").unwrap();
+                assert_eq!(
+                    syscall_result(
+                        &mut memory,
+                        &mut state,
+                        libc::SYS_chown,
+                        [0x100, minus, u64::from(*other), 0, 0, 0]
+                    ),
+                    0,
+                    "supplementary group"
+                );
+                assert_eq!(std::fs::metadata(&file).unwrap().gid(), *other);
+            }
+            None => eprintln!("skipped: this thread carries no supplementary group"),
+        }
+        // With no identity, today's no-op stays.
+        let mut plain = test_state(&root.0);
+        memory.write(0x100, &path).unwrap();
+        assert_eq!(
+            syscall_result(
+                &mut memory,
+                &mut plain,
+                libc::SYS_chown,
+                [0x100, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(std::fs::metadata(&file).unwrap().uid(), uid);
+    }
+
+    /// The first load refuses a set-user-ID program by name, because
+    /// its credentials aren't the launcher's to model.
+    #[test]
+    fn a_composed_load_refuses_a_set_user_id_program() {
+        let root = TestDir::new();
+        let _image = native_resolution_write_program(&root.0.join("prog"));
+        std::fs::set_permissions(root.0.join("prog"), std::fs::Permissions::from_mode(0o4755))
+            .unwrap();
+        let identity = crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]);
+        let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(identity).build());
+        let result = crate::elf::load_static_elf_file_composed(
+            &mut GuestMemory::new(0, HOST_RESOURCES_MEMORY).unwrap(),
+            std::fs::File::open(root.0.join("prog")).unwrap(),
+            None,
+            &["prog"],
+            &[],
+            &root.0,
+            table,
+        );
+        assert!(
+            matches!(result, Err(crate::Error::GuestCallRefused(r)) if r.operation == crate::extension::UnsupportedOperation::Credentials),
+            "{result:?}"
+        );
+    }
+
+    /// A worker's exec of a set-user-ID program ends the run, an
+    /// exited leader keeps its sets in status, and chown's plan asks
+    /// for the guest's effective and permitted sets.
+    #[test]
+    fn a_workers_exec_an_exited_leader_and_the_chown_plan() {
+        let root = TestDir::new();
+        let _image = native_resolution_write_program(&root.0.join("prog"));
+        std::fs::set_permissions(root.0.join("prog"), std::fs::Permissions::from_mode(0o4755))
+            .unwrap();
+        let identity = crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]);
+        let table = Arc::new(crate::extension::ExtensionTableBuilder::standalone(identity).build());
+        let leader = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+        let mut worker = leader.thread_child(7).unwrap();
+        let mut memory = GuestMemory::new(0, 16 * 1024 * 1024).unwrap();
+        let mut path = root.0.join("prog").as_os_str().as_bytes().to_vec();
+        path.push(0);
+        memory.write(0x200, &path).unwrap();
+        memory.write(0x400, &0x200_u64.to_le_bytes()).unwrap();
+        memory.write(0x408, &0_u64.to_le_bytes()).unwrap();
+        memory.write(0x500, &0_u64.to_le_bytes()).unwrap();
+        let result = worker.execute_checked(
+            &SyscallRequest::new(libc::SYS_execve as u64, [0x200, 0x400, 0x500, 0, 0, 0]),
+            &memory,
+        );
+        assert!(
+            matches!(result, Err(crate::Error::GuestCallRefused(r)) if r.operation == crate::extension::UnsupportedOperation::Credentials),
+            "{result:?}"
+        );
+        // An exited leader's sets stay readable.
+        let state = &leader.state;
+        state.task_lifecycle.lock().unwrap().set_all_capabilities(
+            state.pid,
+            crate::credentials::CapabilitySets {
+                effective: 3,
+                permitted: 3,
+                inheritable: 0,
+                bounding: 7,
+                ambient: 0,
+            },
+        );
+        let generation = state
+            .task_lifecycle
+            .lock()
+            .unwrap()
+            .get(state.tid)
+            .unwrap()
+            .generation;
+        state.task_lifecycle.lock().unwrap().exit(
+            state.tid,
+            generation,
+            ExitStatus::Exited(0),
+            false,
+        );
+        let status =
+            String::from_utf8(ProcessProcView::of(state).render(ProcessProcFile::Status)).unwrap();
+        assert!(status.contains("CapEff:\t0000000000000003"), "{status}");
+        // chown itself refuses sets this thread doesn't hold.
+        let mut capped = ElfExecutor::new(
+            test_state_with_table(&root.0, leader.state.extension_table.clone()),
+            false,
+        );
+        capped.state.credentials.capability_effective = u64::MAX;
+        capped.state.credentials.capability_permitted = u64::MAX;
+        let result = capped.execute_checked(
+            &SyscallRequest::new(
+                libc::SYS_chown as u64,
+                [0x200, u64::from(u32::MAX), u64::from(u32::MAX), 0, 0, 0],
+            ),
+            &memory,
+        );
+        assert!(
+            matches!(&result, Err(crate::Error::GuestCallRefused(r)) if r.operation == crate::extension::UnsupportedOperation::CapabilitySets),
+            "{result:?}"
+        );
     }
 
     #[test]

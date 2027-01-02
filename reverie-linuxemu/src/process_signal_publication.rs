@@ -464,15 +464,10 @@ pub struct ProcessSignalRegistry {
     pub run_failure: Mutex<Weak<crate::failure::RunFailure>>,
     reported_failure: Mutex<Option<crate::Error>>,
     failure_forwarded: AtomicBool,
-    /// The run's one user ID, learned from the first task that
-    /// registers. A child's exit and a parent's death are published
-    /// by code that holds this registry rather than a task, and every
-    /// task of a run has the same ID for its whole life.
     identity_uid: Mutex<Option<u32>>,
 }
 
 impl ProcessSignalRegistry {
-    /// The run's user ID, or root before any task has registered.
     pub(crate) fn identity_uid(&self) -> u32 {
         self.identity_uid
             .lock()
@@ -3388,6 +3383,39 @@ mod tests {
         drop(old);
         assert!(parent.signal_registry.lookup(old_id).is_none());
         assert!(parent.signal_registry.lookup(replacement_id).is_some());
+    }
+
+    #[test]
+    fn a_standalone_child_exit_names_the_stored_uid() {
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        let mut state = native_loaded_state(std::path::Path::new("/tmp"));
+        state.set_table_for_test(table);
+        let mut parent = ElfExecutor::new(state, false);
+        assert_eq!(parent.signal_registry.identity_uid(), 4321);
+        let parent_id = identity(&parent);
+        let mut child = parent.fork_child(2, false, false).unwrap();
+        let child_id = identity(&child);
+        child.retire_current_thread(reverie::ExitStatus::Exited(23), false);
+        let control = parent.backend_signal_control().process;
+        let mut completion =
+            child_completion(parent_id, child_id, reverie::ExitStatus::Exited(23), true);
+        completion.uid = 4321;
+        let receipt = child_receipt(control.publish_child_exit(completion));
+        assert_eq!(receipt.completion.uid, 4321);
+        let event = parent
+            .take_pending_signal_for_delivery()
+            .unwrap()
+            .unwrap()
+            .event;
+        assert_eq!(
+            u32::from_ne_bytes(event.siginfo()[20..24].try_into().unwrap()),
+            4321
+        );
     }
 
     #[test]

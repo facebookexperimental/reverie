@@ -694,6 +694,16 @@ mod procfs_extension_tests {
         backend
             .install_extension_table(reverie_linuxemu_ext_procfs::extension_table())
             .expect("installing a table on the loaded image");
+        let standalone = std::sync::Arc::new(
+            reverie_linuxemu::extension::ExtensionTableBuilder::standalone(
+                reverie_linuxemu::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        assert!(
+            backend.install_extension_table(standalone).is_err(),
+            "KVM refuses a late standalone table"
+        );
         let state = backend.static_elf.take().expect("loaded image");
         let memory = guest_memory();
         let mut executor = ElfExecutor::new(state, false);
