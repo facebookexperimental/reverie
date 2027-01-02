@@ -1667,8 +1667,9 @@ pub struct LoadedStaticElf {
     /// ends, after its publication has left any copy of them that another
     /// thread's call reached to that call (`CopyLedger::retire_copy`).
     pub(crate) retired_epolls: Vec<crate::executor::EpollHold>,
-    pub stdout_alias_fds: std::collections::BTreeSet<i32>,
-    pub stderr_alias_fds: std::collections::BTreeSet<i32>,
+    /// What carries each file's bytes, where it isn't the host file
+    /// itself. A standard descriptor's carrier is its number's.
+    pub(crate) carriers: std::collections::BTreeMap<i32, crate::executor::Carrier>,
     // AUTONOMOUS-BOT-IMPLEMENTED: Model guest close-on-exec state independently.
     // TODO-HUMAN-REVIEW(#86): Review descriptor and signal inheritance across exec.
     pub cloexec_fds: std::collections::BTreeSet<i32>,
@@ -1764,12 +1765,18 @@ impl LoadedStaticElf {
 
     #[allow(dead_code)]
     pub(crate) fn is_stdout_alias(&self, fd: i32) -> bool {
-        self.stdout_alias_fds.contains(&fd)
+        self.carriers.get(&fd)
+            == Some(&crate::executor::Carrier::Output(
+                crate::executor::OutputAlias::Stdout,
+            ))
     }
 
     #[allow(dead_code)]
     pub(crate) fn is_stderr_alias(&self, fd: i32) -> bool {
-        self.stderr_alias_fds.contains(&fd)
+        self.carriers.get(&fd)
+            == Some(&crate::executor::Carrier::Output(
+                crate::executor::OutputAlias::Stderr,
+            ))
     }
 
     /// The value reported by `getppid(2)` and procfs for this process.
@@ -1936,8 +1943,7 @@ impl LoadedStaticElf {
             pipe_owners,
             host_ptys,
             guest_pidfds,
-            stdout_alias_fds,
-            stderr_alias_fds,
+            carriers,
             cloexec_fds,
             closed_standard_fds,
             proc_files,
@@ -2026,8 +2032,7 @@ impl LoadedStaticElf {
             poll_table_id,
             native_poll_fds,
             retired_epolls: Vec::new(),
-            stdout_alias_fds,
-            stderr_alias_fds,
+            carriers,
             cloexec_fds,
             closed_standard_fds,
             children: crate::executor::ChildWaitContext::default(),
@@ -2143,15 +2148,10 @@ impl LoadedStaticElf {
             .into_iter()
             .filter(|(fd, _)| files.contains_key(fd))
             .collect();
-        let stdout_alias_fds = previous
-            .stdout_alias_fds
+        let carriers = previous
+            .carriers
             .into_iter()
-            .filter(|fd| !cloexec_fds.contains(fd) && files.contains_key(fd))
-            .collect();
-        let stderr_alias_fds = previous
-            .stderr_alias_fds
-            .into_iter()
-            .filter(|fd| !cloexec_fds.contains(fd) && files.contains_key(fd))
+            .filter(|(fd, _)| !cloexec_fds.contains(fd) && files.contains_key(fd))
             .collect();
         let proc_files: std::collections::BTreeMap<_, _> = previous
             .proc_files
@@ -2292,8 +2292,7 @@ impl LoadedStaticElf {
         self.epoll_domain = previous.epoll_domain;
         self.poll_table_id = previous.poll_table_id;
         self.native_poll_fds = native_poll_fds;
-        self.stdout_alias_fds = stdout_alias_fds;
-        self.stderr_alias_fds = stderr_alias_fds;
+        self.carriers = carriers;
         self.cloexec_fds = std::collections::BTreeSet::new();
         self.closed_standard_fds = closed_standard_fds;
         self.children = previous.children;
@@ -3197,8 +3196,7 @@ fn load_executable(
         poll_table_id: Default::default(),
         native_poll_fds: Default::default(),
         retired_epolls: Vec::new(),
-        stdout_alias_fds: std::collections::BTreeSet::new(),
-        stderr_alias_fds: std::collections::BTreeSet::new(),
+        carriers: std::collections::BTreeMap::new(),
         cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: crate::executor::ChildWaitContext::default(),

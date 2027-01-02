@@ -16,13 +16,13 @@ use super::*;
 /// terminal. `Output` names the stream either way, and the syscall
 /// decides sink or supervisor from whether the run captures.
 ///
-/// The table's resolvers read this; the alias sets still route a
-/// task's writes until the authority slice. It names where a slot's
-/// bytes
-/// currently sit rather than a property of the description (a stdin
-/// dup is `Host`, as is a captured description received as rights).
+/// The resolvers read this, in the table's slot and in the task's
+/// snapshot alike, so the alias sets it replaced are gone. It names
+/// where a slot's bytes currently sit rather than a property of the
+/// description (a stdin dup is `Host`, as is a captured description
+/// received as rights).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Carrier {
+pub(crate) enum Carrier {
     #[default]
     Host,
     StandardInput,
@@ -54,8 +54,6 @@ pub struct FileTableState {
     pub(super) files: std::collections::BTreeMap<i32, std::fs::File>,
     pub(super) epoll_domain: Arc<Mutex<EpollDomain>>,
     pub(super) poll_table_id: Arc<NativePollTable>,
-    pub(super) stdout_alias_fds: std::collections::BTreeSet<i32>,
-    pub(super) stderr_alias_fds: std::collections::BTreeSet<i32>,
     pub(super) cloexec_fds: std::collections::BTreeSet<i32>,
     pub(super) closed_standard_fds: std::collections::BTreeSet<i32>,
     pub(super) synthetic_proc_nofollow_fds: std::collections::BTreeSet<i32>,
@@ -105,6 +103,25 @@ impl FileTableState {
         self.entry_id(fd).map(|entry| entry.description.clone())
     }
 
+    /// The carriers of this table's files, as a task's snapshot
+    /// carries them. A standard descriptor's carrier is its number's,
+    /// so only files are named.
+    pub(super) fn carriers(&self) -> std::collections::BTreeMap<i32, Carrier> {
+        self.slots
+            .iter()
+            .filter(|(fd, slot)| self.files.contains_key(fd) && slot.carrier != Carrier::Host)
+            .map(|(&fd, slot)| (fd, slot.carrier))
+            .collect()
+    }
+
+    /// The output stream `fd`'s slot names, if it names one.
+    pub(super) fn output_alias(&self, fd: i32) -> Option<OutputAlias> {
+        match self.slots.get(&fd)?.carrier {
+            Carrier::Output(alias) => Some(alias),
+            Carrier::Host | Carrier::StandardInput => None,
+        }
+    }
+
     /// Takes the table's pidfd records out (`GuestPidfd`), for the last
     /// task's exit, which closes the table's descriptors whoever else holds
     /// the table: the caller drops them once it has released the table.
@@ -140,14 +157,6 @@ impl FileTableState {
     /// The published entry identity for `fd` (slot-owned since slice 16).
     pub(super) fn entry_id(&self, fd: i32) -> Option<&Arc<crate::elf::FdEntry>> {
         self.slots.get(&fd).map(|slot| &slot.entry_id)
-    }
-
-    /// The output stream `fd`'s slot names, if it names one.
-    pub(super) fn output_alias(&self, fd: i32) -> Option<OutputAlias> {
-        match self.slots.get(&fd)?.carrier {
-            Carrier::Output(alias) => Some(alias),
-            Carrier::Host | Carrier::StandardInput => None,
-        }
     }
 
     /// The consolidated slot for `fd`, as derived at the last mutation.
@@ -206,15 +215,7 @@ impl FileTableState {
             slots.insert(
                 fd,
                 FdSlot {
-                    carrier: match output_alias_from_sets(
-                        fd,
-                        &self.stdout_alias_fds,
-                        &self.stderr_alias_fds,
-                        false,
-                    ) {
-                        Some(alias) => Carrier::Output(alias),
-                        None => Carrier::Host,
-                    },
+                    carrier: state.carriers.get(&fd).copied().unwrap_or_default(),
                     // The table makes an entry no route made, so a slot
                     // can't lack one. Production insertion always did;
                     // this covers a fixture that inserted directly, and
@@ -460,8 +461,6 @@ impl FileTableState {
             files,
             epoll_domain: state.epoll_domain.clone(),
             poll_table_id: state.poll_table_id.clone(),
-            stdout_alias_fds: state.stdout_alias_fds.clone(),
-            stderr_alias_fds: state.stderr_alias_fds.clone(),
             cloexec_fds: state.cloexec_fds.clone(),
             closed_standard_fds: state.closed_standard_fds.clone(),
             synthetic_proc_nofollow_fds: state.synthetic_proc_nofollow_fds.clone(),
@@ -505,8 +504,6 @@ impl FileTableState {
             files,
             epoll_domain,
             poll_table_id,
-            stdout_alias_fds,
-            stderr_alias_fds,
             cloexec_fds,
             closed_standard_fds,
             synthetic_proc_nofollow_fds,
@@ -577,8 +574,7 @@ impl FileTableState {
                             fa == *fb && std::ptr::eq(Arc::as_ptr(va), vb.as_ptr())
                         })
             }
-            && *stdout_alias_fds == state.stdout_alias_fds
-            && *stderr_alias_fds == state.stderr_alias_fds
+            && self.carriers() == state.carriers
             && *cloexec_fds == state.cloexec_fds
             && *closed_standard_fds == state.closed_standard_fds
             && {
@@ -727,8 +723,7 @@ impl FileTableState {
             .iter()
             .filter_map(|(&fd, slot)| slot.guest_pidfd.as_ref().map(|p| (fd, Arc::downgrade(p))))
             .collect();
-        state.stdout_alias_fds.clone_from(&self.stdout_alias_fds);
-        state.stderr_alias_fds.clone_from(&self.stderr_alias_fds);
+        state.carriers = self.carriers();
         state.cloexec_fds.clone_from(&self.cloexec_fds);
         state
             .closed_standard_fds
@@ -824,8 +819,7 @@ impl FileTableState {
                     .filter_map(|(&fd, s)| s.host_pty.clone().map(|o| (fd, o)))
                     .collect(),
                 guest_pidfds: &guest_pidfds,
-                stdout_alias_fds: &self.stdout_alias_fds,
-                stderr_alias_fds: &self.stderr_alias_fds,
+                carriers: &self.carriers(),
                 cloexec_fds: &self.cloexec_fds,
                 closed_standard_fds: &self.closed_standard_fds,
                 proc_files: &proc_files,
@@ -846,8 +840,7 @@ struct ForkFacts<'a> {
     pipe_owners: &'a std::collections::BTreeMap<i32, Arc<pipe_owner::PipeOwner>>,
     host_ptys: &'a std::collections::BTreeMap<i32, Arc<crate::r#unsafe::HostPty>>,
     guest_pidfds: &'a std::collections::BTreeMap<i32, Arc<GuestPidfd>>,
-    stdout_alias_fds: &'a std::collections::BTreeSet<i32>,
-    stderr_alias_fds: &'a std::collections::BTreeSet<i32>,
+    carriers: &'a std::collections::BTreeMap<i32, Carrier>,
     cloexec_fds: &'a std::collections::BTreeSet<i32>,
     closed_standard_fds: &'a std::collections::BTreeSet<i32>,
     proc_files: &'a std::collections::BTreeMap<i32, u64>,
@@ -873,8 +866,7 @@ pub(crate) struct ForkDescriptors {
     pub(crate) pipe_owners: std::collections::BTreeMap<i32, Arc<pipe_owner::PipeOwner>>,
     pub(crate) host_ptys: std::collections::BTreeMap<i32, Arc<crate::r#unsafe::HostPty>>,
     pub(crate) guest_pidfds: std::collections::BTreeMap<i32, Arc<GuestPidfd>>,
-    pub(crate) stdout_alias_fds: std::collections::BTreeSet<i32>,
-    pub(crate) stderr_alias_fds: std::collections::BTreeSet<i32>,
+    pub(crate) carriers: std::collections::BTreeMap<i32, Carrier>,
     pub(crate) cloexec_fds: std::collections::BTreeSet<i32>,
     pub(crate) closed_standard_fds: std::collections::BTreeSet<i32>,
     pub(crate) proc_files: std::collections::BTreeMap<i32, u64>,
@@ -909,8 +901,7 @@ impl ForkDescriptors {
             pipe_owners: facts.pipe_owners.clone(),
             host_ptys: facts.host_ptys.clone(),
             guest_pidfds: facts.guest_pidfds.clone(),
-            stdout_alias_fds: facts.stdout_alias_fds.clone(),
-            stderr_alias_fds: facts.stderr_alias_fds.clone(),
+            carriers: facts.carriers.clone(),
             cloexec_fds: facts.cloexec_fds.clone(),
             closed_standard_fds: facts.closed_standard_fds.clone(),
             proc_files: facts.proc_files.clone(),
@@ -941,8 +932,7 @@ impl ForkDescriptors {
                 pipe_owners: &state.pipe_owners,
                 host_ptys: &state.host_ptys,
                 guest_pidfds: &guest_pidfds,
-                stdout_alias_fds: &state.stdout_alias_fds,
-                stderr_alias_fds: &state.stderr_alias_fds,
+                carriers: &state.carriers,
                 cloexec_fds: &state.cloexec_fds,
                 closed_standard_fds: &state.closed_standard_fds,
                 proc_files: &state.proc_files,
@@ -2073,32 +2063,22 @@ pub(super) fn accept_flags(request: &SyscallRequest) -> Option<Result<libc::c_in
 // AUTONOMOUS-BOT-IMPLEMENTED: Preserve captured stdio identity across descriptor duplication.
 // TODO-HUMAN-REVIEW(#91): Review output alias lifecycle across dup, close, fork, and exec.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum OutputAlias {
+pub(crate) enum OutputAlias {
     Stdout,
     Stderr,
 }
 
 pub(super) fn output_alias(state: &LoadedStaticElf, fd: libc::c_int) -> Option<OutputAlias> {
-    output_alias_from_sets(
-        fd,
-        &state.stdout_alias_fds,
-        &state.stderr_alias_fds,
-        is_open_standard(state, fd),
-    )
-}
-
-pub(super) fn output_alias_from_sets(
-    fd: libc::c_int,
-    stdout: &std::collections::BTreeSet<i32>,
-    stderr: &std::collections::BTreeSet<i32>,
-    standard: bool,
-) -> Option<OutputAlias> {
-    if stdout.contains(&fd) || (fd == libc::STDOUT_FILENO && standard) {
-        Some(OutputAlias::Stdout)
-    } else if stderr.contains(&fd) || (fd == libc::STDERR_FILENO && standard) {
-        Some(OutputAlias::Stderr)
-    } else {
-        None
+    match state.carriers.get(&fd) {
+        Some(Carrier::Output(alias)) => Some(*alias),
+        Some(_) => None,
+        None if is_open_standard(state, fd) && fd == libc::STDOUT_FILENO => {
+            Some(OutputAlias::Stdout)
+        }
+        None if is_open_standard(state, fd) && fd == libc::STDERR_FILENO => {
+            Some(OutputAlias::Stderr)
+        }
+        None => None,
     }
 }
 
@@ -2107,16 +2087,13 @@ pub(super) fn set_output_alias(
     fd: libc::c_int,
     alias: Option<OutputAlias>,
 ) {
-    state.stdout_alias_fds.remove(&fd);
-    state.stderr_alias_fds.remove(&fd);
     match alias {
-        Some(OutputAlias::Stdout) => {
-            state.stdout_alias_fds.insert(fd);
+        Some(alias) => {
+            state.carriers.insert(fd, Carrier::Output(alias));
         }
-        Some(OutputAlias::Stderr) => {
-            state.stderr_alias_fds.insert(fd);
+        None => {
+            state.carriers.remove(&fd);
         }
-        None => {}
     }
 }
 

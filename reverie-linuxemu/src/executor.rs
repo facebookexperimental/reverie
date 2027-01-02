@@ -860,8 +860,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         poll_table_id: Default::default(),
         native_poll_fds: Default::default(),
         retired_epolls: Vec::new(),
-        stdout_alias_fds: std::collections::BTreeSet::new(),
-        stderr_alias_fds: std::collections::BTreeSet::new(),
+        carriers: std::collections::BTreeMap::new(),
         cloexec_fds: std::collections::BTreeSet::new(),
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: ChildWaitContext::default(),
@@ -14771,10 +14770,7 @@ mod tests {
             .iter()
             .map(|(&fd, file)| (fd, file.as_raw_fd()))
             .collect::<Vec<_>>();
-        let aliases_before = (
-            state.stdout_alias_fds.clone(),
-            state.stderr_alias_fds.clone(),
-        );
+        let aliases_before = state.carriers.clone();
         let identity_before = output.identities.clone();
         let bytes_before = {
             let inner = output.inner.lock().unwrap();
@@ -14795,10 +14791,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             files_before
         );
-        assert_eq!(
-            (&state.stdout_alias_fds, &state.stderr_alias_fds),
-            (&aliases_before.0, &aliases_before.1)
-        );
+        assert_eq!(state.carriers, aliases_before);
         assert!(Arc::ptr_eq(&output.identities, &identity_before));
         let inner = output.inner.lock().unwrap();
         assert_eq!(
@@ -25677,8 +25670,7 @@ mod tests {
         let old_objects = f.executor.state.fd_object_inodes.clone();
         let metadata = |state: &LoadedStaticElf| {
             (
-                state.stdout_alias_fds.clone(),
-                state.stderr_alias_fds.clone(),
+                state.carriers.clone(),
                 state.cloexec_fds.clone(),
                 state.closed_standard_fds.clone(),
                 state.proc_files.clone(),

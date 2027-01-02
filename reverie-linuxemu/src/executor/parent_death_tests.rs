@@ -1733,7 +1733,7 @@ fn pdeath_sendfile_checks_both_owned_endpoints_before_offset_or_output_changes()
     state.files.insert(6, unsafe {
         std::fs::File::from_raw_fd(writer.into_raw_fd())
     });
-    state.stdout_alias_fds.insert(6);
+    state.carriers.insert(6, Carrier::Output(OutputAlias::Stdout));
     let mut executor = cleanup.executor(ElfExecutor::new(state, true));
     let _run = pdeath_adopt(&executor);
     let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
