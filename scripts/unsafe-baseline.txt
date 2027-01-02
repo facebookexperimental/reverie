@@ -18,12 +18,6 @@
 # an `external-root` line; a new one needs a justify-external-root line, since
 # it excuses code from this census. A production path dependency must land on
 # a counted package or under one of those roots.
-total 7549
-total-allow 16
-total-test-only 0
-total-unreached 389
-total-outside 7407
-total-external-root 0
 experimental/nostd-print/src/unsafe.rs 1
 experimental/reverie-rpc-macros/src/expand.rs 2
 liteinst/crates/liteinst-aarch64-patch/src/cache.rs 24

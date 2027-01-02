@@ -2313,6 +2313,10 @@ struct Baseline {
     /// (kind, path) to (justified count, reason). A justification must equal
     /// the count it justifies, or it is stale and refuses.
     justifies: BTreeMap<(Kind, String), (usize, String)>,
+    /// Whether the file stores totals. Nothing needs them, but the script at
+    /// a Reverie pin from before this rule does, so a file that has them
+    /// keeps them, and they stay right, until someone deletes the lines.
+    totals: bool,
 }
 
 /// The counts the census measures: production sites per file, and
@@ -2385,15 +2389,15 @@ fn render_baseline(census: &Census, counts: &Counts, baseline: &Baseline) -> Str
     for line in &census.test_only_header {
         let _ = writeln!(out, "# scope, verified: {line}");
     }
-    let total = |kind: Kind| -> usize {
-        counts
-            .iter()
-            .filter(|((k, _), _)| *k == kind)
-            .map(|(_, n)| n)
-            .sum()
-    };
-    for kind in Kind::ALL {
-        let _ = writeln!(out, "{} {}", kind.total_key(), total(kind));
+    if baseline.totals {
+        for kind in Kind::ALL {
+            let sum: usize = counts
+                .iter()
+                .filter(|((k, _), _)| *k == kind)
+                .map(|(_, n)| n)
+                .sum();
+            let _ = writeln!(out, "{} {sum}", kind.total_key());
+        }
     }
     for ((kind, path), count) in counts {
         let _ = writeln!(out, "{}{path} {count}", kind.prefixes().0);
@@ -2406,7 +2410,6 @@ fn render_baseline(census: &Census, counts: &Counts, baseline: &Baseline) -> Str
 
 fn parse_baseline(text: &str) -> Result<Baseline, String> {
     let mut baseline = Baseline::default();
-    let mut totals: BTreeMap<Kind, usize> = BTreeMap::new();
     for (index, raw) in text.lines().enumerate() {
         let line_no = index + 1;
         let line = raw.trim();
@@ -2460,8 +2463,8 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
         let count: usize = count
             .parse()
             .map_err(|_| format!("baseline line {line_no}: bad count {count:?}"))?;
-        if let Some(kind) = Kind::ALL.into_iter().find(|kind| kind.total_key() == key) {
-            totals.insert(kind, count);
+        if Kind::ALL.into_iter().any(|kind| kind.total_key() == key) {
+            baseline.totals = true;
             continue;
         }
         let (kind, path) = [
@@ -2489,24 +2492,6 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
             .is_some()
         {
             return Err(format!("baseline line {line_no}: duplicate {key}"));
-        }
-    }
-    for kind in Kind::ALL {
-        let summed: usize = baseline
-            .counts
-            .iter()
-            .filter(|((k, _), _)| *k == kind)
-            .map(|(_, n)| n)
-            .sum();
-        match totals.get(&kind) {
-            Some(total) if *total == summed => {}
-            Some(total) => {
-                return Err(format!(
-                    "baseline: total of {} is {total}, but its lines sum to {summed}",
-                    kind.describe()
-                ));
-            }
-            None => return Err(format!("baseline: no total of {}", kind.describe())),
         }
     }
     for ((kind, path), (count, _)) in &baseline.justifies {
@@ -3221,6 +3206,7 @@ fn run_write(args: &Args) -> Result<Outcome, String> {
     let baseline = Baseline {
         counts: counts.clone(),
         justifies,
+        totals: old.totals,
     };
     let text = render_baseline(&census, &counts, &baseline);
     std::fs::write(&path, &text).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -4492,6 +4478,7 @@ mod tests {
                 .iter()
                 .map(|(k, p, n, r)| ((*k, p.to_string()), (*n, r.to_string())))
                 .collect(),
+            totals: false,
         };
         render_baseline(census, &baseline.counts, &baseline)
     }
@@ -4519,24 +4506,24 @@ mod tests {
             parsed.counts.get(&(Kind::Outside, "p".to_string())),
             Some(&2)
         );
-        assert!(text.contains("\ntotal-outside 2\n"), "{text}");
+        assert!(!text.contains("total"), "{text}");
         assert_eq!(render_baseline(&census, &parsed.counts, &parsed), text);
+        // A file that stores totals keeps them, with the right sums.
+        let stored = parse_baseline(&format!("{text}total 7\n")).unwrap();
+        let kept = render_baseline(&census, &stored.counts, &stored);
+        assert!(kept.contains("\ntotal 2\n") && kept.contains("\ntotal-outside 2\n"), "{kept}");
+        let again = parse_baseline(&kept).unwrap();
+        assert_eq!(render_baseline(&census, &again.counts, &again), kept);
 
         for (bad, wanted) in [
-            (text.replace("total 2", "total 3"), "lines sum to 2"),
             (
                 text.replace("justify p/src/lib.rs 2", "justify p/src/lib.rs 1"),
                 "stale justification",
             ),
-            (text.replace("total-allow 1\n", ""), "no total of allow"),
             (format!("{text}p/src/lib.rs 0\n"), "duplicate"),
             (
                 text.replace("a reason", ""),
                 "needs <path> <count> <reason>",
-            ),
-            (
-                text.replace("\noutside p 2\n", "\noutside p 3\n"),
-                "lines sum to 3",
             ),
             (
                 format!("{text}justify-outside p 2 a reason\n"),
@@ -4717,7 +4704,6 @@ mod tests {
         )
         .unwrap();
         let hand = text
-            .replace("total 3", "total 4")
             .replace("p/src/unsafe.rs 3\n", "p/src/unsafe.rs 4\n")
             .replace("justify p/src/unsafe.rs 3 needs a nested block\n", "");
         std::fs::write(root.join("scripts/unsafe-baseline.txt"), hand).unwrap();
@@ -4847,8 +4833,6 @@ mod tests {
         // A hand edit that raises the ceiling passes the exact check (no
         // history), and refuses against the base.
         let hand = read()
-            .replace("total 1\n", "total 2\n")
-            .replace("total-outside 1\n", "total-outside 2\n")
             .replace("\np/src/b.rs 1\n", "\np/src/b.rs 2\n")
             .replace("\noutside p 1\n", "\noutside p 2\n");
         std::fs::write(&baseline, &hand).unwrap();
@@ -4886,7 +4870,7 @@ mod tests {
         ))
         .unwrap();
         assert!(!read().contains("\noutside p "), "{}", read());
-        assert!(read().contains("\ntotal-outside 0\n"), "{}", read());
+        assert!(!read().contains("total"), "{}", read());
         assert_eq!(
             run_check(&args(&root, &["check", "--base-file", &base_arg]))
                 .unwrap()
