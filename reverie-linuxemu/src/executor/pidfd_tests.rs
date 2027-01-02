@@ -270,7 +270,7 @@ fn pidfd_test_guest_fds(executor: &ElfExecutor) -> BTreeMap<i32, RawFd> {
 /// The record of `executor`'s guest descriptor `fd`, a pidfd for a guest
 /// process, which its table holds.
 fn pidfd_test_record(executor: &ElfExecutor, fd: i64) -> Arc<GuestPidfd> {
-    executor.state.guest_pidfds[&(fd as i32)]
+    executor.state.guest_pidfd(fd as i32).unwrap()
         .upgrade()
         .expect("the table holds the pidfd's record")
 }
@@ -2984,7 +2984,7 @@ fn replacing_or_closing_a_range_over_a_pidfd_ends_it_beside_an_idle_thread() {
             "syscall {operation}"
         );
         assert!(
-            !parent.state.guest_pidfds.contains_key(&(fd as i32)),
+            !parent.state.guest_pidfd(fd as i32).is_some(),
             "syscall {operation}"
         );
         assert_eq!(
@@ -4105,9 +4105,9 @@ fn exec_keeps_the_pidfds_that_are_not_close_on_exec() {
     );
     let shadow = pidfd_test_record(&parent, fd).shadow();
     parent.replace_after_exec(test_state(&root.0)).unwrap();
-    assert!(!parent.state.guest_pidfds.contains_key(&(fd as i32)));
-    assert!(!parent.state.guest_pidfds.contains_key(&(clo as i32)));
-    assert!(parent.state.guest_pidfds.contains_key(&(keep as i32)));
+    assert!(!parent.state.guest_pidfd(fd as i32).is_some());
+    assert!(!parent.state.guest_pidfd(clo as i32).is_some());
+    assert!(parent.state.guest_pidfd(keep as i32).is_some());
     assert!(shadow.upgrade().is_some());
     assert_eq!(pidfd_test_poll(&mut parent, &memory, keep), 0);
     pidfd_test_exit(&mut parent, &mut child);

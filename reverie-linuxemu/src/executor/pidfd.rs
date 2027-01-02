@@ -297,7 +297,7 @@ impl GuestPidfd {
 /// to a call that found the descriptor first (`CopyLedger::retire_copy`).
 /// So a host descriptor of the record stays the record's for the whole call.
 pub(super) fn guest_pidfd(state: &LoadedStaticElf, fd: libc::c_int) -> Option<Arc<GuestPidfd>> {
-    let pidfd = state.guest_pidfds.get(&fd)?;
+    let pidfd = state.guest_pidfd(fd)?;
     state.guest_file(fd)?;
     pidfd.upgrade()
 }
@@ -854,8 +854,8 @@ fn guest_pidfd_open(state: &mut LoadedStaticElf, pid: libc::pid_t, flags: libc::
             epoll_keys: Default::default(),
         });
         state
-            .guest_pidfds
-            .insert(fd as libc::c_int, Arc::downgrade(&pidfd));
+            .set_guest_pidfd(fd as libc::c_int, Some(Arc::downgrade(&pidfd)))
+            .expect("a pidfd is set on a descriptor the call just installed");
         // The table holds the record once this call has published it.
         state.pidfd_holds.push(pidfd);
     }

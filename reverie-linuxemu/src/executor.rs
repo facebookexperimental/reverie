@@ -853,7 +853,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         pending_terminal_error: None,
         pipe_owners: Default::default(),
         host_ptys: Default::default(),
-        guest_pidfds: Default::default(),
         pidfd_holds: Vec::new(),
         slots: std::collections::BTreeMap::new(),
         epoll_domain: Default::default(),

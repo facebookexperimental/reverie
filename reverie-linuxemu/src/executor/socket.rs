@@ -1768,7 +1768,7 @@ fn check_outgoing_rights(
         {
             let guest_fd = read_control_fd(control, offset)?;
             let host_fd = host_fd(state, guest_fd).ok_or_else(|| negative_errno(libc::EBADF))?;
-            if state.guest_pidfds.contains_key(&guest_fd) {
+            if state.guest_pidfd(guest_fd).is_some() {
                 // The receiver would get the supervisor's pidfd that stands
                 // in for it, which neither names the process nor shows its
                 // readiness. Refuse before host sendmsg sends anything.

@@ -246,9 +246,8 @@ impl FileTableState {
                     native_poll: task.and_then(|s| s.native_poll.clone()),
                     pipe_owner: state.pipe_owners.get(&fd).cloned(),
                     host_pty: state.host_ptys.get(&fd).cloned(),
-                    guest_pidfd: state
-                        .guest_pidfds
-                        .get(&fd)
+                    guest_pidfd: task
+                        .and_then(|s| s.guest_pidfd.as_ref())
                         .and_then(std::sync::Weak::upgrade),
                     proc_inode: task.and_then(|s| s.proc_inode),
                     fdinfo: state.fdinfo_files.get(&fd).cloned(),
@@ -545,7 +544,6 @@ impl FileTableState {
             && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
             && state.pipe_owners.keys().all(|fd| slots.contains_key(fd))
-            && state.guest_pidfds.keys().all(|fd| slots.contains_key(fd))
             && state.fdinfo_files.keys().all(|fd| slots.contains_key(fd))
             && state
                 .fd_object_inodes
@@ -568,7 +566,7 @@ impl FileTableState {
                         && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
                         && same(slot.fdinfo.as_ref(), state.fdinfo_files.get(fd))
                         && same(slot.object_inode.as_ref(), state.fd_object_inodes.get(fd))
-                        && match (&slot.guest_pidfd, state.guest_pidfds.get(fd)) {
+                        && match (&slot.guest_pidfd, task.guest_pidfd.as_ref()) {
                             (Some(table), Some(task)) => {
                                 std::ptr::eq(Arc::as_ptr(table), task.as_ptr())
                             }
@@ -666,6 +664,7 @@ impl FileTableState {
                         carrier: slot.carrier,
                         proc_inode: slot.proc_inode,
                         native_poll: slot.native_poll.clone(),
+                        guest_pidfd: slot.guest_pidfd.as_ref().map(Arc::downgrade),
                     },
                 )
             })
@@ -681,13 +680,6 @@ impl FileTableState {
             .slots
             .iter()
             .filter_map(|(&fd, slot)| slot.pipe_owner.clone().map(|o| (fd, o)))
-            .collect();
-        // The table holds each pidfd record; the task only names it
-        // (`GuestPidfd`).
-        state.guest_pidfds = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.guest_pidfd.as_ref().map(|p| (fd, Arc::downgrade(p))))
             .collect();
         state.cloexec_fds = self.cloexec_fds();
         state.closed_standard_fds = self.closed_standard_fds();
@@ -873,7 +865,7 @@ impl ForkDescriptors {
     /// makes: the thread installs the table they share before it runs.
     pub(crate) fn of_state(state: &LoadedStaticElf) -> std::io::Result<Self> {
         let guest_pidfds = state
-            .guest_pidfds
+            .guest_pidfds()
             .iter()
             .filter_map(|(&fd, pidfd)| pidfd.upgrade().map(|pidfd| (fd, pidfd)))
             .collect();
@@ -2464,7 +2456,9 @@ pub(super) fn duplicate_fd_at_or_above(
         state.host_ptys.insert(fd, pty);
     }
     if let Some(pidfd) = source.guest_pidfd {
-        state.guest_pidfds.insert(fd, Arc::downgrade(&pidfd));
+        state
+            .set_guest_pidfd(fd, Some(Arc::downgrade(&pidfd)))
+            .expect("a pidfd is set on a descriptor the call just installed");
     }
     if let Some(description) = source.native_poll {
         install_native_poll_description(state, fd, description);
@@ -2587,7 +2581,9 @@ pub(super) fn duplicate_fd(
             state.host_ptys.insert(new_fd, pty);
         }
         if let Some(pidfd) = source_pidfd {
-            state.guest_pidfds.insert(new_fd, Arc::downgrade(&pidfd));
+            state
+                .set_guest_pidfd(new_fd, Some(Arc::downgrade(&pidfd)))
+                .expect("a pidfd is set on a descriptor the call just installed");
         }
         if let Some(description) = source_native_poll {
             install_native_poll_description(state, new_fd, description);
@@ -2648,8 +2644,8 @@ pub(super) fn duplicate_fd(
             }
             if let Some(pidfd) = source_pidfd {
                 state
-                    .guest_pidfds
-                    .insert(new_fd as i32, Arc::downgrade(&pidfd));
+                    .set_guest_pidfd(new_fd as i32, Some(Arc::downgrade(&pidfd)))
+                    .expect("a pidfd is set on a descriptor the call just installed");
             }
             if let Some(description) = source_native_poll {
                 install_native_poll_description(state, new_fd as i32, description);
