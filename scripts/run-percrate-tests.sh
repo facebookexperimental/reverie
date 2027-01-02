@@ -19,8 +19,9 @@
 # Usage: scripts/run-percrate-tests.sh [--results DIR] [--no-skip-list]
 #                                        [--packages "a b c"]
 #   --results DIR     logs, counts and scorecard.tsv (default: target/percrate)
-#   --no-skip-list    run the tests validate.sh skips too (they need mount,
-#                     namespace, network, or low-port privileges)
+#   --no-skip-list    run the tests validate.sh skips too. The namespace
+#                     cases need mount, network, or low-port privileges,
+#                     and the brk case waits for dh-9jtuf
 #   --packages LIST   space-separated package subset (default: workspace)
 #
 # Environment: TMPDIR is set to a directory under the results dir when the
@@ -53,8 +54,9 @@ usage: scripts/run-percrate-tests.sh [--results DIR] [--no-skip-list]
                                        [--packages "a b c"]
 
   --results DIR     logs, counts and scorecard.tsv (default: target/percrate)
-  --no-skip-list    run the tests validate.sh skips too (they need mount,
-                    namespace, network, or low-port privileges)
+  --no-skip-list    run the tests validate.sh skips too. The namespace
+                    cases need mount, network, or low-port privileges,
+                    and the brk case waits for dh-9jtuf
   --packages LIST   space-separated package subset (default: workspace)
 
 Exit status: 0 only when every package passed and its counts were read.
@@ -105,29 +107,33 @@ if [[ ! $PERCRATE_TIMEOUT =~ ^(0|[1-9][0-9]*)$ ]]; then
     exit 2
 fi
 
-# The same 17 skips as validate.sh REGULAR_TEST_SKIP_ARGS.
+# The same skips as validate.sh REGULAR_TEST_SKIP_ARGS, bead and date
+# included. A source test compares both lists by name, so neither one
+# can drift or widen a pattern without the other showing it.
 SKIP_ARGS=()
 if ((SKIP_LIST)); then
     SKIP_ARGS=(
-        --skip container::tests::bind_to_low_port
-        --skip container::tests::pin_affinity_to_all_cores
-        --skip tests::domainname
-        --skip tests::hostname
-        --skip tests::local_networking_loopback_flags
-        --skip tests::local_networking_ping
-        --skip tests::local_networking_there_can_be_only_one
-        --skip tests::mount_and_move_tmpfs
-        --skip tests::mount_bind
-        --skip tests::mount_devpts_basic
-        --skip tests::mount_devpts_isolated
-        --skip tests::mount_proc
-        --skip tests::mount_tmpfs
-        --skip tests::pid_namespace
-        --skip tests::port_isolation
-        --skip tests::seccomp_notify
-        --skip tests::uid_namespace
+        --skip container::tests::bind_to_low_port # dh-5uk2nh 2026-07-25
+        --skip container::tests::pin_affinity_to_all_cores # dh-5uk2nh 2026-07-25
+        --skip tests::domainname # dh-5uk2nh 2026-07-25
+        --skip tests::hostname # dh-5uk2nh 2026-07-25
+        --skip tests::local_networking_loopback_flags # dh-5uk2nh 2026-07-25
+        --skip tests::local_networking_ping # dh-5uk2nh 2026-07-25
+        --skip tests::local_networking_there_can_be_only_one # dh-5uk2nh 2026-07-25
+        --skip tests::mount_and_move_tmpfs # dh-5uk2nh 2026-07-25
+        --skip tests::mount_bind # dh-5uk2nh 2026-07-25
+        --skip tests::mount_devpts_basic # dh-5uk2nh 2026-07-25
+        --skip tests::mount_devpts_isolated # dh-5uk2nh 2026-07-25
+        --skip tests::mount_proc # dh-5uk2nh 2026-07-25
+        --skip tests::mount_tmpfs # dh-5uk2nh 2026-07-25
+        --skip tests::pid_namespace # dh-5uk2nh 2026-07-25
+        --skip tests::port_isolation # dh-5uk2nh 2026-07-25
+        --skip tests::seccomp_notify # dh-5uk2nh 2026-07-25
+        --skip tests::uid_namespace # dh-5uk2nh 2026-07-25
+        --skip native_mapping_boundaries_preserve_guards_break_abi_and_fork_owner # dh-9jtuf 2026-11-05
     )
 fi
+readonly SKIP_ARGS
 
 mkdir -p "$RESULTS/logs" "$RESULTS/counts" || exit 2
 if [[ -z ${TMPDIR:-} ]]; then

@@ -777,69 +777,35 @@ apply_locally_validated_label() {
 }
 
 readonly -a REGULAR_TEST_SKIP_ARGS=(
-    --skip container::tests::bind_to_low_port
-    --skip container::tests::pin_affinity_to_all_cores
-    --skip tests::domainname
-    --skip tests::hostname
-    --skip tests::local_networking_loopback_flags
-    --skip tests::local_networking_ping
-    --skip tests::local_networking_there_can_be_only_one
-    --skip tests::mount_and_move_tmpfs
-    --skip tests::mount_bind
-    --skip tests::mount_devpts_basic
-    --skip tests::mount_devpts_isolated
-    --skip tests::mount_proc
-    --skip tests::mount_tmpfs
-    --skip tests::pid_namespace
-    --skip tests::port_isolation
-    --skip tests::seccomp_notify
-    --skip tests::uid_namespace
-    # dh-hkdh0: the release-profile allocator producer and the tool_tls
-    # inventory tests run with its fixture below. The remaining named
-    # fixture consumers stay skipped until their broader fixture wiring is
-    # re-enabled under dh-hkdh0; do not add tool_tls back to this list.
-    --skip native_unpublished
-    --skip explicit_getter_strace_uses_owned_generic_stack
-    --skip explicit_none_reserves_owned_stack_without_runtime
-    --skip fixed_collision_refuses_without_changing_sentinel
-    --skip ordinary_region_is_not_adopted_by_generic_entry
-    --skip repeated_none_then_active_refuses_before_second_getter
-    --skip host_caller_keeps_its_96_mib_allocator
-    --skip private_pointer_guard_has_exact_failure_and_fallback_outcomes
-    --skip runtime_receipt_controls::production_consumer_requires_compiled_sources
-    --skip standalone_private_allocator_matrix
-    --skip system_roots_are_refused_before_all_three_installation_entries
-    --skip standalone_fixed_arena_workload_and_literal_placement
-    --skip native_mapping_boundaries_preserve_guards_break_abi_and_fork_owner
-    --skip published_owner_guest_mprotect_and_munmap_preserve_real_spare_pages
-    --skip compatibility_event_fd_backpressure_fails_without_hanging
-    --skip compatibility_event_fd_recovers_when_delayed_reader_drains
-    --skip compatibility_event_fd_rejects_guest_spoof_write
-    --skip compatibility_event_fd_rejects_read_only_descriptor
-    --skip compatibility_event_fd_separates_guest_stderr
-    --skip compatibility_event_fd_survives_guest_close
-    --skip compatibility_fork_reports_clone_only_from_parent
-    --skip compatibility_raw_fork_reports_once_before_child
-    --skip compatibility_tool_emits_stable_events
-    --skip compatibility_tool_rejects_process_group_escape
-    --skip exec_fails_closed_before_runtime_is_replaced
-    --skip first_sigsys_installs_a_hook_for_later_calls
-    --skip fork_child_inherits_preload_instrumentation
-    --skip other_runtimes_refuse_site_patching_selector
-    --skip passthrough_builtin_preserves_getpid_result
-    --skip raw_vfork_and_clone3_are_refused_in_compatibility_and_strace_modes
-    --skip spoof_getpid_builtin_mutates_getpid_result
-    --skip strace_tool_observes_echo_syscalls
-    --skip syscall_hook_preserves_displaced_self_relative_address
-    --skip unsafe_clone_is_rejected_in_compatibility_and_strace_modes
-    --skip active_leaf_has_returned_authenticated_bootstrap
-    --skip generic_initializer_keeps_getenv_acquisition
-    --skip inert_true_leaf_leaves_the_fixed_range_and_altstack_unmodified
-    --skip local_leaf_root_survives_public_symbol_interposition
-    --skip raw_selector_presence_overrides_getenv_provider
-    --skip raw_selector_refusals_and_first_duplicate
-    --skip standalone_alt_stack_disabled_receives_no_owned_stack_credit
-    --skip standalone_leaf_registers_a_fixed_guarded_altstack
+    # A test skipped by name leaves no red anywhere, so every entry here
+    # carries the bead that owns it and a date for it, and
+    # a source test pins the exact names in both skip lists. Changing one
+    # means changing that pin in the same diff, where a reviewer can see it.
+    # The reverie-process namespace cases need mount, namespace, network,
+    # or low-port privileges, and fbsource CI runs or probes them. Nobody
+    # has measured that reason on today's hosts; dh-5uk2nh owns it.
+    --skip container::tests::bind_to_low_port # dh-5uk2nh 2026-07-25
+    --skip container::tests::pin_affinity_to_all_cores # dh-5uk2nh 2026-07-25
+    --skip tests::domainname # dh-5uk2nh 2026-07-25
+    --skip tests::hostname # dh-5uk2nh 2026-07-25
+    --skip tests::local_networking_loopback_flags # dh-5uk2nh 2026-07-25
+    --skip tests::local_networking_ping # dh-5uk2nh 2026-07-25
+    --skip tests::local_networking_there_can_be_only_one # dh-5uk2nh 2026-07-25
+    --skip tests::mount_and_move_tmpfs # dh-5uk2nh 2026-07-25
+    --skip tests::mount_bind # dh-5uk2nh 2026-07-25
+    --skip tests::mount_devpts_basic # dh-5uk2nh 2026-07-25
+    --skip tests::mount_devpts_isolated # dh-5uk2nh 2026-07-25
+    --skip tests::mount_proc # dh-5uk2nh 2026-07-25
+    --skip tests::mount_tmpfs # dh-5uk2nh 2026-07-25
+    --skip tests::pid_namespace # dh-5uk2nh 2026-07-25
+    --skip tests::port_isolation # dh-5uk2nh 2026-07-25
+    --skip tests::seccomp_notify # dh-5uk2nh 2026-07-25
+    --skip tests::uid_namespace # dh-5uk2nh 2026-07-25
+    # The LiteInst runtime cases run with the producer's fixture in both
+    # paths. This one stays until dh-9jtuf's brk fix lands: libc's trapped
+    # brk returns EOPNOTSUPP, so sbrk(0) gives -95 under the diagnostic
+    # preload tools.
+    --skip native_mapping_boundaries_preserve_guards_break_abi_and_fork_owner # dh-9jtuf 2026-11-05
 )
 
 # These inputs belong to the required producer for this validation generation.

@@ -112,8 +112,8 @@ fn validation_dag_builds_once_and_counts_every_test_node() {
     );
     assert!(VALIDATE_SCRIPT.contains("derive_nextest_skip_filter"));
     assert!(VALIDATE_SCRIPT.contains("run_validation_dag"));
-    // The fixture node must run the release-profile producer and feed the
-    // LiteInst A node that owns tool_tls; a SKIP echo is not evidence.
+    // The fixture node must run the release-profile producer and feed
+    // both LiteInst nodes; a SKIP echo is not evidence.
     assert!(VALIDATE_DAG.contains(
         r#"./scripts/build-liteinst-test-runtime.rs --for-ci \"$PWD/target/validate/liteinst-fixtures\""#
     ));
@@ -653,4 +653,224 @@ fn hosted_liteinst_job_names_every_package_the_hardware_job_excludes() {
         liteinst_packages_left_untested(&dropped),
         vec!["liteinst-admission".to_string()]
     );
+}
+
+/// Every `--skip` entry in the array `opening` starts, as its name and
+/// the trailing comment that must carry its bead and date, plus every
+/// line this reading can't accept. A name may hold only the characters a
+/// Rust test path can contain, because Bash expands anything else after
+/// the checker has read it: a brace form or a variable would become
+/// extra skips that no list here names.
+fn named_skips<'a>(script: &'a str, opening: &str) -> (Vec<(&'a str, &'a str)>, Vec<String>) {
+    let mut lines = script.lines();
+    for line in &mut lines {
+        if line.trim() == opening {
+            break;
+        }
+    }
+    let mut skips = Vec::new();
+    let mut problems = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line == ")" {
+            return (skips, problems);
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("--skip ") else {
+            problems.push(format!("unreadable skip-list line: {line}"));
+            continue;
+        };
+        let (name, comment) = rest.split_once(" # ").unwrap_or((rest, ""));
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+        {
+            problems.push(format!("skip name isn't a Rust test path: {line}"));
+            continue;
+        }
+        skips.push((name, comment));
+    }
+    problems.push(format!("{opening} never closes"));
+    (skips, problems)
+}
+
+/// The skip-list problems in `script`: lines the reading can't accept,
+/// entries whose comment isn't exactly a bead and a date in shape, and
+/// names that appear more than once. The bead and date are shape-checked
+/// only, since this test can't ask the tracker whether either is real.
+fn skip_list_problems(script: &str, opening: &str) -> Vec<String> {
+    let (skips, mut problems) = named_skips(script, opening);
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, comment) in skips {
+        let words: Vec<&str> = comment.split_whitespace().collect();
+        let bead = words.first().is_some_and(|word| {
+            word.strip_prefix("dh-").is_some_and(|id| {
+                !id.is_empty()
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+        });
+        let date = words.get(1).is_some_and(|word| {
+            word.len() == 10
+                && word.bytes().enumerate().all(|(i, b)| {
+                    if i == 4 || i == 7 {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                })
+        });
+        if words.len() != 2 || !bead || !date {
+            problems.push(format!(
+                "{name} needs a bead and a date, as ` # dh-... YYYY-MM-DD`"
+            ));
+        }
+        if !seen.insert(name) {
+            problems.push(format!("{name} appears more than once"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn named_skips_carry_a_bead_and_a_date_and_the_names_stay_pinned() {
+    // A test skipped by name goes red nowhere. The LiteInst runtime cases
+    // sat in this list for two months after their producer started working
+    // again, and a real brk defect sat with them, because nothing made the
+    // list's size or its reasons visible in review.
+    // Exact names, not a count: one entry widened to `tests` would keep
+    // any count while skipping most of the workspace. These are skip
+    // patterns, since `--skip` matches substrings and the 17 namespace
+    // patterns expand to 20 cases.
+    const PINNED_SKIPS: [&str; 18] = [
+        "container::tests::bind_to_low_port",
+        "container::tests::pin_affinity_to_all_cores",
+        "tests::domainname",
+        "tests::hostname",
+        "tests::local_networking_loopback_flags",
+        "tests::local_networking_ping",
+        "tests::local_networking_there_can_be_only_one",
+        "tests::mount_and_move_tmpfs",
+        "tests::mount_bind",
+        "tests::mount_devpts_basic",
+        "tests::mount_devpts_isolated",
+        "tests::mount_proc",
+        "tests::mount_tmpfs",
+        "tests::pid_namespace",
+        "tests::port_isolation",
+        "tests::seccomp_notify",
+        "tests::uid_namespace",
+        "native_mapping_boundaries_preserve_guards_break_abi_and_fork_owner",
+    ];
+    for (script, opening) in [
+        (VALIDATE_SCRIPT, "readonly -a REGULAR_TEST_SKIP_ARGS=("),
+        (PERCRATE_SCRIPT, "SKIP_ARGS=("),
+    ] {
+        let problems = skip_list_problems(script, opening);
+        assert!(problems.is_empty(), "skip list: {problems:?}");
+        let names: Vec<&str> = named_skips(script, opening)
+            .0
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names, PINNED_SKIPS,
+            "the named skips changed: a diff that grows or widens them \
+             must move this pin too, so the change is visible in review"
+        );
+    }
+    // Both LiteInst nodes consume the producer's fixture, which is what
+    // lets their runtime cases run instead of sitting in the skip list.
+    let dag: serde_json::Value =
+        serde_json::from_str(VALIDATE_DAG).expect("validate DAG must be valid JSON");
+    for job in ["liteinst_a", "liteinst_b"] {
+        let step = dag["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["group"] == "test" && step["job"] == job)
+            .unwrap_or_else(|| panic!("expected one test.{job} node"));
+        assert!(
+            step["cmd"]
+                .as_str()
+                .unwrap()
+                .starts_with("source target/validate/liteinst-fixtures/bundle/fixture.env && "),
+            "test.{job} must source the producer's fixture"
+        );
+        assert!(
+            step["deps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dep| dep == "fixtures.liteinst"),
+            "test.{job} must wait for the fixture producer"
+        );
+    }
+    // Negative cases: each mutation names its problem.
+    let bare = VALIDATE_SCRIPT.replace(
+        "--skip tests::hostname # dh-5uk2nh 2026-07-25",
+        "--skip tests::hostname",
+    );
+    assert_ne!(bare, VALIDATE_SCRIPT);
+    assert_eq!(
+        skip_list_problems(&bare, "readonly -a REGULAR_TEST_SKIP_ARGS=(").len(),
+        1
+    );
+    let grown = VALIDATE_SCRIPT.replace(
+        "--skip tests::hostname # dh-5uk2nh 2026-07-25",
+        "--skip tests::hostname # dh-5uk2nh 2026-07-25\n    --skip tests::sneaky # dh-5uk2nh 2027-01-01",
+    );
+    assert_eq!(
+        named_skips(&grown, "readonly -a REGULAR_TEST_SKIP_ARGS=(")
+            .0
+            .len(),
+        PINNED_SKIPS.len() + 1
+    );
+    let swapped = VALIDATE_SCRIPT.replace(
+        "--skip tests::hostname",
+        "--skip compatibility_tool_emits_stable_events",
+    );
+    assert_ne!(
+        named_skips(&swapped, "readonly -a REGULAR_TEST_SKIP_ARGS=(")
+            .0
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        PINNED_SKIPS
+    );
+    let widened = VALIDATE_SCRIPT.replace("--skip tests::hostname", "--skip tests::");
+    assert_ne!(
+        named_skips(&widened, "readonly -a REGULAR_TEST_SKIP_ARGS=(")
+            .0
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        PINNED_SKIPS
+    );
+    let hidden = VALIDATE_SCRIPT.replace(
+        "--skip tests::hostname # dh-5uk2nh 2026-07-25",
+        "\"--skip=tests::hostname\"",
+    );
+    assert_eq!(
+        skip_list_problems(&hidden, "readonly -a REGULAR_TEST_SKIP_ARGS=(").len(),
+        1
+    );
+    for expansion in [
+        "--skip {tests::hostname,--skip,tests::sneaky} # dh-5uk2nh 2026-07-25",
+        "--skip ${EXTRA_SKIPS} # dh-5uk2nh 2026-07-25",
+        "--skip $(echo tests::hostname) # dh-5uk2nh 2026-07-25",
+    ] {
+        let planted =
+            VALIDATE_SCRIPT.replace("--skip tests::hostname # dh-5uk2nh 2026-07-25", expansion);
+        assert_ne!(planted, VALIDATE_SCRIPT);
+        assert_eq!(
+            skip_list_problems(&planted, "readonly -a REGULAR_TEST_SKIP_ARGS=(").len(),
+            1,
+            "shell expansion must be refused: {expansion}"
+        );
+    }
 }
