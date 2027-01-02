@@ -129,7 +129,7 @@
 //! or `src/unsafe/`, what `mod r#unsafe;` resolves to): each such `outside`
 //! line is a ceiling that no justification raises, and a new package with
 //! unsafe outside its unsafe module is a raise. New unsafe goes into the
-//! unsafe module. The per-file lines of files outside it are information, so
+//! unsafe module. A real fall may move with `write --moved FROM=TO:N`; check validates moved lines against the base. The per-file lines of files outside it are information, so
 //! a site may move between a package's files, or a file be renamed, with no
 //! justify line. Any other rise, and a new unreached file, refuses unless
 //! the baseline records it with a justify line for the review seat to judge,
@@ -1244,10 +1244,7 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// reach back into the scanned tree. Workspace excludes still come from the
 /// manifests the walk finds, and `run_census` filters those out afterwards,
 /// because nothing knows them until a manifest says so.
-fn walk(
-    root: &Path,
-    exclude_dirs: &[PathBuf],
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+fn walk(root: &Path, exclude_dirs: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let excluded: Vec<PathBuf> = exclude_dirs.iter().map(|d| normalize(d)).collect();
     let mut rust = Vec::new();
     let mut manifests = Vec::new();
@@ -1260,9 +1257,7 @@ fn walk(
                 .unwrap_or_default();
             let child = rel.join(&name);
             if path.is_dir() {
-                if !skipped_dir(&name)
-                    && !excluded.iter().any(|e| child.starts_with(e))
-                {
+                if !skipped_dir(&name) && !excluded.iter().any(|e| child.starts_with(e)) {
                     stack.push(child);
                 }
             } else if name.ends_with(".rs") {
@@ -1546,9 +1541,7 @@ fn verify_test_only(
     let by_name: BTreeMap<&str, &Package> = packages.iter().map(|p| (p.name.as_str(), p)).collect();
     for name in &test_only.packages {
         if !by_name.contains_key(name.as_str()) {
-            return Err(format!(
-                "scope list: test-package {name} is not a package"
-            ));
+            return Err(format!("scope list: test-package {name} is not a package"));
         }
     }
     for start in packages
@@ -1669,7 +1662,9 @@ fn production_dependency_paths(
                 None => vec![spec],
             };
             for spec in specs {
-                let Some(path) = spec.get("path") else { continue };
+                let Some(path) = spec.get("path") else {
+                    continue;
+                };
                 let path = path.as_str().ok_or_else(|| {
                     format!(
                         "{}/Cargo.toml: [{table}] {name} has a non-string path",
@@ -2267,7 +2262,7 @@ impl Kind {
 }
 
 /// What a package's `Outside` ceiling tells a diff that raises it.
-const OUTSIDE_RISE_FIX: &str = "no justification raises this ceiling; put the new unsafe in the package's unsafe module (src/unsafe.rs or src/unsafe/) behind a safe API";
+const OUTSIDE_RISE_FIX: &str = "no justification raises this ceiling; move a real fall with write --moved FROM=TO:N (check validates moved lines against the base), or put the new unsafe in the package's unsafe module (src/unsafe.rs or src/unsafe/) behind a safe API";
 
 /// Whether `path` is in the unsafe module of the package at `package_dir`:
 /// the file `src/unsafe.rs`, or any file under `src/unsafe/`. Both are what
@@ -2317,6 +2312,7 @@ struct Baseline {
     /// a Reverie pin from before this rule does, so a file that has them
     /// keeps them, and they stay right, until someone deletes the lines.
     totals: bool,
+    moved: Vec<(String, String, usize)>,
 }
 
 /// The counts the census measures: production sites per file, and
@@ -2369,7 +2365,7 @@ const BASELINE_PREAMBLE: &str = "\
 # directions, and a fall is locked in with write.
 # Each `outside` line is a package's production unsafe tokens outside its
 # unsafe module (src/unsafe.rs or src/unsafe/); `.` holds files no package
-# directory contains. It is a ceiling: no justification raises it, and a new
+# directory contains. It is a ceiling: no justification raises it; a real fall may move with --moved, and check validates moved lines against the base, and a new
 # package with unsafe outside its unsafe module is a raise. New unsafe goes
 # into the package's unsafe module. The per-file lines of files outside it are
 # information, so a site may move between them.
@@ -2402,6 +2398,9 @@ fn render_baseline(census: &Census, counts: &Counts, baseline: &Baseline) -> Str
     for ((kind, path), count) in counts {
         let _ = writeln!(out, "{}{path} {count}", kind.prefixes().0);
     }
+    for (from, to, n) in &baseline.moved {
+        let _ = writeln!(out, "moved {from} {to} {n}");
+    }
     for ((kind, path), (count, reason)) in &baseline.justifies {
         let _ = writeln!(out, "{}{path} {count} {reason}", kind.prefixes().1);
     }
@@ -2414,6 +2413,22 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
         let line_no = index + 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("moved ") {
+            let f: Vec<_> = rest.split_whitespace().collect();
+            let [a, b, n] = f[..] else {
+                return Err(format!("baseline line {line_no}: moved needs FROM TO N"));
+            };
+            let n: usize = n
+                .parse()
+                .map_err(|_| format!("baseline line {line_no}: bad moved count"))?;
+            if a == b || n == 0 {
+                return Err(format!(
+                    "baseline line {line_no}: moved needs distinct packages and N > 0"
+                ));
+            }
+            baseline.moved.push((a.into(), b.into(), n));
             continue;
         }
         let justify = [
@@ -2474,9 +2489,9 @@ fn parse_baseline(text: &str) -> Result<Baseline, String> {
             Kind::Outside,
             Kind::ExternalRoot,
         ]
-            .into_iter()
-            .find_map(|kind| key.strip_prefix(kind.prefixes().0).map(|p| (kind, p)))
-            .unwrap_or((Kind::Sites, key));
+        .into_iter()
+        .find_map(|kind| key.strip_prefix(kind.prefixes().0).map(|p| (kind, p)))
+        .unwrap_or((Kind::Sites, key));
         if path.is_empty() || path.contains(' ') {
             return Err(format!("baseline line {line_no}: bad path {path:?}"));
         }
@@ -2537,12 +2552,49 @@ fn count_changes(from: &Counts, to: &Counts) -> Vec<((Kind, String), Present, Pr
 /// here. Every other raise must carry a justification for exactly the head
 /// count.
 fn unjustified_raises(base: &Baseline, head: &Baseline, outside: &BTreeSet<String>) -> Vec<String> {
+    let outside_sum = |b: &Baseline| {
+        b.counts
+            .iter()
+            .filter(|((k, _), _)| *k == Kind::Outside)
+            .map(|(_, n)| n)
+            .sum::<usize>()
+    };
+    let declared: BTreeMap<String, usize> =
+        head.moved
+            .iter()
+            .fold(BTreeMap::new(), |mut m, (_, to, n)| {
+                let e = m.entry(to.clone()).or_default();
+                *e = e.checked_add(*n).unwrap_or(usize::MAX);
+                m
+            });
+    let spent: BTreeMap<String, usize> =
+        head.moved
+            .iter()
+            .fold(BTreeMap::new(), |mut m, (from, _, n)| {
+                let e = m.entry(from.clone()).or_default();
+                *e = e.checked_add(*n).unwrap_or(usize::MAX);
+                m
+            });
+    let valid = outside_sum(head) <= outside_sum(base)
+        && spent.iter().all(|(p, n)| {
+            base.counts
+                .get(&(Kind::Outside, p.clone()))
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(
+                    head.counts
+                        .get(&(Kind::Outside, p.clone()))
+                        .copied()
+                        .unwrap_or(0),
+                )
+                >= *n
+        });
     count_changes(&base.counts, &head.counts)
         .into_iter()
         .filter(|(_, from, to)| to > from)
         .filter(|((kind, path), _, _)| !(*kind == Kind::Sites && outside.contains(path)))
-        .filter(|(key, _, to)| {
-            key.0 == Kind::Outside || head.justifies.get(key).map(|(n, _)| *n) != *to
+        .filter(|(key, from, to)| {
+            (key.0 == Kind::Outside && !(valid && to.unwrap_or(0).saturating_sub(from.unwrap_or(0)) <= declared.get(&key.1).copied().unwrap_or(0))) || (key.0 != Kind::Outside && head.justifies.get(key).map(|(n, _)| *n) != *to)
         })
         .map(|((kind, path), from, to)| {
             let (from, to) = (shown(kind, from), shown(kind, to));
@@ -2703,6 +2755,7 @@ options:
   --justify-external-root DIR=REASON
                           write: justify a new external root, a directory that
                           holds another repository and so leaves this census
+  --moved FROM=TO:N       write: move N outside sites between packages; check validates moved lines against the base
   --init                  write: create a missing baseline
   --exclude-dir DIR       leave DIR (relative to the root) out, as a workspace
                           exclude does; for a tree that holds directories its
@@ -2767,6 +2820,7 @@ struct Args {
     base: Option<BaseSpec>,
     landing_var: String,
     justifies: Vec<(Kind, String, String)>,
+    moved: Vec<(String, String, usize)>,
     init: bool,
     cargo: String,
     metadata_json: Option<PathBuf>,
@@ -2796,6 +2850,7 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
         base: None,
         landing_var: "REVERIE_LANDING_BRANCH".to_string(),
         justifies: Vec::new(),
+        moved: Vec::new(),
         init: false,
         cargo: "cargo".to_string(),
         metadata_json: None,
@@ -2834,7 +2889,10 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
             }
             "--base-file" => args.base = Some(BaseSpec::File(PathBuf::from(value("--base-file")?))),
             "--landing-var" => args.landing_var = value("--landing-var")?,
-            "--justify" | "--justify-allow" | "--justify-test-only" | "--justify-unreached"
+            "--justify"
+            | "--justify-allow"
+            | "--justify-test-only"
+            | "--justify-unreached"
             | "--justify-external-root" => {
                 let kind = Kind::ALL
                     .into_iter()
@@ -2847,6 +2905,21 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
                     .ok_or_else(|| format!("{arg} needs KEY=REASON, got {spec:?}"))?;
                 args.justifies
                     .push((kind, path.to_string(), reason.trim().to_string()));
+            }
+            "--moved" => {
+                let spec = value("--moved")?;
+                let parsed = spec.split_once('=').and_then(|(from, rest)| {
+                    rest.rsplit_once(':').and_then(|(to, n)| {
+                        n.parse::<usize>()
+                            .ok()
+                            .map(|n| (from.to_string(), to.to_string(), n))
+                    })
+                });
+                args.moved.push(
+                    parsed
+                        .filter(|(a, b, n)| !a.is_empty() && !b.is_empty() && *n > 0)
+                        .ok_or_else(|| format!("--moved needs FROM=TO:N, got {spec:?}"))?,
+                );
             }
             "--init" => args.init = true,
             "--exclude-dir" => args
@@ -2910,11 +2983,12 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
         }
     };
     only(
-        args.base.is_none() || args.command == "check",
+        args.base.is_none() || ["check", "write"].contains(&args.command.as_str()),
         "--base/--base-file",
     )?;
     only(
-        (args.justifies.is_empty() && !args.init) || args.command == "write",
+        (args.justifies.is_empty() && args.moved.is_empty() && !args.init)
+            || args.command == "write",
         "--justify/--init",
     )?;
     only(
@@ -3114,6 +3188,10 @@ fn show_baseline(args: &Args, rev: &str) -> Result<Option<String>, String> {
     let top = PathBuf::from(git(&args.root, &["rev-parse", "--show-toplevel"])?.trim());
     let path = baseline_path(args);
     let absolute = std::fs::canonicalize(&path)
+        .or_else(|_| {
+            std::fs::canonicalize(&args.root)
+                .map(|r| r.join(path.strip_prefix(&args.root).unwrap_or(&path)))
+        })
         .map_err(|err| format!("baseline {}: {err}", path.display()))?;
     let relative = absolute.strip_prefix(&top).map_err(|_| {
         format!(
@@ -3133,6 +3211,21 @@ fn run_write(args: &Args) -> Result<Outcome, String> {
     let census = load_census(args)?;
     let counts = measured_counts(&census);
     let path = baseline_path(args);
+    if args.init {
+        let exists = match &args.base {
+            Some(BaseSpec::File(file)) => file.exists(),
+            Some(BaseSpec::Rev(rev)) => show_baseline(args, rev)?.is_some(),
+            Some(BaseSpec::Auto) => {
+                let landing = format!("origin/{}", landing_branch(&args.root, &args.landing_var)?);
+                let rev = git(&args.root, &["merge-base", "HEAD", &landing])?;
+                show_baseline(args, rev.trim())?.is_some()
+            }
+            None => false,
+        };
+        if exists {
+            return Err("--init: a baseline exists at the base".into());
+        }
+    }
     let old = match std::fs::read_to_string(&path) {
         Ok(_) if args.init => {
             return Err(format!("--init: {} already exists", path.display()));
@@ -3150,13 +3243,67 @@ fn run_write(args: &Args) -> Result<Outcome, String> {
     for (kind, file, reason) in &args.justifies {
         given.insert((*kind, file.clone()), reason.clone());
     }
+    // The writer records moved lines, and check validates them against the base.
+    let mut spent: BTreeMap<String, usize> = BTreeMap::new();
+    let mut received: BTreeMap<String, usize> = BTreeMap::new();
+    for (from, to, n) in &args.moved {
+        if from == to {
+            return Err(format!("--moved {from}={to}:{n}: packages are the same"));
+        }
+        if !counts.contains_key(&(Kind::Outside, to.clone())) {
+            return Err(format!(
+                "--moved {from}={to}:{n}: no destination package {to}"
+            ));
+        }
+        let e = spent.entry(from.clone()).or_default();
+        *e = e.checked_add(*n).ok_or("--moved overflow")?;
+        let e = received.entry(to.clone()).or_default();
+        *e = e.checked_add(*n).ok_or("--moved overflow")?;
+    }
+    for (from, n) in &spent {
+        let old_n = old
+            .counts
+            .get(&(Kind::Outside, from.clone()))
+            .copied()
+            .unwrap_or(0);
+        let new_n = counts
+            .get(&(Kind::Outside, from.clone()))
+            .copied()
+            .unwrap_or(0);
+        if old_n.saturating_sub(new_n) < *n {
+            return Err(format!(
+                "--moved {from}: {from} fell by {}, not {n}",
+                old_n.saturating_sub(new_n)
+            ));
+        }
+    }
+    for (to, n) in &received {
+        let old_n = old
+            .counts
+            .get(&(Kind::Outside, to.clone()))
+            .copied()
+            .unwrap_or(0);
+        let new_n = counts
+            .get(&(Kind::Outside, to.clone()))
+            .copied()
+            .unwrap_or(0);
+        if new_n.saturating_sub(old_n) > *n {
+            return Err(format!(
+                "--moved {to}: {to} rose by {}, more than {n}",
+                new_n.saturating_sub(old_n)
+            ));
+        }
+    }
     let outside = outside_files(&census);
     let mut justifies = BTreeMap::new();
     let mut lines = vec![census_summary(&census, &counts)];
     for (key, &count) in &counts {
         let before = old.counts.get(key).copied();
         if key.0 == Kind::Outside {
-            if Some(count) > before && !args.init {
+            if Some(count) > before
+                && !args.init
+                && !args.moved.iter().any(|(_, to, _)| to == &key.1)
+            {
                 return Err(format!(
                     "{}: the package's {} rose from {} to {count}; {OUTSIDE_RISE_FIX}",
                     key.1,
@@ -3207,6 +3354,7 @@ fn run_write(args: &Args) -> Result<Outcome, String> {
         counts: counts.clone(),
         justifies,
         totals: old.totals,
+        moved: args.moved.clone(),
     };
     let text = render_baseline(&census, &counts, &baseline);
     std::fs::write(&path, &text).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -4186,7 +4334,10 @@ mod tests {
                 "sub/q/Cargo.toml",
                 "[package]\nname = \"q\"\nversion = \"0.1.0\"\n[workspace]\n",
             ),
-            ("sub/q/src/lib.rs", "fn f() { unsafe {} }\nfn g() { unsafe {} }\n"),
+            (
+                "sub/q/src/lib.rs",
+                "fn f() { unsafe {} }\nfn g() { unsafe {} }\n",
+            ),
         ];
         let workspace = "[workspace]\nmembers = [\"p\"]\nexclude = [\"sub\"]\n";
         for (label, root_manifest, package_manifest) in [
@@ -4246,7 +4397,9 @@ mod tests {
             files.extend(q);
             let err = Tree::new(&files).census().unwrap_err();
             assert!(
-                err.contains("neither a package the census counts nor under a declared external root"),
+                err.contains(
+                    "neither a package the census counts nor under a declared external root"
+                ),
                 "{label}: {err}"
             );
         }
@@ -4260,7 +4413,8 @@ mod tests {
         ];
         files.extend(q);
         let tree = Tree::new(&files);
-        let root = "[[external-root]]\ndir = \"sub\"\nreason = \"a submodule, with its own census\"\n";
+        let root =
+            "[[external-root]]\ndir = \"sub\"\nreason = \"a submodule, with its own census\"\n";
         assert_eq!(
             tree.census_with(root).unwrap(),
             expect(&[("p/src/lib.rs production", 1)])
@@ -4295,7 +4449,10 @@ mod tests {
         ]);
         assert_eq!(
             tree.census().unwrap(),
-            expect(&[("p/src/lib.rs production", 1), ("q/src/lib.rs production", 1)])
+            expect(&[
+                ("p/src/lib.rs production", 1),
+                ("q/src/lib.rs production", 1)
+            ])
         );
     }
 
@@ -4479,6 +4636,7 @@ mod tests {
                 .map(|(k, p, n, r)| ((*k, p.to_string()), (*n, r.to_string())))
                 .collect(),
             totals: false,
+            moved: Vec::new(),
         };
         render_baseline(census, &baseline.counts, &baseline)
     }
@@ -4511,7 +4669,10 @@ mod tests {
         // A file that stores totals keeps them, with the right sums.
         let stored = parse_baseline(&format!("{text}total 7\n")).unwrap();
         let kept = render_baseline(&census, &stored.counts, &stored);
-        assert!(kept.contains("\ntotal 2\n") && kept.contains("\ntotal-outside 2\n"), "{kept}");
+        assert!(
+            kept.contains("\ntotal 2\n") && kept.contains("\ntotal-outside 2\n"),
+            "{kept}"
+        );
         let again = parse_baseline(&kept).unwrap();
         assert_eq!(render_baseline(&census, &again.counts, &again), kept);
 
@@ -4612,6 +4773,114 @@ mod tests {
         assert_eq!(outside_key(Some(Path::new(""))), ".");
         assert_eq!(outside_key(None), ".");
         assert_eq!(outside_key(Some(Path::new("a/b"))), "a/b");
+    }
+
+    #[test]
+    fn a_moved_ceiling_needs_the_exact_fall_and_no_extra_rise() {
+        let tree = Tree::new(&[
+            ("p/Cargo.toml", PACKAGE),
+            ("p/src/lib.rs", BLOCK),
+            ("q/Cargo.toml", PACKAGE),
+            ("q/src/lib.rs", ""),
+            ("scripts/unsafe-scope.toml", ""),
+        ]);
+        run_write(&args(&tree.0, &["write", "--init"])).unwrap();
+        std::fs::write(tree.0.join("q/src/lib.rs"), BLOCK).unwrap();
+        assert!(
+            run_write(&args(&tree.0, &["write", "--moved", "p=q:1"]))
+                .unwrap_err()
+                .contains("p fell by 0")
+        );
+        std::fs::write(tree.0.join("p/src/lib.rs"), "").unwrap();
+        std::fs::write(tree.0.join("q/src/lib.rs"), BLOCK.repeat(2)).unwrap();
+        assert!(
+            run_write(&args(&tree.0, &["write", "--moved", "p=q:1"]))
+                .unwrap_err()
+                .contains("q rose by 2")
+        );
+        std::fs::write(tree.0.join("q/src/lib.rs"), BLOCK).unwrap();
+        run_write(&args(&tree.0, &["write", "--moved", "p=q:1"])).unwrap();
+        assert_eq!(run_check(&args(&tree.0, &["check"])).unwrap().code, PASS);
+        // Two sources may feed one destination.
+        std::fs::create_dir_all(tree.0.join("r/src")).unwrap();
+        std::fs::write(tree.0.join("r/Cargo.toml"), PACKAGE).unwrap();
+        std::fs::write(tree.0.join("r/src/lib.rs"), BLOCK).unwrap();
+        std::fs::write(tree.0.join("p/src/lib.rs"), BLOCK).unwrap();
+        run_write(&args(&tree.0, &["write", "--moved", "q=p:1"])).unwrap_err();
+        // Seed both sources through init in a fresh tree for the valid case.
+        let tree = Tree::new(&[
+            ("p/Cargo.toml", PACKAGE),
+            ("p/src/lib.rs", BLOCK),
+            ("r/Cargo.toml", PACKAGE),
+            ("r/src/lib.rs", BLOCK),
+            ("q/Cargo.toml", PACKAGE),
+            ("q/src/lib.rs", ""),
+            ("scripts/unsafe-scope.toml", ""),
+        ]);
+        run_write(&args(&tree.0, &["write", "--init"])).unwrap();
+        let saved = tree.0.join("saved-base.txt");
+        std::fs::copy(tree.0.join("scripts/unsafe-baseline.txt"), &saved).unwrap();
+        std::fs::write(tree.0.join("p/src/lib.rs"), "").unwrap();
+        std::fs::write(tree.0.join("r/src/lib.rs"), "").unwrap();
+        std::fs::write(tree.0.join("q/src/lib.rs"), BLOCK.repeat(2)).unwrap();
+        run_write(&args(
+            &tree.0,
+            &["write", "--moved", "p=q:1", "--moved", "r=q:1"],
+        ))
+        .unwrap();
+        assert_eq!(
+            run_check(&args(
+                &tree.0,
+                &["check", "--base-file", saved.to_str().unwrap()]
+            ))
+            .unwrap()
+            .code,
+            PASS
+        );
+        std::fs::write(tree.0.join("q/src/lib.rs"), BLOCK.repeat(3)).unwrap();
+        assert_ne!(
+            run_check(&args(
+                &tree.0,
+                &["check", "--base-file", saved.to_str().unwrap()]
+            ))
+            .unwrap()
+            .code,
+            PASS
+        );
+        std::fs::write(tree.0.join("q/src/lib.rs"), BLOCK.repeat(2)).unwrap();
+        assert!(
+            run_write(&args(&tree.0, &["write", "--moved", "p=missing:1"]))
+                .unwrap_err()
+                .contains("missing")
+        );
+        let mut base = Baseline::default();
+        base.counts.insert((Kind::Outside, "p".into()), 2);
+        let mut head = Baseline::default();
+        head.counts.insert((Kind::Outside, "q".into()), 3);
+        assert!(unjustified_raises(&base, &head, &BTreeSet::new())[0].contains("q:"));
+        // A rise with no fall fails too.
+        assert!(
+            unjustified_raises(&Baseline::default(), &head, &BTreeSet::new())[0].contains("q:")
+        );
+        head.counts.insert((Kind::Outside, "q".into()), 2);
+        head.moved.push(("p".into(), "q".into(), 2));
+        assert!(unjustified_raises(&base, &head, &BTreeSet::new()).is_empty());
+        let base_file = tree.0.join("base.txt");
+        std::fs::write(&base_file, "x").unwrap();
+        std::fs::remove_file(tree.0.join("scripts/unsafe-baseline.txt")).unwrap();
+        assert!(
+            run_write(&args(
+                &tree.0,
+                &[
+                    "write",
+                    "--init",
+                    "--base-file",
+                    base_file.to_str().unwrap()
+                ]
+            ))
+            .unwrap_err()
+            .contains("exists at the base")
+        );
     }
 
     fn args(root: &Path, words: &[&str]) -> Args {
@@ -5244,14 +5513,16 @@ mod tests {
     #[test]
     fn an_uncounted_crate_rustc_builds_refuses() {
         let tree = Tree::new(&[
-            ("Cargo.toml", "[workspace]\nmembers = [\"p\"]\nexclude = [\"sub\", \"vendor\"]\n"),
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"p\"]\nexclude = [\"sub\", \"vendor\"]\n",
+            ),
             ("p/Cargo.toml", PACKAGE),
             ("p/src/lib.rs", BLOCK),
         ]);
-        let scope = parse_test_only(
-            "[[external-root]]\ndir = \"vendor\"\nreason = \"a submodule\"\n",
-        )
-        .unwrap();
+        let scope =
+            parse_test_only("[[external-root]]\ndir = \"vendor\"\nreason = \"a submodule\"\n")
+                .unwrap();
         let census = run_census(&tree.0, &scope, &[]).unwrap();
         let at = |rel: &str| uncounted_artifact(Some(&tree.0.join(rel)), &tree.0, &census);
         assert!(
@@ -5469,10 +5740,7 @@ mod tests {
             ("p/src/items.inc", "Rust code with 1 unsafe tokens"),
             ("p/src/expr.inc", "Rust code with 1 unsafe tokens"),
             ("p/src/stmts.inc", "Rust code with 1 unsafe tokens"),
-            (
-                "ext/x.rs",
-                "in a directory the census does not scan",
-            ),
+            ("ext/x.rs", "in a directory the census does not scan"),
             ("census-outside-", "outside the scanned root"),
         ] {
             assert!(
@@ -5984,7 +6252,10 @@ mod tests {
         // The compiler comparisons walk the tree again for virtual workspace
         // roots, and they stay out of the excluded directory too.
         let census = load_census(&args(&root, &["check", "--exclude-dir", "ignored"])).unwrap();
-        assert_eq!(workspace_roots(&root, &census).unwrap(), vec![PathBuf::from("p")]);
+        assert_eq!(
+            workspace_roots(&root, &census).unwrap(),
+            vec![PathBuf::from("p")]
+        );
         // The plant: without the flag the generated tree stops the census.
         assert!(run_check(&args(&root, &["check"])).is_err());
     }
