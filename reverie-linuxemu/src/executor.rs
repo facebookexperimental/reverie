@@ -793,6 +793,8 @@ pub fn native_loaded_state_for<S: reverie::provider::AddressSpaceOwner>(
         entry_point: 0,
         stack_pointer: 0,
         stack_executable: false,
+        stack_window: crate::memory::USER_ADDRESS_END - crate::elf::STACK_LIMIT
+            ..crate::memory::USER_STACK_TOP,
         mm: crate::elf::MemoryManager {
             heap_base: BOOT_RESERVED_END,
             min_break: BOOT_RESERVED_END,

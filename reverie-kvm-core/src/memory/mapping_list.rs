@@ -572,6 +572,12 @@ impl AddressSpaceState {
         }
     }
 
+    /// This state's runs, as [`GuestMemory::user_mapping_runs`] gives them,
+    /// for a reader that needs more of the same state.
+    pub(super) fn mapping_runs(&mut self) -> Vec<UserMappingRun> {
+        self.settle_runs().view.all_runs()
+    }
+
     /// In a test build, at a release of the address space's lock that noted
     /// nothing: the layout the index records is the current one
     /// (`runs::check_layout_noted`), at the releases `page_maps::CheckCadence`
@@ -629,6 +635,7 @@ mod runs {
         use super::super::super::BackingKind;
         use super::super::super::InstalledBackingPage;
         use super::super::super::PAGE_SIZE;
+        use super::super::super::Placement;
         use super::super::super::RegionKind;
         use super::super::super::UserPageState;
         use super::super::super::UserWindow;
@@ -650,6 +657,7 @@ mod runs {
         #[derive(Clone, Debug, Eq, PartialEq)]
         pub(super) struct RunLayout {
             windows: Vec<UserWindow>,
+            placement: Placement,
             coverage: (u64, u64),
             identity_limit: u64,
         }
@@ -659,6 +667,7 @@ mod runs {
             pub(super) fn of(state: &AddressSpaceState) -> Self {
                 Self {
                     windows: state.windows.clone(),
+                    placement: state.placement,
                     coverage: (state.coverage.start, state.coverage.end),
                     identity_limit: state.identity_limit(),
                 }
@@ -685,7 +694,7 @@ mod runs {
 
             /// The stack window, once established.
             pub(super) fn stack_window(&self) -> Option<UserWindow> {
-                super::super::super::stack_window_in(&self.windows)
+                super::super::super::stack_window_in(&self.windows, self.placement)
             }
 
             /// The user page ranges, inclusive, of physical pages

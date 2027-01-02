@@ -39,11 +39,16 @@ use crate::failure::FailureContext;
 
 const PAGE_SIZE: usize = 4096;
 
+mod host_ranges;
 mod mapping_list;
 mod page_maps;
 mod shared_file;
 mod transport;
 mod vfork;
+pub use host_ranges::HostEnd;
+pub use host_ranges::HostRange;
+pub use host_ranges::HostRanges;
+pub use host_ranges::Placement;
 pub use mapping_list::MappingIdentity;
 #[cfg(any(test, feature = "test-support"))]
 pub use mapping_list::MappingRead;
@@ -245,6 +250,11 @@ struct Backing {
 
 impl Backing {
     fn new(length: usize) -> io::Result<Self> {
+        Self::placed(length, Placement::Machine)
+    }
+
+    /// A backing of `length` bytes for pages that run where `placement` says.
+    fn placed(length: usize, placement: Placement) -> io::Result<Self> {
         if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -253,7 +263,7 @@ impl Backing {
         }
         let file_length = libc::off_t::try_from(length)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "backing exceeds off_t"))?;
-        let fd = create_memory_backing()?;
+        let fd = create_memory_backing(placement)?;
         // SAFETY: fd is a live, writable memfd and file_length fits off_t.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), file_length) } != 0 {
             return Err(io::Error::last_os_error());
@@ -267,10 +277,10 @@ impl Backing {
     }
 
     /// A zero-filled shmem object for shared anonymous memory.
-    fn new_shared_anonymous(length: usize) -> io::Result<Self> {
+    fn new_shared_anonymous(length: usize, placement: Placement) -> io::Result<Self> {
         Ok(Self {
             kind: BackingKind::SharedAnonymous,
-            ..Self::new(length)?
+            ..Self::placed(length, placement)?
         })
     }
 }
@@ -334,6 +344,8 @@ struct Mapping {
     original_pages: Box<[NonNull<u8>]>,
     slice: BackingSlice,
     guest_base: u64,
+    /// Where the pages run ([`GuestMemory::placement`]).
+    placement: Placement,
     address_space: AddressSpaceLock,
     allocation: Mutex<()>,
     entry_gate: Arc<EntryGate>,
@@ -419,13 +431,13 @@ fn fresh_mapping_incarnation() -> u64 {
     NEXT_MAPPING_INCARNATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The stack window of `windows` ([`GuestMemory::establish_user_stack_window`]),
-/// once established.
-fn stack_window_in(windows: &[UserWindow]) -> Option<UserWindow> {
+/// The stack window of `windows` ([`GuestMemory::establish_user_stack_window`])
+/// in a memory placed at `placement`, once established.
+fn stack_window_in(windows: &[UserWindow], placement: Placement) -> Option<UserWindow> {
     windows
         .iter()
         .copied()
-        .find(|window| window.user_end == USER_STACK_TOP)
+        .find(|window| window.user_end == placement.stack_top())
 }
 
 /// The user address of physical address `physical`, given the user windows
@@ -540,6 +552,8 @@ impl Drop for AddressSpaceGuard<'_> {
 #[derive(Clone, Debug)]
 struct AddressSpaceState {
     coverage: IdentityCoverage,
+    /// Where the pages run, as the memory's own ([`GuestMemory::placement`]).
+    placement: Placement,
     windows: Vec<UserWindow>,
     /// The end of the identity user addresses, once a loader fixes the layout;
     /// before that, they end where the lowest window's physical range begins.
@@ -829,12 +843,13 @@ impl AddressSpaceState {
         self.scratch_cache.versions = self.scratch_cache_versions();
     }
 
-    fn new(start: u64, length: usize) -> Self {
+    fn new(start: u64, length: usize, placement: Placement) -> Self {
         Self {
             coverage: IdentityCoverage {
                 start,
                 end: start + length as u64,
             },
+            placement,
             windows: Vec::new(),
             identity_end: None,
             cursors: None,
@@ -867,7 +882,7 @@ impl AddressSpaceState {
     /// The stack window ([`GuestMemory::establish_user_stack_window`]), once
     /// established.
     fn stack_window(&self) -> Option<UserWindow> {
-        stack_window_in(&self.windows)
+        stack_window_in(&self.windows, self.placement)
     }
 
     /// The first and last physical page that `window`'s user addresses name.
@@ -1806,10 +1821,27 @@ pub const LAZY_ZERO_MIN_BYTES: usize = 2 * 1024 * 1024;
 impl GuestMemory {
     /// Allocates a shared, memfd-backed mapping for a guest-physical address range.
     pub fn new(guest_base: u64, size: usize) -> Result<Self> {
+        Self::placed(guest_base, size, Placement::Machine)
+    }
+
+    /// As [`GuestMemory::new`], for pages that run where `placement` says.
+    pub fn placed(guest_base: u64, size: usize, placement: Placement) -> Result<Self> {
         Self::validate_layout(guest_base, size)?;
-        let backing = Arc::new(Backing::new(size).map_err(Error::MemoryMapping)?);
+        let backing = Arc::new(Backing::placed(size, placement).map_err(Error::MemoryMapping)?);
         let slice = BackingSlice::new(backing, 0, size).map_err(Error::MemoryMapping)?;
-        Self::from_backing_slice(guest_base, slice)
+        Self::place_backing_slice(guest_base, slice, placement)
+    }
+
+    /// A new memory as large as this one and placed as it is, with nothing
+    /// mapped.
+    pub fn empty_like(&self) -> Result<Self> {
+        Self::placed(self.guest_base(), self.len(), self.placement())
+    }
+
+    /// Where this memory's pages run, and with it where its user addresses
+    /// end. Copies of an address space keep it.
+    pub fn placement(&self) -> Placement {
+        self.mapping.placement
     }
 
     fn validate_layout(guest_base: u64, size: usize) -> Result<()> {
@@ -1826,7 +1858,16 @@ impl GuestMemory {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn from_backing_slice(guest_base: u64, slice: BackingSlice) -> Result<Self> {
+        Self::place_backing_slice(guest_base, slice, Placement::Machine)
+    }
+
+    fn place_backing_slice(
+        guest_base: u64,
+        slice: BackingSlice,
+        placement: Placement,
+    ) -> Result<Self> {
         Self::validate_layout(guest_base, slice.length)?;
         if slice.backing.kind != BackingKind::Fixed {
             return Err(Error::SharedFileCapability {
@@ -1883,7 +1924,10 @@ impl GuestMemory {
                 original_pages,
                 slice,
                 guest_base,
-                address_space: AddressSpaceLock::new(AddressSpaceState::new(guest_base, size)),
+                placement,
+                address_space: AddressSpaceLock::new(AddressSpaceState::new(
+                    guest_base, size, placement,
+                )),
                 allocation: Mutex::new(()),
                 entry_gate: EntryGate::new(),
                 retirement: Mutex::new(None),
@@ -2280,7 +2324,7 @@ impl GuestMemory {
                 reason: "shared-file publication is not quiescent",
             });
         }
-        let snapshot = Self::new(self.guest_base(), self.len())?;
+        let snapshot = self.empty_like()?;
         let mut user_access = self
             .mapping
             .address_space
@@ -2716,12 +2760,16 @@ impl GuestMemory {
             .checked_sub(length)
             .filter(|start| *start >= self.guest_base() && length.is_multiple_of(PAGE_SIZE as u64))
             .ok_or(Error::LongModeMemoryTooSmall)?;
-        let user_start = USER_ADDRESS_END - length;
+        let placement = self.placement();
+        let user_start = placement
+            .user_end()
+            .checked_sub(length)
+            .ok_or(Error::LongModeMemoryTooSmall)?;
         self.establish_user_window(UserWindow {
             physical_start,
             physical_end,
             user_start,
-            user_end: USER_STACK_TOP.max(user_start),
+            user_end: placement.stack_top().max(user_start),
         })?;
         Ok(user_start)
     }
@@ -5283,21 +5331,25 @@ fn write_backing_at(backing: &Backing, start: usize, bytes: &[u8]) -> io::Result
     Ok(())
 }
 
-fn create_memory_backing() -> io::Result<OwnedFd> {
+fn create_memory_backing(placement: Placement) -> io::Result<OwnedFd> {
     let name = c"reverie-kvm-guest-memory";
-    // Guest RAM is never executable in the host mapping. Prefer the flag that
-    // also works when the host requires non-executable memfds, but retain
-    // compatibility with kernels predating MFD_NOEXEC_SEAL.
+    // A virtual machine's RAM is never executable in the host mapping, and
+    // pages the host itself runs always are. Say which, since a host may
+    // refuse a memfd that doesn't, but retain compatibility with kernels
+    // predating both flags.
+    let executable = match placement {
+        Placement::Machine => libc::MFD_NOEXEC_SEAL,
+        Placement::Host(_) => libc::MFD_EXEC,
+    };
     // SAFETY: name is a live, NUL-terminated C string.
-    let mut fd =
-        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_NOEXEC_SEAL) };
+    let mut fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | executable) };
     if fd < 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EINVAL) {
             return Err(error);
         }
         // SAFETY: name is a live, NUL-terminated C string. Old kernels reject
-        // MFD_NOEXEC_SEAL with EINVAL but accept the original flag set.
+        // either flag with EINVAL but accept the original flag set.
         fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());

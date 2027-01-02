@@ -226,9 +226,8 @@ impl Versioned<BTreeSet<u64>> {
 pub(super) struct PageKeyed<M> {
     inner: Arc<M>,
     dirty: DirtyPages,
-    /// In a test build, the writes made through this map, noted or not
+    /// The writes made through this map, noted or not
     /// ([`PageKeyed::writes`]).
-    #[cfg(any(test, feature = "test-support"))]
     writes: u64,
 }
 
@@ -238,11 +237,10 @@ impl<M> PageKeyed<M> {
         std::mem::take(&mut self.dirty)
     }
 
-    /// In a test build, how many writes went through this map's writers,
-    /// whatever they noted: a count that moves with every write, as a
-    /// [`Versioned`] collection's version does, for a test build's check
-    /// that nothing was written since a moment.
-    #[cfg(any(test, feature = "test-support"))]
+    /// How many writes went through this map's writers, whatever they
+    /// noted: a count that moves with every write, as a [`Versioned`]
+    /// collection's version does, for a check that nothing was written
+    /// since a moment.
     pub(super) fn writes(&self) -> u64 {
         self.writes
     }
@@ -253,10 +251,7 @@ impl<V: Clone> PageKeyed<BTreeMap<u64, V>> {
     /// noting that page.
     fn write_page(&mut self, page: u64) -> &mut BTreeMap<u64, V> {
         self.dirty.mark(page, page);
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.writes += 1;
-        }
+        self.writes += 1;
         Arc::make_mut(&mut self.inner)
     }
 
@@ -281,10 +276,7 @@ impl<V: Clone> PageKeyed<BTreeMap<u64, V>> {
     pub(super) fn reset(&mut self) {
         self.inner = Arc::new(BTreeMap::new());
         self.dirty.mark_every();
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.writes += 1;
-        }
+        self.writes += 1;
     }
 }
 
@@ -308,10 +300,7 @@ impl<V> PageKeyed<BTreeMap<u64, V>> {
             self.dirty.mark(first, last);
         }
         self.inner = Arc::new(BTreeMap::new());
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.writes += 1;
-        }
+        self.writes += 1;
     }
 }
 

@@ -49,6 +49,7 @@ use goblin::elf::program_header::PT_INTERP;
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
 use reverie::provider::AddressSpaceOwner;
+use reverie::provider::MappingRecords;
 use reverie::provider::Arena;
 use reverie::provider::exec::ExecImageError;
 use reverie::provider::exec::ExecSpace;
@@ -79,6 +80,7 @@ use crate::memory::MappingIdentity;
 #[cfg(test)]
 use crate::memory::RegionKind;
 use crate::memory::USER_ADDRESS_END;
+#[cfg(test)]
 use crate::memory::USER_STACK_TOP;
 use crate::memory::UserWindow;
 use crate::signal::ProcessSignalState;
@@ -1679,6 +1681,8 @@ pub struct LoadedStaticElf<S: reverie::provider::AddressSpaceOwner = GuestMemory
     /// (`setup_arg_pages` in `fs/exec.c`). The stack window is mapped the same
     /// either way.
     pub stack_executable: bool,
+    /// The user addresses of the stack window.
+    pub stack_window: std::ops::Range<u64>,
     /// Address-space allocation state (R1 MemoryManager group).
     pub mm: MemoryManager,
     pub executable_path: PathBuf,
@@ -2416,6 +2420,7 @@ impl<S: reverie::provider::AddressSpaceOwner> LoadedStaticElf<S> {
             entry_point: self.entry_point,
             stack_pointer: self.stack_pointer,
             stack_executable: self.stack_executable,
+            stack_window: self.stack_window.clone(),
             mm: self.mm,
             executable_path: self.executable_path.clone(),
             executable_file: self.executable_file.clone(),
@@ -3327,6 +3332,10 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     let boot = view.boot_map();
     let memory_end = view.backing_end();
     let memory_size = memory_end - view.backing_base();
+    // Linux's layout below the end of this space's user addresses.
+    let user_end = view.user_address_end();
+    let stack_top = user_end - PAGE_SIZE;
+    let mmap_base = MMAP_BASE - (USER_ADDRESS_END - user_end);
     let mut pie_window = None;
     let mut linux = None;
     let mut arena = ArenaPlan::default();
@@ -3339,14 +3348,20 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             boot.reserved_end,
             0,
             interpreter_span,
+            mmap_base,
         )?
     {
         let (first, end) = elf.load_span().map_err(image_error)?;
         pie_start = interpreted_pie_start(&elf).map_err(image_error)?;
         let layout = planned.layout.expect("a planned window has its layout");
-        if let Some((window, user_window)) =
-            plan_pie_window(memory_size, &layout, pie_start, end - first, brk_headroom)?
-        {
+        if let Some((window, user_window)) = plan_pie_window(
+            memory_size,
+            &layout,
+            pie_start,
+            end - first,
+            brk_headroom,
+            mmap_base,
+        )? {
             arena = planned.arena;
             arena.windows.push(user_window);
             arena.identity_end = Some(window.physical_start);
@@ -3383,6 +3398,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             main_end,
             brk_headroom,
             interpreter_span,
+            mmap_base,
         )?
     {
         linux = planned.layout;
@@ -3409,13 +3425,14 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             )?..stack_start,
         },
     };
+    let stack_addresses = user_end - STACK_LIMIT..stack_top;
     let layout = finish_exec_layout(
         main,
         interpreter
             .as_ref()
             .map(|(elf, _, _)| (interpreter_image.unwrap_or_default(), elf)),
         space,
-        USER_ADDRESS_END - STACK_LIMIT..USER_STACK_TOP,
+        stack_addresses.clone(),
         boot.reserved_end,
     )
     .map_err(image_error)?;
@@ -3580,6 +3597,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         entry_point,
         stack_pointer,
         stack_executable,
+        stack_window: stack_addresses,
         mm: MemoryManager {
             heap_base: program_break,
             min_break,
@@ -4068,6 +4086,7 @@ pub fn establish_linux_layout(
         main_end,
         brk_headroom,
         interpreter_span,
+        MMAP_BASE,
     )?
     else {
         return Ok(None);
@@ -4093,13 +4112,16 @@ struct PlannedLinuxLayout {
 }
 
 /// [`establish_linux_layout`]'s arithmetic, taking the memory's end and its
-/// real size and never a memory, so the compiler keeps it pure.
+/// real size and never a memory, so the compiler keeps it pure. `mmap_base`
+/// is Linux's `mmap_base` in the address space the memory gives its guest:
+/// `MMAP_BASE` where that is all of x86-64's.
 fn plan_arena(
     memory_end: u64,
     memory_size: u64,
     main_end: u64,
     brk_headroom: u64,
     interpreter_span: Option<u64>,
+    mmap_base: u64,
 ) -> Result<Option<PlannedLinuxLayout>> {
     let stack_start = memory_end
         .checked_sub(STACK_LIMIT)
@@ -4117,7 +4139,7 @@ fn plan_arena(
     // The page tables keep the first large page (the boot area) identity mapped.
     let floor = heap_end.max(LARGE_PAGE_SIZE);
     let fits = |end: u64| floor.checked_add(needed).is_some_and(|need| need <= end);
-    let candidate = stack_start / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE + MMAP_BASE % LARGE_PAGE_SIZE;
+    let candidate = stack_start / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE + mmap_base % LARGE_PAGE_SIZE;
     let preferred = if candidate <= stack_start {
         Some(candidate)
     } else {
@@ -4129,7 +4151,7 @@ fn plan_arena(
         _ if interpreter_span.is_none() && heap_end < stack_start => return Ok(None),
         _ => return Err(Error::LongModeMemoryTooSmall),
     };
-    let mmap_user_end = MMAP_BASE - (MMAP_BASE - mmap_end) % LARGE_PAGE_SIZE;
+    let mmap_user_end = mmap_base - (mmap_base - mmap_end) % LARGE_PAGE_SIZE;
     let window = (memory_size / 4).max(needed);
     let identity_end =
         (mmap_end.saturating_sub(window) / LARGE_PAGE_SIZE * LARGE_PAGE_SIZE).max(floor);
@@ -4195,14 +4217,15 @@ impl PieWindow {
 /// room for the program break: a quarter of guest memory, or as little as
 /// `brk_headroom` when memory is tight. Both ends are large-page aligned, so
 /// the window maps with large pages. `None` when even that does not fit above
-/// the first large page; the image then loads in identity memory, as before
-/// the window existed.
+/// the first large page, or below `mmap_base`; the image then loads in
+/// identity memory, as before the window existed.
 fn plan_pie_window(
     memory_size: u64,
     layout: &LinuxLayout,
     image_start: u64,
     span: u64,
     brk_headroom: u64,
+    mmap_base: u64,
 ) -> Result<Option<(PieWindow, UserWindow)>> {
     let user_start = image_start & !(LARGE_PAGE_SIZE - 1);
     let image = (image_start - user_start)
@@ -4222,7 +4245,7 @@ fn plan_pie_window(
         || end - start < least
         || user_start
             .checked_add(end - start)
-            .is_none_or(|end| end > MMAP_BASE)
+            .is_none_or(|end| end > mmap_base)
     {
         return Ok(None);
     }
@@ -5721,7 +5744,7 @@ mod tests {
                 )
             };
             let old = old_layout(memory_end, main_end, headroom, span);
-            let new = plan_arena(memory_end, memory_end, main_end, headroom, span);
+            let new = plan_arena(memory_end, memory_end, main_end, headroom, span, MMAP_BASE);
             match (&old, &new) {
                 (Ok(None), Ok(None)) => identity += 1,
                 (Err(old), Err(new)) => {
@@ -5736,7 +5759,8 @@ mod tests {
                     let start = PIE_BASE + next(16) * PAGE_SIZE;
                     let span = next(128 * mib / PAGE_SIZE) * PAGE_SIZE;
                     let old_pie = old_pie(memory_end, layout, start, span, headroom);
-                    let new_pie = plan_pie_window(memory_end, layout, start, span, headroom);
+                    let new_pie =
+                        plan_pie_window(memory_end, layout, start, span, headroom, MMAP_BASE);
                     match (&old_pie, &new_pie) {
                         (Ok(None), Ok(None)) => fallbacks += 1,
                         (Ok(Some(old)), Ok(Some(new))) => {
@@ -5963,6 +5987,32 @@ mod tests {
             &[],
             &std::env::current_dir().unwrap(),
         )
+    }
+
+    /// A program that a host process runs has Linux's layout below the end it
+    /// was given, down to the lowest end there is: a PIE at its usual address,
+    /// and the stack at the top, where its map of itself says it is.
+    #[test]
+    fn a_host_placed_program_is_laid_out_below_its_end() {
+        use reverie_kvm_core::memory::Placement;
+
+        let (dir, image) = interpreted_pie("host", 0, 0x3000, PAGE_SIZE);
+        for end in [Placement::LOWEST_HOST_END, 0x7d00_0000_0000] {
+            let placement = Placement::host(end).unwrap();
+            let mut memory = GuestMemory::placed(0, 64 << 20, placement).unwrap();
+            let loaded = load(&mut memory, &image).unwrap();
+            let entry = loaded.auxv.iter().find(|(key, _)| *key == libc::AT_ENTRY);
+            assert_eq!(entry.map(|(_, address)| *address), Some(PIE_BASE));
+            let stack = end - STACK_LIMIT..end - PAGE_SIZE;
+            assert!(stack.contains(&loaded.stack_pointer));
+            let maps = crate::extension::ProcFacts::of_state(&loaded).maps;
+            assert_eq!(maps.len(), 1);
+            assert_eq!(maps[0].start..maps[0].end, stack);
+            let mapped = memory.host_ranges().unwrap().ranges;
+            assert_eq!(mapped.last().unwrap().end, stack.end);
+            assert!(mapped.iter().any(|range| range.start == PIE_BASE));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An interpreted PIE main image loads where Linux loads it, ELF_ET_DYN_BASE,

@@ -570,7 +570,8 @@ impl GuestMemory {
         allocation: AllocationGuard<'a>,
         plan: PrivateRangePlan<'_>,
     ) -> Result<()> {
-        let backing = Arc::new(Backing::new(plan.length).map_err(Error::MemoryMapping)?);
+        let backing =
+            Arc::new(Backing::placed(plan.length, self.placement()).map_err(Error::MemoryMapping)?);
         if let Some(contents) = plan.contents {
             if contents.len() > plan.length {
                 return Err(Error::InvalidMemoryLayout {
@@ -1062,8 +1063,10 @@ impl GuestMemory {
                     guest_base: first * PAGE_SIZE as u64,
                     size: usize::MAX,
                 })?;
-            let backing =
-                Arc::new(Backing::new_shared_anonymous(length).map_err(Error::MemoryMapping)?);
+            let backing = Arc::new(
+                Backing::new_shared_anonymous(length, self.placement())
+                    .map_err(Error::MemoryMapping)?,
+            );
             let slice = BackingSlice::new(backing, 0, length).map_err(Error::MemoryMapping)?;
             // A guard page keeps its access under the guard, and then its
             // guard: the publication maps the object with plain permissions.
@@ -1165,7 +1168,7 @@ impl GuestMemory {
             closed: Some(closed),
         };
         let parent_state = self.mapping.address_space.lock().unwrap().clone();
-        let child = Self::new(self.guest_base(), self.len())?;
+        let child = self.empty_like()?;
         #[cfg(any(test, feature = "test-support"))]
         let child = {
             let mut child = child;

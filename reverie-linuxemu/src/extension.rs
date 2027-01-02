@@ -43,7 +43,6 @@ pub use reverie::UnsupportedRefusal;
 use crate::GuestMemory;
 use crate::credentials::LauncherIdentity;
 use crate::elf::LoadedStaticElf;
-use crate::elf::STACK_LIMIT;
 use crate::elf::TASK_COMM_LEN;
 use crate::provider_memory::GuestMemoryAccess;
 
@@ -850,8 +849,8 @@ impl ProcFacts {
             leader_name,
             umask: state.fs_context.umask(),
             maps: vec![ProcMapEntry {
-                start: crate::memory::USER_ADDRESS_END - STACK_LIMIT,
-                end: crate::memory::USER_STACK_TOP,
+                start: state.stack_window.start,
+                end: state.stack_window.end,
                 perms: "rw-p".to_owned(),
                 offset: 0,
                 dev_major: 0,

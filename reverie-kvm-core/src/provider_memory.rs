@@ -95,7 +95,7 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
         GuestMemory::rebind_from(self, other);
     }
     fn empty_like(&self) -> Result<Self> {
-        GuestMemory::new(self.guest_base(), self.len())
+        GuestMemory::empty_like(self)
     }
     fn is_borrowed(&self) -> bool {
         self.has_vfork_parent()
@@ -581,7 +581,7 @@ impl reverie::provider::MappingRecords for ProviderMemory<'_> {
             .user_layout()
             .0
             .into_iter()
-            .find(|window| window.user_end == crate::memory::USER_STACK_TOP)
+            .find(|window| window.user_end == self.0.placement().stack_top())
             .map(|window| (window.user_start, window.user_end))
     }
     fn user_stack_window_pages(&self) -> Option<Vec<reverie::provider::WindowPage>> {
@@ -595,7 +595,7 @@ impl reverie::provider::MappingRecords for ProviderMemory<'_> {
         self.0.shares_parent_address_space()
     }
     fn user_address_end(&self) -> u64 {
-        crate::memory::USER_ADDRESS_END
+        self.0.placement().user_end()
     }
     fn program_break(&self) -> Option<u64> {
         self.0

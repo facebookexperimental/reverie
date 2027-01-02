@@ -1212,7 +1212,7 @@ impl reverie::provider::MappingRecords for TestMemory {
         false
     }
     fn user_address_end(&self) -> u64 {
-        self.end()
+        crate::memory::USER_ADDRESS_END
     }
     fn program_break(&self) -> Option<u64> {
         self.lock().cursors.map(|c| c.program_break.get())
