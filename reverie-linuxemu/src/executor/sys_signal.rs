@@ -4401,16 +4401,54 @@ pub(super) fn rt_sigsuspend<
         Err(error) => return error,
     };
     let transaction = state.signal_transaction.clone();
-    let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
+    let mut _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     let mut wait_mask = mask;
     wait_mask.clear_unmaskable();
-    match temporary_mask_signal(state, wait_mask) {
-        TemporaryMaskSignal::Interrupts => {
-            install_temporary_mask_for_delivery(state, wait_mask);
-            negative_errno(libc::EINTR)
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW: Review standalone sigsuspend.
+    // A standalone run has no scheduler to readmit this thread, and
+    // it doesn't need one: the thread waits on the registry, and a
+    // signal send or publication notifies it. The transaction isn't
+    // held across the wait, or the sender couldn't queue anything.
+    // Publication notifies without the family lock, so that lock
+    // can't close the check-to-wait window; the fifty milliseconds
+    // below are the bound on a signal arriving inside it.
+    loop {
+        match temporary_mask_signal(state, wait_mask) {
+            TemporaryMaskSignal::Interrupts => {
+                install_temporary_mask_for_delivery(state, wait_mask);
+                return negative_errno(libc::EINTR);
+            }
+            TemporaryMaskSignal::Unrepresentable => return negative_errno(libc::ENOSYS),
+            TemporaryMaskSignal::None => {}
         }
-        TemporaryMaskSignal::None | TemporaryMaskSignal::Unrepresentable => {
-            negative_errno(libc::ENOSYS)
+        // Another thread may have ended the process. Nothing will
+        // queue a signal for this thread then, so the wait ends and
+        // the return boundary retires it.
+        {
+            let table = state.task_lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+            if table.get(state.tid).is_some_and(|task| {
+                table.process_exit_committed(reverie::SignalProcessId {
+                    tgid: reverie::Pid::from_raw(state.pid),
+                    generation: task.process_generation,
+                })
+            }) {
+                return negative_errno(libc::EINTR);
+            }
         }
+        let Some(registry) = (state.extension_table.mode()
+            == crate::extension::CompositionMode::Standalone)
+            .then(|| state.children.registry())
+            .flatten()
+        else {
+            return negative_errno(libc::ENOSYS);
+        };
+        drop(_transaction);
+        let family = registry.family.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = registry
+            .wait_changed
+            .wait_timeout(family, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|p| p.into_inner());
+        _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     }
 }

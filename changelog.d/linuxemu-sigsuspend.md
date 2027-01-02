@@ -1,0 +1,1 @@
+- LinuxEmu: `rt_sigsuspend` really waits in a standalone run, which is how `timeout` waits for its child.

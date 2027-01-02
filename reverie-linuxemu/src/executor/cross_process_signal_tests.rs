@@ -1673,3 +1673,65 @@ fn a_published_alarm_ends_a_standalone_futex_wait() {
         negative_errno(libc::EINTR)
     );
 }
+#[test]
+fn a_standalone_sigsuspend_waits_for_the_signal() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let child_pid = child.state.pid;
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        let _ = done.send(child.execute(
+            &SyscallRequest::new(libc::SYS_rt_sigsuspend as u64, [0x100, 8, 0, 0, 0, 0]),
+            &memory,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGTERM), 0);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        negative_errno(libc::EINTR)
+    );
+}
+
+#[test]
+fn sigsuspend_ends_when_another_thread_ends_the_process() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let leader = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut waiting = leader.thread_child(leader.state.tid + 1).unwrap();
+    let mut exiting = leader.thread_child(leader.state.tid + 2).unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(waiting.execute(
+            &SyscallRequest::new(
+                libc::SYS_rt_sigsuspend as u64,
+                [0x200, KERNEL_SIGSET_SIZE as u64, 0, 0, 0, 0],
+            ),
+            &memory,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    exiting.retire_current_thread(reverie::ExitStatus::Exited(0), true);
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("sigsuspend outlived its process");
+}
+

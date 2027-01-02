@@ -1530,19 +1530,7 @@ fn a_skipped_wait_records_a_typed_refusal() {
         Some(UnsupportedOperation::Waiting),
         "select didn't wait"
     );
-    // A suspend with nothing pending, an unknown prctl option and a
-    // personality change are declined the same way.
-    memory.write_raw(0x800, &[0; 8]).unwrap();
-    let (result, refusal) = call(
-        &mut executor,
-        &memory,
-        libc::SYS_rt_sigsuspend,
-        [0x800, 8, 0, 0, 0, 0],
-    );
-    assert_eq!(
-        (result, operation(refusal)),
-        (errno(libc::ENOSYS), Some(UnsupportedOperation::Waiting))
-    );
+    // Sigsuspend really waits now; its own cases cover it.
     for (number, args) in [
         (libc::SYS_prctl, [9999, 0, 0, 0, 0, 0]),
         (libc::SYS_personality, [0x0040_0000, 0, 0, 0, 0, 0]),
@@ -1560,7 +1548,7 @@ fn a_skipped_wait_records_a_typed_refusal() {
     let recorded = executor.recorded_refusals();
     assert_eq!(
         recorded.len(),
-        5,
+        4,
         "all reach the run's evidence: {recorded:?}"
     );
 }
