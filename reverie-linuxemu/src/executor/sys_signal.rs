@@ -4317,10 +4317,10 @@ pub(super) enum TemporaryMaskSignal {
 /// Classifies the pending signals eligible under `mask` without dequeuing
 /// any. The caller holds `signal_transaction`. Lock order is process before
 /// thread, as at the ordinary return-to-user boundary.
-pub(super) fn temporary_mask_signal<S: reverie::provider::AddressSpaceOwner>(
+fn eligible_pending<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
     mask: KernelSigset,
-) -> TemporaryMaskSignal {
+) -> KernelSigset {
     let mut eligible = {
         let process_signals = state
             .process_signals
@@ -4333,6 +4333,14 @@ pub(super) fn temporary_mask_signal<S: reverie::provider::AddressSpaceOwner>(
         eligible
     };
     eligible.remove_all(mask);
+    eligible
+}
+
+pub(super) fn temporary_mask_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    mask: KernelSigset,
+) -> TemporaryMaskSignal {
+    let eligible = eligible_pending(state, mask);
     let mut any = false;
     for signal in 1..=64 {
         if !eligible.contains(signal) {
@@ -4347,6 +4355,35 @@ pub(super) fn temporary_mask_signal<S: reverie::provider::AddressSpaceOwner>(
         }
     }
     if any {
+        TemporaryMaskSignal::Interrupts
+    } else {
+        TemporaryMaskSignal::None
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+/// TODO-HUMAN-REVIEW: Review standalone wait signal classification.
+/// A call that really waits can do what Linux does with an ignored
+/// signal, which is keep waiting, so only a stop signal stays
+/// unrepresentable here. A caught or fatal signal interrupts even
+/// beside an ignored one.
+pub(super) fn standalone_wait_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    mask: KernelSigset,
+) -> TemporaryMaskSignal {
+    let eligible = eligible_pending(state, mask);
+    let mut interrupts = false;
+    for signal in 1..=64 {
+        if !eligible.contains(signal) {
+            continue;
+        }
+        match signal_disposition(state, signal) {
+            SignalDisposition::Stop => return TemporaryMaskSignal::Unrepresentable,
+            SignalDisposition::Ignore => {}
+            _ => interrupts = true,
+        }
+    }
+    if interrupts {
         TemporaryMaskSignal::Interrupts
     } else {
         TemporaryMaskSignal::None

@@ -853,10 +853,12 @@ pub(super) fn has_eligible_pending_signal<S: reverie::provider::AddressSpaceOwne
             .any_eligible(blocked, generations)
 }
 
-/// Implements one instantaneous, one-word pselect6 readiness probe, with or
-/// without a temporary signal mask. Detcore owns retries and guest time. All
-/// other valid execution forms remain explicitly unsupported, after Linux's
-/// original argument-validation order.
+/// Implements one-word pselect6, with or without a temporary signal
+/// mask. A tool-hosted run gets one instantaneous probe, since the
+/// tool owns retries and guest time. A standalone run really waits:
+/// readiness, a signal the call's mask lets in, or the timeout ends
+/// it. Other valid forms stay unsupported, after Linux's original
+/// argument-validation order.
 pub(super) fn pselect6<
     M: GuestMemoryAccess<Error: crate::RunMemoryError>,
     S: reverie::provider::AddressSpaceOwner,
@@ -877,8 +879,8 @@ pub(super) fn pselect6<
     };
 
     // do_pselect reads and validates the timeout before inspecting the inner
-    // signal-mask pointer or size. NULL means an unsupported infinite wait.
-    let zero_timeout = if args[4] != 0 {
+    // signal-mask pointer or size. NULL waits without a deadline.
+    let wait_for = if args[4] != 0 {
         let timeout = match read_guest_struct::<libc::timespec>(memory, args[4]) {
             Ok(timeout) => timeout,
             Err(error) => return error,
@@ -886,10 +888,12 @@ pub(super) fn pselect6<
         if timeout.tv_sec < 0 || !(0..1_000_000_000).contains(&timeout.tv_nsec) {
             return negative_errno(libc::EINVAL);
         }
-        timeout.tv_sec == 0 && timeout.tv_nsec == 0
+        Some(Duration::new(timeout.tv_sec as u64, timeout.tv_nsec as u32))
     } else {
-        false
+        None
     };
+    let zero_timeout = wait_for == Some(Duration::ZERO);
+    let standalone = state.extension_table.identity().is_some();
 
     // set_user_sigmask ignores sigsetsize when the inner pointer is NULL.
     let mut temporary_mask = None;
@@ -932,10 +936,6 @@ pub(super) fn pselect6<
             }
         }
     }
-    if !zero_timeout {
-        return negative_errno(libc::ENOSYS);
-    }
-
     // fs/select.c POLLIN_SET/POLLOUT_SET/POLLEX_SET include normal/band bits
     // and NVAL. An absent guest fd is EBADF, but poll's NVAL for an existing
     // O_PATH description is readiness in all requested sets, as in Linux.
@@ -988,55 +988,179 @@ pub(super) fn pselect6<
     if captured_alias_selected {
         return negative_errno(libc::ENOSYS);
     }
-    // SAFETY: poll sees only initialized host-owned storage and a zero timeout;
-    // it never sees a guest pointer or changes the host signal mask.
-    if unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, 0) } < 0 {
-        return io_error(std::io::Error::last_os_error());
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW: Review the standalone pselect6 wait.
+    // Linux installs the temporary mask before it waits, and so does
+    // this: the mark around the call reads the thread's blocked set,
+    // so a SIGCHLD the thread blocks outside pselect6 can still end
+    // the wait a mask inside it allows. An ordinary return puts the
+    // thread's own mask back. A signal leaves the temporary mask in
+    // place with the own mask saved for the handler's frame.
+    let own_mask = state.thread_signals.lock().blocked;
+    if standalone && let Some(mask) = temporary_mask {
+        state.thread_signals.lock().blocked = mask;
     }
-    let mut output = [0_u64; 3];
-    let mut ready_count = 0;
-    for (entry, (bit, membership, signalfd)) in poll_fds.iter().zip(requested) {
-        let readiness = if let Some(mask) = signalfd {
-            // Readable from this thread's queues, never the eventfd keeper's
-            // always-writable bit.
-            [signalfd_readable(state, mask.snapshot()), false, false]
-        } else {
-            [READ, WRITE, EXCEPT].map(|mask| entry.revents & mask != 0)
-        };
-        for index in 0..3 {
-            if membership[index] && readiness[index] {
-                output[index] |= bit;
-                ready_count += 1;
-            }
+    let restore = |state: &LoadedStaticElf<S>| {
+        if standalone {
+            state.thread_signals.lock().blocked = own_mask;
+        }
+    };
+    // A huge timeout has no representable deadline, so it waits
+    // without one rather than panicking.
+    let deadline = wait_for.and_then(|wait| Instant::now().checked_add(wait));
+    let write_remaining = |memory: &M| {
+        if standalone && !zero_timeout && let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let remaining = libc::timespec {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_nsec: left.subsec_nanos() as libc::c_long,
+            };
+            // Linux ignores a failed copy of the remaining time.
+            let _ = write_struct(memory, args[4], &remaining);
+        }
+    };
+    // A signalfd's keeper shows only the shared queue. Registering
+    // as poll does is what wakes this wait for the thread's own.
+    let mut descriptions: Vec<SharedSignalFdMask> = Vec::new();
+    for (_, membership, signalfd) in &requested {
+        if let Some(mask) = signalfd
+            && membership[0]
+            && !descriptions.iter().any(|held| held.ptr_eq(mask))
+        {
+            descriptions.push(mask.clone());
         }
     }
-    // Linux checks pending signals only after a zero-readiness sample and before
-    // copyout (core_sys_select): a signal that the call's mask (the temporary one,
-    // else the thread's own) does not block ends it with ERESTARTNOHAND and no
-    // copyout. Positive readiness wins even with an eligible signal, and then, as
-    // on a zero result, Linux restores the thread's own mask before the call
-    // returns (poll_select_finish), so no temporary mask is installed at all.
-    if ready_count == 0 {
-        // TODO-HUMAN-REVIEW(PR-1014)
-        // ERESTARTNOHAND becomes EINTR when the return boundary runs a handler
-        // or the process dies, which is what this returns; for a temporary mask
-        // the thread's own mask is saved for that delivery's frame. A signal
-        // Linux would discard or stop on leaves a restart that a scalar return
-        // cannot express, so that completion stays refused, without dequeuing.
+    let (output, ready_count) = loop {
+        let waiter = if standalone && !zero_timeout && !descriptions.is_empty() {
+            match SignalFdWait::register(state, &descriptions) {
+                Ok(waiter) => waiter,
+                Err(error) => {
+                    restore(state);
+                    return io_error(error);
+                }
+            }
+        } else {
+            None
+        };
+        let signalfd_ready = standalone && !descriptions.is_empty() && waiter.is_none();
+        // A signal that was already pending when the temporary mask
+        // let it in woke nobody: its publication ran before the mask
+        // changed, and the mark around the call read the old mask.
+        // Probe instead of sleeping, and the pending check below
+        // decides. A signal arriving after this check wakes the
+        // marked call in the ordinary way.
+        let pending = standalone && {
+            let transaction = state.signal_transaction.clone();
+            let _guard = transaction.lock().unwrap_or_else(|p| p.into_inner());
+            !matches!(
+                standalone_wait_signal(state, temporary_mask.unwrap_or(own_mask)),
+                TemporaryMaskSignal::None
+            )
+        };
+        let host_timeout = if !standalone || zero_timeout || signalfd_ready || pending {
+            0
+        } else {
+            match deadline {
+                None => -1,
+                Some(deadline) => remaining_milliseconds(deadline),
+            }
+        };
+        for entry in &mut poll_fds {
+            entry.revents = 0;
+        }
+        let mut host_fds = poll_fds.clone();
+        if let Some(waiter) = &waiter {
+            host_fds.push(libc::pollfd { fd: waiter.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        // SAFETY: poll sees only initialized host-owned storage; it never
+        // sees a guest pointer or changes the host signal mask.
+        let polled = unsafe {
+            libc::poll(
+                host_fds.as_mut_ptr(),
+                host_fds.len() as libc::nfds_t,
+                host_timeout,
+            )
+        };
+        drop(waiter);
+        for (entry, host) in poll_fds.iter_mut().zip(&host_fds) {
+            entry.revents = host.revents;
+        }
+        if polled < 0 {
+            let error = std::io::Error::last_os_error();
+            if !(standalone && error.raw_os_error() == Some(libc::EINTR)) {
+                restore(state);
+                return io_error(error);
+            }
+            // The wake ended the host call. Nothing is ready on this
+            // sample, so the pending signals below decide.
+            for entry in &mut poll_fds {
+                entry.revents = 0;
+            }
+        }
+        let mut output = [0_u64; 3];
+        let mut ready_count = 0;
+        for (entry, (bit, membership, signalfd)) in poll_fds.iter().zip(&requested) {
+            let readiness = if let Some(mask) = signalfd {
+                [signalfd_readable(state, mask.snapshot()), false, false]
+            } else {
+                [READ, WRITE, EXCEPT].map(|mask| entry.revents & mask != 0)
+            };
+            for index in 0..3 {
+                if membership[index] && readiness[index] {
+                    output[index] |= bit;
+                    ready_count += 1;
+                }
+            }
+        }
+        if ready_count != 0 {
+            break (output, ready_count);
+        }
+        // Linux checks pending signals only after a zero-readiness
+        // sample (core_sys_select): a signal the call's mask does not
+        // block ends it with ERESTARTNOHAND and no copyout.
         let transaction = state.signal_transaction.clone();
-        let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
-        let mask = temporary_mask.unwrap_or_else(|| state.thread_signals.lock().blocked);
-        match temporary_mask_signal(state, mask) {
+        let transaction_guard = transaction.lock().unwrap_or_else(|p| p.into_inner());
+        let mask = temporary_mask.unwrap_or(own_mask);
+        let signal = if standalone {
+            standalone_wait_signal(state, mask)
+        } else {
+            temporary_mask_signal(state, mask)
+        };
+        match signal {
             TemporaryMaskSignal::None => {}
             TemporaryMaskSignal::Interrupts => {
                 if let Some(mask) = temporary_mask {
-                    install_temporary_mask_for_delivery(state, mask);
+                    let mut thread = state.thread_signals.lock();
+                    if standalone {
+                        if thread.saved_sigmask.is_none() {
+                            thread.saved_sigmask = Some(own_mask);
+                        }
+                        thread.blocked = mask;
+                    } else {
+                        drop(thread);
+                        install_temporary_mask_for_delivery(state, mask);
+                    }
                 }
+                write_remaining(memory);
                 return negative_errno(libc::EINTR);
             }
-            TemporaryMaskSignal::Unrepresentable => return negative_errno(libc::ENOSYS),
+            TemporaryMaskSignal::Unrepresentable => {
+                restore(state);
+                return negative_errno(libc::ENOSYS);
+            }
         }
-    }
+        drop(transaction_guard);
+        if !standalone {
+            if !zero_timeout {
+                return negative_errno(libc::ENOSYS);
+            }
+            break (output, ready_count);
+        }
+        if zero_timeout || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break (output, ready_count);
+        }
+    };
+    restore(state);
     if nfds != 0 {
         for (&address, word) in args[1..4].iter().zip(output) {
             if address != 0 && memory.copy_to_user(address, &word.to_ne_bytes()).is_err() {
@@ -1046,7 +1170,9 @@ pub(super) fn pselect6<
     }
     // poll_select_finish takes its no-update path for an initially zero timeout,
     // on success AND failure. Even rewriting zero would wrongly fault on RO pages
-    // or overwrite an aliased fd-set result. Never write this timespec here.
+    // or overwrite an aliased fd-set result. A standalone wait that had a
+    // deadline writes back what is left, as the raw call does.
+    write_remaining(memory);
     ready_count
 }
 

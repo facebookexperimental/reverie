@@ -1,0 +1,1 @@
+- LinuxEmu: `pselect6` in a standalone run really waits, so readiness, a signal its mask allows (SIGCHLD included), or the timeout ends it. A tool-hosted run keeps its instantaneous probe.

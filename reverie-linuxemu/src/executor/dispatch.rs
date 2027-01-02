@@ -466,7 +466,20 @@ fn execute_basic_syscall_inner<
             }
             result
         }
-        _ if number == libc::SYS_pselect6 as u64 => pselect6(&view, state, args, capture_output),
+        _ if number == libc::SYS_pselect6 as u64 => {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            let requested = (args[4] != 0).then(|| {
+                read_guest_struct::<libc::timespec>(&view, args[4]).ok()
+                    .filter(|t| t.tv_sec >= 0 && (0..1_000_000_000).contains(&t.tv_nsec))
+                    .map(|t| (t.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec as u64))
+            }).flatten();
+            let requested = requested.map(|n| logical_nanos(state).unwrap_or(0).saturating_add(n));
+            let result = pselect6(&view, state, args, capture_output);
+            if result == 0 && let Some(nanos) = requested {
+                logical_wait_timed_out(state, nanos);
+            }
+            result
+        }
         _ if number == libc::SYS_poll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let timeout = args[2] as i32;
@@ -1400,16 +1413,21 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                     process_eligible: Arc::new(move || {
                         let process = process.lock().unwrap_or_else(|p| p.into_inner());
                         let blocked = thread.lock().blocked;
-                        process
-                            .shared_pending
-                            .any_eligible(blocked, &process.pending_generations)
+                        let mut pending =
+                            process.shared_pending.pending_mask(&process.pending_generations);
+                        pending.remove_all(blocked);
+                        // Unfiltered: sigtimedwait must wake for an
+                        // ignored signal in its set.
+                        (1..=64).any(|signal| pending.contains(signal))
                     }),
                     own_eligible: Arc::new(move || {
                         let process = own.0.lock().unwrap_or_else(|p| p.into_inner());
                         let thread = own.1.lock();
-                        thread
-                            .pending
-                            .any_eligible(thread.blocked, &process.pending_generations)
+                        let mut pending = thread.pending.pending_mask(&process.pending_generations);
+                        pending.remove_all(thread.blocked);
+                        // Unfiltered: sigtimedwait must wake for an
+                        // ignored signal in its set.
+                        (1..=64).any(|signal| pending.contains(signal))
                     }),
                     interrupted: std::sync::atomic::AtomicBool::new(false),
                     settled: std::sync::atomic::AtomicBool::new(false),

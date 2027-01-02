@@ -1735,3 +1735,326 @@ fn sigsuspend_ends_when_another_thread_ends_the_process() {
         .expect("sigsuspend outlived its process");
 }
 
+
+/// Make -j2 blocks SIGCHLD, then waits in pselect6 under a mask that
+/// lets it in, watching its jobserver pipe. The child's exit has to
+/// end that wait, or make never reaps.
+#[test]
+fn a_standalone_pselect6_waits_for_sigchld_readiness_and_its_timeout() {
+    let root = TestDir::new();
+    let setup = |root: &TestDir| {
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+        memory.enable_user_access();
+        assert_eq!(
+            parent.execute(
+                &SyscallRequest::new(libc::SYS_pipe2 as u64, [0x100, 0, 0, 0, 0, 0]),
+                &memory
+            ),
+            0
+        );
+        let mut fds = [0u8; 8];
+        memory.read(0x100, &mut fds).unwrap();
+        let read_fd = i32::from_ne_bytes(fds[..4].try_into().unwrap());
+        let write_fd = i32::from_ne_bytes(fds[4..].try_into().unwrap());
+        test_catch_signal(&parent.state, libc::SIGCHLD);
+        parent
+            .state
+            .thread_signals
+            .lock()
+            .blocked
+            .insert(libc::SIGCHLD);
+        (parent, memory, read_fd, write_fd)
+    };
+    let arm = |memory: &mut GuestMemory, read_fd: i32, millis: i64| {
+        memory
+            .write(0x200, &(1_u64 << read_fd).to_ne_bytes())
+            .unwrap();
+        let mut timeout = [0u8; 16];
+        timeout[..8].copy_from_slice(&(millis / 1000).to_ne_bytes());
+        timeout[8..].copy_from_slice(&((millis % 1000) * 1_000_000).to_ne_bytes());
+        memory.write(0x300, &timeout).unwrap();
+        memory.write(0x400, &[0u8; KERNEL_SIGSET_SIZE]).unwrap();
+        let mut outer = [0u8; 16];
+        outer[..8].copy_from_slice(&0x400_u64.to_ne_bytes());
+        outer[8..].copy_from_slice(&(KERNEL_SIGSET_SIZE as u64).to_ne_bytes());
+        memory.write(0x500, &outer).unwrap();
+        [read_fd as u64 + 1, 0x200, 0, 0, 0x300, 0x500]
+    };
+    // SIGCHLD under the temporary mask.
+    let (mut parent, mut memory, read_fd, _) = setup(&root);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let (parent_id, child_id) = (
+        parent.signal_task_identity().unwrap().process,
+        child.signal_task_identity().unwrap().process,
+    );
+    let control = parent.backend_signal_control().process;
+    let mut args = arm(&mut memory, read_fd, 5000);
+    args[4] = 0;
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send((
+            parent.execute(
+                &SyscallRequest::new(libc::SYS_pselect6 as u64, args),
+                &memory,
+            ),
+            parent,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    child.retire_current_thread(reverie::ExitStatus::Exited(0), false);
+    assert!(matches!(
+        control.publish_child_exit(reverie::ChildExitCompletion {
+            parent: parent_id,
+            child: child_id,
+            status: reverie::ExitStatus::Exited(0),
+            waitable: true,
+            uid: 4321,
+            user_ticks: 0,
+            system_ticks: 0
+        }),
+        reverie::ChildExitPublicationResult::Committed(_)
+    ));
+    let (result, mut parent) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("SIGCHLD ends the wait");
+    assert_eq!(result, negative_errno(libc::EINTR));
+    assert_eq!(
+        parent
+            .take_pending_signal_for_delivery()
+            .unwrap()
+            .expect("SIGCHLD")
+            .event
+            .signal(),
+        libc::SIGCHLD
+    );
+    // Readiness that arrives during the wait.
+    let (mut parent, mut memory, read_fd, write_fd) = setup(&root);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let args = arm(&mut memory, read_fd, 5000);
+    let (done, rx) = std::sync::mpsc::channel();
+    let waiting = memory.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(parent.execute(
+            &SyscallRequest::new(libc::SYS_pselect6 as u64, args),
+            &waiting,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    memory.write(0x600, b"x").unwrap();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(libc::SYS_write as u64, [write_fd as u64, 0x600, 1, 0, 0, 0]),
+            &memory
+        ),
+        1
+    );
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+        1
+    );
+    // A timeout that really expires, and moves the logical clock.
+    let (mut parent, mut memory, read_fd, _) = setup(&root);
+    let args = arm(&mut memory, read_fd, 50);
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(libc::SYS_pselect6 as u64, args),
+            &memory
+        ),
+        0
+    );
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_clock_gettime as u64,
+                [libc::CLOCK_MONOTONIC as u64, 0x700, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        0
+    );
+    let mut now = [0u8; 16];
+    memory.read(0x700, &mut now).unwrap();
+    let nanos = i64::from_ne_bytes(now[..8].try_into().unwrap()) * 1_000_000_000
+        + i64::from_ne_bytes(now[8..].try_into().unwrap());
+    assert!(nanos >= 50_000_000, "logical clock {nanos}");
+    // The thread's own mask is back after an ordinary return.
+    assert!(
+        parent
+            .state
+            .thread_signals
+            .lock()
+            .blocked
+            .contains(libc::SIGCHLD)
+    );
+}
+
+#[test]
+fn pselect6_sees_a_signal_pending_before_its_mask() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(libc::SYS_pipe2 as u64, [0x100, 0, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    let mut fds = [0u8; 8];
+    memory.read(0x100, &mut fds).unwrap();
+    let read_fd = i32::from_ne_bytes(fds[..4].try_into().unwrap());
+    test_catch_signal(&parent.state, libc::SIGCHLD);
+    parent.state.thread_signals.lock().blocked.insert(libc::SIGCHLD);
+    let mut child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+    let (parent_id, child_id) = (
+        parent.signal_task_identity().unwrap().process,
+        child.signal_task_identity().unwrap().process,
+    );
+    let control = parent.backend_signal_control().process;
+    // The child ends before pselect6 starts, while SIGCHLD is
+    // blocked. Nobody will wake the wait for a signal that's
+    // already pending, so the call has to look before it sleeps.
+    child.retire_current_thread(reverie::ExitStatus::Exited(0), false);
+    assert!(matches!(
+        control.publish_child_exit(reverie::ChildExitCompletion {
+            parent: parent_id,
+            child: child_id,
+            status: reverie::ExitStatus::Exited(0),
+            waitable: true,
+            uid: 4321,
+            user_ticks: 0,
+            system_ticks: 0
+        }),
+        reverie::ChildExitPublicationResult::Committed(_)
+    ));
+    memory.write(0x200, &(1_u64 << read_fd).to_ne_bytes()).unwrap();
+    memory.write(0x400, &[0u8; KERNEL_SIGSET_SIZE]).unwrap();
+    let mut outer = [0u8; 16];
+    outer[..8].copy_from_slice(&0x400_u64.to_ne_bytes());
+    outer[8..].copy_from_slice(&(KERNEL_SIGSET_SIZE as u64).to_ne_bytes());
+    memory.write(0x500, &outer).unwrap();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_pselect6 as u64,
+                [read_fd as u64 + 1, 0x200, 0, 0, 0, 0x500],
+            ),
+            &memory,
+        ));
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("pselect6 slept through a pending signal"),
+        negative_errno(libc::EINTR)
+    );
+}
+
+#[test]
+fn readiness_beats_a_pending_signal_and_sigtimedwait_takes_it() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(libc::SYS_pipe2 as u64, [0x100, 0, 0, 0, 0, 0]),
+            &memory
+        ),
+        0
+    );
+    let mut fds = [0u8; 8];
+    memory.read(0x100, &mut fds).unwrap();
+    let read_fd = i32::from_ne_bytes(fds[..4].try_into().unwrap());
+    let write_fd = i32::from_ne_bytes(fds[4..].try_into().unwrap());
+    memory.write(0x600, b"x").unwrap();
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(libc::SYS_write as u64, [write_fd as u64, 0x600, 1, 0, 0, 0]),
+            &memory
+        ),
+        1
+    );
+    test_catch_signal(&parent.state, libc::SIGCHLD);
+    parent.state.thread_signals.lock().blocked.insert(libc::SIGCHLD);
+    let mut child = parent.fork_child(parent.state.pid + 1, false, false).unwrap();
+    let (parent_id, child_id) = (
+        parent.signal_task_identity().unwrap().process,
+        child.signal_task_identity().unwrap().process,
+    );
+    let control = parent.backend_signal_control().process;
+    child.retire_current_thread(reverie::ExitStatus::Exited(0), false);
+    assert!(matches!(
+        control.publish_child_exit(reverie::ChildExitCompletion {
+            parent: parent_id,
+            child: child_id,
+            status: reverie::ExitStatus::Exited(0),
+            waitable: true,
+            uid: 4321,
+            user_ticks: 0,
+            system_ticks: 0
+        }),
+        reverie::ChildExitPublicationResult::Committed(_)
+    ));
+    memory.write(0x200, &(1_u64 << read_fd).to_ne_bytes()).unwrap();
+    memory.write(0x400, &[0u8; KERNEL_SIGSET_SIZE]).unwrap();
+    let mut outer = [0u8; 16];
+    outer[..8].copy_from_slice(&0x400_u64.to_ne_bytes());
+    outer[8..].copy_from_slice(&(KERNEL_SIGSET_SIZE as u64).to_ne_bytes());
+    memory.write(0x500, &outer).unwrap();
+    // Readiness wins over the pending signal, and the own mask
+    // comes back with SIGCHLD still blocked.
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_pselect6 as u64,
+                [read_fd as u64 + 1, 0x200, 0, 0, 0, 0x500]
+            ),
+            &memory
+        ),
+        1
+    );
+    assert!(parent.state.thread_signals.lock().blocked.contains(libc::SIGCHLD));
+    // Sigtimedwait still probes, and it takes that same pending
+    // SIGCHLD. A real wait needs uthese in the mark, so it isn't here.
+    let mut set = [0u8; KERNEL_SIGSET_SIZE];
+    set[(libc::SIGCHLD as usize - 1) / 8] = 1 << ((libc::SIGCHLD as usize - 1) % 8);
+    memory.write(0x700, &set).unwrap();
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_rt_sigtimedwait as u64,
+                [0x700, 0, 0, KERNEL_SIGSET_SIZE as u64, 0, 0]
+            ),
+            &memory
+        ),
+        i64::from(libc::SIGCHLD)
+    );
+}

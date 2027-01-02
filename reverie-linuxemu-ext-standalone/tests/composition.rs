@@ -1491,26 +1491,14 @@ fn one_table_answers_the_standalone_calls() {
 }
 
 /// A wait the backend doesn't implement records a typed refusal, so
-/// an empty file means the run finished with none recorded. make -j2
-/// calls pselect6 with no timeout, which is exactly this case; a
+/// an empty file means the run finished with none recorded. a
 /// zero timeout is a readiness probe and stays clean, and a select
 /// that returned nothing ready without waiting records one too.
 #[test]
 fn a_skipped_wait_records_a_typed_refusal() {
     let memory = guest_memory();
     let mut executor = executor_for_pid_2();
-    let (result, refusal) = call(
-        &mut executor,
-        &memory,
-        libc::SYS_pselect6,
-        [0, 0, 0, 0, 0, 0],
-    );
-    assert_eq!(result, errno(libc::ENOSYS));
-    assert_eq!(
-        operation(refusal),
-        Some(UnsupportedOperation::Waiting),
-        "pselect6 by name"
-    );
+    // Pselect6 really waits now; its own cases cover it.
     memory.write_raw(0x800, &[0; 16]).unwrap();
     let (result, refusal) = call(
         &mut executor,
@@ -1548,7 +1536,7 @@ fn a_skipped_wait_records_a_typed_refusal() {
     let recorded = executor.recorded_refusals();
     assert_eq!(
         recorded.len(),
-        4,
+        3,
         "all reach the run's evidence: {recorded:?}"
     );
 }

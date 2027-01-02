@@ -15898,6 +15898,74 @@ mod tests {
         }
     }
 
+    /// A nonzero timeout doesn't change Linux's order: descriptors
+    /// validate, readiness wins, and a pending signal the mask leaves
+    /// unblocked ends the call with EINTR before any wait could start.
+    /// Only a call that would really wait keeps the refusal.
+    #[test]
+    fn pselect6_with_a_timeout_answers_readiness_and_a_pending_signal() {
+        const TIMEOUT: u64 = 0x100;
+        const SET: u64 = 0x200;
+        let root = TestDir::new();
+        for mode in ["pending", "ready", "bad fd", "would wait"] {
+            let mut executor = ElfExecutor::new(test_state(&root.0), false);
+            if mode == "pending" {
+                executor
+                    .state
+                    .thread_signals
+                    .lock()
+                    .pending
+                    .enqueue(
+                        event_for_thread(libc::SIGUSR1, executor.state.pid, executor.state.tid)
+                            .unwrap(),
+                        0,
+                    )
+                    .unwrap();
+            }
+            let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+            assert_eq!(
+                write_struct(
+                    &ProviderMemory(&memory),
+                    TIMEOUT,
+                    &libc::timespec {
+                        tv_sec: 5,
+                        tv_nsec: 0
+                    }
+                ),
+                0
+            );
+            let fd = 7;
+            if mode == "ready" {
+                executor
+                    .state
+                    .files
+                    .insert(fd, std::fs::File::open(&root.0).unwrap());
+            }
+            let word = if matches!(mode, "ready" | "bad fd") {
+                1_u64 << fd
+            } else {
+                0
+            };
+            memory.write(SET, &word.to_ne_bytes()).unwrap();
+            let expected = match mode {
+                "pending" => negative_errno(libc::EINTR),
+                "ready" => 1,
+                "bad fd" => negative_errno(libc::EBADF),
+                _ => negative_errno(libc::ENOSYS),
+            };
+            assert_eq!(
+                syscall_result(
+                    &mut memory,
+                    &mut executor.state,
+                    libc::SYS_pselect6,
+                    [8, SET, 0, 0, TIMEOUT, 0]
+                ),
+                expected,
+                "{mode}"
+            );
+        }
+    }
+
     #[test]
     fn unix_listener_bind_and_connect_use_guest_paths() {
         const ADDRESS: u64 = 0x100;
