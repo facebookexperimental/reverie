@@ -20,6 +20,8 @@ use reverie_kvm_core::hosted::UserState;
 
 use super::*;
 use crate::bootstrap::EXCEPTION_STACK_TOP;
+use crate::bootstrap::KERNEL_CODE_SELECTOR;
+use crate::bootstrap::KERNEL_DATA_SELECTOR;
 
 const MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -250,7 +252,10 @@ fn a_hosted_processor_takes_ring_0s_steps_as_kvms_does() {
     else {
         panic!("{} steps", kvm.len());
     };
-    assert_eq!(call.1.selectors, [0x08, 0x10]);
+    assert_eq!(
+        call.1.selectors,
+        [KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR]
+    );
     assert_eq!(sysret.1.registers.r12, sysret.1.registers.r12 & !0xfff | 2);
     assert_eq!(sysret.1.registers.r13, 0x21_0ed7);
     assert_eq!((iret.1.registers.r12, iret.1.registers.r13), (0x22, 0x23));

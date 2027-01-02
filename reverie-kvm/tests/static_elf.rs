@@ -6760,6 +6760,106 @@ fn static_elf_vmware_probe_reports_non_vmware_in_direct_and_tool_runtimes() {
     assert!(stderr.is_empty());
 }
 
+/// A guest reads Linux's selectors at entry, behind a system call, in a
+/// signal frame and after the handler returns, so the descriptor table,
+/// STAR's sysret pair and the frame builder agree.
+#[test]
+fn static_elf_reads_linux_selectors_before_and_after_a_signal() {
+    if !kvm_available("static_elf_reads_linux_selectors_before_and_after_a_signal") {
+        return;
+    }
+    let root = TestDirectory::new();
+    let program = compile_c_program(
+        &root.0,
+        "linux-selectors",
+        r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <ucontext.h>
+#include <unistd.h>
+static void read_selectors(unsigned *cs, unsigned *ss) {
+  __asm__ volatile("mov %%cs, %0; mov %%ss, %1" : "=r"(*cs), "=r"(*ss));
+}
+static volatile sig_atomic_t frame_cs, frame_ss;
+static void handler(int signo, siginfo_t *info, void *ctx) {
+  (void)signo; (void)info;
+  unsigned long csgsfs = ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_CSGSFS];
+  frame_cs = csgsfs & 0xffff;
+  frame_ss = (csgsfs >> 48) & 0xffff;
+}
+int main(void) {
+  unsigned cs, ss;
+  read_selectors(&cs, &ss);
+  printf("entry %#x %#x\n", cs, ss);
+  if (getpid() < 0) return 70;
+  read_selectors(&cs, &ss);
+  printf("syscall %#x %#x\n", cs, ss);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_flags = SA_SIGINFO;
+  sa.sa_sigaction = handler;
+  if (sigaction(SIGUSR1, &sa, 0) || raise(SIGUSR1)) return 71;
+  printf("frame %#x %#x\n", (unsigned)frame_cs, (unsigned)frame_ss);
+  read_selectors(&cs, &ss);
+  printf("after %#x %#x\n", cs, ss);
+  return 0;
+}
+"#,
+    );
+    let program = program.to_str().unwrap();
+    let mut backend = KvmBackend::new(256 * 1024 * 1024).unwrap();
+    backend
+        .install_static_elf_file_with_context(
+            std::fs::File::open(program).unwrap(),
+            &[program],
+            &["PATH=/usr/bin:/bin"],
+            &root.0,
+        )
+        .unwrap();
+    let (code, stdout, stderr) = backend.run_static_elf_captured().unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "entry 0x33 0x2b\nsyscall 0x33 0x2b\nframe 0x33 0x2b\nafter 0x33 0x2b\n"
+    );
+}
+
+/// The 32-bit user entry exists only so the selectors land where Linux
+/// puts them. A guest that far-returns to it ends with the backend's
+/// named error at the jump, not with a signal or a wrong result.
+#[test]
+fn static_elf_far_return_to_32_bit_code_is_refused_by_name() {
+    if !kvm_available("static_elf_far_return_to_32_bit_code_is_refused_by_name") {
+        return;
+    }
+    let mut backend = KvmBackend::new(MEMORY_SIZE).unwrap();
+    // push $0x23; lea 3(%rip),%rax; push %rax; lretq; then exit_group(71).
+    // Without the refusal the guest reaches that exit.
+    backend
+        .install_static_elf(
+            &static_elf(&[
+                0x6a, 0x23, 0x48, 0x8d, 0x05, 3, 0, 0, 0, 0x50, 0x48, 0xcb, 0xb8, 0xe7, 0, 0, 0,
+                0xbf, 0x47, 0, 0, 0, 0x0f, 0x05,
+            ]),
+            "/far-return-32",
+        )
+        .unwrap();
+    match unwrap_shared_guest_exception(backend.run_static_elf().unwrap_err()) {
+        Error::GuestException {
+            vector,
+            instruction_pointer,
+            ..
+        } => assert_eq!(
+            (vector, instruction_pointer),
+            (11, LOAD_ADDRESS + 10),
+            "#NP at the jump"
+        ),
+        error => panic!("expected the named guest exception, got {error}"),
+    }
+}
+
 /// Guest memory that is whole pages but not whole large pages still runs a
 /// program: its stack window starts off a large-page boundary (at 9 MiB here).
 #[test]
@@ -15932,8 +16032,8 @@ static void handler(int number, siginfo_t *info, void *context) {
 static int run_case(int argc, char **argv) {
     if (argc != 4) return 86;
     fault_kind = !strcmp(argv[1], "read") ? 0 : !strcmp(argv[1], "write") ? 1 : 2;
-    expected_cs = !strcmp(argv[3], "native") ? 0x33 : 0x23;
-    expected_ss = !strcmp(argv[3], "native") ? 0x2b : 0x1b;
+    expected_cs = 0x33;
+    expected_ss = 0x2b;
     struct sigaction action = {0};
     if (!strcmp(argv[2], "caught")) {
         action.sa_sigaction = handler;
@@ -16092,7 +16192,7 @@ impl Tool for PageFaultInjectionTool {
         );
         let registers = guest.regs().await;
         assert_eq!(registers.orig_rax, u64::MAX);
-        assert_eq!((registers.cs, registers.ss), (0x23, 0x1b));
+        assert_eq!((registers.cs, registers.ss), (0x33, 0x2b));
         assert_eq!(registers.eflags & (1 << 16), 1 << 16);
         guest.send_rpc((1, 0, 0)).await;
         let request = if self.thread {
@@ -16257,7 +16357,7 @@ impl Tool for HostThreadFaultTool {
         assert_eq!(event.signal(), libc::SIGSEGV);
         let registers = guest.regs().await;
         assert_eq!(registers.orig_rax, u64::MAX);
-        assert_eq!((registers.cs, registers.ss), (0x23, 0x1b));
+        assert_eq!((registers.cs, registers.ss), (0x33, 0x2b));
         guest.send_rpc((1, 0, 0)).await;
         let request = Syscall::from_raw(
             Sysno::clone,

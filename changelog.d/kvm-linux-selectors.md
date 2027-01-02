@@ -1,0 +1,1 @@
+- On KVM, a guest now reads Linux's CS 0x33 and SS 0x2b instead of 0x23 and 0x1b, in its registers and its signal frames. A Tool sees them at a fault, an intercepted instruction and a timer event. 0x23 is Linux's 32-bit code segment: a far jump there ends the run with guest exception vector 11.

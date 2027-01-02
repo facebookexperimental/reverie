@@ -498,8 +498,7 @@ are refused (https://github.com/rrnewton/reverie/issues/1191); this is not full
 native-frame byte equality or support for arbitrary extended CPU state.
 
 The captured page-zero context retains interrupted registers, stack/flags,
-selectors, trap/error and `CR2`; KVM selectors are not claimed byte-identical to
-native selectors. Supported handlers can inspect and modify that context and
+selectors, trap/error and `CR2`. Supported handlers can inspect and modify that context and
 resume through `rt_sigreturn`; default, blocked and ignored page-zero fault
 dispositions follow the bounded forced-signal path. Page-zero faults are not a
 general mechanism for `HLT`, `UD2`, protection faults or other CPU exceptions.
@@ -704,6 +703,12 @@ An embedder that needs the same outcome on every run should refuse to start
 under a finite `RLIMIT_AS`.
 
 ## Current limits
+
+32-bit code doesn't run. The 32-bit descriptor entries exist only so the
+code and stack selectors land where Linux puts them, and they aren't
+present, so a far jump to 0x23 ends the run with guest exception vector 11.
+The task state also sits at 0x38 where Linux has 0x40, and DS, ES, FS and
+GS start as 0x2b where Linux gives 0.
 
 Zero-count scalar reads use the actual selected host descriptor, including
 inherited stdin, duplicates, and descriptors rebound to fd 0. A zero count does

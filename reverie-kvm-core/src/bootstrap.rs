@@ -52,11 +52,14 @@ const EXCEPTION_VECTOR_COUNT: usize = 32;
 const IDT_ENTRY_SIZE: usize = 16;
 pub(crate) const EXCEPTION_STUB_STRIDE: u64 = 16;
 
-pub(crate) const KERNEL_CODE_SELECTOR: u16 = 0x08;
-pub(crate) const KERNEL_DATA_SELECTOR: u16 = 0x10;
-pub(crate) const USER_DATA_SELECTOR: u16 = 0x1b;
-pub(crate) const USER_CODE_SELECTOR: u16 = 0x23;
-const TSS_SELECTOR: u16 = 0x28;
+// Linux's descriptor layout (arch/x86/include/asm/segment.h): a guest
+// reading its own selectors sees 0x33 and 0x2b, in a signal frame too.
+pub const KERNEL_CODE_SELECTOR: u16 = 0x10;
+pub const KERNEL_DATA_SELECTOR: u16 = 0x18;
+const USER32_CODE_SELECTOR: u16 = 0x23;
+pub(crate) const USER_DATA_SELECTOR: u16 = 0x2b;
+pub(crate) const USER_CODE_SELECTOR: u16 = 0x33;
+const TSS_SELECTOR: u16 = 0x38;
 
 const CR0_PE: u64 = 1 << 0;
 const CR0_MP: u64 = 1 << 1;
@@ -104,8 +107,7 @@ pub(crate) const SYSCALL_MASK: u64 = (1 << 8) | (1 << 9) | (1 << 10);
 // SYSRET loads SS with STAR[63:48] + 8 and forces RPL 3 on Intel but not on
 // AMD, so the SYSRET base carries RPL 3 (as Linux's __USER32_CS does) to give
 // the guest the same SS on both vendors.
-const STAR: u64 =
-    (((KERNEL_DATA_SELECTOR | 3) as u64) << 48) | ((KERNEL_CODE_SELECTOR as u64) << 32);
+const STAR: u64 = ((USER32_CODE_SELECTOR as u64) << 48) | ((KERNEL_CODE_SELECTOR as u64) << 32);
 
 #[derive(Clone, Copy, Debug)]
 pub enum SegmentBase {
@@ -190,7 +192,7 @@ pub fn configure_long_mode_with_syscall_area(
 
     let mut sregs = vcpu.get_sregs()?;
     sregs.gdt.base = GDT_ADDRESS;
-    sregs.gdt.limit = (7 * std::mem::size_of::<u64>() - 1) as u16;
+    sregs.gdt.limit = (9 * std::mem::size_of::<u64>() - 1) as u16;
     sregs.idt.base = IDT_ADDRESS;
     sregs.idt.limit = (EXCEPTION_VECTOR_COUNT * IDT_ENTRY_SIZE - 1) as u16;
     sregs.cs = code_segment(USER_CODE_SELECTOR, 3);
@@ -663,10 +665,19 @@ fn syscall_return_park_byte(
 
 fn write_descriptor_tables(memory: &mut GuestMemory) -> Result<()> {
     let tss_low = gdt_entry(0x008b, TSS_ADDRESS, 0x67);
+    // Null, Linux's 32-bit kernel code, kernel code and data, the
+    // 32-bit user code STAR's sysret base names, user data and code,
+    // then the task state. The 32-bit entries exist so the selectors
+    // land where Linux puts them, and they aren't present: sysret
+    // computes its selectors from STAR without reading them, while a
+    // guest that far-returns to 0x23 takes #NP at the jump instead of
+    // running 32-bit code this backend doesn't support.
     let entries = [
         0,
+        gdt_entry(0xc01b, 0, 0xfffff),
         gdt_entry(0xa09b, 0, 0xfffff),
         gdt_entry(0xc093, 0, 0xfffff),
+        gdt_entry(0xc07b, 0, 0xfffff),
         gdt_entry(0xc0f3, 0, 0xfffff),
         gdt_entry(0xa0fb, 0, 0xfffff),
         tss_low,
@@ -1493,6 +1504,8 @@ mod tests {
         assert_eq!((base + 8) | 3, USER_DATA_SELECTOR);
         assert_eq!(base + 8, USER_DATA_SELECTOR);
         assert_eq!((STAR >> 32) as u16, KERNEL_CODE_SELECTOR);
+        // SYSCALL loads SS eight above the kernel code selector.
+        assert_eq!(KERNEL_CODE_SELECTOR + 8, KERNEL_DATA_SELECTOR);
     }
 
     #[test]

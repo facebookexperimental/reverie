@@ -46,8 +46,8 @@ pub const SIGNAL_STACK_ALIGNMENT: u64 = 16;
 pub const XSAVE_ALIGNMENT: u64 = 64;
 
 pub const SA_RESTORER: u64 = 0x0400_0000;
-pub const USER_CODE_SELECTOR: u16 = 0x23;
-pub const USER_DATA_SELECTOR: u16 = 0x1b;
+pub const USER_CODE_SELECTOR: u16 = 0x33;
+pub const USER_DATA_SELECTOR: u16 = 0x2b;
 pub const SEGV_MAPERR: i32 = 1;
 /// `si_code` Linux reports for a #UD (`do_error_trap(..., SIGILL, ILL_ILLOPN, ...)`).
 pub const ILL_ILLOPN: i32 = 2;
@@ -1627,7 +1627,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(context.validate_for_restore(), Ok(()));
-        for selector in [0, 0x10, 0x19, 0x1a, 0x20, 0x2b] {
+        for selector in [0, 0x10, 0x19, 0x1a, 0x1b, 0x20] {
             assert_eq!(
                 Sigcontext {
                     ss: selector,
