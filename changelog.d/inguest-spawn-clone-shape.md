@@ -4,6 +4,10 @@
   on the stack the guest named, and its parent resumes when it execs, so a
   failed exec stays the child's business. The stack bound is the
   architecture's own user limit, not x86-64's on every host.
+  `CLONE_CLEAR_SIGHAND` comes with it, since newer glibc adds that flag to
+  every spawn: the flag doesn't reach the kernel, and the child resets the
+  guest's signal actions itself exactly as the kernel would, with ignored
+  signals staying ignored.
   - The memory isn't shared, and glibc writes a failed spawn's errno into
     memory it believes it shares rather than through a pipe. A spawn child
     that ends without execing therefore ends the run by name at its

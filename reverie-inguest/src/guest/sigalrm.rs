@@ -678,6 +678,27 @@ fn restore_physical_action(old: &KernelSigaction) {
     }
 }
 
+/// Drops a virtual SIGALRM handler in a `CLONE_CLEAR_SIGHAND` child,
+/// whose physical actions the caller resets beside this. The kernel
+/// would give that child the default action, so the virtual handler and
+/// the extra blocking it carried have to go too: a child that kept them
+/// would answer a query with a handler Linux removed, and a SIGALRM it
+/// should die by would stay blocked. One thread runs here and no guest
+/// code has run yet, so the stack lock a sibling may have held at the
+/// fork isn't taken. A mask that can't be installed ends the process,
+/// as any other lost signal state does.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn forget_virtual_handler_in_clone_child() {
+    if !handled() {
+        return;
+    }
+    if install_physical_mask(virtual_mask(), false, RESERVED.load(Ordering::Acquire)).is_err() {
+        lose_signal_state();
+    }
+    set_virtual_action(&KernelSigaction::default());
+    HANDLED.store(false, Ordering::Release);
+}
+
 fn lose_signal_state() -> ! {
     const MESSAGE: &[u8] = b"reverie-inguest: the runtime could not undo a failed change to the \
 physical SIGALRM state; the process ends\n";

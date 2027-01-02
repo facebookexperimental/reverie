@@ -119,6 +119,36 @@ pub fn prepare_guest_signal_state(
     Ok(guard)
 }
 
+/// Gives a `CLONE_CLEAR_SIGHAND` child the signal actions the kernel
+/// would have given it, in that child, before any guest code runs. The
+/// runtime doesn't pass the flag to the kernel, because the kernel
+/// would also reset the handlers the runtime itself needs; this resets
+/// every other action exactly, ignored signals included in the
+/// clearing of their flags, restorer and mask, and drops the virtual
+/// SIGALRM handler beside them. The reserved signals keep the
+/// runtime's handlers, which is the same answer a guest query of
+/// SIGSYS already gets here, and so does a signal the runtime routes:
+/// an ignored SIGTRAP behind the guard router stays ignored, since
+/// the router isn't a handler the guest installed. A reset that can't be proved ends the
+/// process by name rather than letting the child run handlers the
+/// guest was told are gone.
+#[cfg(feature = "coordinator-rpc")]
+pub fn clear_sighand_in_clone_child() {
+    let skip =
+        reserved_signal_mask() | (1_u64 << (libc::SIGKILL - 1)) | (1_u64 << (libc::SIGSTOP - 1));
+    if let Err(errno) = crate::r#unsafe::clear_guest_signal_handlers(skip) {
+        let mut line = crate::guest::support::StackLine::new();
+        line.push_bytes(
+            b"reverie-inguest: a CLONE_CLEAR_SIGHAND child's signal actions can't be reset (errno ",
+        );
+        line.push_signed(i64::from(errno));
+        line.push_bytes(b"); the process ends rather than running handlers Linux removed\n");
+        crate::trap::inherited_filter::report_terminal_reason(line.as_bytes());
+        crate::r#unsafe::exit_process(crate::trap::inherited_filter::TERMINAL_STATUS);
+    }
+    super::sigalrm::forget_virtual_handler_in_clone_child();
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-133): Review fault-safe guest signal-action decoding.
 /// Whether the runtime can let the guest's `rt_sigaction(number, args)` run.

@@ -532,6 +532,73 @@ mod spawn {
         context
     }
 
+    /// The guard router this test registers for SIGTRAP. Nothing sends
+    /// the signal; the child only reads its action back.
+    extern "C" fn trap_router(_: i32) {}
+
+    /// Installs one caught, one ignored and one default action, each with
+    /// flags and a mask the kernel's clearing has to remove with them,
+    /// beside a SIGTRAP the runtime routes for a guest that ignores it.
+    pub(super) fn install_signal_actions() {
+        extern "C" fn handler(_: i32) {}
+        crate::guest::signal::register_routing_handler(
+            libc::SIGTRAP,
+            trap_router as *const () as u64,
+            libc::SIG_IGN as u64,
+        );
+        for (signal, disposition) in [
+            (libc::SIGUSR1, handler as *const () as usize),
+            (libc::SIGUSR2, libc::SIG_IGN),
+            (libc::SIGPIPE, libc::SIG_DFL),
+            (libc::SIGTRAP, trap_router as *const () as usize),
+        ] {
+            // SAFETY: a zeroed sigaction this test then fills, in an
+            // isolated process that installs these actions on purpose.
+            unsafe {
+                let mut action: libc::sigaction = core::mem::zeroed();
+                action.sa_sigaction = disposition;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaddset(&mut action.sa_mask, libc::SIGINT);
+                assert_eq!(libc::sigaction(signal, &action, std::ptr::null_mut()), 0);
+            }
+        }
+    }
+
+    /// Whether this child's actions are the ones `CLONE_CLEAR_SIGHAND`
+    /// gives it, measured against the kernel on this host: the caught
+    /// signal is default again, the ignored one stays ignored, and every
+    /// cleared action's flags, restorer and mask are clear. SIGTRAP is
+    /// the exception the runtime owns: its guard router is still the
+    /// kernel's action, flags and mask included, and the guest action
+    /// behind it is still the ignore the guest installed.
+    pub(super) fn signal_actions_are_cleared() -> bool {
+        [
+            (libc::SIGUSR1, libc::SIG_DFL),
+            (libc::SIGUSR2, libc::SIG_IGN),
+            (libc::SIGPIPE, libc::SIG_DFL),
+        ]
+        .into_iter()
+        .all(|(signal, wanted)| {
+            // SAFETY: a query into this live local.
+            unsafe {
+                let mut action: libc::sigaction = core::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+                    && action.sa_sigaction == wanted
+                    && action.sa_flags == 0
+                    && action.sa_restorer.is_none()
+                    && libc::sigismember(&action.sa_mask, libc::SIGINT) == 0
+            }
+        }) && unsafe {
+            let mut action: libc::sigaction = core::mem::zeroed();
+            libc::sigaction(libc::SIGTRAP, std::ptr::null(), &mut action) == 0
+                && action.sa_sigaction == trap_router as *const () as usize
+                && action.sa_flags & libc::SA_RESTART != 0
+                && libc::sigismember(&action.sa_mask, libc::SIGINT) == 1
+                && crate::guest::signal::guest_action(libc::SIGTRAP, action.sa_sigaction as u64)
+                    == libc::SIG_IGN as u64
+        }
+    }
 }
 
 #[cfg(feature = "rcb-clock")]
@@ -552,19 +619,22 @@ fn a_spawn_clone3_child_execs_from_its_own_stack_and_releases_the_parent() {
                 Ok(())
             }
             let _ = CREATION_HOOK.set(counting);
+            spawn::install_signal_actions();
             let host = Box::leak(Box::new(host().0));
             let (ready, release) = (pipe(), pipe());
-            // Glibc's shape on this host, measured by tracing 2.34:
-            // CLONE_VM | CLONE_VFORK, exit signal 17, a stack of the
-            // child's own. Glibc gives its child 0x9000; this one is
-            // larger, because the child here runs the runtime's Rust
-            // dispatch for its exec rather than glibc's setup. The stack
-            // ends three bytes short of alignment, because Linux hands the
-            // child the end of the range exactly as given.
+            // Newer glibc's shape, measured by tracing 2.42 in the pinned
+            // image and 2.34 on this host: CLONE_VM | CLONE_VFORK |
+            // CLONE_CLEAR_SIGHAND, exit signal 17, a stack of the child's
+            // own. glibc gives its child 0x9000; this one is larger,
+            // because the child here runs the runtime's Rust dispatch for
+            // its exec rather than glibc's setup. The stack ends three
+            // bytes short of alignment, because Linux hands the child the
+            // end of the range exactly as given.
             let stack = Box::leak(vec![0_u8; 1 << 20].into_boxed_slice());
             let mut parent_tid = -1_i32;
             let mut record = [0_u64; 11];
-            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK | libc::CLONE_PARENT_SETTID) as u64;
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK | libc::CLONE_PARENT_SETTID) as u64
+                | CLONE_CLEAR_SIGHAND;
             record[3] = (&raw mut parent_tid) as u64;
             record[4] = 17;
             record[5] = stack.as_ptr() as u64;
@@ -581,6 +651,9 @@ fn a_spawn_clone3_child_execs_from_its_own_stack_and_releases_the_parent() {
                 {
                     die(21);
                 }
+                if !spawn::signal_actions_are_cleared() {
+                    die(22);
+                }
                 let result = exec_blocking_shell(host, ready[1], release[0]);
                 die(if result < 0 { 23 } else { 24 });
             }
@@ -593,6 +666,10 @@ fn a_spawn_clone3_child_execs_from_its_own_stack_and_releases_the_parent() {
             assert_eq!(
                 context.stack_pointer, 0x7fff_0000_1000,
                 "the parent keeps its own stack"
+            );
+            assert!(
+                !spawn::signal_actions_are_cleared(),
+                "the clearing is the child's, not its parent's"
             );
             let mut byte = [0_u8; 1];
             read_exact(ready[0], &mut byte);
@@ -707,7 +784,7 @@ fn a_spawn_stack_on_an_installed_hook_is_refused_by_name() {
             let host = Box::leak(Box::new(host().0));
             let stack = Box::leak(vec![0_u8; 0x9000].into_boxed_slice());
             let mut record = [0_u64; 11];
-            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64 | CLONE_CLEAR_SIGHAND;
             record[4] = 17;
             record[5] = stack.as_ptr() as u64;
             record[6] = 0x9000;
@@ -738,7 +815,7 @@ fn a_clone3_record_that_cant_be_copied_doesnt_keep_its_completion_pair() {
             let host = Box::leak(Box::new(host().0));
             let stack = Box::leak(vec![0_u8; 1 << 20].into_boxed_slice());
             let mut record = [0_u64; 16];
-            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64 | CLONE_CLEAR_SIGHAND;
             record[4] = 17;
             // No stack for the failures, so this dispatch without a saved
             // context reaches the copy rather than the stack refusal.

@@ -563,6 +563,61 @@ pub(crate) fn terminal_send_nowait(socket: libc::c_int, bytes: &[u8]) -> i64 {
     }
 }
 
+/// Resets every signal action `skip` doesn't name the way the kernel
+/// resets a `CLONE_CLEAR_SIGHAND` child's: an ignored signal stays
+/// ignored, everything else takes the default, and the flags, restorer
+/// and mask of each action are cleared with it. `skip` carries the
+/// signals the runtime keeps for itself and the two Linux won't let
+/// anyone change, and a signal whose kernel action is still the
+/// runtime's router is left alone beside them: the guest action
+/// behind a router is already `SIG_DFL` or `SIG_IGN`
+/// (`guest::signal::guest_action`), so an ignored SIGTRAP stays
+/// ignored and the guard router a later patch needs stays installed,
+/// where reading the router as a caught handler would replace both
+/// with `SIG_DFL`. A guest that replaced the router with an action of
+/// its own gets that action cleared like any other. Each action is
+/// read back after it's installed, so a
+/// filter that reports success without running the call is an error
+/// rather than a handler the child quietly kept. The caller is a fork
+/// child with one thread and no guest code running yet.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn clear_guest_signal_handlers(skip: u64) -> Result<(), i32> {
+    for signal in 1..=64 {
+        if skip & (1_u64 << (signal - 1)) != 0 {
+            continue;
+        }
+        let mut old = crate::signal::KernelSigaction::default();
+        // SAFETY: the actions are this function's own live locals, the
+        // signal is in the kernel's range, and one thread runs here.
+        unsafe { crate::signal::raw_sigaction(signal, None, Some(&mut old)) }?;
+        if crate::guest::signal::guest_action(signal, old.handler) != old.handler {
+            continue;
+        }
+        let cleared = crate::signal::KernelSigaction {
+            handler: if old.handler == libc::SIG_IGN as u64 {
+                libc::SIG_IGN as u64
+            } else {
+                libc::SIG_DFL as u64
+            },
+            ..Default::default()
+        };
+        // SAFETY: as above.
+        unsafe { crate::signal::raw_sigaction(signal, Some(&cleared), None) }?;
+        let mut installed = crate::signal::KernelSigaction {
+            handler: !cleared.handler,
+            flags: !0,
+            restorer: !0,
+            mask: !0,
+        };
+        // SAFETY: as above.
+        unsafe { crate::signal::raw_sigaction(signal, None, Some(&mut installed)) }?;
+        if installed != cleared {
+            return Err(libc::EIO);
+        }
+    }
+    Ok(())
+}
+
 /// Ends the process at once with `code`, through the trusted gate. No
 /// destructor runs, and signal context is fine.
 pub(crate) fn exit_process(code: i32) -> ! {
