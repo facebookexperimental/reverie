@@ -55,6 +55,7 @@ const GUESTS: &[(&str, fn())] = &[
     ("deep", deep),
     ("children", children),
     ("exits", exits),
+    ("links", links),
     ("spin", spin),
 ];
 
@@ -925,6 +926,47 @@ fn exits() {
 #[test]
 fn a_parent_is_told_when_its_child_ends() {
     runs_as_natively("exits");
+}
+
+/// Reads the links Linux keeps for a process, by every name they have.
+fn links() {
+    let file = std::fs::File::open("/etc/passwd").expect("open a file");
+    let own = std::process::id();
+    for (what, link) in [
+        ("program", "/proc/self/exe".to_owned()),
+        ("program", "//proc/./thread-self//exe".to_owned()),
+        ("program", format!("/proc/{own}/exe")),
+        ("directory", "/proc/self/cwd".to_owned()),
+        ("input", "/dev/fd/0".to_owned()),
+        ("file", format!("/proc/self/fd/{}", file.as_raw_fd())),
+        ("no file", "/proc/self/fd/999".to_owned()),
+    ] {
+        println!("{what}: {:?}", std::fs::read_link(link));
+    }
+    let program = Command::new("/bin/readlink")
+        .arg("/proc/self/exe")
+        .output()
+        .expect("run a program");
+    print!("another: {}", String::from_utf8_lossy(&program.stdout));
+
+    let mut text = [0_u8; 8];
+    for (place, size) in [
+        (text.as_mut_ptr(), 4),
+        (text.as_mut_ptr(), 0),
+        (std::ptr::null_mut(), 4),
+    ] {
+        // SAFETY: the kernel writes at most `size` bytes, or refuses the
+        // address.
+        let read = unsafe { libc::readlink(c"/proc/self/exe".as_ptr(), place.cast(), size) };
+        let error = (read < 0).then(io::Error::last_os_error);
+        println!("{size} bytes of it: {read} {error:?}");
+    }
+    println!("they are {text:?}");
+}
+
+#[test]
+fn a_guest_reads_the_links_linux_keeps_for_it() {
+    runs_as_natively("links");
 }
 
 /// Computes without end, and never makes a system call again.

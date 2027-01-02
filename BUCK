@@ -1471,13 +1471,11 @@ rust_unittest(
     name = "reverie-window-guests-test",
     srcs = ["reverie-window/tests/guests.rs"],
     # As a guest this binary has to have one thread, which fbcode's jemalloc
-    # doesn't promise, and no libraries but the system's: the runner doesn't
-    # tell a program its own path yet, so $ORIGIN means nothing to its loader.
+    # doesn't promise.
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
     crate = "guests",
     crate_root = "reverie-window/tests/guests.rs",
-    link_style = "static_pic",
     resources = [":reverie-window-runner"],
     # Read by env! at compile time, and project-relative like the paths of
     # :reverie-ptrace-unittest.

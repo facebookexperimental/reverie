@@ -335,7 +335,7 @@ impl Process {
                     registers.r9,
                 ],
             );
-            let result = match self.executor.execute_checked(&request, &self.memory) {
+            let result = match self.answer(&request) {
                 Ok(result) => result,
                 Err(EmulationError::ChildWaitGroupExit { status }) => {
                     return Ok(Some(self.executor.retire_child_wait_group_exit(status)?));
@@ -357,6 +357,14 @@ impl Process {
         }
         self.deliver_signals()?;
         Ok(self.executor.take_exit())
+    }
+
+    /// The result of a system call.
+    fn answer(&mut self, request: &SyscallRequest) -> reverie_linuxemu::Result<i64> {
+        match self.read_link(request) {
+            Some(result) => Ok(result),
+            None => self.executor.execute_checked(request, &self.memory),
+        }
     }
 
     /// Carries out a fork or an exec.

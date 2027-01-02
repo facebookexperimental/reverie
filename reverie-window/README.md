@@ -36,6 +36,10 @@ directly.
   They share the one range of addresses, so one of them runs at a time. A
   process that waits in a system call lets the others run. A `vfork` child runs
   in its parent's memory while the parent waits.
+- **Links in `/proc`.** LinuxEmu leaves a process's links to its program,
+  working directory and open files to the tool that usually runs over it. The
+  runner answers a `readlink` of them as Linux does. A program whose libraries
+  lie beside it needs that to start.
 - **Time.** Guests read the host's clock, because a build compares it with the
   dates of its files, and those are the host's.
 
@@ -66,6 +70,8 @@ directly.
 - A stack of more than 64 MiB. A limit above that is refused.
 - Linux's gap below a stack. Linux stops a stack 1 MiB before the mapping
   below it. Here it grows right up to that mapping.
+- The rarer links in `/proc`: `/proc/self` itself, a process's `root`, and
+  those below its `task` directory. Reading one fails.
 - Guard pages set with `MADV_GUARD_INSTALL`, which stay accessible.
 
 ## Options
