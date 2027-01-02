@@ -1384,6 +1384,14 @@ rust_library(
     srcs = glob(["reverie-window-core/src/**/*.rs"]),
     autocargo = {
         "cargo_toml_config": {
+            "lints": {
+                "rust": {
+                    "unexpected_cfgs": {
+                        "check-cfg": ["cfg(reverie_asan)"],
+                        "level": "warn",
+                    },
+                },
+            },
             "package": {
                 "description": "Lower layer of reverie-window: the addresses guests run at in the calling process, and the way in and out of a guest.",
             },
@@ -1402,6 +1410,46 @@ rust_library(
         ":reverie-kvm-core",
         "//hermetic_infra/reverie/reverie-signal:reverie-signal",
     ],
+)
+
+# The crate's Cargo integration test: the same guests on reverie-kvm's run loop
+# with KVM and with this crate's processors. Linked above the guests' addresses,
+# as :reverie-window-runner is.
+rust_unittest(
+    name = "reverie-window-core-run-loop-test",
+    srcs = ["reverie-window-core/tests/run_loop.rs"],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate = "run_loop",
+    crate_root = "reverie-window-core/tests/run_loop.rs",
+    # Run by :reverie-window-core-run-loop-test-gated (fb-only/gated_tests).
+    labels = run_gated_only(),
+    link_style = "static_pic",
+    linker_flags = [
+        "-Wl,--no-pie",
+        "-Wl,--image-base=0x7e0000000000",
+    ],
+    named_deps = {"reverie": ":reverie"},
+    run_env = {"REVERIE_REQUIRE_KVM": "1"},
+    rustc_flags = reverie_asan_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:futures",
+        ":reverie-kvm",
+        ":reverie-kvm-core",
+        ":reverie-window-core",
+    ],
+)
+
+gated_test(
+    name = "reverie-window-core-run-loop-test-gated",
+    env = {"REVERIE_REQUIRE_KVM": "1"},
+    guest_clock_probe = True,
+    pmu_probe = True,
+    test = "//hermetic_infra/reverie:reverie-window-core-run-loop-test",
 )
 
 # The runner's library: guest processes over reverie-window-core and LinuxEmu.

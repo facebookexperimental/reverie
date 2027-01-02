@@ -17,7 +17,9 @@
 //! ([`cpu`]) that the kernel restores whole.
 //!
 //! What the calls do, which guests there are and who starts them is the
-//! caller's. `reverie-window` is such a caller.
+//! caller's. `reverie-window` is such a caller. reverie-kvm's run loops are
+//! another: they use this crate as the processor of their guests
+//! ([`processor`]), in place of a virtual machine.
 //!
 //! This doesn't confine its guests: they run with the host process's own
 //! rights to memory, and a guest that jumps into host code gets there. It runs
@@ -28,6 +30,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod cpu;
+pub mod processor;
 #[expect(
     unsafe_code,
     reason = "the crate's unsafe operations live only in this module, each behind a safe function whose soundness the module argues"
@@ -80,6 +83,18 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<Error> for reverie_kvm_core::Error {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Emulation(error) => error,
+            Error::Host { .. } => Self::UnsupportedHost(error.to_string()),
+            Error::Unsupported(what) => {
+                Self::UnexpectedVcpuExit(format!("not supported without a virtual machine: {what}"))
+            }
+        }
+    }
+}
 
 impl From<reverie_kvm_core::Error> for Error {
     fn from(error: reverie_kvm_core::Error) -> Self {

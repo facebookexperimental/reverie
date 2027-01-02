@@ -1795,9 +1795,11 @@ dependencies = [
 name = "reverie-window-core"
 version = "0.5.8"
 dependencies = [
+ "futures 0.3.34",
  "kvm-bindings",
  "libc",
  "reverie-core",
+ "reverie-kvm",
  "reverie-kvm-core",
  "reverie-signal",
 ]

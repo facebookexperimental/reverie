@@ -161,13 +161,6 @@ impl ExtendedState {
     /// The x87, SSE and YMM state as KVM gives it for a virtual processor
     /// (`KVM_GET_XSAVE`). A guest that uses more than that can't be described
     /// this way, apart from its protection key rights, which stay out.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
-        )
-    )]
     pub(crate) fn to_kvm(&self) -> Result<kvm_xsave> {
         let components = self.components();
         let more = components & !(FIXED_XFEATURES | PROTECTION_KEYS);
@@ -196,13 +189,6 @@ impl ExtendedState {
 
     /// Takes the x87, SSE and YMM state from `state`, which has the form of
     /// `KVM_SET_XSAVE`, and the rest from `initial`, which the kernel wrote.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
-        )
-    )]
     pub(crate) fn set_kvm(&mut self, state: &kvm_xsave, initial: &Self) -> Result<()> {
         let components = u64::from(state.region[HEADER.start / 4]) & FIXED_XFEATURES;
         if initial.length < YMM.end {

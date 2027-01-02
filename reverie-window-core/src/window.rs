@@ -37,6 +37,7 @@ use reverie_kvm_core::memory::Placement;
 use crate::Error;
 use crate::Result;
 use crate::cpu::Cpu;
+use crate::trap::InterruptibleThread;
 use crate::trap::Thread;
 use crate::trap::Trap;
 use crate::r#unsafe::addresses::Addresses;
@@ -317,11 +318,7 @@ impl Turn<'_> {
         cpu: &mut Cpu,
         memory: &GuestMemory,
     ) -> Result<Trap> {
-        self.view(|view| -> Result<()> {
-            view.show(memory, &self.window.addresses)?;
-            view.counts.entries += 1;
-            Ok(())
-        })?;
+        self.show(memory)?;
         // Block the push for the check, so one can't arrive between it and
         // the entry and then be forgotten by a guest that computes. The
         // guest's frame unblocks it again, so a push sent from here on stops
@@ -339,6 +336,15 @@ impl Turn<'_> {
     /// shows that only when the guest runs again.
     pub fn outdated(&self, memory: &GuestMemory) -> bool {
         self.view(|view| view.outdated(memory))
+    }
+
+    /// Makes the window show `memory` for the entry that comes next.
+    fn show(&self, memory: &GuestMemory) -> Result<()> {
+        self.view(|view| {
+            view.show(memory, &self.window.addresses)?;
+            view.counts.entries += 1;
+            Ok(())
+        })
     }
 
     /// Changes what the window shows. Only the guest whose turn it is may, and
@@ -465,6 +471,45 @@ impl Window {
             .take(self, None)
             .expect("housekeeping isn't pushed");
         work()
+    }
+
+    /// As [`Self::run`], on a thread that keeps its own signal mask, and with
+    /// `traps` on while the guest runs.
+    pub(crate) fn run_interruptibly(
+        &self,
+        guest: &Arc<dyn WindowGuest>,
+        thread: &InterruptibleThread,
+        cpu: &mut Cpu,
+        memory: &GuestMemory,
+        traps: Traps,
+    ) -> Result<Trap> {
+        // The turn lasts until the guest has stopped.
+        thread.run(cpu, &self.addresses, traps, || {
+            let turn = self.turn(guest);
+            if let Some(turn) = &turn {
+                turn.show(memory)?;
+            }
+            Ok(turn.filter(|_| !guest.pushed()))
+        })
+    }
+
+    /// A processor as the kernel leaves it at a program's start. Before any
+    /// guest exists, one enters here where nothing is mapped and stops before
+    /// its first instruction, so its state is the one every program starts
+    /// with, as the kernel writes it down on this host.
+    pub(crate) fn fresh_cpu(&self, thread: &InterruptibleThread) -> Result<Cpu> {
+        let turn = self
+            .turns
+            .take(self, None)
+            .expect("housekeeping isn't pushed");
+        turn.view(|view| assert!(view.shown.is_none(), "a guest in the window already"));
+        let mut cpu = Cpu::at_entry(WINDOW_START, WINDOW_START);
+        match thread.run(&mut cpu, &self.addresses, Traps::default(), || Ok(Some(())))? {
+            Trap::Fault(fault) if fault.address == WINDOW_START => Ok(cpu),
+            other => Err(Error::Unsupported(format!(
+                "a host where an empty window stops a guest with {other:?}"
+            ))),
+        }
     }
 
     /// Stops showing `memory`, whose process has ended or runs another

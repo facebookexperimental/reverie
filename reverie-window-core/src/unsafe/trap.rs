@@ -56,6 +56,7 @@ use reverie_signal::frame::Ucontext;
 use super::addresses::Addresses;
 use crate::Error;
 use crate::Result;
+use crate::cpu::CODE_SELECTOR;
 use crate::cpu::Cpu;
 use crate::cpu::ExtendedState;
 use crate::window::WINDOW_END;
@@ -108,17 +109,20 @@ const PAGE_SIZE: usize = 4096;
 const BLOCK_SIZE: usize = 64 * 1024;
 /// Where in its block a thread's [`Lane`] is: at the end, above the stack.
 const LANE: usize = BLOCK_SIZE - size_of::<Lane>().next_multiple_of(64);
-/// All blocks lie in the 2^31 bytes right above the guests' addresses, so the
-/// upper bits of a stack pointer say whether it is in one.
+/// All blocks lie in the 2^31 bytes from here on, so the upper bits of a stack
+/// pointer say whether it is in one. A guest's stack ends where its addresses
+/// do, and a guest that goes on writing past that end must find nothing there,
+/// as on Linux. So the blocks are far away.
+const BLOCKS_START: u64 = 0x7d80_0000_0000;
 const BLOCKS_SHIFT: u32 = 31;
 /// How many blocks there is room for, and so how many threads can run guests
 /// at a time.
 const BLOCK_COUNT: u32 = ((1 << BLOCKS_SHIFT) / BLOCK_SIZE) as u32;
-const _: () = assert!(WINDOW_END.trailing_zeros() >= BLOCKS_SHIFT);
+const _: () = assert!(BLOCKS_START.trailing_zeros() >= BLOCKS_SHIFT);
+const _: () = assert!(BLOCKS_START - WINDOW_END > u32::MAX as u64 * 8);
 /// How far above the guests' addresses [`filter_system_calls`] still traps.
 /// It looks at the upper half of an address only.
 const TRAPPED_ABOVE: usize = 1 << 32;
-const _: () = assert!(TRAPPED_ABOVE >= 1 << BLOCKS_SHIFT);
 
 /// What [`enter_guest`] and [`signal_entry`] tell each other.
 #[repr(C)]
@@ -239,7 +243,7 @@ unsafe extern "C" fn signal_entry() {
         "2:",
         "jmp {host_signal}",
         shift = const BLOCKS_SHIFT,
-        blocks = const WINDOW_END >> BLOCKS_SHIFT,
+        blocks = const BLOCKS_START >> BLOCKS_SHIFT,
         block = const -(BLOCK_SIZE as i64),
         lane = const LANE,
         flags = const HOST_FLAGS,
@@ -287,13 +291,6 @@ fn interrupt_handler(signal: c_int) -> Option<Handler> {
 /// `handler` then. A signal that arrives while the thread runs host code only
 /// calls it. This installs `handler` the way reverie-kvm asks for
 /// ([`reverie_kvm_core::host_signal::Front`]), once for each signal.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
-    )
-)]
 pub(crate) fn install_interrupt(
     signal: c_int,
     handler: Handler,
@@ -538,27 +535,33 @@ fn unused() -> MutexGuard<'static, Vec<u32>> {
     UNUSED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keeps the addresses right above the guests' free: the blocks lie there, and
-/// code there would have its own system calls trapped.
+/// Keeps the addresses of all blocks free for them, and the ones right above
+/// the guests' free of anything: code there would have its own system calls
+/// trapped.
 fn reserve_blocks() -> Result<()> {
-    // SAFETY: MAP_FIXED_NOREPLACE maps nothing where something already is.
-    let blocks = unsafe {
-        libc::mmap(
-            std::ptr::with_exposed_provenance_mut(WINDOW_END as usize),
-            TRAPPED_ABOVE,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE
-                | libc::MAP_ANONYMOUS
-                | libc::MAP_NORESERVE
-                | libc::MAP_FIXED_NOREPLACE,
-            -1,
-            0,
-        )
-    };
-    if blocks == libc::MAP_FAILED {
-        return Err(Error::last("keeping addresses free for signal stacks"));
+    for (start, length) in [
+        (WINDOW_END, TRAPPED_ABOVE),
+        (BLOCKS_START, 1 << BLOCKS_SHIFT),
+    ] {
+        // SAFETY: MAP_FIXED_NOREPLACE maps nothing where something already is.
+        let kept = unsafe {
+            libc::mmap(
+                std::ptr::with_exposed_provenance_mut(start as usize),
+                length,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE
+                    | libc::MAP_ANONYMOUS
+                    | libc::MAP_NORESERVE
+                    | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if kept == libc::MAP_FAILED {
+            return Err(Error::last("keeping addresses free for signal stacks"));
+        }
+        kept.expose_provenance();
     }
-    blocks.expose_provenance();
     *unused() = (0..BLOCK_COUNT).rev().collect();
     Ok(())
 }
@@ -592,7 +595,7 @@ impl Block {
 
     /// The address `offset` bytes into the block.
     fn at(&self, offset: usize) -> *mut c_void {
-        let start = WINDOW_END as usize + self.0 as usize * BLOCK_SIZE;
+        let start = BLOCKS_START as usize + self.0 as usize * BLOCK_SIZE;
         std::ptr::with_exposed_provenance_mut(start + offset)
     }
 
@@ -775,6 +778,12 @@ impl SignalStack {
                 stopped.word(8)
             )));
         }
+        // The next entry would take the guest to 64-bit code.
+        if cpu.registers.cs != CODE_SELECTOR {
+            return Err(Error::Unsupported(format!(
+                "a guest in 32-bit code at {rip:#x} (signal {signal})"
+            )));
+        }
         Ok(stopped)
     }
 }
@@ -867,13 +876,6 @@ impl Drop for Thread {
 /// ([`install_interrupt`]).
 pub(crate) struct InterruptibleThread(SignalStack);
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
-    )
-)]
 impl InterruptibleThread {
     /// Makes the calling thread one that can run guests.
     pub(crate) fn new() -> Result<Self> {
@@ -1014,13 +1016,6 @@ impl Drop for Armed {
 }
 
 /// Whether this host can make CPUID stop a guest.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "this is for processors of reverie-kvm's run loops, which this crate doesn't have"
-    )
-)]
 pub(crate) fn traps_cpuid() -> bool {
     Armed::allow_cpuid(true)
 }
@@ -1341,7 +1336,7 @@ mod tests {
         .join()
         .expect("run the second thread");
         for (start, size) in [here, there] {
-            assert_eq!(start as u64 >> BLOCKS_SHIFT, WINDOW_END >> BLOCKS_SHIFT);
+            assert_eq!(start as u64 >> BLOCKS_SHIFT, BLOCKS_START >> BLOCKS_SHIFT);
             assert!(size > 32 * 1024, "a signal stack of {size} bytes");
         }
         assert_ne!(here.0 / BLOCK_SIZE, there.0 / BLOCK_SIZE);
@@ -1522,6 +1517,26 @@ mod tests {
             run_to_the_end(&thread, &mut next);
             assert_eq!(next.registers.rax & ALL, 0, "the next guest's");
         }
+    }
+
+    /// The processor goes to 32-bit code on a far return to Linux's segment
+    /// for it. Nothing is mapped at this address there.
+    #[unsafe(naked)]
+    unsafe extern "C" fn goes_to_32_bit_code() {
+        naked_asm!("mov rsp, rdi", "push 0x23", "push 0x1000", "retfq")
+    }
+
+    #[test]
+    fn a_guest_in_32_bit_code_is_refused_by_name() {
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let mut stack = [0_u64; 16];
+        let top = stack.as_mut_ptr_range().end as u64;
+        let trap = run(&thread, &mut guest(goes_to_32_bit_code, top));
+        assert!(
+            matches!(&trap, Err(Error::Unsupported(what)) if what.contains("32-bit code at 0x1000")),
+            "{trap:?}"
+        );
     }
 
     #[test]
