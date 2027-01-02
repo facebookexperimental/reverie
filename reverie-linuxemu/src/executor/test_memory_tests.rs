@@ -2416,3 +2416,13 @@ fn a_second_provider_executor_needs_no_kvm_default() {
     executor.address_space = Some(memory);
     assert!(executor.address_space.is_some());
 }
+
+#[test]
+fn linuxemu_kvm_core_dependency_stays_named() {
+    // Entry, failure ownership, bootstrap geometry and host limits still
+    // live in KVM core, so removing the dependency would be a false claim.
+    // This case fails if memory handlers regain a concrete error bound.
+    let dispatch = include_str!("dispatch.rs");
+    assert!(!dispatch.contains("Error = crate::Error"));
+    assert!(dispatch.contains("RunMemoryError"));
+}
