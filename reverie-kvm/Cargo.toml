@@ -39,6 +39,9 @@ tracing = "0.1.41"
 
 [dev-dependencies]
 io-uring = "0.7.11"
+# The timer tests hold the timer kick back through native_test_support, as
+# the Buck test target's native-test-support variant does.
+reverie-kvm = { version = "0.5.8", path = ".", features = ["native-test-support"] }
 reverie-kvm-core = { version = "0.5.8", path = "../reverie-kvm-core", features = ["test-support"] }
 reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu", features = ["test-support"] }
 reverie-linuxemu-ext-procfs = { version = "0.5.8", path = "../reverie-linuxemu-ext-procfs" }

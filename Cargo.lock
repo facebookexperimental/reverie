@@ -1496,6 +1496,7 @@ dependencies = [
  "libc",
  "perf-event-open-sys",
  "reverie-core",
+ "reverie-kvm",
  "reverie-kvm-core",
  "reverie-linuxemu",
  "reverie-linuxemu-ext-procfs",
