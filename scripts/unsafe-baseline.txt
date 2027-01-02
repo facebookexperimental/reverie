@@ -308,13 +308,14 @@ reverie-inguest/src/trap/panic_report.rs 9
 reverie-inguest/src/trap/pkru.rs 6
 reverie-inguest/src/unsafe.rs 93
 reverie-kvm-core/src/entry.rs 2
-reverie-kvm-core/src/entry/signal.rs 13
+reverie-kvm-core/src/entry/signal.rs 12
 reverie-kvm-core/src/entry/vcpu_run.rs 14
 reverie-kvm-core/src/host_limits.rs 2
 reverie-kvm-core/src/memory.rs 28
 reverie-kvm-core/src/memory/shared_file.rs 12
 reverie-kvm-core/src/memory/vfork.rs 2
 reverie-kvm-core/src/syscall.rs 1
+reverie-kvm-core/src/unsafe.rs 3
 reverie-kvm-core/tests/support/alias_failure.rs 13
 reverie-kvm/src/clock.rs 35
 reverie-kvm/src/guest_probe.rs 22
@@ -605,7 +606,7 @@ outside reverie 196
 outside reverie-examples 44
 outside reverie-inguest 2056
 outside reverie-kvm 103
-outside reverie-kvm-core 87
+outside reverie-kvm-core 86
 outside reverie-linuxemu 767
 outside reverie-liteinst 1336
 outside reverie-liteinst-artifact 13
@@ -619,6 +620,7 @@ outside safeptrace 83
 justify experimental/nostd-print/src/unsafe.rs 1 P2 moves nostd-print's one unsafe operation, the raw write(2) system call to a standard stream, from src/lib.rs into src/unsafe.rs behind the safe sys_write; the crate's outside count falls from 1 to 0
 justify liteinst/jit/src/unsafe.rs 10 moves liteinst-jit plain-data byte views (JitData, libc::siginfo_t) from src/remote.rs and new x86-64 architectural reads (xgetbv(0) gated by xsave detection, rdtsc, rdtscp) for DynamicElfExecutable into src/unsafe.rs behind safe crate-internal wrappers; package outside count falls from 134 to 133
 justify reverie-inguest/src/unsafe.rs 93 exec attach adds credentials and file seals, raw calls through the gate, and the two calls at fixed addresses, each behind a safe API in this module; the check before an exec reads the program it names through two safe wrappers: one opens it close-on-exec after fstat and faccessat2 on the file found, the other is one pread into the caller's slice, and the kernel validates the one address that isn't a live local's; composed with the other pieces of the exec set, whose own reasons name the calls; composed with the other pieces of the exec set, whose own reasons name the calls
+justify reverie-kvm-core/src/unsafe.rs 3 the type of a handler of a host signal that takes a thread back from its guest, whose maker vouches that it may run at any point, and the two sigaction calls behind it; the outside count of reverie-kvm-core falls
 justify reverie-linuxemu/src/unsafe.rs 31 host_fadvise64 takes no pointers behind its safe wrapper; HostPty verifies 5:2 and exact slave identity before driving a terminal or sending a setter, while InheritedTty sends only four read-only queries to inherited character devices, and the package outside count falls; posix_fadvise on a descriptor the core resolved, plus the host identity reads admission uses, each behind a safe wrapper: getresuid and getresgid write three u32s through pointers this module owns, setfsuid and setfsgid with -1 take no pointer and change nothing, getgroups is bounded by its buffer, and the executable check reads fstat, fstatvfs and a size-0 fgetxattr on a live descriptor, with fchownat on an empty path; the package outside count does not rise; the launcher limit reader adds getrlimit into a zeroed rlimit it owns and setrlimit raising only this process soft descriptor limit; host_ficlone forwards FICLONE, which takes both descriptors by value and touches no memory; host_splice and host_pipe_capacity sit behind safe wrappers whose offsets are null, writable or deliberately unreadable, and the package's outside count doesn't rise; copy_file_range, tee and vmsplice join it behind safe wrappers; host_clone_descriptor lets an open wait with no table lock held
 justify reverie-liteinst/src/unsafe.rs 35 the alternate-stack delivery case's guest helpers sit in the package's unsafe module behind safe APIs: sigaltstack over owned 24-byte buffers, an all-zero sigaction, and a marker getppid with no memory operands; the lifecycle guest's counted loops and raw calls joined them behind safe APIs, and the package's outside count doesn't rise; the fixed-gate guest's filter loading, core limit and raw calls joined them behind safe APIs, and the package's outside count falls; the key-0 signal-gate rows' rseq unregister sits in the package's unsafe module behind a safe API beside the alternate-stack and lifecycle-clock helpers: two glibc symbol reads, ARCH_GET_FS into an owned buffer, and one rseq unregister of this thread's own area; the package's outside count doesn't rise; gate_write sends one write through the runtime's trusted gate, which no filter of the runtime's traps, over a live slice whose length it gives
 justify reverie-memory/src/unsafe.rs 4 auxv_page_size reads AT_PAGESZ with three raw syscalls into a stack buffer it owns because libc can run guest code in-guest, and madvise_populate_write fixes the syscall number and advice so the kernel decides every address a caller can name; no other syscall is reachable, and the package's outside count doesn't rise

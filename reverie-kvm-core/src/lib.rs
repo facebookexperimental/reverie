@@ -42,6 +42,7 @@ pub mod memory;
 pub mod provider_memory;
 pub mod supervisor_thread;
 pub mod syscall;
+mod r#unsafe;
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/alias_failure.rs"]

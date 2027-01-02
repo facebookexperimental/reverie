@@ -59,6 +59,7 @@ use super::protocol_failure;
 use crate::Result;
 #[cfg(any(test, feature = "test-support"))]
 use crate::error_ext::ErrorExt;
+use crate::host_signal::Handler;
 
 pub(super) const SIGNAL: libc::c_int = 64;
 
@@ -107,10 +108,6 @@ pub(super) fn participant_key() -> u64 {
     NEXT_PARTICIPANT_KEY.fetch_add(1, Ordering::Relaxed)
 }
 
-fn last_error(operation: &'static str) -> crate::Error {
-    failure(operation, std::io::Error::last_os_error())
-}
-
 fn install_handler() -> Result<()> {
     thread_local! {
         static VERIFIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -118,61 +115,35 @@ fn install_handler() -> Result<()> {
     if VERIFIED.get() {
         return Ok(());
     }
-    static INSTALL: OnceLock<std::result::Result<usize, i32>> = OnceLock::new();
+    static INSTALL: OnceLock<std::result::Result<(), i32>> = OnceLock::new();
     let result = INSTALL.get_or_init(|| {
-        // SAFETY: the supplied action storage is initialized and lives through
-        // each call. The handler performs no allocation or locking.
-        unsafe {
-            let mut old: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(SIGNAL, std::ptr::null(), &mut old) != 0 {
-                return Err(std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EIO));
-            }
-            // Free or ignored is taken, a handler is refused: the one rule
-            // for a host signal the backend reserves (`crate::host_signal`).
-            crate::host_signal::host_signal_reservable("64", old.sa_sigaction)?;
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = interrupt as *const () as usize;
-            // A kick that lands outside KVM_RUN must not fail an unrelated
-            // restartable host syscall on the vCPU thread.
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            if libc::sigaction(SIGNAL, &action, std::ptr::null_mut()) != 0 {
-                return Err(std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EIO));
-            }
-            // Retain the exact address passed to the kernel. In optimized
-            // builds the linker may fold this handler with another identical
-            // handler, while separate function-pointer materializations still
-            // name distinct symbols. Re-evaluating `interrupt as usize` below
-            // can therefore reject the disposition we just installed.
-            Ok(action.sa_sigaction)
-        }
+        let errno = |error: std::io::Error| error.raw_os_error().unwrap_or(libc::EIO);
+        let old = crate::r#unsafe::current_handler(SIGNAL).map_err(errno)?;
+        // Free or ignored is taken, a handler is refused: the one rule
+        // for a host signal the backend reserves (`crate::host_signal`).
+        crate::host_signal::host_signal_reservable("64", old)?;
+        // SAFETY: the handler only uses atomics of its own thread. It doesn't
+        // allocate or lock.
+        let handler = unsafe { Handler::new(interrupt) };
+        // A kick that lands outside KVM_RUN must not fail an unrelated
+        // restartable host syscall on the vCPU thread.
+        crate::host_signal::install_handler(SIGNAL, handler, libc::SA_RESTART).map_err(errno)
     });
-    let installed_handler = match result {
-        Ok(handler) => *handler,
-        Err(errno) => {
-            return Err(failure(
-                "reserve host signal 64",
-                std::io::Error::from_raw_os_error(*errno),
-            ));
-        }
-    };
+    if let Err(errno) = result {
+        return Err(failure(
+            "reserve host signal 64",
+            std::io::Error::from_raw_os_error(*errno),
+        ));
+    }
     // A default-disposition check cannot exclude a future foreign owner. The
     // lifetime reservation is an embedding contract; detect a visible change
     // at each thread's first entry rather than silently replacing a library's
     // handler. A change after that is not seen on that thread; its kicks would
     // then go uncounted, which a kicked entry's cleanup refuses.
-    unsafe {
-        let mut current: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(SIGNAL, std::ptr::null(), &mut current) != 0 {
-            return Err(last_error("query reserved host signal"));
-        }
-        if current.sa_sigaction != installed_handler {
-            return Err(protocol_failure("reserved host signal disposition changed"));
-        }
+    if !crate::host_signal::handler_in_place(SIGNAL)
+        .map_err(|error| failure("query reserved host signal", error))?
+    {
+        return Err(protocol_failure("reserved host signal disposition changed"));
     }
     VERIFIED.set(true);
     Ok(())

@@ -47,6 +47,8 @@ use reverie::SignalProcessId;
 use reverie::ThreadOwnership;
 use reverie::Tool;
 pub use reverie_kvm_core::bootstrap::VMCALL_SYSCALL_TRANSPORT;
+use reverie_kvm_core::host_signal::Handler;
+use reverie_kvm_core::host_signal::install_handler;
 
 use crate::Error;
 use crate::GuestMemory;
@@ -475,21 +477,12 @@ fn worker_interrupt_signal() -> libc::c_int {
 fn install_worker_interrupt_handler() -> Result<()> {
     static INSTALL_ERRNO: OnceLock<libc::c_int> = OnceLock::new();
     let errno = *INSTALL_ERRNO.get_or_init(|| {
-        // SAFETY: action is initialized before sigaction reads it. The handler
-        // performs no operations and exists only to make blocking syscalls
-        // return EINTR during KVM thread-group teardown.
-        unsafe {
-            let mut action = std::mem::zeroed::<libc::sigaction>();
-            action.sa_sigaction = interrupt_guest_worker as *const () as usize;
-            action.sa_flags = 0;
-            libc::sigemptyset(&mut action.sa_mask);
-            if libc::sigaction(worker_interrupt_signal(), &action, std::ptr::null_mut()) == 0 {
-                0
-            } else {
-                std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EIO)
-            }
+        // SAFETY: the handler performs no operations. It exists only to make
+        // blocking syscalls return EINTR during KVM thread-group teardown.
+        let handler = unsafe { Handler::new(interrupt_guest_worker) };
+        match install_handler(worker_interrupt_signal(), handler, 0) {
+            Ok(()) => 0,
+            Err(error) => error.raw_os_error().unwrap_or(libc::EIO),
         }
     });
     if errno == 0 {
