@@ -2133,6 +2133,11 @@ where
                     finish_ending(self, lease, (tid, pid), ending);
                 }
                 return;
+            } else if let Some(refusal) = copying_vfork_exec_refusal(number) {
+                drop(exec_route::take_exec_state());
+                guest.event.unsupported_refusal = Some(refusal);
+                guest.event.result = -i64::from(Errno::EOPNOTSUPP.into_raw());
+                return;
             } else if matches!(number, libc::SYS_execve | libc::SYS_execveat)
                 && let Some(refusal) = guest.exec_native_priority_refusal()
             {
@@ -3523,6 +3528,11 @@ impl<T: Tool, R: HostRuntime> InGuest<'_, T, R> {
             self.unsupported_refusal = Some(refusal);
             return Err(refusal.errno);
         }
+        if let Some(refusal) = copying_vfork_exec_refusal(number) {
+            drop(exec_route::take_exec_state());
+            self.unsupported_refusal = Some(refusal);
+            return Err(refusal.errno);
+        }
         // No filter-program screen (`forwarded_filter_program_refusal`) here:
         // native injection runs in the native domain, whose own filter
         // (`SeccompFilter::for_native_exec_domain`, which the native frontend
@@ -4265,6 +4275,23 @@ fn guest_perf_events_prctl_refusal(
          PR_TASK_PERF_EVENTS_ENABLE: they act on every perf event the guest \
          task owns, including the backend's per-thread RCB clock when armed",
     ))
+}
+
+/// The named refusal for an exec in a copying vfork's child that has no
+/// completion socket, on every route that could perform one. The attach
+/// route was already closed there (`exec_route::open`), but an armed
+/// exec watch or an admitted native route would have forwarded the exec
+/// and left the parent suspended through the whole new program, since
+/// exit is the only boundary its wait can see.
+fn copying_vfork_exec_refusal(number: i64) -> Option<reverie::UnsupportedRefusal> {
+    (matches!(number, libc::SYS_execve | libc::SYS_execveat) && exec_route::copying_vfork_child())
+        .then_some(reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Exec,
+            Errno::EOPNOTSUPP,
+            "the in-guest backend cannot exec in a copying vfork child that has no \
+         completion socket: its parent waits for the child's exit, so no exec \
+         route runs there",
+        ))
 }
 
 /// The birth identity of `pidfd`: its inode number, if it is a pidfs inode.
@@ -5611,7 +5638,14 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
     if let (Some(table), Some((slot, _, _))) = (crate::fork::lifecycle_table::table(), recorded) {
         table.issue_call(slot);
     }
-    let result = if let Some(hook) = CREATION_HOOK.get().copied() {
+    let hook = CREATION_HOOK.get().copied();
+    // A vfork's completion socket, made before the fork on either
+    // creation path (`protect::VforkCompletion`). `None` keeps the
+    // exit-only wait below, and the child then keeps its exec refusal.
+    let completion = (Some(number) == crate::arch::SYS_VFORK)
+        .then(|| super::protect::vfork_completion_pair(hook.is_some()))
+        .flatten();
+    let result = if let Some(hook) = hook {
         reported_creation(hook, number, args, guest_pkru)
     } else {
         let permissions = guest_pkru.as_ref().and_then(|value| **value);
@@ -5653,11 +5687,10 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         // immediately on return in both processes.
         let physical = if Some(number) == crate::arch::SYS_VFORK {
             // A real vfork child would run the instrumentation callback on the
-            // parent's shared stack. Use a COW fork and preserve vfork's parent
-            // suspension until the child exits. Exec remains fail-closed, so exit
-            // is the only supported vfork completion boundary for now. Only
-            // reachable where the table has fork (vfork is a clone shape on
-            // aarch64 and never takes this branch).
+            // parent's shared stack. Use a COW fork, and below, preserve
+            // vfork's parent suspension until the child's exec or exit closes
+            // its completion end. Only reachable where the table has fork
+            // (vfork is a clone shape on aarch64 and never takes this branch).
             let fork_nr = crate::arch::SYS_FORK.expect("vfork exists only beside fork");
             let quiesce = super::alloc::quiesce_for_fork();
             let physical =
@@ -5683,43 +5716,67 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
         // counter (`clock::initialize_rcb_clock`), before its first return
         // to guest code.
         crate::trap::set_paused_clock_descriptor(-1);
-        if Some(number) == crate::arch::SYS_VFORK {
-            // Its parent waits for it to exit: no exec route here.
-            exec_route::mark_copying_vfork_child();
-        }
+        // Every inherited completion end closes here, at the fork's
+        // return rather than in `finish_fork_child`, which a Tool
+        // handler that completes in its poll never reaches. This child
+        // keeps only its own vfork's writing end, if it has one.
+        super::protect::vfork_completion_in_fork_child(completion.as_ref());
+        exec_route::set_copying_vfork_child(
+            Some(number) == crate::arch::SYS_VFORK && completion.is_none(),
+        );
+    }
+    if result < 0
+        && let Some(pair) = &completion
+    {
+        super::protect::discard_vfork_completion(pair);
     }
     if Some(number) == crate::arch::SYS_VFORK && result > 0 {
-        // The exit-only wait takes the same mask the completion
-        // socket's wait does (`protect::block_signals_for_vfork_wait`).
-        // Under the signal-delivery gate that's the gate's runtime
-        // mask, left in force until the completion installs the
-        // guest's. With the gate off the block protects this wait and
-        // nothing after it, since the mask comes back inside the
-        // dispatch and a signal that arrived meanwhile runs its
-        // handler nested in the runtime then.
-        let _blocked = super::protect::block_signals_for_vfork_wait();
-        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        loop {
-            let waited = unsafe {
-                raw_syscall6(
-                    libc::SYS_waitid,
-                    [
-                        libc::P_PID as u64,
-                        result as u64,
-                        info.as_mut_ptr() as u64,
-                        (libc::WEXITED | libc::WNOWAIT) as u64,
-                        0,
-                        0,
-                    ],
-                )
-            };
-            if waited == -i64::from(libc::EINTR) {
-                continue;
+        // The two waits belong to two different children, and the pair
+        // decides which one this is before the fork. A child that had
+        // a pair wasn't marked above, so it may exec; its wait returns
+        // only at end of file and ends the process by name when the
+        // socket can't carry it, because waiting for that child's
+        // exit instead would hold the parent through the whole new
+        // program. A child with no pair kept its exec refusal on every
+        // route, so its exit is the only boundary it has and the wait
+        // this vfork always had is sound. `WNOWAIT` leaves the zombie
+        // for the guest's own wait, as the socket does.
+        if let Some(pair) = &completion {
+            super::protect::wait_for_vfork_completion(pair);
+        } else {
+            // The exit-only wait takes the same mask the completion
+            // socket's wait does
+            // (`protect::block_signals_for_vfork_wait`). Under the
+            // signal-delivery gate that's the gate's runtime mask,
+            // left in force until the completion installs the guest's.
+            // With the gate off the block protects this wait and
+            // nothing after it, since the mask comes back inside the
+            // dispatch and a signal that arrived meanwhile runs its
+            // handler nested in the runtime then.
+            let _blocked = super::protect::block_signals_for_vfork_wait();
+            let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            loop {
+                let waited = unsafe {
+                    raw_syscall6(
+                        libc::SYS_waitid,
+                        [
+                            libc::P_PID as u64,
+                            result as u64,
+                            info.as_mut_ptr() as u64,
+                            (libc::WEXITED | libc::WNOWAIT) as u64,
+                            0,
+                            0,
+                        ],
+                    )
+                };
+                if waited == -i64::from(libc::EINTR) {
+                    continue;
+                }
+                if waited < 0 {
+                    return waited;
+                }
+                break;
             }
-            if waited < 0 {
-                return waited;
-            }
-            break;
         }
     }
     if let (Some(table), Some((slot, child, _))) = (crate::fork::lifecycle_table::table(), recorded)
@@ -6580,7 +6637,8 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
 
     /// Offered where the launcher armed the exec route for this process
     /// (`exec_route`), on the ordinary route only (the native owner keeps
-    /// its own exec), and never in a copying vfork's child.
+    /// its own exec), and never in a copying vfork's child that has no
+    /// completion socket.
     fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
         if self.native.is_some() {
             return None;
@@ -6778,6 +6836,13 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                 crate::fork::lifecycle_table::refused(kind);
             }
             return Err(Errno::EOPNOTSUPP);
+        }
+        if let Some(refusal) = copying_vfork_exec_refusal(number) {
+            // Before every exec route, the native one included: this
+            // attempt's handoff and answer go with it.
+            drop(exec_route::take_exec_state());
+            self.unsupported_refusal = Some(refusal);
+            return Err(refusal.errno);
         }
         #[cfg(feature = "exec-native-injection")]
         if super::native_exec::is_exec(number) {
@@ -6998,6 +7063,10 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                 // does not receive EOPNOTSUPP here; nothing is forwarded.
                 self.event.unsupported_refusal = Some(refusal);
                 self.tail.set_result(-i64::from(refusal.errno.into_raw()));
+            } else if let Some(refusal) = copying_vfork_exec_refusal(number) {
+                drop(exec_route::take_exec_state());
+                self.event.unsupported_refusal = Some(refusal);
+                self.tail.set_result(-i64::from(refusal.errno.into_raw()));
             } else if !self.in_syscall_handler && is_exit_syscall(number) {
                 self.tail.set_exit(number, args);
             } else {
@@ -7070,6 +7139,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             } else {
                 self.tail.set_result(result);
             }
+        } else if let Some(refusal) = copying_vfork_exec_refusal(number) {
+            drop(exec_route::take_exec_state());
+            self.event.unsupported_refusal = Some(refusal);
+            self.tail
+                .set_result(-i64::from(Errno::EOPNOTSUPP.into_raw()));
         } else if matches!(number, libc::SYS_execve | libc::SYS_execveat)
             && let Some(refusal) = self.exec_tail_native_refusal()
         {
@@ -7430,6 +7504,10 @@ mod native_state_tests;
 #[cfg(test)]
 #[path = "ordinary_root_tests.rs"]
 mod ordinary_root_tests;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "vfork_completion_tests.rs"]
+mod vfork_completion_tests;
 
 #[cfg(test)]
 mod process_owner_tests {

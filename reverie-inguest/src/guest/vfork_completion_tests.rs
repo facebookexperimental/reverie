@@ -1,0 +1,467 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! The copying vfork's completion socket, driven through a real
+//! `ToolHost` whose Tool injects every call and whose exec watch is
+//! armed, so an exec forwards to the kernel. That route is the one a
+//! test process can arm without a launcher, and it's also the route
+//! that used to forward an exec the runtime had no business forwarding:
+//! with no completion socket the child now keeps its named refusal
+//! there too. The attach route crosses the same boundary by the same
+//! close-on-exec descriptor, but nothing here proves its launcher half.
+//!
+//! Each scenario makes the child block somewhere a wrong boundary can't
+//! pass. A parent that resumes only at exit never returns from the first
+//! test at all, since the new program waits for a byte only the resumed
+//! parent writes; the isolation backstop ends it and fails the test.
+
+use std::ffi::CString;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+
+use reverie::Subscription;
+
+use super::*;
+
+static LAST_REFUSAL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+struct Remote;
+impl Default for Remote {
+    fn default() -> Self {
+        panic!("test requires a remote global owner")
+    }
+}
+#[reverie::global_tool]
+impl GlobalTool for Remote {
+    type Config = u8;
+    type Request = ();
+    type Response = ();
+    async fn receive_rpc(&self, _: Pid, _: ()) {
+        panic!("test must not construct a local global owner")
+    }
+}
+
+#[derive(Default)]
+struct InjectingTool;
+
+#[reverie::tool]
+impl Tool for InjectingTool {
+    type GlobalState = Remote;
+    type ThreadState = ();
+
+    fn subscriptions(_config: &u8) -> Subscription {
+        Subscription::all_syscalls()
+    }
+
+    async fn handle_syscall_event<T: Guest<Self>>(
+        &self,
+        guest: &mut T,
+        syscall: Syscall,
+    ) -> Result<i64, Error> {
+        match guest.inject(syscall).await {
+            Ok(result) => Ok(result),
+            Err(errno) => {
+                *LAST_REFUSAL.lock().unwrap() =
+                    guest.take_unsupported_refusal().map(|r| r.diagnostic);
+                Err(errno.into())
+            }
+        }
+    }
+}
+
+struct Runtime;
+impl HostRuntime for Runtime {
+    fn fork_child_rebind(&self) {}
+    fn emit_stage(&self, _stage: &[u8]) {}
+    fn fork_child_reset(&self, _: &SyscallEvent) {}
+    fn cpuid_interception_enabled(&self) -> bool {
+        false
+    }
+    fn exit_process_stats(&self, _: Pid) -> io::Result<()> {
+        Ok(())
+    }
+    fn read_clock(&self) -> io::Result<u64> {
+        Ok(0)
+    }
+    fn signal_action_supported(&self, number: i64, args: [u64; 6]) -> bool {
+        super::super::signal::signal_action_supported(number, args)
+    }
+    fn reserved_signal_mask(&self) -> u64 {
+        0
+    }
+    fn exec_watch_armed(&self) -> bool {
+        true
+    }
+}
+
+type Host = ToolHost<InjectingTool, Runtime>;
+
+fn host() -> (Host, UnixStream) {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let config = reverie_rpc_transport::codec::encode(&0_u8).unwrap();
+    peer.write_all(&(config.len() as u32).to_be_bytes())
+        .unwrap();
+    peer.write_all(&config).unwrap();
+    let client = reverie_rpc_transport::BlockingRpcClient::from_connected_stream(
+        super::super::rpc::GuestRpcStream::from(client),
+        raw_pid(libc::SYS_gettid),
+    )
+    .unwrap();
+    let rpc = CoordinatorRpc::from_live_client("unused-vfork-test", client, |_, _| {
+        panic!("test hooks must not request reconnection")
+    })
+    .unwrap();
+    let pid = raw_pid(libc::SYS_getpid);
+    let selected = ToolConfiguration::<InjectingTool>::select(rpc.shared_config());
+    let subscriptions = selected.subscriptions().iter_syscalls().collect();
+    let tool = selected.new_process(pid);
+    (
+        ToolHost::with_configuration(tool, rpc, pid, selected, subscriptions, Runtime),
+        peer,
+    )
+}
+
+fn dispatch(host: &Host, number: i64, args: [u64; 6]) -> i64 {
+    let mut call = SyscallEvent {
+        number,
+        args,
+        instruction_pointer: 0,
+        result: -1,
+        context: 0,
+        stack_pointer: None,
+        dispatch: SyscallDispatch::InstalledHook,
+        guest_pkru: None,
+        unsupported_refusal: None,
+    };
+    // SAFETY: these are this thread's live syscall operands, as the
+    // neighbouring dispatch tests arrange, and the tool only injects
+    // the call it's given.
+    unsafe { host.dispatch(&mut call) };
+    call.result
+}
+
+fn pipe() -> [libc::c_int; 2] {
+    let mut ends = [-1; 2];
+    // SAFETY: pipe2 writes two descriptors into the array. No
+    // close-on-exec, since an execed program reads and writes these.
+    assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), 0) }, 0);
+    ends
+}
+
+fn write_all(fd: libc::c_int, bytes: &[u8]) {
+    // SAFETY: a live buffer and this test's own pipe.
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    assert_eq!(written, bytes.len() as isize);
+}
+
+fn read_exact(fd: libc::c_int, bytes: &mut [u8]) {
+    let mut done = 0;
+    while done < bytes.len() {
+        // SAFETY: the rest of a live buffer and this test's own pipe.
+        let read = unsafe { libc::read(fd, bytes[done..].as_mut_ptr().cast(), bytes.len() - done) };
+        assert!(read > 0, "pipe read returned {read}");
+        done += read as usize;
+    }
+}
+
+/// Whether nothing arrives on `fd` while this thread burns `millis`
+/// of its own CPU time, yielding as it goes. CPU time rather than a
+/// `poll` timeout, because these hosts are hot by design: wall time
+/// can pass with the parent never scheduled, and a parent that was
+/// wrongly resumed would then look suspended. A child that got that
+/// much CPU itself, and yielded throughout, gave a runnable parent
+/// every chance to write its byte.
+fn quiet_for(fd: libc::c_int, millis: u64) -> bool {
+    fn cpu_ns() -> u64 {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: this thread's CPU clock into a live local.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    }
+    let start = cpu_ns();
+    while cpu_ns() - start < millis * 1_000_000 {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd for this test's pipe, and a yield.
+        if unsafe { libc::poll(&mut poll, 1, 0) } != 0 {
+            return false;
+        }
+        unsafe { libc::sched_yield() };
+    }
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: as above.
+    unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+}
+
+fn die(code: i64) -> ! {
+    // SAFETY: the raw exit a scenario's child ends with.
+    unsafe { raw_syscall6(libc::SYS_exit_group, [code as u64, 0, 0, 0, 0, 0]) };
+    unreachable!()
+}
+
+fn wait_exit(child: i64, code: i32) {
+    let mut status = 0;
+    // SAFETY: waiting for the child the kernel named.
+    assert_eq!(
+        unsafe { libc::waitpid(child as i32, &mut status, 0) },
+        child as i32
+    );
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == code,
+        "child status {status:#x}, wanted exit {code}"
+    );
+}
+
+fn still_running(child: i64) -> bool {
+    let mut status = 0;
+    // SAFETY: a non-blocking wait for this test's direct child.
+    unsafe { libc::waitpid(child as i32, &mut status, libc::WNOHANG) == 0 }
+}
+
+/// Execs a shell that announces itself on descriptor 8, blocks for a
+/// line on 9, and exits 7. Returns only when the exec didn't happen,
+/// with its result.
+fn exec_blocking_shell(host: &Host, ready_write: libc::c_int, release_read: libc::c_int) -> i64 {
+    // Copies above the targets first, so a pipe that already sits at 8
+    // or 9 isn't clobbered by the other dup2.
+    // SAFETY: this test's own pipe ends and free target numbers.
+    let ready = unsafe { libc::fcntl(ready_write, libc::F_DUPFD, 40) };
+    let release = unsafe { libc::fcntl(release_read, libc::F_DUPFD, 40) };
+    assert!(ready >= 40 && release >= 40);
+    assert_eq!(unsafe { libc::dup2(ready, 8) }, 8);
+    assert_eq!(unsafe { libc::dup2(release, 9) }, 9);
+    exec(
+        host,
+        "/bin/sh",
+        &["sh", "-c", "printf R >&8; IFS= read -r x <&9; exit 7"],
+    )
+}
+
+fn exec(host: &Host, path: &str, argv: &[&str]) -> i64 {
+    let path = CString::new(path).unwrap();
+    let argv: Vec<CString> = argv.iter().map(|a| CString::new(*a).unwrap()).collect();
+    let mut pointers: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    pointers.push(std::ptr::null());
+    let pointers = Box::new(pointers);
+    let envp = Box::new([std::ptr::null::<libc::c_char>()]);
+    dispatch(
+        host,
+        libc::SYS_execve,
+        [
+            path.as_ptr() as u64,
+            pointers.as_ptr() as u64,
+            envp.as_ptr() as u64,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+
+#[test]
+fn a_vfork_parent_resumes_while_the_execed_program_still_runs() {
+    crate::run_isolated(
+        crate::isolated_name!(a_vfork_parent_resumes_while_the_execed_program_still_runs),
+        || {
+            // The reported creation path, pidfd included, since that's
+            // the one a Tool with a creation hook actually takes. Direct
+            // set, as the heap quiesce test does: only the registration
+            // API checks for an installed runtime filter.
+            static CREATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            fn counting(creation: PhysicalCreation) -> io::Result<()> {
+                if matches!(creation, PhysicalCreation::Created { .. }) {
+                    CREATED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            let _ = CREATION_HOOK.set(counting);
+            let (host, _peer) = host();
+            let (ready, release) = (pipe(), pipe());
+            let child = dispatch(&host, libc::SYS_vfork, [0; 6]);
+            if child == 0 {
+                let result = exec_blocking_shell(&host, ready[1], release[0]);
+                die(if result < 0 { 23 } else { 24 });
+            }
+            assert!(child > 0, "vfork failed with {child}");
+            // The new program has started, and it hasn't exited: the
+            // parent resumed at the exec, not at the exit. Its zombie is
+            // still the guest's to wait for below.
+            let mut byte = [0_u8; 1];
+            read_exact(ready[0], &mut byte);
+            assert_eq!(&byte, b"R");
+            assert!(still_running(child), "the execed program already ended");
+            write_all(release[1], b"go\n");
+            wait_exit(child, 7);
+            assert_eq!(CREATED.load(std::sync::atomic::Ordering::Acquire), 1);
+        },
+    );
+}
+
+#[test]
+fn a_failed_exec_keeps_the_vfork_parent_suspended_until_the_child_exits() {
+    crate::run_isolated(
+        crate::isolated_name!(a_failed_exec_keeps_the_vfork_parent_suspended_until_the_child_exits),
+        || {
+            let (host, _peer) = host();
+            let resumed = pipe();
+            let child = dispatch(&host, libc::SYS_vfork, [0; 6]);
+            if child == 0 {
+                let result = exec(&host, "/nonexistent-vfork-program", &["missing"]);
+                if result != -i64::from(libc::ENOENT) {
+                    die(23);
+                }
+                // A notice sent before executing would have resumed the
+                // parent by now, and its byte would be here.
+                die(if quiet_for(resumed[0], 500) { 42 } else { 24 });
+            }
+            assert!(child > 0, "vfork failed with {child}");
+            write_all(resumed[1], b"R");
+            wait_exit(child, 42);
+        },
+    );
+}
+
+#[test]
+fn a_grandchild_forked_before_the_exec_does_not_hold_the_parent() {
+    crate::run_isolated(
+        crate::isolated_name!(a_grandchild_forked_before_the_exec_does_not_hold_the_parent),
+        || {
+            let (host, _peer) = host();
+            let (ready, release, grandchild_release, report) = (pipe(), pipe(), pipe(), pipe());
+            let child = dispatch(&host, libc::SYS_vfork, [0; 6]);
+            if child == 0 {
+                let grandchild = dispatch(&host, libc::SYS_fork, [0; 6]);
+                if grandchild == 0 {
+                    let mut byte = [0_u8; 1];
+                    read_exact(grandchild_release[0], &mut byte);
+                    die(9);
+                }
+                if grandchild < 0 {
+                    die(23);
+                }
+                write_all(report[1], &(grandchild as i32).to_ne_bytes());
+                let result = exec_blocking_shell(&host, ready[1], release[0]);
+                die(if result < 0 { 24 } else { 25 });
+            }
+            assert!(child > 0, "vfork failed with {child}");
+            let mut pid = [0_u8; 4];
+            read_exact(report[0], &mut pid);
+            let grandchild = i32::from_ne_bytes(pid);
+            // SAFETY: a liveness probe for the pid the child reported.
+            assert_eq!(
+                unsafe { libc::kill(grandchild, 0) },
+                0,
+                "grandchild is gone"
+            );
+            let mut byte = [0_u8; 1];
+            read_exact(ready[0], &mut byte);
+            assert!(still_running(child));
+            write_all(grandchild_release[1], b"g");
+            write_all(release[1], b"go\n");
+            wait_exit(child, 7);
+        },
+    );
+}
+
+#[test]
+fn a_nested_vfork_releases_each_parent_at_its_own_boundary() {
+    crate::run_isolated(
+        crate::isolated_name!(a_nested_vfork_releases_each_parent_at_its_own_boundary),
+        || {
+            let (host, _peer) = host();
+            let (ready, release, report) = (pipe(), pipe(), pipe());
+            let child = dispatch(&host, libc::SYS_vfork, [0; 6]);
+            if child == 0 {
+                // This child holds its inherited end beside the new pair.
+                let inner = dispatch(&host, libc::SYS_vfork, [0; 6]);
+                if inner == 0 {
+                    let result = exec_blocking_shell(&host, ready[1], release[0]);
+                    die(if result < 0 { 23 } else { 24 });
+                }
+                if inner < 0 || !still_running(inner) {
+                    die(25);
+                }
+                write_all(report[1], &(inner as i32).to_ne_bytes());
+                die(31);
+            }
+            assert!(child > 0, "vfork failed with {child}");
+            let mut pid = [0_u8; 4];
+            read_exact(report[0], &mut pid);
+            let inner = i32::from_ne_bytes(pid);
+            let mut byte = [0_u8; 1];
+            read_exact(ready[0], &mut byte);
+            // SAFETY: a liveness probe for the pid the middle child reported.
+            assert_eq!(unsafe { libc::kill(inner, 0) }, 0, "inner program is gone");
+            write_all(release[1], b"go\n");
+            wait_exit(child, 31);
+        },
+    );
+}
+
+#[test]
+fn a_full_descriptor_table_keeps_the_exit_wait_and_the_named_refusal() {
+    crate::run_isolated(
+        crate::isolated_name!(a_full_descriptor_table_keeps_the_exit_wait_and_the_named_refusal),
+        || {
+            let (host, _peer) = host();
+            let resumed = pipe();
+            // Linux vforks happily with no descriptor to spare. Fill the
+            // table under a lowered soft limit, above every number this
+            // process already holds.
+            let highest = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| e.unwrap().file_name().to_str().unwrap().parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: a live rlimit for this process's own limit.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            limit.rlim_cur = (highest + 32).max(256).min(limit.rlim_max);
+            // SAFETY: lowering this process's soft limit only.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            // SAFETY: duplicating stdin until the kernel refuses.
+            while unsafe { libc::dup(0) } >= 0 {}
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EMFILE)
+            );
+
+            let child = dispatch(&host, libc::SYS_vfork, [0; 6]);
+            if child == 0 {
+                let result = exec(&host, "/bin/sh", &["sh", "-c", "exit 7"]);
+                let named = LAST_REFUSAL
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|d| d.contains("no completion socket"));
+                if result != -i64::from(libc::EOPNOTSUPP) || !named {
+                    die(23);
+                }
+                die(if quiet_for(resumed[0], 300) { 42 } else { 24 });
+            }
+            assert!(child > 0, "a full table mustn't fail the vfork: {child}");
+            write_all(resumed[1], b"R");
+            wait_exit(child, 42);
+        },
+    );
+}

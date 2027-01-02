@@ -774,8 +774,6 @@ fn close_completion_duplicate(index: usize, fd: libc::c_int) -> bool {
 /// other end to end of file. A failed exec closes nothing, so the parent
 /// stays suspended, exactly as Linux leaves it.
 #[cfg(feature = "coordinator-rpc")]
-// The host that calls this lands in the next diff of the stack.
-#[allow(dead_code)]
 pub(crate) struct VforkCompletion {
     reading: usize,
     writing: usize,
@@ -817,8 +815,6 @@ pub(crate) struct VforkCompletion {
 /// than a pipe matters for the reason [`reserve_tool_output_fd`] gives:
 /// the guest can't reopen it through `/proc/self/fd`.
 #[cfg(feature = "coordinator-rpc")]
-// The host that calls this lands in the next diff of the stack.
-#[allow(dead_code)]
 pub(crate) fn vfork_completion_pair(leave_spare: bool) -> Option<VforkCompletion> {
     let _blocked = block_all_signals().ok()?;
     let _quiesce = super::alloc::quiesce_for_fork();
@@ -971,8 +967,6 @@ fn close_vfork_completion_slot_locked(index: usize) -> bool {
 /// Gives up both ends of a pair that won't be waited on, as a fork that
 /// failed leaves it.
 #[cfg(feature = "coordinator-rpc")]
-// The host that calls this lands in the next diff of the stack.
-#[allow(dead_code)]
 pub(crate) fn discard_vfork_completion(pair: &VforkCompletion) {
     let blocked = block_all_signals().ok();
     let _quiesce = blocked.as_ref().map(|_| super::alloc::quiesce_for_fork());
@@ -1002,8 +996,6 @@ fn discard_vfork_completion_locked(pair: &VforkCompletion) {
 /// may have copied the count in the middle of a sibling's close.
 /// Threads share the table and need nothing.
 #[cfg(feature = "coordinator-rpc")]
-// The host that calls this lands in the next diff of the stack.
-#[allow(dead_code)]
 pub(crate) fn vfork_completion_in_fork_child(own: Option<&VforkCompletion>) {
     let _blocked = block_all_signals().ok();
     for index in 0..VFORK_COMPLETION_CAPACITY {
@@ -1075,8 +1067,6 @@ pub(crate) fn vfork_completion_in_fork_child(own: Option<&VforkCompletion>) {
 /// change leaves the wait as it found it, since there's no other wait
 /// to fall back to.
 #[cfg(feature = "coordinator-rpc")]
-// The host that calls this lands in the next diff of the stack.
-#[allow(dead_code)]
 pub(crate) fn wait_for_vfork_completion(pair: &VforkCompletion) {
     let _blocked = block_signals_for_vfork_wait();
     if !close_vfork_completion_slot(pair.writing) {

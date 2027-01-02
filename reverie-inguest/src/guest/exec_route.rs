@@ -80,10 +80,12 @@ struct Route {
 
 static ROUTE: OnceLock<Route> = OnceLock::new();
 
-/// Set in the child of a copying vfork. Its parent waits for the child to
-/// exit (the copying vfork's only completion boundary), so an exec the child
-/// completed would leave the parent waiting through the whole new program;
-/// the route stays closed there and the exec keeps its refusal.
+/// Set in the child of a copying vfork that has no completion socket
+/// (a full descriptor table, say), so its parent can only wait for it to
+/// exit. An exec there would leave the parent waiting through the whole
+/// new program, so every exec route stays closed and the exec keeps its
+/// named refusal. A child whose pair exists isn't marked: the kernel
+/// closes its end at the exec and releases the parent then.
 static COPYING_VFORK_CHILD: AtomicBool = AtomicBool::new(false);
 
 /// What the Tool set for a thread's next exec, with that thread's ID. Linux lets
@@ -336,9 +338,19 @@ fn answer_page(
     page
 }
 
-/// Called in the child of a copying vfork.
-pub(crate) fn mark_copying_vfork_child() {
-    COPYING_VFORK_CHILD.store(true, Ordering::Release);
+/// Whether this process is a copying vfork's child with no completion
+/// socket, whose parent waits for its exit.
+pub(crate) fn copying_vfork_child() -> bool {
+    COPYING_VFORK_CHILD.load(Ordering::Acquire)
+}
+
+/// Settled in every fork child, before anything else runs in it: marked
+/// only when this creation was a vfork with no completion socket. The
+/// explicit store matters as much as the mark, since a grandchild of a
+/// marked child inherits the flag although nobody waits for its exit,
+/// and its own exec is ordinary.
+pub(crate) fn set_copying_vfork_child(marked: bool) {
+    COPYING_VFORK_CHILD.store(marked, Ordering::Release);
 }
 
 /// In a fork child, forgets what the Tool set for the next exec of its parent
