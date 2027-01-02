@@ -2941,7 +2941,8 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     /// Grows the stack down to `address`, as Linux does when a program touches
     /// memory below its stack, or the kernel does it for a system call or a
     /// signal. Returns whether the stack grew. It doesn't grow past the
-    /// process's soft stack limit.
+    /// process's soft stack limit, or past the room there is for it where a
+    /// Tool keeps that limit.
     ///
     /// A backend calls this for a page fault and for a signal's frame, and
     /// [`Self::grow_stack_for_call`] before a system call, if it places its
@@ -2971,8 +2972,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             .resource_limits
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .stack
-            .current;
+            .largest_stack(self.state.extension_table.identity().is_none());
         let end = view.user_address_end();
         let lowest = end.saturating_sub(limit & !(PAGE_SIZE - 1));
         // The stack grows into what is free right below it.

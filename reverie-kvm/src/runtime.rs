@@ -8589,6 +8589,9 @@ impl KvmBackend {
                         let Some(fault) = self.capture_user_trap(executor)? else {
                             return Err(self.static_elf_halt_error()?);
                         };
+                        if self.try_resume_stack_growth(executor, &fault)? {
+                            continue;
+                        }
                         fault.prepare_delivery(executor);
                         executor.set_current_user_stack_pointer(fault.registers.rsp);
                         let pending = self
@@ -8736,6 +8739,7 @@ impl KvmBackend {
                 // return register file here only to read that field cost a
                 // second admitted copy of the frame read_from just copied.
                 executor.set_current_user_stack_pointer(registers.rsp);
+                self.grow_user_stack_for_call(executor, registers.rsp)?;
                 if request.number() == libc::SYS_rt_sigreturn as u64 {
                     // `rt_sigreturn` is backend-owned: its apparent syscall result
                     // is the register file restored from the guest frame, not an

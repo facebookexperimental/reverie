@@ -935,6 +935,16 @@ impl ResourceLimits {
         }
     }
 
+    /// How large the process's stack may get. A Tool that hosts the run
+    /// answers `prlimit64` itself, so the program's limit isn't known here
+    /// then, and only the room for the stack counts.
+    pub(crate) fn largest_stack(&self, hosted_by_tool: bool) -> u64 {
+        match self.stack_room {
+            Some(room) if hosted_by_tool => room,
+            _ => self.stack.current,
+        }
+    }
+
     /// What a guest reads for `resource`, or `None` where Linux gives
     /// EINVAL.
     pub fn get(&self, resource: i32) -> Option<ResourceLimit> {

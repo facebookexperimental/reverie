@@ -6511,8 +6511,12 @@ mod tests {
         let (dir, image) = interpreted_pie("grows", 0, 0x3000, PAGE_SIZE);
         let placement = Placement::host(END).unwrap();
         let mut memory = GuestMemory::placed(0, 256 << 20, placement).unwrap();
-        let loaded = load(&mut memory, &image).unwrap();
+        let mut loaded = load(&mut memory, &image).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        // No Tool hosts this run, so the program's limit is the one here.
+        let launcher = crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]);
+        let table = crate::extension::ExtensionTableBuilder::standalone(launcher).build();
+        loaded.set_table_for_test(std::sync::Arc::new(table));
         memory.enable_user_access();
         let limits = loaded.resource_limits.clone();
         let mut executor =
@@ -6577,6 +6581,29 @@ mod tests {
             .unwrap();
         limits.lock().unwrap().stack.current = 8 * MIB;
         assert_eq!(call(other), lowest);
+    }
+
+    /// A Tool that hosts the run answers `prlimit64` itself. So the stack grows
+    /// past the limit that is known here, as far as there is room.
+    #[test]
+    fn a_stack_whose_limit_a_tool_keeps_grows_to_its_room() {
+        use reverie_kvm_core::memory::Placement;
+
+        use crate::executor::ElfExecutor;
+
+        const END: u64 = Placement::LOWEST_HOST_END;
+        const LOWEST: u64 = END - 64 * 1024 * 1024;
+        let (dir, image) = interpreted_pie("room", 0, 0x3000, PAGE_SIZE);
+        let placement = Placement::host(END).unwrap();
+        let mut memory = GuestMemory::placed(0, 256 << 20, placement).unwrap();
+        let loaded = load(&mut memory, &image).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        memory.enable_user_access();
+        let mut executor =
+            ElfExecutor::with_output_and_system_identity(loaded, None, SystemIdentity::default());
+        assert!(!executor.grow_stack(&memory, LOWEST - 1).unwrap());
+        assert!(executor.grow_stack(&memory, LOWEST).unwrap());
+        assert_eq!(executor.state.stack_window.start, LOWEST);
     }
 
     /// An interpreted PIE main image loads where Linux loads it, ELF_ET_DYN_BASE,

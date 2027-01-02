@@ -343,6 +343,86 @@ std::arch::global_asm!(
     "9: mov eax, 15",
     "syscall",
     "guest_threads_end:",
+    // Uses more of its stack than Linux maps when a program starts, in the
+    // three ways that make a stack grow: it writes far below its stack
+    // pointer, a system call writes at a stack pointer that has moved far
+    // down, and so does a signal's frame. For that last one the stack pointer
+    // is 192 bytes above a multiple of 128 KiB, the step by which the stack
+    // grew for the call before, so only the frame needs the next step. Then a
+    // system call writes below such a multiple, where a function that calls no
+    // other keeps its variables. Last it raises its stack limit, as gcc does,
+    // and writes further down than the old one. Writes what all of them left.
+    "guest_stack:",
+    "lea rbx, [rsp - 0x100000]",
+    "mov qword ptr [rbx], 0x1111",
+    "sub rsp, 0x200000",
+    "mov rdi, rsp",
+    "mov eax, 63",
+    "syscall",
+    "mov r12, rax",
+    "mov r13, [rsp]",
+    "sub rsp, 64",
+    "lea rax, [rip + 2f]",
+    "mov [rsp], rax",
+    "mov qword ptr [rsp + 8], 0x04000000",
+    "lea rax, [rip + 3f]",
+    "mov [rsp + 16], rax",
+    "mov qword ptr [rsp + 24], 0",
+    "mov edi, 10",
+    "mov rsi, rsp",
+    "xor edx, edx",
+    "mov r10d, 8",
+    "mov eax, 13",
+    "syscall",
+    "mov r14, rsp",
+    "sub rsp, 0x100000",
+    "and rsp, -0x20000",
+    "add rsp, 192",
+    "mov eax, 39",
+    "syscall",
+    "mov edi, eax",
+    "mov esi, 10",
+    "mov eax, 62",
+    "syscall",
+    "lea rsp, [r14 - 0x200000]",
+    "and rsp, -0x20000",
+    "xor edi, edi",
+    "xor esi, esi",
+    "lea rdx, [rsp - 8]",
+    "mov r10d, 8",
+    "mov eax, 14",
+    "syscall",
+    "mov rsp, r14",
+    "mov [rsp + 32], rax",
+    "mov qword ptr [rsp], 0x4000000",
+    "mov qword ptr [rsp + 8], -1",
+    "xor edi, edi",
+    "mov esi, 3",
+    "mov rdx, rsp",
+    "xor r10d, r10d",
+    "mov eax, 302",
+    "syscall",
+    "lea rdx, [rsp - 0xc00000]",
+    "mov qword ptr [rdx], 0x3333",
+    "mov rax, [rdx]",
+    "mov [rsp + 40], rax",
+    "mov rax, [rbx]",
+    "mov [rsp], rax",
+    "mov [rsp + 8], r12",
+    "mov [rsp + 16], r13",
+    "mov rsi, rsp",
+    "mov edx, 48",
+    "mov edi, 1",
+    "mov eax, 1",
+    "syscall",
+    "xor edi, edi",
+    "mov eax, 231",
+    "syscall",
+    "2: mov qword ptr [r14 + 24], 0x2222",
+    "ret",
+    "3: mov eax, 15",
+    "syscall",
+    "guest_stack_end:",
     // Starts four threads that compute for good, and exits once all do.
     "guest_crowd:",
     "xor edi, edi",
@@ -408,6 +488,7 @@ guests! {
     forks_and_waits: guest_fork..guest_fork_end;
     takes_a_signal: guest_signal..guest_signal_end;
     has_a_thread_that_computes: guest_threads..guest_threads_end;
+    uses_much_stack: guest_stack..guest_stack_end;
     exits_while_threads_compute: guest_crowd..guest_crowd_end;
     writes_past_its_stack: guest_stray..guest_stray_end;
 }
@@ -495,6 +576,10 @@ impl Tool for Recorder {
         record(guest, format!("call {syscall:?}")).await;
         if matches!(syscall, Syscall::Exit(_) | Syscall::ExitGroup(_)) {
             guest.tail_inject(syscall).await
+        }
+        // LinuxEmu doesn't learn of a limit that a Tool keeps itself.
+        if matches!(syscall, Syscall::Prlimit64(_)) {
+            return Ok(0);
         }
         let result = guest.inject(syscall).await;
         record(guest, format!("{} = {result:?}", syscall.name())).await;
@@ -585,44 +670,49 @@ static PROCESSORS: LazyLock<Arc<Processors>> = LazyLock::new(|| {
     Arc::new(Processors::new().expect("reserve the window"))
 });
 
-/// Runs `program` on the processor that `backend` has, with `arguments`.
-fn run(mut backend: KvmBackend, program: &[u8], arguments: &[&str], directory: &Path) -> Shown {
-    backend
-        .install_static_elf_with_context(program, arguments, &[], directory)
-        .expect("load the guest");
+/// Does `work` on a thread with the stack that a guest's run needs.
+fn on_a_guests_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(KVM_SUPERVISOR_THREAD_STACK_BYTES)
-            .spawn_scoped(scope, || {
-                let run = backend.run_static_elf_with_tool::<Recorder>((), true);
-                let (events, code, stdout, stderr) =
-                    futures::executor::block_on(run).expect("run the guest");
-                let mut threads = BTreeMap::<i32, Vec<String>>::new();
-                for (thread, event) in events.0.into_inner().unwrap() {
-                    threads.entry(thread).or_default().push(event);
-                }
-                Shown {
-                    events: threads,
-                    code,
-                    stdout,
-                    stderr,
-                }
-            })
+            .spawn_scoped(scope, work)
             .expect("start the guest's thread")
             .join()
             .expect("the guest's thread")
     })
 }
 
+/// Runs `program` on the processor that `backend` has, with `arguments`.
+fn run(mut backend: KvmBackend, program: &[u8], arguments: &[&str], directory: &Path) -> Shown {
+    backend
+        .install_static_elf_with_context(program, arguments, &[], directory)
+        .expect("load the guest");
+    on_a_guests_thread(|| {
+        let run = backend.run_static_elf_with_tool::<Recorder>((), true);
+        let (events, code, stdout, stderr) =
+            futures::executor::block_on(run).expect("run the guest");
+        let mut threads = BTreeMap::<i32, Vec<String>>::new();
+        for (thread, event) in events.0.into_inner().unwrap() {
+            threads.entry(thread).or_default().push(event);
+        }
+        Shown {
+            events: threads,
+            code,
+            stdout,
+            stderr,
+        }
+    })
+}
+
+/// A backend whose guests run in the window.
+fn in_the_window() -> KvmBackend {
+    KvmBackend::new_hosted(MEMORY_BYTES, PLACEMENT, None, PROCESSORS.clone())
+        .expect("make a backend without a virtual machine")
+}
+
 /// Runs `program` in the window.
 fn run_in_the_window(program: &[u8], arguments: &[&str]) -> Shown {
-    let backend = KvmBackend::new_hosted(MEMORY_BYTES, PLACEMENT, None, PROCESSORS.clone());
-    run(
-        backend.expect("make a backend without a virtual machine"),
-        program,
-        arguments,
-        &std::env::temp_dir(),
-    )
+    run(in_the_window(), program, arguments, &std::env::temp_dir())
 }
 
 /// Runs `program` in the window and on KVM, compares all that both show, and
@@ -783,6 +873,31 @@ fn a_guest_whose_thread_computes_while_another_sends_it_a_signal() {
     assert_eq!(shown.events.len(), 2, "two threads");
     assert_eq!(count(&shown, "signal "), 1);
     assert_eq!(shown.stdout, said_by_both_threads([0, 0]));
+}
+
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_whose_stack_grows_far() {
+    let shown = compare(&uses_much_stack(), &["stack"]);
+    let (words, _) = shown.stdout.as_chunks::<8>();
+    // The word it wrote, uname's result and the start of what that wrote, the
+    // word its signal handler wrote, the result of the call that writes below
+    // its stack pointer, and the word furthest down.
+    let system = u64::from_le_bytes(*b"Linux\0\0\0");
+    let left = [0x1111, 0, system, 0x2222, 0, 0x3333];
+    assert_eq!(words, left.map(u64::to_le_bytes));
+    assert_eq!(count(&shown, "signal "), 1);
+    // A guest without a Tool has a run loop of its own.
+    let mut backend = in_the_window();
+    backend
+        .install_static_elf_with_context(&uses_much_stack(), &["stack"], &[], &std::env::temp_dir())
+        .expect("load the guest");
+    let (code, stdout, _) =
+        on_a_guests_thread(|| backend.run_static_elf_captured()).expect("run the guest");
+    assert_eq!((code, stdout), (0, shown.stdout));
 }
 
 /// The threads that compute take turns in the window, so most of them wait for

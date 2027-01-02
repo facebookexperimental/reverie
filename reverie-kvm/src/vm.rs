@@ -6310,6 +6310,43 @@ impl KvmBackend {
         }))
     }
 
+    /// Grows the guest's stack down to `address`, as Linux does where a guest
+    /// or the kernel itself needs more of it. Returns whether it grew. A memory
+    /// with a virtual machine's layout has the whole stack from the start.
+    pub(crate) fn grow_user_stack(&self, executor: &mut ElfExecutor, address: u64) -> Result<bool> {
+        match self.memory.placement() {
+            Placement::Machine => Ok(false),
+            Placement::Host(_) => executor.grow_stack(&self.memory, address),
+        }
+    }
+
+    /// As [`Self::grow_user_stack`], for a system call that the guest makes
+    /// with the stack pointer `pointer`.
+    pub(crate) fn grow_user_stack_for_call(
+        &self,
+        executor: &mut ElfExecutor,
+        pointer: u64,
+    ) -> Result<()> {
+        match self.memory.placement() {
+            Placement::Machine => Ok(()),
+            Placement::Host(_) => executor.grow_stack_for_call(&self.memory, pointer),
+        }
+    }
+
+    /// Lets the guest go on after `fault` if that was a page fault that only
+    /// made its stack grow.
+    pub(crate) fn try_resume_stack_growth(
+        &mut self,
+        executor: &mut ElfExecutor,
+        fault: &UserTrap,
+    ) -> Result<bool> {
+        let grew = fault.vector == 14 && self.grow_user_stack(executor, fault.address)?;
+        if grew {
+            fault.resume_user(self, fault.registers)?;
+        }
+        Ok(grew)
+    }
+
     // TODO-HUMAN-REVIEW(PR-202): Review the narrowly matched VMware backdoor probe emulation.
     pub(crate) fn try_resume_vmware_backdoor_probe(&mut self) -> Result<bool> {
         let Some(exception) = self.static_elf_exception()? else {
@@ -6631,6 +6668,7 @@ impl KvmBackend {
             executor.force_frame_failure_exit();
             return Ok(None);
         }
+        self.grow_user_stack(executor, layout.frame_address)?;
         let xsave = if let HandlerEntry::Fault(fault) = entry {
             XsaveImage::from_kvm(&fault.xsave, self.xsave_compacted)
         } else {
@@ -7234,6 +7272,7 @@ impl KvmBackend {
                             None,
                         )?;
                         executor.set_current_user_stack_pointer(userspace.rsp);
+                        self.grow_user_stack_for_call(executor, userspace.rsp)?;
                         let result =
                             match self.execute_guest_syscall(executor, &request, &self.memory.clone()).await
                             {
@@ -7268,6 +7307,9 @@ impl KvmBackend {
                     let Some(fault) = self.capture_user_trap(executor)? else {
                         return Err(self.static_elf_halt_error()?);
                     };
+                    if self.try_resume_stack_growth(executor, &fault)? {
+                        continue;
+                    }
                     fault.prepare_delivery(executor);
                     // The fault's synchronous signal first, as Linux's
                     // get_signal selects it, then every other eligible
