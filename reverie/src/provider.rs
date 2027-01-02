@@ -105,6 +105,8 @@ pub use memory::MappingIdentity;
 pub use memory::MappingRecords;
 pub use memory::MappingRuns;
 pub use memory::Mappings;
+pub use memory::MemoryError;
+pub use memory::MemoryFailure;
 pub use memory::Permissions;
 pub use memory::Placement;
 pub use memory::PrivatePlan;

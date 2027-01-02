@@ -945,9 +945,7 @@ fn stage_guest_write<M: GuestMemoryAccess<Error = crate::Error>>(
     let mut bytes = vec![0; length];
     let prefix = match memory.copy_from_user_prefix(address, &mut bytes) {
         Ok(prefix) => prefix,
-        Err(
-            crate::Error::InvalidGuestAddress { .. } | crate::Error::GuestMemoryAccessDenied { .. },
-        ) => 0,
+        Err(error) if reverie::provider::MemoryError::is_guest_fault(&error) => 0,
         Err(_) => return Err(negative_errno(libc::EFAULT)),
     };
     // An O_DIRECT write must reach the host from a buffer with the

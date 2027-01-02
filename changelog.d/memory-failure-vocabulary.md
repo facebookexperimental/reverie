@@ -1,0 +1,1 @@
+- reverie-core: memory owners can classify failures as guest faults, invalid addresses, mapping failures, shared-file or vfork refusals, and host allocation failures without exposing their concrete error type.

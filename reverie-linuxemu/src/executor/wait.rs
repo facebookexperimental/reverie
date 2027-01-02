@@ -82,10 +82,9 @@ pub(super) fn preflight_wait_scalar_outputs<M: GuestMemoryAccess<Error = crate::
         }
         match memory.preflight_atomic_store(field, 4) {
             Ok(()) => {}
-            Err(
-                crate::Error::InvalidGuestAddress { .. }
-                | crate::Error::GuestMemoryAccessDenied { .. },
-            ) => return Ok(()),
+            Err(error) if reverie::provider::MemoryError::is_guest_fault(&error) => {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         }
     }

@@ -690,3 +690,65 @@ impl Error {
         )
     }
 }
+
+impl reverie::provider::MemoryError for Error {
+    fn memory_failure(&self) -> Option<reverie::provider::MemoryFailure> {
+        use reverie::provider::MemoryFailure;
+        Some(match self {
+            Self::GuestMemoryAccessDenied { .. } => MemoryFailure::GuestFault,
+            Self::InvalidGuestAddress { .. } => {
+                MemoryFailure::InvalidAddress
+            }
+            Self::InvalidMemoryLayout { .. }
+            | Self::MemoryMapping(_)
+            | Self::SynchronousMmuUnsupported
+            | Self::MappingPublicationGateMismatch
+            | Self::WriteAliasCleanup { .. } => MemoryFailure::Mapping,
+            Self::SharedFileCapability { .. }
+            | Self::UnsupportedSharedFile { .. }
+            | Self::SharedFileCopy { .. } => MemoryFailure::SharedFileCapability,
+            Self::VforkChildCapability { .. } => MemoryFailure::VforkCapability,
+            Self::HostAllocation { .. } => MemoryFailure::HostAllocation,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod memory_failure_tests {
+    use reverie::provider::MemoryError;
+    use reverie::provider::MemoryFailure;
+
+    use super::*;
+
+    #[test]
+    fn memory_vocabulary_keeps_refusals_out_of_guest_faults() {
+        let cases = [
+            (Error::GuestMemoryAccessDenied { address: 1, length: 2 }, MemoryFailure::GuestFault, true),
+            (Error::InvalidGuestAddress { address: 1, length: 2, guest_base: 0, guest_end: 3 }, MemoryFailure::InvalidAddress, true),
+            (Error::SynchronousMmuUnsupported, MemoryFailure::Mapping, false),
+            (Error::SharedFileCapability { operation: "copy", reason: "test" }, MemoryFailure::SharedFileCapability, false),
+            (Error::UnsupportedSharedFile { operation: "copy", reason: "test" }, MemoryFailure::SharedFileCapability, false),
+            (Error::VforkChildCapability { operation: "mmap", reason: "test" }, MemoryFailure::VforkCapability, false),
+            (Error::HostAllocation { what: "test", bytes: 1 }, MemoryFailure::HostAllocation, false),
+        ];
+        for (error, want, fault) in cases {
+            assert_eq!(error.memory_failure(), Some(want), "{error}");
+            assert_eq!(error.is_guest_fault(), fault, "{error}");
+        }
+        assert_eq!(Error::InvalidMemoryLayout { guest_base: 1, size: 2 }.memory_failure(), Some(MemoryFailure::Mapping));
+        for wrapped in [
+            Error::SharedFailure(Arc::new(Error::GuestMemoryAccessDenied { address: 1, length: 2 })),
+            Error::Cleanup { phase: "test", error: Arc::new(Error::InvalidGuestAddress { address: 1, length: 2, guest_base: 0, guest_end: 3 }) },
+        ] {
+            assert_eq!(wrapped.memory_failure(), None);
+            assert!(!wrapped.is_guest_fault());
+        }
+        assert_eq!(Error::MappingPublicationGateMismatch.memory_failure(), Some(MemoryFailure::Mapping));
+        assert_eq!(Error::MemoryMapping(std::io::Error::from_raw_os_error(12)).memory_failure(), Some(MemoryFailure::Mapping));
+        assert_eq!(Error::WriteAliasCleanup { source: std::io::Error::from_raw_os_error(22), address: 1, length: 2, retention_id: 3 }.memory_failure(), Some(MemoryFailure::Mapping));
+        assert_eq!(Error::SharedFileCopy { operation: "copy", address: 1, requested: 4, transferred: 2, prior_transferred: 0, source: std::io::Error::from_raw_os_error(5) }.memory_failure(), Some(MemoryFailure::SharedFileCapability));
+        assert_eq!(Error::RunAborted.memory_failure(), None);
+        assert!(!Error::RunAborted.is_guest_fault());
+    }
+}

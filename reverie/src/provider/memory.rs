@@ -48,13 +48,50 @@
 //! - `Err` from a copy is a guest fault: Linux's `-EFAULT` class. An
 //!   implementation may also return `Err` for a failure of its own machinery;
 //!   such a failure must also be surfaced by the implementation as a run
-//!   failure, and callers must never turn it into a different guest-visible
-//!   result. Callers therefore only ever map `Err` to the errno Linux uses for
-//!   a fault at that point.
+//!   failure, and callers must never turn it into a guest-visible result.
+//!   Only a classified guest fault becomes the errno Linux uses at that point.
 //! - Determinism: every result is a function of the guest-visible state of the
 //!   address space (its mappings, their protections and contents) and of the
 //!   arguments. No method reads host time, host randomness or other
 //!   host-varying state, and none chooses an address.
+
+/// What a memory operation's failure means, without naming its owner's
+/// error type. Only `GuestFault` and `InvalidAddress` are guest faults;
+/// refusals and host failures must never become an errno.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryFailure {
+    /// The guest range isn't accessible as Linux requires.
+    GuestFault,
+    /// The range falls outside the address space the owner can name.
+    InvalidAddress,
+    /// The owner couldn't establish or replace backing.
+    Mapping,
+    /// Shared-file backing can't carry the operation faithfully.
+    SharedFileCapability,
+    /// A borrowed space can't carry the operation back to its parent.
+    VforkCapability,
+    /// The host couldn't allocate memory for the owner's own use.
+    HostAllocation,
+}
+
+impl MemoryFailure {
+    /// Whether Linux would answer this failure as a fault on guest memory.
+    pub fn is_guest_fault(self) -> bool {
+        matches!(self, Self::GuestFault | Self::InvalidAddress)
+    }
+}
+
+/// An owner's error can classify its memory failures. `None` means the
+/// failure isn't a memory failure at all, so callers must propagate it.
+pub trait MemoryError {
+    /// This error's place in the memory vocabulary, if it has one.
+    fn memory_failure(&self) -> Option<MemoryFailure>;
+
+    /// Whether this error is a guest fault rather than a refusal.
+    fn is_guest_fault(&self) -> bool {
+        self.memory_failure().is_some_and(MemoryFailure::is_guest_fault)
+    }
+}
 
 /// The access a lent operand or an accessible-prefix query is checked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
