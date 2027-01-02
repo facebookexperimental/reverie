@@ -69,8 +69,12 @@ use crate::Result;
 /// memory.
 const MEMORY_BYTES: usize = 1 << 30;
 
+/// The pid of the first process's parent, which isn't part of the run. It is
+/// the init that gets the children of a process that ends before them.
+const INIT_PID: i32 = 1;
+
 /// The pid of a run's first process.
-const ROOT_PID: i32 = 1;
+const ROOT_PID: i32 = 2;
 
 /// The program a run starts with.
 pub struct Program<'a> {
@@ -221,7 +225,7 @@ fn load(
     loaded.pid = ROOT_PID;
     loaded.pgid = ROOT_PID;
     loaded.tid = ROOT_PID;
-    loaded.ppid = 0;
+    loaded.ppid = INIT_PID;
     loaded.task_lifecycle = Arc::new(Mutex::new(TaskLifecycleTable::with_root(
         ROOT_PID,
         ROOT_PID,

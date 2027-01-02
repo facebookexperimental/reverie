@@ -35,7 +35,9 @@ directly.
 - **Processes.** Each guest process has a memory and a host thread of its own.
   They share the one range of addresses, so one of them runs at a time. A
   process that waits in a system call lets the others run. A `vfork` child runs
-  in its parent's memory while the parent waits.
+  in its parent's memory while the parent waits. Children of a process that has
+  ended get an init outside the run as their parent, with the pid 1, and the run
+  goes on until they have ended too.
 - **Links in `/proc`.** LinuxEmu leaves a process's links to its program,
   working directory and open files to the tool that usually runs over it. The
   runner answers a `readlink` of them as Linux does. A program whose libraries

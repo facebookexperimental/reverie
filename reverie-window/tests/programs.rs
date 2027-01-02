@@ -48,6 +48,12 @@ fn a_shell_collects_what_its_children_say() {
     runs_as_natively("(exit 3); echo $?; x=$(echo a | tr a b); echo $x; no-such-program; echo $?");
 }
 
+/// The pipe's first end has a child that goes on when it has ended itself.
+#[test]
+fn a_pipeline_waits_for_an_orphan() {
+    runs_as_natively("{ (sleep 0.1; echo from the orphan) & echo first; } | cat; echo $?");
+}
+
 /// The two ends of the pipe wait for each other again and again, and each
 /// wait shows the other's memory at the same addresses.
 #[test]

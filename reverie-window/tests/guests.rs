@@ -24,6 +24,7 @@ use std::ffi::c_void;
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Read;
 use std::io::Write;
 use std::mem::offset_of;
 use std::ops::Range;
@@ -56,6 +57,7 @@ const GUESTS: &[(&str, fn())] = &[
     ("children", children),
     ("exits", exits),
     ("links", links),
+    ("orphans", orphans),
     ("spin", spin),
 ];
 
@@ -926,6 +928,88 @@ fn exits() {
 #[test]
 fn a_parent_is_told_when_its_child_ends() {
     runs_as_natively("exits");
+}
+
+/// Starts a child process, and returns its pid, or nothing in the child.
+fn fork() -> Option<libc::pid_t> {
+    // SAFETY: this program has one thread.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "{}", io::Error::last_os_error());
+    (child != 0).then_some(child)
+}
+
+/// Waits until `parent` isn't this process's parent any more, and says so.
+fn orphaned(who: &str, parent: u32) {
+    let mut left = 10_000;
+    while std::os::unix::process::parent_id() == parent {
+        assert!(left > 0, "{who} never got another parent");
+        left -= 1;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!("{who} is an orphan");
+}
+
+/// Waits until every other end of `pipe` is closed.
+fn closed(mut pipe: io::PipeReader) {
+    assert_eq!(pipe.read(&mut [0]).expect("read a pipe"), 0);
+}
+
+/// Has children that end and leave children of their own behind.
+fn orphans() {
+    // One that has ended already when its parent does.
+    let Some(parent) = fork() else {
+        let Some(child) = fork() else {
+            std::process::exit(7);
+        };
+        // SAFETY: zeros are a valid siginfo_t to write to. The child stays
+        // one to wait for.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOWAIT;
+            let waited = libc::waitid(libc::P_PID, child as u32, &mut info, options);
+            assert_eq!((waited, info.si_status()), (0, 7));
+        }
+        std::process::exit(1);
+    };
+    println!("left a dead child: {:?}", exit_status(parent));
+
+    // One that lives on, and then leaves a child behind itself.
+    let (go_on, go) = io::pipe().expect("make a pipe");
+    let (ended, end) = io::pipe().expect("make a pipe");
+    let Some(parent) = fork() else {
+        let parent = std::process::id();
+        if fork().is_none() {
+            drop(go);
+            closed(go_on);
+            orphaned("the child", parent);
+            let child = std::process::id();
+            if fork().is_none() {
+                orphaned("its child", child);
+            }
+        }
+        std::process::exit(2);
+    };
+    println!("left a living child: {:?}", exit_status(parent));
+    drop((go, end));
+    closed(ended);
+    // SAFETY: the call writes nothing.
+    let other = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
+    println!("nobody else: {other}, {}", io::Error::last_os_error());
+
+    // One that outlives this program.
+    let parent = std::process::id();
+    if fork().is_none() {
+        orphaned("the last child", parent);
+        return;
+    }
+    println!("done");
+}
+
+/// Linux gives a process whose parent ends to an init, which waits for it.
+/// The run goes on until all of them have ended.
+#[test]
+fn a_child_that_outlives_its_parent_goes_on() {
+    runs_as_natively("orphans");
 }
 
 /// Reads the links Linux keeps for a process, by every name they have.
