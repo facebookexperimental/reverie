@@ -81,13 +81,21 @@ impl Process {
         }
         let code = if page_fault && fault.signal == libc::SIGSEGV {
             // Here every address the guest hasn't mapped is mapped with no
-            // access, so the host can't tell the two causes apart.
-            let mapped = !self
-                .memory
+            // access, so the host can't tell the two causes apart. To Linux a
+            // guard page isn't mapped.
+            let memory = &self.memory;
+            let guard = memory
+                .user_range_to_guest(fault.address, 1)
+                .is_some_and(|page| memory.is_guard_page(page));
+            let mapped = !memory
                 .user_mapping_runs_in(fault.address, 1)
                 .runs
                 .is_empty();
-            if mapped { SEGV_ACCERR } else { SEGV_MAPERR }
+            if mapped && !guard {
+                SEGV_ACCERR
+            } else {
+                SEGV_MAPERR
+            }
         } else {
             fault.code
         };

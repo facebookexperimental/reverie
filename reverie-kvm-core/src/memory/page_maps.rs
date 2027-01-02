@@ -31,7 +31,8 @@
 //!   ([`super::DeclaredMapping::flags`]), the pages whose declared mapping
 //!   carries it ([`UserPages::flagged_pages`]). Every method that changes a
 //!   page's logical state keeps the counts, so a provider can tell at once
-//!   that no page carries a flag without walking the pages.
+//!   that no page carries a flag without walking the pages. In the same way it
+//!   keeps the set of the guard pages ([`UserPages::guard_pages`]).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -577,6 +578,8 @@ pub(super) struct UserPages {
     /// For each bit of the provider flags, how many pages of the logical map
     /// carry it in their declared mapping ([`UserPages::flagged_pages`]).
     flag_pages: [usize; 16],
+    /// The guard pages of the logical map ([`UserPages::guard_pages`]).
+    guards: BTreeSet<u64>,
     /// How many watched pages have a logical state
     /// ([`UserPages::certain_watch_mapped`]): zero without a watch.
     watched_mapped: usize,
@@ -620,6 +623,7 @@ impl UserPages {
             scratch: Vec::new(),
             watch: None,
             flag_pages: [0; 16],
+            guards: BTreeSet::new(),
             watched_mapped: 0,
         }
     }
@@ -638,9 +642,15 @@ impl UserPages {
             .map_or(0, |declared| declared.flags)
     }
 
-    /// Keeps the flag counts for a page whose logical state goes from `old`
-    /// to `new` (`None`: absent).
-    fn count_flags(&mut self, old: Option<UserPageState>, new: Option<UserPageState>) {
+    /// Keeps the flag counts and the guard pages as the logical state of
+    /// `page` goes from `old` to `new` (`None`: absent).
+    fn keep_facts(&mut self, page: u64, old: Option<UserPageState>, new: Option<UserPageState>) {
+        let guarded = |state: Option<UserPageState>| state.is_some_and(UserPageState::is_guarded);
+        if guarded(new) {
+            self.guards.insert(page);
+        } else if guarded(old) {
+            self.guards.remove(&page);
+        }
         let (old, new) = (Self::flags_of(old), Self::flags_of(new));
         if old == new {
             return;
@@ -665,6 +675,11 @@ impl UserPages {
             .filter(|(bit, _)| mask & (1u16 << bit) != 0)
             .map(|(_, count)| count)
             .sum()
+    }
+
+    /// The pages that are guard pages.
+    pub(super) fn guard_pages(&self) -> &BTreeSet<u64> {
+        &self.guards
     }
 
     /// Watches pages `first..=last` from now on, with a record of its own,
@@ -819,7 +834,7 @@ impl UserPages {
         let previous = self.map.insert(page, state);
         debug_assert!(!(exposed && previous.is_some()));
         let previous = if exposed { Some(EXPOSED) } else { previous };
-        self.count_flags(previous, Some(state));
+        self.keep_facts(page, previous, Some(state));
         if previous.is_none() && self.watched(page) {
             self.watched_mapped += 1;
         }
@@ -836,7 +851,7 @@ impl UserPages {
         } else {
             self.map.remove(page)
         };
-        self.count_flags(previous, None);
+        self.keep_facts(*page, previous, None);
         if previous.is_some() {
             if self.watched(*page) {
                 self.watched_mapped -= 1;
@@ -855,6 +870,7 @@ impl UserPages {
         self.scratch.clear();
         self.map.clear();
         self.flag_pages = [0; 16];
+        self.guards.clear();
         self.watched_mapped = 0;
     }
 
@@ -873,7 +889,7 @@ impl UserPages {
         } else {
             None
         };
-        self.count_flags(previous, Some(EXPOSED));
+        self.keep_facts(page, previous, Some(EXPOSED));
         self.scratch.insert(index, page);
         if previous.is_none() && self.watched(page) {
             self.watched_mapped += 1;
@@ -901,7 +917,7 @@ impl UserPages {
         }
         if self.map.contains_key(&page) {
             let previous = self.map.remove(&page);
-            self.count_flags(previous, None);
+            self.keep_facts(page, previous, None);
             if self.watched(page) {
                 self.watched_mapped -= 1;
             }
@@ -1064,6 +1080,8 @@ mod tests {
             .filter(|state| UserPages::flags_of(Some(**state)) & 0x1001 != 0)
             .count();
         assert_eq!(pages.flagged_pages(0x1001) == 0, any == 0);
+        let guards = model.iter().filter(|(_, state)| state.is_guarded());
+        assert!(pages.guard_pages().iter().eq(guards.map(|(page, _)| page)));
         assert_eq!(&pages.to_map(), model);
         assert!(pages.keys().eq(model.keys()));
         assert!(pages.keys().rev().eq(model.keys().rev()));

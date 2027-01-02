@@ -74,7 +74,6 @@ directly.
   below it. Here it grows right up to that mapping.
 - The rarer links in `/proc`: `/proc/self` itself, a process's `root`, and
   those below its `task` directory. Reading one fails.
-- Guard pages set with `MADV_GUARD_INSTALL`, which stay accessible.
 
 ## Options
 

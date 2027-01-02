@@ -558,6 +558,8 @@ struct AddressSpaceState {
     /// The end of the identity user addresses, once a loader fixes the layout;
     /// before that, they end where the lowest window's physical range begins.
     identity_end: Option<u64>,
+    /// How often the windows or the identity end changed.
+    layout_moves: u64,
     cursors: Option<AllocationCursors>,
     reservations: Versioned<BTreeMap<u64, RegionKind>>,
     /// Once bootstrap starts, paging storage belongs to the address space
@@ -852,6 +854,7 @@ impl AddressSpaceState {
             placement,
             windows: Vec::new(),
             identity_end: None,
+            layout_moves: 0,
             cursors: None,
             reservations: Versioned::new(BTreeMap::new()),
             bootstrap_page_tables: false,
@@ -2776,7 +2779,8 @@ impl GuestMemory {
 
     /// Adds `window`, replacing any window with the same user start. Its
     /// physical range must lie in this memory, be whole pages, and overlap no
-    /// other window's.
+    /// other window's. Its user addresses must end at the placement's end or
+    /// below.
     pub fn establish_user_window(&self, window: UserWindow) -> Result<()> {
         let page = PAGE_SIZE as u64;
         if window.physical_start < self.guest_base()
@@ -2786,6 +2790,7 @@ impl GuestMemory {
             || !window.physical_end.is_multiple_of(page)
             || !window.user_start.is_multiple_of(page)
             || window.user_end < window.user_start
+            || window.user_end > self.placement().user_end()
             || window.user_end - window.user_start > window.physical_end - window.physical_start
         {
             return Err(Error::LongModeMemoryTooSmall);

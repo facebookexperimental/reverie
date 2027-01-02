@@ -54,6 +54,7 @@ const GUESTS: &[(&str, fn())] = &[
     ("faults", faults),
     ("stack", stack),
     ("deep", deep),
+    ("guards", guards),
     ("children", children),
     ("exits", exits),
     ("links", links),
@@ -788,6 +789,79 @@ fn deep() {
 #[test]
 fn a_stack_grows_as_far_as_its_limit() {
     runs_as_natively("deep");
+}
+
+/// How the guest `guards` ends where the kernel has no guard pages.
+const NO_GUARDS: i32 = 3;
+
+/// Touches a page that it has put a guard on, and has the kernel read it.
+fn guards() {
+    // `madvise` has these since Linux 6.13.
+    const INSTALL: c_int = 102;
+    const REMOVE: c_int = 103;
+    const PAGE: usize = 4096;
+    handle(libc::SIGSEGV, go_on);
+    // SAFETY: the mapping is new.
+    let start = unsafe {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let pages = libc::mmap(std::ptr::null_mut(), 3 * PAGE, access, flags, -1, 0);
+        assert_ne!(pages, libc::MAP_FAILED);
+        pages.cast::<u8>().write_bytes(7, 3 * PAGE);
+        pages.expose_provenance()
+    };
+    let guard = start + PAGE;
+    let advise = |advice: c_int| {
+        let page = std::ptr::with_exposed_provenance_mut(guard);
+        // SAFETY: nothing but the reads below uses the page.
+        unsafe { libc::madvise(page, PAGE, advice) }
+    };
+    let around = || [guard - 8, guard, guard + PAGE].map(read_at);
+    let (open, closed) = (Ok(u64::from_ne_bytes([7; 8])), Err(1));
+
+    if advise(INSTALL) != 0 {
+        std::process::exit(NO_GUARDS);
+    }
+    assert_eq!(around(), [open, closed, open]);
+    let (_input, output) = io::pipe().expect("make a pipe");
+    // SAFETY: the kernel reads one byte there, or refuses to.
+    let written = unsafe {
+        let page = std::ptr::with_exposed_provenance(guard);
+        libc::write(output.as_raw_fd(), page, 1)
+    };
+    let error = io::Error::last_os_error().raw_os_error();
+    assert_eq!((written, error), (-1, Some(libc::EFAULT)));
+
+    // The mapping changes, and a child gets a copy of it. The guard stays.
+    let place = std::ptr::with_exposed_provenance_mut(start);
+    // SAFETY: nothing writes to these pages any more.
+    assert_eq!(
+        unsafe { libc::mprotect(place, 3 * PAGE, libc::PROT_READ) },
+        0
+    );
+    assert_eq!(around(), [open, closed, open]);
+    let Some(child) = fork() else {
+        assert_eq!(around(), [open, closed, open]);
+        std::process::exit(0);
+    };
+    assert_eq!(exit_status(child), Some(0));
+
+    assert_eq!(advise(REMOVE), 0);
+    assert_eq!(around(), [open, Ok(0), open]);
+}
+
+#[test]
+fn a_guest_cannot_touch_a_guard_page() {
+    let ends_well = |mut command: Command| {
+        let output = command.output().expect("run it");
+        assert!(output.status.success(), "{output:?}");
+    };
+    ends_well(guest("guards"));
+    // An older kernel has none to check the guest's expectations with.
+    let status = native("guards").status().expect("run it natively");
+    if status.code() != Some(NO_GUARDS) {
+        ends_well(native("guards"));
+    }
 }
 
 /// Starts a `vfork` child that stores `value` and exits with it.

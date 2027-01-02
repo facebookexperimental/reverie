@@ -108,6 +108,17 @@ impl HostRange {
             && self.offset.wrapping_sub(self.start) == other.offset.wrapping_sub(other.start)
     }
 
+    /// The addresses `start..end` of this range, with access `protection`.
+    fn part(&self, start: u64, end: u64, protection: libc::c_int) -> Self {
+        Self {
+            start,
+            end,
+            protection,
+            offset: self.offset + (start - self.start),
+            backing: self.backing.clone(),
+        }
+    }
+
     /// Takes in `next` where it continues this range.
     fn join(&mut self, next: &Self) -> bool {
         let joins =
@@ -123,14 +134,14 @@ impl HostRange {
 #[derive(Clone, Debug)]
 pub struct HostRanges {
     /// [`GuestMemory::host_ranges_version`] at that moment.
-    pub version: [u64; 3],
+    pub version: [u64; 4],
     /// The ranges, in address order.
     pub ranges: Vec<HostRange>,
 }
 
-/// The access the guest has to a run's pages, as `mmap` protection bits. A
-/// mapping the provider declared says itself. x86-64 has no mapping that can
-/// be written or run but not read.
+/// The access the guest has to a run's pages that aren't guard pages, as
+/// `mmap` protection bits. A mapping the provider declared says itself. x86-64
+/// has no mapping that can be written or run but not read.
 fn protection(run: &UserMappingRun) -> libc::c_int {
     let declared = match run.declared {
         Some(declared) => libc::c_int::from(declared.prot),
@@ -147,11 +158,12 @@ fn protection(run: &UserMappingRun) -> libc::c_int {
 
 impl AddressSpaceState {
     /// [`GuestMemory::host_ranges_version`] of this state.
-    fn host_ranges_version(&self) -> [u64; 3] {
+    fn host_ranges_version(&self) -> [u64; 4] {
         [
             self.reservations.version(),
             self.pages.map_version(),
             self.backing_pages.writes(),
+            self.layout_moves,
         ]
     }
 }
@@ -159,7 +171,7 @@ impl AddressSpaceState {
 impl GuestMemory {
     /// A value that changes with every change to [`GuestMemory::host_ranges`]
     /// of this memory. Two memories' values don't compare.
-    pub fn host_ranges_version(&self) -> [u64; 3] {
+    pub fn host_ranges_version(&self) -> [u64; 4] {
         self.mapping
             .address_space
             .lock()
@@ -170,8 +182,8 @@ impl GuestMemory {
     /// The guest's mapped user addresses in address order, each range with
     /// the file bytes behind it: this memory's own, or those of a file the
     /// guest shares. As in [`GuestMemory::user_mapping_runs`], the pages this
-    /// implementation reserves for itself are left out, and a guard page
-    /// keeps its mapping's access.
+    /// implementation reserves for itself are left out. A guard page belongs to
+    /// its mapping there, and here it has a range without access.
     ///
     /// The ranges and their version are of one state of the address space,
     /// whatever other threads change meanwhile: all of it is read under one
@@ -200,6 +212,24 @@ impl GuestMemory {
                 let left = usize::try_from(run.end - next).expect("usize is 64 bits wide");
                 let (physical, limit) = state.user_extent(next, left)?;
                 let end = run.end.min(next + (limit - physical));
+                // The guest can't touch a guard page, whatever its mapping
+                // allows.
+                let mut add = |range: HostRange| {
+                    let page = |address: u64| (physical + (address - next)) / page_size;
+                    let guards = state.pages.guard_pages();
+                    let mut open = range.start;
+                    for &guard in guards.range(page(range.start)..page(range.end)) {
+                        let guard = next + (guard * page_size - physical);
+                        if open < guard {
+                            push(range.part(open, guard, protection));
+                        }
+                        open = guard + page_size;
+                        push(range.part(guard, open, libc::PROT_NONE));
+                    }
+                    if open < range.end {
+                        push(range.part(open, range.end, protection));
+                    }
+                };
                 let arena_range = |start: u64, end: u64| HostRange {
                     start,
                     end,
@@ -212,10 +242,10 @@ impl GuestMemory {
                 for (&page, installed) in state.backing_pages.range(pages) {
                     let start = next + (page * page_size - physical);
                     if unshared < start {
-                        push(arena_range(unshared, start));
+                        add(arena_range(unshared, start));
                     }
                     unshared = start + page_size;
-                    push(HostRange {
+                    add(HostRange {
                         start,
                         end: unshared,
                         protection,
@@ -224,7 +254,7 @@ impl GuestMemory {
                     });
                 }
                 if unshared < end {
-                    push(arena_range(unshared, end));
+                    add(arena_range(unshared, end));
                 }
                 next = end;
             }
@@ -244,6 +274,7 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::fd::FromRawFd;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use super::super::SharedFileRangePlan;
@@ -253,6 +284,7 @@ mod tests {
     const PAGE: u64 = PAGE_SIZE as u64;
     const READ: u8 = libc::PROT_READ as u8;
     const WRITE: u8 = (libc::PROT_READ | libc::PROT_WRITE) as u8;
+    const NONE: u8 = libc::PROT_NONE as u8;
     /// What a page that can be written allows before its mapping is declared.
     const UNDECLARED: u8 = WRITE | libc::PROT_EXEC as u8;
 
@@ -391,6 +423,57 @@ mod tests {
         assert_ne!(inode(ranges[0].file()), inode(file.as_fd()));
         assert!(ranges[0].same_bytes(&ranges[2]));
         assert!(!ranges[0].same_bytes(&ranges[1]));
+
+        // A guard over the last page before the file's and its first one.
+        memory.set_user_guards(17 * PAGE, 2 * PAGE, true);
+        assert_eq!(
+            pages(&self::ranges(&memory)),
+            [
+                (16..17, WRITE, 16),
+                (17..18, NONE, 17),
+                (18..19, NONE, 1),
+                (19..20, UNDECLARED, 2),
+                (20..22, WRITE, 20),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_guard_page_has_no_access_until_its_guard_goes() {
+        let memory = memory();
+        map(&memory, 16..20, WRITE);
+        let without = memory.host_ranges().expect("list the ranges");
+        assert!(!memory.set_user_guards(17 * PAGE, PAGE, true).private_file);
+        let with = memory.host_ranges().expect("list the ranges");
+        assert_ne!(with.version, without.version);
+        assert_eq!(
+            pages(&with.ranges),
+            [(16..17, WRITE, 16), (17..18, NONE, 17), (18..20, WRITE, 18)]
+        );
+        assert!(
+            with.ranges
+                .iter()
+                .all(|range| range.same_bytes(&without.ranges[0]))
+        );
+
+        // A guard at either end of a mapping cuts it once, and two beside each
+        // other are one range.
+        memory.set_user_guards(16 * PAGE, PAGE, true);
+        memory.set_user_guards(19 * PAGE, PAGE, true);
+        assert_eq!(
+            pages(&ranges(&memory)),
+            [(16..18, NONE, 16), (18..19, WRITE, 18), (19..20, NONE, 19)]
+        );
+        // Under the guards the mapping gets another access.
+        memory
+            .protect_user_range(16 * PAGE, 4 * PAGE, READ)
+            .expect("change the access to the mapping");
+        assert_eq!(
+            pages(&ranges(&memory)),
+            [(16..18, NONE, 16), (18..19, READ, 18), (19..20, NONE, 19)]
+        );
+        memory.set_user_guards(16 * PAGE, 4 * PAGE, false);
+        assert_eq!(pages(&ranges(&memory)), [(16..20, READ, 16)]);
     }
 
     /// One mapping can cross from a window into the next, where its bytes go
@@ -422,26 +505,114 @@ mod tests {
         );
     }
 
+    /// The pages and their files stay as they are, but other addresses name
+    /// them.
+    #[test]
+    fn a_change_of_the_layout_alone_changes_the_version() {
+        let memory = memory();
+        let user = 0x5555_5555_0000;
+        let window = |first: u64| UserWindow {
+            physical_start: first * PAGE,
+            physical_end: (first + 2) * PAGE,
+            user_start: user,
+            user_end: user + 2 * PAGE,
+        };
+        memory
+            .establish_user_window(window(40))
+            .expect("place a window");
+        for pages in [16..18, 24..26, 40..42] {
+            map(&memory, pages, WRITE);
+        }
+        let first = user / PAGE;
+        let list = || {
+            let HostRanges { version, ranges } = memory.host_ranges().expect("list the ranges");
+            assert_eq!(version, memory.host_ranges_version());
+            (version, pages(&ranges))
+        };
+        let placed = list();
+        assert_eq!(
+            placed.1,
+            [
+                (16..18, WRITE, 16),
+                (24..26, WRITE, 24),
+                (first..first + 2, WRITE, 40),
+            ]
+        );
+        memory
+            .establish_user_window(window(24))
+            .expect("place the window elsewhere");
+        let moved = list();
+        assert_eq!(
+            moved.1,
+            [(16..18, WRITE, 16), (first..first + 2, WRITE, 24)]
+        );
+        memory.set_user_identity_end(17 * PAGE);
+        let shortened = list();
+        assert_eq!(
+            shortened.1,
+            [(16..17, WRITE, 16), (first..first + 2, WRITE, 24)]
+        );
+        memory.clear_user_layout();
+        let cleared = list();
+        assert_eq!(
+            cleared.1,
+            [
+                (16..18, WRITE, 16),
+                (24..26, WRITE, 24),
+                (40..42, WRITE, 40),
+            ]
+        );
+        for (before, after) in [
+            (&placed, &moved),
+            (&moved, &shortened),
+            (&shortened, &cleared),
+        ] {
+            assert_ne!(before.0, after.0);
+        }
+    }
+
+    #[test]
+    fn no_window_reaches_past_the_placements_end() {
+        let memory = memory();
+        let end = memory.placement().user_end();
+        let window = |user_end: u64| UserWindow {
+            physical_start: 40 * PAGE,
+            physical_end: 42 * PAGE,
+            user_start: user_end - 2 * PAGE,
+            user_end,
+        };
+        for past in [end + PAGE, end + 2 * PAGE, USER_ADDRESS_END] {
+            assert!(
+                memory.establish_user_window(window(past)).is_err(),
+                "a window that ends at {past:#x}"
+            );
+        }
+        memory
+            .establish_user_window(window(end))
+            .expect("place a window at the end");
+    }
+
     /// Another thread reads while the mappings change. Every list it gets is
     /// the one that belongs to the version that came with it.
     #[test]
     fn a_version_and_its_ranges_are_of_one_moment() {
-        fn list(memory: &GuestMemory) -> ([u64; 3], Pages) {
+        fn list(memory: &GuestMemory) -> ([u64; 4], Pages) {
             let HostRanges { version, ranges } = memory.host_ranges().expect("list the ranges");
             (version, pages(&ranges))
         }
 
         let memory = memory();
         let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
         let reader = {
-            let (memory, done) = (memory.clone(), done.clone());
+            let (memory, done, reads) = (memory.clone(), done.clone(), reads.clone());
             crate::supervisor_thread::builder()
                 .spawn(move || {
                     let mut read = Vec::new();
                     while !done.load(Ordering::Acquire) {
                         read.push(list(&memory));
+                        reads.store(read.len(), Ordering::Release);
                     }
-                    read.push(list(&memory));
                     read
                 })
                 .expect("start the reader")
@@ -449,7 +620,12 @@ mod tests {
         // Only this thread changes anything, so what it reads after each
         // change is what belongs to the version.
         let mut written = HashMap::new();
-        for round in 0..4000 {
+        for round in 0.. {
+            // A busy host can start the reader late.
+            let enough = round >= 4000 && reads.load(Ordering::Acquire) >= 100;
+            if enough || reader.is_finished() {
+                break;
+            }
             let pages = 16 + round % 7..24 + round % 11;
             match round % 3 {
                 0 => map(&memory, pages, WRITE),

@@ -548,6 +548,7 @@ impl AddressSpaceState {
     /// Records that the user layout (windows, identity end) moved: the next
     /// settle derives every run again.
     pub(super) fn note_layout_moved(&mut self) {
+        self.layout_moves += 1;
         runs::note_layout_moved(self);
     }
 

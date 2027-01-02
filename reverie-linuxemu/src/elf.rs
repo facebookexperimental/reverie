@@ -4216,9 +4216,10 @@ pub struct LinuxLayout {
 
 /// Places the mmap window between the identity addresses and the stack window
 /// and ends the identity user addresses at its start. The window's user end is
-/// `MMAP_BASE`, and its physical end agrees with `MMAP_BASE` modulo a large
-/// page, so alignment decisions are the same in both and the window maps with
-/// large pages. The window takes a quarter of guest memory, or more if it must
+/// `MMAP_BASE`, or lower by as much as the memory's user addresses end lower,
+/// and its physical end agrees with `MMAP_BASE` modulo a large page, so
+/// alignment decisions are the same in both and the window maps with large
+/// pages. The window takes a quarter of guest memory, or more if it must
 /// hold an interpreter of `interpreter_span` bytes and the vDSO gap; less when
 /// the main image and `brk_headroom` of program-break growth above it need
 /// more. The identity addresses keep the rest, so MAP_FIXED and the program
@@ -4242,7 +4243,7 @@ pub fn establish_linux_layout(
         main_end,
         brk_headroom,
         interpreter_span,
-        UserSpace::ending_at(USER_ADDRESS_END),
+        UserSpace::ending_at(memory.user_address_end()),
     )?
     else {
         return Ok(None);
