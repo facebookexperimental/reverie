@@ -269,6 +269,8 @@ pub enum ExtensionRegistrationError {
     DuplicateProcClaim { path: &'static [u8] },
     #[error("LinuxEmu extension proc claim {path:?} is not a /proc/self path")]
     InvalidProcPath { path: &'static [u8] },
+    #[error("LinuxEmu machine describes {cpus} CPUs, outside 1 through 1024")]
+    InvalidCpuCount { cpus: u32 },
 }
 
 #[derive(Debug)]
@@ -283,6 +285,7 @@ struct Extension {
 pub struct ExtensionTable {
     mode: CompositionMode,
     identity: Option<Arc<LauncherIdentity>>,
+    machine: crate::machine::FixedMachine,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
@@ -304,6 +307,11 @@ impl ExtensionTable {
     /// makes one choice.
     pub fn identity(&self) -> Option<&LauncherIdentity> {
         self.identity.as_deref()
+    }
+
+    /// The machine this guest is told it runs on.
+    pub fn machine(&self) -> &crate::machine::FixedMachine {
+        &self.machine
     }
 
     /// Whether no extension, syscall handler, or proc claim is
@@ -353,6 +361,7 @@ impl ExtensionTable {
 pub struct ExtensionTableBuilder {
     mode: CompositionMode,
     identity: Option<Arc<LauncherIdentity>>,
+    machine: crate::machine::FixedMachine,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
@@ -381,6 +390,27 @@ impl ExtensionTableBuilder {
     /// Which kind of run the table under construction composes.
     pub const fn mode(&self) -> CompositionMode {
         self.mode
+    }
+
+    /// Describe the machine this run's guest reads. Without it the
+    /// table carries [`FixedMachine::standalone`], so a caller that
+    /// configures nothing still gets a fixed count rather than the
+    /// launcher's. Every extension reads this one description.
+    ///
+    /// [`FixedMachine::standalone`]: crate::machine::FixedMachine::standalone
+    pub fn with_machine(
+        mut self,
+        machine: crate::machine::FixedMachine,
+    ) -> Result<Self, ExtensionRegistrationError> {
+        // Zero CPUs is no machine, and past glibc's CPU_SETSIZE a
+        // guest can't name them in a mask anyway, while every
+        // per-CPU table still pays for them. This is the one place
+        // the caller can be told, so neither end is hidden later.
+        if !(1..=1024).contains(&machine.cpus) {
+            return Err(ExtensionRegistrationError::InvalidCpuCount { cpus: machine.cpus });
+        }
+        self.machine = machine;
+        Ok(self)
     }
 
     /// Registers one extension and returns the slot its per-task
@@ -451,6 +481,7 @@ impl ExtensionTableBuilder {
         ExtensionTable {
             mode: self.mode,
             identity: self.identity,
+            machine: self.machine,
             extensions: self.extensions,
             syscalls: self.syscalls,
             proc_claims: self.proc_claims,
@@ -471,8 +502,8 @@ pub struct ExtensionCtx<'a> {
     pgid: i32,
     table: Arc<ExtensionTable>,
     effective_capabilities: u64,
-    limits: Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
     lifecycle: Arc<std::sync::Mutex<crate::elf::TaskLifecycleTable>>,
+    limits: Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
     memory: ProviderMemory<'a>,
     state: &'a mut dyn ExtensionState,
 }
@@ -501,8 +532,8 @@ impl<'a> ExtensionCtx<'a> {
             pgid,
             table,
             effective_capabilities,
-            limits,
             lifecycle,
+            limits,
             memory: ProviderMemory(memory),
             state: slot,
         })
@@ -572,6 +603,23 @@ impl<'a> ExtensionCtx<'a> {
     /// them here rather than keeping a second copy.
     pub fn resource_limits(&self) -> &Arc<std::sync::Mutex<crate::credentials::ResourceLimits>> {
         &self.limits
+    }
+
+    /// The machine this guest is told it runs on, which procfs and
+    /// affinity both read.
+    pub fn machine(&self) -> &crate::machine::FixedMachine {
+        self.table.machine()
+    }
+
+    /// Whether `tid` names a live task of this run, reading the live
+    /// lifecycle table. That's what separates a
+    /// sibling from a number nobody holds.
+    pub fn knows_task(&self, tid: i32) -> bool {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tid)
+            .is_some()
     }
 
     /// This task's own extension slot.

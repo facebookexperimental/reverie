@@ -24,56 +24,9 @@
 
 use std::path::Path;
 
+pub use reverie_linuxemu::machine::FixedMachine;
 use serde::Deserialize;
 use serde::Serialize;
-
-/// The machine a guest is told it runs on, as plain caller-rendered
-/// values. Every time-derived or host-derived string (the kernel
-/// banner, version, command line, boot ID) arrives already rendered by
-/// the caller; this crate reads no clock and no host state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FixedMachine {
-    /// `/proc/version` without its newline, e.g.
-    /// `Linux version 5.2.0 #1 SMP ...`.
-    pub banner: String,
-    /// `/proc/cmdline` without its newline.
-    pub command_line: String,
-    /// The kernel release (`uname` release, `kernel/osrelease`).
-    pub release: String,
-    /// The kernel name (`uname` sysname, `kernel/ostype`).
-    pub sysname: String,
-    /// The kernel version string (`uname` version, `kernel/version`),
-    /// without its newline.
-    pub version: String,
-    /// `kernel/random/boot_id`, without its newline.
-    pub boot_id: String,
-    /// `kernel/random/entropy_avail`.
-    pub entropy_avail: u32,
-    /// `kernel/overflowuid`.
-    pub overflow_uid: u32,
-    /// `kernel/overflowgid`.
-    pub overflow_gid: u32,
-    /// `kernel/pid_max`.
-    pub pid_max: u32,
-    /// `kernel/cap_last_cap`.
-    pub cap_last_cap: u32,
-    /// `vm/overcommit_memory`.
-    pub overcommit_memory: u32,
-    /// `vm/max_map_count`.
-    pub max_map_count: u32,
-    /// `vm/mmap_min_addr`.
-    pub mmap_min_addr: u64,
-    /// `fs/file-max` (and `fs/file-nr`'s third field).
-    pub file_max: u64,
-    /// `fs/aio-max-nr`.
-    pub aio_max_nr: u64,
-    /// `fs/pipe-max-size`.
-    pub pipe_max_size: u32,
-    /// The number of CPUs the per-CPU tables render.
-    pub cpus: u32,
-    /// The memory size in bytes `/proc/meminfo` reports.
-    pub memory: u64,
-}
 
 /// A procfs file whose contents are a fact of the [`FixedMachine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

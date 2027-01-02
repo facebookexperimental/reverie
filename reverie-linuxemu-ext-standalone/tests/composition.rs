@@ -71,9 +71,21 @@ fn executor_for_pid_2() -> ElfExecutor {
 /// effective set. The identity calls check that set, never the
 /// launcher's, so a test has to be able to choose it.
 fn executor_with_capabilities(effective: u64) -> ElfExecutor {
+    executor_configured(
+        effective,
+        reverie_linuxemu::machine::FixedMachine::standalone(),
+    )
+}
+
+fn executor_configured(
+    effective: u64,
+    machine: reverie_linuxemu::machine::FixedMachine,
+) -> ElfExecutor {
     host_nofile_at_start();
     let mut builder =
-        ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]));
+        ExtensionTableBuilder::standalone(LauncherIdentity::for_test(4321, 8765, &[1111, 2222]))
+            .with_machine(machine)
+            .expect("a machine a guest can name");
     reverie_linuxemu_ext_standalone::register(&mut builder).expect("standalone handlers register");
     reverie_linuxemu_ext_procfs::register(&mut builder)
         .expect("procfs claims compose in the same table");
@@ -844,4 +856,154 @@ fn a_lowered_nofile_bounds_allocations_and_core_keeps_its_state() {
         .0,
         errno(libc::ESRCH)
     );
+}
+
+/// The configured CPU count, as a mask. A build counts these bits to
+/// size its job pool. The procfs tables aren't claims yet, so the
+/// agreement asserted here is with their renderer, not with a file a
+/// guest opened.
+#[test]
+fn affinity_reports_the_configured_cpus() {
+    let memory = guest_memory();
+    // Four, because one can't tell a configured count from a
+    // hardcoded one or from the default machine's.
+    let machine = reverie_linuxemu::machine::FixedMachine {
+        cpus: 4,
+        ..reverie_linuxemu::machine::FixedMachine::standalone()
+    };
+    let mut executor = executor_configured(0, machine);
+    let written = call(
+        &mut executor,
+        &memory,
+        libc::SYS_sched_getaffinity,
+        [0, 128, 0x800, 0, 0, 0],
+    )
+    .0;
+    assert!(written > 0, "the return is bytes written: {written}");
+    let mut bytes = [0; 128];
+    memory.read_raw(0x800, &mut bytes).unwrap();
+    let cpus: u32 = bytes.iter().map(|b| b.count_ones()).sum();
+    assert_eq!(cpus, 4, "the configured count, not the host's");
+    assert_eq!(bytes[0] & 0xf, 0xf);
+    let schedstat = reverie_linuxemu_ext_procfs::FixedFile::Schedstat.contents(
+        &reverie_linuxemu::machine::FixedMachine {
+            cpus: 4,
+            ..reverie_linuxemu::machine::FixedMachine::standalone()
+        },
+    );
+    assert_eq!(
+        String::from_utf8(schedstat)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("cpu"))
+            .count(),
+        4,
+        "the per-CPU renderer reads the same description"
+    );
+    // Both ends of the count refuse where the caller can be told.
+    for cpus in [0, 1025, u32::MAX] {
+        let machine = reverie_linuxemu::machine::FixedMachine {
+            cpus,
+            ..reverie_linuxemu::machine::FixedMachine::standalone()
+        };
+        assert!(
+            ExtensionTableBuilder::standalone(LauncherIdentity::for_test(1, 1, &[]))
+                .with_machine(machine)
+                .is_err(),
+            "{cpus}"
+        );
+    }
+    // The default machine is still one, so the count really came
+    // from the description.
+    let mut plain = executor_for_pid_2();
+    assert!(
+        call(
+            &mut plain,
+            &memory,
+            libc::SYS_sched_getaffinity,
+            [0, 128, 0x900, 0, 0, 0]
+        )
+        .0 > 0
+    );
+    let mut bytes = [0; 128];
+    memory.read_raw(0x900, &mut bytes).unwrap();
+    assert_eq!(bytes.iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+    // A sibling shares the mask; a number nobody holds doesn't exist.
+    let _child = executor.fork_child(7, false, false).unwrap();
+    assert!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_sched_getaffinity,
+            [7, 128, 0x800, 0, 0, 0]
+        )
+        .0 > 0,
+        "a known sibling"
+    );
+    for (args, expected) in [
+        ([0, 0, 0x800, 0, 0, 0], errno(libc::EINVAL)),
+        ([999, 128, 0x800, 0, 0, 0], errno(libc::ESRCH)),
+        ([u64::MAX, 128, 0x800, 0, 0, 0], errno(libc::ESRCH)),
+        ([0, 1028, 0x800, 0, 0, 0], errno(libc::EINVAL)),
+        ([0, 4, 0x800, 0, 0, 0], errno(libc::EINVAL)),
+        ([u64::MAX, 0, 0x800, 0, 0, 0], errno(libc::EINVAL)),
+        ([0, 128, u64::MAX, 0, 0, 0], errno(libc::EFAULT)),
+    ] {
+        assert_eq!(
+            call(&mut executor, &memory, libc::SYS_sched_getaffinity, args).0,
+            expected,
+            "{args:?}"
+        );
+    }
+    // The length is an unsigned int, so high bits don't widen it.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_sched_getaffinity,
+            [0, (1_u64 << 32) | 128, 0x800, 0, 0, 0]
+        )
+        .0,
+        8
+    );
+    // getcpu answers the same machine.
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getcpu,
+            [0x800, 0x804, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!([read_u32(&memory, 0x800), read_u32(&memory, 0x804)], [0, 0]);
+}
+
+/// Every traced tool-decided call answers in one guest, which is what
+/// A5 has to prove now that A2 and A3 took the handlers.
+#[test]
+fn no_traced_call_still_refuses() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    for (number, args) in [
+        (libc::SYS_getpgrp, [0; 6]),
+        (libc::SYS_getuid, [0; 6]),
+        (libc::SYS_geteuid, [0; 6]),
+        (libc::SYS_getgid, [0; 6]),
+        (libc::SYS_getegid, [0; 6]),
+        (libc::SYS_setresuid, [MINUS_ONE, 4321, MINUS_ONE, 0, 0, 0]),
+        (libc::SYS_setresgid, [MINUS_ONE, 8765, MINUS_ONE, 0, 0, 0]),
+        (
+            libc::SYS_prlimit64,
+            [0, libc::RLIMIT_STACK as u64, 0, 0x800, 0, 0],
+        ),
+        (libc::SYS_sched_getaffinity, [0, 128, 0x800, 0, 0, 0]),
+    ] {
+        let (result, refusal) = call(&mut executor, &memory, number, args);
+        assert!(
+            result >= 0 && refusal.is_none(),
+            "syscall {number}: {result} {refusal:?}"
+        );
+    }
 }

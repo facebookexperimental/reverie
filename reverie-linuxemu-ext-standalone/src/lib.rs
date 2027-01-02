@@ -426,6 +426,48 @@ fn setrlimit(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review standalone affinity and getcpu.
+
+/// `sched_getaffinity(2)` for the configured machine. The return is
+/// the bytes written, which callers check. Every task of the run
+/// shares the mask, since nothing here can narrow one yet, and a
+/// number nobody holds is ESRCH. `sched_setaffinity` stays refused by
+/// name rather than storing a mask the scheduler wouldn't honour.
+fn sched_getaffinity(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let cpus = ctx.machine().cpus;
+    let needed = (cpus as usize).div_ceil(8).next_multiple_of(8);
+    // Linux checks the length before the pid, takes an unsigned
+    // int, and wants whole words.
+    let length = ctx.args()[1] as u32 as usize;
+    if length < needed || !length.is_multiple_of(8) {
+        return errno(libc::EINVAL);
+    }
+    let pid = ctx.args()[0] as i32;
+    if pid != 0 && !ctx.knows_task(pid) {
+        return errno(libc::ESRCH);
+    }
+    let mut mask = vec![0; needed];
+    for cpu in 0..cpus as usize {
+        mask[cpu / 8] |= 1 << (cpu % 8);
+    }
+    if ctx.copy_to_user(ctx.args()[2], &mask).is_err() {
+        return errno(libc::EFAULT);
+    }
+    handled(needed as i64)
+}
+
+/// `getcpu(2)`: CPU 0 on node 0, rather than wherever the supervisor
+/// happened to run.
+fn getcpu(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    for address in &ctx.args()[..2] {
+        if *address != 0 && ctx.copy_to_user(*address, &0_u32.to_ne_bytes()).is_err() {
+            return errno(libc::EFAULT);
+        }
+    }
+    handled(0)
+}
+
 /// Registers the standalone handlers on `builder` and returns their
 /// slot. The builder has to be a standalone one, since these are
 /// exactly the calls a tool decides where a tool runs; a tool-hosted
@@ -458,6 +500,8 @@ pub fn register(
         (libc::SYS_prlimit64, prlimit64),
         (libc::SYS_getrlimit, getrlimit),
         (libc::SYS_setrlimit, setrlimit),
+        (libc::SYS_sched_getaffinity, sched_getaffinity),
+        (libc::SYS_getcpu, getcpu),
     ] {
         builder.register_syscall(slot, number as u64, handler)?;
     }
