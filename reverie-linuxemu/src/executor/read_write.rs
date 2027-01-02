@@ -8,6 +8,9 @@
 
 //! read, write and their positioned, vectored and sendfile forms (gVisor: pkg/sentry/syscalls/linux/sys_read_write.go).
 
+use reverie::provider::exec::MAX_SCRIPT_LEVELS;
+use reverie::provider::exec::parse_script_line;
+
 use super::*;
 
 pub(super) fn fd_status_flags(fd: RawFd) -> Result<libc::c_int, i64> {
@@ -678,41 +681,28 @@ pub(super) fn resolve_guest_exec_image(
     read_executable_lookup(state, &executable_path, lookup, refusal)
 }
 
-/// Maximum `#!` interpreter indirection levels, matching the Linux kernel's
-/// `BINPRM_MAX_RECURSION` limit for chained script interpreters.
-pub(super) const MAX_SHEBANG_DEPTH: usize = 4;
-
 /// Resolve `#!` interpreter scripts for in-guest `execve(2)`, as the kernel's
 /// script loader does (`load_script`, fs/binfmt_script.c).
 ///
 /// The reverie-kvm ELF loader can only map ELF images, so a guest that execs a
 /// `#!`-script (for example a `sh` wrapper that execs another wrapper) must have
 /// its interpreter resolved here. Each line is read as Linux reads it
-/// ([`crate::elf::parse_script_line`]): only its first 256 bytes, the
+/// ([`parse_script_line`]): only its first 256 bytes, the
 /// interpreter, then at most one optional argument, the rest of the line,
 /// never split on its spaces. On success the returned image is the
 /// interpreter's file contents and `argv` is rewritten in kernel order:
 /// `[interp, optional argument, script_path, <original argv[1..]>]`. Each
 /// level therefore replaces `argv[0]` with at most two entries made from at
 /// most 253 bytes of the line each, and the script's path, and there are at
-/// most [`MAX_SHEBANG_DEPTH`] levels. Errors are returned as negative errnos.
+/// most [`MAX_SCRIPT_LEVELS`] levels. Errors are returned as negative errnos.
 pub(super) fn resolve_exec_shebang(
     mut path: std::path::PathBuf,
     mut image: Vec<u8>,
     mut argv: Vec<String>,
     mut read_interpreter: impl FnMut(&std::path::Path) -> Result<Vec<u8>, i64>,
 ) -> Result<(std::path::PathBuf, Vec<u8>, Vec<String>), i64> {
-    let mut depth = 0;
-    while image.starts_with(b"#!") {
-        depth += 1;
-        if depth > MAX_SHEBANG_DEPTH {
-            return Err(negative_errno(libc::ELOOP));
-        }
-        let Some(line) =
-            crate::elf::parse_script_line(&image).map_err(|()| negative_errno(libc::ENOEXEC))?
-        else {
-            unreachable!("the image starts with #!");
-        };
+    let mut levels = 0;
+    while let Some(line) = parse_script_line(&image).map_err(|_| negative_errno(libc::ENOEXEC))? {
         let interpreter = std::path::PathBuf::from(std::ffi::OsString::from_vec(line.interpreter));
         // The guest's argv was read under the executor's limits (4096 entries,
         // 128 KiB in all); this level replaces argv[0] with at most two entries
@@ -738,6 +728,10 @@ pub(super) fn resolve_exec_shebang(
 
         path = interpreter;
         image = read_interpreter(&path)?;
+        levels += 1;
+        if levels > MAX_SCRIPT_LEVELS {
+            return Err(negative_errno(libc::ELOOP));
+        }
     }
     Ok((path, image, argv))
 }

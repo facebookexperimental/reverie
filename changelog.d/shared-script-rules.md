@@ -1,0 +1,1 @@
+- LinuxEmu follows five nested `#!` lines, as Linux does, where it stopped at four, and reports the sixth script's own error before ELOOP. The rules for reading a `#!` line are now in `reverie::provider::exec`, where other backends can use them.

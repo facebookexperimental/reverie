@@ -16,6 +16,9 @@
 //! and neither copies segment contents: the caller still owns the pinned
 //! image and installs the checked ranges from it.
 //!
+//! [`parse_script_line`] reads a script's `#!` line, and [`MAX_SCRIPT_LEVELS`]
+//! is how many of them one exec follows.
+//!
 //! [`plan_main_image`] and [`finish_exec_layout`] then choose where
 //! everything goes, at user addresses, before a backend writes a byte or
 //! sets a window, and [`plan_initial_stack`] builds the stack those
@@ -1043,11 +1046,173 @@ pub fn plan_image(image: &[u8], kind: ImageKind) -> Result<ImagePlan> {
     })
 }
 
+/// How much of a file Linux reads to recognize its format, and so the most of
+/// a `#!` line it reads (`BINPRM_BUF_SIZE`, include/uapi/linux/binfmts.h).
+pub const BINPRM_BUF_SIZE: usize = 256;
+
+/// The most `#!` lines Linux follows for one exec (`exec_binprm`, fs/exec.c).
+/// It answers ELOOP for one more, but only once it has read that line and
+/// opened the interpreter the line names, so their own errnos come first.
+pub const MAX_SCRIPT_LEVELS: usize = 5;
+
+/// A `#!` line that names no interpreter, or one that Linux's 256-byte buffer
+/// cuts off. Linux answers the exec with ENOEXEC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("script shebang has no interpreter, or one Linux's 256-byte buffer cuts off")]
+pub struct ScriptLineError;
+
+/// A `#!` line as Linux's script loader reads it: the interpreter's path and
+/// at most one optional argument.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScriptLine {
+    /// The interpreter's path, byte for byte.
+    pub interpreter: Vec<u8>,
+    /// The rest of the line after the interpreter, if any: one argument,
+    /// whatever spaces it holds.
+    pub argument: Option<Vec<u8>>,
+}
+
+/// `image`'s `#!` line read exactly as Linux's `load_script` reads it
+/// (fs/binfmt_script.c): from the first [`BINPRM_BUF_SIZE`] bytes only, the
+/// interpreter's path up to the first space, tab or NUL after any leading
+/// spaces and tabs, then at most one optional argument, the rest of the line
+/// with leading and trailing spaces and tabs removed, never split. A line
+/// that the buffer cuts off keeps its interpreter only if a space, tab or NUL
+/// follows the interpreter within the buffer; the argument is then cut at the
+/// buffer's last byte. `Ok(None)` for an image that does not start with
+/// `#!`; an error, Linux's ENOEXEC, for a line with no interpreter or one the
+/// buffer cuts off. Both fields are at most 253 bytes, so nothing here grows
+/// with the file.
+pub fn parse_script_line(image: &[u8]) -> std::result::Result<Option<ScriptLine>, ScriptLineError> {
+    // bprm->buf: the file's first BINPRM_BUF_SIZE bytes, zero-padded.
+    let mut buf = [0_u8; BINPRM_BUF_SIZE];
+    let length = image.len().min(BINPRM_BUF_SIZE);
+    buf[..length].copy_from_slice(&image[..length]);
+    if buf[0] != b'#' || buf[1] != b'!' {
+        return Ok(None);
+    }
+    let spacetab = |byte: u8| byte == b' ' || byte == b'\t';
+    let next_non_spacetab =
+        |buf: &[u8], first: usize, last: usize| (first..=last).find(|&at| !spacetab(buf[at]));
+    let next_terminator = |buf: &[u8], first: usize, last: usize| {
+        (first..=last).find(|&at| spacetab(buf[at]) || buf[at] == 0)
+    };
+    let buf_end = BINPRM_BUF_SIZE - 1;
+    // strnchr(buf, BINPRM_BUF_SIZE, '\n'): it stops at a NUL.
+    let newline = buf
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .position(|&byte| byte == b'\n');
+    let mut end = match newline {
+        Some(newline) => newline,
+        None => {
+            // Entirely spaces and tabs, or an interpreter the buffer cuts off.
+            let first = next_non_spacetab(&buf, 2, buf_end).ok_or(ScriptLineError)?;
+            next_terminator(&buf, first, buf_end).ok_or(ScriptLineError)?;
+            buf_end
+        }
+    };
+    // buf[1] is '!', so this stops at 2 at the latest.
+    while spacetab(buf[end - 1]) {
+        end -= 1;
+    }
+    let name = next_non_spacetab(&buf, 2, end)
+        .filter(|&name| name != end)
+        .ok_or(ScriptLineError)?;
+    let separator = next_terminator(&buf, name, end);
+    let argument = separator
+        .filter(|&separator| buf[separator] != 0)
+        .and_then(|separator| next_non_spacetab(&buf, separator, end));
+    buf[end] = 0;
+    if let (Some(_), Some(separator)) = (argument, separator) {
+        buf[separator] = 0;
+    }
+    let c_string = |at: usize| {
+        let end = buf[at..]
+            .iter()
+            .position(|&byte| byte == 0)
+            .map_or(buf.len(), |length| at + length);
+        buf[at..end].to_vec()
+    };
+    Ok(Some(ScriptLine {
+        interpreter: c_string(name),
+        argument: argument.map(c_string),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LOAD: u64 = 0x20_0000;
+
+    /// Parses `image`'s `#!` line as UTF-8, for the assertions below.
+    fn script_line(
+        image: &[u8],
+    ) -> std::result::Result<Option<(String, Option<String>)>, ScriptLineError> {
+        parse_script_line(image).map(|line| {
+            line.map(|line| {
+                (
+                    String::from_utf8(line.interpreter).unwrap(),
+                    line.argument
+                        .map(|argument| String::from_utf8(argument).unwrap()),
+                )
+            })
+        })
+    }
+
+    /// A `#!` line is read as Linux's `load_script` reads it
+    /// (fs/binfmt_script.c): the interpreter, then at most one optional
+    /// argument, the rest of the line, never split; only the first 256 bytes
+    /// count.
+    #[test]
+    fn a_script_line_is_read_as_linux_reads_it() {
+        let some = |interpreter: &str, argument: Option<&str>| {
+            Ok(Some((interpreter.to_owned(), argument.map(str::to_owned))))
+        };
+        assert_eq!(script_line(b"\x7fELF"), Ok(None));
+        assert_eq!(script_line(b"#"), Ok(None));
+        assert_eq!(script_line(b"#!/bin/sh\n"), some("/bin/sh", None));
+        // One argument, trimmed of spaces and tabs at both ends, whatever it
+        // holds in between.
+        assert_eq!(
+            script_line(b"#! \t/bin/sh -e  -x \t\nexit 1\n"),
+            some("/bin/sh", Some("-e  -x"))
+        );
+        assert_eq!(
+            script_line(b"#!/usr/bin/env -S python3 -u\n"),
+            some("/usr/bin/env", Some("-S python3 -u"))
+        );
+        // A carriage return is part of the line.
+        assert_eq!(script_line(b"#!/bin/sh\r\n"), some("/bin/sh\r", None));
+        assert_eq!(
+            script_line(b"#!/bin/sh -e\r\n"),
+            some("/bin/sh", Some("-e\r"))
+        );
+        // A NUL ends the interpreter, and the line has no argument.
+        assert_eq!(script_line(b"#!/bin/sh\0 -e\n"), some("/bin/sh", None));
+        // A file shorter than the buffer ends at its zero padding.
+        assert_eq!(script_line(b"#!/bin/sh"), some("/bin/sh", None));
+        assert_eq!(script_line(b"#!/bin/sh -x"), some("/bin/sh", Some("-x")));
+        // No interpreter.
+        assert_eq!(script_line(b"#!\n"), Err(ScriptLineError));
+        assert_eq!(script_line(b"#!  \t \n"), Err(ScriptLineError));
+        assert_eq!(
+            script_line(" ".repeat(300).replacen("  ", "#!", 1).as_bytes()),
+            Err(ScriptLineError)
+        );
+        // A long line's argument is cut at the buffer's last byte...
+        let long = format!("#!/bin/echo {}\n", "x ".repeat(200));
+        assert_eq!(
+            script_line(long.as_bytes()),
+            some("/bin/echo", Some(long[12..BINPRM_BUF_SIZE - 1].trim_end()))
+        );
+        // ...and an interpreter that the buffer cuts off is refused.
+        assert_eq!(
+            script_line(format!("#!/{}\n", "a".repeat(300)).as_bytes()),
+            Err(ScriptLineError)
+        );
+    }
 
     fn test_elf() -> Vec<u8> {
         let mut image = vec![0; 0x1001];

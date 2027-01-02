@@ -447,6 +447,51 @@ fn a_script_interpreter_that_is_a_directory_is_eacces() {
     );
 }
 
+/// Linux follows five `#!` lines and answers ELOOP for a sixth, but reads
+/// that line and opens the interpreter it names first, so a bad line or a
+/// missing or non-executable interpreter there has its own errno
+/// (`exec_binprm`, fs/exec.c). Each chain ends in a program or in one of
+/// those, and each is checked against Linux's answer for it.
+#[test]
+fn nested_scripts_are_followed_as_far_as_linux_follows_them() {
+    let root = TestDir::new();
+    let cwd = std::fs::File::open(&root.0).unwrap();
+    let program = root.0.join("program");
+    let image = native_resolution_write_program(&program);
+    let plain = root.0.join("plain");
+    std::fs::write(&plain, b"not executable").unwrap();
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let line = |interpreter: &Path| format!("#!{}\n", interpreter.display());
+    for (end, last_line, errno) in [
+        ("program", line(&program), None),
+        ("missing", line(&root.0.join("missing")), Some(libc::ENOENT)),
+        ("plain", line(&plain), Some(libc::EACCES)),
+        ("bad", "#! \n".to_owned(), Some(libc::ENOEXEC)),
+        // With no newline the name is empty, which is the working directory.
+        ("blank", "#! ".to_owned(), Some(libc::EACCES)),
+    ] {
+        let mut text = last_line;
+        for levels in 1..=7 {
+            let script = root.0.join(format!("{end}-{levels}"));
+            host_resources_write_executable(&script, text.as_bytes());
+            text = line(&script);
+            let expected = match (levels, errno) {
+                (1..=5, None) => Ok(0),
+                (1..=6, Some(errno)) => Err(errno),
+                _ => Err(libc::ELOOP),
+            };
+            let what = format!("{levels} levels ending in {end}");
+            let name = script.as_os_str().as_bytes();
+            assert_eq!(native_execve(&cwd, name, &[]), expected, "{what} natively");
+            let outcome = native_resolution_exec(test_state(&root.0), name, &[]);
+            match expected {
+                Ok(_) => assert_eq!(native_resolution_published_image(outcome, &what), image),
+                Err(errno) => exec_interpreter_assert_refused(outcome, errno, &what),
+            }
+        }
+    }
+}
+
 /// A program its caller may not execute is EACCES (fs/exec.c
 /// do_open_execat): mode 0644, which root may not execute either, and mode
 /// 0411, which its owner may read but not execute, judged by Linux's answer
