@@ -46,15 +46,15 @@ pub(super) const VFORK_CHILD_BREAK_REASON: &str = concat!(
 /// (`GuestMemory::return_vfork_changes`), so a mapping the child creates and
 /// removes in between, as a tool's scratch page is, goes on.
 pub(super) fn vfork_child_moves_break<S: reverie::provider::AddressSpaceOwner>(
-    owner: &GuestMemory,
+    owner: &S,
     state: &LoadedStaticElf<S>,
     number: u64,
     args: &[u64; 6],
-) -> bool {
+) -> bool where S: reverie::provider::AddressSpaceOwner<Error = crate::Error> {
     reverie::provider::AddressSpaceOwner::shares_parent(owner)
         && number == libc::SYS_brk as u64
         && args[0] >= state.mm.min_break
-        && args[0] != cursors(owner).program_break
+        && args[0] != user_cursors(&owner.view()).program_break.get()
 }
 
 /// Why a vfork child may not create a thread before it execs
@@ -77,18 +77,18 @@ pub(super) const VFORK_CHILD_THREAD_REASON: &str = concat!(
 /// affected, and a nested vfork-style child (`CLONE_VM|CLONE_VFORK`) goes on.
 /// `clone3`'s flags are read here and again by the call itself: nothing else
 /// runs in the copy, whose only thread is this caller, so the two reads agree.
-pub(super) fn vfork_child_creates_thread(
-    memory: &GuestMemory,
+pub(super) fn vfork_child_creates_thread<S: reverie::provider::AddressSpaceOwner>(
+    memory: &S,
     number: u64,
     args: &[u64; 6],
-) -> bool {
+) -> bool where S: reverie::provider::AddressSpaceOwner<Error = crate::Error> {
     if !reverie::provider::AddressSpaceOwner::shares_parent(memory) {
         return false;
     }
     let flags = if number == libc::SYS_clone as u64 {
         args[0]
     } else if number == libc::SYS_clone3 as u64 {
-        match read_clone3(&ProviderMemory(memory), args[0], args[1]) {
+        match read_clone3(&memory.view(), args[0], args[1]) {
             Ok(clone) => clone.flags,
             // The call itself answers a bad argument.
             Err(_) => return false,
@@ -119,21 +119,21 @@ pub(crate) fn is_thread_clone_request(request: &SyscallRequest, memory: &GuestMe
 
 #[cfg(test)]
 pub(crate) fn execute_basic_syscall<S: reverie::provider::AddressSpaceOwner>(
-    memory: &mut GuestMemory,
+    memory: &mut S,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
-) -> SyscallAction {
+) -> SyscallAction where S: reverie::provider::AddressSpaceOwner<Error = crate::Error> {
     execute_basic_syscall_with_output(memory, state, request, None, None)
 }
 
 #[cfg(test)]
 pub(super) fn execute_basic_syscall_with_output<S: reverie::provider::AddressSpaceOwner>(
-    memory: &mut GuestMemory,
+    memory: &mut S,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
     output: Option<&mut CapturedOutput>,
-) -> SyscallAction {
+) -> SyscallAction where S: reverie::provider::AddressSpaceOwner<Error = crate::Error> {
     execute_basic_syscall_with_read_context(
         memory,
         state,
@@ -145,7 +145,7 @@ pub(super) fn execute_basic_syscall_with_output<S: reverie::provider::AddressSpa
 }
 
 pub(super) fn execute_basic_syscall_with_read_context<S: reverie::provider::AddressSpaceOwner>(
-    memory: &mut GuestMemory,
+    memory: &mut S,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
@@ -154,7 +154,7 @@ pub(super) fn execute_basic_syscall_with_read_context<S: reverie::provider::Addr
         &mut crate::terminal_read::ReadContext,
         reverie::SignalTaskIdentity,
     )>,
-) -> SyscallAction {
+) -> SyscallAction where S: reverie::provider::AddressSpaceOwner<Error = crate::Error> {
     let action = execute_basic_syscall_dispatch(
         memory,
         state,
@@ -264,7 +264,7 @@ pub(super) fn layout_edit_boundaries(
 }
 
 fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
-    memory: &mut GuestMemory,
+    memory: &mut S,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
@@ -273,10 +273,12 @@ fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
         &mut crate::terminal_read::ReadContext,
         reverie::SignalTaskIdentity,
     )>,
-) -> SyscallAction {
+) -> SyscallAction where S: reverie::provider::AddressSpaceOwner<Error = crate::Error> {
+    let view = memory.view();
     if !mutates_layout(request.number()) {
         return execute_basic_syscall_inner(
             memory,
+            &view,
             None,
             state,
             request,
@@ -287,7 +289,7 @@ fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
     }
     let owner = memory.clone();
     super::mm::execute_layout_syscall(
-        &ProviderMemory(&owner),
+        &view,
         state,
         request.number(),
         request.args(),
@@ -296,6 +298,7 @@ fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
         |state, edit| {
             execute_basic_syscall_inner(
                 memory,
+            &view,
                 Some(edit),
                 state,
                 request,
@@ -307,9 +310,10 @@ fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner>(
     )
 }
 
-fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
-    memory: &mut GuestMemory,
-    edit: Option<&<ProviderMemory<'a> as reverie::provider::Mappings>::Edit<'a>>,
+fn execute_basic_syscall_inner<'a, M: reverie::provider::Arena<Error = crate::Error> + GuestMemoryAccess<Error = crate::Error> + AddressSpace + Clone, S: reverie::provider::AddressSpaceOwner<Error = crate::Error>>(
+    owner: &S,
+    memory: &'a M,
+    edit: Option<&M::Edit<'a>>,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
@@ -319,6 +323,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         reverie::SignalTaskIdentity,
     )>,
 ) -> SyscallAction {
+    let mut view = memory.clone();
     let args = request.args();
     let number = request.number();
     let capture_output = output.is_some();
@@ -342,10 +347,10 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
 
     let result = match number {
         _ if number == libc::SYS_write as u64 => {
-            write(&ProviderMemory(memory), state, args, output)
+            write(&view, state, args, output)
         }
         _ if number == libc::SYS_read as u64 => {
-            match read(&mut ProviderMemory(memory), state, request, terminal_read) {
+            match read(&mut view, state, request, terminal_read) {
                 Ok(result) => result,
                 Err(error) => return SyscallAction::Failure(error),
             }
@@ -353,7 +358,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_writev as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             vectored_io(
-                &mut ProviderMemory(memory),
+                &mut view,
                 state,
                 args,
                 libc::SYS_writev,
@@ -368,7 +373,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
                 return SyscallAction::Failure(error);
             }
             vectored_io(
-                &mut ProviderMemory(memory),
+                &mut view,
                 state,
                 args,
                 libc::SYS_readv,
@@ -378,7 +383,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_preadv as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             vectored_io(
-                &mut ProviderMemory(memory),
+                &mut view,
                 state,
                 args,
                 libc::SYS_preadv,
@@ -391,7 +396,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
                 return SyscallAction::Failure(error);
             }
             vectored_io(
-                &mut ProviderMemory(memory),
+                &mut view,
                 state,
                 args,
                 libc::SYS_preadv2,
@@ -401,7 +406,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_pwritev as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             vectored_io(
-                &mut ProviderMemory(memory),
+                &mut view,
                 state,
                 args,
                 libc::SYS_pwritev,
@@ -411,7 +416,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_pwritev2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             vectored_io(
-                &mut ProviderMemory(memory),
+                &mut view,
                 state,
                 args,
                 libc::SYS_pwritev2,
@@ -419,18 +424,18 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             )
         }
         _ if number == libc::SYS_pread64 as u64 => {
-            pread64(&mut ProviderMemory(memory), state, args)
+            pread64(&mut view, state, args)
         }
-        _ if number == libc::SYS_pwrite64 as u64 => pwrite64(&ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_pwrite64 as u64 => pwrite64(&view, state, args),
         _ if number == libc::SYS_sendfile as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            sendfile(&mut ProviderMemory(memory), state, args, output)
+            sendfile(&mut view, state, args, output)
         }
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            truncate(&ProviderMemory(memory), state, args)
+            truncate(&view, state, args)
         }
         _ if number == libc::SYS_fallocate as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -455,30 +460,30 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             sync_file_range(state, args)
         }
         _ if number == libc::SYS_pipe as u64 => {
-            pipe2(&mut ProviderMemory(memory), state, args[0], 0)
+            pipe2(&mut view, state, args[0], 0)
         }
         _ if number == libc::SYS_pipe2 as u64 => {
-            pipe2(&mut ProviderMemory(memory), state, args[0], args[1])
+            pipe2(&mut view, state, args[0], args[1])
         }
         _ if number == libc::SYS_select as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let would_wait = args[4] == 0
-                || read_guest_struct::<libc::timeval>(&ProviderMemory(memory), args[4])
+                || read_guest_struct::<libc::timeval>(&view, args[4])
                     .is_ok_and(|t| t.tv_sec != 0 || t.tv_usec != 0);
-            let result = select(&mut ProviderMemory(memory), state, args);
+            let result = select(&mut view, state, args);
             if result == 0 && would_wait {
                 state.wait_refusal = Some("select returned nothing ready without waiting");
             }
             result
         }
         _ if number == libc::SYS_pselect6 as u64 => {
-            pselect6(&ProviderMemory(memory), state, args, capture_output)
+            pselect6(&view, state, args, capture_output)
         }
         _ if number == libc::SYS_poll as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             let timeout = args[2] as i32;
             let started = logical_nanos(state);
-            let result = poll(&mut ProviderMemory(memory), state, args);
+            let result = poll(&mut view, state, args);
             // A standalone poll really waited, so a timeout reached its
             // deadline. A tool-hosted run has no logical clock to move.
             if result == 0
@@ -494,7 +499,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             let requested = if args[2] == 0 {
                 None
             } else {
-                read_guest_struct::<libc::timespec>(&ProviderMemory(memory), args[2])
+                read_guest_struct::<libc::timespec>(&view, args[2])
                     .ok()
                     .filter(|t| t.tv_sec >= 0 && (0..1_000_000_000).contains(&t.tv_nsec))
                     .map(|t| {
@@ -504,7 +509,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
                     })
             };
             let requested = requested.map(|n| logical_nanos(state).unwrap_or(0).saturating_add(n));
-            let result = ppoll(&mut ProviderMemory(memory), state, args);
+            let result = ppoll(&mut view, state, args);
             if result == 0
                 && let Some(nanos) = requested
             {
@@ -518,11 +523,11 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_epoll_ctl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            epoll_ctl(&ProviderMemory(memory), state, args)
+            epoll_ctl(&view, state, args)
         }
         _ if number == libc::SYS_epoll_wait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let result = epoll_wait(&mut ProviderMemory(memory), state, args, false);
+            let result = epoll_wait(&mut view, state, args, false);
             if result == 0 && args[3] as i32 != 0 {
                 state.wait_refusal = Some("epoll_wait returned nothing ready without waiting");
             }
@@ -530,18 +535,18 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_epoll_pwait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let result = epoll_wait(&mut ProviderMemory(memory), state, args, true);
+            let result = epoll_wait(&mut view, state, args, true);
             if result == 0 && args[3] as i32 != 0 {
                 state.wait_refusal = Some("epoll_wait returned nothing ready without waiting");
             }
             result
         }
         _ if number == libc::SYS_epoll_pwait2 as u64 => {
-            let result = epoll_pwait2(&ProviderMemory(memory), state, args);
+            let result = epoll_pwait2(&view, state, args);
             // Alias infrastructure failure is terminal, even after successful
             // kernel I/O. Forward the already-published cause without poisoning a
             // second time or presenting its transport errno as a guest result.
-            if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(memory) {
+            if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(owner) {
                 return SyscallAction::Failure(failure);
             }
             result
@@ -556,11 +561,11 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_signalfd as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            signalfd(&ProviderMemory(memory), state, args, 0)
+            signalfd(&view, state, args, 0)
         }
         _ if number == libc::SYS_signalfd4 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            signalfd(&ProviderMemory(memory), state, args, args[3])
+            signalfd(&view, state, args, args[3])
         }
         _ if number == libc::SYS_timerfd_create as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -568,11 +573,11 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_timerfd_settime as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            timerfd_settime(&mut ProviderMemory(memory), state, args)
+            timerfd_settime(&mut view, state, args)
         }
         _ if number == libc::SYS_timerfd_gettime as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            timerfd_gettime(&mut ProviderMemory(memory), state, args)
+            timerfd_gettime(&mut view, state, args)
         }
         _ if number == libc::SYS_inotify_init as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -584,7 +589,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_inotify_add_watch as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            inotify_add_watch(&ProviderMemory(memory), state, args)
+            inotify_add_watch(&view, state, args)
         }
         _ if number == libc::SYS_inotify_rm_watch as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -606,16 +611,16 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_setsockopt as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            setsockopt(&ProviderMemory(memory), state, args)
+            setsockopt(&view, state, args)
         }
         _ if number == libc::SYS_getsockopt as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-230): Review bounded SO_TYPE copy-out semantics.
-            getsockopt(&mut ProviderMemory(memory), state, args)
+            getsockopt(&mut view, state, args)
         }
         _ if number == libc::SYS_bind as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            bind(&ProviderMemory(memory), state, args)
+            bind(&view, state, args)
         }
         _ if number == libc::SYS_listen as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -623,20 +628,20 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_getsockname as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            getsockname(&mut ProviderMemory(memory), state, args)
+            getsockname(&mut view, state, args)
         }
         _ if number == libc::SYS_getpeername as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(kvm-socket-parity): Review bounded socket-name copyout.
-            getpeername(&mut ProviderMemory(memory), state, args)
+            getpeername(&mut view, state, args)
         }
         _ if number == libc::SYS_socketpair as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            socketpair(&mut ProviderMemory(memory), state, args)
+            socketpair(&mut view, state, args)
         }
         _ if number == libc::SYS_connect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            connect(&ProviderMemory(memory), state, args)
+            connect(&view, state, args)
         }
         _ if number == libc::SYS_shutdown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -644,27 +649,27 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_sendto as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            sendto(&ProviderMemory(memory), state, args)
+            sendto(&view, state, args)
         }
         _ if number == libc::SYS_recvfrom as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            recvfrom(&mut ProviderMemory(memory), state, args)
+            recvfrom(&mut view, state, args)
         }
         _ if number == libc::SYS_sendmsg as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            sendmsg(&ProviderMemory(memory), state, args)
+            sendmsg(&view, state, args)
         }
         _ if number == libc::SYS_recvmsg as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            recvmsg(&mut ProviderMemory(memory), state, args)
+            recvmsg(&mut view, state, args)
         }
         _ if number == libc::SYS_recvmmsg as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            recvmmsg(&mut ProviderMemory(memory), state, args)
+            recvmmsg(&mut view, state, args)
         }
         _ if number == libc::SYS_ioctl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            ioctl(&mut ProviderMemory(memory), state, args, output.as_deref())
+            ioctl(&mut view, state, args, output.as_deref())
         }
         _ if number == libc::SYS_dup as u64 => duplicate_fd(state, args[0], None, 0, false),
         _ if number == libc::SYS_dup2 as u64 => {
@@ -675,70 +680,70 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_fcntl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fcntl(&ProviderMemory(memory), state, args, output.as_deref())
+            fcntl(&view, state, args, output.as_deref())
         }
-        _ if number == libc::SYS_open as u64 => open(&ProviderMemory(memory), state, args),
-        _ if number == libc::SYS_openat as u64 => openat(&ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_open as u64 => open(&view, state, args),
+        _ if number == libc::SYS_openat as u64 => openat(&view, state, args),
         _ if number == libc::SYS_creat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            creat(&ProviderMemory(memory), state, args)
+            creat(&view, state, args)
         }
         _ if number == libc::SYS_memfd_create as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            memfd_create(&ProviderMemory(memory), state, args)
+            memfd_create(&view, state, args)
         }
         _ if number == libc::SYS_fstat as u64 => {
-            fstat(&mut ProviderMemory(memory), state, args, capture_metadata)
+            fstat(&mut view, state, args, capture_metadata)
         }
         _ if number == libc::SYS_stat as u64 => path_stat(
-            &mut ProviderMemory(memory),
+            &mut view,
             state,
             args,
             0,
             capture_metadata,
         ),
         _ if number == libc::SYS_lstat as u64 => path_stat(
-            &mut ProviderMemory(memory),
+            &mut view,
             state,
             args,
             libc::AT_SYMLINK_NOFOLLOW,
             capture_metadata,
         ),
         _ if number == libc::SYS_newfstatat as u64 => {
-            newfstatat(&mut ProviderMemory(memory), state, args, capture_metadata)
+            newfstatat(&mut view, state, args, capture_metadata)
         }
         _ if number == libc::SYS_statx as u64 => {
-            statx(&mut ProviderMemory(memory), state, args, capture_metadata)
+            statx(&mut view, state, args, capture_metadata)
         }
-        _ if number == libc::SYS_statfs as u64 => statfs(&mut ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_statfs as u64 => statfs(&mut view, state, args),
         _ if number == libc::SYS_fstatfs as u64 => {
-            fstatfs(&mut ProviderMemory(memory), state, args)
+            fstatfs(&mut view, state, args)
         }
-        _ if number == libc::SYS_access as u64 => access(&ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_access as u64 => access(&view, state, args),
         _ if number == libc::SYS_faccessat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            faccessat(&ProviderMemory(memory), state, args)
+            faccessat(&view, state, args)
         }
         _ if number == libc::SYS_faccessat2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            faccessat2(&ProviderMemory(memory), state, args)
+            faccessat2(&view, state, args)
         }
         _ if number == libc::SYS_mkdir as u64 => mkdir_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             libc::AT_FDCWD,
             args[0],
             args[1],
         ),
         _ if number == libc::SYS_mkdirat as u64 => mkdir_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0] as libc::c_int,
             args[1],
             args[2],
         ),
         _ if number == libc::SYS_unlink as u64 => {
-            unlink_at(&ProviderMemory(memory), state, libc::AT_FDCWD, args[0], 0)
+            unlink_at(&view, state, libc::AT_FDCWD, args[0], 0)
         }
         _ if number == libc::SYS_rmdir as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -748,7 +753,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             // `rmdir` (and `mktemp -d` cleanup) failed under the KVM backend even
             // though `rm -rf`, which uses unlinkat(AT_REMOVEDIR), worked.
             unlink_at(
-                &ProviderMemory(memory),
+                &view,
                 state,
                 libc::AT_FDCWD,
                 args[0],
@@ -756,14 +761,14 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             )
         }
         _ if number == libc::SYS_unlinkat as u64 => unlink_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0] as libc::c_int,
             args[1],
             args[2],
         ),
         _ if number == libc::SYS_rename as u64 => rename_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             libc::AT_FDCWD,
             args[0],
@@ -772,7 +777,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             0,
         ),
         _ if number == libc::SYS_renameat as u64 => rename_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0] as libc::c_int,
             args[1],
@@ -781,7 +786,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             0,
         ),
         _ if number == libc::SYS_renameat2 as u64 => rename_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0] as libc::c_int,
             args[1],
@@ -790,7 +795,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             args[4],
         ),
         _ if number == libc::SYS_link as u64 => link_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             libc::AT_FDCWD,
             args[0],
@@ -799,7 +804,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             0,
         ),
         _ if number == libc::SYS_linkat as u64 => link_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0] as libc::c_int,
             args[1],
@@ -808,35 +813,35 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             args[4],
         ),
         _ if number == libc::SYS_symlink as u64 => symlink_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0],
             libc::AT_FDCWD,
             args[1],
         ),
         _ if number == libc::SYS_symlinkat as u64 => symlink_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0],
             args[1] as libc::c_int,
             args[2],
         ),
-        _ if number == libc::SYS_getcwd as u64 => getcwd(&mut ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_getcwd as u64 => getcwd(&mut view, state, args),
         _ if number == libc::SYS_chdir as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            chdir(&ProviderMemory(memory), state, args)
+            chdir(&view, state, args)
         }
         _ if number == libc::SYS_fchdir as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchdir(state, args)
         }
         _ if number == libc::SYS_getdents64 as u64 => {
-            getdents64(&mut ProviderMemory(memory), state, args)
+            getdents64(&mut view, state, args)
         }
         _ if number == libc::SYS_getdents as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(D134878982): Review legacy getdents (host linux_dirent records).
-            getdents(&mut ProviderMemory(memory), state, args)
+            getdents(&mut view, state, args)
         }
         _ if number == libc::SYS_getpid as u64 => i64::from(state.pid),
         _ if number == libc::SYS_gettid as u64 => {
@@ -847,7 +852,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_getppid as u64 => i64::from(state.guest_parent_pid()),
         _ if number == libc::SYS_wait4 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return match wait4_result(&ProviderMemory(memory), state, args) {
+            return match wait4_result(&view, state, args) {
                 Ok(result) => continue_with(result),
                 Err(error) => SyscallAction::Failure(error),
             };
@@ -855,21 +860,21 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_waitid as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review serialized-child waitid emulation.
-            return match waitid_result(&ProviderMemory(memory), state, args) {
+            return match waitid_result(&view, state, args) {
                 Ok(result) => continue_with(result),
                 Err(error) => SyscallAction::Failure(error),
             };
         }
         _ if number == libc::SYS_getgroups as u64 => {
-            getgroups(state, &mut ProviderMemory(memory), args)
+            getgroups(state, &mut view, args)
         }
         _ if number == libc::SYS_capget as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            capget(&mut ProviderMemory(memory), state, args)
+            capget(&mut view, state, args)
         }
         _ if number == libc::SYS_capset as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            capset(&ProviderMemory(memory), state, args)
+            capset(&view, state, args)
         }
         _ if number == libc::SYS_flock as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -882,7 +887,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_chown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchownat(
-                &ProviderMemory(memory),
+                &view,
                 state,
                 ChownAt {
                     dirfd: libc::AT_FDCWD,
@@ -897,7 +902,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_lchown as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchownat(
-                &ProviderMemory(memory),
+                &view,
                 state,
                 ChownAt {
                     dirfd: libc::AT_FDCWD,
@@ -912,7 +917,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_fchownat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchownat(
-                &ProviderMemory(memory),
+                &view,
                 state,
                 ChownAt {
                     dirfd: args[0] as libc::c_int,
@@ -926,22 +931,22 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_listxattr as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            path_xattr_list(state, &mut ProviderMemory(memory), args, false)
+            path_xattr_list(state, &mut view, args, false)
         }
         _ if number == libc::SYS_llistxattr as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            path_xattr_list(state, &mut ProviderMemory(memory), args, true)
+            path_xattr_list(state, &mut view, args, true)
         }
         _ if number == libc::SYS_flistxattr as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            fd_xattr_list(&mut ProviderMemory(memory), state, args)
+            fd_xattr_list(&mut view, state, args)
         }
         _ if number == libc::SYS_umask as u64 => {
             i64::from(state.fs_context.exchange_umask(args[0] as libc::mode_t))
         }
         _ if number == libc::SYS_fchmod as u64 => fchmod(state, args),
         _ if number == libc::SYS_chmod as u64 => fchmodat(
-            &ProviderMemory(memory),
+            &view,
             state,
             libc::AT_FDCWD,
             args[0],
@@ -951,7 +956,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_fchmodat as u64 => {
             // SYS_fchmodat has three arguments; r10 is unspecified guest state.
             fchmodat(
-                &ProviderMemory(memory),
+                &view,
                 state,
                 args[0] as libc::c_int,
                 args[1],
@@ -962,7 +967,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_fchmodat2 as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             fchmodat(
-                &ProviderMemory(memory),
+                &view,
                 state,
                 args[0] as libc::c_int,
                 args[1],
@@ -971,7 +976,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             )
         }
         _ if number == libc::SYS_mknod as u64 => mknod_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             libc::AT_FDCWD,
             args[0],
@@ -979,7 +984,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             args[2],
         ),
         _ if number == libc::SYS_mknodat as u64 => mknod_at(
-            &ProviderMemory(memory),
+            &view,
             state,
             args[0] as libc::c_int,
             args[1],
@@ -987,22 +992,22 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             args[3],
         ),
         _ if number == libc::SYS_utimensat as u64 => {
-            utimensat(&ProviderMemory(memory), state, args)
+            utimensat(&view, state, args)
         }
         _ if number == libc::SYS_arch_prctl as u64 => {
-            let low_address_end = memory.guest_end();
-            return arch_prctl(&mut ProviderMemory(memory), state, args, low_address_end);
+            let low_address_end = view.backing_end();
+            return arch_prctl(&mut view, state, args, low_address_end);
         }
         _ if number == libc::SYS_prctl as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            prctl(&mut ProviderMemory(memory), state, args)
+            prctl(&mut view, state, args)
         }
         _ if number == libc::SYS_getxattr as u64
             || number == libc::SYS_lgetxattr as u64
             || number == libc::SYS_fgetxattr as u64 =>
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            getxattr(&mut ProviderMemory(memory), state, number, args)
+            getxattr(&mut view, state, number, args)
         }
         _ if number == libc::SYS_setxattr as u64
             || number == libc::SYS_lsetxattr as u64
@@ -1010,7 +1015,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review deterministic xattr mutation refusal.
-            setxattr(&ProviderMemory(memory), state, number, args)
+            setxattr(&view, state, number, args)
         }
         _ if number == libc::SYS_removexattr as u64
             || number == libc::SYS_lremovexattr as u64
@@ -1018,43 +1023,43 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-227): Review deterministic xattr removal result.
-            removexattr(&ProviderMemory(memory), state, number, args)
+            removexattr(&view, state, number, args)
         }
         _ if number == libc::SYS_brk as u64 => brk(
-            &ProviderMemory(memory),
+            memory,
             edit.expect("layout transaction"),
             state,
             args[0],
         ),
         _ if number == libc::SYS_mmap as u64 => mmap(
-            &ProviderMemory(memory),
+            memory,
             edit.expect("layout transaction"),
             state,
             args,
         ),
         _ if number == libc::SYS_munmap as u64 => {
-            munmap(&mut ProviderMemory(memory), args[0], args[1])
+            munmap(&mut view, args[0], args[1])
         }
-        _ if number == libc::SYS_msync as u64 => match msync(&ProviderMemory(memory), args) {
+        _ if number == libc::SYS_msync as u64 => match msync(&view, args) {
             Ok(result) => result,
             Err(error) => return SyscallAction::Failure(error),
         },
         _ if number == libc::SYS_mremap as u64 => mremap(
-            &ProviderMemory(memory),
+            memory,
             edit.expect("layout transaction"),
             state,
             args,
         ),
         _ if number == libc::SYS_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let outcome = mprotect(&ProviderMemory(memory), args);
-            account_protection_change(&ProviderMemory(memory), outcome.applied, args);
+            let outcome = mprotect(&view, args);
+            account_protection_change(&view, outcome.applied, args);
             outcome.result
         }
         _ if number == libc::SYS_pkey_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let outcome = pkey_mprotect(&ProviderMemory(memory), args);
-            account_protection_change(&ProviderMemory(memory), outcome.applied, args);
+            let outcome = pkey_mprotect(&view, args);
+            account_protection_change(&view, outcome.applied, args);
             outcome.result
         }
         _ if number == libc::SYS_pkey_alloc as u64 => {
@@ -1069,22 +1074,22 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             // Advice answered as a hint that changes the flags Linux keeps on the
             // mappings it covers: the pages keep them (`DeclaredMapping::flags`).
             if let Some((start, length, set, clear)) = madvise_flag_change(args) {
-                ProviderMemory(memory).flag_range(start, length, set, clear);
-                ProviderMemory(memory).edit_declared(start, length, |declared, shared| {
+                view.flag_range(start, length, set, clear);
+                view.edit_declared(start, length, |declared, shared| {
                     crate::memory::DeclaredMapping {
                         flags: declared.flags & !clear | advised_flags(set, shared),
                         ..declared
                     }
                 });
             }
-            let result = madvise(&ProviderMemory(memory), args);
+            let result = madvise(&view, args);
             // A guard installed, over a range with holes too: Linux marks
             // each mapping the range touches, whole (`VM_MAYBE_GUARD`).
             if args[2] as libc::c_int == MADV_GUARD_INSTALL
                 && (result == 0 || result == negative_errno(libc::ENOMEM))
             {
                 super::mapping_list::mark_guarded_lines(
-                    &ProviderMemory(memory),
+                    &view,
                     &super::mapping_list::ImageMapFacts::of(state),
                     args[0],
                     args[1].saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1),
@@ -1094,22 +1099,22 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_munlock as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let result = munlock_guest_range(&ProviderMemory(memory), args[0], args[1]);
+            let result = munlock_guest_range(&view, args[0], args[1]);
             // Linux checks the arguments (EINVAL) before it changes anything,
             // but unlocks the mappings before a hole and only then fails
             // there (ENOMEM): its unlocked prefix stays unlocked.
             if result != negative_errno(libc::EINVAL) {
-                unlock_mappings(&ProviderMemory(memory), args[0], args[1]);
+                unlock_mappings(&view, args[0], args[1]);
             }
             result
         }
         _ if number == libc::SYS_munlockall as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-145): Review the deterministic no-op unlock-all model.
-            unlock_all_mappings(&ProviderMemory(memory));
+            unlock_all_mappings(&view);
             0
         }
-        _ if number == libc::SYS_mincore as u64 => mincore(&mut ProviderMemory(memory), args),
+        _ if number == libc::SYS_mincore as u64 => mincore(&mut view, args),
         _ if number == libc::SYS_sched_get_priority_min as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             sched_priority_bound(libc::SYS_sched_get_priority_min, args[0])
@@ -1120,60 +1125,60 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_getrandom as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            getrandom(&mut ProviderMemory(memory), args[0], args[1], args[2])
+            getrandom(&mut view, args[0], args[1], args[2])
         }
         _ if number == libc::SYS_clock_gettime as u64 => {
-            clock_gettime(&mut ProviderMemory(memory), state, args)
+            clock_gettime(&mut view, state, args)
         }
         _ if number == libc::SYS_clock_getres as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            clock_getres(&mut ProviderMemory(memory), state, args)
+            clock_getres(&mut view, state, args)
         }
         _ if number == libc::SYS_nanosleep as u64 => {
-            nanosleep(&mut ProviderMemory(memory), state, args)
+            nanosleep(&mut view, state, args)
         }
         _ if number == libc::SYS_clock_nanosleep as u64 => {
-            clock_nanosleep(&mut ProviderMemory(memory), state, args)
+            clock_nanosleep(&mut view, state, args)
         }
         _ if number == libc::SYS_gettimeofday as u64 => {
-            gettimeofday(&mut ProviderMemory(memory), state, args)
+            gettimeofday(&mut view, state, args)
         }
-        _ if number == libc::SYS_time as u64 => time(&mut ProviderMemory(memory), state, args),
+        _ if number == libc::SYS_time as u64 => time(&mut view, state, args),
         _ if number == libc::SYS_readlink as u64 => {
-            readlink(&mut ProviderMemory(memory), state, args)
+            readlink(&mut view, state, args)
         }
         _ if number == libc::SYS_readlinkat as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            readlinkat(&mut ProviderMemory(memory), state, args)
+            readlinkat(&mut view, state, args)
         }
         _ if number == libc::SYS_personality as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             personality(state, args[0])
         }
-        _ if number == libc::SYS_uname as u64 => uname(&mut ProviderMemory(memory), state, args[0]),
+        _ if number == libc::SYS_uname as u64 => uname(&mut view, state, args[0]),
         _ if number == libc::SYS_rt_sigaction as u64 => {
-            rt_sigaction(&mut ProviderMemory(memory), state, args)
+            rt_sigaction(&mut view, state, args)
         }
         _ if number == libc::SYS_rt_sigprocmask as u64 => {
-            rt_sigprocmask(&mut ProviderMemory(memory), state, args)
+            rt_sigprocmask(&mut view, state, args)
         }
         _ if number == libc::SYS_rt_sigpending as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            rt_sigpending(&mut ProviderMemory(memory), state, args)
+            rt_sigpending(&mut view, state, args)
         }
         _ if number == libc::SYS_sigaltstack as u64 => sigaltstack(
-            &mut ProviderMemory(memory),
+            &mut view,
             state,
             current_user_stack_pointer,
             args,
         ),
         _ if number == libc::SYS_rt_sigtimedwait as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            rt_sigtimedwait(&mut ProviderMemory(memory), state, args)
+            rt_sigtimedwait(&mut view, state, args)
         }
         _ if number == libc::SYS_rt_sigsuspend as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            rt_sigsuspend(&ProviderMemory(memory), state, args)
+            rt_sigsuspend(&view, state, args)
         }
         _ if number == libc::SYS_kill as u64
             || number == libc::SYS_tkill as u64
@@ -1186,11 +1191,11 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             || number == libc::SYS_rt_tgsigqueueinfo as u64 =>
         {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return sigqueueinfo(&ProviderMemory(memory), state, number, args);
+            return sigqueueinfo(&view, state, number, args);
         }
         _ if number == libc::SYS_pidfd_send_signal as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            return pidfd_send_signal(&ProviderMemory(memory), state, args);
+            return pidfd_send_signal(&view, state, args);
         }
         _ if number == libc::SYS_close as u64 => close(state, args[0]),
         _ if number == libc::SYS_close_range as u64 => {
@@ -1199,7 +1204,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         }
         _ if number == libc::SYS_futex as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            futex_in_run(&ProviderMemory(memory), Some(state), args)
+            futex_in_run(&view, Some(state), args)
         }
         _ if number == libc::SYS_rseq as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1209,7 +1214,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
         _ if number == libc::SYS_get_robust_list as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-232): Review task-local robust-list queries.
-            get_robust_list(&mut ProviderMemory(memory), state, args)
+            get_robust_list(&mut view, state, args)
         }
         _ if number == libc::SYS_set_robust_list as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1227,7 +1232,7 @@ fn execute_basic_syscall_inner<'a, S: reverie::provider::AddressSpaceOwner>(
             // the core had no handler for the number.
             use crate::extension::ExtensionOutcome;
             use crate::extension::SyscallFallback;
-            match crate::extension::execute_extension_syscall(memory, state, number, args) {
+            match crate::extension::execute_extension_syscall(owner, state, number, args) {
                 Some(ExtensionOutcome::Handled(result)) => result,
                 Some(outcome @ ExtensionOutcome::Refused(refusal)) => {
                     state.syscall_fallback = Some(SyscallFallback::Refused(refusal));

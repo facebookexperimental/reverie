@@ -2237,3 +2237,18 @@ fn a_whole_image_loads_on_the_second_memory() {
     assert!(s.watched, "the stack window is watched");
     assert!(s.windows.len() >= 2, "mapping and stack windows: {:?}", s.windows);
 }
+
+#[test]
+fn dispatch_runs_on_the_loaded_second_memory() {
+    let mut memory = TestMemory::for_loading();
+    let image = crate::elf::minimal_test_elf(&[0x90, 0xf4]);
+    let mut state = crate::elf::load_static_elf(&mut memory, &image, &["second"], &[], &std::env::temp_dir()).unwrap();
+    // brk(0) is a layout call, so it runs under the transaction too.
+    let request = crate::SyscallRequest::new(libc::SYS_brk as u64, [0; 6]);
+    match execute_basic_syscall(&mut memory, &mut state, &request) {
+        SyscallAction::Continue { result, .. } => assert_eq!(result as u64, state.mm.heap_base),
+        _ => panic!("brk(0) did not continue on the second memory"),
+    }
+    let request = crate::SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]);
+    assert!(matches!(execute_basic_syscall(&mut memory, &mut state, &request), SyscallAction::Continue { .. }));
+}

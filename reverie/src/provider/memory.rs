@@ -919,7 +919,7 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     /// What this memory reports when it refuses or fails.
     type Error;
     /// The borrowed arena view handlers use.
-    type View<'a>: Arena + Mappings<Error = Self::Error> + GuestMemoryAccess<Error = Self::Error> + AddressSpace
+    type View<'a>: Arena + Mappings<Error = Self::Error> + GuestMemoryAccess<Error = Self::Error> + AddressSpace + Clone
     where
         Self: 'a;
     /// A handle that doesn't keep the space alive.
