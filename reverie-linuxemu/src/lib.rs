@@ -79,8 +79,14 @@ pub use reverie_kvm_core::Error;
 /// failures in core terms, and it converts both ways with the run error.
 /// The inward direction lets an owner attach its context to a failure
 /// dispatch raised; the outward one keeps the detailed source.
-pub trait RunMemoryError: reverie::provider::MemoryError + std::fmt::Debug + From<Error> + Into<Error> {}
-impl<T: reverie::provider::MemoryError + std::fmt::Debug + From<Error> + Into<Error>> RunMemoryError for T {}
+pub trait RunMemoryError:
+    reverie::provider::MemoryError + std::fmt::Debug + From<Error> + Into<Error>
+{
+}
+impl<T: reverie::provider::MemoryError + std::fmt::Debug + From<Error> + Into<Error>> RunMemoryError
+    for T
+{
+}
 pub use reverie_kvm_core::GuestMemory;
 pub use reverie_kvm_core::Result;
 pub use reverie_kvm_core::SyscallRequest;

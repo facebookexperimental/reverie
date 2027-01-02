@@ -133,7 +133,9 @@ fn patched_vdso_getrandom_refuses_the_query_and_forwards_draws() {
     };
     let ret = query(getrandom, &mut native);
     if ret != 0 {
-        reverie::cargo_layout::report_skip(&format!("native {SYMBOL} parameter query returned {ret}"));
+        reverie::cargo_layout::report_skip(&format!(
+            "native {SYMBOL} parameter query returned {ret}"
+        ));
         return;
     }
 

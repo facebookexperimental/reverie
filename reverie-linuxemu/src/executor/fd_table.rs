@@ -206,7 +206,8 @@ impl FileTableState {
     /// identity and don't care.
     fn rebuild_slots<S: reverie::provider::AddressSpaceOwner>(
         &mut self,
-        state: &LoadedStaticElf<S>, published: Option<&Self>,
+        state: &LoadedStaticElf<S>,
+        published: Option<&Self>,
     ) {
         let mut slots: std::collections::BTreeMap<i32, FdSlot> = Default::default();
         for (&fd, file) in &self.files {
@@ -320,7 +321,12 @@ impl FileTableState {
     /// inserted into `files` alone leaves openness and identity
     /// disagreeing, which is the state the slot exists to prevent.
     #[cfg(test)]
-    pub(super) fn insert_fixture<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>, fd: i32, file: std::fs::File) {
+    pub(super) fn insert_fixture<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &LoadedStaticElf<S>,
+        fd: i32,
+        file: std::fs::File,
+    ) {
         assert!(
             !self.files.contains_key(&fd),
             "a fixture at an occupied number would keep the old entry"
@@ -2481,9 +2487,7 @@ pub(super) fn duplicate_fd_at_or_above<S: reverie::provider::AddressSpaceOwner>(
     }
     if let Some(pty) = source.host_pty {
         state
-
             .set_host_pty(fd, Some(pty))
-
             .expect("a pty is set on a descriptor the call just installed");
     }
     if let Some(pidfd) = source.guest_pidfd {
@@ -2620,9 +2624,7 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
         }
         if let Some(pty) = source_host_pty.clone() {
             state
-
                 .set_host_pty(new_fd, Some(pty))
-
                 .expect("a pty is set on a descriptor the call just installed");
         }
         if let Some(pidfd) = source_pidfd {
@@ -2702,9 +2704,7 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
             }
             if let Some(pty) = source_host_pty {
                 state
-
                     .set_host_pty(new_fd as i32, Some(pty))
-
                     .expect("a pty is set on a descriptor the call just installed");
             }
             if let Some(pidfd) = source_pidfd {

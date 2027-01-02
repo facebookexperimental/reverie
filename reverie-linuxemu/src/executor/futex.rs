@@ -18,7 +18,10 @@ pub(super) fn futex<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     futex_in_run::<_, crate::GuestMemory>(memory, None, args)
 }
 
-pub(super) fn futex_in_run<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn futex_in_run<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: Option<&LoadedStaticElf<S>>,
     args: &[u64; 6],

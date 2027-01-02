@@ -16,7 +16,10 @@ use super::*;
 /// kernel still answers each time, as it always has. Either way EINVAL
 /// covers a negative size or one smaller than the group count, and size
 /// 0 asks for the count.
-pub(super) fn getgroups<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getgroups<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     state: &LoadedStaticElf<S>,
     memory: &mut M,
     args: &[u64; 6],
@@ -111,7 +114,9 @@ pub(super) fn flock<S: reverie::provider::AddressSpaceOwner>(
 
 /// A capability plan from the task's own sets, made before the host is
 /// asked anything.
-fn chown_plan<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>) -> Result<crate::credentials::CapabilityPlan, i64> {
+fn chown_plan<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+) -> Result<crate::credentials::CapabilityPlan, i64> {
     crate::credentials::CapabilityPlan::new(
         state.credentials.capability_effective,
         state.credentials.capability_permitted,
@@ -120,7 +125,12 @@ fn chown_plan<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticE
 }
 
 /// The change itself, under a fresh plan because running one uses it up.
-fn apply_chown<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, fd: RawFd, uid: u32, gid: u32) -> i64 {
+fn apply_chown<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    fd: RawFd,
+    uid: u32,
+    gid: u32,
+) -> i64 {
     let plan = match chown_plan(state) {
         Ok(plan) => plan,
         Err(error) => return error,
@@ -171,7 +181,11 @@ fn chown_descriptor<S: reverie::provider::AddressSpaceOwner>(
     apply_chown(state, fd, uid, gid)
 }
 
-pub(super) fn fchown<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6], capture: bool) -> i64 {
+pub(super) fn fchown<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+    capture: bool,
+) -> i64 {
     chown_descriptor(
         state,
         args[0] as libc::c_int,
@@ -455,7 +469,9 @@ pub(super) fn prctl<
 
 /// Publishes this task's five sets after a `prctl` moved the bounding
 /// or ambient one, so status doesn't keep showing the old value.
-pub(super) fn publish_capabilities<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) {
+pub(super) fn publish_capabilities<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) {
     state
         .task_lifecycle
         .lock()

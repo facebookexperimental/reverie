@@ -776,7 +776,11 @@ fn adopt_terminal<S: reverie::provider::AddressSpaceOwner>(
 /// fail every shell for a gap that isn't one. A tool-hosted run lets
 /// the host open decide instead, so it records the named refusal only
 /// where it inherited a controlling terminal.
-fn terminal_open_answer<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, stat: &libc::stat, flags: u64) -> Option<i64> {
+fn terminal_open_answer<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    stat: &libc::stat,
+    flags: u64,
+) -> Option<i64> {
     if state.extension_table.identity().is_some()
         && terminal_device(stat.st_mode, stat.st_rdev)
         && (libc::major(stat.st_rdev), libc::minor(stat.st_rdev)) == (5, 0)
@@ -862,9 +866,7 @@ pub(super) fn finish_open_file<S: reverie::provider::AddressSpaceOwner>(
         && let Some(p) = pty
     {
         state
-
             .set_host_pty(fd as i32, Some(std::sync::Arc::new(p)))
-
             .expect("a pty is set on a descriptor the call just installed");
     }
     fd

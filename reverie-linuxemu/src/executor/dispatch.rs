@@ -285,7 +285,9 @@ pub(super) fn layout_edit_boundaries(
     })
 }
 
-fn execute_basic_syscall_dispatch<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>>(
+fn execute_basic_syscall_dispatch<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>,
+>(
     memory: &mut S,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
@@ -417,16 +419,10 @@ fn execute_basic_syscall_inner<
             // AUTONOMOUS-BOT-IMPLEMENTED
             sendfile(&mut view, state, args, output)
         }
-        _ if number == libc::SYS_splice as u64 => {
-            splice(&mut view, state, args, output)
-        }
-        _ if number == libc::SYS_copy_file_range as u64 => {
-            copy_file_range(&mut view, state, args)
-        }
+        _ if number == libc::SYS_splice as u64 => splice(&mut view, state, args, output),
+        _ if number == libc::SYS_copy_file_range as u64 => copy_file_range(&mut view, state, args),
         _ if number == libc::SYS_tee as u64 => tee(state, args, output),
-        _ if number == libc::SYS_vmsplice as u64 => {
-            vmsplice(&mut view, state, args)
-        }
+        _ if number == libc::SYS_vmsplice as u64 => vmsplice(&mut view, state, args),
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {
@@ -824,9 +820,7 @@ fn execute_basic_syscall_inner<
                 Err(error) => SyscallAction::Failure(error),
             };
         }
-        _ if number == libc::SYS_getgroups as u64 => {
-            getgroups(state, &mut view, args)
-        }
+        _ if number == libc::SYS_getgroups as u64 => getgroups(state, &mut view, args),
         _ if number == libc::SYS_capget as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
             capget(&mut view, state, args)
@@ -1061,9 +1055,7 @@ fn execute_basic_syscall_inner<
             // AUTONOMOUS-BOT-IMPLEMENTED
             clock_getres(&mut view, state, args)
         }
-        _ if number == libc::SYS_nanosleep as u64 => {
-            nanosleep(&mut view, state, args)
-        }
+        _ if number == libc::SYS_nanosleep as u64 => nanosleep(&mut view, state, args),
         _ if number == libc::SYS_clock_nanosleep as u64 => clock_nanosleep(&mut view, state, args),
         _ if number == libc::SYS_gettimeofday as u64 => gettimeofday(&mut view, state, args),
         _ if number == libc::SYS_time as u64 => time(&mut view, state, args),
@@ -1356,7 +1348,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         let staged_before = self.process_action.is_some();
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)
-            .map_err(|error| reverie::provider::AddressSpaceOwner::capture_failure(memory, error.into()).into());
+            .map_err(|error| {
+                reverie::provider::AddressSpaceOwner::capture_failure(memory, error.into()).into()
+            });
         // After the call, so a mapping it made counts even where the
         // guest exits next. Only a standalone run pays for it, since
         // a tool answers its own accounting. Mapped bytes aren't

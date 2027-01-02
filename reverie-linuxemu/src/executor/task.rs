@@ -753,7 +753,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         self.state.private_copy_gate.close(std::iter::empty());
         self.state.slots.clear();
         self.state.retired_epolls.clear();
-                self.state.pidfd_holds.clear();
+        self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();
         self.state.epoll_domain = Default::default();
         let table = std::mem::replace(
@@ -843,7 +843,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         self.state.slots.clear();
         // Snapshot retirement is not a logical close in a surviving table.
         self.state.retired_epolls.clear();
-                self.state.pidfd_holds.clear();
+        self.state.pidfd_holds.clear();
         self.state.poll_table_id = Default::default();
         self.state.epoll_domain = Default::default();
         let table = std::mem::replace(
@@ -1273,8 +1273,14 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         // The fork helper made private-table bindings. CLONE_FILES instead
         // shares logical entry lifetime with the authoritative parent table.
         state.poll_table_id = self.state.poll_table_id.clone();
-        for slot in state.slots.values_mut() { slot.native_poll = None; }
-        for (fd, binding) in self.state.native_poll_fds() { state.set_native_poll(fd, Some(binding)).expect("thread install: a poll binding without its slot"); }
+        for slot in state.slots.values_mut() {
+            slot.native_poll = None;
+        }
+        for (fd, binding) in self.state.native_poll_fds() {
+            state
+                .set_native_poll(fd, Some(binding))
+                .expect("thread install: a poll binding without its slot");
+        }
         state.signal_transaction = self.state.signal_transaction.clone();
         state.thread_signals = self.state.thread_signals.for_clone_thread();
         state.thread_signals.lock().observe_ignored = observe_ignored;
@@ -1819,7 +1825,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
                 Err(error) => {
                     return exec_image_load_error(
                         "reading the new image's program interpreter path",
-                        &error.into(),
+                        &error,
                         &mut self.unsupported_refusal,
                     );
                 }
@@ -1856,8 +1862,14 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             );
         }
         if let Some(identity) = self.state.extension_table.identity() {
-            match crate::credentials::check_executable_credentials(executable_file.as_deref(), identity) {
-                Ok(Some(refusal)) => { self.unsupported_refusal = Some(refusal); return negative_errno(libc::ENOSYS); }
+            match crate::credentials::check_executable_credentials(
+                executable_file.as_deref(),
+                identity,
+            ) {
+                Ok(Some(refusal)) => {
+                    self.unsupported_refusal = Some(refusal);
+                    return negative_errno(libc::ENOSYS);
+                }
                 Ok(None) => {}
                 Err(error) => return io_error(error),
             }
@@ -3077,7 +3089,9 @@ pub(crate) struct ParkedChildren {
     pub(crate) orphans: Vec<i32>,
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ParkedRoot for ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ParkedRoot
+    for ElfExecutor<S>
+{
     fn join_after_failure(&mut self) {
         let _ = self.join_child_processes_after_failure();
     }
@@ -3230,8 +3244,9 @@ impl Drop for RunAdmission {
 /// thread it has not reaped. Instead this releases the root's descriptors, as
 /// its exit would, so no child waits on them, and parks the executor, with
 /// every child it owns, in its backend's `AbandonedRuns`.
-pub struct RunningRoot<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError> = GuestMemory>
-{
+pub struct RunningRoot<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError> = GuestMemory,
+> {
     pub(super) executor: Option<ElfExecutor<S>>,
     pub(super) runs: Arc<Mutex<AbandonedRuns>>,
     pub(super) reaper: DroppedRunReaper,
@@ -3268,7 +3283,9 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> std:
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> Drop for RunningRoot<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> Drop
+    for RunningRoot<S>
+{
     fn drop(&mut self) {
         if let Some(mut executor) = self.executor.take() {
             executor.release_files_on_exit();
@@ -3454,7 +3471,9 @@ impl Drop for DroppedRunReaper {
     }
 }
 
-impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> Drop for ElfExecutor<S> {
+impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> Drop
+    for ElfExecutor<S>
+{
     fn drop(&mut self) {
         if self.terminal_cleanup.is_some() {
             self.release_files_on_exit();

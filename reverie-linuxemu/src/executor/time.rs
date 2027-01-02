@@ -68,7 +68,10 @@ const LOGICAL_EPOCH_SECONDS: u64 = 1_767_225_600;
 
 /// Move the clock forward by `nanos`, saturating. An enormous sleep
 /// must not wrap time backwards.
-fn advance_logical_clock<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, nanos: u64) {
+fn advance_logical_clock<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    nanos: u64,
+) {
     let _ = state.logical_clock.try_update(
         std::sync::atomic::Ordering::SeqCst,
         std::sync::atomic::Ordering::SeqCst,
@@ -79,7 +82,9 @@ fn advance_logical_clock<S: reverie::provider::AddressSpaceOwner>(state: &Loaded
 /// Charge one call dispatch is about to serve, to the caller's own
 /// CPU totals and to the run's clock. A run with a tool above it
 /// charges nothing, since the tool answers time itself.
-pub(super) fn charge_logical_call<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) {
+pub(super) fn charge_logical_call<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) {
     if state.extension_table.identity().is_none() {
         return;
     }
@@ -96,7 +101,9 @@ pub(super) fn charge_logical_call<S: reverie::provider::AddressSpaceOwner>(state
 /// The readings themselves don't charge anything. Dispatch already
 /// charged the call that asked, and charging here too would make the
 /// unit clock reads again.
-pub(super) fn logical_nanos<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Option<u64> {
+pub(super) fn logical_nanos<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Option<u64> {
     state.extension_table.identity().map(|_| {
         state
             .logical_clock
@@ -167,7 +174,10 @@ pub(super) fn host_deadline(clock: libc::clockid_t, remaining: u64) -> libc::tim
 /// eight times. A wait something woke charges only the call itself,
 /// since measuring the host would put the host's speed in a
 /// guest-visible clock.
-pub(super) fn logical_wait_timed_out<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, target: u64) {
+pub(super) fn logical_wait_timed_out<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    target: u64,
+) {
     if state.extension_table.identity().is_some() {
         state
             .logical_clock
@@ -185,7 +195,9 @@ fn logical_timespec(nanos: u64, realtime: bool) -> libc::timespec {
 /// What a pending signal does to a logical sleep that would have to
 /// wait, or `None` where nothing stops it. The helper wants the
 /// signal transaction held, as the poll paths hold it.
-fn logical_sleep_signal<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Option<i64> {
+fn logical_sleep_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Option<i64> {
     let transaction = state.signal_transaction.clone();
     let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     // Bind the mask first: a guard in the argument would live for the
@@ -219,7 +231,10 @@ fn read_logical_request<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
 /// waiting. A signal that's pending and unblocked interrupts it with
 /// the whole request remaining, as Linux does for a sleep that never
 /// got to wait, and the clock doesn't move by the request.
-fn logical_sleep<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+fn logical_sleep<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     request_address: u64,
@@ -246,7 +261,10 @@ fn logical_sleep<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie:
     0
 }
 
-pub(super) fn nanosleep<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn nanosleep<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -257,7 +275,10 @@ pub(super) fn nanosleep<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: r
     host_sleep(memory, None, 0, args[0], args[1])
 }
 
-pub(super) fn clock_nanosleep<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn clock_nanosleep<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -362,7 +383,10 @@ fn host_sleep<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
     io_error(error)
 }
 
-pub(super) fn clock_gettime<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn clock_gettime<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -525,7 +549,10 @@ fn guest_cpu_clock_is_valid<S: reverie::provider::AddressSpaceOwner>(
 /// shared-file pages included), and the first failed store returns EFAULT,
 /// leaving an already stored `tv_sec` in place. `tz` is then copied with
 /// `copy_to_user`, which stores the writable prefix before it faults.
-pub(super) fn gettimeofday<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn gettimeofday<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -582,7 +609,10 @@ pub(super) fn gettimeofday<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S
 /// As Linux's `put_user`, the store writes all eight bytes or none, only to
 /// writable pages (shared-file pages included), and a failed store returns
 /// EFAULT.
-pub(super) fn time<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn time<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],

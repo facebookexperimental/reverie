@@ -89,7 +89,8 @@ pub trait MemoryError {
 
     /// Whether this error is a guest fault rather than a refusal.
     fn is_guest_fault(&self) -> bool {
-        self.memory_failure().is_some_and(MemoryFailure::is_guest_fault)
+        self.memory_failure()
+            .is_some_and(MemoryFailure::is_guest_fault)
     }
 }
 
@@ -980,7 +981,9 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     /// This space's current identity.
     fn space_id(&self) -> SpaceId;
     /// Bytes currently mapped, for peak resident size.
-    fn mapped_bytes(&self) -> u64 { 0 }
+    fn mapped_bytes(&self) -> u64 {
+        0
+    }
     /// Makes a weak observer handle.
     fn downgrade(&self) -> Self::Weak;
     /// Recovers the owner while something holds it.

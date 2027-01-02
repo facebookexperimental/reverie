@@ -1605,7 +1605,11 @@ fn a_precise_timer_over_unseen_syscalls_lands_on_the_same_instruction() {
     assert_eq!(clocks, [ticks], "{events:?}");
     let r = registers_of(&events);
     assert_eq!((r.rip, r.rbx, r.r15), (labels[0], 0, 25_000), "{r:#x?}");
-    assert_eq!((r.rax, r.rcx, r.r14), (r.r13, labels[5], labels[5]), "{r:#x?}");
+    assert_eq!(
+        (r.rax, r.rcx, r.r14),
+        (r.r13, labels[5], labels[5]),
+        "{r:#x?}"
+    );
 }
 
 #[test]

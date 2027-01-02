@@ -77,7 +77,9 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn space_id(&self) -> reverie::provider::SpaceId {
         GuestMemory::space_id(self)
     }
-    fn mapped_bytes(&self) -> u64 { GuestMemory::mapped_bytes(self) }
+    fn mapped_bytes(&self) -> u64 {
+        GuestMemory::mapped_bytes(self)
+    }
     fn downgrade(&self) -> Self::Weak {
         GuestMemory::downgrade(self)
     }

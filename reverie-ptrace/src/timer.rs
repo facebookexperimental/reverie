@@ -7747,7 +7747,9 @@ mod tests {
             timer.disable_timer_before_stepping();
         }
 
-        if !halve { return; }
+        if !halve {
+            return;
+        }
         let _halving = HalvingForTest::set(true);
         timer
             .request_event(TimerEventRequest::Precise(ticks))
@@ -8374,7 +8376,9 @@ mod tests {
         };
         let ticks = 80 * margin;
         if !super::halves(ticks - margin, margin) {
-            reverie::cargo_layout::report_skip("no notification is halved under a skid margin override");
+            reverie::cargo_layout::report_skip(
+                "no notification is halved under a skid margin override",
+            );
             return;
         }
         let timer = timer.inner.as_mut().unwrap();
@@ -8520,7 +8524,9 @@ mod tests {
         };
         let ticks = 80 * margin;
         if !super::halves(ticks - margin, margin) {
-            reverie::cargo_layout::report_skip("no notification is halved under a skid margin override");
+            reverie::cargo_layout::report_skip(
+                "no notification is halved under a skid margin override",
+            );
             return;
         }
         let timer = timer.inner.as_mut().unwrap();

@@ -289,7 +289,10 @@ fn ficlone<S: reverie::provider::AddressSpaceOwner>(
     zero_or_errno(crate::r#unsafe::host_ficlone(dest_host, source_host))
 }
 
-fn fionbio<M: GuestMemoryAccess<Error: crate::RunMemoryError>, S: reverie::provider::AddressSpaceOwner>(
+fn fionbio<
+    M: GuestMemoryAccess<Error: crate::RunMemoryError>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,
@@ -497,15 +500,23 @@ fn forward_terminal_input<
     }
     // The pty ioctl checks for a master before it copies the lock word, so a
     // slave with a bad buffer hears EIO rather than EFAULT.
-    if request == TIOCSPTLCK && !state.host_pty(guest_fd).expect("own_pty found it").is_master() {
+    if request == TIOCSPTLCK
+        && !state
+            .host_pty(guest_fd)
+            .expect("own_pty found it")
+            .is_master()
+    {
         return negative_errno(libc::EIO);
     }
     let mut buf = vec![0u8; in_len];
     if memory.read_exact(in_addr, &mut buf).is_err() {
         return negative_errno(libc::EFAULT);
     }
-    let Some(ret) = state.host_pty(guest_fd).expect("own_pty found it").set(&state.files[&guest_fd], request, &mut buf)
-    else {
+    let Some(ret) = state.host_pty(guest_fd).expect("own_pty found it").set(
+        &state.files[&guest_fd],
+        request,
+        &mut buf,
+    ) else {
         return negative_errno(libc::ENOTTY);
     };
     if ret < 0 {
@@ -531,10 +542,19 @@ fn open_pty_peer<S: reverie::provider::AddressSpaceOwner>(
     if let Err(error) = own_pty(state, guest_fd) {
         return error;
     }
-    if flags as libc::c_int & libc::O_NOCTTY == 0 && state.host_pty(guest_fd).expect("own_pty found it").is_master() {
+    if flags as libc::c_int & libc::O_NOCTTY == 0
+        && state
+            .host_pty(guest_fd)
+            .expect("own_pty found it")
+            .is_master()
+    {
         return negative_errno(libc::ENOSYS);
     }
-    let (pty, file) = match state.host_pty(guest_fd).expect("own_pty found it").peer(&state.files[&guest_fd], flags) {
+    let (pty, file) = match state
+        .host_pty(guest_fd)
+        .expect("own_pty found it")
+        .peer(&state.files[&guest_fd], flags)
+    {
         Ok(p) => p,
         Err(e) => return io_error(e),
     };
@@ -546,9 +566,7 @@ fn open_pty_peer<S: reverie::provider::AddressSpaceOwner>(
     );
     if fd >= 0 {
         state
-
             .set_host_pty(fd as i32, Some(std::sync::Arc::new(pty)))
-
             .expect("a pty is set on a descriptor the call just installed");
     }
     fd

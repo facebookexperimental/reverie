@@ -298,19 +298,21 @@ pub(super) fn mmap_with_shared_files<
             Ok(file) => file,
             Err(error) => return Ok(io_error(error)),
         };
-        memory.publish_shared_file(
-            allocation,
-            reverie::provider::SharedFilePlan {
-                address: UserAddress::new(address),
-                length,
-                file,
-                offset: args[5],
-                readable: prot != libc::PROT_NONE as u64,
-                writable,
-                max_writable: status & libc::O_ACCMODE == libc::O_RDWR && !sealed_write,
-                cursors: Some(cursors),
-            },
-        ).map_err(Into::into)?;
+        memory
+            .publish_shared_file(
+                allocation,
+                reverie::provider::SharedFilePlan {
+                    address: UserAddress::new(address),
+                    length,
+                    file,
+                    offset: args[5],
+                    readable: prot != libc::PROT_NONE as u64,
+                    writable,
+                    max_writable: status & libc::O_ACCMODE == libc::O_RDWR && !sealed_write,
+                    cursors: Some(cursors),
+                },
+            )
+            .map_err(Into::into)?;
         // The view's protection, which the publication gave as access alone,
         // and what it maps, for the list of mappings (`mapping_list`).
         memory.describe_backed(
@@ -370,27 +372,29 @@ pub(super) fn mmap_with_shared_files<
         } else {
             None
         };
-        memory.publish_private(
-            allocation,
-            reverie::provider::PrivatePlan {
-                address: UserAddress::new(address),
-                length,
-                contents: file_bytes.as_deref(),
-                permissions: Some(reverie::provider::Permissions {
-                    readable: prot != libc::PROT_NONE as u64,
-                    writable,
-                }),
-                cursors: Some(cursors),
-                // Recorded with the installation, before the publication
-                // releases the allocation transaction: another thread's
-                // MADV_DONTNEED or fork would otherwise see the new mapping
-                // as private anonymous memory.
-                provenance: Some(reverie::provider::Provenance {
-                    file_offset: kind.file_offset(),
-                    shared_anonymous: is_anonymous && is_shared,
-                }),
-            },
-        ).map_err(Into::into)?;
+        memory
+            .publish_private(
+                allocation,
+                reverie::provider::PrivatePlan {
+                    address: UserAddress::new(address),
+                    length,
+                    contents: file_bytes.as_deref(),
+                    permissions: Some(reverie::provider::Permissions {
+                        readable: prot != libc::PROT_NONE as u64,
+                        writable,
+                    }),
+                    cursors: Some(cursors),
+                    // Recorded with the installation, before the publication
+                    // releases the allocation transaction: another thread's
+                    // MADV_DONTNEED or fork would otherwise see the new mapping
+                    // as private anonymous memory.
+                    provenance: Some(reverie::provider::Provenance {
+                        file_offset: kind.file_offset(),
+                        shared_anonymous: is_anonymous && is_shared,
+                    }),
+                },
+            )
+            .map_err(Into::into)?;
         memory.describe_backed(
             UserAddress::new(address),
             length as u64,

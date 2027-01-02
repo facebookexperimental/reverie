@@ -623,8 +623,9 @@ fn guest_host_address<M: GuestMemoryAccess<Error: crate::RunMemoryError>>(
 /// base update (from `arch_prctl`) and the exit code (from `exit`/`exit_group`).
 /// This lets a Reverie tool's `tail_inject` drive the same guest-kernel that
 /// `reverie_kvm::KvmBackend::run_static_elf` uses directly.
-pub struct ElfExecutor<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError> = GuestMemory>
-{
+pub struct ElfExecutor<
+    S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError> = GuestMemory,
+> {
     pub state: LoadedStaticElf<S>,
     task_generation: u64,
     process_generation: u64,

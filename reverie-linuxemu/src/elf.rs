@@ -49,8 +49,8 @@ use goblin::elf::program_header::PT_INTERP;
 #[cfg(any(test, feature = "test-support"))]
 use goblin::elf::program_header::PT_LOAD;
 use reverie::ExitStatus;
-use reverie::provider::MappingRecords;
 use reverie::provider::Arena;
+use reverie::provider::MappingRecords;
 use reverie::provider::exec::BINPRM_BUF_SIZE;
 use reverie::provider::exec::ExecImageError;
 use reverie::provider::exec::ExecSpace;

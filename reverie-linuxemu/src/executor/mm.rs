@@ -948,7 +948,9 @@ pub(super) fn msync(
     if !memory.backs(UserAddress::new(address), length as u64) {
         return Ok(negative_errno(libc::ENOMEM));
     }
-    memory.sync(UserAddress::new(address), length, flags).map_err(Into::into)
+    memory
+        .sync(UserAddress::new(address), length, flags)
+        .map_err(Into::into)
 }
 
 pub(super) fn munmap_shared_file<'a, M: Mappings<Error: crate::RunMemoryError> + AddressSpace>(
@@ -973,17 +975,19 @@ pub(super) fn munmap_shared_file<'a, M: Mappings<Error: crate::RunMemoryError> +
     if !memory.backs(UserAddress::new(address), length as u64) {
         return Ok(negative_errno(libc::EINVAL));
     }
-    memory.publish_private(
-        allocation,
-        reverie::provider::PrivatePlan {
-            address: UserAddress::new(address),
-            length,
-            contents: None,
-            permissions: None,
-            cursors: None,
-            provenance: None,
-        },
-    ).map_err(Into::into)?;
+    memory
+        .publish_private(
+            allocation,
+            reverie::provider::PrivatePlan {
+                address: UserAddress::new(address),
+                length,
+                contents: None,
+                permissions: None,
+                cursors: None,
+                provenance: None,
+            },
+        )
+        .map_err(Into::into)?;
     Ok(0)
 }
 

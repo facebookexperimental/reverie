@@ -778,16 +778,22 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         let Some(memory) = &self.address_space else {
             return;
         };
-        let mut spaces = self.state.address_spaces.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        spaces.0.retain(|_, (memory, _, _)| S::upgrade(memory).is_some());
+        let mut spaces = self
+            .state
+            .address_spaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        spaces
+            .0
+            .retain(|_, (memory, _, _)| S::upgrade(memory).is_some());
         spaces.0.insert(
-                (self.state.pid, self.process_generation),
-                (
-                    memory.downgrade(),
-                    memory.space_id(),
-                    super::mapping_list::ImageMapFacts::of(&self.state),
-                ),
-            );
+            (self.state.pid, self.process_generation),
+            (
+                memory.downgrade(),
+                memory.space_id(),
+                super::mapping_list::ImageMapFacts::of(&self.state),
+            ),
+        );
     }
 
     /// Keeps apart, in a forked child's copy of the address space (a fork's,

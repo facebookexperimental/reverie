@@ -3370,7 +3370,10 @@ pub(super) fn splice<
     with_guest_sigpipe(state, result, sigpipe)
 }
 
-fn synthetic_descriptor<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int) -> bool {
+fn synthetic_descriptor<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    fd: libc::c_int,
+) -> bool {
     state.proc_inode(fd).is_some()
         || state.fdinfo(fd).is_some()
         || state

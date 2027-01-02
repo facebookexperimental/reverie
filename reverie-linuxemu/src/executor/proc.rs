@@ -778,7 +778,9 @@ pub(super) fn synthetic_guest_fd_object_inode<S: reverie::provider::AddressSpace
 /// a process that isn't dumpable back to root there, which is a rule
 /// about `/proc` rather than about the process, so captured output
 /// never comes through here.
-pub(super) fn proc_owner<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> (u32, u32) {
+pub(super) fn proc_owner<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> (u32, u32) {
     if process_dumpable(state) {
         state.identity_ids()
     } else {

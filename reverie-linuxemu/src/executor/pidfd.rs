@@ -774,7 +774,10 @@ pub(super) fn pidfd_getfd<S: reverie::provider::AddressSpaceOwner>(
         let source = DuplicateFdSource {
             output_alias: table.output_alias(targetfd),
             proc_inode: slot.and_then(|slot| slot.proc_inode),
-            synthetic_proc_nofollow: table.slots.get(&targetfd).is_some_and(|s| s.synthetic_nofollow),
+            synthetic_proc_nofollow: table
+                .slots
+                .get(&targetfd)
+                .is_some_and(|s| s.synthetic_nofollow),
             fdinfo: slot.and_then(|slot| slot.fdinfo.clone()),
             object_inode: slot
                 .and_then(|slot| slot.object_inode.clone())
