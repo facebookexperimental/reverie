@@ -9,8 +9,10 @@ make, and none of them reaches the host kernel.
 $ reverie-window -- /bin/sh -c 'ls | cat'
 ```
 
-This is a prototype. It shows that the approach can run real programs, and it
-doesn't confine them: run only programs you would run directly.
+This is a prototype. It shows that the approach can run real programs: `make`
+and gcc build bzip2 1.0.8 in it, and the objects and programs are the same as a
+native build's. It doesn't confine its guests: run only programs you would run
+directly.
 
 ## How it works
 
@@ -18,7 +20,7 @@ doesn't confine them: run only programs you would run directly.
   free and is itself linked above them, at 0x7e0000000000. A guest's pages are
   mapped there at the addresses the guest uses, each with the access the guest
   gave it. LinuxEmu reads and writes the same pages through a mapping of its
-  own elsewhere.
+  own elsewhere. A guest's stack starts small and grows when it is touched.
 - **Leaving the guest.** A seccomp filter looks at the address each system call
   comes from. A call from the guest's addresses, or from the kernel's old
   `vsyscall` page, doesn't start: it raises `SIGSYS`. A fault raises its usual
@@ -61,6 +63,9 @@ doesn't confine them: run only programs you would run directly.
 - Signals from one process to another. LinuxEmu refuses to send them.
 - More than 1 GiB of memory for a process. A program can map about 800 MiB of
   it.
+- A stack of more than 64 MiB. A limit above that is refused.
+- Linux's gap below a stack. Linux stops a stack 1 MiB before the mapping
+  below it. Here it grows right up to that mapping.
 - Guard pages set with `MADV_GUARD_INSTALL`, which stay accessible.
 
 ## Options

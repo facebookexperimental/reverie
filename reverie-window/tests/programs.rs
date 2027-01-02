@@ -73,6 +73,22 @@ fn a_guest_reads_the_hosts_clock() {
     assert!((before..=now()).contains(&time), "{output:?}");
 }
 
+/// A shell calls itself once for each link of a chain like this one, and bash
+/// then needs more than the 8 MiB of stack a program starts with. A process
+/// can raise its own limit, and a program it runs then keeps the limit.
+#[test]
+fn a_raised_stack_limit_gives_a_larger_stack() {
+    let chain = ":&&".repeat(40_000) + "echo bottom";
+    runs_as_natively(&format!("ulimit -s 65536; ulimit -s; {chain}"));
+    runs_as_natively(&format!("ulimit -s 65536; exec /bin/sh -c '{chain}'"));
+}
+
+#[test]
+fn a_stack_limit_there_is_no_room_for_is_refused() {
+    let output = guest("ulimit -s 65537");
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+}
+
 #[test]
 fn a_fatal_signal_gives_the_shells_exit_code() {
     let output = guest("kill -SEGV $$");

@@ -108,7 +108,50 @@ pub(crate) mod parent_death;
 
 const PAGE_SIZE: u64 = 4096;
 pub(crate) const TASK_COMM_LEN: usize = 16;
+/// The stack limit a program starts with.
 pub const STACK_LIMIT: u64 = 8 * 1024 * 1024;
+/// How much of a growing stack is mapped below the program's arguments at the
+/// start, as on Linux (`stack_expand`, fs/exec.c), and how much it grows at
+/// once.
+pub const STACK_STEP: u64 = 128 * 1024;
+
+/// What the end of a memory's user addresses decides about the layout of the
+/// programs in it.
+#[derive(Clone, Copy, Debug)]
+struct UserSpace {
+    /// Linux's `mmap_base`. Mappings without an address go down from here.
+    mmap_base: u64,
+    /// How far down from the end of the user addresses the stack can ever
+    /// reach.
+    stack_room: u64,
+}
+
+impl UserSpace {
+    fn ending_at(user_end: u64) -> Self {
+        Self {
+            mmap_base: MMAP_BASE - (USER_ADDRESS_END - user_end),
+            stack_room: if user_end == USER_ADDRESS_END {
+                // A machine's page tables hold one stack, mapped whole.
+                STACK_LIMIT
+            } else {
+                // A host process maps what the guest asks for. gcc raises its
+                // stack limit to this, and everything it starts keeps the
+                // limit.
+                64 * 1024 * 1024
+            },
+        }
+    }
+
+    /// How much of the stack the loader maps for a program whose arguments and
+    /// environment take `used` bytes of it.
+    fn stack_at_start(&self, used: u64) -> Result<u64> {
+        if self.stack_room == STACK_LIMIT {
+            return Ok(STACK_LIMIT);
+        }
+        // The rest comes as the program touches it (`ElfExecutor::grow_stack`).
+        Ok((align_up(used, PAGE_SIZE)? + STACK_STEP).min(STACK_LIMIT))
+    }
+}
 
 /// The PID-namespace init process seen by the deterministic container. The
 /// ptrace backend runs the guest inside a real PID namespace whose `init` is
@@ -1699,7 +1742,7 @@ pub struct LoadedStaticElf<S: reverie::provider::AddressSpaceOwner = GuestMemory
     /// (`setup_arg_pages` in `fs/exec.c`). The stack window is mapped the same
     /// either way.
     pub stack_executable: bool,
-    /// The user addresses of the stack window.
+    /// The user addresses of the stack, as far as it is mapped.
     pub stack_window: std::ops::Range<u64>,
     /// Address-space allocation state (R1 MemoryManager group).
     pub mm: MemoryManager,
@@ -3430,7 +3473,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     // Linux's layout below the end of this space's user addresses.
     let user_end = view.user_address_end();
     let stack_top = user_end - PAGE_SIZE;
-    let mmap_base = MMAP_BASE - (USER_ADDRESS_END - user_end);
+    let user_space = UserSpace::ending_at(user_end);
     let mut pie_window = None;
     let mut linux = None;
     let mut arena = ArenaPlan::default();
@@ -3443,7 +3486,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             boot.reserved_end,
             0,
             interpreter_span,
-            mmap_base,
+            user_space,
         )?
     {
         let (first, end) = elf.load_span().map_err(image_error)?;
@@ -3455,7 +3498,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             pie_start,
             end - first,
             brk_headroom,
-            mmap_base,
+            user_space.mmap_base,
         )? {
             arena = planned.arena;
             arena.windows.push(user_window);
@@ -3493,14 +3536,14 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             main_end,
             brk_headroom,
             interpreter_span,
-            mmap_base,
+            user_space,
         )?
     {
         linux = planned.layout;
         arena = planned.arena;
     }
     let stack_start = memory_end
-        .checked_sub(STACK_LIMIT)
+        .checked_sub(user_space.stack_room)
         .ok_or(Error::LongModeMemoryTooSmall)?;
     let space = match &linux {
         Some(layout) => ExecSpace::Window {
@@ -3527,7 +3570,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             .as_ref()
             .map(|(elf, _, _)| (interpreter_image.unwrap_or_default(), elf)),
         space,
-        stack_addresses.clone(),
+        stack_addresses,
         boot.reserved_end,
     )
     .map_err(image_error)?;
@@ -3660,13 +3703,17 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         view.map_identity(PROGRAM_HEADERS_ADDRESS, PAGE_SIZE, true)
             .map_err(Into::into)?;
     }
-    view.reserve_backing(stack_start, STACK_LIMIT, reverie::provider::Reserved::Stack)
+    let stack_mapped = user_space.stack_at_start(user_end - stack.pointer())?;
+    view.reserve_backing(memory_end - stack_mapped, stack_mapped, reverie::provider::Reserved::Stack)
         .map_err(Into::into)?;
-    let stack_window = view.map_stack_window(STACK_LIMIT).map_err(Into::into)?;
+    let stack_window = view.map_stack_window(user_space.stack_room).map_err(Into::into)?;
     // The plan's stack and the arena's window are computed in two places, so
     // the installer is where they're tied together. A bottom a page too low
     // would otherwise pass the fit check and fail after the old image is gone.
-    assert_eq!(stack_window.get(), layout.stack().start);
+    assert_eq!(
+        stack_window.get() + (user_space.stack_room - STACK_LIMIT),
+        layout.stack().start
+    );
     write_user_stack(&view, stack.pointer(), stack.bytes())?;
     let (stack_pointer, auxv) = (stack.pointer(), stack.auxv().to_vec());
     let stack_executable = elf.stack_executable();
@@ -3675,8 +3722,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
     let stack_prot =
         libc::PROT_READ | libc::PROT_WRITE | if stack_executable { libc::PROT_EXEC } else { 0 };
     view.protect_storage(
-        view.backing_end() - STACK_LIMIT,
-        STACK_LIMIT,
+        view.backing_end() - stack_mapped,
+        stack_mapped,
         stack_prot as u8,
     )
     .map_err(Into::into)?;
@@ -3702,7 +3749,7 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         entry_point,
         stack_pointer,
         stack_executable,
-        stack_window: stack_addresses,
+        stack_window: user_end - stack_mapped..stack_top,
         mm: MemoryManager {
             heap_base: program_break,
             min_break,
@@ -3753,7 +3800,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
         logical_clock: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         peak_rss: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
-            crate::credentials::ResourceLimits::from_launcher(table.identity().is_some()),
+            crate::credentials::ResourceLimits::from_launcher(table.identity().is_some())
+                .with_stack_room(user_space.stack_room),
         )),
         dumpable: true,
         // The signals the launcher ignored stay ignored, as across exec.
@@ -4194,7 +4242,7 @@ pub fn establish_linux_layout(
         main_end,
         brk_headroom,
         interpreter_span,
-        MMAP_BASE,
+        UserSpace::ending_at(USER_ADDRESS_END),
     )?
     else {
         return Ok(None);
@@ -4220,19 +4268,19 @@ struct PlannedLinuxLayout {
 }
 
 /// [`establish_linux_layout`]'s arithmetic, taking the memory's end and its
-/// real size and never a memory, so the compiler keeps it pure. `mmap_base`
-/// is Linux's `mmap_base` in the address space the memory gives its guest:
-/// `MMAP_BASE` where that is all of x86-64's.
+/// real size and never a memory, so the compiler keeps it pure. `space` is
+/// what the memory's placement gives its guest.
 fn plan_arena(
     memory_end: u64,
     memory_size: u64,
     main_end: u64,
     brk_headroom: u64,
     interpreter_span: Option<u64>,
-    mmap_base: u64,
+    space: UserSpace,
 ) -> Result<Option<PlannedLinuxLayout>> {
+    let mmap_base = space.mmap_base;
     let stack_start = memory_end
-        .checked_sub(STACK_LIMIT)
+        .checked_sub(space.stack_room)
         .ok_or(Error::LongModeMemoryTooSmall)?;
     let heap_end = align_up(
         main_end
@@ -6109,7 +6157,8 @@ mod tests {
                 )
             };
             let old = old_layout(memory_end, main_end, headroom, span);
-            let new = plan_arena(memory_end, memory_end, main_end, headroom, span, MMAP_BASE);
+            let machine = UserSpace::ending_at(USER_ADDRESS_END);
+            let new = plan_arena(memory_end, memory_end, main_end, headroom, span, machine);
             match (&old, &new) {
                 (Ok(None), Ok(None)) => identity += 1,
                 (Err(old), Err(new)) => {
@@ -6357,7 +6406,8 @@ mod tests {
 
     /// A program that a host process runs has Linux's layout below the end it
     /// was given, down to the lowest end there is: a PIE at its usual address,
-    /// and the stack at the top, where its map of itself says it is.
+    /// and the stack at the top, where its map of itself says it is. As on
+    /// Linux, 128 KiB of it are mapped below the arguments.
     #[test]
     fn a_host_placed_program_is_laid_out_below_its_end() {
         use reverie_kvm_core::memory::Placement;
@@ -6365,11 +6415,12 @@ mod tests {
         let (dir, image) = interpreted_pie("host", 0, 0x3000, PAGE_SIZE);
         for end in [Placement::LOWEST_HOST_END, 0x7d00_0000_0000] {
             let placement = Placement::host(end).unwrap();
-            let mut memory = GuestMemory::placed(0, 64 << 20, placement).unwrap();
+            let mut memory = GuestMemory::placed(0, 256 << 20, placement).unwrap();
             let loaded = load(&mut memory, &image).unwrap();
             let entry = loaded.auxv.iter().find(|(key, _)| *key == libc::AT_ENTRY);
             assert_eq!(entry.map(|(_, address)| *address), Some(PIE_BASE));
-            let stack = end - STACK_LIMIT..end - PAGE_SIZE;
+            let arguments = loaded.stack_pointer & !(PAGE_SIZE - 1);
+            let stack = arguments - STACK_STEP..end - PAGE_SIZE;
             assert!(stack.contains(&loaded.stack_pointer));
             let maps = crate::extension::ProcFacts::of_state(&loaded).maps;
             assert_eq!(maps.len(), 1);
@@ -6379,6 +6430,87 @@ mod tests {
             assert!(mapped.iter().any(|range| range.start == PIE_BASE));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The stack of such a program grows down to what is touched, a step at a
+    /// time, and no further than its limit or another mapping.
+    #[test]
+    fn a_host_placed_stack_grows_to_what_is_touched() {
+        use reverie_kvm_core::memory::Placement;
+
+        use crate::executor::ElfExecutor;
+
+        const MIB: u64 = 1024 * 1024;
+        const END: u64 = Placement::LOWEST_HOST_END;
+        let (dir, image) = interpreted_pie("grows", 0, 0x3000, PAGE_SIZE);
+        let placement = Placement::host(END).unwrap();
+        let mut memory = GuestMemory::placed(0, 256 << 20, placement).unwrap();
+        let loaded = load(&mut memory, &image).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        memory.enable_user_access();
+        let limits = loaded.resource_limits.clone();
+        let mut executor =
+            ElfExecutor::with_output_and_system_identity(loaded, None, SystemIdentity::default());
+        let mut grow = |address: u64| {
+            let grew = executor.grow_stack(&memory, address).unwrap();
+            let runs = memory.user_mapping_runs().runs;
+            let run = runs.into_iter().find(|run| run.stack).unwrap();
+            assert_eq!(executor.state.stack_window, run.start..run.end);
+            (grew, run.start)
+        };
+
+        let (grew, start) = grow(END - PAGE_SIZE - 1);
+        assert!(!grew, "what is mapped needs no growth");
+        let first = (start - 1) / STACK_STEP * STACK_STEP;
+        assert_eq!(grow(start - 1), (true, first));
+
+        // Another mapping 4 MiB down: the stack stops right above it, and
+        // nothing below that is the stack's.
+        let other = END - 4 * MIB;
+        let physical = memory.user_range_to_guest(other, PAGE_SIZE).unwrap();
+        memory
+            .map_user_protection(physical, PAGE_SIZE, libc::PROT_READ as u8)
+            .unwrap();
+        assert_eq!(grow(other), (false, first));
+        assert_eq!(grow(other - 1), (false, first));
+        let above = other + PAGE_SIZE;
+        assert_eq!(grow(above), (true, above));
+        memory.unmap_user_range(physical, PAGE_SIZE).unwrap();
+
+        // The limit, in the middle of a step.
+        let lowest = END - 5 * MIB - STACK_STEP / 2;
+        limits.lock().unwrap().stack.current = END - lowest;
+        assert_eq!(grow(lowest - 1), (false, above));
+        assert_eq!(grow(lowest), (true, lowest));
+        assert_eq!(grow(END), (false, lowest), "nothing is above the stack");
+
+        // A hole that the program made in it.
+        let hole = END - 2 * MIB;
+        let physical = memory.user_range_to_guest(hole, PAGE_SIZE).unwrap();
+        memory.unmap_user_range(physical, PAGE_SIZE).unwrap();
+        assert_eq!(grow(hole), (true, lowest));
+
+        // A system call needs the stack at its pointer and in the 128 bytes
+        // below it, as far as the limit lets it have them.
+        let mut call = |pointer: u64| {
+            executor.grow_stack_for_call(&memory, pointer).unwrap();
+            executor.state.stack_window.start
+        };
+        let step = END - 6 * MIB;
+        limits.lock().unwrap().stack.current = 8 * MIB;
+        assert_eq!(call(step + 128), step);
+        assert_eq!(call(step + 127), step - STACK_STEP);
+        let lowest = step - 2 * STACK_STEP;
+        limits.lock().unwrap().stack.current = END - lowest;
+        assert_eq!(call(lowest), lowest);
+        // Nothing grows for a stack in another mapping.
+        let other = lowest - MIB;
+        let physical = memory.user_range_to_guest(other, PAGE_SIZE).unwrap();
+        memory
+            .map_user_protection(physical, PAGE_SIZE, libc::PROT_READ as u8)
+            .unwrap();
+        limits.lock().unwrap().stack.current = 8 * MIB;
+        assert_eq!(call(other), lowest);
     }
 
     /// An interpreted PIE main image loads where Linux loads it, ELF_ET_DYN_BASE,

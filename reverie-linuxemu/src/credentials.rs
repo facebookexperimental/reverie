@@ -867,6 +867,8 @@ pub struct ResourceLimit {
 /// typed refusal rather than decoration. The stack isn't the
 /// launcher's: LinuxEmu maps 8 MiB of it whatever the launcher had,
 /// and reporting more would be a lie a program can catch by recursing.
+/// Its limit changes only where the memory has room for the stack to
+/// grow that far (`ElfExecutor::grow_stack`).
 ///
 /// Guest descriptors are host descriptors in this process, so a soft
 /// NOFILE above the host's own soft limit wouldn't be backed: the
@@ -876,6 +878,10 @@ pub struct ResourceLimit {
 pub struct ResourceLimits {
     pub nofile: ResourceLimit,
     pub core: ResourceLimit,
+    pub(crate) stack: ResourceLimit,
+    /// The largest soft stack limit the memory has room for, or `None`
+    /// where it holds the one stack the loader maps.
+    stack_room: Option<u64>,
     launcher: [ResourceLimit; 16],
     host_nofile: u64,
 }
@@ -896,6 +902,11 @@ impl ResourceLimits {
                 maximum: nofile.maximum.min(1 << 20),
             },
             core: launcher[libc::RLIMIT_CORE as usize],
+            stack: ResourceLimit {
+                current: crate::elf::STACK_LIMIT,
+                maximum: u64::MAX,
+            },
+            stack_room: None,
             launcher,
             host_nofile: if standalone {
                 // Runtimes raise soft to hard at startup, so back that
@@ -916,6 +927,14 @@ impl ResourceLimits {
         }
     }
 
+    /// The same limits in a memory that has `room` for the stack.
+    pub(crate) fn with_stack_room(self, room: u64) -> Self {
+        Self {
+            stack_room: (room > crate::elf::STACK_LIMIT).then_some(room),
+            ..self
+        }
+    }
+
     /// What a guest reads for `resource`, or `None` where Linux gives
     /// EINVAL.
     pub fn get(&self, resource: i32) -> Option<ResourceLimit> {
@@ -925,10 +944,7 @@ impl ResourceLimits {
         Some(match resource {
             x if x == libc::RLIMIT_NOFILE as i32 => self.nofile,
             x if x == libc::RLIMIT_CORE as i32 => self.core,
-            x if x == libc::RLIMIT_STACK as i32 => ResourceLimit {
-                current: crate::elf::STACK_LIMIT,
-                maximum: u64::MAX,
-            },
+            x if x == libc::RLIMIT_STACK as i32 => self.stack,
             x => self.launcher[x as usize],
         })
     }
@@ -944,6 +960,11 @@ impl ResourceLimits {
                 self.nofile = limit;
             }
             x if x == libc::RLIMIT_CORE as i32 => self.core = limit,
+            x if x == libc::RLIMIT_STACK as i32
+                && self.stack_room.is_some_and(|room| limit.current <= room) =>
+            {
+                self.stack = limit;
+            }
             _ => return false,
         }
         true

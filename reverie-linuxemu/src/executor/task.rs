@@ -2917,6 +2917,81 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         published
     }
 
+    /// Grows the stack down to `address`, as Linux does when a program touches
+    /// memory below its stack, or the kernel does it for a system call or a
+    /// signal. Returns whether the stack grew. It doesn't grow past the
+    /// process's soft stack limit.
+    ///
+    /// A backend calls this for a page fault and for a signal's frame, and
+    /// [`Self::grow_stack_for_call`] before a system call, if it places its
+    /// guests' memory in a host process. The loader maps only the start of
+    /// such a stack ([`STACK_STEP`]). A machine has its whole stack mapped
+    /// from the start.
+    ///
+    /// [`STACK_STEP`]: crate::elf::STACK_STEP
+    pub fn grow_stack(&mut self, memory: &S, address: u64) -> crate::Result<bool> {
+        use reverie::provider::Arena;
+        use reverie::provider::MappingRecords;
+
+        let view = memory.view();
+        let page = address & !(PAGE_SIZE - 1);
+        let mapped = || view.maps_anything(UserAddress::new(page), PAGE_SIZE);
+        // Almost every system call finds its stack mapped, so look before
+        // keeping other changes of the mappings out.
+        if mapped() {
+            return Ok(false);
+        }
+        let _transaction = view.begin_edit();
+        if mapped() {
+            return Ok(false);
+        }
+        let limit = self
+            .state
+            .resource_limits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stack
+            .current;
+        let end = view.user_address_end();
+        let lowest = end.saturating_sub(limit & !(PAGE_SIZE - 1));
+        // The stack grows into what is free right below it.
+        let grown = view.read_mapping_runs(|runs| {
+            let stack = runs.after(page).filter(|run| run.stack)?;
+            let below = runs.before(page).map_or(0, |run| run.end);
+            let step = page - page % crate::elf::STACK_STEP;
+            let start = step.max(lowest).max(below);
+            (start <= page).then_some((start, stack.start, stack.declared?.prot))
+        });
+        let Some((start, old_start, protection)) = grown else {
+            return Ok(false);
+        };
+        // Memory that isn't mapped holds only zeros (`AddressSpace::unmap`).
+        let (storage, length) = (view.backing_end() - (end - start), old_start - start);
+        view.reserve_backing(storage, length, reverie::provider::Reserved::Stack)
+            .map_err(Into::into)?;
+        view.protect_storage(storage, length, protection)
+            .map_err(Into::into)?;
+        // A hole in the stack is filled the same way, above its start.
+        let stack = &mut self.state.stack_window;
+        stack.start = stack.start.min(start);
+        Ok(true)
+    }
+
+    /// Grows the stack for a system call made with the stack pointer
+    /// `pointer`, whose buffers the kernel may be the first to touch.
+    ///
+    /// The lowest one a program can have there lies in the red zone below the
+    /// pointer, which belongs to a function that calls no other. A signal's
+    /// frame may overwrite everything further down.
+    pub fn grow_stack_for_call(&mut self, memory: &S, pointer: u64) -> crate::Result<()> {
+        self.grow_stack(memory, pointer)?;
+        let lowest = pointer.saturating_sub(crate::signal::SIGNAL_RED_ZONE);
+        if lowest / PAGE_SIZE != pointer / PAGE_SIZE {
+            self.grow_stack(memory, lowest)?;
+        }
+        Ok(())
+    }
+
     pub fn append_output(&mut self, stdout: Vec<u8>, stderr: Vec<u8>) {
         if let Some(output) = self.output.as_mut() {
             let _ = output.append(false, &stdout);

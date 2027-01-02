@@ -17,6 +17,7 @@
 use reverie_linuxemu::executor::PendingSignal;
 use reverie_linuxemu::executor::PendingSignalDomain;
 use reverie_linuxemu::executor::SignalDisposition;
+use reverie_signal::frame::KernelSigaction;
 use reverie_signal::frame::LEGACY_FPSTATE_SIZE;
 use reverie_signal::frame::RT_SIGFRAME_SIZE;
 use reverie_signal::frame::RT_SIGRETURN_SIZE;
@@ -69,12 +70,15 @@ impl Process {
     }
 
     /// Raises the signal of a fault, and then delivers every other signal the
-    /// guest can take.
+    /// guest can take. A fault that makes the stack grow raises none.
     pub(crate) fn raise(&mut self, fault: Fault) -> Result<()> {
         let Sigcontext {
             trapno, err, cr2, ..
         } = self.cpu.registers;
         let page_fault = trapno == PAGE_FAULT;
+        if page_fault && self.executor.grow_stack(&self.memory, fault.address)? {
+            return Ok(());
+        }
         let code = if page_fault && fault.signal == libc::SIGSEGV {
             // Here every address the guest hasn't mapped is mapped with no
             // access, so the host can't tell the two causes apart.
@@ -117,7 +121,14 @@ impl Process {
             }
             SignalDisposition::Handled => {}
         }
-        let handled = self.enter_handler(pending).is_some();
+        let handled = match self.frame_of(signal) {
+            Some((action, layout)) => {
+                self.executor
+                    .grow_stack(&self.memory, layout.frame_address)?;
+                self.enter_handler(pending, action, layout).is_some()
+            }
+            None => false,
+        };
         if !handled {
             // As on Linux, a handler that can't get its frame ends the
             // process.
@@ -126,25 +137,36 @@ impl Process {
         Ok(handled)
     }
 
-    /// Builds the signal's frame and points the guest at its handler, or
-    /// changes no register if the frame can't be built.
-    fn enter_handler(&mut self, pending: PendingSignal) -> Option<()> {
-        let signal = pending.event.signal();
+    /// What the guest wants done with a signal it handles, and where the frame
+    /// for its handler goes. There is none for a handler that couldn't return,
+    /// or where the handler's stack has no room.
+    fn frame_of(&self, signal: i32) -> Option<(KernelSigaction, SignalFrameLayout)> {
         let action = self.executor.signal_action(signal);
         if action.flags & SA_RESTORER == 0 {
             return None;
         }
-        let interrupted = self.cpu.registers;
-        let image = self.cpu.extended.bytes();
         let (stack_top, lower_bound, red_zone) = self
             .executor
-            .signal_stack_top(action, interrupted.rsp)
+            .signal_stack_top(action, self.cpu.registers.rsp)
             .ok()?;
-        let layout =
-            SignalFrameLayout::below_with_reservation(stack_top, red_zone, image.len()).ok()?;
-        if lower_bound.is_some_and(|bound| !layout.fits_above(bound)) {
-            return None;
-        }
+        let length = self.cpu.extended.bytes().len();
+        let layout = SignalFrameLayout::below_with_reservation(stack_top, red_zone, length).ok()?;
+        lower_bound
+            .is_none_or(|bound| layout.fits_above(bound))
+            .then_some((action, layout))
+    }
+
+    /// Builds the signal's frame and points the guest at its handler, or
+    /// changes no register if the frame can't be built.
+    fn enter_handler(
+        &mut self,
+        pending: PendingSignal,
+        action: KernelSigaction,
+        layout: SignalFrameLayout,
+    ) -> Option<()> {
+        let signal = pending.event.signal();
+        let interrupted = self.cpu.registers;
+        let image = self.cpu.extended.bytes();
         let saved_mask = self.executor.frame_signal_mask();
         let trap = self.executor.signal_trap_fields();
         let frame = RtSigframe {

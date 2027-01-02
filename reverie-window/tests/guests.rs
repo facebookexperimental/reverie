@@ -24,6 +24,7 @@ use std::ffi::c_void;
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Write;
 use std::mem::offset_of;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
@@ -51,6 +52,7 @@ const GUESTS: &[(&str, fn())] = &[
     ("handlers", handlers),
     ("faults", faults),
     ("stack", stack),
+    ("deep", deep),
     ("children", children),
     ("exits", exits),
     ("spin", spin),
@@ -606,6 +608,183 @@ fn stack() {
 #[test]
 fn a_guest_finds_its_own_stack() {
     runs_as_natively("stack");
+}
+
+/// The code of the last fault that [`go_on`] handled.
+static CODE: AtomicU64 = AtomicU64::new(0);
+
+/// Goes on after a read that faulted.
+extern "C" fn go_on(_: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+    // SAFETY: the kernel gives a handler these two.
+    unsafe {
+        CODE.store((*info).si_code as u64, SeqCst);
+        let registers = &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+        registers[libc::REG_RIP as usize] = FAULT[1].load(SeqCst) as i64;
+    }
+}
+
+/// The word at `address`, or the code of the fault if it can't be read.
+fn read_at(address: usize) -> Result<u64, u64> {
+    CODE.store(0, SeqCst);
+    let mut word: u64;
+    // SAFETY: this reads an integer, and a fault only skips the read.
+    unsafe {
+        asm!(
+            "lea {word}, [rip + 2f]",
+            "mov [{fault} + 8], {word}",
+            "mov {word}, [{address}]",
+            "2:",
+            word = out(reg) word,
+            address = in(reg) address,
+            fault = in(reg) FAULT.as_ptr(),
+        )
+    };
+    match CODE.load(SeqCst) {
+        0 => Ok(word),
+        code => Err(code),
+    }
+}
+
+/// Makes a system call with the stack pointer at `stack`.
+///
+/// # Safety
+///
+/// Nothing may use the stack at `stack` or below it, and the call must be
+/// sound with these arguments.
+unsafe fn call_at(stack: usize, number: libc::c_long, arguments: [usize; 3]) -> isize {
+    let result: isize;
+    // SAFETY: the caller answers for the stack and for the call.
+    unsafe {
+        asm!(
+            "xchg rsp, {stack}",
+            "syscall",
+            "mov rsp, {stack}",
+            stack = inout(reg) stack => _,
+            inlateout("rax") number as isize => result,
+            in("rdi") arguments[0],
+            in("rsi") arguments[1],
+            in("rdx") arguments[2],
+            lateout("rcx") _,
+            lateout("r11") _,
+        )
+    };
+    result
+}
+
+/// Where the stack was when [`note_the_stack`] ran.
+static STACK: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn note_the_stack(_: c_int) {
+    let mark = 0_u8;
+    STACK.store(&raw const mark as u64, SeqCst);
+}
+
+/// Uses more and more of its stack, and some that its limit doesn't allow.
+fn deep() {
+    const MIB: usize = 1 << 20;
+    const STEP: usize = 128 * 1024;
+    let limit = |size: usize| {
+        // SAFETY: both calls only use this limit, and zeros are one.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_STACK, &mut limit), 0);
+            limit.rlim_cur = size as libc::rlim_t;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_STACK, &limit), 0);
+        }
+    };
+    let mark = 0_u8;
+    let here = &raw const mark as usize;
+    handle(libc::SIGSEGV, go_on);
+    limit(8 * MIB);
+    println!("7 MiB down: {:?}", read_at(here - 7 * MIB));
+    println!("9 MiB down: {:?}", read_at(here - 9 * MIB));
+    limit(64 * MIB);
+    println!(
+        "9 MiB down, as its limit allows: {:?}",
+        read_at(here - 9 * MIB)
+    );
+    println!("66 MiB down: {:?}", read_at(here - 66 * MIB));
+    // A limit in the middle of a step, counted from the end of the stack.
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("read the mappings");
+    let stack: Vec<usize> = maps
+        .lines()
+        .find(|line| line.ends_with("[stack]"))
+        .expect("find the stack")
+        .split(['-', ' '])
+        .take(2)
+        .map(|address| usize::from_str_radix(address, 16).expect("read an address"))
+        .collect();
+    let [start, end] = stack[..] else {
+        panic!("a mapping from {stack:x?}")
+    };
+    println!("it is mapped that far: {}", start <= here - 9 * MIB);
+    let lowest = ((here - 20 * MIB) & !(STEP - 1)) + STEP / 2;
+    limit(end - lowest);
+    println!("just within a limit: {:?}", read_at(lowest + 8192));
+    println!("just past it: {:?}", read_at(lowest - 8));
+    limit(64 * MIB);
+
+    // The kernel writes to stack the program hasn't touched yet, for a system
+    // call and for a signal, whose frame reaches below the next step.
+    let (input, mut output) = io::pipe().expect("make a pipe");
+    output.write_all(b"written").expect("fill the pipe");
+    let buffer = here - 30 * MIB;
+    // SAFETY: nothing uses the stack that far down. The read writes there, and
+    // the signal's handler runs there.
+    unsafe {
+        let arguments = [input.as_raw_fd() as usize, buffer, 7];
+        let read = call_at(buffer, libc::SYS_read, arguments);
+        let text = read_at(buffer).map(u64::to_le_bytes);
+        println!("{read} bytes read 30 MiB down: {text:?}");
+        libc::signal(libc::SIGUSR1, note_the_stack as *const () as usize);
+        let stack = ((here - 40 * MIB) & !(STEP - 1)) + 64;
+        let arguments = [std::process::id() as usize, libc::SIGUSR1 as usize, 0];
+        let sent = call_at(stack, libc::SYS_kill, arguments);
+        let below = stack as u64 - STACK.load(SeqCst);
+        println!("{sent}, and the handler ran there: {}", below < MIB as u64);
+
+        // A function that calls no other may have its buffer below the stack
+        // pointer, where the next step begins.
+        output.write_all(b"written").expect("fill the pipe again");
+        let stack = (here - 45 * MIB) & !(STEP - 1);
+        let arguments = [input.as_raw_fd() as usize, stack - 128, 7];
+        let read = call_at(stack, libc::SYS_read, arguments);
+        let text = read_at(stack - 128).map(u64::to_le_bytes);
+        println!("{read} bytes read into the red zone: {text:?}");
+    }
+
+    // A page closed at the lower end of the stack stays one when it grows.
+    let low = (here - 50 * MIB) & !(STEP - 1);
+    println!("50 MiB down: {:?}", read_at(low));
+    let protect = |protection: c_int| {
+        let place = std::ptr::with_exposed_provenance_mut(low);
+        // SAFETY: nothing uses the stack that far down.
+        assert_eq!(unsafe { libc::mprotect(place, 4096, protection) }, 0);
+    };
+    protect(libc::PROT_NONE);
+    println!("a closed page: {:?}", read_at(low));
+    println!("below it: {:?}", read_at(low - 8));
+    protect(libc::PROT_READ | libc::PROT_WRITE);
+    // SAFETY: as above.
+    unsafe { std::ptr::with_exposed_provenance_mut::<u64>(low).write_volatile(7) };
+    println!("open again: {:?}", read_at(low));
+    println!("below it: {:?}", read_at(low - 8));
+    protect(libc::PROT_NONE);
+    // What the program gives back comes again when it's touched, and empty.
+    let given = low + 4096;
+    // SAFETY: as above.
+    unsafe {
+        std::ptr::with_exposed_provenance_mut::<u64>(given).write_volatile(8);
+        let place = std::ptr::with_exposed_provenance_mut(given);
+        assert_eq!(libc::munmap(place, 4096), 0);
+    }
+    println!("given back: {:?}", read_at(given));
+    println!("the closed page below: {:?}", read_at(low));
+}
+
+#[test]
+fn a_stack_grows_as_far_as_its_limit() {
+    runs_as_natively("deep");
 }
 
 /// Starts a `vfork` child that stores `value` and exits with it.

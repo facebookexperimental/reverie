@@ -322,6 +322,8 @@ impl Process {
         } else {
             let registers = &self.cpu.registers;
             self.executor.set_current_user_stack_pointer(registers.rsp);
+            self.executor
+                .grow_stack_for_call(&self.memory, registers.rsp)?;
             let request = SyscallRequest::new(
                 number,
                 [
