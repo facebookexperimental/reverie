@@ -1,0 +1,1 @@
+- LinuxEmu keeps weak address-space observers in their own run table, separate from lifecycle membership, and removes a dead observer when a map lookup finds it.

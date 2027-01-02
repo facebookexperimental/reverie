@@ -87,6 +87,21 @@ use super::*;
 /// has no fixed bound; a longer one is not provided.
 const FDINFO_LIMIT: u64 = 1024 * 1024;
 
+/// Weak observer handles for every process's address space. Lifecycle owns
+/// membership; this table only lets one process read another's map, and a
+/// dead handle leaves on lookup.
+#[derive(Debug, Default)]
+pub(crate) struct AddressSpaces(
+    pub(crate)  std::collections::BTreeMap<
+        (i32, u64),
+        (
+            crate::memory::WeakGuestMemory,
+            super::mapping_list::ImageMapFacts,
+        ),
+    >,
+);
+
+
 impl ElfExecutor {
     /// Read the file creation mask of a live thread in this run. A pending
     /// exit can still answer until the lifecycle table retires the task.
@@ -689,7 +704,7 @@ impl ElfExecutor {
 
     /// The address space of the process live thread `tid` belongs to, and
     /// what its image fixed, from the run's record of each process's
-    /// (`ParentDeathState::address_spaces`): `ESRCH` for a number that names
+    /// (`AddressSpaces`): `ESRCH` for a number that names
     /// no live task, and not provided where the record names no address
     /// space (one the process's threads no longer hold).
     fn other_process_address_space(
@@ -705,32 +720,42 @@ impl ElfExecutor {
         let task = lifecycle
             .get(tid)
             .ok_or(reverie::FactError::Errno(reverie::Errno::ESRCH))?;
-        let (memory, image) = lifecycle
-            .parent_death
+        let key = (task.tgid, task.process_generation);
+        drop(lifecycle);
+        let mut spaces = self
+            .state
             .address_spaces
-            .get(&(task.tgid, task.process_generation))
-            .ok_or(reverie::FactError::NotProvided)?;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (memory, image) = spaces.0.get(&key).ok_or(reverie::FactError::NotProvided)?;
         let image = *image;
-        let memory = memory.upgrade().ok_or(reverie::FactError::NotProvided)?;
+        let Some(memory) = memory.upgrade() else {
+            spaces.0.remove(&key);
+            return Err(reverie::FactError::NotProvided);
+        };
+        drop(spaces);
+        // The task may have exited between the two tables. Recheck its exact
+        // process and generation now that neither lock is held.
+        let lifecycle = self.state.task_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let task = lifecycle.get(tid).ok_or(reverie::FactError::Errno(reverie::Errno::ESRCH))?;
+        if (task.tgid, task.process_generation) != key {
+            return Err(reverie::FactError::Errno(reverie::Errno::ESRCH));
+        }
         drop(lifecycle);
         Ok((memory, image))
     }
 
     /// Records this process's address space, and what its image fixed, as
-    /// the run's record of it (`ParentDeathState::address_spaces`), for
+    /// the run's record of it (`AddressSpaces`), for
     /// another process's `memory_map`. Held weakly, as an observer: the
     /// address space goes with its process's threads.
     pub(super) fn record_address_space(&self) {
         let Some(memory) = &self.address_space else {
             return;
         };
-        self.state
-            .task_lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .parent_death
-            .address_spaces
-            .insert(
+        let mut spaces = self.state.address_spaces.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        spaces.0.retain(|_, (memory, _)| memory.upgrade().is_some());
+        spaces.0.insert(
                 (self.state.pid, self.process_generation),
                 (
                     memory.downgrade(),
@@ -4638,5 +4663,28 @@ mod memory_map_tests {
         );
         assert_eq!(window(executor.memory_map(&memory, tid)), Ok(split(RW)));
         assert_eq!(window(sibling.memory_map(&memory, tid + 1)), Ok(split(RW)));
+    }
+    #[test]
+    fn a_dead_address_space_observer_leaves_on_lookup() {
+        let directory = Directory::new();
+        let (executor, memory) = loaded(&directory);
+        let dead = GuestMemory::new(0, 1024 * 1024).unwrap();
+        executor.state.address_spaces.lock().unwrap().0.insert(
+            (executor.state.pid, executor.process_generation),
+            (
+                dead.downgrade(),
+                super::super::mapping_list::ImageMapFacts::of(&executor.state),
+            ),
+        );
+        drop(dead);
+        // The own-process path doesn't consult observers, so ask the table's
+        // lookup directly through another live task's identity.
+        assert!(
+            executor
+                .other_process_address_space(executor.state.tid)
+                .is_err()
+        );
+        assert!(executor.state.address_spaces.lock().unwrap().0.is_empty());
+        drop(memory);
     }
 }

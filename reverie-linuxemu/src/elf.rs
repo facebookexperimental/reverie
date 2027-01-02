@@ -1837,6 +1837,8 @@ pub struct LoadedStaticElf {
     // with each executor, reset across exec, and removed when that executor is
     // destroyed.
     pub task_lifecycle: std::sync::Arc<std::sync::Mutex<TaskLifecycleTable>>,
+    /// Weak map observers, shared by the run and separate from lifecycle.
+    pub(crate) address_spaces: std::sync::Arc<std::sync::Mutex<crate::executor::AddressSpaces>>,
     /// This task's private copies of its descriptor table's entries, looked
     /// up through `private_copy_gate`'s ledger ([`crate::executor::PrivateFiles`]).
     pub files: crate::executor::PrivateFiles,
@@ -2461,6 +2463,7 @@ impl LoadedStaticElf {
             thread_signals: self.thread_signals.for_fork(),
             signal_dequeue_failure: None,
             task_lifecycle: self.task_lifecycle.clone(),
+            address_spaces: self.address_spaces.clone(),
             file_retirement: FileRetirement::default(),
             signal_refusal: None,
             wait_refusal: None,
@@ -2590,6 +2593,7 @@ impl LoadedStaticElf {
             .filter(|(fd, _)| files.contains_key(fd))
             .collect();
         let task_lifecycle = previous.task_lifecycle.clone();
+        let address_spaces = previous.address_spaces.clone();
         let file_identity_table = previous.file_identity_table.clone();
         {
             let mut table = file_identity_table
@@ -2705,6 +2709,7 @@ impl LoadedStaticElf {
         self.signal_transaction = previous.signal_transaction;
         self.thread_signals = thread_signals;
         self.task_lifecycle = task_lifecycle;
+        self.address_spaces = address_spaces;
         retired.extend(self.files.replace_map(files).into_values());
         self.file_retirement = previous.file_retirement;
         self.pipe_owner_process = previous.pipe_owner_process;
@@ -3664,6 +3669,7 @@ fn load_executable(
         task_lifecycle: std::sync::Arc::new(std::sync::Mutex::new(TaskLifecycleTable::with_root(
             1, 1, 1, true,
         ))),
+        address_spaces: std::sync::Arc::default(),
         file_retirement: FileRetirement::default(),
         signal_refusal: None,
         wait_refusal: None,

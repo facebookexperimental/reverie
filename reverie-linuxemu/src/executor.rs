@@ -154,6 +154,7 @@ use file::*;
 mod event_fds;
 use event_fds::*;
 mod facts;
+pub(crate) use facts::AddressSpaces;
 mod pidfd;
 pub(crate) use pidfd::GuestPidfd;
 use pidfd::*;
@@ -853,6 +854,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         task_lifecycle: Arc::new(std::sync::Mutex::new(
             crate::elf::TaskLifecycleTable::with_root(1, 1, 1, true),
         )),
+        address_spaces: Arc::default(),
         file_retirement: crate::elf::FileRetirement::default(),
         signal_refusal: None,
         terminal_refusal: false,
