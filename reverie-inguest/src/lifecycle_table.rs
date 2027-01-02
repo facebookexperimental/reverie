@@ -1201,6 +1201,30 @@ mod root_tests {
     }
     #[test]
     fn a_root_guest_records_on_slot_zero() {
+        // Installing a table is process-wide, so the body runs in a
+        // re-executed child and can't leak into another test.
+        if std::env::var("REVERIE_INGUEST_LIFECYCLE_ROOT").is_err() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fork::lifecycle_table::root_tests::a_root_guest_records_on_slot_zero",
+                    "--nocapture",
+                ])
+                .env("REVERIE_INGUEST_LIFECYCLE_ROOT", "1")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(10),
+                "the root child ran its checks: {text}"
+            );
+            return;
+        }
         let table = Box::leak(Box::new(super::LifecycleTable::new(8, 8)));
         table.reserve_task(None);
         table.claim_task(0, 100);
@@ -1221,5 +1245,6 @@ mod root_tests {
             "the root's first call names slot 0"
         );
         assert_eq!(key.call, 0);
+        std::process::exit(10);
     }
 }
