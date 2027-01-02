@@ -73,10 +73,28 @@ pub enum UnsupportedOperation {
     /// A call whose answer the tool decides on every backend, on a backend
     /// that therefore keeps no copy of that answer: for example the CPU,
     /// scheduling and priority queries and changes, `prlimit64`, the user
-    /// and group id calls, `seccomp` or `getpgrp`. A backend that refuses one
+    /// and group id calls, or `getpgrp`. A backend that refuses one
     /// performed none of the call's own effects. A tool that answers the call
-    /// itself never sees this refusal.
+    /// itself never sees this refusal, and a standalone composition
+    /// records [`Self::UnimplementedSyscall`] for such a call instead,
+    /// since no tool was there to decide it. The composition's mode
+    /// decides this, not whether a tool exists: a run with no tool and
+    /// no standalone table still records this refusal.
     ToolDecided,
+    /// `seccomp(2)`, on a backend that does not install guest seccomp
+    /// filters. A backend that refuses it installed no filter and changed
+    /// no thread's filtering state, in every composition: this is the
+    /// backend's own refusal, never a call it leaves to a tool or to an
+    /// extension.
+    Seccomp,
+    /// A Linux syscall the backend has no implementation of, in a
+    /// composition where nothing else decides the call either: no core
+    /// handler, no registered extension handler, and no tool answering
+    /// it. A backend that refuses one performed none of the call's
+    /// effects. A number Linux does not define is not this refusal,
+    /// because Linux itself answers it with `ENOSYS`, and neither is a
+    /// call a more specific operation here names.
+    UnimplementedSyscall,
     /// `madvise(2)` advice whose effect a program can observe, such as what a
     /// fork copies or a core dump holds, on a backend that does not implement
     /// that advice. A backend that refuses it changed no mapping and no page;

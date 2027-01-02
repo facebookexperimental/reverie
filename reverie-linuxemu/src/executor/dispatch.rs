@@ -1147,13 +1147,27 @@ fn execute_basic_syscall_inner(
             set_robust_list(state, args)
         }
         _ => {
-            // Includes every call in `TOOL_DECIDED_SYSCALLS`, whose ENOSYS the
-            // checked dispatch reports as the typed refusal `ToolDecided`.
-            // An extension answers only here, after every core arm, and
-            // the builder refuses every tool-decided number, so the
-            // empty table leaves this default exactly ENOSYS.
-            crate::extension::execute_extension_syscall(memory, state, number, args)
-                .unwrap_or_else(|| negative_errno(libc::ENOSYS))
+            // Every call no core route answered, the ones in
+            // `TOOL_DECIDED_SYSCALLS` and `ALWAYS_REFUSED_SYSCALLS`
+            // included. An extension answers only here, after every
+            // core arm, which is what makes precedence the rule, and
+            // the empty table leaves this default exactly ENOSYS.
+            // What this arm found is recorded for the checked
+            // dispatch's refusal chain, since this arm alone knows
+            // the core had no handler for the number.
+            use crate::extension::ExtensionOutcome;
+            use crate::extension::SyscallFallback;
+            match crate::extension::execute_extension_syscall(memory, state, number, args) {
+                Some(ExtensionOutcome::Handled(result)) => result,
+                Some(outcome @ ExtensionOutcome::Refused(refusal)) => {
+                    state.syscall_fallback = Some(SyscallFallback::Refused(refusal));
+                    outcome.result()
+                }
+                None => {
+                    state.syscall_fallback = Some(SyscallFallback::Unanswered);
+                    negative_errno(libc::ENOSYS)
+                }
+            }
         }
     };
 
@@ -1304,6 +1318,7 @@ impl ElfExecutor {
         self.state.pidfd_refusal = None;
         self.state.capability_refusal = None;
         self.state.terminal_refusal = false;
+        self.state.syscall_fallback = None;
         // A `pidfd_getfd` capture belongs to the call that made it; the
         // dispatch installs it in that same call (`execute_checked`).
         debug_assert!(self.state.captured_getfd_install.is_none());
@@ -1619,15 +1634,29 @@ impl ElfExecutor {
                 if let Some(child) = consumed_child {
                     self.state.children.acknowledge(child)?;
                 }
-                if let Some(refusal) = flock_refusal(request, result)
-                    .or_else(|| process_group_refusal(request, result))
-                    .or_else(|| tool_decided_refusal(request, result))
+                // One chain, most specific first. An extension's own
+                // refusal needs no inference, the named refusals of
+                // calls with no core arm require the default arm to
+                // have found nobody to answer them, and the general
+                // unimplemented name stands last so it can never
+                // overwrite `ProcessGroups` or any other specific
+                // name. The records taken below come from core arms,
+                // which never reach the default arm, so they cannot
+                // describe the same call as a fallback.
+                let fallback = self.state.syscall_fallback.take();
+                let mode = self.state.extension_table.mode();
+                if let Some(refusal) = extension_refusal_record(fallback)
+                    .or_else(|| flock_refusal(request, result))
+                    .or_else(|| process_group_refusal(request, result, fallback))
+                    .or_else(|| always_refused_refusal(request, result, fallback))
+                    .or_else(|| tool_decided_refusal(request, result, fallback, mode))
                     .or_else(|| madvise_refusal(request, result))
                     .or_else(|| signalfd_refusal(&self.state, request, result))
                     .or_else(|| pidfd_epoll_refusal(&self.state, request, result))
                     .or_else(|| receive_descriptors_refusal(result))
                     .or_else(|| unwritable_record_buffer_refusal(result))
-                    .or_else(|| userfaultfd_refusal(request, result))
+                    .or_else(|| userfaultfd_refusal(request, result, fallback))
+                    .or_else(|| unimplemented_syscall_refusal(request, result, fallback, mode))
                     .or_else(|| terminal_refusal(request, result))
                 {
                     self.unsupported_refusal = Some(refusal);

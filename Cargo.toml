@@ -32,6 +32,7 @@ members = [
     "reverie-process",
     "reverie-proc-grammar",
     "reverie-linuxemu-ext-procfs",
+    "reverie-linuxemu-ext-standalone",
     "reverie-ptrace",
     "reverie-rpc-transport",
     "reverie-signal",

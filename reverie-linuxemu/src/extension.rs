@@ -9,23 +9,34 @@
 //! Optional LinuxEmu extension seams.
 //!
 //! The core executor owns syscall routing, task lifecycle, and the
-//! synthetic `/proc` carriers. An extension registers only syscall
-//! numbers the core does not answer and synthetic `/proc/self` paths
-//! the core does not serve. It receives the narrow [`ExtensionCtx`]
+//! synthetic `/proc` carriers. An extension registers syscall
+//! handlers and synthetic `/proc/self` claims, and precedence
+//! decides whether either runs: dispatch consults a handler only
+//! where no core route answered the number, so a handler for a
+//! number the core answers registers fine and simply never runs,
+//! and a proc claim serves only a path the core serves no content
+//! for. It receives the narrow [`ExtensionCtx`]
 //! facade and its own per-task slot; it never names
 //! [`LoadedStaticElf`], a scheduler, a
 //! clock, or host state.
 //!
-//! Hermit's composition installs the empty table, so every seam below
-//! is an absent-extension no-op there: dispatch reaches the same
-//! ENOSYS default and synthetic `/proc` content is byte-identical.
-//! There is deliberately no signal adjuster registry in this slice;
-//! that seam is deferred with the rseq design that first needs it.
+//! A tool-hosted composition may install the empty table, so every
+//! seam below is an absent-extension no-op there: dispatch reaches
+//! the same ENOSYS default and synthetic `/proc` content is
+//! byte-identical. [`CompositionMode`] says which composition a
+//! table belongs to, because the two kinds admit different syscall
+//! handlers and name an unanswered call differently. There is
+//! deliberately no signal adjuster registry in this slice; that
+//! seam is deferred with the rseq design that first needs it.
 
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+
+pub use reverie::Errno;
+pub use reverie::UnsupportedOperation;
+pub use reverie::UnsupportedRefusal;
 
 use crate::GuestMemory;
 use crate::elf::LoadedStaticElf;
@@ -33,6 +44,31 @@ use crate::elf::STACK_LIMIT;
 use crate::elf::TASK_COMM_LEN;
 use crate::provider_memory::GuestMemoryAccess;
 use crate::provider_memory::ProviderMemory;
+
+/// Which kind of run an [`ExtensionTable`] composes.
+///
+/// The mode is a property of the table, chosen when its builder is
+/// made, because it decides two things no single registration can:
+/// whether an extension may answer a call whose answer a tool
+/// decides on every backend, and what an unanswered call's typed
+/// refusal is called. A standalone run has no tool to blame, so it
+/// records an unimplemented call under that name; a tool-hosted run
+/// keeps the tool-decided refusal and records nothing for a call
+/// the core simply has no arm for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CompositionMode {
+    /// A tool runs the guest and decides the calls in the core's
+    /// tool-decided set, so no extension may register one. This is
+    /// the default, and the mode of [`ExtensionTable::empty`].
+    #[default]
+    ToolHosted,
+    /// No tool decides anything, so an extension may register the
+    /// tool-decided calls, and a known Linux call nobody answered
+    /// records [`UnsupportedOperation::UnimplementedSyscall`]
+    /// unless a more specific refusal names it. `seccomp` is
+    /// refused in this mode too.
+    Standalone,
+}
 
 /// The slot an extension's per-task state occupies in registration
 /// order. Only the builder mints one.
@@ -156,18 +192,68 @@ pub trait ExtensionState: Any + Debug + Send + Sync {
 /// Creates one task's slot at load and after a successful exec.
 pub type ExtensionStateFactory = fn() -> Box<dyn ExtensionState>;
 
-/// Answers one syscall the core dispatch does not. The return value
-/// is the raw Linux result: a value, or a negative errno.
-pub type ExtensionSyscallHandler = fn(&mut ExtensionCtx<'_>) -> i64;
+/// What an extension syscall handler did with a call.
+///
+/// A bare result cannot say whether an `ENOSYS` was the extension's
+/// Linux answer or its refusal to implement the call, so the two
+/// are different variants and the dispatch needs to invent neither.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtensionOutcome {
+    /// The extension answered the call with this raw Linux result:
+    /// a value, or a negative errno Linux itself would report. The
+    /// call carries no typed refusal, whatever the result is.
+    Handled(i64),
+    /// The extension refused the call, or a sub-operation of it,
+    /// for want of support. The guest sees the refusal's own errno,
+    /// and the refusal itself is what the syscall boundary records.
+    Refused(UnsupportedRefusal),
+}
+
+impl ExtensionOutcome {
+    /// The raw result the guest sees.
+    pub(crate) fn result(self) -> i64 {
+        match self {
+            Self::Handled(result) => result,
+            Self::Refused(refusal) => -(refusal.errno.into_raw() as i64),
+        }
+    }
+}
+
+/// What the core dispatch's default arm found, recorded on the task
+/// for the syscall boundary that assembles the typed refusal.
+///
+/// The default arm is the one authority that the core has no handler
+/// for a number, since every core route returns before reaching it.
+/// Recording its outcome there, rather than classifying an `ENOSYS`
+/// afterwards, keeps a core arm's own `ENOSYS` (the explicit `rseq`
+/// arm, say) and an extension's answered `ENOSYS` from ever looking
+/// like an unanswered call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SyscallFallback {
+    /// No core arm and no extension handler answered the number.
+    Unanswered,
+    /// The registered extension handler refused the call itself.
+    Refused(UnsupportedRefusal),
+}
+
+/// Answers one syscall the core dispatch does not.
+pub type ExtensionSyscallHandler = fn(&mut ExtensionCtx<'_>) -> ExtensionOutcome;
 
 /// Renders one claimed synthetic `/proc/self` path from the core's
 /// facts snapshot, or declines it with `None`.
 pub type ExtensionProcRender = fn(&dyn ExtensionState, &ProcFacts) -> Option<Vec<u8>>;
 
 /// Why an extension registration was refused. Precedence is fixed --
-/// Tool/Detcore, then the core arm or core proc claim, then an
-/// extension -- so a number Detcore decides on every backend can
-/// never be an extension's.
+/// the tool where one runs, then the core arm or core proc claim,
+/// then an extension -- so a number a tool decides on every backend
+/// can never be an extension's in a tool-hosted table, and a call
+/// the core refuses in every composition can never be one at all.
+///
+/// Registration does not refuse a number the core answers. Dispatch
+/// owns no table of its arms for registration to consult, and a
+/// hand-kept copy of that list would drift from the arms
+/// themselves, so precedence stays the rule: such a handler simply
+/// never runs, which the seam's tests pin.
 #[derive(Debug, thiserror::Error)]
 pub enum ExtensionRegistrationError {
     #[error("LinuxEmu extension slot {slot} was not registered with this builder")]
@@ -176,6 +262,8 @@ pub enum ExtensionRegistrationError {
     DuplicateSyscall { number: u64 },
     #[error("LinuxEmu extension syscall {number} is decided by the Tool on every backend")]
     ToolDecidedSyscall { number: u64 },
+    #[error("LinuxEmu refuses syscall {number} in every composition")]
+    AlwaysRefusedSyscall { number: u64 },
     #[error("duplicate LinuxEmu extension proc claim for {path:?}")]
     DuplicateProcClaim { path: &'static [u8] },
     #[error("LinuxEmu extension proc claim {path:?} is not a /proc/self path")]
@@ -192,15 +280,21 @@ struct Extension {
 /// [`ExtensionTableBuilder`] and carried by every task's state.
 #[derive(Debug, Default)]
 pub struct ExtensionTable {
+    mode: CompositionMode,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
 }
 
 impl ExtensionTable {
-    /// The table with no extensions: Hermit's composition.
+    /// The table with no extensions, tool-hosted.
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// Which kind of run this table composes.
+    pub const fn mode(&self) -> CompositionMode {
+        self.mode
     }
 
     /// Whether no extension, syscall handler, or proc claim is
@@ -248,12 +342,34 @@ impl ExtensionTable {
 /// break the fixed precedence or name the same surface twice.
 #[derive(Debug, Default)]
 pub struct ExtensionTableBuilder {
+    mode: CompositionMode,
     extensions: Vec<Extension>,
     syscalls: BTreeMap<u64, (ExtensionSlotId, ExtensionSyscallHandler)>,
     proc_claims: BTreeMap<&'static [u8], (ExtensionSlotId, ExtensionProcRender)>,
 }
 
 impl ExtensionTableBuilder {
+    /// A builder for a run a tool hosts. The same table
+    /// [`Default`] makes, spelled where a composition wants to say
+    /// so.
+    pub fn tool_hosted() -> Self {
+        Self::default()
+    }
+
+    /// A builder for a run with no tool, where an extension may
+    /// answer the calls a tool would otherwise decide.
+    pub fn standalone() -> Self {
+        Self {
+            mode: CompositionMode::Standalone,
+            ..Self::default()
+        }
+    }
+
+    /// Which kind of run the table under construction composes.
+    pub const fn mode(&self) -> CompositionMode {
+        self.mode
+    }
+
     /// Registers one extension and returns the slot its per-task
     /// state will occupy.
     pub fn register_extension(
@@ -283,7 +399,12 @@ impl ExtensionTableBuilder {
         handler: ExtensionSyscallHandler,
     ) -> Result<(), ExtensionRegistrationError> {
         self.check_slot(slot)?;
-        if crate::executor::is_tool_decided_syscall(number) {
+        if crate::executor::is_always_refused_syscall(number) {
+            return Err(ExtensionRegistrationError::AlwaysRefusedSyscall { number });
+        }
+        if self.mode == CompositionMode::ToolHosted
+            && crate::executor::is_tool_decided_syscall(number)
+        {
             return Err(ExtensionRegistrationError::ToolDecidedSyscall { number });
         }
         if self.syscalls.contains_key(&number) {
@@ -315,6 +436,7 @@ impl ExtensionTableBuilder {
     /// The immutable table these registrations compose.
     pub fn build(self) -> ExtensionTable {
         ExtensionTable {
+            mode: self.mode,
             extensions: self.extensions,
             syscalls: self.syscalls,
             proc_claims: self.proc_claims,
@@ -332,6 +454,7 @@ pub struct ExtensionCtx<'a> {
     args: [u64; 6],
     pid: i32,
     tid: i32,
+    pgid: i32,
     memory: ProviderMemory<'a>,
     state: &'a mut dyn ExtensionState,
 }
@@ -346,12 +469,14 @@ impl<'a> ExtensionCtx<'a> {
     ) -> Option<Self> {
         let pid = state.pid;
         let tid = state.tid;
+        let pgid = state.pgid;
         let slot = state.extensions.get_mut(slot.get())?.as_deref_mut()?;
         Some(Self {
             number,
             args,
             pid,
             tid,
+            pgid,
             memory: ProviderMemory(memory),
             state: slot,
         })
@@ -381,6 +506,14 @@ impl<'a> ExtensionCtx<'a> {
     /// The calling thread's id (`gettid`).
     pub const fn tid(&self) -> i32 {
         self.tid
+    }
+
+    /// The calling task's process-group id (`getpgrp`), as the core
+    /// keeps it: the same group a group signal finds, inherited
+    /// across fork and preserved across exec. Read-only, because
+    /// process groups are core state and no extension changes them.
+    pub const fn pgid(&self) -> i32 {
+        self.pgid
     }
 
     /// This task's own extension slot.
@@ -555,7 +688,7 @@ pub(crate) fn execute_extension_syscall(
     state: &mut LoadedStaticElf,
     number: u64,
     args: &[u64; 6],
-) -> Option<i64> {
+) -> Option<ExtensionOutcome> {
     if state.extension_table.is_empty() {
         return None;
     }
@@ -570,6 +703,8 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::SyscallRequest;
+    use crate::executor::ElfExecutor;
     use crate::executor::native_loaded_state;
 
     const TEST_SYSCALL: u64 = 9999;
@@ -604,13 +739,52 @@ mod tests {
         })
     }
 
-    fn test_handler(ctx: &mut ExtensionCtx<'_>) -> i64 {
+    fn test_handler(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
         let add = ctx.args()[0] as i64;
         let state = ctx
             .state_as_mut::<TestState>()
             .expect("handler runs with its own slot");
         state.value += add;
-        state.value
+        ExtensionOutcome::Handled(state.value)
+    }
+
+    const TEST_EXTENSION_REFUSAL: &str = "test extension does not implement this sub-operation";
+
+    fn refusing_handler(_ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+        ExtensionOutcome::Refused(UnsupportedRefusal::new(
+            UnsupportedOperation::UnimplementedSyscall,
+            Errno::EOPNOTSUPP,
+            TEST_EXTENSION_REFUSAL,
+        ))
+    }
+
+    fn enosys_handler(_ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+        ExtensionOutcome::Handled(-i64::from(libc::ENOSYS))
+    }
+
+    fn sentinel_handler(_ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+        ExtensionOutcome::Handled(999)
+    }
+
+    fn pgid_handler(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+        ExtensionOutcome::Handled(i64::from(ctx.pgid()))
+    }
+
+    /// One checked call on a fresh executor carrying `table`, with the
+    /// typed refusal the call recorded, if any.
+    fn call_with(table: Arc<ExtensionTable>, number: u64) -> (i64, Option<UnsupportedRefusal>) {
+        let mut state = native_loaded_state(&std::env::temp_dir());
+        state.install_extension_table(table);
+        let mut executor = ElfExecutor::new(state, false);
+        let memory = GuestMemory::new(0, 4096).expect("test guest memory");
+        let result = executor
+            .execute_checked(&SyscallRequest::new(number, [0; 6]), &memory)
+            .expect("checked dispatch answers");
+        (result, executor.take_unsupported_refusal())
+    }
+
+    fn operation(refusal: Option<UnsupportedRefusal>) -> Option<UnsupportedOperation> {
+        refusal.map(|refusal| refusal.operation)
     }
 
     fn test_render(state: &dyn ExtensionState, facts: &ProcFacts) -> Option<Vec<u8>> {
@@ -708,12 +882,12 @@ mod tests {
         let memory = GuestMemory::new(0, 4096).expect("test guest memory");
         assert_eq!(
             execute_extension_syscall(&memory, &mut state, TEST_SYSCALL, &[5, 0, 0, 0, 0, 0]),
-            Some(12),
+            Some(ExtensionOutcome::Handled(12)),
             "factory value 7 plus the first argument"
         );
         assert_eq!(
             execute_extension_syscall(&memory, &mut state, TEST_SYSCALL, &[5, 0, 0, 0, 0, 0]),
-            Some(17),
+            Some(ExtensionOutcome::Handled(17)),
             "the slot persists across calls of one task"
         );
         assert_eq!(
@@ -826,6 +1000,276 @@ mod tests {
             replacement.extension_table.names().collect::<Vec<_>>(),
             ["test"],
             "exec carries the composition"
+        );
+    }
+
+    #[test]
+    fn composition_mode_partitions_tool_decided_from_always_refused() {
+        // The default every existing caller takes stays tool-hosted,
+        // and so does the empty table.
+        assert_eq!(
+            ExtensionTableBuilder::default().mode(),
+            CompositionMode::ToolHosted
+        );
+        assert_eq!(ExtensionTable::empty().mode(), CompositionMode::ToolHosted);
+        // The census itself, so the loops below cannot stay green
+        // while a member quietly leaves the set they iterate.
+        assert_eq!(
+            crate::executor::TOOL_DECIDED_SYSCALLS,
+            [
+                libc::SYS_getcpu,
+                libc::SYS_sched_getaffinity,
+                libc::SYS_sched_getscheduler,
+                libc::SYS_sched_setscheduler,
+                libc::SYS_sched_getparam,
+                libc::SYS_sched_setparam,
+                libc::SYS_sched_getattr,
+                libc::SYS_sched_setattr,
+                libc::SYS_getpriority,
+                libc::SYS_setpriority,
+                libc::SYS_ioprio_get,
+                libc::SYS_ioprio_set,
+                libc::SYS_membarrier,
+                libc::SYS_prlimit64,
+                libc::SYS_getuid,
+                libc::SYS_geteuid,
+                libc::SYS_getgid,
+                libc::SYS_getegid,
+                libc::SYS_getresuid,
+                libc::SYS_getresgid,
+                libc::SYS_setuid,
+                libc::SYS_setgid,
+                libc::SYS_setreuid,
+                libc::SYS_setregid,
+                libc::SYS_setresuid,
+                libc::SYS_setresgid,
+                libc::SYS_setfsuid,
+                libc::SYS_setfsgid,
+                libc::SYS_setgroups,
+                libc::SYS_getpgrp,
+            ]
+        );
+        assert!(
+            !crate::executor::TOOL_DECIDED_SYSCALLS.contains(&libc::SYS_seccomp),
+            "seccomp left the openable set"
+        );
+        assert_eq!(
+            crate::executor::ALWAYS_REFUSED_SYSCALLS,
+            [(
+                libc::SYS_seccomp,
+                UnsupportedOperation::Seccomp,
+                crate::executor::SECCOMP_REFUSAL,
+            )]
+        );
+
+        for mut builder in [
+            ExtensionTableBuilder::default(),
+            ExtensionTableBuilder::tool_hosted(),
+        ] {
+            let slot = builder.register_extension("test", test_factory);
+            for &number in &crate::executor::TOOL_DECIDED_SYSCALLS {
+                assert!(
+                    matches!(
+                        builder.register_syscall(slot, number as u64, test_handler),
+                        Err(ExtensionRegistrationError::ToolDecidedSyscall { number: refused })
+                            if refused == number as u64
+                    ),
+                    "tool-hosted registration of {number}"
+                );
+            }
+            assert!(matches!(
+                builder.register_syscall(slot, libc::SYS_seccomp as u64, test_handler),
+                Err(ExtensionRegistrationError::AlwaysRefusedSyscall { number })
+                    if number == libc::SYS_seccomp as u64
+            ));
+        }
+
+        // Standalone opens exactly the calls a tool may decide, in the
+        // same table as a proc claim, and seccomp stays refused.
+        let mut builder = ExtensionTableBuilder::standalone();
+        assert_eq!(builder.mode(), CompositionMode::Standalone);
+        let slot = builder.register_extension("test", test_factory);
+        for &number in &crate::executor::TOOL_DECIDED_SYSCALLS {
+            builder
+                .register_syscall(slot, number as u64, test_handler)
+                .unwrap_or_else(|error| panic!("standalone registration of {number}: {error}"));
+        }
+        assert!(matches!(
+            builder.register_syscall(slot, libc::SYS_seccomp as u64, test_handler),
+            Err(ExtensionRegistrationError::AlwaysRefusedSyscall { .. })
+        ));
+        builder
+            .register_proc_claim(slot, b"/proc/self/test-extension", test_render)
+            .expect("proc claims compose in a standalone table");
+        assert_eq!(builder.build().mode(), CompositionMode::Standalone);
+    }
+
+    #[test]
+    fn empty_table_refusals_are_unchanged_apart_from_seccomp_gaining_its_name() {
+        let table = Arc::new(ExtensionTable::empty());
+        let enosys = -i64::from(libc::ENOSYS);
+        for (number, expected) in [
+            (
+                libc::SYS_getuid as u64,
+                Some(UnsupportedOperation::ToolDecided),
+            ),
+            (
+                libc::SYS_getpgrp as u64,
+                Some(UnsupportedOperation::ToolDecided),
+            ),
+            (
+                libc::SYS_seccomp as u64,
+                Some(UnsupportedOperation::Seccomp),
+            ),
+            (
+                libc::SYS_setsid as u64,
+                Some(UnsupportedOperation::ProcessGroups),
+            ),
+            (
+                libc::SYS_setpgid as u64,
+                Some(UnsupportedOperation::ProcessGroups),
+            ),
+            (
+                libc::SYS_userfaultfd as u64,
+                Some(UnsupportedOperation::Userfaultfd),
+            ),
+            // No core arm and no typed refusal before this seam, and a
+            // tool-hosted run still records none: the unimplemented
+            // name belongs to a run with no tool to decide the call.
+            (libc::SYS_getrusage as u64, None),
+            (libc::SYS_sysinfo as u64, None),
+            // The core's explicit rseq arm and numbers Linux does not
+            // define stay plain ENOSYS.
+            (libc::SYS_rseq as u64, None),
+            (9999, None),
+        ] {
+            let (result, refusal) = call_with(table.clone(), number);
+            assert_eq!(result, enosys, "syscall {number}");
+            assert_eq!(operation(refusal), expected, "syscall {number}");
+            if let Some(refusal) = refusal {
+                assert_eq!(refusal.errno, Errno::ENOSYS, "syscall {number}");
+            }
+        }
+        let (_, seccomp) = call_with(table, libc::SYS_seccomp as u64);
+        assert_eq!(
+            seccomp.expect("seccomp refusal").diagnostic,
+            "KVM does not install guest seccomp filters: \
+             seccomp is refused in every composition"
+        );
+    }
+
+    #[test]
+    fn standalone_unimplemented_refusal_keeps_every_specific_name() {
+        let table = Arc::new(ExtensionTableBuilder::standalone().build());
+        let enosys = -i64::from(libc::ENOSYS);
+        // The first hole in Linux's own table below 512 (337 today,
+        // between uprobe and pidfd_send_signal), derived rather than
+        // pinned so a number Linux assigns later moves the row
+        // instead of falsifying it. This is the row a `number < 512`
+        // bound would fail, since 9999 and u64::MAX sit outside
+        // such a bound and the hole sits inside it.
+        let table_gap = (0..512)
+            .find(|&number| reverie::syscalls::Sysno::new(number).is_none())
+            .expect("Linux's x86-64 table has a hole below 512") as u64;
+        for (number, expected) in [
+            // A call a tool may decide, left unregistered where no
+            // tool runs, is unimplemented rather than blamed on one.
+            (
+                libc::SYS_getuid as u64,
+                Some(UnsupportedOperation::UnimplementedSyscall),
+            ),
+            (
+                libc::SYS_ioprio_set as u64,
+                Some(UnsupportedOperation::UnimplementedSyscall),
+            ),
+            // Known Linux calls with no core arm gain the name too,
+            // because the dispatch's own default arm is what says the
+            // core has no arm for them.
+            (
+                libc::SYS_getrusage as u64,
+                Some(UnsupportedOperation::UnimplementedSyscall),
+            ),
+            (
+                libc::SYS_sysinfo as u64,
+                Some(UnsupportedOperation::UnimplementedSyscall),
+            ),
+            // The specific refusals earlier in the chain keep their
+            // names; the general one must not overwrite them.
+            (
+                libc::SYS_setsid as u64,
+                Some(UnsupportedOperation::ProcessGroups),
+            ),
+            (
+                libc::SYS_setpgid as u64,
+                Some(UnsupportedOperation::ProcessGroups),
+            ),
+            (
+                libc::SYS_userfaultfd as u64,
+                Some(UnsupportedOperation::Userfaultfd),
+            ),
+            (
+                libc::SYS_seccomp as u64,
+                Some(UnsupportedOperation::Seccomp),
+            ),
+            // A core arm's own ENOSYS is not an unanswered call, and
+            // a number Linux does not define is Linux's ENOSYS,
+            // whether it's a hole in the table or far outside it.
+            (libc::SYS_rseq as u64, None),
+            (table_gap, None),
+            (9999, None),
+            (u64::MAX, None),
+        ] {
+            let (result, refusal) = call_with(table.clone(), number);
+            assert_eq!(result, enosys, "syscall {number}");
+            assert_eq!(operation(refusal), expected, "syscall {number}");
+        }
+    }
+
+    #[test]
+    fn typed_extension_outcome_and_core_precedence_reach_the_boundary() {
+        let mut builder = ExtensionTableBuilder::standalone();
+        let slot = builder.register_extension("test", test_factory);
+        builder
+            .register_syscall(slot, TEST_SYSCALL, refusing_handler)
+            .expect("refusing handler registers");
+        builder
+            .register_syscall(slot, libc::SYS_setsid as u64, enosys_handler)
+            .expect("setsid is an extension's to answer");
+        // Registration does not second-guess dispatch: a number the
+        // core answers registers, and the core arm still wins.
+        builder
+            .register_syscall(slot, libc::SYS_getpid as u64, sentinel_handler)
+            .expect("a core-answered number registers under precedence");
+        builder
+            .register_syscall(slot, libc::SYS_getpgrp as u64, pgid_handler)
+            .expect("standalone getpgrp registers");
+        let table = Arc::new(builder.build());
+
+        let (result, refusal) = call_with(table.clone(), TEST_SYSCALL);
+        assert_eq!(result, -i64::from(libc::EOPNOTSUPP));
+        assert_eq!(
+            refusal,
+            Some(UnsupportedRefusal::new(
+                UnsupportedOperation::UnimplementedSyscall,
+                Errno::EOPNOTSUPP,
+                TEST_EXTENSION_REFUSAL,
+            )),
+            "the extension's own refusal is the recorded one"
+        );
+        assert_eq!(
+            call_with(table.clone(), libc::SYS_setsid as u64),
+            (-i64::from(libc::ENOSYS), None),
+            "an answered ENOSYS carries no refusal the chain invents"
+        );
+        assert_eq!(
+            call_with(table.clone(), libc::SYS_getpid as u64),
+            (1, None),
+            "the core arm wins over the extension"
+        );
+        assert_eq!(
+            call_with(table, libc::SYS_getpgrp as u64),
+            (1, None),
+            "the context reads the core's pgid"
         );
     }
 }

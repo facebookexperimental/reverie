@@ -1727,6 +1727,14 @@ pub struct LoadedStaticElf {
     /// controlling (`terminal_open_refusal`). Taken at the same syscall
     /// boundary as `signal_refusal`. Never carried across fork or exec.
     pub(crate) terminal_refusal: bool,
+    /// What the core dispatch's default arm found for the call just
+    /// executed, if the call reached it: nobody answered the number,
+    /// or its extension handler refused it
+    /// (`crate::extension::SyscallFallback`). Taken at the same
+    /// syscall boundary as `signal_refusal`, where the refusal chain
+    /// reads it, and cleared before every checked call. Never
+    /// carried across fork or exec.
+    pub(crate) syscall_fallback: Option<crate::extension::SyscallFallback>,
     /// The descriptor this task's current `pidfd_getfd` captured, waiting
     /// for the dispatch to install it under the caller's table lock at
     /// the same syscall boundary (`CapturedGetfdInstall`). Never carried
@@ -2258,6 +2266,7 @@ impl LoadedStaticElf {
             pidfd_refusal: None,
             terminal_refusal: false,
             capability_refusal: None,
+            syscall_fallback: None,
             captured_getfd_install: None,
             pending_terminal_error: None,
             host_ptys,
@@ -3385,6 +3394,7 @@ fn load_executable(
         pidfd_refusal: None,
         terminal_refusal: false,
         capability_refusal: None,
+        syscall_fallback: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
         host_ptys: Default::default(),

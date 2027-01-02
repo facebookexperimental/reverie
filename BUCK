@@ -918,6 +918,72 @@ rust_unittest(
     deps = ["fbsource//third-party/rust:syn"],
 )
 
+rust_library(
+    name = "reverie-linuxemu-ext-standalone",
+    srcs = glob(["reverie-linuxemu-ext-standalone/src/**/*.rs"]),
+    autocargo = {
+        "cargo_toml_config": {
+            "package": {
+                "description": "LinuxEmu extension answering the syscalls a tool decides where one runs, for standalone compositions; not linked by tool-hosted compositions.",
+            },
+        },
+        "cargo_toml_dir": "reverie-linuxemu-ext-standalone",
+    },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    # Depends on :reverie-linuxemu, which is x86_64-only.
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":reverie-linuxemu",
+    ],
+)
+
+# The same crate over the test-support reverie-linuxemu, for the
+# composition test below, as :reverie-linuxemu-ext-procfs-test-support
+# is over its variant.
+rust_library(
+    name = "reverie-linuxemu-ext-standalone-test-support",
+    srcs = glob(["reverie-linuxemu-ext-standalone/src/**/*.rs"]),
+    autocargo = {"ignore_rule": True},
+    crate = "reverie_linuxemu_ext_standalone",
+    crate_root = "reverie-linuxemu-ext-standalone/src/lib.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":reverie-linuxemu-test-support",  # @manual name:reverie_linuxemu
+    ],
+)
+
+# One standalone table carrying the standalone handlers and the
+# procfs claims, driven through checked dispatch. It needs no KVM
+# device, so it runs ungated.
+rust_unittest(
+    name = "reverie-linuxemu-ext-standalone-composition-test",
+    srcs = ["reverie-linuxemu-ext-standalone/tests/composition.rs"],
+    autocargo = {"ignore_rule": True},
+    crate = "composition",
+    crate_root = "reverie-linuxemu-ext-standalone/tests/composition.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = [
+        "ovr_config//cpu:x86_64",
+        "ovr_config//os:linux",
+    ],
+    deps = [
+        "fbsource//third-party/rust:libc",
+        ":reverie-linuxemu-ext-procfs-test-support",  # @manual name:reverie_linuxemu_ext_procfs
+        ":reverie-linuxemu-ext-standalone-test-support",  # @manual name:reverie_linuxemu_ext_standalone
+        ":reverie-linuxemu-test-support",  # @manual name:reverie_linuxemu
+    ],
+)
+
 # Grammar-backed parsers/renderers for the /proc per-task files. A pure
 # leaf: no dependencies, no policy (consumers own every rewrite).
 rust_library(

@@ -1410,12 +1410,15 @@ fn provider_disposition(error: Error) -> Result<ProviderOutcome> {
 ///   everywhere. It records a typed refusal for a non-leader
 ///   `execve`/`execveat` (`NonLeaderExec`), `flock` (`Flock`), the signal
 ///   deliveries it cannot make (`Signal`), `setsid` and `setpgid`
-///   (`ProcessGroups`), and the calls Detcore decides on every backend
-///   (`ToolDecided`, listed in `TOOL_DECIDED_SYSCALLS`). Other unsupported
-///   requests (the unsupported-syscall fallback, `rseq`, unsupported `fcntl`
-///   commands and `prctl` options, among others) answer a bare `-ENOSYS`
-///   without a refusal, as do the admission checks above. An absent refusal
-///   therefore does not establish that a request was supported.
+///   (`ProcessGroups`), `seccomp` (`Seccomp`), the calls Detcore decides
+///   on every backend (`ToolDecided`, listed in `TOOL_DECIDED_SYSCALLS`,
+///   in a tool-hosted composition), and, in a standalone composition, a
+///   known Linux call no core arm or extension answered
+///   (`UnimplementedSyscall`). Other unsupported requests (`rseq`,
+///   unsupported `fcntl` commands and `prctl` options, among others)
+///   answer a bare `-ENOSYS` without a refusal, as do the admission
+///   checks above. An absent refusal therefore does not establish that a
+///   request was supported.
 /// - The clock reads, `getrandom` and the random devices go to the host.
 ///   `uname` answers the run's configured identity instead. The
 ///   executor still makes up some values a guest sees: the synthetic `/proc`

@@ -849,6 +849,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         terminal_refusal: false,
         pidfd_refusal: None,
         capability_refusal: None,
+        syscall_fallback: None,
         captured_getfd_install: None,
         pending_terminal_error: None,
         host_ptys: Default::default(),
@@ -12653,7 +12654,11 @@ mod tests {
 
     /// Every call that Detcore decides on every backend
     /// (`TOOL_DECIDED_SYSCALLS`) answers ENOSYS with the typed refusal
-    /// `UnsupportedOperation::ToolDecided`. That nothing is forwarded is shown
+    /// `UnsupportedOperation::ToolDecided` on the empty, tool-hosted
+    /// table, and `seccomp` (`ALWAYS_REFUSED_SYSCALLS`) answers the
+    /// same ENOSYS under its own name,
+    /// `UnsupportedOperation::Seccomp`, with every no-effects check
+    /// below unchanged. That nothing is forwarded is shown
     /// by the dispatch itself: these calls have no arm and fall to the
     /// refusal, which returns before any host call. The test's ENOSYS
     /// assertion confirms it on a native host that supports these calls (a
@@ -12725,26 +12730,56 @@ mod tests {
             "the host thread already runs as gid 65534"
         );
         memory.write(SCHED_PARAM, &[0; 4]).unwrap();
-        let mut requests: Vec<(libc::c_long, [u64; 6])> = TOOL_DECIDED_SYSCALLS
-            .iter()
-            .map(|&number| (number, [BUFFER, BUFFER, BUFFER, BUFFER, 0, 0]))
-            .collect();
+        let mut requests: Vec<(libc::c_long, [u64; 6], Option<reverie::UnsupportedRefusal>)> =
+            TOOL_DECIDED_SYSCALLS
+                .iter()
+                .map(|&number| (number, [BUFFER, BUFFER, BUFFER, BUFFER, 0, 0], refusal))
+                .chain(
+                    ALWAYS_REFUSED_SYSCALLS
+                        .iter()
+                        .map(|&(number, operation, diagnostic)| {
+                            (
+                                number,
+                                [BUFFER, BUFFER, BUFFER, BUFFER, 0, 0],
+                                Some(reverie::UnsupportedRefusal::new(
+                                    operation,
+                                    reverie::Errno::ENOSYS,
+                                    diagnostic,
+                                )),
+                            )
+                        }),
+                )
+                .collect();
         requests.extend([
             (
                 libc::SYS_setpriority,
                 [libc::PRIO_PROCESS as u64, 0, requested_nice, 0, 0, 0],
+                refusal,
             ),
             (
                 libc::SYS_sched_setscheduler,
                 [0, SCHED_IDLE, SCHED_PARAM, 0, 0, 0],
+                refusal,
             ),
-            (libc::SYS_ioprio_set, [1, 0, IOPRIO_IDLE_CLASS, 0, 0, 0]),
-            (libc::SYS_setuid, [65_534, 0, 0, 0, 0, 0]),
-            (libc::SYS_setresuid, [65_534, 65_534, 65_534, 0, 0, 0]),
-            (libc::SYS_setgid, [65_534, 0, 0, 0, 0, 0]),
-            (libc::SYS_setresgid, [65_534, 65_534, 65_534, 0, 0, 0]),
+            (
+                libc::SYS_ioprio_set,
+                [1, 0, IOPRIO_IDLE_CLASS, 0, 0, 0],
+                refusal,
+            ),
+            (libc::SYS_setuid, [65_534, 0, 0, 0, 0, 0], refusal),
+            (
+                libc::SYS_setresuid,
+                [65_534, 65_534, 65_534, 0, 0, 0],
+                refusal,
+            ),
+            (libc::SYS_setgid, [65_534, 0, 0, 0, 0, 0], refusal),
+            (
+                libc::SYS_setresgid,
+                [65_534, 65_534, 65_534, 0, 0, 0],
+                refusal,
+            ),
         ]);
-        for (number, args) in requests {
+        for (number, args, refusal) in requests {
             memory.write(BUFFER, &SENTINEL).unwrap();
             assert_eq!(
                 executor.execute(&SyscallRequest::new(number as u64, args), &memory),

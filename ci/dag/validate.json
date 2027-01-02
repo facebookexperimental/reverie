@@ -741,11 +741,11 @@
       "group": "test",
       "job": "emu",
       "desc": "Tests: LinuxEmu + examples",
-      "description": "Counted nextest over reverie-linuxemu and reverie-examples.",
+      "description": "Counted nextest over reverie-linuxemu, its standalone extension, and reverie-examples.",
       "labels": [
         "full"
       ],
-      "cmd": "./scripts/libtest-counts.rs run-nextest target/validate/counts-test-emu.json -- cargo nextest run --binaries-metadata target/validate/binaries-metadata.json -E \"(package(reverie-linuxemu) | package(reverie-examples)) & $REVERIE_NEXTEST_SKIP_FILTER\"",
+      "cmd": "./scripts/libtest-counts.rs run-nextest target/validate/counts-test-emu.json -- cargo nextest run --binaries-metadata target/validate/binaries-metadata.json -E \"(package(reverie-linuxemu) | package(reverie-linuxemu-ext-standalone) | package(reverie-examples)) & $REVERIE_NEXTEST_SKIP_FILTER\"",
       "deps": [
         "build.test_binaries",
         "fixtures.liteinst"

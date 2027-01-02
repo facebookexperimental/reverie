@@ -9,6 +9,8 @@
 //! Typed refusals for unsupported operations (Reverie's `UnsupportedRefusal`); gVisor reports these as unimplemented syscalls.
 
 use super::*;
+use crate::extension::CompositionMode;
+use crate::extension::SyscallFallback;
 
 pub(super) const MAX_HOST_IO: usize = 16 * 1024 * 1024;
 pub(super) const MAX_CAPTURED_OUTPUT: usize = 64 * 1024 * 1024;
@@ -373,22 +375,31 @@ impl CloneFlagsRefused {
 /// Diagnostic carried by this backend's typed refusal of `userfaultfd`.
 pub(crate) const USERFAULTFD_REFUSAL: &str = "KVM does not implement userfaultfd";
 
+/// Whether the dispatch's default arm found nobody to answer this
+/// call, which it answered with ENOSYS before any effect of the call
+/// itself. The refusals of calls with no core arm all require this,
+/// so an extension that answers one of them, whatever it answers,
+/// never has a refusal invented for it.
+fn unanswered(fallback: Option<SyscallFallback>, result: i64) -> bool {
+    fallback == Some(SyscallFallback::Unanswered) && result == negative_errno(libc::ENOSYS)
+}
+
 /// The typed refusal, if any, that a `userfaultfd` result carries. This
-/// executor does not forward it and answers it with ENOSYS before any
-/// effect, so every ENOSYS answer is its own refusal; every other result
-/// carries none.
+/// executor does not forward it and has no arm for it, so an
+/// unanswered ENOSYS is its own refusal; every other result carries
+/// none.
 pub(super) fn userfaultfd_refusal(
     request: &SyscallRequest,
     result: i64,
+    fallback: Option<SyscallFallback>,
 ) -> Option<reverie::UnsupportedRefusal> {
-    (request.number() == libc::SYS_userfaultfd as u64 && result == negative_errno(libc::ENOSYS))
-        .then(|| {
-            reverie::UnsupportedRefusal::new(
-                reverie::UnsupportedOperation::Userfaultfd,
-                reverie::Errno::ENOSYS,
-                USERFAULTFD_REFUSAL,
-            )
-        })
+    (request.number() == libc::SYS_userfaultfd as u64 && unanswered(fallback, result)).then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Userfaultfd,
+            reverie::Errno::ENOSYS,
+            USERFAULTFD_REFUSAL,
+        )
+    })
 }
 
 /// The typed refusal for a signal syscall the backend refused (`reason`, set
@@ -461,20 +472,25 @@ pub(super) fn parent_death_signal_refusal(signal: u64) -> reverie::UnsupportedRe
 /// The calls whose answer Detcore decides on every backend, which this
 /// executor therefore leaves unimplemented: the CPU, affinity, scheduling
 /// policy and parameter, priority and I/O-priority calls; `membarrier`;
-/// `prlimit64`; the user and group id queries and setters; `seccomp`; and
+/// `prlimit64`; the user and group id queries and setters; and
 /// `getpgrp`. Detcore answers each of them itself; no Detcore
 /// path injects one on this backend, except getpgrp after a clone3 argument
 /// rewrite races Detcore under --no-sequentialize-threads
 /// (https://github.com/rrnewton/hermit/issues/4531), which Detcore then
-/// ends as an internal failure. A Tool that injects one gets ENOSYS with the
-/// typed refusal `ToolDecided` (see `tool_decided_refusal`); so does a guest
-/// of a run without a Tool. `sched_get_priority_min` and
+/// ends as an internal failure. A tool-hosted run that injects one gets
+/// ENOSYS with the typed refusal `ToolDecided` (see
+/// `tool_decided_refusal`); so does a guest of a run without a Tool,
+/// because the default empty table is tool-hosted and the mode is what
+/// decides. No extension in such a run may register
+/// one. A standalone run has no tool, so its extensions may answer
+/// these calls, and one nobody answered records the unimplemented
+/// refusal instead. `sched_get_priority_min` and
 /// `sched_get_priority_max` are not here, because Detcore passes them
 /// through to the host. Nor is `getrandom`: a backend only intercepts, and an
 /// injected call runs on the host on every backend, so this executor forwards
 /// it (see `getrandom`) and a program run without a Tool sees the host's
 /// answer, as under ptrace.
-pub(crate) const TOOL_DECIDED_SYSCALLS: [libc::c_long; 31] = [
+pub(crate) const TOOL_DECIDED_SYSCALLS: [libc::c_long; 30] = [
     libc::SYS_getcpu,
     libc::SYS_sched_getaffinity,
     libc::SYS_sched_getscheduler,
@@ -504,9 +520,29 @@ pub(crate) const TOOL_DECIDED_SYSCALLS: [libc::c_long; 31] = [
     libc::SYS_setfsuid,
     libc::SYS_setfsgid,
     libc::SYS_setgroups,
-    libc::SYS_seccomp,
     libc::SYS_getpgrp,
 ];
+
+/// The calls this executor refuses in every composition, whoever
+/// runs the guest: `seccomp`, whose filters it does not install. No
+/// tool decides it on this backend and no extension may register
+/// it, so it isn't part of the set a standalone composition opens.
+///
+/// Each number carries its own operation and diagnostic, so a
+/// second member cannot inherit the first one's guest-facing name.
+pub(crate) const ALWAYS_REFUSED_SYSCALLS: [(libc::c_long, reverie::UnsupportedOperation, &str); 1] =
+    [(
+        libc::SYS_seccomp,
+        reverie::UnsupportedOperation::Seccomp,
+        SECCOMP_REFUSAL,
+    )];
+
+/// Whether `number` is one of the calls in `ALWAYS_REFUSED_SYSCALLS`.
+pub(crate) fn is_always_refused_syscall(number: u64) -> bool {
+    ALWAYS_REFUSED_SYSCALLS
+        .iter()
+        .any(|&(always_refused, _, _)| number == always_refused as u64)
+}
 
 /// Whether `number` is one of the calls in `TOOL_DECIDED_SYSCALLS`.
 pub(crate) fn is_tool_decided_syscall(number: u64) -> bool {
@@ -521,19 +557,22 @@ pub(crate) const TOOL_DECIDED_REFUSAL: &str = "KVM leaves this call to the Tool:
      decides it on every backend, so this executor keeps no copy of the answer";
 
 /// The typed refusal, if any, that the result of a call in
-/// `TOOL_DECIDED_SYSCALLS` carries. This executor forwards none of these
-/// calls and answers each with ENOSYS before any effect of the call itself
-/// (the bookkeeping every checked syscall does, such as installing the shared
-/// descriptor table, still runs), so every ENOSYS answer to one is its own
-/// refusal; every other result carries none.
+/// `TOOL_DECIDED_SYSCALLS` carries in a tool-hosted run. This executor
+/// forwards none of these calls and answers each unanswered one with
+/// ENOSYS before any effect of the call itself (the bookkeeping every
+/// checked syscall does, such as installing the shared descriptor
+/// table, still runs). A standalone run records no refusal here,
+/// because no tool was there to decide the call; an extension answers
+/// it, or the unimplemented refusal at the end of the chain names it.
 pub(super) fn tool_decided_refusal(
     request: &SyscallRequest,
     result: i64,
+    fallback: Option<SyscallFallback>,
+    mode: CompositionMode,
 ) -> Option<reverie::UnsupportedRefusal> {
-    (TOOL_DECIDED_SYSCALLS
-        .iter()
-        .any(|&number| request.number() == number as u64)
-        && result == negative_errno(libc::ENOSYS))
+    (mode == CompositionMode::ToolHosted
+        && is_tool_decided_syscall(request.number())
+        && unanswered(fallback, result))
     .then(|| {
         reverie::UnsupportedRefusal::new(
             reverie::UnsupportedOperation::ToolDecided,
@@ -543,21 +582,97 @@ pub(super) fn tool_decided_refusal(
     })
 }
 
+/// Diagnostic carried by this backend's typed refusal of `seccomp`.
+pub(crate) const SECCOMP_REFUSAL: &str = "KVM does not install guest seccomp filters: \
+     seccomp is refused in every composition";
+
+/// The typed refusal, if any, that a result for a call in
+/// `ALWAYS_REFUSED_SYSCALLS` carries, under that call's own name.
+/// The core has no arm for such a call and no composition may
+/// register one, so every call reaches the default arm unanswered,
+/// in both modes.
+pub(super) fn always_refused_refusal(
+    request: &SyscallRequest,
+    result: i64,
+    fallback: Option<SyscallFallback>,
+) -> Option<reverie::UnsupportedRefusal> {
+    if !unanswered(fallback, result) {
+        return None;
+    }
+    ALWAYS_REFUSED_SYSCALLS
+        .iter()
+        .find(|&&(number, _, _)| request.number() == number as u64)
+        .map(|&(_, operation, diagnostic)| {
+            reverie::UnsupportedRefusal::new(operation, reverie::Errno::ENOSYS, diagnostic)
+        })
+}
+
+/// The refusal an extension handler recorded for itself, if the
+/// default arm ran one and it refused. This stands first in the
+/// chain, since it's the one refusal nobody has to infer from a
+/// number and a result.
+pub(super) fn extension_refusal_record(
+    fallback: Option<SyscallFallback>,
+) -> Option<reverie::UnsupportedRefusal> {
+    match fallback {
+        Some(SyscallFallback::Refused(refusal)) => Some(refusal),
+        Some(SyscallFallback::Unanswered) | None => None,
+    }
+}
+
+/// Diagnostic carried by this backend's typed refusal of a Linux
+/// syscall a standalone composition left unanswered.
+pub(crate) const UNIMPLEMENTED_SYSCALL_REFUSAL: &str = "KVM does not implement this Linux \
+     syscall, and no extension in this standalone composition answered it";
+
+/// The typed refusal, if any, that a call nobody answered carries in
+/// a standalone run: a call Linux defines, with no core arm and no
+/// registered extension handler. It stands last in the chain, so
+/// every more specific name wins, `ProcessGroups` for `setsid` and
+/// `setpgid` included. A tool-hosted run records nothing here, which
+/// keeps the empty table's behaviour as it was apart from `seccomp`
+/// gaining its name.
+///
+/// Two existing authorities decide the domain, and neither is a list
+/// kept beside them. The dispatch's default arm says the core has no
+/// arm for the number (`unanswered`), and `Sysno::new` says Linux
+/// defines it, so a number Linux doesn't define keeps Linux's own
+/// plain ENOSYS and a core arm's ENOSYS is never unanswered.
+pub(super) fn unimplemented_syscall_refusal(
+    request: &SyscallRequest,
+    result: i64,
+    fallback: Option<SyscallFallback>,
+    mode: CompositionMode,
+) -> Option<reverie::UnsupportedRefusal> {
+    let known = usize::try_from(request.number())
+        .ok()
+        .and_then(reverie::syscalls::Sysno::new)
+        .is_some();
+    (mode == CompositionMode::Standalone && known && unanswered(fallback, result)).then(|| {
+        reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::UnimplementedSyscall,
+            reverie::Errno::ENOSYS,
+            UNIMPLEMENTED_SYSCALL_REFUSAL,
+        )
+    })
+}
+
 /// Diagnostic carried by this backend's typed refusal of `setsid` and
 /// `setpgid`.
 pub(crate) const PROCESS_GROUP_REFUSAL: &str = "KVM keeps no process groups or sessions a guest can change: setsid and setpgid are unsupported";
 
 /// The typed refusal, if any, that a `setsid` or `setpgid` result carries.
-/// Linux never fails either with ENOSYS, so every ENOSYS answer is this
+/// The core has no arm for either, so an unanswered ENOSYS is this
 /// backend's own refusal; every other result carries none.
 pub(super) fn process_group_refusal(
     request: &SyscallRequest,
     result: i64,
+    fallback: Option<SyscallFallback>,
 ) -> Option<reverie::UnsupportedRefusal> {
     (matches!(
         request.number(),
         n if n == libc::SYS_setsid as u64 || n == libc::SYS_setpgid as u64
-    ) && result == negative_errno(libc::ENOSYS))
+    ) && unanswered(fallback, result))
     .then(|| {
         reverie::UnsupportedRefusal::new(
             reverie::UnsupportedOperation::ProcessGroups,

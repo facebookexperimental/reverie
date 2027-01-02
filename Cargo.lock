@@ -1555,6 +1555,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reverie-linuxemu-ext-standalone"
+version = "0.5.8"
+dependencies = [
+ "libc",
+ "reverie-linuxemu",
+ "reverie-linuxemu-ext-procfs",
+]
+
+[[package]]
 name = "reverie-liteinst"
 version = "0.5.8"
 dependencies = [

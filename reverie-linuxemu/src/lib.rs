@@ -27,7 +27,7 @@
 //!   descriptions (`kernel/pipe`, `vfs`, `fsimpl/*`).
 //! - [`elf`]: the ELF loader (`loader`) and the per-task state it creates.
 //! - [`extension`]: the optional-extension seams (syscall fallback,
-//!   per-task slots, and synthetic `/proc` claims), empty under Hermit.
+//!   per-task slots, and synthetic `/proc` claims), by composition mode.
 //! - [`signal`]: the signal ABI and per-thread and per-process signal state
 //!   (`arch/signal_amd64`, `kernel/task_signals`, `kernel/pending_signals`).
 //! - `proc_mechanics`: the core-owned `/proc` mechanics -- synthetic

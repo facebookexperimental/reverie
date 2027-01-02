@@ -1,0 +1,24 @@
+[package]
+name = "reverie-linuxemu-ext-standalone"
+description = "LinuxEmu extension answering the syscalls a tool decides where one runs, for standalone compositions; not linked by tool-hosted compositions."
+version = "0.5.8"
+authors = ["Meta Platforms"]
+edition = "2024"
+repository = "https://github.com/facebookexperimental/reverie"
+license = "BSD-2-Clause"
+readme = "README.md"
+homepage = "https://hermetic-infra.org"
+documentation = "https://docs.rs/reverie-linuxemu-ext-standalone"
+keywords = ["linux", "emulation", "instrumentation"]
+categories = ["development-tools::debugging", "os::linux-apis"]
+
+[dependencies]
+libc = "0.2.186"
+reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu" }
+
+[dev-dependencies]
+# The composition test drives a real executor and registers the
+# procfs claims beside these handlers, so it needs the test state
+# and the sibling extension. Neither reaches a shipped graph.
+reverie-linuxemu = { version = "0.5.8", path = "../reverie-linuxemu", features = ["test-support"] }
+reverie-linuxemu-ext-procfs = { version = "0.5.8", path = "../reverie-linuxemu-ext-procfs" }
