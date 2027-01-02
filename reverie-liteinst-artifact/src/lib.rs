@@ -1399,21 +1399,40 @@ impl CommandCgroup {
                 return Ok(());
             }
             if expired {
-                return Err(format!(
-                    "command cgroup still populated {} s after cgroup.kill: {}",
-                    limit.as_secs(),
-                    self.survivors()
-                ));
+                return Err(self.populated_refusal(limit));
             }
             thread::sleep(Duration::from_millis(10));
         }
     }
 
+    fn populated_refusal(&self, limit: Duration) -> String {
+        Self::populated_refusal_text(limit, self.killed.get().is_some(), &self.survivors())
+    }
+
+    fn populated_refusal_text(limit: Duration, killed: bool, survivors: &[(String, String)]) -> String {
+        if killed
+            && !survivors.is_empty()
+            && survivors.iter().all(|(_, state)| *state == "D")
+        {
+            return format!(
+                "command cgroup holds killed uninterruptible processes {} s after cgroup.kill; it wasn't removed: {}",
+                limit.as_secs(),
+                survivors.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        let named = if survivors.is_empty() {
+            "no process listed, so it is in a child cgroup or just left".to_owned()
+        } else {
+            survivors.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")
+        };
+        format!("command cgroup still populated {} s after cgroup.kill: {}", limit.as_secs(), named)
+    }
+
     /// The processes still in the cgroup, each with its name and state, for a
     /// refusal. Best effort: one of them may exit while this reads.
-    fn survivors(&self) -> String {
+    fn survivors(&self) -> Vec<(String, String)> {
         let Ok(pids) = fs::read_to_string(self.path.join("cgroup.procs")) else {
-            return "its processes can't be listed".to_owned();
+            return Vec::new();
         };
         let named = pids
             .lines()
@@ -1421,15 +1440,15 @@ impl CommandCgroup {
                 // `pid (name) state ...`, where the name may hold anything.
                 let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
                 match stat.rsplit_once(") ") {
-                    Some((name, rest)) => format!("{name}) {}", rest.get(..1).unwrap_or("?")),
-                    None => format!("{pid} (gone)"),
+                    Some((name, rest)) => {
+                        let state = rest.get(..1).unwrap_or("?");
+                        (format!("{name}) {state}"), state.to_owned())
+                    }
+                    None => (format!("{pid} (gone)"), "?".to_owned()),
                 }
             })
             .collect::<Vec<_>>();
-        if named.is_empty() {
-            return "no process listed, so it is in a child cgroup or just left".to_owned();
-        }
-        named.join(", ")
+        named
     }
 
     fn remove_dir(&mut self) -> Result<()> {
@@ -93152,6 +93171,16 @@ mod runner_cpu_budget_tests {
         cgroup.finish().unwrap();
         assert!(!path.exists(), "command cgroup {} was left", path.display());
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn killed_uninterruptible_isnt_a_staying_process() {
+        let d = vec![("7 (sh) D".to_owned(), "D".to_owned())];
+        let error = CommandCgroup::populated_refusal_text(Duration::from_secs(5), true, &d);
+        assert!(error.contains("killed uninterruptible") && error.contains("wasn't removed"), "{error}");
+        assert!(CommandCgroup::populated_refusal_text(Duration::from_secs(5), false, &d).contains("still populated"));
+        let mixed = vec![d[0].clone(), ("8 (sh) S".to_owned(), "S".to_owned())];
+        assert!(CommandCgroup::populated_refusal_text(Duration::from_secs(5), true, &mixed).contains("still populated"));
     }
 
     /// A process that stays is waited for once, not again when the refused
