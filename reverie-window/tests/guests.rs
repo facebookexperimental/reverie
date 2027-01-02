@@ -39,6 +39,7 @@ use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
+use std::time::Instant;
 
 use reverie_window_core::window::WINDOW_END;
 
@@ -1252,6 +1253,19 @@ impl Running {
             .expect("read the status of the guest's thread")
     }
 
+    /// Sends `signal` to that thread.
+    fn signal_guests_thread(&self, signal: c_int) {
+        let thread: libc::pid_t = self
+            .guests_thread()
+            .file_name()
+            .and_then(|name| name.to_str()?.parse().ok())
+            .expect("read the thread's id");
+        // SAFETY: the runner is this test's own child, and hasn't been waited
+        // for, and the thread is the runner's.
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, self.pid(), thread, signal) };
+        assert_eq!(sent, 0);
+    }
+
     /// The thread that runs the guest, if there is one.
     fn find_guests_thread(&self) -> Option<PathBuf> {
         std::fs::read_dir(format!("/proc/{}/task", self.pid()))
@@ -1329,28 +1343,48 @@ fn echoes() {
     }
 }
 
+/// How often a thread has gone to sleep, once it sleeps.
+fn naps(runner: &Running) -> u64 {
+    loop {
+        let status = runner.status();
+        if status.contains("State:\tS") {
+            let naps = status
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                .expect("find how often it slept");
+            return naps.trim().parse().expect("read how often it slept");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The signal of a push also has to reach a thread whose guest waits in a
-/// system call, where it ends the host's call.
+/// system call, where it ends the host's call. Nobody wants this guest back,
+/// so it waits again, and gets what it waited for.
 #[test]
 fn a_push_isnt_kept_from_a_guest_that_waits() {
     let mut command = guest("echoes");
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut runner = Running(command.spawn().expect("start the runner"));
     let mut input = runner.0.stdin.take().expect("the guest's input");
-    let output = runner.0.stdout.take().expect("the guest's output");
-    input.write_all(b"a line\n").expect("write a line");
-    let mut line = String::new();
-    BufReader::new(output)
-        .read_line(&mut line)
-        .expect("read it back");
-    assert_eq!(line, "a line\n");
+    let mut output = BufReader::new(runner.0.stdout.take().expect("the guest's output"));
+    let mut echo = |line: &str| {
+        input.write_all(line.as_bytes()).expect("write a line");
+        let mut back = String::new();
+        output.read_line(&mut back).expect("read it back");
+        assert_eq!(back, line);
+    };
+    echo("a line\n");
     // It waits for another line, which doesn't come.
-    let mut status = runner.status();
-    while !status.contains("State:\tS") {
-        std::thread::sleep(Duration::from_millis(1));
-        status = runner.status();
-    }
+    let before = naps(&runner);
+    let status = runner.status();
     assert!(open_signals(&status).contains(&libc::SIGURG), "{status}");
+    runner.signal_guests_thread(libc::SIGURG);
+    let start = Instant::now();
+    while naps(&runner) == before {
+        assert!(start.elapsed().as_secs() < 60, "it sleeps through a push");
+    }
+    echo("another line\n");
 }
 
 /// The runner handles the signals of faults, its own and its guests'. One that
@@ -1364,14 +1398,7 @@ fn a_fault_signal_somebody_sent_ends_the_runner() {
         assert_eq!(runner.ending(), Some(signal), "sent to the process");
 
         let mut runner = Running::spinning();
-        let thread: libc::pid_t = runner
-            .guests_thread()
-            .file_name()
-            .and_then(|name| name.to_str()?.parse().ok())
-            .expect("read the thread's id");
-        // SAFETY: as above, and the thread is the runner's.
-        let sent = unsafe { libc::syscall(libc::SYS_tgkill, runner.pid(), thread, signal) };
-        assert_eq!(sent, 0);
+        runner.signal_guests_thread(signal);
         assert_eq!(runner.ending(), Some(signal), "sent to the guest's thread");
     }
 }

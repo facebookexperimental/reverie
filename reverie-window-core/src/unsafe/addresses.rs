@@ -60,8 +60,9 @@ impl Addresses {
         Ok(addresses)
     }
 
-    /// Addresses that nobody has reserved, for a test of who waits for the
-    /// window. No guest may run with them.
+    /// Addresses that nobody has reserved, for tests. A guest that runs with
+    /// them has its code in the test's own program, and may make no system
+    /// call.
     #[cfg(test)]
     pub(crate) fn unreserved() -> Self {
         Self(())

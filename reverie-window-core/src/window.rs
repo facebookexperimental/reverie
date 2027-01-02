@@ -74,6 +74,10 @@ pub struct Window {
 pub trait WindowGuest: Send + Sync {
     fn id(&self) -> i32;
     fn pushed(&self) -> bool;
+    /// Takes the guest's host thread out of the guest's code. This can run
+    /// after the guest's turn has ended, when that thread does something else
+    /// or has ended too, so the implementor has to keep its id from being
+    /// given to another thread meanwhile.
     fn push(&self);
 }
 
@@ -244,14 +248,11 @@ impl Turn<'_> {
         // the entry and then be forgotten by a guest that computes. The
         // guest's frame unblocks it again, so a push sent from here on stops
         // the guest itself.
-        push::block();
+        let blocked = push::block();
         if guest.pushed() {
-            push::unblock();
             return Ok(Trap::Pushed);
         }
-        let trap = thread.run(cpu, &self.window.addresses);
-        // Thread::run unblocks the push once it has copied the frame.
-        trap
+        thread.run(cpu, &self.window.addresses, blocked)
     }
 
     /// Whether `memory` has changed since the guest was last let run. Another

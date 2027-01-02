@@ -602,8 +602,18 @@ impl Thread {
     }
 
     /// Runs the guest `cpu` in what the guests' addresses show, until it
-    /// stops.
-    pub(crate) fn run(&self, cpu: &mut Cpu, _: &Addresses) -> Result<Trap> {
+    /// stops. The caller has blocked the push. The guest's frame lets it
+    /// arrive, and the handler blocks it again. Leaving the handler without
+    /// rt_sigreturn keeps it blocked until `blocked` is dropped, on every way
+    /// out of here. So no push can reuse the alternate stack while anything is
+    /// still read from it.
+    pub(crate) fn run(
+        &self,
+        cpu: &mut Cpu,
+        _: &Addresses,
+        blocked: super::push::Blocked,
+    ) -> Result<Trap> {
+        let _blocked = blocked;
         let frame = Aligned(cpu.frame(self.block.stack(), self.mask));
         let lane = self.block.lane();
         // SAFETY: whoever has the guests' addresses has installed the way
@@ -626,11 +636,6 @@ impl Thread {
                 .save(std::slice::from_raw_parts(image, length))?;
             ((*lane).signal as c_int, *(*lane).info)
         };
-        // The handler ran with the push blocked, and leaving it without
-        // rt_sigreturn keeps it blocked. This is the one mask change on the
-        // way out, and it comes after the frame is copied, so no push can
-        // reuse the alternate stack while anything is still read from it.
-        super::push::unblock();
         let word = |offset: usize| {
             i32::from_ne_bytes(info[offset..offset + 4].try_into().expect("four bytes"))
         };
@@ -694,18 +699,49 @@ impl Drop for Thread {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicI32;
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::push;
 
-    /// The blocks, which these tests use one at a time.
+    /// The blocks and the way out of a guest, which these tests use one at a
+    /// time. There is no filter of system calls.
     fn blocks() -> MutexGuard<'static, ()> {
         static TESTS: Mutex<()> = Mutex::new(());
-        static RESERVED: OnceLock<()> = OnceLock::new();
+        static INSTALLED: OnceLock<()> = OnceLock::new();
         let tests = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-        RESERVED.get_or_init(|| reserve_blocks().expect("keep the blocks' addresses"));
+        INSTALLED.get_or_init(|| {
+            reserve_blocks().expect("keep the blocks' addresses");
+            actions_from_before();
+            for signal in SIGNALS {
+                // SAFETY: as in `install`.
+                let installed = unsafe { libc::sigaction(signal, &action(), std::ptr::null_mut()) };
+                assert_eq!(installed, 0, "signal {signal}");
+            }
+        });
         tests
+    }
+
+    /// A guest that says it runs, in the word RDI names, and then computes for
+    /// good.
+    #[unsafe(naked)]
+    unsafe extern "C" fn computes() {
+        naked_asm!("mov dword ptr [rdi], 1", "2: jmp 2b")
+    }
+
+    /// A guest whose code is `code`, a function of this program, with
+    /// `argument` in RDI. It may make no system call, since nothing here traps
+    /// one.
+    fn guest(code: unsafe extern "C" fn(), argument: u64) -> Cpu {
+        let mut cpu = Cpu::at_entry(code as *const () as u64, 0);
+        cpu.registers.rdi = argument;
+        cpu
+    }
+
+    fn run(thread: &Thread, cpu: &mut Cpu) -> Result<Trap> {
+        thread.run(cpu, &Addresses::unreserved(), push::block())
     }
 
     /// The signals the calling thread blocks.
@@ -794,6 +830,41 @@ mod tests {
         drop(again);
     }
 
+    /// What a stop says lies on the thread's alternate stack until it has been
+    /// read, by this process's own handler as well. A push that arrived
+    /// before would put its own frame there.
+    #[test]
+    fn no_push_arrives_before_a_stop_has_been_read() {
+        let _blocks = blocks();
+        let thread = Thread::new().expect("make the thread ready for guests");
+        let running = AtomicI32::new(0);
+        let here = push::host_tid();
+        let stopped = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while running.load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                // SAFETY: this names a thread of this process that lives until
+                // the scope ends.
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), here, libc::SIGTRAP) };
+            });
+            run(&thread, &mut guest(computes, running.as_ptr() as u64))
+        });
+        assert!(
+            matches!(&stopped, Err(Error::Unsupported(what)) if what.contains("somebody sent")),
+            "{stopped:?}"
+        );
+        assert_eq!(SEEN.load(Ordering::SeqCst), libc::SIGTRAP);
+        assert!(
+            !OPEN_FOR_A_PUSH.load(Ordering::SeqCst),
+            "a push could arrive"
+        );
+        assert!(
+            !blocked().contains(&libc::SIGURG),
+            "a push can arrive again"
+        );
+    }
+
     /// Code of this process there would have its system calls trapped.
     #[test]
     fn nothing_else_can_be_mapped_where_the_filter_traps() {
@@ -870,8 +941,18 @@ mod tests {
 
     /// The signal that reached the handler from before.
     static SEEN: AtomicI32 = AtomicI32::new(0);
+    /// Whether a push could arrive while that handler ran.
+    static OPEN_FOR_A_PUSH: AtomicBool = AtomicBool::new(true);
 
     extern "C" fn see(signal: c_int, _: *mut libc::siginfo_t, _: *mut c_void) {
+        // SAFETY: a zeroed set is a valid one, and both calls are
+        // async-signal-safe.
+        let blocked = unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask);
+            libc::sigismember(&mask, libc::SIGURG) == 1
+        };
+        OPEN_FOR_A_PUSH.store(!blocked, Ordering::SeqCst);
         SEEN.store(signal, Ordering::SeqCst);
     }
 
@@ -959,7 +1040,7 @@ mod tests {
     /// where a guest's thread has its lane, can't be read.
     #[test]
     fn a_signal_on_another_thread_goes_to_the_handler_from_before() {
-        actions_from_before();
+        let _blocks = blocks();
         std::thread::spawn(|| {
             // SAFETY: the stack lies in a mapping made for it, which outlives
             // its use, and signal_entry follows the handler convention.

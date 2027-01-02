@@ -15,6 +15,8 @@
 //! end a blocked host call with `EINTR` because the action doesn't ask the
 //! kernel to restart one.
 
+use std::marker::PhantomData;
+
 fn mask(how: i32) {
     // SAFETY: the set is initialized before libc reads it.
     unsafe {
@@ -25,18 +27,24 @@ fn mask(how: i32) {
     }
 }
 
+/// The push signal blocked on the calling thread. It can arrive there again
+/// once this is dropped, which is how a guest task spends its life otherwise.
+#[must_use = "the signal is blocked only while this lives"]
+pub(crate) struct Blocked(PhantomData<*mut ()>);
+
 /// Blocks the push signal on this thread, so a check for one can't be raced
 /// by the signal arriving between the check and the entry into a guest. The
 /// guest's own frame carries a mask without it, so a push sent meanwhile
 /// stays pending and stops the guest as soon as it starts.
-pub(crate) fn block() {
+pub(crate) fn block() -> Blocked {
     mask(libc::SIG_BLOCK);
+    Blocked(PhantomData)
 }
 
-/// Lets the push signal arrive on this thread again, which is where a guest
-/// task spends its life outside the entry check above.
-pub(crate) fn unblock() {
-    mask(libc::SIG_UNBLOCK);
+impl Drop for Blocked {
+    fn drop(&mut self) {
+        mask(libc::SIG_UNBLOCK);
+    }
 }
 
 /// The calling thread's kernel thread id.
