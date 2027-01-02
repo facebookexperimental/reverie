@@ -89,8 +89,8 @@ pub struct BridgeConfig {
     pub initial: InitialMode,
     /// A test-made lifecycle table and the pipe whose write end the
     /// guest keeps. Production runs pass `None` and record nothing.
-    /// The caller puts the write end in the prepared exec's inherited
-    /// descriptors; the bridge keeps the read end.
+    /// The bridge owns the write end, inherits it into the guest, and
+    /// drops its copy right after the fork.
     pub lifecycle: Option<LifecycleRun>,
 }
 
@@ -103,6 +103,7 @@ pub struct LifecycleRun {
     pub table_file: std::sync::Arc<std::fs::File>,
     /// The pipe's read end.
     pub ended: std::sync::Arc<std::fs::File>,
+    writing: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
 }
 impl std::fmt::Debug for LifecycleRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,28 +111,25 @@ impl std::fmt::Debug for LifecycleRun {
     }
 }
 impl LifecycleRun {
-    /// Makes the table and the pipe, answering the write end for the
-    /// caller to inherit into the guest. The caller must drop that write
-    /// end once the guest has spawned: the prepared exec only borrows it,
-    /// and a copy kept here would hold the pipe open past every
-    /// descendant, so `finish` would never see the run end. The bridge
-    /// can't drop it, because it never owns it.
-    pub fn new() -> std::io::Result<(Self, std::fs::File)> {
+    /// Makes the table and the pipe. The run owns the write end until
+    /// the bridge inherits it into the guest and drops its copy right
+    /// after the fork, so `finish` sees the end when descendants go.
+    pub fn new() -> std::io::Result<Self> {
         // No close-on-exec where it matters: `adopt_lifecycle_pipe`
         // duplicates the write end with plain F_DUPFD in the guest.
         let (ended, writing) = std::io::pipe()?;
         let table_file = crate::r#unsafe::lifecycle_memfd()?;
-        Ok((
-            Self {
-                table: crate::r#unsafe::lifecycle_table_file(&table_file)?,
-                table_file: std::sync::Arc::new(table_file),
-                ended: std::sync::Arc::new(std::os::fd::OwnedFd::from(ended).into()),
-            },
-            std::os::fd::OwnedFd::from(writing).into(),
-        ))
+        Ok(Self {
+            table: crate::r#unsafe::lifecycle_table_file(&table_file)?,
+            table_file: std::sync::Arc::new(table_file),
+            ended: std::sync::Arc::new(std::os::fd::OwnedFd::from(ended).into()),
+            writing: std::sync::Arc::new(std::sync::Mutex::new(Some(
+                std::os::fd::OwnedFd::from(writing).into(),
+            ))),
+        })
     }
     /// Waits for every descendant to go, then closes what's open. It
-    /// returns only once every write end has gone, the caller's included,
+    /// returns only once every descendant's write end has gone,
     /// or once a read error marks the table's pipe as lost.
     pub fn finish(&self) {
         use std::io::Read;
@@ -375,7 +373,7 @@ impl<'fd> BirthBridge<'fd> {
     /// a configured birth authority. The receipt is returned
     /// unclaimed inside the failure.
     pub fn spawn_watched(
-        request: PreparedExec<'fd>,
+        mut request: PreparedExec<'fd>,
         receipt: CleanupReceipt,
         config: Option<BridgeConfig>,
     ) -> Result<Self, BridgeError<'fd>> {
@@ -410,6 +408,11 @@ impl<'fd> BirthBridge<'fd> {
             }));
         }
         let retained_receipt = receipt.clone();
+        if let Some(run) = &config.lifecycle {
+            if let Some(writing) = run.writing.lock().unwrap().take() {
+                request.inherit_owned(std::os::fd::OwnedFd::from(writing));
+            }
+        }
         let watched = Supervisor::spawn_watched(request, receipt).map_err(BridgeError::Launch)?;
         if let Some(run) = &config.lifecycle
             && let Some(slot) = run.table.reserve_task(None)
@@ -1687,10 +1690,10 @@ mod tests {
 
     #[test]
     fn finish_returns_once_the_caller_drops_the_write_end() {
-        let (run, writing) = LifecycleRun::new().unwrap();
+        let run = LifecycleRun::new().unwrap();
         run.table.reserve_task(None);
         run.table.claim_task(0, 100);
-        drop(writing);
+        run.writing.lock().unwrap().take();
         run.finish();
         assert!(
             run.table.task_full(0).unwrap().4.is_some(),
@@ -1700,7 +1703,7 @@ mod tests {
 
     #[test]
     fn a_read_error_marks_the_table_pipe_lost() {
-        let (mut run, _writing) = LifecycleRun::new().unwrap();
+        let mut run = LifecycleRun::new().unwrap();
         run.table.reserve_task(None);
         run.table.claim_task(0, 100);
         // Reading a directory fails, where the pipe would have waited.
@@ -1724,7 +1727,7 @@ mod tests {
     #[test]
     fn an_exec_without_a_runtime_records_no_call() {
         use std::os::fd::AsFd;
-        let (run, write_end) = LifecycleRun::new().unwrap();
+        let run = LifecycleRun::new().unwrap();
         let table = run.table;
         let table_file = run.table_file.clone();
         let mut config = host_config();
@@ -1738,7 +1741,7 @@ mod tests {
             &arguments,
             &[],
             None,
-            vec![write_end.as_fd(), table_file.as_fd()],
+            vec![table_file.as_fd()],
         )
         .unwrap();
         let bridge = spawn_bridge_req(config, req);
@@ -1759,5 +1762,95 @@ mod tests {
             table.task_full(0).unwrap().4.is_some(),
             "the root closes once"
         );
+    }
+
+    #[test]
+    fn a_launcher_guest_records_fork_thread_exit_and_watched_exec() {
+        use std::os::fd::AsFd;
+        use std::os::fd::AsRawFd;
+        let run = LifecycleRun::new().unwrap();
+        let table = run.table;
+        let table_file = run.table_file.clone();
+        let mut config = host_config();
+        config.lifecycle = Some(run);
+        let exe = std::env::current_exe().unwrap();
+        let arguments: Vec<OsString> = [
+            exe.as_os_str(),
+            "guest::host::lifecycle_contract_tests::the_table_records_a_fork".as_ref(),
+            "--exact".as_ref(),
+            "--nocapture".as_ref(),
+        ]
+        .iter()
+        .map(|s| s.to_os_string())
+        .collect();
+        let env = vec![
+            (
+                OsString::from("REVERIE_INGUEST_LIFECYCLE_TABLE"),
+                OsString::from(format!("/proc/self/fd/{}", table_file.as_raw_fd())),
+            ),
+            (
+                OsString::from("REVERIE_INGUEST_LIFECYCLE_FULL"),
+                OsString::from("1"),
+            ),
+        ];
+        let req =
+            PreparedExec::new(&exe, &arguments, &env, None, vec![table_file.as_fd()]).unwrap();
+        let bridge = spawn_bridge_req(config, req);
+        let authority = bridge.authority();
+        let admitted = bridge.admitted();
+        let initial = expect_initial(bridge.wait_next().unwrap());
+        initial.record_mapped_initial_consumed().unwrap();
+        let bridge = initial.rearm_and_resume(|task, _, _| Ok(task)).unwrap();
+        authority
+            .stage_snapshot(admitted, frame_tool_state(b"lifecycle").unwrap())
+            .unwrap();
+        let bridge = expect_successor(bridge.wait_next().unwrap())
+            .issue(|ticket, _| Ok(ticket.0.to_vec()))
+            .unwrap()
+            .rearm_and_resume(|task, _, _| Ok(task))
+            .unwrap();
+        match bridge.wait_next() {
+            Ok(BridgeStep::Finished(_)) => {}
+            Ok(_) => panic!("expected end"),
+            Err(error) => panic!("expected end: {error:?}"),
+        }
+        use reverie::provider::lifecycle::*;
+        assert_eq!(table.used(), (3, 4));
+        assert_eq!(
+            (0..4).map(|i| table.call(i).unwrap().1).collect::<Vec<_>>(),
+            [
+                CallKind::Fork,
+                CallKind::Thread,
+                CallKind::Exec,
+                CallKind::Exit
+            ]
+        );
+        assert_eq!(table.call(0).unwrap().4, Some(1));
+        assert_eq!(table.call(1).unwrap().4, Some(2));
+        assert_eq!(
+            table.call_key(0).unwrap().0.task,
+            TaskKey::Slot(TableSlot::new(0))
+        );
+        assert_eq!(
+            table.call_key(3).unwrap().0.task,
+            TaskKey::Slot(TableSlot::new(1))
+        );
+        assert!(matches!(
+            table.task_full(1).unwrap().4,
+            Some(TaskClose::GroupExit(reverie::ExitStatus::Exited(42)))
+        ));
+        assert_eq!(
+            table.task_full(2).unwrap().4,
+            Some(TaskClose::AnotherThreadsExec)
+        );
+        assert!(matches!(
+            table.call_close(2),
+            Some(CallClose::ImageReplaced)
+        ));
+        assert_eq!(
+            table.task_full(1).unwrap().2.map(|k| k.task),
+            Some(TaskKey::Slot(TableSlot::new(0)))
+        );
+        assert_eq!(table.task_full(2).unwrap().3, 0);
     }
 }

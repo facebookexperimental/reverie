@@ -485,13 +485,17 @@ fn run_scenario(mode: Mode, scenario: Scenario, watched: bool, guest: &str) -> !
     }
 }
 
+/// Five gaps stay named: vfork, exec in a forked child, unwatched
+/// exec, built-in tools without a runtime, and images after a native
+/// exec. The launcher test reads the table for the routes that work.
+///
 /// Today's in-guest table. Fork, vfork and exit never reach the provider
 /// in any mode; an exec reaches it only when a watch is armed and the tool
 /// subscribed, because the refusal comes first otherwise.
 fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
     let direct = (
         "forks go straight to the kernel from dispatch, inject and tail alike",
-        "in-guest lifecycle records",
+        "L5 provider crossing; table records landed",
     );
     match scenario {
         Scenario::Fork => Expected {
@@ -539,7 +543,7 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
         Scenario::ExecFailed if !watched => Expected {
             gap: Some((
                 "an unwatched exec is refused before the provider, so a missing path reads EOPNOTSUPP, not ENOENT",
-                "in-guest lifecycle records",
+                "L5 provider crossing; table records landed",
             )),
             row: row(
                 0,
@@ -556,7 +560,7 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
             Expected {
                 gap: (mode == Mode::Nothing).then_some((
                     "an unsubscribed watched exec forwards unasked",
-                    "in-guest lifecycle records",
+                    "L5 provider crossing; table records landed",
                 )),
                 row: row(
                     asked,
@@ -572,7 +576,7 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
         Scenario::ExecRoot if !watched => Expected {
             gap: Some((
                 "an unwatched exec is refused by name before the provider",
-                "in-guest lifecycle records",
+                "L5 provider crossing; table records landed",
             )),
             row: row(
                 0,
@@ -590,12 +594,12 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
                 gap: Some(if mode == Mode::Nothing {
                     (
                         "an unsubscribed watched exec forwards unasked",
-                        "in-guest lifecycle records",
+                        "L5 provider crossing; table records landed",
                     )
                 } else {
                     (
                         "a successful exec never closes: the image that would report it is gone",
-                        "in-guest lifecycle records",
+                        "L5 provider crossing; table records landed",
                     )
                 }),
                 row: row(
@@ -612,7 +616,7 @@ fn expected(mode: Mode, scenario: Scenario, watched: bool) -> Expected {
         Scenario::Exit => Expected {
             gap: Some((
                 "exit ends the process through the host, unasked",
-                "in-guest lifecycle records",
+                "L5 provider crossing; table records landed",
             )),
             row: row(0, 1, 1, true, &["root"], &[(0, 0)], 14),
         },
@@ -751,6 +755,37 @@ fn mode_from_name(name: &str) -> Option<Mode> {
     Mode::ALL.into_iter().find(|mode| mode.name() == name)
 }
 
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+.text
+.p2align 4
+.global lifecycle_thread_stub
+.hidden lifecycle_thread_stub
+.type lifecycle_thread_stub,@function
+lifecycle_thread_stub:
+ endbr64
+ mov rax, 186
+ syscall
+ mov [rdi], rax
+1: mov rax, 34
+ syscall
+ jmp 1b
+.size lifecycle_thread_stub, .-lifecycle_thread_stub
+"#
+);
+#[cfg(target_arch = "x86_64")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static FULL_GUEST: extern "C" fn() = {
+    extern "C" fn run() {
+        if std::env::var("REVERIE_INGUEST_LIFECYCLE_FULL").is_ok() {
+            the_table_records_a_fork();
+        }
+    }
+    run
+};
+
 /// What the table shows for a fork driven through the real dispatch, in a
 /// subprocess because the scenario ends it with a raw exit that never
 /// enters dispatch, so this proves no exits. The table lives in shared
@@ -779,12 +814,85 @@ fn the_table_records_a_fork() {
         assert_ne!(base, libc::MAP_FAILED);
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let full = std::env::var("REVERIE_INGUEST_LIFECYCLE_FULL").is_ok();
         install(
-            unsafe { crate::r#unsafe::lifecycle_table_at(base.cast()) },
+            unsafe {
+                if full {
+                    crate::r#unsafe::live_lifecycle_table_at(base.cast())
+                } else {
+                    crate::r#unsafe::lifecycle_table_at(base.cast())
+                }
+            },
             fds[1],
         )
         .unwrap();
         let table = table().unwrap();
+        if full {
+            adopt_root();
+            let (mut host0, _peer) = host(Mode::Nothing, true);
+            host0.set_thread_admission(true);
+            let host: &'static ToolHost<LifecycleTool, Runtime> = Box::leak(Box::new(host0));
+            let mut exec = [0; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(exec.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let child = dispatch(host, libc::SYS_fork, [0; 6]);
+            if child == 0 {
+                let mut byte = 0_u8;
+                unsafe { libc::close(exec[1]) };
+                assert_eq!(unsafe { libc::read(exec[0], (&raw mut byte).cast(), 1) }, 0);
+                dispatch(host, libc::SYS_exit_group, [42, 0, 0, 0, 0, 0]);
+                die(42);
+            }
+            assert!(child > 0);
+            // Real thread birth through ToolHost dispatch.
+            static SEEN: AtomicI64 = AtomicI64::new(0);
+            let stack = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    65536,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            unsafe extern "C" {
+                fn lifecycle_thread_stub();
+            }
+            let mut saved = RegisterContext::default();
+            saved.rdi = core::ptr::addr_of!(SEEN) as u64;
+            let tls = super::process_owner_tests::synthetic_child_tls();
+            let flags = (libc::CLONE_VM
+                | libc::CLONE_FS
+                | libc::CLONE_FILES
+                | libc::CLONE_SIGHAND
+                | libc::CLONE_THREAD
+                | libc::CLONE_SYSVSEM
+                | libc::CLONE_SETTLS) as u64;
+            let mut call = event(
+                libc::SYS_clone,
+                [flags, stack as u64 + 65536, 0, 0, tls.tp as u64, 0],
+            );
+            call.instruction_pointer = lifecycle_thread_stub as *const () as usize as u64;
+            call.context = &raw const saved as usize;
+            call.dispatch = SyscallDispatch::Trap;
+            unsafe { host.dispatch(&mut call) };
+            assert!(call.result > 0, "thread {}", call.result);
+            for _ in 0..500 {
+                if SEEN.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(SEEN.load(Ordering::Acquire), call.result);
+            let path = CString::new("/bin/true").unwrap();
+            let (args, _argv, _envp) = exec_args(&path, None);
+            let result = dispatch(host, libc::SYS_execve, args);
+            witness("full-exec-refused", result, 0);
+            die(24);
+        }
         let root = table.reserve_task(None).unwrap();
         claimed(root, std::process::id() as i32);
         if std::env::var("REVERIE_INGUEST_LIFECYCLE_THREAD").is_ok() {

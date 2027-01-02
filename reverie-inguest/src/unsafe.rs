@@ -897,6 +897,15 @@ pub(crate) unsafe fn lifecycle_table_at(
     }
 }
 
+/// A live table a launcher already initialized.
+#[cfg(all(test, feature = "coordinator-rpc"))]
+pub(crate) unsafe fn live_lifecycle_table_at(
+    base: *mut crate::fork::lifecycle_table::LifecycleTable,
+) -> &'static crate::fork::lifecycle_table::LifecycleTable {
+    // SAFETY: caller maps the launcher's live shared table.
+    unsafe { &*base }
+}
+
 /// A fresh table in a shared file mapping, behind a safe API. The file
 /// must be empty, so a second call can't overwrite a live table; this
 /// sizes it, initializes the table, and leaks the mapping for the run.

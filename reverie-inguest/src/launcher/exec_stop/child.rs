@@ -183,6 +183,7 @@ pub struct PreparedExec<'fd> {
     _environment: Vec<CString>,
     environment: Vec<*const libc::c_char>,
     inherited: Vec<std::os::fd::BorrowedFd<'fd>>,
+    owned_inherited: Vec<std::os::fd::OwnedFd>,
     cwd: Option<std::fs::File>,
     ptrace_launch_facts: bool,
     supervisor_seize: bool,
@@ -302,12 +303,17 @@ impl<'fd> PreparedExec<'fd> {
             _arguments: arguments,
             _environment: environment,
             inherited,
+            owned_inherited: Vec::new(),
             cwd,
             ptrace_launch_facts: false,
             supervisor_seize: false,
             stdio: None,
             parent_stdio: None,
         })
+    }
+
+    pub(super) fn inherit_owned(&mut self, fd: std::os::fd::OwnedFd) {
+        self.owned_inherited.push(fd);
     }
 
     pub(super) fn fork(
@@ -377,6 +383,7 @@ impl<'fd> PreparedExec<'fd> {
         // Retaining this request in ChildOwner/LaunchFailure must not retain a
         // writer that could prevent the real output reader from seeing EOF.
         self.parent_stdio = self.stdio.as_mut().map(|stdio| stdio.finish_parent());
+        self.owned_inherited.clear();
         Ok(pending)
     }
 
@@ -452,7 +459,12 @@ impl<'fd> PreparedExec<'fd> {
             {
                 exit_child();
             }
-            for fd in &self.inherited {
+            for fd in self
+                .inherited
+                .iter()
+                .map(|fd| fd.as_fd())
+                .chain(self.owned_inherited.iter().map(|fd| fd.as_fd()))
+            {
                 let fd = fd.as_raw_fd();
                 if syscall6(
                     libc::SYS_fcntl as u64,

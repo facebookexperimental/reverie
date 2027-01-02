@@ -11273,7 +11273,7 @@ mod process_owner_tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn tls_module_images() -> Vec<TlsModuleImage> {
+    pub(super) fn tls_module_images() -> Vec<TlsModuleImage> {
         unsafe extern "C" fn visit(
             info: *mut libc::dl_phdr_info,
             _size: usize,
@@ -11331,16 +11331,16 @@ mod process_owner_tests {
     /// DTV routing each module to its new block. Leaked unless the caller
     /// unmaps `base`/`len` once the newborn has exited.
     #[cfg(target_arch = "x86_64")]
-    struct SyntheticTls {
+    pub(super) struct SyntheticTls {
         base: usize,
         len: usize,
-        tp: usize,
+        pub(super) tp: usize,
     }
 
     /// This thread's FS base, and how far its TLS mapping extends below and
     /// above it (at most 64 KiB each way).
     #[cfg(target_arch = "x86_64")]
-    fn fs_span() -> (usize, usize, usize) {
+    pub(super) fn fs_span() -> (usize, usize, usize) {
         let span = 64 * 1024usize;
         let mut fs_base: u64 = 0;
         // SAFETY: ARCH_GET_FS writes the FS base to fs_base.
@@ -11379,7 +11379,7 @@ mod process_owner_tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn synthetic_child_tls() -> SyntheticTls {
+    pub(super) fn synthetic_child_tls() -> SyntheticTls {
         // x86_64 TLS variant II: static TLS lives BELOW the FS base (the
         // thread header).
         let span = 64 * 1024usize;
