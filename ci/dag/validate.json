@@ -253,7 +253,7 @@
       "group": "lint",
       "job": "rustfmt",
       "desc": "Rustfmt",
-      "description": "scripts/rustfmt-gate.sh: with the formatter pinned in ci/rustfmt-toolchain.toml (refused, exit 2, when absent or of another identity), cargo fmt --all -- --check over the whole workspace, plus a direct rustfmt --check of every file reached only through include! under reverie-liteinst/src/bin (derived at run time; the same script as validate.sh and the nightly and extended workflows). Measured 2027-01-02 on ec6a0bd6: OOM at a 16 GB cap with 14.9 GiB in 20 s, so the baseline and hard cap sit above that peak.",
+      "description": "scripts/rustfmt-gate.sh: with the formatter pinned in ci/rustfmt-toolchain.toml (refused, exit 2, when absent or of another identity), cargo fmt --all -- --check over the whole workspace, plus a direct rustfmt --check of every file reached only through include! under reverie-liteinst/src/bin (derived at run time; the same script as validate.sh and the nightly and extended workflows). The 14.9 GiB seen on ec6a0bd6 was the old cap itself, not a peak: reverie-liteinst-artifact/src/lib.rs alone took 33.25 GB and 37 s on 2027-01-02, so this cap will be hit until that file is formatted and split.",
       "labels": [
         "full"
       ],
