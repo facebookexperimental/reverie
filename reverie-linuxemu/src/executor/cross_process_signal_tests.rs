@@ -965,3 +965,664 @@ fn a_process_wake_does_not_wait_for_its_sender() {
     registry.wake_spawn_fails.store(true, std::sync::atomic::Ordering::SeqCst);
     registry.wake_process(7, Some((7, sender)));
 }
+
+#[test]
+fn a_standalone_kill_reaches_another_guest_process() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let (pid, child_pid) = (parent.state.pid, child.state.pid);
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGTERM), 0);
+    assert_eq!(parent.take_unsupported_refusal(), None);
+    let pending = child
+        .take_pending_signal_for_delivery()
+        .unwrap()
+        .expect("SIGTERM at the child's own boundary");
+    assert_eq!(pending.event.signal(), libc::SIGTERM);
+    assert_eq!(xsig_sender(&pending), (libc::SI_USER, pid, 4321));
+    // A thread of the child is reachable too, on its own queue.
+    let mut thread = child.thread_child(child_pid + 1).unwrap();
+    assert_eq!(
+        xsig_tgkill(&mut parent, child_pid, thread.state.tid, libc::SIGUSR1),
+        0
+    );
+    assert_eq!(
+        thread
+            .take_pending_signal_for_delivery()
+            .unwrap()
+            .expect("SIGUSR1")
+            .event
+            .signal(),
+        libc::SIGUSR1
+    );
+}
+
+/// A waiting target notices, whatever host call it's in. The sender
+/// ends the marked call and keeps at it until the mark changes, so
+/// read, poll, wait4 and both futex waits return EINTR.
+#[test]
+fn a_standalone_kill_ends_a_sleep_and_a_futex_wait() {
+    for wait in ["futex", "bitset", "read", "poll", "wait4", "tee"] {
+        let root = TestDir::new();
+        let table = Arc::new(
+            crate::extension::ExtensionTableBuilder::standalone(
+                crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+            )
+            .build(),
+        );
+        let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+        let mut child = parent
+            .fork_child(parent.state.pid + 1, false, false)
+            .unwrap();
+        let child_pid = child.state.pid;
+        let worker = std::thread::spawn(move || {
+            let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+            let started = std::time::Instant::now();
+            memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+            memory.enable_user_access();
+            let result = match wait {
+                "read" | "poll" | "tee" => {
+                    assert_eq!(
+                        child.execute(
+                            &SyscallRequest::new(libc::SYS_pipe2 as u64, [0x100, 0, 0, 0, 0, 0]),
+                            &memory
+                        ),
+                        0
+                    );
+                    let mut fds = [0u8; 8];
+                    memory.read_exact(0x100, &mut fds).unwrap();
+                    let read_fd = i32::from_ne_bytes(fds[..4].try_into().unwrap());
+                    if wait == "tee" {
+                        assert_eq!(child.execute(&SyscallRequest::new(libc::SYS_pipe2 as u64, [0x300, 0, 0, 0, 0, 0]), &memory), 0);
+                        let mut out = [0u8; 8]; memory.read_exact(0x300, &mut out).unwrap();
+                        let write_fd = i32::from_ne_bytes(out[4..].try_into().unwrap());
+                        child.execute(&SyscallRequest::new(libc::SYS_tee as u64, [read_fd as u64, write_fd as u64, 16, 0, 0, 0]), &memory)
+                    } else if wait == "read" {
+                        child.execute(
+                            &SyscallRequest::new(
+                                libc::SYS_read as u64,
+                                [read_fd as u64, 0x200, 16, 0, 0, 0],
+                            ),
+                            &memory,
+                        )
+                    } else {
+                        write_struct(
+                            &ProviderMemory(&memory),
+                            0x200,
+                            &libc::pollfd {
+                                fd: read_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        );
+                        child.execute(
+                            &SyscallRequest::new(
+                                libc::SYS_poll as u64,
+                                [0x200, 1, u64::MAX, 0, 0, 0],
+                            ),
+                            &memory,
+                        )
+                    }
+                }
+                "wait4" => {
+                    let _grandchild = child
+                        .fork_child(child.state.pid + 10, false, false)
+                        .unwrap();
+                    child.execute(
+                        &SyscallRequest::new(libc::SYS_wait4 as u64, [u64::MAX, 0x100, 0, 0, 0, 0]),
+                        &memory,
+                    )
+                }
+                _ => child.execute(
+                    &SyscallRequest::new(
+                        libc::SYS_futex as u64,
+                        [
+                            0x100,
+                            if wait == "bitset" {
+                                libc::FUTEX_WAIT_BITSET as u64
+                            } else {
+                                libc::FUTEX_WAIT as u64
+                            },
+                            0,
+                            0,
+                            0,
+                            u32::MAX as u64,
+                        ],
+                    ),
+                    &memory,
+                ),
+            };
+            (result, started.elapsed(), child)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            xsig_kill(&mut parent, child_pid, libc::SIGTERM),
+            0,
+            "{wait}"
+        );
+        let (result, elapsed, mut child) = worker.join().unwrap();
+        assert_eq!(result, negative_errno(libc::EINTR), "{wait}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{wait}: {elapsed:?}"
+        );
+        assert_eq!(
+            child
+                .take_pending_signal_for_delivery()
+                .unwrap()
+                .expect("SIGTERM")
+                .event
+                .signal(),
+            libc::SIGTERM
+        );
+    }
+    // A standalone sleep is logical here, so nobody waits in it: a
+    // signal already pending interrupts it with the whole request
+    // remaining, and otherwise it returns at once.
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    assert_eq!(xsig_kill(&mut parent, child.state.pid, libc::SIGTERM), 0);
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    write_struct(
+        &ProviderMemory(&memory),
+        0x100,
+        &libc::timespec {
+            tv_sec: 30,
+            tv_nsec: 0,
+        },
+    );
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(libc::SYS_nanosleep as u64, [0x100, 0x200, 0, 0, 0, 0]),
+            &memory
+        ),
+        negative_errno(libc::EINTR)
+    );
+}
+
+/// The same gate lifts the refusal for a process-directed signal to
+/// one's own process with several threads. It waits in the shared
+/// queue until a thread's boundary takes it.
+#[test]
+fn a_standalone_threaded_process_can_signal_itself() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut leader = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut sibling = leader.thread_child(leader.state.pid + 1).unwrap();
+    let pid = leader.state.pid;
+    assert_eq!(xsig_kill(&mut leader, pid, libc::SIGUSR1), 0);
+    assert_eq!(leader.take_unsupported_refusal(), None);
+    assert_eq!(
+        sibling
+            .take_pending_signal_for_delivery()
+            .unwrap()
+            .expect("SIGUSR1")
+            .event
+            .signal(),
+        libc::SIGUSR1
+    );
+}
+
+/// A target that blocks the signal stays asleep, and a requeued
+/// waiter still belongs to the second word: one host call means the
+/// kernel queue never loses it.
+#[test]
+fn a_blocked_standalone_signal_wakes_nobody_and_requeue_survives() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    child.state.thread_signals.lock().blocked = test_sigset(&[libc::SIGTERM]);
+    let child_pid = child.state.pid;
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+        memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+        memory.enable_user_access();
+        let r = child.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+            ),
+            &memory,
+        );
+        let _ = done.send(r);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGTERM), 0);
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "blocked target woke"
+    );
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGUSR1), 0);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        negative_errno(libc::EINTR)
+    );
+}
+
+#[test]
+fn a_standalone_requeued_waiter_still_belongs_to_the_second_word() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let waiting = memory.clone();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+            ),
+            &waiting,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x100, libc::FUTEX_REQUEUE as u64, 0, 1, 0x200, 0]
+            ),
+            &memory
+        ),
+        1
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        parent.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x200, libc::FUTEX_WAKE as u64, 1, 0, 0, 0]
+            ),
+            &memory
+        ),
+        1
+    );
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_standalone_signal_queued_before_the_wait_still_ends_it() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    assert_eq!(xsig_kill(&mut parent, child.state.pid, libc::SIGTERM), 0);
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    assert_eq!(
+        child.execute(
+            &SyscallRequest::new(
+                libc::SYS_futex as u64,
+                [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0]
+            ),
+            &memory
+        ),
+        negative_errno(libc::EINTR)
+    );
+}
+
+#[test]
+fn a_standalone_wake_survives_a_slow_start_and_keeps_its_calls_apart() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let mut child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let child_pid = child.state.pid;
+    // The waiter spends more than a second between its mark and its
+    // host call, and the signal queues near the start of that gap.
+    // A wake loop that gave up after 500 tries of 2 ms would make
+    // its last wake before the call began, so the guest would sleep
+    // for good; restoring that limit makes this case time out.
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    child
+        .signal_registry
+        .host_wait_delay_ms
+        .store(1500, std::sync::atomic::Ordering::SeqCst);
+    let (done, rx) = std::sync::mpsc::channel();
+    let waiting = memory.clone();
+    std::thread::spawn(move || {
+        let _ = done.send((
+            child.execute(
+                &SyscallRequest::new(
+                    libc::SYS_futex as u64,
+                    [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+                ),
+                &waiting,
+            ),
+            child,
+        ));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGTERM), 0);
+    let (result, mut child) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the wakes outlast the gap");
+    assert_eq!(result, negative_errno(libc::EINTR));
+    assert!(child.take_pending_signal_for_delivery().unwrap().is_some());
+    // Repeated signals with a wait between each: every EINTR has the
+    // signal that belongs to it.
+    for _ in 0..20 {
+        let (done, rx) = std::sync::mpsc::channel();
+        let waiting = memory.clone();
+        let mut waiter = child.fork_child(child_pid + 100, false, false).unwrap();
+        let waiter_pid = waiter.state.pid;
+        std::thread::spawn(move || {
+            let _ = done.send((
+                waiter.execute(
+                    &SyscallRequest::new(
+                        libc::SYS_futex as u64,
+                        [0x200, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+                    ),
+                    &waiting,
+                ),
+                waiter,
+            ));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(xsig_kill(&mut parent, waiter_pid, libc::SIGUSR1), 0);
+        let (result, mut waiter) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(result, negative_errno(libc::EINTR));
+        assert_eq!(
+            waiter
+                .take_pending_signal_for_delivery()
+                .unwrap()
+                .expect("its signal")
+                .event
+                .signal(),
+            libc::SIGUSR1
+        );
+    }
+}
+
+/// Two threads of one process wait, and the lower one is already being woken
+/// for a signal to the process when the other one gets a signal of its own.
+/// Both have to return with a signal.
+#[test]
+fn a_standalone_signal_to_one_thread_wakes_it_beside_a_waiting_sibling() {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let mut parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let child = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let child_pid = child.state.pid;
+    let sibling = child.thread_child(child_pid + 1).unwrap();
+    let registry = child.signal_registry.clone();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    let wait = |mut executor: ElfExecutor, word: u64| {
+        let memory = memory.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = executor.execute(
+                &SyscallRequest::new(
+                    libc::SYS_futex as u64,
+                    [word, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+                ),
+                &memory,
+            );
+            let taken = executor.take_pending_signal_for_delivery().unwrap();
+            let _ = done.send((result, taken.map(|pending| pending.event.signal())));
+        });
+        rx
+    };
+    // The leader's call spends 1 s between its mark and the host call, so its
+    // signal stays queued while the sibling gets one.
+    registry
+        .host_wait_delay_ms
+        .store(1000, std::sync::atomic::Ordering::SeqCst);
+    let leader = wait(child, 0x100);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let sibling = wait(sibling, 0x200);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(xsig_kill(&mut parent, child_pid, libc::SIGUSR1), 0);
+    assert_eq!(
+        xsig_tgkill(&mut parent, child_pid, child_pid + 1, libc::SIGUSR2),
+        0
+    );
+    let eintr = negative_errno(libc::EINTR);
+    let (result, signal) = leader
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the leader returns");
+    assert_eq!(result, eintr);
+    assert_eq!(signal, Some(libc::SIGUSR1));
+    let (result, signal) = sibling
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the sibling returns");
+    assert_eq!(result, eintr);
+    assert_eq!(signal, Some(libc::SIGUSR2));
+}
+
+/// A leader and a sibling of one standalone process, and its parent.
+fn xsig_two_threads() -> (TestDir, ElfExecutor, ElfExecutor, ElfExecutor, GuestMemory) {
+    let root = TestDir::new();
+    let table = Arc::new(
+        crate::extension::ExtensionTableBuilder::standalone(
+            crate::credentials::LauncherIdentity::for_test(4321, 8765, &[1111]),
+        )
+        .build(),
+    );
+    let parent = ElfExecutor::new(test_state_with_table(&root.0, table), false);
+    let leader = parent
+        .fork_child(parent.state.pid + 1, false, false)
+        .unwrap();
+    let sibling = leader.thread_child(leader.state.pid + 1).unwrap();
+    let memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
+    memory.map_user_range(0, PAGE_SIZE, false).unwrap();
+    memory.enable_user_access();
+    (root, parent, leader, sibling, memory)
+}
+
+/// Runs one call on a thread of its own; answers with its result and the
+/// signal that the guest thread takes after it.
+fn xsig_call_aside(
+    mut executor: ElfExecutor,
+    memory: &GuestMemory,
+    number: i64,
+    args: [u64; 6],
+) -> std::sync::mpsc::Receiver<(i64, Option<i32>, ElfExecutor)> {
+    let memory = memory.clone();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = executor.execute(&SyscallRequest::new(number as u64, args), &memory);
+        // A thread that ended doesn't look at its signals any more.
+        let taken = (number != libc::SYS_exit)
+            .then(|| executor.take_pending_signal_for_delivery().unwrap())
+            .flatten()
+            .map(|pending| pending.event.signal());
+        // The executor stays alive, as a runner's first thread does.
+        let _ = done.send((result, taken, executor));
+    });
+    rx
+}
+
+const XSIG_WAIT: [u64; 6] = [0x200, libc::FUTEX_WAIT as u64, 0, 0, 0, 0];
+
+/// The thread that is being woken for a signal to the process may not take it:
+/// its call blocks the signal, or ends the thread. Linux then hands the signal
+/// to another thread, and so must the wake.
+#[test]
+fn a_standalone_process_signal_moves_on_when_its_thread_cannot_take_it() {
+    let calls = [
+        (
+            libc::SYS_rt_sigprocmask,
+            [libc::SIG_BLOCK as u64, 0x300, 0, 8, 0, 0],
+        ),
+        (libc::SYS_exit, [0; 6]),
+    ];
+    for (number, args) in calls {
+        let (_root, mut parent, leader, sibling, memory) = xsig_two_threads();
+        write_struct(
+            &ProviderMemory(&memory),
+            0x300,
+            &(1_u64 << (libc::SIGUSR1 - 1)),
+        );
+        let pid = leader.state.pid;
+        // The leader's call is marked for 0.5 s before it runs.
+        leader
+            .signal_registry
+            .host_wait_delay_ms
+            .store(500, std::sync::atomic::Ordering::SeqCst);
+        let first = xsig_call_aside(leader, &memory, number, args);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let second = xsig_call_aside(sibling, &memory, libc::SYS_futex, XSIG_WAIT);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(xsig_kill(&mut parent, pid, libc::SIGUSR1), 0);
+        let (_, taken, _leader) = first
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the leader's call ends");
+        assert_eq!(taken, None, "the leader doesn't take it");
+        let answer = second
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("call {number}: nobody wakes the sibling"));
+        assert_eq!(
+            (answer.0, answer.1),
+            (negative_errno(libc::EINTR), Some(libc::SIGUSR1))
+        );
+    }
+}
+
+/// A thread that starts to wait while another one is being woken for a signal
+/// to the process keeps waiting: the signal is the other one's.
+#[test]
+fn a_standalone_process_signal_interrupts_one_thread() {
+    let (_root, mut parent, leader, sibling, memory) = xsig_two_threads();
+    let (pid, tid) = (leader.state.pid, sibling.state.tid);
+    leader
+        .signal_registry
+        .host_wait_delay_ms
+        .store(500, std::sync::atomic::Ordering::SeqCst);
+    let first = xsig_call_aside(
+        leader,
+        &memory,
+        libc::SYS_futex,
+        [0x100, libc::FUTEX_WAIT as u64, 0, 0, 0, 0],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(xsig_kill(&mut parent, pid, libc::SIGUSR1), 0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let second = xsig_call_aside(sibling, &memory, libc::SYS_futex, XSIG_WAIT);
+    let answer = first
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the leader returns");
+    assert_eq!(
+        (answer.0, answer.1),
+        (negative_errno(libc::EINTR), Some(libc::SIGUSR1))
+    );
+    assert!(
+        second
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "the sibling was interrupted without a signal"
+    );
+    assert_eq!(xsig_tgkill(&mut parent, pid, tid, libc::SIGUSR2), 0);
+    let answer = second
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the sibling's own signal wakes it");
+    assert_eq!(
+        (answer.0, answer.1),
+        (negative_errno(libc::EINTR), Some(libc::SIGUSR2))
+    );
+}
+
+/// A thread that signals its own process takes the signal when its call
+/// returns, so a sibling that waits isn't interrupted for it.
+#[test]
+fn a_standalone_thread_that_signals_its_process_leaves_the_sibling_waiting() {
+    let (_root, mut parent, leader, mut sibling, memory) = xsig_two_threads();
+    let pid = leader.state.pid;
+    let waits = xsig_call_aside(leader, &memory, libc::SYS_futex, XSIG_WAIT);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(xsig_kill(&mut sibling, pid, libc::SIGUSR1), 0);
+    // The thread is held up between its call and its look at the signals.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let taken = sibling.take_pending_signal_for_delivery().unwrap();
+    assert_eq!(
+        taken.map(|pending| pending.event.signal()),
+        Some(libc::SIGUSR1),
+        "the sender takes it"
+    );
+    assert!(
+        waits
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "the sibling was interrupted for it"
+    );
+    assert_eq!(xsig_tgkill(&mut parent, pid, pid, libc::SIGUSR2), 0);
+    let answer = waits
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("its own signal wakes it");
+    assert_eq!(
+        (answer.0, answer.1),
+        (negative_errno(libc::EINTR), Some(libc::SIGUSR2))
+    );
+}

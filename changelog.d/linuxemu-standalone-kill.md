@@ -1,0 +1,1 @@
+- LinuxEmu: a standalone guest can signal another guest process, or one of its threads, and the target takes it at its own boundary. A tool-hosted run still needs the tool to ask, and SIGKILL to another process stays a named refusal.

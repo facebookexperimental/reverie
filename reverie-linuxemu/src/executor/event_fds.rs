@@ -798,7 +798,8 @@ pub(super) fn timerfd_settime<
     // relative timer instead; a disarming zero and a relative value
     // pass through. The descriptor's own clock, from fdinfo, says
     // which epoch the guest meant.
-    if flags & libc::TFD_TIMER_ABSTIME != 0
+    if state.extension_table.identity().is_some()
+        && flags & libc::TFD_TIMER_ABSTIME != 0
         && (new_value.it_value.tv_sec != 0 || new_value.it_value.tv_nsec != 0)
         && new_value.it_value.tv_sec >= 0
         && (0..1_000_000_000).contains(&new_value.it_value.tv_nsec)

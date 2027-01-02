@@ -3048,10 +3048,16 @@ impl SignalRefusal {
 fn cross_process_signals<S: reverie::provider::AddressSpaceOwner>(
     state: &LoadedStaticElf<S>,
 ) -> bool {
-    state
-        .children
-        .registry()
-        .is_some_and(|registry| registry.cross_process_signals())
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW: Review standalone cross-process signal delivery.
+    // A standalone run has no Tool to permit a boundary, so the
+    // backend's own boundary selects, as it already does for a signal
+    // within a process. A tool-hosted run keeps the Tool's choice.
+    state.extension_table.mode() == crate::extension::CompositionMode::Standalone
+        || state
+            .children
+            .registry()
+            .is_some_and(|registry| registry.cross_process_signals())
 }
 
 /// Refuses a signal delivery with ENOSYS, recording why. Linux's signal
