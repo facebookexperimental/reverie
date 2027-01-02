@@ -426,10 +426,10 @@ pub struct TaskLifecycleTable {
     /// them. One entry per exited process.
     zombie_capabilities: std::collections::BTreeMap<(i32, u64), crate::credentials::CapabilitySets>,
     /// Exited threads' CPU totals by process, so a process total
-    /// doesn't go backwards when a worker dies. The reap that moves a
-    /// child's total into its parent arrives with the readings that
-    /// need children; until then the entry stays with its process.
+    /// doesn't go backwards when a worker dies, and reaped children'
+    /// totals by parent. A reap removes the child's entry as it moves.
     exited_cpu: std::collections::BTreeMap<(i32, u64), (u64, u64)>,
+    children_cpu: std::collections::BTreeMap<(i32, u64), (u64, u64)>,
     pub(crate) parent_death: parent_death::ParentDeathState,
     /// Thread-group id of the root guest the table was created for.
     root_tgid: Option<i32>,
@@ -711,11 +711,12 @@ impl TaskLifecycleTable {
         }
     }
 
-    /// A thread's CPU total and its process's, each (user, system) in
-    /// nanoseconds. The process carries its exited threads too.
-    pub(crate) fn cpu_totals(&self, tid: i32) -> ((u64, u64), (u64, u64)) {
+    /// A thread's CPU total, its process's and its reaped children's,
+    /// each (user, system) in nanoseconds. The process carries its
+    /// exited threads too, and children arrive only at a reap.
+    pub(crate) fn cpu_totals(&self, tid: i32) -> ((u64, u64), (u64, u64), (u64, u64)) {
         let Some(task) = self.tasks.get(&tid) else {
-            return ((0, 0), (0, 0));
+            return ((0, 0), (0, 0), (0, 0));
         };
         let key = (task.tgid, task.process_generation);
         let mut process = self.exited_cpu.get(&key).copied().unwrap_or_default();
@@ -727,7 +728,53 @@ impl TaskLifecycleTable {
             process.0 = process.0.saturating_add(other.cpu_user_nanos);
             process.1 = process.1.saturating_add(other.cpu_system_nanos);
         }
-        ((task.cpu_user_nanos, task.cpu_system_nanos), process)
+        (
+            (task.cpu_user_nanos, task.cpu_system_nanos),
+            process,
+            self.children_cpu.get(&key).copied().unwrap_or_default(),
+        )
+    }
+
+    /// Moves a reaped child's total into its parent, exactly once.
+    pub(crate) fn reap_cpu_for(&mut self, tid: i32, child: (i32, u64)) {
+        if let Some(task) = self.tasks.get(&tid).copied() {
+            self.reap_cpu((task.tgid, task.process_generation), child);
+        }
+    }
+
+    /// What one exited process reports to a wait: its own total plus
+    /// what it had already collected from its children, since Linux
+    /// counts a grandchild in the shell's children time.
+    pub(crate) fn exited_total(&self, child: (i32, u64)) -> (u64, u64) {
+        let own = self.exited_cpu.get(&child).copied().unwrap_or_default();
+        let collected = self.children_cpu.get(&child).copied().unwrap_or_default();
+        (
+            own.0.saturating_add(collected.0),
+            own.1.saturating_add(collected.1),
+        )
+    }
+
+    pub(crate) fn reap_cpu(&mut self, parent: (i32, u64), child: (i32, u64)) {
+        // Both entries move exactly once, so neither outlives the reap.
+        let own = self.exited_cpu.remove(&child);
+        let collected = self.children_cpu.remove(&child).unwrap_or_default();
+        if let Some(total) = own {
+            let children = self.children_cpu.entry(parent).or_default();
+            children.0 = children
+                .0
+                .saturating_add(total.0)
+                .saturating_add(collected.0);
+            children.1 = children
+                .1
+                .saturating_add(total.1)
+                .saturating_add(collected.1);
+        }
+    }
+
+    /// How many threads the run has, for sysinfo, which counts
+    /// threads despite the field's name.
+    pub(crate) fn process_count(&self) -> usize {
+        self.tasks.len()
     }
 
     /// An exited process leader's retained (effective, permitted,
@@ -1751,6 +1798,11 @@ pub struct LoadedStaticElf {
     /// LinuxEmu no instruction count, so a long stretch without an
     /// exit charges nothing until the next one.
     pub logical_clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// This process's mapped-bytes peak. Threads share it, a fork
+    /// child starts from its own usage rather than inheriting its
+    /// parent's old peak, and exec keeps it, as Linux keeps
+    /// `ru_maxrss` across an exec.
+    pub peak_rss: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// This process's resource limits. Threads share them, a fork
     /// takes a copy and exec keeps them, as Linux keeps `rlim` on the
     /// thread group. The core reads them from inside descriptor
@@ -2389,6 +2441,7 @@ impl LoadedStaticElf {
             )),
             credentials: self.credentials,
             logical_clock: self.logical_clock.clone(),
+            peak_rss: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
                 *self
                     .resource_limits
@@ -2633,6 +2686,7 @@ impl LoadedStaticElf {
         self.credentials.capability_ambient = capabilities.ambient;
         self.credentials.credential_root = previous.credentials.credential_root;
         self.logical_clock = previous.logical_clock;
+        self.peak_rss = previous.peak_rss;
         self.resource_limits = previous.resource_limits;
         self.dumpable = true;
         self.process_signals = std::sync::Arc::new(std::sync::Mutex::new(process_signals));
@@ -3582,6 +3636,7 @@ fn load_executable(
             credential_root: launcher.root,
         },
         logical_clock: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        peak_rss: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: std::sync::Arc::new(std::sync::Mutex::new(
             crate::credentials::ResourceLimits::from_launcher(table.identity().is_some()),
         )),
@@ -4359,6 +4414,70 @@ mod tests {
         assert_eq!(tasks.task_umask(1), Ok(0o042));
         drop(context);
         assert_eq!(tasks.task_umask(1), unknown);
+    }
+
+    /// A child's CPU total moves into its parent at the reap and
+    /// nowhere else: not at the exit, and not again at a second reap.
+    #[test]
+    fn a_reaped_childs_cpu_time_moves_exactly_once() {
+        let mut table = TaskLifecycleTable::with_root(2, 2, 2, true);
+        let child = table.register(7, 7, 2, true);
+        let worker = table.register(8, 7, 2, true);
+        table.charge_cpu(2, 1_000_000, 2_000_000);
+        table.charge_cpu(7, 3_000_000, 4_000_000);
+        table.charge_cpu(8, 5_000_000, 6_000_000);
+        // The process total carries both threads, and doesn't go
+        // backwards when the worker dies.
+        assert_eq!(table.cpu_totals(7).1, (8_000_000, 10_000_000));
+        table.exit(8, worker, ExitStatus::Exited(0), false);
+        assert_eq!(table.cpu_totals(7).1, (8_000_000, 10_000_000));
+        table.exit(7, child, ExitStatus::Exited(0), false);
+        assert_eq!(table.cpu_totals(2).2, (0, 0), "an exit isn't a reap");
+        table.reap_cpu_for(2, (7, child));
+        assert_eq!(table.cpu_totals(2).2, (8_000_000, 10_000_000));
+        table.reap_cpu_for(2, (7, child));
+        assert_eq!(
+            table.cpu_totals(2).2,
+            (8_000_000, 10_000_000),
+            "a second reap moves nothing"
+        );
+        assert_eq!(
+            table.cpu_totals(2).1,
+            (1_000_000, 2_000_000),
+            "the parent keeps its own"
+        );
+    }
+
+    /// Three generations, as a build has them: the shell never ran the
+    /// compiler, and Linux still counts the compiler in its children.
+    #[test]
+    fn a_grandchilds_cpu_time_reaches_the_shell() {
+        let mut table = TaskLifecycleTable::with_root(2, 2, 2, true);
+        let make = table.register(7, 7, 2, true);
+        let cc = table.register(9, 9, 2, true);
+        table.charge_cpu(7, 10_000_000, 0);
+        table.charge_cpu(9, 300_000_000, 20_000_000);
+        table.exit(9, cc, ExitStatus::Exited(0), false);
+        assert_eq!(
+            table.exited_total((9, cc)),
+            (300_000_000, 20_000_000),
+            "what a wait reports"
+        );
+        table.reap_cpu_for(7, (9, cc));
+        assert_eq!(table.cpu_totals(7).2, (300_000_000, 20_000_000));
+        table.exit(7, make, ExitStatus::Exited(0), false);
+        assert_eq!(table.exited_total((7, make)), (310_000_000, 20_000_000));
+        table.reap_cpu_for(2, (7, make));
+        assert_eq!(
+            table.cpu_totals(2).2,
+            (310_000_000, 20_000_000),
+            "cc survives make"
+        );
+        assert!(
+            !table.children_cpu.contains_key(&(7, make)),
+            "nothing outlives the reap"
+        );
+        assert!(table.exited_cpu.is_empty());
     }
 
     const TEST_MEMORY_SIZE: usize = 16 * 1024 * 1024;

@@ -387,7 +387,7 @@ pub(super) fn clock_gettime<M: GuestMemoryAccess<Error = crate::Error>>(
             | libc::CLOCK_BOOTTIME
             | libc::CLOCK_BOOTTIME_ALARM => (nanos, false),
             libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_THREAD_CPUTIME_ID => {
-                let (thread, process) = state
+                let (thread, process, _) = state
                     .task_lifecycle
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())

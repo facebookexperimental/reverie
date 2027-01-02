@@ -1408,6 +1408,16 @@ impl ElfExecutor {
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)
             .map_err(|error| memory.capture_shared_file_error(error));
+        // After the call, so a mapping it made counts even where the
+        // guest exits next. Only a standalone run pays for it, since
+        // a tool answers its own accounting. Mapped bytes aren't
+        // resident bytes, strictly; LinuxEmu has no page-in
+        // accounting, so mapped is the honest number it has.
+        if self.state.extension_table.identity().is_some() {
+            self.state
+                .peak_rss
+                .fetch_max(memory.mapped_bytes(), std::sync::atomic::Ordering::SeqCst);
+        }
         let ended = call.end(self.state.tid);
         // The call has published any pidfd it opened: its table holds the
         // record from here (`LoadedStaticElf::pidfd_holds`).

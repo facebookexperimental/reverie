@@ -88,6 +88,28 @@ pub(super) fn preflight_wait_scalar_outputs<M: GuestMemoryAccess<Error = crate::
     Ok(())
 }
 
+fn rusage_bytes(total: (u64, u64)) -> [u8; std::mem::size_of::<libc::rusage>()] {
+    let mut bytes = [0; std::mem::size_of::<libc::rusage>()];
+    for (i, nanos) in [total.0, total.1].into_iter().enumerate() {
+        let sec = (nanos / 1_000_000_000) as i64;
+        let usec = (nanos % 1_000_000_000 / 1000) as i64;
+        bytes[i * 16..i * 16 + 8].copy_from_slice(&sec.to_ne_bytes());
+        bytes[i * 16 + 8..i * 16 + 16].copy_from_slice(&usec.to_ne_bytes());
+    }
+    bytes
+}
+
+fn child_total(
+    state: &LoadedStaticElf,
+    selected: &crate::executor::process_signal_publication::child_wait::SelectedChildWait,
+) -> (u64, u64) {
+    state
+        .task_lifecycle
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .exited_total((selected.child.tgid.as_raw(), selected.child.generation))
+}
+
 fn release_reaped_capabilities(
     state: &LoadedStaticElf,
     selected: &crate::executor::process_signal_publication::child_wait::SelectedChildWait,
@@ -98,6 +120,14 @@ fn release_reaped_capabilities(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .release_zombie_capabilities(selected.child.tgid.as_raw(), selected.child.generation);
+        state
+            .task_lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reap_cpu_for(
+                state.tid,
+                (selected.child.tgid.as_raw(), selected.child.generation),
+            );
     }
 }
 
@@ -143,16 +173,13 @@ pub(super) fn wait4_result<M: GuestMemoryAccess<Error = crate::Error>>(
     let status = selected.status.into_raw();
     // Selection already consumed the exact family edge. Preserve that receipt
     // through either output fault: status is nonpartial and precedes bulk usage.
+    let usage = rusage_bytes(child_total(state, &selected));
     release_reaped_capabilities(state, &selected);
     state.consumed_child_wait = selected.receipt;
     if args[1] != 0 && memory.put_user_i32(args[1], status).is_err() {
         return Ok(negative_errno(libc::EFAULT));
     }
-    if args[3] != 0
-        && memory
-            .copy_to_user(args[3], &[0; std::mem::size_of::<libc::rusage>()])
-            .is_err()
-    {
+    if args[3] != 0 && memory.copy_to_user(args[3], &usage).is_err() {
         return Ok(negative_errno(libc::EFAULT));
     }
     Ok(i64::from(child_pid))
@@ -193,14 +220,22 @@ pub(super) fn finish_waitid<M: GuestMemoryAccess<Error = crate::Error>>(
     event: Option<&GuestWaitidSiginfo>,
     result: i64,
 ) -> i64 {
+    finish_waitid_with_usage(memory, args, event, result, (0, 0))
+}
+
+pub(super) fn finish_waitid_with_usage<M: GuestMemoryAccess<Error = crate::Error>>(
+    memory: &M,
+    args: &[u64; 6],
+    event: Option<&GuestWaitidSiginfo>,
+    result: i64,
+    usage: (u64, u64),
+) -> i64 {
     // Only a positive event writes rusage, before any siginfo field. Preserve
-    // the backend's existing zero accounting and the writable-prefix copy.
+    // the writable-prefix copy; the usage is the child's own total.
     if event.is_some() && args[4] != 0 {
         let size = std::mem::size_of::<libc::rusage>();
         if validate_guest_iovec_address(args[4], size).is_err()
-            || memory
-                .copy_to_user(args[4], &[0; std::mem::size_of::<libc::rusage>()])
-                .is_err()
+            || memory.copy_to_user(args[4], &rusage_bytes(usage)).is_err()
         {
             return negative_errno(libc::EFAULT);
         }
@@ -359,6 +394,7 @@ pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>>(
     };
     let child_pid = selected.child.tgid.as_raw();
     let status = selected.status;
+    let usage = child_total(state, &selected);
     release_reaped_capabilities(state, &selected);
     state.consumed_child_wait = selected.receipt;
     let (si_code, si_status) = match status {
@@ -381,7 +417,13 @@ pub(super) fn waitid_result<M: GuestMemoryAccess<Error = crate::Error>>(
         _si_stime: 0,
         _padding: [0; std::mem::size_of::<libc::siginfo_t>() - 48],
     };
-    Ok(finish_waitid(memory, args, Some(&info), 0))
+    Ok(finish_waitid_with_usage(
+        memory,
+        args,
+        Some(&info),
+        0,
+        usage,
+    ))
 }
 
 #[cfg(test)]

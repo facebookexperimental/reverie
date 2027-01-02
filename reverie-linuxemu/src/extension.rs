@@ -504,6 +504,8 @@ pub struct ExtensionCtx<'a> {
     effective_capabilities: u64,
     lifecycle: Arc<std::sync::Mutex<crate::elf::TaskLifecycleTable>>,
     limits: Arc<std::sync::Mutex<crate::credentials::ResourceLimits>>,
+    clock_nanos: u64,
+    peak_rss: u64,
     memory: ProviderMemory<'a>,
     state: &'a mut dyn ExtensionState,
 }
@@ -523,6 +525,10 @@ impl<'a> ExtensionCtx<'a> {
         let effective_capabilities = state.credentials.capability_effective;
         let limits = state.resource_limits.clone();
         let lifecycle = state.task_lifecycle.clone();
+        let peak_rss = state.peak_rss.load(std::sync::atomic::Ordering::SeqCst);
+        let clock_nanos = state
+            .logical_clock
+            .load(std::sync::atomic::Ordering::SeqCst);
         let slot = state.extensions.get_mut(slot.get())?.as_deref_mut()?;
         Some(Self {
             number,
@@ -534,6 +540,8 @@ impl<'a> ExtensionCtx<'a> {
             effective_capabilities,
             lifecycle,
             limits,
+            clock_nanos,
+            peak_rss,
             memory: ProviderMemory(memory),
             state: slot,
         })
@@ -620,6 +628,30 @@ impl<'a> ExtensionCtx<'a> {
             .unwrap_or_else(|p| p.into_inner())
             .get(tid)
             .is_some()
+    }
+    /// This thread's, its process's and its reaped children's CPU
+    /// totals, in nanoseconds.
+    pub fn cpu_totals(&self) -> ((u64, u64), (u64, u64), (u64, u64)) {
+        // On demand: three calls read this, and the rest shouldn't
+        // lock the run's table or scan its tasks.
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cpu_totals(self.tid)
+    }
+
+    /// The run's logical clock and process count.
+    pub const fn clock_nanos(&self) -> u64 {
+        self.clock_nanos
+    }
+    pub fn processes(&self) -> usize {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .process_count()
+    }
+    pub const fn peak_rss(&self) -> u64 {
+        self.peak_rss
     }
 
     /// This task's own extension slot.

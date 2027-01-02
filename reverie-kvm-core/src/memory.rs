@@ -3523,6 +3523,18 @@ impl GuestMemory {
         access.pages.range(first_page..=last_page).next().is_some()
     }
 
+    /// Bytes this address space maps, from its own page table. A
+    /// guest's resident peak comes from here rather than the host's.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.mapping
+            .address_space
+            .lock()
+            .expect("guest memory access map lock poisoned")
+            .pages
+            .len() as u64
+            * PAGE_SIZE as u64
+    }
+
     pub fn user_range_is_mapped(&self, guest_address: u64, length: u64) -> bool {
         let Ok(Some((first_page, last_page))) = self.checked_page_range(guest_address, length)
         else {

@@ -72,6 +72,7 @@ mod broker_library_selftests;
 
 // The machine LinuxEmu runs on, under the names it had before LinuxEmu was its
 // own crate.
+pub use reverie::ExitStatus;
 pub use reverie_kvm_core::Error;
 pub use reverie_kvm_core::GuestMemory;
 pub use reverie_kvm_core::Result;
@@ -83,5 +84,6 @@ use reverie_kvm_core::entry;
 use reverie_kvm_core::error_ext as error;
 use reverie_kvm_core::failure;
 use reverie_kvm_core::memory;
+pub use reverie_kvm_core::memory::AllocationCursors;
 use reverie_kvm_core::provider_memory;
 use reverie_kvm_core::supervisor_thread;

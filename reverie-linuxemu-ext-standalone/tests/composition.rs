@@ -21,6 +21,8 @@ use reverie_linuxemu::GuestMemory;
 use reverie_linuxemu::SyscallRequest;
 use reverie_linuxemu::credentials::LauncherIdentity;
 use reverie_linuxemu::elf::TaskLifecycleTable;
+use reverie_linuxemu::executor::ChildCompletion;
+use reverie_linuxemu::executor::ChildCompletionSlot;
 use reverie_linuxemu::executor::ElfExecutor;
 use reverie_linuxemu::executor::test_state_with_table;
 use reverie_linuxemu::extension::CompositionMode;
@@ -223,8 +225,9 @@ fn unanswered_standalone_calls_keep_their_typed_names() {
         (libc::SYS_seccomp, Some(UnsupportedOperation::Seccomp)),
         (libc::SYS_setsid, Some(UnsupportedOperation::ProcessGroups)),
         (libc::SYS_setpgid, Some(UnsupportedOperation::ProcessGroups)),
+        // A known call nobody answers, now that getrusage has a handler.
         (
-            libc::SYS_getrusage,
+            libc::SYS_acct,
             Some(UnsupportedOperation::UnimplementedSyscall),
         ),
         (libc::SYS_rseq, None),
@@ -1006,4 +1009,322 @@ fn no_traced_call_still_refuses() {
             "syscall {number}: {result} {refusal:?}"
         );
     }
+}
+
+/// CPU accounting's three readings agree, and none of them is the
+/// host's. Uptime near zero is the case a host-reading plant fails.
+#[test]
+fn cpu_accounting_readings_agree_and_uptime_is_the_runs() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    // Enough charged work that a times writing zeros can't pass, and
+    // every reading below accounts for the call that asked.
+    for _ in 0..1000 {
+        call(&mut executor, &memory, libc::SYS_getpid, [0; 6]);
+    }
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getrusage,
+            [libc::RUSAGE_SELF as u64, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    let mut bytes = [0; 32];
+    memory.read_raw(0x800, &mut bytes).unwrap();
+    let word = |i: usize| i64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    let (user, system) = (word(0) * 1_000_000 + word(1), word(2) * 1_000_000 + word(3));
+    assert_eq!(
+        (user, system),
+        (1_001_000, 1_001_000),
+        "one millisecond each per call"
+    );
+    let ticks = call(
+        &mut executor,
+        &memory,
+        libc::SYS_times,
+        [0x800, 0, 0, 0, 0, 0],
+    )
+    .0;
+    let mut tms = [0; 32];
+    memory.read_raw(0x800, &mut tms).unwrap();
+    let t = |i: usize| i64::from_ne_bytes(tms[i * 8..i * 8 + 8].try_into().unwrap());
+    assert_eq!(
+        [t(0), t(1), t(2), t(3)],
+        [100, 100, 0, 0],
+        "times exactly, in 10 ms ticks"
+    );
+    assert_eq!(ticks, 200, "the run's clock in the same ticks");
+    for clock in [
+        libc::CLOCK_PROCESS_CPUTIME_ID,
+        libc::CLOCK_THREAD_CPUTIME_ID,
+    ] {
+        assert_eq!(
+            call(
+                &mut executor,
+                &memory,
+                libc::SYS_clock_gettime,
+                [clock as u64, 0x800, 0, 0, 0, 0]
+            )
+            .0,
+            0
+        );
+        let mut b = [0; 16];
+        memory.read_raw(0x800, &mut b).unwrap();
+        let sec = i64::from_ne_bytes(b[..8].try_into().unwrap());
+        let nsec = i64::from_ne_bytes(b[8..].try_into().unwrap());
+        assert!(
+            sec * 1_000_000_000 + nsec >= 2_000_000_000,
+            "the CPU clock carries both halves"
+        );
+    }
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_sysinfo,
+            [0x800, 0, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    let mut info = [0; 112];
+    memory.read_raw(0x800, &mut info).unwrap();
+    let uptime = i64::from_ne_bytes(info[..8].try_into().unwrap());
+    assert!(
+        (0..60).contains(&uptime),
+        "uptime {uptime} isn't the host's"
+    );
+    let totalram = u64::from_ne_bytes(info[32..40].try_into().unwrap());
+    assert_eq!(
+        totalram,
+        2 * 1024 * 1024 * 1024,
+        "the fixed machine's memory"
+    );
+    assert_eq!(
+        u16::from_ne_bytes(info[80..82].try_into().unwrap()),
+        1,
+        "one process"
+    );
+    assert_eq!(
+        u32::from_ne_bytes(info[104..108].try_into().unwrap()),
+        1,
+        "bytes, so mem_unit is one"
+    );
+    assert_eq!(&info[82..88], &[0; 6], "Linux zeroes the padding");
+    // A thread's total is its own, and the process carries both.
+    let mut thread = executor.thread_child(3).unwrap();
+    for _ in 0..100 {
+        call(&mut thread, &memory, libc::SYS_getpid, [0; 6]);
+    }
+    let total = |executor: &mut ElfExecutor, who: i32| {
+        assert_eq!(
+            call(
+                executor,
+                &memory,
+                libc::SYS_getrusage,
+                [who as u64, 0x800, 0, 0, 0, 0]
+            )
+            .0,
+            0
+        );
+        let mut b = [0; 32];
+        memory.read_raw(0x800, &mut b).unwrap();
+        let w = |i: usize| i64::from_ne_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        w(0) * 1_000_000 + w(1) + w(2) * 1_000_000 + w(3)
+    };
+    let mine = total(&mut executor, libc::RUSAGE_THREAD);
+    let ours = total(&mut executor, libc::RUSAGE_SELF);
+    assert!(
+        ours >= mine + 150_000,
+        "the worker's work is the process's, not the caller's: {mine} {ours}"
+    );
+    for (number, args, expected) in [
+        (
+            libc::SYS_getrusage,
+            [999, 0x800, 0, 0, 0, 0],
+            errno(libc::EINVAL),
+        ),
+        (
+            libc::SYS_getrusage,
+            [0, u64::MAX, 0, 0, 0, 0],
+            errno(libc::EFAULT),
+        ),
+        (
+            libc::SYS_sysinfo,
+            [u64::MAX, 0, 0, 0, 0, 0],
+            errno(libc::EFAULT),
+        ),
+    ] {
+        assert_eq!(
+            call(&mut executor, &memory, number, args).0,
+            expected,
+            "syscall {number}"
+        );
+    }
+}
+
+/// No reap, no children time, and a child this fixture forked,
+/// worked and published the way the runtime does gives its total to
+/// wait4, RUSAGE_CHILDREN and times alike.
+#[test]
+fn children_cpu_time_is_zero_without_a_reap() {
+    let memory = guest_memory();
+    let mut executor = executor_for_pid_2();
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getrusage,
+            [libc::RUSAGE_CHILDREN as u64, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    let mut bytes = [0; 16];
+    memory.read_raw(0x800, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 16], "no reaped children yet");
+    // A child that really worked, reaped through wait4: its rusage,
+    // RUSAGE_CHILDREN and times all carry the same total.
+    let mut child = executor.fork_child(7, false, false).unwrap();
+    for _ in 0..300 {
+        call(&mut child, &memory, libc::SYS_getpid, [0; 6]);
+    }
+    let id = child.signal_task_identity().unwrap().process;
+    child.retire_current_thread(reverie_linuxemu::ExitStatus::Exited(3), false);
+    drop(child);
+    executor
+        .publish_child_wait(
+            id,
+            ChildCompletion::Waitable(reverie_linuxemu::ExitStatus::Exited(3)),
+            &ChildCompletionSlot::default(),
+            false,
+        )
+        .unwrap();
+    let waited = call(
+        &mut executor,
+        &memory,
+        libc::SYS_wait4,
+        [7, 0x900, libc::WNOHANG as u64, 0x800, 0, 0],
+    )
+    .0;
+    assert_eq!(waited, 7, "the reap itself");
+    let mut usage = [0; 32];
+    memory.read_raw(0x800, &mut usage).unwrap();
+    let w = |b: &[u8; 32], i: usize| i64::from_ne_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    assert_eq!(
+        (
+            w(&usage, 0) * 1_000_000 + w(&usage, 1),
+            w(&usage, 2) * 1_000_000 + w(&usage, 3)
+        ),
+        (300_000, 300_000),
+        "wait4 reports the child, not zeros"
+    );
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_getrusage,
+            [libc::RUSAGE_CHILDREN as u64, 0x800, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    memory.read_raw(0x800, &mut usage).unwrap();
+    assert_eq!(
+        w(&usage, 1) + w(&usage, 3),
+        600_000,
+        "children after the reap"
+    );
+    call(
+        &mut executor,
+        &memory,
+        libc::SYS_times,
+        [0x800, 0, 0, 0, 0, 0],
+    );
+    memory.read_raw(0x800, &mut usage).unwrap();
+    assert_eq!(
+        [w(&usage, 2), w(&usage, 3)],
+        [30, 30],
+        "times carries children too"
+    );
+}
+
+/// The resident peak comes from the guest's own mappings, so a large
+/// mapping grows it and unmapping doesn't shrink it.
+#[test]
+fn maxrss_grows_with_a_mapping_and_stays() {
+    let memory = GuestMemory::new(0, 64 * 1024 * 1024).expect("guest memory");
+    memory
+        .map_user_permissions(0, 0x4000, true, true)
+        .expect("map the test window");
+    memory.enable_user_access();
+    // Allocation cursors live on the memory now, and this memory never
+    // went through a load, so the test gives it a window a real mapping
+    // fits in. It starts at 2 MiB, where images load, because mmap
+    // refuses the boot-reserved addresses below that.
+    let window = 2 * 1024 * 1024;
+    memory.set_allocation_cursors(reverie_linuxemu::AllocationCursors {
+        program_break: window,
+        mmap_base: window,
+        mmap_next: window,
+        mmap_limit: window + 32 * 1024 * 1024,
+    });
+    let mut executor = executor_for_pid_2();
+    let peak = |executor: &mut ElfExecutor| {
+        assert_eq!(
+            call(
+                executor,
+                &memory,
+                libc::SYS_getrusage,
+                [0, 0x800, 0, 0, 0, 0]
+            )
+            .0,
+            0
+        );
+        let mut bytes = [0; 8];
+        memory.read_raw(0x800 + 32, &mut bytes).unwrap();
+        i64::from_ne_bytes(bytes)
+    };
+    let before = peak(&mut executor);
+    let size = 16 * 1024 * 1024;
+    let address = call(
+        &mut executor,
+        &memory,
+        libc::SYS_mmap,
+        [
+            0,
+            size,
+            (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+            u64::MAX,
+            0,
+        ],
+    )
+    .0;
+    assert!(address > 0, "mmap {address}");
+    let during = peak(&mut executor);
+    assert!(
+        during >= before + (size as i64 / 1024) / 2,
+        "{before} -> {during}"
+    );
+    assert_eq!(
+        call(
+            &mut executor,
+            &memory,
+            libc::SYS_munmap,
+            [address as u64, size, 0, 0, 0, 0]
+        )
+        .0,
+        0
+    );
+    assert_eq!(peak(&mut executor), during, "a peak doesn't shrink");
+    // A fork child doesn't inherit the old peak.
+    let mut child = executor.fork_child(7, false, false).unwrap();
+    assert!(
+        peak(&mut child) < during,
+        "a child starts from its own usage, not the parent's old peak"
+    );
 }

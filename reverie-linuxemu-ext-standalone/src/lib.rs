@@ -468,6 +468,108 @@ fn getcpu(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
     handled(0)
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW: Review standalone CPU accounting and sysinfo.
+
+fn timeval(nanos: u64) -> [i64; 2] {
+    [
+        (nanos / 1_000_000_000) as i64,
+        (nanos % 1_000_000_000 / 1000) as i64,
+    ]
+}
+
+fn write_words(ctx: &ExtensionCtx<'_>, address: u64, words: &[i64], size: usize) -> bool {
+    let mut bytes = vec![0; size];
+    for (i, word) in words.iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+    }
+    ctx.copy_to_user(address, &bytes).is_ok()
+}
+
+/// `getrusage(2)`. Faults, swaps and context switches stay zero,
+/// because LinuxEmu doesn't know them and plausible numbers would be
+/// worse than none. Children's resident peak is zero too: the core
+/// moves a reaped child's CPU total, not its high-water mark, and
+/// reporting this process's peak for its children would be a lie a
+/// guest can catch.
+fn getrusage(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let (thread, process, children) = ctx.cpu_totals();
+    let total = match ctx.args()[0] as i32 {
+        libc::RUSAGE_SELF => process,
+        libc::RUSAGE_CHILDREN => children,
+        libc::RUSAGE_THREAD => thread,
+        _ => return errno(libc::EINVAL),
+    };
+    let (u, s) = (timeval(total.0), timeval(total.1));
+    let peak = if ctx.args()[0] as i32 == libc::RUSAGE_CHILDREN {
+        0
+    } else {
+        (ctx.peak_rss() / 1024) as i64
+    };
+    if write_words(ctx, ctx.args()[1], &[u[0], u[1], s[0], s[1], peak], 144) {
+        handled(0)
+    } else {
+        errno(libc::EFAULT)
+    }
+}
+
+/// `times(2)` from the same counter, in the ticks the auxiliary
+/// vector promises.
+fn times(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let (_, process, children) = ctx.cpu_totals();
+    let tick = |n: u64| (n / 10_000_000) as i64;
+    if ctx.args()[0] != 0
+        && !write_words(
+            ctx,
+            ctx.args()[0],
+            &[
+                tick(process.0),
+                tick(process.1),
+                tick(children.0),
+                tick(children.1),
+            ],
+            32,
+        )
+    {
+        return errno(libc::EFAULT);
+    }
+    handled(tick(ctx.clock_nanos()))
+}
+
+/// `sysinfo(2)` from the run's one machine description. The procfs
+/// tables aren't claims yet, so the agreement with `/proc/meminfo`
+/// is by construction rather than tested. All of the memory reads
+/// free and there's no swap, which is a named simplification: the
+/// core doesn't account guest pages against the machine yet. The
+/// load averages are a fixed 1.0 for the same reason: nothing here
+/// measures run-queue history, and a build may size from them, so
+/// they shouldn't pretend to move.
+fn sysinfo(ctx: &mut ExtensionCtx<'_>) -> ExtensionOutcome {
+    let memory = ctx.machine().memory as i64;
+    let mut words = [0i64; 14];
+    words[0] = ctx.clock_nanos().div_ceil(1_000_000_000) as i64;
+    words[1] = 1 << 16;
+    words[2] = 1 << 16;
+    words[3] = 1 << 16;
+    words[4] = memory;
+    words[5] = memory;
+    let mut bytes = vec![0; 112];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
+    }
+    bytes[80..82].copy_from_slice(
+        &u16::try_from(ctx.processes())
+            .unwrap_or(u16::MAX)
+            .to_ne_bytes(),
+    );
+    bytes[104..108].copy_from_slice(&1_u32.to_ne_bytes());
+    if ctx.copy_to_user(ctx.args()[0], &bytes).is_ok() {
+        handled(0)
+    } else {
+        errno(libc::EFAULT)
+    }
+}
+
 /// Registers the standalone handlers on `builder` and returns their
 /// slot. The builder has to be a standalone one, since these are
 /// exactly the calls a tool decides where a tool runs; a tool-hosted
@@ -502,6 +604,9 @@ pub fn register(
         (libc::SYS_setrlimit, setrlimit),
         (libc::SYS_sched_getaffinity, sched_getaffinity),
         (libc::SYS_getcpu, getcpu),
+        (libc::SYS_getrusage, getrusage),
+        (libc::SYS_times, times),
+        (libc::SYS_sysinfo, sysinfo),
     ] {
         builder.register_syscall(slot, number as u64, handler)?;
     }

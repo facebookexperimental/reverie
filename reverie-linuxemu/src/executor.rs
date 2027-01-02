@@ -840,6 +840,7 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             },
         },
         logical_clock: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        peak_rss: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resource_limits: Arc::new(Mutex::new(
             crate::credentials::ResourceLimits::from_launcher(false),
         )),
