@@ -3710,6 +3710,40 @@ fn clone3_is_plain_fork(address: u64, size: u64) -> bool {
     read_clone3_fields(address, size).is_some_and(|fields| clone_args_are_plain_fork(&fields))
 }
 
+/// What a creation call asked for, from its flags alone. Every refusal
+/// site uses this, so a `clone3` thread can't be recorded as a fork in
+/// one place and a process clone as a thread in another. An unreadable
+/// or short `clone_args` records a fork: the kernel creates nothing
+/// from it, and the table has no unknown kind. The record names a
+/// refusal, so a sibling rewriting the flags can misname that record
+/// but can't create a child the table then follows wrongly.
+fn creation_call_kind(
+    number: i64,
+    args: [u64; 6],
+) -> Option<reverie::provider::lifecycle::CallKind> {
+    use reverie::provider::lifecycle::CallKind;
+    if Some(number) == crate::arch::SYS_FORK {
+        return Some(CallKind::Fork);
+    }
+    if Some(number) == crate::arch::SYS_VFORK {
+        return Some(CallKind::Vfork);
+    }
+    let flags = if number == libc::SYS_clone {
+        args[0]
+    } else if number == libc::SYS_clone3 {
+        read_clone3_fields(args[0], args[1]).map_or(0, |fields| fields[0])
+    } else {
+        return None;
+    };
+    Some(if flags & libc::CLONE_THREAD as u64 != 0 {
+        CallKind::Thread
+    } else if flags & libc::CLONE_VFORK as u64 != 0 {
+        CallKind::Vfork
+    } else {
+        CallKind::Fork
+    })
+}
+
 /// How one guest creation call is admitted when thread admission is on
 /// (see [`ToolHost::set_thread_admission`]). With admission off, every
 /// shape but [`CreationAdmission::PlainFork`] is refused exactly as
@@ -5833,12 +5867,8 @@ fn injected_syscall_guard(
         crate::fork::lifecycle_table::refused(
             if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
                 CallKind::Exec
-            } else if Some(number) == crate::arch::SYS_VFORK {
-                CallKind::Vfork
-            } else if number == libc::SYS_clone && args[0] & libc::CLONE_THREAD as u64 != 0 {
-                CallKind::Thread
             } else {
-                CallKind::Fork
+                creation_call_kind(number, args).unwrap_or(CallKind::Fork)
             },
         );
         Some(Errno::EOPNOTSUPP)
@@ -6015,11 +6045,8 @@ pub(super) fn guard_lifecycle_injection(
         use reverie::provider::lifecycle::CallKind;
         let kind = match number {
             libc::SYS_execve | libc::SYS_execveat => Some(CallKind::Exec),
-            libc::SYS_vfork => Some(CallKind::Vfork),
             libc::SYS_exit | libc::SYS_exit_group => Some(CallKind::Exit),
-            libc::SYS_clone if args[0] & libc::CLONE_THREAD as u64 != 0 => Some(CallKind::Thread),
-            libc::SYS_clone | libc::SYS_clone3 | libc::SYS_fork => Some(CallKind::Fork),
-            _ => None,
+            _ => creation_call_kind(number, args),
         };
         if let Some(kind) = kind {
             crate::fork::lifecycle_table::refused(kind);
@@ -6578,7 +6605,9 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                  clone and clone3 that are not plain forks are refused at the \
                  final step",
             ));
-            crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Thread);
+            if let Some(kind) = creation_call_kind(number, raw_args) {
+                crate::fork::lifecycle_table::refused(kind);
+            }
             return Err(Errno::EOPNOTSUPP);
         }
         // AUTONOMOUS-BOT-IMPLEMENTED
@@ -6610,11 +6639,9 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                     ],
                 );
             }
-            crate::fork::lifecycle_table::refused(if Some(number) == crate::arch::SYS_VFORK {
-                reverie::provider::lifecycle::CallKind::Vfork
-            } else {
-                reverie::provider::lifecycle::CallKind::Thread
-            });
+            if let Some(kind) = creation_call_kind(number, raw_args) {
+                crate::fork::lifecycle_table::refused(kind);
+            }
             return Err(Errno::EOPNOTSUPP);
         }
         #[cfg(feature = "exec-native-injection")]
@@ -17383,6 +17410,229 @@ mod tests {
                     Some(Errno::EOPNOTSUPP)
                 );
             }
+        }
+
+        /// Runs `body` in a re-executed child with a lifecycle table
+        /// installed, because installing one is process-wide. The child
+        /// exits 10 only after its checks, so a test name matching
+        /// nothing can't pass.
+        fn with_lifecycle_table(
+            test: &str,
+            env: &str,
+            body: impl FnOnce(&crate::fork::lifecycle_table::LifecycleTable),
+        ) {
+            if std::env::var(env).is_err() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test, "--nocapture"])
+                    .env(env, "1")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(10),
+                    "the child ran its checks: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            let table = Box::leak(Box::new(crate::fork::lifecycle_table::LifecycleTable::new(
+                8, 16,
+            )));
+            table.reserve_task(None);
+            table.claim_task(0, 100);
+            let (_ended, writing) = std::io::pipe().unwrap();
+            crate::fork::lifecycle_table::install(
+                table,
+                std::os::fd::IntoRawFd::into_raw_fd(std::os::fd::OwnedFd::from(writing)),
+            )
+            .unwrap();
+            crate::fork::lifecycle_table::adopt_root();
+            body(table);
+            std::process::exit(10);
+        }
+
+        fn assert_refusal_kinds(
+            table: &crate::fork::lifecycle_table::LifecycleTable,
+            expected: &[reverie::provider::lifecycle::CallKind],
+        ) {
+            use reverie::provider::lifecycle::CallClose;
+            use reverie::provider::lifecycle::RefusalReason;
+            assert_eq!(
+                table.used().1,
+                expected.len() as u64,
+                "one record per refusal"
+            );
+            for (slot, kind) in expected.iter().enumerate() {
+                assert_eq!(
+                    table.call(slot as u64).map(|call| call.1),
+                    Some(*kind),
+                    "call {slot}"
+                );
+                assert_eq!(
+                    table.call_close(slot as u64),
+                    Some(CallClose::Refused(RefusalReason::NotSupported)),
+                    "call {slot}"
+                );
+            }
+        }
+
+        /// clone3 records for a thread, a plain fork, a vfork-shaped
+        /// process clone, and an unreadable record.
+        fn clone3_shapes() -> ([u64; 11], [u64; 11], [u64; 11]) {
+            let mut thread = [0_u64; 11];
+            thread[0] = (libc::CLONE_VM
+                | libc::CLONE_FS
+                | libc::CLONE_FILES
+                | libc::CLONE_SIGHAND
+                | libc::CLONE_THREAD) as u64;
+            thread[5] = 0x1000;
+            thread[6] = 0x8000;
+            let mut plain = [0_u64; 11];
+            plain[4] = libc::SIGCHLD as u64;
+            let mut spawn = plain;
+            spawn[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            (thread, plain, spawn)
+        }
+
+        #[test]
+        fn process_guard_records_a_clone3_thread_as_a_thread() {
+            use reverie::provider::lifecycle::CallKind;
+            with_lifecycle_table(
+                "guest::host::tests::tail_start_route_tests::process_guard_records_a_clone3_thread_as_a_thread",
+                "REVERIE_INGUEST_CLONE3_PROCESS_GUARD",
+                |table| {
+                    let (thread, plain, spawn) = clone3_shapes();
+                    for fields in [&thread, &plain, &spawn] {
+                        assert_eq!(
+                            injected_syscall_guard(
+                                &TailStartRuntime,
+                                libc::SYS_clone3,
+                                [fields.as_ptr() as u64, 88, 0, 0, 0, 0],
+                                false,
+                                ForwardRights::Runtime
+                            ),
+                            Some(Errno::EOPNOTSUPP)
+                        );
+                    }
+                    assert_eq!(
+                        injected_syscall_guard(
+                            &TailStartRuntime,
+                            libc::SYS_clone3,
+                            [0, 88, 0, 0, 0, 0],
+                            false,
+                            ForwardRights::Runtime
+                        ),
+                        Some(Errno::EOPNOTSUPP)
+                    );
+                    assert_refusal_kinds(
+                        table,
+                        &[
+                            CallKind::Thread,
+                            CallKind::Fork,
+                            CallKind::Vfork,
+                            CallKind::Fork,
+                        ],
+                    );
+                },
+            );
+        }
+
+        #[cfg(any(feature = "exec-private-successor", feature = "exec-private-init"))]
+        #[test]
+        fn lifecycle_injection_guard_records_a_clone3_thread_as_a_thread() {
+            use reverie::provider::lifecycle::CallKind;
+            with_lifecycle_table(
+                "guest::host::tests::tail_start_route_tests::lifecycle_injection_guard_records_a_clone3_thread_as_a_thread",
+                "REVERIE_INGUEST_CLONE3_LIFECYCLE_GUARD",
+                |table| {
+                    let (thread, plain, spawn) = clone3_shapes();
+                    for args in [
+                        [thread.as_ptr() as u64, 88, 0, 0, 0, 0],
+                        [plain.as_ptr() as u64, 88, 0, 0, 0, 0],
+                        [spawn.as_ptr() as u64, 88, 0, 0, 0, 0],
+                        [0, 88, 0, 0, 0, 0],
+                    ] {
+                        assert!(matches!(
+                            guard_lifecycle_injection(
+                                &TailStartRuntime,
+                                libc::SYS_clone3,
+                                args,
+                                || true
+                            ),
+                            GuardedLifecycleInjection::Refused(Err(Errno::EOPNOTSUPP))
+                        ));
+                    }
+                    assert_refusal_kinds(
+                        table,
+                        &[
+                            CallKind::Thread,
+                            CallKind::Fork,
+                            CallKind::Vfork,
+                            CallKind::Fork,
+                        ],
+                    );
+                },
+            );
+        }
+
+        #[test]
+        fn injected_clone3_records_what_it_asked_for() {
+            use reverie::provider::lifecycle::CallKind;
+            with_lifecycle_table(
+                "guest::host::tests::tail_start_route_tests::injected_clone3_records_what_it_asked_for",
+                "REVERIE_INGUEST_CLONE3_INJECT",
+                |table| {
+                    let (thread, plain, spawn) = clone3_shapes();
+                    // A plain clone3 forwards and would fork this child, so
+                    // the process case shares memory instead. It still
+                    // isn't a thread, which is what the old record claimed.
+                    let mut shared = plain;
+                    shared[0] = libc::CLONE_VM as u64;
+                    let rpc = perf_reporting_rpc();
+                    for fields in [&thread, &shared, &spawn] {
+                        let args = [fields.as_ptr() as u64, 88, 0, 0, 0, 0];
+                        let mut event = SyscallEvent {
+                            number: libc::SYS_clone3,
+                            args,
+                            instruction_pointer: 0,
+                            result: 0,
+                            context: 0,
+                            stack_pointer: None,
+                            dispatch: SyscallDispatch::InstalledHook,
+                            guest_pkru: None,
+                            unsupported_refusal: None,
+                        };
+                        let tail = TailResult::default();
+                        let mut state = ();
+                        let mut guest =
+                            perf_reporting_guest(&mut event, &tail, &mut state, &rpc, true);
+                        let syscall = reverie::syscalls::Syscall::from_raw(
+                            Sysno::clone3,
+                            reverie::syscalls::SyscallArgs::new(
+                                args[0] as usize,
+                                args[1] as usize,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ),
+                        );
+                        let waker = Waker::noop();
+                        let mut context = Context::from_waker(waker);
+                        let result = {
+                            let mut future =
+                                core::pin::pin!(reverie::Guest::<()>::inject(&mut guest, syscall));
+                            future.as_mut().poll(&mut context)
+                        };
+                        assert_eq!(result, Poll::Ready(Err(Errno::EOPNOTSUPP)));
+                    }
+                    assert_refusal_kinds(
+                        table,
+                        &[CallKind::Thread, CallKind::Fork, CallKind::Vfork],
+                    );
+                },
+            );
         }
 
         /// The shared guard no longer refuses a guest `sigaltstack`, in
