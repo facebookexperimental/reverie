@@ -866,7 +866,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             .expect("test KVM state requires a supported host open policy"),
         host_vm_facts: vm_flags::HostVmFacts::UNCAPTURED,
         system_identity: crate::elf::SystemIdentity::default(),
-        fdinfo_files: std::collections::BTreeMap::new(),
         fd_object_inodes: std::collections::BTreeMap::new(),
         file_identity_table: Arc::new(std::sync::Mutex::new(crate::elf::GuestFileIdentityTable {
             next_inode: 0x2100_0000,
@@ -5355,7 +5354,7 @@ mod tests {
                 "stat {spelling}"
             );
         }
-        assert!(state.proc_files().is_empty() && state.fdinfo_files.is_empty());
+        assert!(state.proc_files().is_empty() && state.fdinfo_files().is_empty());
         assert_eq!(state.files.keys().copied().collect::<Vec<_>>(), vec![fd]);
     }
 
@@ -25704,7 +25703,7 @@ mod tests {
             )
         };
         let old_metadata = metadata(&f.executor.state);
-        assert!(f.executor.state.fdinfo_files.is_empty());
+        assert!(f.executor.state.fdinfo_files().is_empty());
         let shared = f.executor.file_table.clone();
         let mut authoritative = shared.lock().unwrap();
         for fd in [first as i32, second as i32] {
@@ -25804,7 +25803,7 @@ mod tests {
             ));
         }
         assert_eq!(metadata(&f.executor.state), old_metadata);
-        assert!(f.executor.state.fdinfo_files.is_empty());
+        assert!(f.executor.state.fdinfo_files().is_empty());
         // The sibling's closes retired the entries this snapshot copied for
         // `first` and `second`, and with them this task's copies (the record
         // of private copies in fd_table.rs): each handle is still this task's,
@@ -31057,7 +31056,7 @@ mod tests {
         // Process status is a live seq description with an empty metadata
         // carrier. Its independent literal prefix must come from the
         // description, never from that private host file.
-        assert!(state.fdinfo_files.contains_key(&(fd as i32)));
+        assert!(state.fdinfo(fd as i32).is_some());
         assert_eq!(state.files[&(fd as i32)].metadata().unwrap().len(), 0);
         let expected = b"Name:\ttest\nUmask".to_vec();
         memory.write(READ_ZERO_BUFFER, &[0x5a; 16]).unwrap();

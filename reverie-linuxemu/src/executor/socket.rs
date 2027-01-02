@@ -1781,13 +1781,9 @@ fn check_outgoing_rights(
                 return Err(negative_errno(libc::ENOSYS).into());
             }
             exported.push(guest_fd);
-            if state
-                .fdinfo_files
-                .get(&guest_fd)
-                .is_some_and(|description| {
-                    matches!(description.source, SeqProcSource::Process { .. })
-                })
-            {
+            if state.fdinfo(guest_fd).is_some_and(|description| {
+                matches!(description.source, SeqProcSource::Process { .. })
+            }) {
                 // The receiver restores this description from the registry.
                 transfers
                     .proc
@@ -1814,9 +1810,7 @@ fn check_outgoing_rights(
                         return Err(OutgoingRightRefusal::Pidfd(EPOLL_EXPORT_REFUSAL));
                     }
                 }
-            } else if state.fdinfo_files.contains_key(&guest_fd)
-                || signalfd_mask(state, guest_fd).is_some()
-            {
+            } else if state.fdinfo(guest_fd).is_some() || signalfd_mask(state, guest_fd).is_some() {
                 // The receiver cannot reconstruct private stream/signalfd
                 // metadata. Refuse before host sendmsg delivers any payload or
                 // descriptors.
@@ -2636,7 +2630,9 @@ pub(super) fn install_received_rights(
         state.synthetic_proc_nofollow_fds.remove(&guest_fd);
         if let Some((description, inode, nofollow)) = transfer {
             // The received descriptor shares the sender's open description.
-            state.fdinfo_files.insert(guest_fd, description);
+            state
+                .set_fdinfo(guest_fd, Some(description))
+                .expect("an fdinfo description is set on a descriptor the call just installed");
             state
                 .set_proc_inode(guest_fd, Some(inode))
                 .expect("a proc inode is set on a descriptor the call just installed");
@@ -2644,7 +2640,9 @@ pub(super) fn install_received_rights(
                 state.synthetic_proc_nofollow_fds.insert(guest_fd);
             }
         } else {
-            state.fdinfo_files.remove(&guest_fd);
+            state
+                .set_fdinfo(guest_fd, None)
+                .expect("an fdinfo description is cleared on a descriptor the call just installed");
             state
                 .set_proc_inode(guest_fd, None)
                 .expect("a proc inode is set on a descriptor the call just installed");

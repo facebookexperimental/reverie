@@ -54,7 +54,7 @@ pub(super) fn memfd_create<M: GuestMemoryAccess<Error = crate::Error>>(
 pub(super) fn lseek(state: &LoadedStaticElf, args: &[u64; 6], capture_output: bool) -> i64 {
     // Linux syscall `int` arguments consume only the low descriptor word.
     let fd = args[0] as libc::c_int;
-    if let Some(description) = state.fdinfo_files.get(&fd) {
+    if let Some(description) = state.fdinfo(fd) {
         return description.seek(args);
     }
     if capture_output && output_alias(state, fd).is_some() {
@@ -837,7 +837,7 @@ pub(super) fn open_guest_fd_path(
         // backing file.
         return negative_errno(libc::ENOSYS);
     }
-    if state.fdinfo_files.contains_key(&guest_fd) {
+    if state.fdinfo(guest_fd).is_some() {
         // A private fdinfo carrier would lose its stream metadata and permit
         // writable reopening. Refuse that unsupported route.
         return negative_errno(libc::ENOSYS);
@@ -2170,7 +2170,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
     let source_alias = output_alias(state, guest_fd);
     let source_proc_inode = state.proc_inode(guest_fd);
     let source_synthetic_proc_nofollow = state.synthetic_proc_nofollow_fds.contains(&guest_fd);
-    let source_fdinfo = state.fdinfo_files.get(&guest_fd).cloned();
+    let source_fdinfo = state.fdinfo(guest_fd);
     let source_native_poll = native_poll_description(state, guest_fd);
     let source_signalfd_mask = signalfd_mask(state, guest_fd);
     let source_signalfd_carrier = signalfd_carrier(state, guest_fd);
@@ -2458,7 +2458,7 @@ pub(super) fn host_dirfd_and_path(
         // synthetic proc/fdinfo carriers fail closed with ENOENT.
         match crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid) {
             Some(crate::proc_mechanics::FdLinkPath::Below { fd, rest }) => {
-                if state.proc_inode(fd).is_some() || state.fdinfo_files.contains_key(&fd) {
+                if state.proc_inode(fd).is_some() || state.fdinfo(fd).is_some() {
                     // Synthetic carriers are regular-file descriptions:
                     // below one is ENOTDIR, as below any regular file.
                     return Err(negative_errno(libc::ENOTDIR));
@@ -2515,7 +2515,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
         state.synthetic_proc_nofollow_fds.remove(&fd);
-        state.fdinfo_files.remove(&fd);
         state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
         drop(_transaction);

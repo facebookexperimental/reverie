@@ -312,7 +312,7 @@ fn exec_lookup(state: &LoadedStaticElf, path: &[u8]) -> Result<ExecLookup, i64> 
                     return Err(negative_errno(libc::ENOENT));
                 }
             };
-            if state.proc_inode(guest_fd).is_some() || state.fdinfo_files.contains_key(&guest_fd) {
+            if state.proc_inode(guest_fd).is_some() || state.fdinfo(guest_fd).is_some() {
                 // Synthetic carriers are regular-file descriptions: below one
                 // is ENOTDIR, as below any regular file.
                 return Err(negative_errno(libc::ENOTDIR));
@@ -1552,7 +1552,7 @@ pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
     let args = request.args();
     // Linux consumes only the low 32-bit descriptor word.
     let fd = args[0] as libc::c_int;
-    if let Some(description) = state.fdinfo_files.get(&fd).cloned() {
+    if let Some(description) = state.fdinfo(fd) {
         return Ok(description.read(memory, args, false));
     }
     let Ok(requested_length) = usize::try_from(args[2]) else {
@@ -1707,7 +1707,7 @@ pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
     }
     // Linux consumes only the low 32-bit descriptor word.
     let fd = args[0] as libc::c_int;
-    if let Some(description) = state.fdinfo_files.get(&fd).cloned() {
+    if let Some(description) = state.fdinfo(fd) {
         return description.read(memory, args, true);
     }
     let Ok(requested_length) = usize::try_from(args[2]) else {
@@ -2897,8 +2897,7 @@ fn resolve_sendfile_input(
     // Procfs can look regular, but forwarding it would bypass its deterministic
     // snapshot. Refuse it before the regular/memfd gate, as before. A seq
     // description's empty backing memfd is not its content.
-    if state.fdinfo_files.contains_key(&in_fd) || ensure_fd_not_procfs(in_file.as_raw_fd()).is_err()
-    {
+    if state.fdinfo(in_fd).is_some() || ensure_fd_not_procfs(in_file.as_raw_fd()).is_err() {
         return Err(negative_errno(libc::ENOSYS));
     }
     if !is_regular_host_file(in_file)? {

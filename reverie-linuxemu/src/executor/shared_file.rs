@@ -42,7 +42,7 @@ fn classify_shared_mmap_file(
     capture_output: bool,
 ) -> crate::Result<()> {
     if state.proc_inode(fd).is_some()
-        || state.fdinfo_files.contains_key(&fd)
+        || state.fdinfo(fd).is_some()
         || (capture_output && output_alias(state, fd).is_some())
     {
         return Err(unsupported_mmap("synthetic or captured backing"));

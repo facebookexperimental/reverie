@@ -1230,7 +1230,7 @@ mod procfs_extension_tests {
                 "{setting}: real transfer loses fixed metadata"
             );
             assert!(
-                !executor.state.fdinfo_files.contains_key(&late[0]),
+                !executor.state.fdinfo(late[0]).is_some(),
                 "{setting}: received carrier tracked as fdinfo"
             );
             assert_eq!(
@@ -1543,7 +1543,7 @@ mod procfs_extension_tests {
                 "{setting}: received carrier tracked in proc_files"
             );
             assert!(
-                !executor.state.fdinfo_files.contains_key(&fd),
+                !executor.state.fdinfo(fd).is_some(),
                 "{setting}: received carrier tracked in fdinfo_files"
             );
 

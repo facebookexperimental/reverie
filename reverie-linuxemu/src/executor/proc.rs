@@ -27,7 +27,9 @@ pub(super) fn register_proc_transfer(
     guest_fd: libc::c_int,
     host_fd: RawFd,
 ) -> Result<(libc::dev_t, libc::ino_t), i64> {
-    let description = &state.fdinfo_files[&guest_fd];
+    let description = &state
+        .fdinfo(guest_fd)
+        .expect("a proc transfer names its fdinfo description");
     let proc_inode = state
         .proc_inode(guest_fd)
         .ok_or_else(|| negative_errno(libc::ENOSYS))?;
@@ -308,7 +310,7 @@ pub(super) fn fdinfo_private_carrier_error(
     number: u64,
     args: &[u64; 6],
 ) -> Option<i64> {
-    let is_fdinfo = |raw: u64| state.fdinfo_files.contains_key(&(raw as libc::c_int));
+    let is_fdinfo = |raw: u64| state.fdinfo(raw as libc::c_int).is_some();
     // The backing memfd is never a readable payload for kernel transfer or
     // mmap operations. Scalar read/pread/lseek use seq; vectors retain the
     // existing proc-file ENOSYS boundary in vectored_io. A sendfile input is
@@ -352,7 +354,9 @@ pub(super) fn open_process_proc(
         flags as libc::c_int,
     );
     if result >= 0 {
-        state.fdinfo_files.insert(result as i32, description);
+        state
+            .set_fdinfo(result as i32, Some(description))
+            .expect("an fdinfo description is set on a descriptor the call just installed");
     }
     result
 }

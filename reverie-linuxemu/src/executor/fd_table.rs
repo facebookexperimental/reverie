@@ -250,7 +250,7 @@ impl FileTableState {
                         .and_then(|s| s.guest_pidfd.as_ref())
                         .and_then(std::sync::Weak::upgrade),
                     proc_inode: task.and_then(|s| s.proc_inode),
-                    fdinfo: state.fdinfo_files.get(&fd).cloned(),
+                    fdinfo: task.and_then(|s| s.fdinfo.clone()),
                     object_inode: state.fd_object_inodes.get(&fd).cloned(),
                 },
             );
@@ -543,7 +543,6 @@ impl FileTableState {
                 .all(|fd| slots.contains_key(fd))
             && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
-            && state.fdinfo_files.keys().all(|fd| slots.contains_key(fd))
             && state
                 .fd_object_inodes
                 .keys()
@@ -563,7 +562,7 @@ impl FileTableState {
                         && same(slot.native_poll.as_ref(), task.native_poll.as_ref())
                         && same(slot.pipe_owner.as_ref(), task.pipe_owner.as_ref())
                         && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
-                        && same(slot.fdinfo.as_ref(), state.fdinfo_files.get(fd))
+                        && same(slot.fdinfo.as_ref(), task.fdinfo.as_ref())
                         && same(slot.object_inode.as_ref(), state.fd_object_inodes.get(fd))
                         && match (&slot.guest_pidfd, task.guest_pidfd.as_ref()) {
                             (Some(table), Some(task)) => {
@@ -665,6 +664,7 @@ impl FileTableState {
                         native_poll: slot.native_poll.clone(),
                         guest_pidfd: slot.guest_pidfd.as_ref().map(Arc::downgrade),
                         pipe_owner: slot.pipe_owner.clone(),
+                        fdinfo: slot.fdinfo.clone(),
                     },
                 )
             })
@@ -681,11 +681,6 @@ impl FileTableState {
         state
             .synthetic_proc_nofollow_fds
             .clone_from(&self.synthetic_proc_nofollow_fds);
-        state.fdinfo_files = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.fdinfo.clone().map(|d| (fd, d)))
-            .collect();
         state.fd_object_inodes = self
             .slots
             .iter()
@@ -882,7 +877,7 @@ impl ForkDescriptors {
                 closed_standard_fds: &state.closed_standard_fds,
                 proc_files: &state.proc_files(),
                 synthetic_proc_nofollow_fds: &state.synthetic_proc_nofollow_fds,
-                fdinfo_files: &state.fdinfo_files,
+                fdinfo_files: &state.fdinfo_files(),
                 fd_object_inodes: &state.fd_object_inodes,
             },
         )
@@ -2489,7 +2484,9 @@ pub(super) fn duplicate_fd_at_or_above(
         state.synthetic_proc_nofollow_fds.remove(&fd);
     }
     if let Some(description) = source.fdinfo {
-        state.fdinfo_files.insert(fd, description);
+        state
+            .set_fdinfo(fd, Some(description))
+            .expect("an fdinfo description is set on a descriptor the call just installed");
     }
     drop(_transaction);
     state.file_retirement.retire(retired);
@@ -2521,7 +2518,7 @@ pub(super) fn duplicate_fd(
     let source_alias = output_alias(state, old_fd);
     let source_proc_inode = state.proc_inode(old_fd);
     let source_synthetic_proc_nofollow = state.synthetic_proc_nofollow_fds.contains(&old_fd);
-    let source_fdinfo = state.fdinfo_files.get(&old_fd).cloned();
+    let source_fdinfo = state.fdinfo(old_fd);
     let source_native_poll = native_poll_description(state, old_fd);
     let source_signalfd_mask = signalfd_mask(state, old_fd);
     let source_signalfd_carrier = signalfd_carrier(state, old_fd);
@@ -2606,9 +2603,13 @@ pub(super) fn duplicate_fd(
             state.closed_standard_fds.remove(&new_fd);
         }
         if let Some(description) = source_fdinfo {
-            state.fdinfo_files.insert(new_fd, description);
+            state
+                .set_fdinfo(new_fd, Some(description))
+                .expect("an fdinfo description is set on a descriptor the call just installed");
         } else {
-            state.fdinfo_files.remove(&new_fd);
+            state
+                .set_fdinfo(new_fd, None)
+                .expect("an fdinfo description is cleared on a descriptor the call just installed");
         }
         set_output_alias(state, new_fd, source_alias);
         if let Some(inode) = source_proc_inode {
@@ -2661,7 +2662,9 @@ pub(super) fn duplicate_fd(
                 source_signalfd_carrier,
             );
             if let Some(description) = source_fdinfo {
-                state.fdinfo_files.insert(new_fd as i32, description);
+                state
+                    .set_fdinfo(new_fd as i32, Some(description))
+                    .expect("an fdinfo description is set on a descriptor the call just installed");
             }
             if source_synthetic_proc_nofollow {
                 state

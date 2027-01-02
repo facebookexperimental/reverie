@@ -22,7 +22,7 @@ pub(super) fn sync_filesystem(state: &LoadedStaticElf, raw_fd: u64, capture_outp
         return negative_errno(libc::EBADF);
     }
     if state.proc_inode(fd).is_some()
-        || state.fdinfo_files.contains_key(&fd)
+        || state.fdinfo(fd).is_some()
         || signalfd_mask(state, fd).is_some()
         || (capture_output && output_alias(state, fd).is_some())
     {
