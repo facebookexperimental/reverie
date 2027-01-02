@@ -32964,22 +32964,23 @@ mod tests {
         }
     }
 
-    #[cfg_attr(
-        fbcode_build,
-        ignore = "fbsource-disabled: sandcastle-env: native read(2) ordering differs on the EdenFS test cwd"
-    )]
     #[test]
     fn read_zero_count_descriptor_errors_match_native_ordering() {
+        // The test owns its directory fixture: the process cwd can sit
+        // on a FUSE checkout, whose native directory-read ordering
+        // isn't the kernel-filesystem behaviour this fixture checks.
+        let root = TestDir::new();
+        let root_path = CString::new(root.0.as_os_str().as_bytes()).unwrap();
         for inherited in [false, true] {
             for flags in [
                 libc::O_RDONLY | libc::O_DIRECTORY,
                 libc::O_PATH,
                 libc::O_WRONLY,
             ] {
-                let path = if flags == libc::O_WRONLY {
+                let path: &CStr = if flags == libc::O_WRONLY {
                     c"/dev/null"
                 } else {
-                    c"."
+                    &root_path
                 };
                 // SAFETY: path is terminated and successful open returns a new fd.
                 let host = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) };
@@ -32988,7 +32989,7 @@ mod tests {
                 if flags & libc::O_DIRECTORY != 0 {
                     assert_read_zero_fixture_filesystem(&file);
                 }
-                let mut state = test_state(&std::env::current_dir().unwrap());
+                let mut state = test_state(&root.0);
                 let fd = if inherited {
                     state.stdin = Some(file);
                     0
@@ -33016,7 +33017,7 @@ mod tests {
                 }
             }
         }
-        let mut state = test_state(&std::env::current_dir().unwrap());
+        let mut state = test_state(&root.0);
         let mut memory = read_zero_memory();
         for fd in [u64::MAX, READ_ZERO_HIGH_FD | 0x8000_0003] {
             for address in READ_ZERO_ADDRESSES {
@@ -33326,12 +33327,12 @@ mod tests {
         }
     }
 
-    #[cfg_attr(
-        fbcode_build,
-        ignore = "fbsource-disabled: sandcastle-env: native read(2) ordering differs on the EdenFS test cwd"
-    )]
     #[test]
     fn read_zero_count_numeric_address_policy_preserves_endpoint_ordering() {
+        // The directory fixture lives under /tmp, as in
+        // read_zero_count_descriptor_errors_match_native_ordering: the
+        // process cwd can sit on a FUSE checkout.
+        let root = TestDir::new();
         // These are literal expectations for the existing four-level guest
         // model. A host may admit the higher addresses, so its raw result is
         // deliberately not the oracle for these guest calls. Even the valid
@@ -33388,7 +33389,7 @@ mod tests {
                             Some(unsafe { std::fs::File::from_raw_fd(raw) })
                         }
                         "directory" => {
-                            let file = std::fs::File::open(".").unwrap();
+                            let file = std::fs::File::open(&root.0).unwrap();
                             assert_read_zero_fixture_filesystem(&file);
                             Some(file)
                         }
@@ -33396,7 +33397,7 @@ mod tests {
                         _ => unreachable!(),
                     };
                     let raw = file.as_ref().map(AsRawFd::as_raw_fd);
-                    let mut state = test_state(&std::env::current_dir().unwrap());
+                    let mut state = test_state(&root.0);
                     let fd = if inherited {
                         state.stdin = file;
                         0
