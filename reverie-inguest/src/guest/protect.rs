@@ -997,6 +997,9 @@ fn discard_vfork_completion_locked(pair: &VforkCompletion) {
 /// Threads share the table and need nothing.
 #[cfg(feature = "coordinator-rpc")]
 pub(crate) fn vfork_completion_in_fork_child(own: Option<&VforkCompletion>) {
+    // A grandchild isn't the spawn child its parent was, and the host
+    // marks this child again at this same return when it is one.
+    OWN_SPAWN_WRITING.store(-1, Ordering::Release);
     let _blocked = block_all_signals().ok();
     for index in 0..VFORK_COMPLETION_CAPACITY {
         if own.is_some_and(|pair| pair.writing == index) {
@@ -1022,12 +1025,101 @@ pub(crate) fn vfork_completion_in_fork_child(own: Option<&VforkCompletion>) {
     VFORK_COMPLETION_LIVE.store(live as u32, Ordering::Release);
 }
 
+/// The completion slot this process writes to when it's a spawn-shaped
+/// copying vfork's child, or -1. A slot rather than a number, since a
+/// guest `dup2` can move the end, and one value rather than a table,
+/// since a child has one parent waiting on it however many children of
+/// its own it makes.
+#[cfg(feature = "coordinator-rpc")]
+static OWN_SPAWN_WRITING: AtomicI32 = AtomicI32::new(-1);
+
+/// Marks this fork child as a spawn-shaped one holding `pair`'s writing
+/// end, or clears the mark for every other child. The host calls this at
+/// every fork's return, beside `vfork_completion_in_fork_child`.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn spawn_child_holds(pair: Option<&VforkCompletion>) {
+    OWN_SPAWN_WRITING.store(
+        pair.map_or(-1, |pair| pair.writing as i32),
+        Ordering::Release,
+    );
+}
+
+/// Tells a waiting parent that this spawn child is ending without an
+/// exec, with the one byte that parent's wait reads as that ending.
+///
+/// The child ran on a copy of its parent's memory. glibc's failed
+/// `posix_spawn` writes the errno into memory it believes it shares, so
+/// a parent released by end of file alone would return success for a
+/// program that never ran, and nothing in the run would say so. Until
+/// the pages a child wrote can be copied back, the honest answer is to
+/// end the run by name at the parent, which this byte asks for. An exec
+/// sends nothing: the close-on-exec end closes in the kernel, and the
+/// parent resumes exactly as Linux resumes it. A death no dispatch
+/// sees, such as a fault or an outside signal, still sends nothing, so
+/// this covers every ending the host finalizes and no more.
+///
+/// A write that fails is only retried on `EINTR`, which is the one
+/// answer that says the byte may still go. Anything else, a missing
+/// end included, ends this process by name: carrying on would let the
+/// child's own exit close the socket, and the parent would read that
+/// end of file as the successful exec it wasn't.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn spawn_child_ending_without_exec() {
+    let index = OWN_SPAWN_WRITING.load(Ordering::Acquire);
+    if index < 0 {
+        return;
+    }
+    loop {
+        let fd = VFORK_COMPLETION_SLOTS[index as usize]
+            .fd
+            .load(Ordering::Acquire);
+        if fd < 0 {
+            end_spawn_byte_unsent(None);
+        }
+        let written = crate::r#unsafe::write_descriptor(fd, b"X");
+        if written == 1 {
+            return;
+        }
+        if written != -i64::from(libc::EINTR) {
+            end_spawn_byte_unsent(Some(written));
+        }
+    }
+}
+
+/// Ends the process because a spawn child ending without an exec
+/// couldn't tell its parent, after one line naming that and, when the
+/// write gave one, its errno. `error` is the negated errno the raw
+/// write returned, or a count that wasn't the one byte. Nothing here
+/// allocates, and the line goes out through the terminal report.
+#[cfg(feature = "coordinator-rpc")]
+fn end_spawn_byte_unsent(error: Option<i64>) -> ! {
+    let mut line = crate::guest::support::StackLine::new();
+    line.push_bytes(
+        b"reverie-inguest: a posix_spawn-shaped child ending without execing couldn't \
+          tell its parent",
+    );
+    if let Some(error) = error {
+        line.push_bytes(b" (the write answered ");
+        line.push_signed(error);
+        line.push_bytes(b")");
+    }
+    line.push_bytes(
+        b"; its exit alone would read as a successful exec, so the process ends \
+          rather than letting the parent report success for a program that never ran\n",
+    );
+    crate::trap::inherited_filter::report_terminal_reason(line.as_bytes());
+    crate::r#unsafe::exit_process(crate::trap::inherited_filter::TERMINAL_STATUS)
+}
+
 /// Waits for a copying vfork's child the way Linux does: close this
 /// process's writing end, then read to end of file, which the kernel
 /// delivers when the child's copy closes at its successful exec or its
 /// death. Nothing is reaped, so the guest's own wait still finds its
-/// child. The read loops on `EINTR` and it ignores any byte, since
-/// nobody may write here and a byte isn't a completion.
+/// child. The read loops on `EINTR`. One byte may arrive instead: a
+/// spawn child ending without an exec writes it
+/// (`spawn_child_ending_without_exec`), and that ending ends the run
+/// by name here, because the child's copy holds writes its parent
+/// can't see.
 ///
 /// This returns only at that end of file. A child that had a pair
 /// wasn't marked, so it may exec, and after an exec no other wait
@@ -1117,10 +1209,24 @@ pub(crate) fn wait_for_vfork_completion(pair: &VforkCompletion) {
                 close_vfork_completion_slot(pair.reading);
                 return;
             }
-            result if result > 0 || result == -i64::from(libc::EINTR) => {}
+            result if result > 0 => end_spawn_child_without_exec(),
+            result if result == -i64::from(libc::EINTR) => {}
             result => end_vfork_completion_wait(b"the read failed", Some(result)),
         }
     }
+}
+
+/// Ends the process because a spawn child ended without an exec. This
+/// process may be a spawn child itself, so it tells its own parent
+/// first; without that, an outer parent would resume at end of file
+/// and the run the inner ending should have stopped would carry on.
+#[cfg(feature = "coordinator-rpc")]
+fn end_spawn_child_without_exec() -> ! {
+    spawn_child_ending_without_exec();
+    crate::trap::inherited_filter::report_terminal_reason(
+        b"reverie-inguest: a posix_spawn-shaped child ended without execing, and it ran on a copy of its parent's memory; glibc writes a failed spawn's errno into memory it believes it shares, so the parent can't see it and would report success for a program that never ran, and the process ends rather than giving that wrong answer\n",
+    );
+    crate::r#unsafe::exit_process(crate::trap::inherited_filter::TERMINAL_STATUS)
 }
 
 /// Ends the process because a vfork completion socket can't carry its
@@ -1148,6 +1254,16 @@ fn end_vfork_completion_wait(reason: &[u8], error: Option<i64>) -> ! {
     crate::r#unsafe::exit_process(crate::trap::inherited_filter::TERMINAL_STATUS)
 }
 
+fn vfork_completion_slot_at(fd: libc::c_int) -> Option<usize> {
+    (VFORK_COMPLETION_LIVE.load(Ordering::Acquire) != 0)
+        .then(|| {
+            VFORK_COMPLETION_SLOTS
+                .iter()
+                .position(|slot| slot.fd.load(Ordering::Acquire) == fd)
+        })
+        .flatten()
+}
+
 /// Moves the completion end at `fd` off that number through its slot, or
 /// `None` when no completion end sits there. A table with no free number
 /// refuses with `EBADF`, as a native-exec lease does: giving the socket
@@ -1164,16 +1280,6 @@ fn end_vfork_completion_wait(reason: &[u8], error: Option<i64>) -> ! {
 /// hiding it from its owner. A socket that does survive is recorded
 /// and the guest's call still goes ahead, since that call replaces the
 /// number and `observe_guest_descriptor_change` forgets the record.
-fn vfork_completion_slot_at(fd: libc::c_int) -> Option<usize> {
-    (VFORK_COMPLETION_LIVE.load(Ordering::Acquire) != 0)
-        .then(|| {
-            VFORK_COMPLETION_SLOTS
-                .iter()
-                .position(|slot| slot.fd.load(Ordering::Acquire) == fd)
-        })
-        .flatten()
-}
-
 fn relocate_vfork_completion(fd: libc::c_int) -> Option<Result<(), i64>> {
     vfork_completion_slot_at(fd)?;
     // Without the coordinator RPC no pair is ever made, so no slot is
@@ -5112,6 +5218,67 @@ pub(crate) mod tests {
             assert!(
                 line.contains("an inherited completion end is still open in a fork child"),
                 "the terminal line names the failure: {line:?}"
+            );
+        });
+    }
+
+    /// A spawn child whose ending-without-exec byte can't be written
+    /// ends by name. Closing the writing end under its slot makes the
+    /// write answer `EBADF`, which isn't `EINTR`; carrying on would
+    /// let this child's exit close the socket and its parent read a
+    /// successful exec.
+    #[cfg(feature = "coordinator-rpc")]
+    #[test]
+    fn an_unsent_spawn_byte_ends_the_child_by_name() {
+        crate::run_isolated(
+            crate::isolated_name!(an_unsent_spawn_byte_ends_the_child_by_name),
+            an_unsent_spawn_byte_ends_the_child_by_name_isolated,
+        );
+    }
+
+    #[cfg(feature = "coordinator-rpc")]
+    fn an_unsent_spawn_byte_ends_the_child_by_name_isolated() {
+        in_child_with_soft_nofile(2048, || {
+            let mut report = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                assert_eq!(unsafe { libc::dup2(report[1], 2) }, 2);
+                let pair = vfork_completion_pair(true).expect("a pair");
+                spawn_child_holds(Some(&pair));
+                crate::r#unsafe::close_descriptor(
+                    VFORK_COMPLETION_SLOTS[pair.writing]
+                        .fd
+                        .load(Ordering::Acquire),
+                );
+                spawn_child_ending_without_exec();
+                unsafe { libc::_exit(42) };
+            }
+            crate::r#unsafe::close_descriptor(report[1]);
+            let mut line = Vec::new();
+            loop {
+                let mut bytes = [0_u8; 256];
+                let read = unsafe { libc::read(report[0], bytes.as_mut_ptr().cast(), bytes.len()) };
+                if read <= 0 {
+                    break;
+                }
+                line.extend_from_slice(&bytes[..read as usize]);
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            let line = String::from_utf8_lossy(&line);
+            assert!(
+                libc::WIFEXITED(status)
+                    && libc::WEXITSTATUS(status) == crate::trap::inherited_filter::TERMINAL_STATUS,
+                "child status {status:#x}, line {line:?}"
+            );
+            assert!(
+                line.contains("couldn't tell its parent") && line.contains("-9"),
+                "the terminal line names the failed write: {line:?}"
             );
         });
     }

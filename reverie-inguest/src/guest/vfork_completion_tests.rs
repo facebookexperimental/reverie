@@ -466,6 +466,358 @@ fn a_full_descriptor_table_keeps_the_exit_wait_and_the_named_refusal() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// `posix_spawn`'s clone shape, through the entry the fallback continuation
+// actually uses. A test hasn't got the kernel frame the continuation
+// commits its context to, so the child comes back to the test with that
+// context in hand: the stack pointer in it is the one guest code would
+// resume on, and the child then does the setup and exec a spawn child does.
+
+#[cfg(feature = "rcb-clock")]
+mod spawn {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    static HOST: AtomicU64 = AtomicU64::new(0);
+    pub(super) const RBP_SENTINEL: u64 = 0x5eed_0000_0000_1234;
+
+    unsafe extern "C" fn process(event: *mut core::ffi::c_void) {
+        // SAFETY: dispatch_saved_syscall lends its unique live event for
+        // this call, and the scenario leaked the host it names.
+        unsafe {
+            let host = &*(HOST.load(Ordering::Acquire) as *const Host);
+            host.dispatch(&mut *event.cast::<SyscallEvent>());
+        }
+    }
+
+    fn no_mapping(_: &SyscallEvent) {}
+
+    /// One creation through `dispatch_saved_syscall`, with the saved context
+    /// a hook or the continuation would hand it. Returns the context as the
+    /// entry left it, in whichever process comes back.
+    pub(super) fn dispatch_saved(
+        host: &Host,
+        number: i64,
+        args: [u64; 6],
+        route: SyscallDispatch,
+    ) -> crate::guest::context::RegisterContext {
+        HOST.store(core::ptr::from_ref(host) as u64, Ordering::Release);
+        let mut context = crate::guest::context::RegisterContext::default();
+        context.instruction_pointer = 0x4000_0000;
+        context.stack_pointer = 0x7fff_0000_1000;
+        context.rdi = args[0];
+        context.rsi = args[1];
+        context.rdx = args[2];
+        context.r10 = args[3];
+        context.r8 = args[4];
+        context.r9 = args[5];
+        context.rbp = RBP_SENTINEL;
+        context.rax = number as u64;
+        context.rflags = 0x202;
+        // SAFETY: this thread's own live context and operands, as the
+        // neighbouring dispatch tests arrange.
+        unsafe {
+            crate::guest::installed_tool::dispatch_saved_syscall(
+                &raw mut context,
+                Some(number),
+                route,
+                None,
+                process,
+                no_mapping,
+                None,
+            );
+        }
+        context
+    }
+
+}
+
+#[cfg(feature = "rcb-clock")]
+#[test]
+fn a_spawn_clone3_child_execs_from_its_own_stack_and_releases_the_parent() {
+    crate::run_isolated(
+        crate::isolated_name!(
+            a_spawn_clone3_child_execs_from_its_own_stack_and_releases_the_parent
+        ),
+        || {
+            // The reported path, since a Tool with a creation hook takes it,
+            // and a parent tid output beside the runtime's pidfd.
+            static CREATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            fn counting(creation: PhysicalCreation) -> io::Result<()> {
+                if matches!(creation, PhysicalCreation::Created { .. }) {
+                    CREATED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            let _ = CREATION_HOOK.set(counting);
+            let host = Box::leak(Box::new(host().0));
+            let (ready, release) = (pipe(), pipe());
+            // Glibc's shape on this host, measured by tracing 2.34:
+            // CLONE_VM | CLONE_VFORK, exit signal 17, a stack of the
+            // child's own. Glibc gives its child 0x9000; this one is
+            // larger, because the child here runs the runtime's Rust
+            // dispatch for its exec rather than glibc's setup. The stack
+            // ends three bytes short of alignment, because Linux hands the
+            // child the end of the range exactly as given.
+            let stack = Box::leak(vec![0_u8; 1 << 20].into_boxed_slice());
+            let mut parent_tid = -1_i32;
+            let mut record = [0_u64; 11];
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK | libc::CLONE_PARENT_SETTID) as u64;
+            record[3] = (&raw mut parent_tid) as u64;
+            record[4] = 17;
+            record[5] = stack.as_ptr() as u64;
+            record[6] = (1 << 20) - 3;
+            let context = spawn::dispatch_saved(
+                host,
+                libc::SYS_clone3,
+                [record.as_mut_ptr() as u64, 88, 0, 0, 0, 0],
+                SyscallDispatch::Fallback,
+            );
+            if context.rax == 0 {
+                if context.stack_pointer != record[5] + record[6]
+                    || context.rbp != spawn::RBP_SENTINEL
+                {
+                    die(21);
+                }
+                let result = exec_blocking_shell(host, ready[1], release[0]);
+                die(if result < 0 { 23 } else { 24 });
+            }
+            let child = context.rax as i64;
+            assert!(
+                child > 0,
+                "the parent didn't come back with a child: {child}"
+            );
+            assert_eq!(parent_tid, child as i32, "the parent tid output");
+            assert_eq!(
+                context.stack_pointer, 0x7fff_0000_1000,
+                "the parent keeps its own stack"
+            );
+            let mut byte = [0_u8; 1];
+            read_exact(ready[0], &mut byte);
+            assert_eq!(&byte, b"R");
+            assert!(still_running(child), "the parent waited for the exit");
+            write_all(release[1], b"go\n");
+            wait_exit(child, 7);
+            assert_eq!(CREATED.load(std::sync::atomic::Ordering::Acquire), 1);
+        },
+    );
+}
+
+/// A missing program isn't a success. The child ends without execing, and
+/// the errno glibc would read sits in the child's copy of memory the parent
+/// believes they share, so the run ends by name at the parent's wait. This
+/// is the fallback, not the goal: copying the child's pages back is what
+/// would let the spawn return ENOENT, and the changelog says so.
+#[cfg(feature = "rcb-clock")]
+#[test]
+fn a_spawn_child_whose_exec_fails_ends_the_run_by_name() {
+    crate::run_isolated(
+        crate::isolated_name!(a_spawn_child_whose_exec_fails_ends_the_run_by_name),
+        || {
+            let report = pipe();
+            // SAFETY: an isolated test process forking a waiter it reaps.
+            let waiter = unsafe { libc::fork() };
+            assert!(waiter >= 0);
+            if waiter == 0 {
+                // SAFETY: this child's own pipe end onto its stderr.
+                assert_eq!(unsafe { libc::dup2(report[1], 2) }, 2);
+                let host = Box::leak(Box::new(host().0));
+                let resumed = pipe();
+                let stack = Box::leak(vec![0_u8; 1 << 20].into_boxed_slice());
+                let top = stack.as_ptr() as u64 + (1 << 20);
+                // glibc's shared errno word, as far as a copy can show it.
+                static SHARED_ERRNO: std::sync::atomic::AtomicI32 =
+                    std::sync::atomic::AtomicI32::new(0);
+                let context = spawn::dispatch_saved(
+                    host,
+                    libc::SYS_clone,
+                    [
+                        (libc::CLONE_VM | libc::CLONE_VFORK) as u64 | 17,
+                        top,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    SyscallDispatch::Fallback,
+                );
+                if context.rax == 0 {
+                    // posix_spawnp's child: each name fails with the
+                    // kernel's own ENOENT, the errno goes into memory it
+                    // believes it shares (glibc makes no pipe), and it
+                    // exits 127 through the dispatch. The quiet check
+                    // comes first, so a parent released by the failed
+                    // exec instead of the ending would have written.
+                    for missing in ["/nonexistent-spawn-program", "/also-missing-spawn-program"] {
+                        if exec(host, missing, &["missing"]) != -i64::from(libc::ENOENT) {
+                            die(23);
+                        }
+                    }
+                    SHARED_ERRNO.store(libc::ENOENT, std::sync::atomic::Ordering::Release);
+                    if !quiet_for(resumed[0], 300) {
+                        die(24);
+                    }
+                    dispatch(host, libc::SYS_exit_group, [127, 0, 0, 0, 0, 0]);
+                    die(25);
+                }
+                // The parent came back, which is the wrong answer itself.
+                die(42);
+            }
+            crate::r#unsafe::close_descriptor(report[1]);
+            let mut line = Vec::new();
+            loop {
+                let mut bytes = [0_u8; 256];
+                // SAFETY: this test's pipe and a live buffer.
+                let read = unsafe { libc::read(report[0], bytes.as_mut_ptr().cast(), bytes.len()) };
+                if read <= 0 {
+                    break;
+                }
+                line.extend_from_slice(&bytes[..read as usize]);
+            }
+            let mut status = 0;
+            // SAFETY: waiting for the waiter this test forked.
+            assert_eq!(unsafe { libc::waitpid(waiter, &mut status, 0) }, waiter);
+            let line = String::from_utf8_lossy(&line);
+            assert!(
+                libc::WIFEXITED(status)
+                    && libc::WEXITSTATUS(status) == crate::trap::inherited_filter::TERMINAL_STATUS,
+                "waiter status {status:#x}, line {line:?}"
+            );
+            assert!(
+                line.contains("ended without execing") && line.contains("would report success"),
+                "the terminal line names the ending: {line:?}"
+            );
+        },
+    );
+}
+
+/// A child stack on an installed hook is refused before anything is
+/// created, because the child would otherwise resume inside the patch or
+/// on its parent's stack. In Tool mode the patcher never patches a site
+/// for a fork-family trap, so this is a site another call patched, such as libc's
+/// generic `syscall()`.
+#[cfg(feature = "rcb-clock")]
+#[test]
+fn a_spawn_stack_on_an_installed_hook_is_refused_by_name() {
+    crate::run_isolated(
+        crate::isolated_name!(a_spawn_stack_on_an_installed_hook_is_refused_by_name),
+        || {
+            let host = Box::leak(Box::new(host().0));
+            let stack = Box::leak(vec![0_u8; 0x9000].into_boxed_slice());
+            let mut record = [0_u64; 11];
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            record[4] = 17;
+            record[5] = stack.as_ptr() as u64;
+            record[6] = 0x9000;
+            *LAST_REFUSAL.lock().unwrap() = None;
+            let context = spawn::dispatch_saved(
+                host,
+                libc::SYS_clone3,
+                [record.as_mut_ptr() as u64, 88, 0, 0, 0, 0],
+                SyscallDispatch::InstalledHook,
+            );
+            assert_eq!(context.rax as i64, -i64::from(libc::EOPNOTSUPP));
+            let diagnostic = LAST_REFUSAL.lock().unwrap().expect("a named refusal");
+            assert!(diagnostic.contains("child"), "{diagnostic:?}");
+        },
+    );
+}
+
+/// A record the runtime can't copy doesn't keep its completion pair. Eighty
+/// records with a nonzero tail earn eighty E2BIGs, and a spawn after them
+/// still gets a socket and execs, where a leak of both slots a call would
+/// have used every slot up long before.
+#[cfg(feature = "rcb-clock")]
+#[test]
+fn a_clone3_record_that_cant_be_copied_doesnt_keep_its_completion_pair() {
+    crate::run_isolated(
+        crate::isolated_name!(a_clone3_record_that_cant_be_copied_doesnt_keep_its_completion_pair),
+        || {
+            let host = Box::leak(Box::new(host().0));
+            let stack = Box::leak(vec![0_u8; 1 << 20].into_boxed_slice());
+            let mut record = [0_u64; 16];
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            record[4] = 17;
+            // No stack for the failures, so this dispatch without a saved
+            // context reaches the copy rather than the stack refusal.
+            record[12] = 1; // a nonzero tail, past the 88 bytes Linux knows
+            for call in 0..80 {
+                assert_eq!(
+                    dispatch(
+                        host,
+                        libc::SYS_clone3,
+                        [record.as_mut_ptr() as u64, 128, 0, 0, 0, 0]
+                    ),
+                    -i64::from(libc::E2BIG),
+                    "call {call}"
+                );
+            }
+            record[12] = 0;
+            record[5] = stack.as_ptr() as u64;
+            record[6] = 1 << 20;
+            let (ready, release) = (pipe(), pipe());
+            let context = spawn::dispatch_saved(
+                host,
+                libc::SYS_clone3,
+                [record.as_mut_ptr() as u64, 88, 0, 0, 0, 0],
+                SyscallDispatch::Fallback,
+            );
+            if context.rax == 0 {
+                let result = exec_blocking_shell(host, ready[1], release[0]);
+                die(if result < 0 { 23 } else { 24 });
+            }
+            let child = context.rax as i64;
+            assert!(child > 0, "a spawn after the failures: {child}");
+            let mut byte = [0_u8; 1];
+            read_exact(ready[0], &mut byte);
+            assert!(still_running(child));
+            write_all(release[1], b"go\n");
+            wait_exit(child, 7);
+        },
+    );
+}
+
+#[cfg(feature = "rcb-clock")]
+#[test]
+fn the_fallback_commits_a_spawn_childs_stack_into_its_saved_context() {
+    crate::run_isolated(
+        crate::isolated_name!(the_fallback_commits_a_spawn_childs_stack_into_its_saved_context),
+        || {
+            let host = Box::leak(Box::new(host().0));
+            let (ready, release) = (pipe(), pipe());
+            let stack = Box::leak(vec![0_u8; 0x9000].into_boxed_slice());
+            let mut record = [0_u64; 11];
+            record[0] = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            record[4] = 17;
+            record[5] = stack.as_ptr() as u64;
+            record[6] = 0x9000;
+            let context = spawn::dispatch_saved(
+                host,
+                libc::SYS_clone3,
+                [record.as_mut_ptr() as u64, 88, 0, 0, 0, 0],
+                SyscallDispatch::Fallback,
+            );
+            if context.rax == 0 {
+                if context.stack_pointer != record[5] + record[6] {
+                    die(21);
+                }
+                let result = exec_blocking_shell(host, ready[1], release[0]);
+                die(if result < 0 { 23 } else { 24 });
+            }
+            let child = context.rax as i64;
+            assert!(child > 0, "clone3 failed with {child}");
+            assert_eq!(context.stack_pointer, 0x7fff_0000_1000);
+            let mut byte = [0_u8; 1];
+            read_exact(ready[0], &mut byte);
+            assert!(still_running(child));
+            write_all(release[1], b"go\n");
+            wait_exit(child, 7);
+        },
+    );
+}
+
 /// Every part of a creation the backend doesn't track is refused by its own
 /// name, and every shape Linux itself rejects keeps Linux's errno. The
 /// shapes are the ones this host's kernel was probed with, so a refusal here
@@ -537,10 +889,10 @@ fn spawn_neighbours_are_refused_by_name_and_linuxs_own_shapes_keep_its_errno() {
             let mut fields = spawn_record(vfork);
             fields[4] = 0;
             named(fields, "exit signal is not SIGCHLD");
-            // The shape itself, which the classifier doesn't admit yet.
-            // Its neighbours keep their own names above, so admitting it
-            // later can't quietly take one of them with it.
-            named(spawn_record(vfork), "neither a plain fork nor a copying vfork");
+            let mut fields = spawn_record(vfork);
+            fields[5] = NativeIsa::CLONE3_STACK_USER_LIMIT - 4096;
+            fields[6] = 8192;
+            named(fields, "this architecture's user limit");
             named(spawn_record(0), "neither a plain fork nor a copying vfork");
 
             // An unknown flag is refused by name before any other rule,

@@ -11,14 +11,13 @@
 //! the guest runtime's architecture facts.
 
 use core::arch::global_asm;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
 use std::io;
 
 use super::InstructionCapabilities;
 use super::InstructionResult;
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::AtomicU64;
-use core::sync::atomic::Ordering;
-
 use super::Isa;
 use crate::guest::event::InstructionEventKind;
 use crate::guest::event::InstructionSubscriptions;
@@ -275,6 +274,7 @@ impl Isa for X86_64 {
 
     const SYSCALL_LEN: u64 = 2;
     const SYSCALL_INSN: &'static [u8] = &[0x0f, 0x05];
+    const CLONE3_STACK_USER_LIMIT: u64 = (1 << 47) - 4096;
 
     fn syscall_number(context: &RegisterContext) -> i64 {
         context.rax as i64
@@ -312,6 +312,10 @@ impl Isa for X86_64 {
 
     fn stack_pointer(context: &RegisterContext) -> u64 {
         context.stack_pointer
+    }
+
+    fn set_stack_pointer(context: &mut RegisterContext, value: u64) {
+        context.stack_pointer = value;
     }
 
     fn context_from_saved(saved: &SavedState, instruction: u64) -> RegisterContext {

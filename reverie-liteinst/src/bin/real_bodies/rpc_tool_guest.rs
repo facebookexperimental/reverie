@@ -3062,7 +3062,10 @@ fn clock_and_vdso_guest(path: &Path) {
 
 fn unsubscribed_lifecycle_guest(path: &Path) -> ! {
     unsafe { reverie_liteinst::install_tool::<UnsubscribedLifecycleTool>(path) }.unwrap();
-    let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+    // Shared memory without the parent's suspension, which no route
+    // admits. CLONE_VM | CLONE_VFORK was this test's shape until the
+    // host admitted posix_spawn's clone, and a child there now runs.
+    let flags = libc::CLONE_VM | libc::SIGCHLD;
     let result = unsafe { libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) };
     assert_eq!(result, -1);
     assert_eq!(

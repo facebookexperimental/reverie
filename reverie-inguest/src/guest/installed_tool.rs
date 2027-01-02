@@ -581,6 +581,18 @@ pub unsafe fn dispatch_saved_syscall(
     if let Some(output) = guest_pkru {
         *output = event.guest_pkru;
     }
+    // A copying vfork's child resumes on the stack the guest named, and
+    // this is where it takes that stack up: its birth is finished, the Tool
+    // has seen it, and the callback guard above is dropped. Only the
+    // fallback can be holding one, since the host refuses a child stack
+    // on every other dispatch before it creates anything, and the
+    // fallback commits the whole context to the frame the kernel returns
+    // through, so writing the stack pointer there is enough.
+    if let Some(stack) = super::host::take_copying_vfork_child_stack()
+        && matches!(dispatch, SyscallDispatch::Fallback)
+    {
+        NativeIsa::set_stack_pointer(context, stack);
+    }
     if leave_rcb_handler().is_err() {
         unsafe { exit_now(122) };
     }

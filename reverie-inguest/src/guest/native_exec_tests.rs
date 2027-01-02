@@ -85,6 +85,30 @@ impl Tool for ModelTool {
             self.calls.lock().unwrap().push("rollback");
             return Ok(-i64::from(errno.into_raw()));
         }
+        if self.mode == 23 {
+            // Copying-vfork injections: vfork itself and posix_spawn's
+            // clone shape must refuse by name while this route is admitted,
+            // rather than ride the ordinary copying forward past it.
+            let spawn = (libc::SIGCHLD | libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+            for call in [
+                syscall(crate::arch::SYS_VFORK.expect("vfork number"), [0; 6]),
+                syscall(libc::SYS_clone, [spawn, 0x1000, 0, 0, 0, 0]),
+            ] {
+                let errno = guest.inject(call).await.unwrap_err();
+                let refusal = guest.take_unsupported_refusal();
+                assert_eq!(errno, Errno::EOPNOTSUPP);
+                assert!(
+                    refusal
+                        .expect("named copying-vfork refusal")
+                        .diagnostic
+                        .contains("does not arm a copying vfork")
+                );
+                self.returned.lock().unwrap().push((errno, refusal));
+            }
+            *guest.thread_state_mut() = (3, 1);
+            self.calls.lock().unwrap().push("rollback");
+            return Ok(-i64::from(Errno::EOPNOTSUPP.into_raw()));
+        }
         if self.mode == 22 {
             // Refused-first probe: an AT_EMPTY_PATH injection against a
             // plain-path original, then the exact original. Both must
@@ -519,14 +543,14 @@ fn run_model_watched(
     }
     let number = if mode == 10 {
         libc::SYS_getpid
-    } else if mode == 21 {
+    } else if matches!(mode, 21 | 23) {
         libc::SYS_clone
     } else if original_execve {
         libc::SYS_execve
     } else {
         libc::SYS_execveat
     };
-    let args = if mode == 21 {
+    let args = if matches!(mode, 21 | 23) {
         [0x7d0f11, 0, 0, 0, 0, 0]
     } else if original_execve {
         [0x1000, 0x2000, 0x3000, 0, 0, 0]
@@ -560,7 +584,8 @@ fn run_model_watched(
         assert_eq!(event.guest_pkru, Some(0));
     }
     let results = returned.lock().unwrap();
-    assert_eq!(results.len(), 1);
+    // Mode 23 injects two creations, and each has to answer.
+    assert_eq!(results.len(), if mode == 23 { 2 } else { 1 });
     let (errno, refusal) = results[0];
     assert_eq!(event.result, -i64::from(errno.into_raw()));
     assert_eq!(
@@ -641,6 +666,17 @@ fn run_model_watched(
         let log = calls.lock().unwrap();
         assert!(log.contains(&"capture-old"));
         assert!(!log.contains(&"native-prepare"));
+        assert_eq!(log.last(), Some(&"rollback"));
+    } else if mode == 23 {
+        assert_eq!(errno, Errno::EOPNOTSUPP);
+        let refusal = refusal.expect("named copying-vfork refusal");
+        assert_eq!(
+            refusal.operation,
+            reverie::UnsupportedOperation::ThreadCreation
+        );
+        assert!(refusal.diagnostic.contains("does not arm a copying vfork"));
+        assert_eq!(results[1], results[0], "vfork and posix_spawn's shape");
+        let log = calls.lock().unwrap();
         assert_eq!(log.last(), Some(&"rollback"));
     } else if mode == 21 {
         assert_eq!(errno, Errno::EOPNOTSUPP);
@@ -940,6 +976,10 @@ fn clone_refusal_names_admitted_final_step_only_when_admitted_isolated() {
     );
     isolated(
         || run_model(21, false, true, false, SyscallDispatch::Fallback),
+        0,
+    );
+    isolated(
+        || run_model(23, false, true, true, SyscallDispatch::Fallback),
         0,
     );
 }

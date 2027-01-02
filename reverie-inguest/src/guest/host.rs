@@ -591,6 +591,32 @@ thread_local! {
     static LOCAL_DISPATCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// The guest stack this thread must resume on when its in-flight
+    /// dispatch ends, set only in the child of a copying `CLONE_VM |
+    /// CLONE_VFORK` clone that named a stack. The child itself is a
+    /// copy-on-write fork, so every runtime act of its birth runs on the
+    /// copy of the parent's stack; the stack the guest named is taken up
+    /// only at the return to guest code, where
+    /// `installed_tool::dispatch_saved_syscall` owns the saved context it
+    /// resumes from. It is per-thread, and a thread runs one dispatch at a
+    /// time, so no sibling can take another dispatch's stack. A dispatch
+    /// clears it on entry, so one a direct caller left behind (a test that
+    /// drives `ToolHost::dispatch` itself) cannot reach a later guest call.
+    /// Const no-drop TLS, for the reasons `COMMITTED_STACKS` gives.
+    static COPYING_VFORK_CHILD_STACK: core::cell::Cell<Option<u64>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Take the guest stack the dispatch that just ran left for its return to
+/// guest code, if that dispatch created this process as the child of a
+/// copying vfork clone.
+pub(crate) fn take_copying_vfork_child_stack() -> Option<u64> {
+    COPYING_VFORK_CHILD_STACK
+        .try_with(|stack| stack.take())
+        .unwrap_or(None)
+}
+
 /// One in-flight dispatch, counted so install/initial-image flows can
 /// prove no Tool callback is active without relying on lock failure.
 struct ActiveDispatch<'a, T: Tool, R: HostRuntime> {
@@ -1908,6 +1934,9 @@ where
         // The refusal identity describes this dispatch's terminal
         // result only; never carry a reused event's stale name.
         event.unsupported_refusal = None;
+        // Nor a child stack: only a creation in this dispatch may leave one
+        // for the return to guest code.
+        let _ = take_copying_vfork_child_stack();
         if self.native_threads.is_some() {
             fatal(126);
         }
@@ -2030,9 +2059,28 @@ where
                 return;
             }
             if let Some(kind) = process_creation(number, args) {
+                if let Some(refusal) = guest.native_copying_vfork_refusal(kind) {
+                    record_refused_process_creation(kind);
+                    guest.event.unsupported_refusal = Some(refusal);
+                    guest.event.result = -i64::from(refusal.errno.into_raw());
+                    return;
+                }
                 guest.prepare_fork_parent_state();
-                let result =
-                    forward_process_creation(number, args, kind, Some(&mut guest.event.guest_pkru));
+                let can_place = dispatch_can_place_a_child_stack(guest.event);
+                let result = match forward_process_creation(
+                    number,
+                    args,
+                    kind,
+                    can_place,
+                    Some(&mut guest.event.guest_pkru),
+                ) {
+                    Ok(result) => result,
+                    Err(refusal) => {
+                        guest.event.unsupported_refusal = Some(refusal);
+                        guest.event.result = -i64::from(refusal.errno.into_raw());
+                        return;
+                    }
+                };
                 if result == 0 {
                     let parent_state = guest.take_fork_parent_state();
                     drop(guest);
@@ -2740,6 +2788,14 @@ fn finish_tool_exit<T: Tool + 'static, R: HostRuntime>(
     // callback lazily open a second connection for the same process,
     // which the coordinator admits as a second process connection.
     rpc.close_current_thread();
+    if process_exit {
+        // Every ending the host finalizes comes through here, an exit
+        // syscall on any route and a staged signal death alike, and the
+        // callbacks have already run. A spawn child still holding its
+        // completion end never execed, since an exec would have closed
+        // that end in the kernel and replaced this image with it.
+        super::protect::spawn_child_ending_without_exec();
+    }
 }
 
 struct ToolExitContext {
@@ -3481,6 +3537,29 @@ impl<T: Tool, R: HostRuntime> InGuest<'_, T, R> {
         None
     }
 
+    /// The named refusal for a copying vfork while the native exec
+    /// route is admitted. That route arms no child of its own, so a
+    /// `vfork` or `posix_spawn`'s clone shape can't ride the ordinary
+    /// copying forward past it; a plain fork still can, since the fork
+    /// child runs the ordinary lifecycle. Every route that forwards a
+    /// process creation asks here, whatever runtime drives it.
+    fn native_copying_vfork_refusal(
+        &self,
+        kind: ProcessCreation,
+    ) -> Option<reverie::UnsupportedRefusal> {
+        #[cfg(feature = "exec-native-injection")]
+        if kind == ProcessCreation::CopyingVfork && self.native_exec_route_active {
+            return Some(reverie::UnsupportedRefusal::new(
+                reverie::UnsupportedOperation::ThreadCreation,
+                Errno::EOPNOTSUPP,
+                "the admitted native exec route does not arm a copying vfork: \
+                 vfork and posix_spawn's clone shape are refused at the final step",
+            ));
+        }
+        let _ = kind;
+        None
+    }
+
     /// Move this view's stored refusal onto the outward event.
     /// Only for terminal routes whose result IS that refusal and
     /// where no live Tool callback remains to take it from the
@@ -3768,10 +3847,14 @@ enum ProcessCreation {
     /// `fork`, or a `clone`/`clone3` with only the tid-output flags, exit
     /// signal SIGCHLD and no stack.
     Fork,
-    /// `vfork` itself, which the runtime performs as a copy-on-write fork
-    /// whose parent waits on the completion socket until the child execs or
-    /// dies. `posix_spawn`'s `CLONE_VM | CLONE_VFORK` shape isn't admitted
-    /// here yet; it takes this same kind when it is.
+    /// A copying vfork: `vfork` itself, or `posix_spawn`'s clone shape,
+    /// `CLONE_VM | CLONE_VFORK` with exit signal SIGCHLD and, in the usual
+    /// case, a stack of the child's own. The child never shares the
+    /// parent's memory physically. It runs on a copy, and the parent waits
+    /// on the completion socket until the child execs or dies, exactly as a
+    /// `vfork` parent waits. What the copy cannot give the guest stays
+    /// stated wherever this limit is documented: memory the child writes
+    /// before it execs is its own copy, so the parent never sees it.
     CopyingVfork,
 }
 
@@ -3795,19 +3878,33 @@ fn process_creation(number: i64, args: [u64; 6]) -> Option<ProcessCreation> {
     clone_process_creation(args[0], args[1])
 }
 
-/// The legacy `clone` half, which is the plain-fork subset it always was:
-/// only the tid-output flags, exit signal SIGCHLD and no stack. `flags`
-/// carries the exit signal in its low byte; Linux takes only the low 32
-/// bits, but a call with anything above them is refused by name rather
-/// than quietly truncated, as the subset always refused it.
+/// The legacy `clone` half. `args[0]` carries the exit signal in its low
+/// byte; Linux takes only the low 32 bits, but a call with anything above
+/// them is refused by name rather than quietly truncated, as the plain-fork
+/// subset always refused it.
+///
+/// A copying vfork may carry `CLONE_PARENT_SETTID`, whose write the kernel
+/// makes in the parent's memory either way, and nothing else. It may not
+/// carry a child tid output: with shared memory the parent would read the
+/// child's tid, or the zero its exit leaves, and a copy gives it neither.
+/// `CLONE_SETTLS` is refused too, because the child's birth runs the
+/// runtime on the thread pointer it inherited. The exit signal must be
+/// SIGCHLD, because Linux treats a child without it as a clone child, which
+/// the exit-only `waitid` behind a missing completion socket doesn't see.
 fn clone_process_creation(flags: u64, stack: u64) -> Option<ProcessCreation> {
     const SIGNAL_MASK: u64 = 0xff;
+    if flags & SIGNAL_MASK != libc::SIGCHLD as u64 {
+        return None;
+    }
+    let flags = flags & !SIGNAL_MASK;
     let tid_outputs =
         (libc::CLONE_CHILD_CLEARTID | libc::CLONE_CHILD_SETTID | libc::CLONE_PARENT_SETTID) as u64;
-    (stack == 0
-        && flags & SIGNAL_MASK == libc::SIGCHLD as u64
-        && flags & !(SIGNAL_MASK | tid_outputs) == 0)
-        .then_some(ProcessCreation::Fork)
+    if stack == 0 && flags & !tid_outputs == 0 {
+        return Some(ProcessCreation::Fork);
+    }
+    let vfork = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+    (flags == vfork || flags == vfork | libc::CLONE_PARENT_SETTID as u64)
+        .then_some(ProcessCreation::CopyingVfork)
 }
 
 /// Read up to the first 88 bytes (eleven words) of a guest
@@ -3884,14 +3981,25 @@ fn creation_call_kind(
 }
 
 /// Records a creation the runtime turned away by name, as what the
-/// call asked for. Every route that refuses one calls this exactly
-/// once: the guard records
+/// call asked for. Every route that refuses one calls this or
+/// [`record_refused_process_creation`] exactly once: the guard records
 /// its own refusals, and a refusal in front of the guard would
 /// otherwise leave no call in the table at all.
 fn record_refused_creation(number: i64, args: [u64; 6]) {
     if let Some(kind) = creation_call_kind(number, args) {
         crate::fork::lifecycle_table::refused(kind);
     }
+}
+
+/// [`record_refused_creation`] for a creation that was already
+/// classified, so its record can't disagree with the classification
+/// the refusal turned on.
+fn record_refused_process_creation(kind: ProcessCreation) {
+    use reverie::provider::lifecycle::CallKind;
+    crate::fork::lifecycle_table::refused(match kind {
+        ProcessCreation::Fork => CallKind::Fork,
+        ProcessCreation::CopyingVfork => CallKind::Vfork,
+    });
 }
 
 /// How one guest creation call is admitted. Thread admission (see
@@ -3903,8 +4011,9 @@ fn record_refused_creation(number: i64, args: [u64; 6]) {
 enum CreationAdmission {
     /// The existing plain-fork subset.
     PlainFork,
-    /// `vfork`, performed as a copy-on-write fork whose parent waits on
-    /// the completion socket ([`ProcessCreation::CopyingVfork`]).
+    /// `vfork`, or `posix_spawn`'s `CLONE_VM | CLONE_VFORK` clone shape,
+    /// performed as a copy-on-write fork whose parent waits on the
+    /// completion socket ([`ProcessCreation::CopyingVfork`]).
     CopyingVfork,
     /// A `CLONE_THREAD` creation the runtime can track: performed
     /// through the thread-birth trampoline so the new thread's first
@@ -4023,8 +4132,8 @@ const KNOWN_CLONE3_FLAGS: u64 = (libc::CLONE_VM
 ///
 /// A stack whose end passes the five-level user limit is refused under either
 /// paging mode. One between the limits isn't decided here, because the
-/// paging mode isn't known; the named refusal covers it here, and a
-/// thread birth lets the kernel's own answer stand.
+/// paging mode isn't known; an admitted copying vfork refuses it by name,
+/// and a thread birth lets the kernel's own answer stand.
 fn clone3_linux_rejects(fields: &[u64; 11], size: u64) -> bool {
     let (flags, exit_signal) = (fields[0], fields[4]);
     let (stack, stack_size) = (fields[5], fields[6]);
@@ -4112,19 +4221,85 @@ fn creation_admission(number: i64, args: [u64; 6]) -> CreationAdmission {
 }
 
 /// Which process creation `struct clone_args` fields (at least its first 88
-/// bytes, as eleven words) describe, if the runtime performs it. That's the
-/// plain-fork subset it always was: only the tid-output flags, exit signal
-/// SIGCHLD, no stack, and nothing in the later fields (set_tid,
-/// set_tid_size, cgroup).
+/// bytes, as eleven words) describe, if the runtime performs it.
+///
+/// The plain-fork subset is what it always was: only the tid-output
+/// flags, exit signal SIGCHLD, no stack, and nothing in the later fields
+/// (set_tid, set_tid_size, cgroup). The copying vfork is `posix_spawn`'s
+/// shape beside
+/// it, and `clone_process_creation` gives the reasons for the flags it
+/// refuses. Its stack is a range, and Linux returns the child with its stack
+/// pointer at the end of that range exactly as given, unaligned stack
+/// included. A range whose end passes the architecture's own user limit
+/// (`Isa::CLONE3_STACK_USER_LIMIT`) isn't admitted: Linux refuses it under
+/// the addressing mode that limit names, and the copy would otherwise
+/// create a child where Linux gave EINVAL. No stack at all is
+/// admitted, because Linux then returns the child on the parent's own stack
+/// pointer, which a copy holds already.
 fn clone_args_process_creation(fields: &[u64]) -> Option<ProcessCreation> {
+    if fields[4] != libc::SIGCHLD as u64 || fields[8..11].iter().any(|field| *field != 0) {
+        return None;
+    }
+    let flags = fields[0];
     let tid_outputs =
         (libc::CLONE_CHILD_CLEARTID | libc::CLONE_CHILD_SETTID | libc::CLONE_PARENT_SETTID) as u64;
-    (fields[0] & !tid_outputs == 0
-        && fields[4] == libc::SIGCHLD as u64
-        && fields[5] == 0
-        && fields[6] == 0
-        && fields[8..11].iter().all(|field| *field == 0))
-        .then_some(ProcessCreation::Fork)
+    if flags & !tid_outputs == 0 && fields[5] == 0 && fields[6] == 0 {
+        return Some(ProcessCreation::Fork);
+    }
+    let vfork = (libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+    if flags != vfork && flags != vfork | libc::CLONE_PARENT_SETTID as u64 {
+        return None;
+    }
+    let stack_admitted = fields[5] == 0 && fields[6] == 0
+        || (fields[5] != 0
+            && fields[6] != 0
+            && fields[5]
+                .checked_add(fields[6])
+                .is_some_and(|end| end <= NativeIsa::CLONE3_STACK_USER_LIMIT));
+    stack_admitted.then_some(ProcessCreation::CopyingVfork)
+}
+
+/// The guest stack a copying vfork's child resumes on, from the arguments
+/// that actually ran: `clone`'s stack pointer as given, or the end of
+/// `clone3`'s range. `None` where the guest named no stack, and then the
+/// child keeps the parent's stack pointer, as Linux leaves it.
+fn copying_vfork_child_stack(number: i64, args: [u64; 6], fields: Option<&[u64]>) -> Option<u64> {
+    let stack = match fields {
+        Some(fields) => (fields[5] != 0).then(|| fields[5] + fields[6]),
+        None if number == libc::SYS_clone => (args[1] != 0).then_some(args[1]),
+        None => None,
+    };
+    stack.filter(|stack| *stack != 0)
+}
+
+/// Whether this dispatch can put a copying vfork's child on the stack the
+/// guest named. It needs the saved register context the child resumes from,
+/// and a return path that honors a stack pointer written into it without
+/// resuming the child inside a patch.
+///
+/// Only the fallback continuation qualifies, on either architecture,
+/// because it commits the whole context to the frame the kernel returns
+/// through. An installed hook doesn't, for two reasons that each suffice.
+/// Its trampoline derives the guest's stack pointer from where it built
+/// its frame and treats the saved one as metadata, so returning through
+/// it would put the child on its parent's stack. Resuming the child
+/// directly instead would start it just past the `syscall` instruction,
+/// and at a patched site a five-byte jump covers that address: in
+/// glibc's `clone` those bytes are `syscall` and `test`, so the child
+/// would execute the jump's displacement. In Tool mode the patcher
+/// therefore never patches a site for a fork-family trap, which
+/// sends the usual spawn through the continuation; a site another call
+/// patched before, such as libc's generic `syscall()`, still arrives as a
+/// hook, and a child stack there is refused by name before anything is
+/// created. A trap event has no return path of its own.
+///
+/// Newborn threads resume at that same address past the `syscall`
+/// (`forward_thread_creation`), so a thread created from a site another
+/// call patched carries the second problem still. That belongs to the
+/// threads work, which has to settle it before it turns threads on;
+/// this change doesn't fix it.
+fn dispatch_can_place_a_child_stack(event: &SyscallEvent) -> bool {
+    event.context != 0 && matches!(event.dispatch, SyscallDispatch::Fallback)
 }
 
 /// The named refusal for a creation this dispatch won't perform, if
@@ -4191,6 +4366,12 @@ fn unsupported_creation_refusal(
         }
     }
     let copying = has(libc::CLONE_VM as u64) && has(libc::CLONE_VFORK as u64);
+    let stack_past_the_limit = fields.is_some_and(|fields| {
+        fields[5] != 0
+            && fields[5]
+                .checked_add(fields[6])
+                .is_some_and(|end| end > NativeIsa::CLONE3_STACK_USER_LIMIT)
+    });
     let reason: &'static str = if fields.is_some() && flags & !KNOWN_CLONE3_FLAGS != 0 {
         "the clone3 record carries a flag this backend doesn't know, and a newer kernel may \
          give that bit a meaning that creates a child it wouldn't track, so the call isn't \
@@ -4236,6 +4417,10 @@ fn unsupported_creation_refusal(
     {
         "the child would share state with its parent, or take a parent and tracing state, \
          that a copy-on-write fork does not reproduce"
+    } else if stack_past_the_limit {
+        "the clone3 stack ends past this architecture's user limit, where Linux refuses it \
+         under the addressing mode that limit names and may accept it under a wider one, and \
+         the backend does not know which one this host runs"
     } else if exit_signal != libc::SIGCHLD as u64 {
         "the creation's exit signal is not SIGCHLD, so Linux treats the child as a clone \
          child that the backend's own wait would not see"
@@ -4264,6 +4449,32 @@ fn creation_refusal(
     reason: &'static str,
 ) -> reverie::UnsupportedRefusal {
     reverie::UnsupportedRefusal::new(operation, Errno::EOPNOTSUPP, reason)
+}
+
+/// The refusal for a copying vfork whose child stack this dispatch can't
+/// place ([`dispatch_can_place_a_child_stack`]).
+fn child_stack_refusal() -> reverie::UnsupportedRefusal {
+    creation_refusal(
+        reverie::UnsupportedOperation::Clone,
+        "this dispatch has no saved guest context whose stack pointer its return path \
+         honors, so the backend cannot put a copying vfork's child on the stack the guest \
+         named and does not create it on another one",
+    )
+}
+
+/// The refusal for a spawn-shaped copying vfork the runtime couldn't
+/// make a completion socket for. A plain `vfork` keeps its exit-only
+/// wait there, because that wait is what it always had. A spawn child
+/// has no such history, and without the socket the parent couldn't be
+/// told that the child ended without an exec, so a missing program
+/// would read as success.
+fn spawn_without_a_socket_refusal() -> reverie::UnsupportedRefusal {
+    creation_refusal(
+        reverie::UnsupportedOperation::Clone,
+        "the backend couldn't make the completion socket a posix_spawn-shaped child needs, \
+         because the descriptor table or its own slots are full, and without it a child that \
+         ends without execing would read as a spawn that succeeded",
+    )
 }
 
 /// One process creation the guest asked for, as the runtime performed or
@@ -4331,8 +4542,8 @@ pub enum CreationRefusal {
     OutputAliased,
     /// The guest's clone_args changed between the runtime's classification of
     /// the call and its copy (another process sharing that memory), and the
-    /// copy is no longer the creation that was classified. Nothing was
-    /// created.
+    /// copy is no longer the creation that was classified, or it names a
+    /// child stack this dispatch can't place. Nothing was created.
     ArgumentsChanged,
     /// The child exists, but its pidfd is not a pidfs inode or cannot be
     /// read, so it has no birth identity.
@@ -4344,9 +4555,12 @@ pub enum CreationRefusal {
 }
 
 /// Called by the runtime in the creating process only, exactly once for each
-/// process creation the guest asks for (fork, the copying vfork, and the
+/// process creation the guest asks for (fork, the copying vfork in all its
+/// forms, `posix_spawn`'s `CLONE_VM | CLONE_VFORK` clone included, and the
 /// plain-fork forms of clone and clone3), whether it succeeded, failed or was
-/// refused. The call happens synchronously after the physical call returns,
+/// refused. The report carries no flags, so a copying vfork looks like any
+/// other creation here; a Tool that needs the shape reads it from the call
+/// it's handling, before it injects the creation. The call happens synchronously after the physical call returns,
 /// and before the copying vfork's wait or the return to the Tool. For
 /// `Created` the transient pidfd is closed, and its closure confirmed, before
 /// the call. For `Refused` it may still be open (a child that could not be
@@ -4669,17 +4883,25 @@ fn guest_keys_deny_runtime_memory(permissions: Option<u32>) -> bool {
 
 /// Fills `record` with the `clone3` arguments that perform the creation
 /// `number`/`args` with a `CLONE_PIDFD` output at `pidfd`, and returns their
-/// size. Callers have already classified the call as `kind` with
-/// [`process_creation`], and the copy of a `clone3` record is checked as
-/// that same kind before it runs.
+/// size beside the guest stack a copying vfork's child resumes on. Callers
+/// have already classified the call as `kind` with [`process_creation`], and
+/// `can_place_a_stack` says whether this dispatch can honor a stack.
+///
+/// A copying vfork loses `CLONE_VM`, `CLONE_VFORK` and its stack here,
+/// because the physical creation is a copy-on-write fork that must return
+/// in the runtime's own frames. The stack the guest named comes from the
+/// checked copy, so a sibling that rewrote it can't send the child to a
+/// stack nobody checked, and the child takes that stack up only at the
+/// return to guest code.
 fn clone3_record_for(
     number: i64,
     args: [u64; 6],
     kind: ProcessCreation,
+    can_place_a_stack: bool,
     pidfd: u64,
     permissions: Option<u32>,
     record: &mut [u64; CLONE_ARGS_SIZE_LIMIT / 8],
-) -> Result<usize, Unperformed> {
+) -> Result<(usize, Option<u64>), Unperformed> {
     const PIDFD: u64 = libc::CLONE_PIDFD as u64;
     const SIGNAL_MASK: u64 = 0xff;
     const SIZE_VER0: usize = 64;
@@ -4689,13 +4911,14 @@ fn clone3_record_for(
     // clone below), so this arm is selected by value, not pattern.
     if Some(number) == crate::arch::SYS_FORK || Some(number) == crate::arch::SYS_VFORK {
         record[..8].copy_from_slice(&[PIDFD, pidfd, 0, 0, libc::SIGCHLD as u64, 0, 0, 0]);
-        return Ok(SIZE_VER0);
+        return Ok((SIZE_VER0, None));
     }
     let fields: [u64; 8] = match number {
         // Legacy clone(flags, stack, parent_tid, child_tid, tls): the CSIGNAL
         // byte becomes exit_signal, and each TID output keeps its own
-        // destination, separate from the pidfd output. The plain-fork subset
-        // has no stack and no CLONE_SETTLS.
+        // destination, separate from the pidfd output. Neither subset has
+        // CLONE_SETTLS, and a copying vfork's stack is handed back rather
+        // than given to the kernel.
         libc::SYS_clone => {
             let flags = args[0];
             let child_tid_flags = (libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID) as u64;
@@ -4710,7 +4933,7 @@ fn clone3_record_for(
                 0
             };
             [
-                (flags & !SIGNAL_MASK) | PIDFD,
+                (flags & !SIGNAL_MASK & !(libc::CLONE_VM | libc::CLONE_VFORK) as u64) | PIDFD,
                 pidfd,
                 child_tid,
                 parent_tid,
@@ -4731,14 +4954,20 @@ fn clone3_record_for(
             if clone_args_process_creation(&record[..]) != Some(kind) {
                 return Err(Unperformed::Refused(CreationRefusal::ArgumentsChanged));
             }
-            record[0] |= PIDFD;
+            let stack = copying_vfork_child_stack(number, args, Some(&record[..]));
+            if stack.is_some() && !can_place_a_stack {
+                return Err(Unperformed::Refused(CreationRefusal::ArgumentsChanged));
+            }
+            record[0] = (record[0] & !(libc::CLONE_VM | libc::CLONE_VFORK) as u64) | PIDFD;
             record[1] = pidfd;
-            return Ok(size);
+            record[5] = 0;
+            record[6] = 0;
+            return Ok((size, stack));
         }
         _ => unreachable!("process_creation accepts only fork, vfork, clone and clone3"),
     };
     record[..fields.len()].copy_from_slice(&fields);
-    Ok(SIZE_VER0)
+    Ok((SIZE_VER0, copying_vfork_child_stack(number, args, None)))
 }
 
 /// Copies the guest's `clone_args` (`size` bytes at `address`) into `record`,
@@ -4923,14 +5152,17 @@ fn report_creation(hook: PhysicalCreationHook, creation: PhysicalCreation) {
 }
 
 /// Performs one creation as clone3 with the runtime's CLONE_PIDFD output,
-/// and reports it to `hook`. Never runs the guest's call another way.
+/// and reports it to `hook`. Never runs the guest's call another way. The
+/// guest stack a copying vfork's child resumes on comes back beside the
+/// result, in both processes; only the child uses it.
 fn reported_creation(
     hook: PhysicalCreationHook,
     number: i64,
     args: [u64; 6],
     kind: ProcessCreation,
+    can_place_a_stack: bool,
     guest_pkru: Option<&mut Option<u32>>,
-) -> i64 {
+) -> (i64, Option<u64>) {
     let permissions = guest_pkru.as_ref().and_then(|value| **value);
     let refuse = |refusal, child| {
         report_creation(hook, PhysicalCreation::Refused { refusal, child });
@@ -4950,10 +5182,11 @@ fn reported_creation(
     let pidfd_word = pidfd_output as *mut libc::c_int;
     unsafe { pidfd_word.write_volatile(-1) };
     let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
-    let size = match clone3_record_for(
+    let (size, child_stack) = match clone3_record_for(
         number,
         args,
         kind,
+        can_place_a_stack,
         pidfd_output,
         permissions,
         &mut record,
@@ -4966,7 +5199,7 @@ fn reported_creation(
         Ok(built) => built,
         Err(Unperformed::Failed(errno)) => {
             report_creation(hook, PhysicalCreation::Failed { errno });
-            return -i64::from(errno);
+            return (-i64::from(errno), None);
         }
         Err(Unperformed::Refused(refusal)) => {
             refuse(refusal, None);
@@ -4996,7 +5229,7 @@ fn reported_creation(
     if result == 0 {
         // The child, which holds no copy of the pidfd: the kernel installs
         // it in the parent's table only.
-        return 0;
+        return (0, child_stack);
     }
     if result < 0 {
         let errno = (-result) as i32;
@@ -5004,7 +5237,7 @@ fn reported_creation(
             refuse(CreationRefusal::RuntimeError(errno), None);
         }
         report_creation(hook, PhysicalCreation::Failed { errno });
-        return result;
+        return (result, None);
     }
     let pid = result as i32;
     let pidfd = unsafe { pidfd_word.read_volatile() };
@@ -5041,7 +5274,7 @@ fn reported_creation(
             birth_identity,
         },
     );
-    result
+    (result, child_stack)
 }
 
 /// Runtime-owned stack a newborn guest thread runs its admission on
@@ -5942,15 +6175,44 @@ fn forward_clone3_kernel_decides(args: [u64; 6], guest_pkru: Option<&mut Option<
 }
 
 /// Perform one classified process creation, and return the guest's result.
-/// The kind decides the completion socket, the lifecycle record and the
-/// wait, so a route can't classify a creation one way and wait for it
-/// another.
+///
+/// A copying vfork is a copy-on-write fork here in every form it arrives in,
+/// `vfork` and `posix_spawn`'s clone alike, so the runtime never runs in
+/// memory the guest shares with its parent. The parent then waits on the
+/// completion socket, and the child resumes on the stack the guest named
+/// when its dispatch returns to guest code. Memory the child writes before
+/// it execs stays in its copy, where the parent never sees it, and
+/// `posix_spawn` leans on exactly that: glibc makes no pipe, and its
+/// child writes a failed spawn's errno into memory it believes it
+/// shares. A spawn child that ends without an exec therefore ends the
+/// run by name at its parent's wait, rather than reporting success for
+/// a program that never ran. Copying the pages the child wrote back to
+/// the suspended parent is the full fix, and it isn't here: this
+/// runtime has no registry of its own mappings to tell the guest's
+/// pages from the runtime's, and the guest's TLS page holds both.
+///
+/// `Err` holds the refusals that turn on this dispatch and this table
+/// rather than the shape: a child stack the dispatch can't place, and a
+/// spawn shape with no completion socket. Both are named before
+/// anything is created and before the creation hook is asked.
 fn forward_process_creation(
     number: i64,
     args: [u64; 6],
     kind: ProcessCreation,
+    can_place_a_stack: bool,
     guest_pkru: Option<&mut Option<u32>>,
-) -> i64 {
+) -> Result<i64, reverie::UnsupportedRefusal> {
+    if kind == ProcessCreation::CopyingVfork && !can_place_a_stack {
+        let fields = (number == libc::SYS_clone3)
+            .then(|| read_clone3_fields(args[0], args[1]))
+            .flatten();
+        if copying_vfork_child_stack(number, args, fields.as_ref().map(|fields| &fields[..]))
+            .is_some()
+        {
+            record_refused_process_creation(kind);
+            return Err(child_stack_refusal());
+        }
+    }
     let hook = CREATION_HOOK.get().copied();
     // A copying vfork's completion socket, made before the fork on either
     // creation path (`protect::VforkCompletion`). `None` keeps the
@@ -5958,8 +6220,18 @@ fn forward_process_creation(
     let completion = (kind == ProcessCreation::CopyingVfork)
         .then(|| super::protect::vfork_completion_pair(hook.is_some()))
         .flatten();
+    // The spawn shape, as against `vfork` itself. On aarch64 `vfork`
+    // arrives as this same clone shape, so it takes the spawn answers
+    // there too.
+    let spawn = kind == ProcessCreation::CopyingVfork && Some(number) != crate::arch::SYS_VFORK;
+    if spawn && completion.is_none() {
+        record_refused_process_creation(kind);
+        return Err(spawn_without_a_socket_refusal());
+    }
     // The record and the child's slot come before the creation, so the
-    // child can claim its slot from its copy of this memory.
+    // child can claim its slot from its copy of this memory. The
+    // refusals above reserve no child, although each one still
+    // records the call it turned away.
     let recorded = crate::fork::lifecycle_table::begin(
         if kind == ProcessCreation::CopyingVfork {
             reverie::provider::lifecycle::CallKind::Vfork
@@ -5971,8 +6243,8 @@ fn forward_process_creation(
     if let (Some(table), Some((slot, _, _))) = (crate::fork::lifecycle_table::table(), recorded) {
         table.issue_call(slot);
     }
-    let result = if let Some(hook) = hook {
-        reported_creation(hook, number, args, kind, guest_pkru)
+    let (result, child_stack) = if let Some(hook) = hook {
+        reported_creation(hook, number, args, kind, can_place_a_stack, guest_pkru)
     } else {
         'creation: {
             let permissions = guest_pkru.as_ref().and_then(|value| **value);
@@ -5984,13 +6256,14 @@ fn forward_process_creation(
             // memory — in which the fork-child reinit would then rewrite the
             // parent's live locks and counters. The hook path already copies
             // via `clone3_record_for`; this is the same copy without the pidfd
-            // output. A copy that is no longer the creation
+            // output, and it loses a copying vfork's shared-memory flags and
+            // stack for the same reason. A copy that is no longer the creation
             // that was classified, or one the runtime cannot read as Linux
             // would, ends the
             // process exactly like a refused reported creation: the
             // guest racing its own arguments gets no other answer.
             let mut record = [0_u64; CLONE_ARGS_SIZE_LIMIT / 8];
-            let (number, args) = if number == libc::SYS_clone3 {
+            let (number, args, child_stack) = if number == libc::SYS_clone3 {
                 // The runtime's copy carries key 0 and the kernel reads
                 // it under the guest's protection keys (see
                 // `reported_creation`'s ProtectionKeyDenied refusal).
@@ -5999,20 +6272,41 @@ fn forward_process_creation(
                 }
                 match copy_guest_clone_args(args[0], args[1], permissions, &mut record) {
                     Ok(size) if clone_args_process_creation(&record) == Some(kind) => {
-                        (number, [record.as_ptr() as u64, size as u64, 0, 0, 0, 0])
+                        let stack = copying_vfork_child_stack(number, args, Some(&record[..]));
+                        if stack.is_some() && !can_place_a_stack {
+                            end_process();
+                        }
+                        record[0] &= !(libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+                        record[5] = 0;
+                        record[6] = 0;
+                        (
+                            number,
+                            [record.as_ptr() as u64, size as u64, 0, 0, 0, 0],
+                            stack,
+                        )
                     }
                     Ok(_) => end_process(),
-                    // The common exit below closes the lifecycle record and
-                    // discards any completion pair, rather than leaving a
-                    // record with a nonzero tail, which earns E2BIG every
-                    // time, to leak what the creation reserved.
+                    // The common exit below discards the completion pair. A
+                    // return from here leaked both slots, and a record with
+                    // a nonzero tail earns E2BIG every time, so enough of
+                    // those calls left no slot for a real vfork.
                     Err(Unperformed::Failed(errno)) => {
-                        break 'creation -i64::from(errno);
+                        break 'creation (-i64::from(errno), None);
                     }
                     Err(Unperformed::Refused(_)) => end_process(),
                 }
+            } else if number == libc::SYS_clone {
+                // Register values only, so nothing here can change under the
+                // check. The copy keeps the tid outputs the kernel makes in the
+                // parent, and loses the memory it would have shared and the
+                // stack it would have returned the runtime on.
+                let stack = copying_vfork_child_stack(number, args, None);
+                let mut args = args;
+                args[0] &= !(libc::CLONE_VM | libc::CLONE_VFORK) as u64;
+                args[1] = 0;
+                (number, args, stack)
             } else {
-                (number, args)
+                (number, args, None)
             };
             // Fork quiescence for the Tool heaps, as in
             // `reported_creation`: hold their locks across the physical
@@ -6040,7 +6334,7 @@ fn forward_process_creation(
             if let Some(output) = guest_pkru {
                 *output = physical.pkru;
             }
-            physical.result
+            (physical.result, child_stack)
         }
     };
     if result == 0 {
@@ -6055,9 +6349,14 @@ fn forward_process_creation(
         // handler that completes in its poll never reaches. This child
         // keeps only its own vfork's writing end, if it has one.
         super::protect::vfork_completion_in_fork_child(completion.as_ref());
+        super::protect::spawn_child_holds(spawn.then_some(completion.as_ref()).flatten());
         exec_route::set_copying_vfork_child(
             kind == ProcessCreation::CopyingVfork && completion.is_none(),
         );
+        // The stack waits here rather than in the saved context, which the
+        // Tool's callbacks may still read as the parent's. The dispatch
+        // takes it up at the return to guest code.
+        let _ = COPYING_VFORK_CHILD_STACK.try_with(|stack| stack.set(child_stack));
     }
     if result < 0
         && let Some(pair) = &completion
@@ -6107,7 +6406,7 @@ fn forward_process_creation(
                     continue;
                 }
                 if waited < 0 {
-                    return waited;
+                    return Ok(waited);
                 }
                 break;
             }
@@ -6148,7 +6447,7 @@ fn forward_process_creation(
     }
     #[cfg(all(test, target_arch = "x86_64"))]
     lifecycle_contract_tests::effect_fork(number, result);
-    result
+    Ok(result)
 }
 
 /// The answer to a forwarded seccomp filter install whose program reads the
@@ -7049,10 +7348,27 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
 
         refuse_creation_outside_handler(number, self.in_syscall_handler);
         if let Some(kind) = process_creation(number, raw_args) {
+            if let Some(refusal) = self.native_copying_vfork_refusal(kind) {
+                record_refused_process_creation(kind);
+                self.unsupported_refusal = Some(refusal);
+                return Err(refusal.errno);
+            }
             let parent_tid = self.tid;
             let parent_pid = self.pid;
             self.prepare_fork_parent_state();
-            let result = forward_process_creation(number, raw_args, kind, None);
+            let result = match forward_process_creation(
+                number,
+                raw_args,
+                kind,
+                dispatch_can_place_a_child_stack(self.event),
+                None,
+            ) {
+                Ok(result) => result,
+                Err(refusal) => {
+                    self.unsupported_refusal = Some(refusal);
+                    return Err(refusal.errno);
+                }
+            };
             if result == 0 {
                 let child_tid = raw_pid(libc::SYS_gettid);
                 let child_pid = raw_pid(libc::SYS_getpid);
@@ -7125,10 +7441,10 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             // Admitted route, final-step refusal: admission plumbing is
             // consulted, but no thread is armed yet, so creation still
             // refuses by typed name rather than running unmediated or
-            // crashing. The creations the runtime performs never reach
-            // this arm, and neither does a shape Linux itself rejects:
-            // `process_creation` forwards the first above, and the kernel
-            // answers the second.
+            // crashing. A plain fork never reaches this arm, and neither
+            // does a shape Linux itself rejects: `process_creation`
+            // forwards the fork above, where a copying vfork already
+            // refused by name while this route is admitted.
             self.unsupported_refusal = Some(reverie::UnsupportedRefusal::new(
                 reverie::UnsupportedOperation::ThreadCreation,
                 Errno::EOPNOTSUPP,
@@ -7447,11 +7763,31 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
         // callback's counted output cut. Result guards below are syscall errno
         // outcomes, not a second tail operation.
         reverie::observe_tail_start(self.tid, tail_number);
-        if let Some(kind) = process_creation(number, args) {
+        let creation = process_creation(number, args);
+        if let Some((kind, refusal)) = creation
+            .and_then(|kind| self.native_copying_vfork_refusal(kind).map(|refusal| (kind, refusal)))
+        {
+            record_refused_process_creation(kind);
+            self.event.unsupported_refusal = Some(refusal);
+            self.tail.set_result(-i64::from(refusal.errno.into_raw()));
+        } else if let Some(kind) = creation {
             let parent_tid = self.tid;
             let parent_pid = self.pid;
             self.prepare_fork_parent_state();
-            let result = forward_process_creation(number, args, kind, None);
+            let result = match forward_process_creation(
+                number,
+                args,
+                kind,
+                dispatch_can_place_a_child_stack(self.event),
+                None,
+            ) {
+                Ok(result) => result,
+                Err(refusal) => {
+                    self.event.unsupported_refusal = Some(refusal);
+                    self.tail.set_result(-i64::from(refusal.errno.into_raw()));
+                    return std::future::pending().await;
+                }
+            };
             if result == 0 {
                 self.tail.set_fork_child(
                     parent_tid,
@@ -13862,7 +14198,8 @@ mod process_owner_tests {
             let mut call = event(number, [0; 6]);
             entered.store(true, Ordering::Release);
             let kind = process_creation(number, [0; 6]).expect("fork or vfork");
-            let result = forward_process_creation(number, [0; 6], kind, None);
+            let result = forward_process_creation(number, [0; 6], kind, false, None)
+                .expect("no child stack to place");
             if result == 0 {
                 // Fork child: the sibling and its held guard do not
                 // exist here. Run the real child finish, then prove
@@ -17430,8 +17767,8 @@ mod tests {
     /// The copied clone3 record is checked as the creation it was classified
     /// as: a copy that asks for CLONE_PIDFD, CLONE_FILES, a stack, another
     /// exit signal or a set_tid isn't a plain fork, whatever the earlier
-    /// classification saw, and neither is `posix_spawn`'s shape, which this
-    /// classifier doesn't admit yet.
+    /// classification saw, and neither is `posix_spawn`'s shape, which is
+    /// its own kind.
     #[test]
     fn a_copied_clone3_record_must_still_be_a_plain_fork() {
         let mut plain = [0_u64; 11];
@@ -17473,15 +17810,35 @@ mod tests {
         spawn[4] = libc::SIGCHLD as u64;
         spawn[5] = 0x10000;
         spawn[6] = 0x9000;
-        assert_eq!(clone_args_process_creation(&spawn), None);
+        assert_eq!(
+            clone_args_process_creation(&spawn),
+            Some(ProcessCreation::CopyingVfork)
+        );
+        // The bound is the architecture's own, and it's inclusive: a stack
+        // ending exactly at the user limit is admitted, and one byte past
+        // it isn't, on x86-64's four-level limit and aarch64's 48-bit one
+        // alike.
+        spawn[5] = NativeIsa::CLONE3_STACK_USER_LIMIT - 0x9000;
+        assert_eq!(
+            clone_args_process_creation(&spawn),
+            Some(ProcessCreation::CopyingVfork),
+            "a stack ending at the architecture's user limit"
+        );
+        spawn[6] += 1;
+        assert_eq!(
+            clone_args_process_creation(&spawn),
+            None,
+            "a stack ending one byte past it"
+        );
     }
 
     /// The injected path classifies exactly the creations it performs: fork
-    /// and vfork always (by syscall number alone), and a legacy clone or a
-    /// clone3 only in the plain-fork subset. `posix_spawn`'s shape is
-    /// classified for a named refusal here, not for forwarding. Only the
-    /// classification is checked here: forwarding a creation from a test
-    /// would fork the test process.
+    /// and vfork always (by syscall number alone), a legacy clone only with
+    /// exit signal SIGCHLD and either the TID-output flags and no stack or
+    /// `posix_spawn`'s `CLONE_VM | CLONE_VFORK`, and a clone3 only from a
+    /// record of one of those shapes. Each accepted shape has a one-flag
+    /// twin the runtime doesn't perform. Only the classification is checked
+    /// here: the spawn tests fork an isolated child for the rest.
     #[test]
     fn injected_creation_classifies_only_the_creations_it_performs() {
         let sigchld = libc::SIGCHLD as u64;
@@ -17550,12 +17907,12 @@ mod tests {
         let spawn = (libc::CLONE_VFORK | libc::CLONE_VM) as u64 | sigchld;
         assert_eq!(
             process_creation(libc::SYS_clone, [spawn, 0x1000, 0, 0, 0, 0]),
-            None,
-            "posix_spawn's shape isn't admitted by the classifier"
+            Some(ProcessCreation::CopyingVfork)
         );
         assert_eq!(
             process_creation(libc::SYS_clone, [spawn, 0, 0, 0, 0, 0]),
-            None
+            Some(ProcessCreation::CopyingVfork),
+            "no stack leaves the child on the parent's stack pointer"
         );
         // clone3 reads its record from this process's memory.
         let mut plain = [0_u64; 11];
@@ -17589,12 +17946,12 @@ mod tests {
 
     /// With thread admission off and no admitted native exec route, the
     /// injected path refuses a creation it won't perform by name, with
-    /// EOPNOTSUPP: a thread this run doesn't admit, `posix_spawn`'s shape,
-    /// which the classifier doesn't admit yet, and a shared-memory clone3.
-    /// No creation reaches the kernel. The creations the runtime does
-    /// perform are classified for forwarding instead
-    /// (`injected_creation_classifies_only_the_creations_it_performs`), so
-    /// this path alone doesn't keep them refused.
+    /// EOPNOTSUPP: a thread this run doesn't admit, `posix_spawn`'s shape in
+    /// a dispatch with no saved context to put its child on the stack it
+    /// named, and a shared-memory clone3. No creation reaches the kernel.
+    /// The creations the runtime does perform are classified for forwarding
+    /// instead (`injected_creation_classifies_only_the_creations_it_performs`),
+    /// so this path alone doesn't keep them refused.
     #[test]
     fn injected_creation_it_wont_perform_is_a_typed_refusal_by_name() {
         use std::future::Future;
@@ -17640,7 +17997,7 @@ mod tests {
                 Sysno::clone,
                 [spawn, 0x1000, 0, 0, 0, 0],
                 reverie::UnsupportedOperation::Clone,
-                "neither a plain fork nor a copying vfork",
+                "no saved guest context",
             ),
             (
                 libc::SYS_clone3,
@@ -18223,13 +18580,18 @@ mod tests {
                     // A plain clone3 forwards and would fork this child, so
                     // the process case shares memory instead. It still
                     // isn't a thread, which is what the old record claimed.
-                    // `posix_spawn`'s shape isn't admitted yet, and its
-                    // refusal still has to record exactly the call it asked
-                    // for: one vfork record, not a thread and not two.
+                    // `posix_spawn`'s shape is performed now, unless the
+                    // child names a stack and this dispatch has no saved
+                    // context to put it there. Both sides still have to
+                    // record exactly the call they asked for.
                     let mut shared = plain;
                     shared[0] = libc::CLONE_VM as u64;
+                    let placed = spawn;
+                    let mut spawn = spawn;
+                    spawn[5] = 0;
+                    spawn[6] = 0;
                     let rpc = perf_reporting_rpc();
-                    for fields in [&thread, &shared, &spawn] {
+                    for fields in [&thread, &shared, &placed, &spawn] {
                         let args = [fields.as_ptr() as u64, 88, 0, 0, 0, 0];
                         let mut event = SyscallEvent {
                             number: libc::SYS_clone3,
@@ -18264,9 +18626,25 @@ mod tests {
                                 core::pin::pin!(reverie::Guest::<()>::inject(&mut guest, syscall));
                             future.as_mut().poll(&mut context)
                         };
-                        assert_eq!(result, Poll::Ready(Err(Errno::EOPNOTSUPP)));
+                        if fields != &spawn {
+                            assert_eq!(result, Poll::Ready(Err(Errno::EOPNOTSUPP)));
+                            continue;
+                        }
+                        // The child's Tool never goes on from here; its
+                        // parent waits for its end, as a vfork parent does.
+                        if result.is_pending() {
+                            crate::r#unsafe::exit_process(0);
+                        }
+                        assert!(matches!(result, Poll::Ready(Ok(1..))), "{result:?}");
+                        let performed = table.call(3).expect("one record for the spawn");
+                        assert_eq!(performed.1, CallKind::Vfork);
+                        assert!(
+                            matches!(table.call_close(3), Some(CallClose::TookEffect(_))),
+                            "{:?}",
+                            table.call_close(3)
+                        );
                     }
-                    assert_eq!(table.used().1, 3, "one record per call");
+                    assert_eq!(table.used().1, 4, "one record per call");
                     for (slot, kind) in [CallKind::Thread, CallKind::Fork, CallKind::Vfork]
                         .into_iter()
                         .enumerate()

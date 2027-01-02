@@ -15,5 +15,6 @@
     rather than the descriptor number alone, which a sibling thread
     can reuse.
   - The child is still a copy-on-write fork, so it doesn't share memory
-    with its parent, and `posix_spawn`'s `CLONE_VM|CLONE_VFORK` shape is
-    still refused at creation.
+    with its parent. `posix_spawn`'s `CLONE_VM|CLONE_VFORK` shape rides
+    the same socket in the entry beside this one, with the limit that
+    copy carries stated there.

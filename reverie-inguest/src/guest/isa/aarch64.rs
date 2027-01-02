@@ -125,6 +125,7 @@ impl Isa for Aarch64 {
 
     const SYSCALL_LEN: u64 = 4;
     const SYSCALL_INSN: &'static [u8] = &[0x01, 0x00, 0x00, 0xd4];
+    const CLONE3_STACK_USER_LIMIT: u64 = 1 << 48;
 
     fn syscall_number(context: &RegisterContext) -> i64 {
         context.regs[8] as i64
@@ -148,6 +149,10 @@ impl Isa for Aarch64 {
 
     fn stack_pointer(context: &RegisterContext) -> u64 {
         context.stack_pointer
+    }
+
+    fn set_stack_pointer(context: &mut RegisterContext, value: u64) {
+        context.stack_pointer = value;
     }
 
     fn context_from_saved(saved: &SavedState, instruction: u64) -> RegisterContext {

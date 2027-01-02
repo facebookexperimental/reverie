@@ -102,6 +102,15 @@ pub trait Isa: Copy + Send + Sync + 'static {
         resume_address.saturating_sub(Self::SYSCALL_LEN)
     }
 
+    /// The end of user memory a `clone3` stack may reach on this
+    /// architecture, at the narrower addressing mode the runtime can meet:
+    /// x86-64's four-level `TASK_SIZE_MAX`, and aarch64's 48-bit
+    /// `TASK_SIZE_64`. A host with wider addresses accepts a stack past it,
+    /// and the runtime doesn't know which mode this host runs, so a copying
+    /// creation refuses one by name rather than creating a child where
+    /// Linux would have given EINVAL.
+    const CLONE3_STACK_USER_LIMIT: u64;
+
     /// The syscall number in a saved register context.
     fn syscall_number(context: &Self::RegisterContext) -> i64;
     /// The six syscall argument registers in a saved register context.
@@ -116,6 +125,9 @@ pub trait Isa: Copy + Send + Sync + 'static {
     fn set_instruction_pointer(context: &mut Self::RegisterContext, value: u64);
     /// The application stack pointer in a saved register context.
     fn stack_pointer(context: &Self::RegisterContext) -> u64;
+    /// Replaces the application stack pointer. Only a copying vfork's
+    /// child needs this, and only where the return path honors it.
+    fn set_stack_pointer(context: &mut Self::RegisterContext, value: u64);
 
     /// Builds the ordinary-context register block for the trapped
     /// instruction at `instruction` from its captured frame image.
