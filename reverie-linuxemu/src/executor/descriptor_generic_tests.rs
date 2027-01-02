@@ -1827,7 +1827,7 @@ fn fadvise64_matches_native_for_guest_created_descriptors() {
     let guest_proc = open_readonly(&mut memory, &mut state, "/proc/self/status");
     assert!(guest_proc >= 0, "guest /proc/self/status: {guest_proc}");
     assert!(
-        state.proc_files.contains_key(&(guest_proc as i32)),
+        state.proc_inode(guest_proc as i32).is_some(),
         "the fixture must be the synthetic proc file, not the host's"
     );
     let [native_pipe, _writer] = pipe_fionread_host_pipe();

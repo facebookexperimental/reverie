@@ -656,7 +656,7 @@ mod procfs_extension_tests {
         close_fd(&mut executor, &memory, maps);
         close_fd(&mut executor, &memory, status);
         assert!(
-            executor.state.proc_files.is_empty(),
+            executor.state.proc_files().is_empty(),
             "closed proc descriptors stay tracked"
         );
     }
@@ -1226,7 +1226,7 @@ mod procfs_extension_tests {
                 &format!("{setting}: maps received after sender closed"),
             );
             assert!(
-                !executor.state.proc_files.contains_key(&late[0]),
+                !executor.state.proc_inode(late[0]).is_some(),
                 "{setting}: real transfer loses fixed metadata"
             );
             assert!(
@@ -1414,11 +1414,11 @@ mod procfs_extension_tests {
 
         // Every alias keeps the synthetic identity, the seal set, and
         // the read-only access mode on the host carrier.
-        let inode = executor.state.proc_files[&(fd as i32)];
+        let inode = executor.state.proc_inode(fd as i32).unwrap();
         let required =
             libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
         for alias in [duplicate, reopened] {
-            assert_eq!(executor.state.proc_files.get(&(alias as i32)), Some(&inode));
+            assert_eq!(executor.state.proc_inode(alias as i32), Some(inode));
             let host_fd = executor
                 .state
                 .files
@@ -1471,10 +1471,7 @@ mod procfs_extension_tests {
             ],
         );
         assert!(path_only >= 0, "O_PATH reopen: {path_only}");
-        assert_eq!(
-            executor.state.proc_files.get(&(path_only as i32)),
-            Some(&inode)
-        );
+        assert_eq!(executor.state.proc_inode(path_only as i32), Some(inode));
         assert_eq!(
             call(
                 &mut executor,
@@ -1506,7 +1503,7 @@ mod procfs_extension_tests {
             "a proc-fd reopen must preserve the synthetic file's read-only mode"
         );
         assert!(!executor.state.files.contains_key(&(path_only as i32)));
-        assert_eq!(executor.state.proc_files.len(), 3);
+        assert_eq!(executor.state.proc_files().len(), 3);
     }
     #[test]
     fn extension_received_maps_snapshot_chmod_matrix() {
@@ -1542,7 +1539,7 @@ mod procfs_extension_tests {
             assert_eq!(snapshot.len(), 1);
             let fd = snapshot[0];
             assert!(
-                !executor.state.proc_files.contains_key(&fd),
+                !executor.state.proc_inode(fd).is_some(),
                 "{setting}: received carrier tracked in proc_files"
             );
             assert!(

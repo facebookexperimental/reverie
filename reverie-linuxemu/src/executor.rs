@@ -864,7 +864,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: ChildWaitContext::default(),
         consumed_child_wait: None,
-        proc_files: std::collections::BTreeMap::new(),
         synthetic_proc_nofollow_fds: std::collections::BTreeSet::new(),
         regular_create_directory_policy: initialize_regular_create_directory_policy()
             .expect("test KVM state requires a supported host open policy"),
@@ -1492,7 +1491,7 @@ mod tests {
             );
             assert_eq!(result, Err(negative_errno(libc::EACCES)), "{path}");
             assert!(state.files.is_empty());
-            assert!(state.proc_files.is_empty());
+            assert!(state.proc_files().is_empty());
             assert!(state.cloexec_fds.is_empty());
             assert!(state.fd_object_inodes.is_empty());
             let mut retry = [0_u8; 4];
@@ -1509,7 +1508,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(installed, vec![3]);
-            assert!(!state.proc_files.contains_key(&3));
+            assert!(!state.proc_inode(3).is_some());
         }
     }
 
@@ -1539,7 +1538,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(state.files.is_empty());
-        assert!(state.proc_files.is_empty());
+        assert!(state.proc_files().is_empty());
         assert!(state.cloexec_fds.is_empty());
         assert!(state.fd_object_inodes.is_empty());
     }
@@ -1630,7 +1629,7 @@ mod tests {
                 "{path}: only the received payload byte may change"
             );
             assert_eq!(state.files.keys().copied().collect::<Vec<_>>(), vec![3]);
-            assert!(state.proc_files.is_empty());
+            assert!(state.proc_files().is_empty());
             assert!(state.cloexec_fds.is_empty());
             assert_eq!(
                 state.fd_object_inodes.keys().copied().collect::<Vec<_>>(),
@@ -1651,7 +1650,7 @@ mod tests {
                 insert_file_with_flags(&mut state, std::fs::File::open("/").unwrap(), false, None),
                 4
             );
-            assert!(!state.proc_files.contains_key(&4));
+            assert!(!state.proc_inode(4).is_some());
         }
     }
 
@@ -2918,7 +2917,7 @@ mod tests {
         // synthetic-proc identity attached to the selected guest slot.
         assert_eq!(close(&mut state, HIGH_WORD | direct as u64), 0);
         assert!(!state.files.contains_key(&(direct as i32)));
-        assert!(!state.proc_files.contains_key(&(direct as i32)));
+        assert!(!state.proc_inode(direct as i32).is_some());
 
         // close_range over [4, U32::MAX] closes both 4 and 5 but leaves 3 open.
         // High bits in both bounds and a high-only flags word are ignored, and
@@ -3221,7 +3220,7 @@ mod tests {
             ],
         );
         assert_eq!(fd, 3);
-        assert!(state.proc_files.contains_key(&(fd as libc::c_int)));
+        assert!(state.proc_inode(fd as libc::c_int).is_some());
         assert_ne!(
             syscall_result(
                 &mut memory,
@@ -4487,7 +4486,7 @@ mod tests {
 
         let fd = open_with_flags(&mut memory, &mut state, "/proc/self/status", libc::O_RDONLY);
         assert_eq!(fd, i64::from(next_fd));
-        assert!(state.proc_files.contains_key(&next_fd));
+        assert!(state.proc_inode(next_fd).is_some());
         assert!(
             !state.synthetic_proc_nofollow_fds.contains(&next_fd),
             "a non-O_NOFOLLOW allocation must clear stale metadata for its reused fd"
@@ -4527,9 +4526,13 @@ mod tests {
                 .open(&carrier_path)
                 .unwrap(),
         );
+        state.entry_description(3);
         state
-            .proc_files
-            .insert(3, crate::proc_mechanics::path_inode(b"/proc/self/maps"));
+            .set_proc_inode(
+                3,
+                Some(crate::proc_mechanics::path_inode(b"/proc/self/maps")),
+            )
+            .unwrap();
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
         write_c_string(&mut memory, PATH, "/proc/self/fd/3");
 
@@ -5311,7 +5314,7 @@ mod tests {
                 );
             }
         }
-        assert!(state.proc_files.is_empty());
+        assert!(state.proc_files().is_empty());
         assert_eq!(state.files.keys().copied().collect::<Vec<_>>(), vec![9]);
     }
 
@@ -5355,7 +5358,7 @@ mod tests {
                 "stat {spelling}"
             );
         }
-        assert!(state.proc_files.is_empty() && state.fdinfo_files.is_empty());
+        assert!(state.proc_files().is_empty() && state.fdinfo_files.is_empty());
         assert_eq!(state.files.keys().copied().collect::<Vec<_>>(), vec![fd]);
     }
 
@@ -5760,7 +5763,7 @@ mod tests {
                 IdentityTimestamps::Host,
                 "{path}"
             );
-            assert!(!state.proc_files.contains_key(&fd), "{path}");
+            assert!(!state.proc_inode(fd).is_some(), "{path}");
             let host_fd = host_fd(&state, fd).unwrap();
             let forwarded = std::fs::read(format!("/proc/self/fd/{host_fd}")).unwrap();
             assert_eq!(forwarded, host, "{path}");
@@ -5868,7 +5871,7 @@ mod tests {
                 "{path}"
             );
         }
-        assert!(state.proc_files.is_empty());
+        assert!(state.proc_files().is_empty());
     }
 
     #[test]
@@ -12339,7 +12342,10 @@ mod tests {
             negative_errno(libc::EOPNOTSUPP)
         );
 
-        state.proc_files.insert(3, 0x1234);
+        state.entry_description(3);
+        state
+            .set_proc_inode(3, Some(0x1234))
+            .expect("a proc inode is set on a descriptor the call just installed");
         for number in [
             libc::SYS_preadv,
             libc::SYS_pwritev,
@@ -23008,7 +23014,10 @@ mod tests {
         );
         state.entry_description(3);
         set_output_alias(&mut state, 3, Some(OutputAlias::Stdout));
-        state.proc_files.insert(3, 0x1234);
+        state.entry_description(3);
+        state
+            .set_proc_inode(3, Some(0x1234))
+            .expect("a proc inode is set on a descriptor the call just installed");
         let mut memory = GuestMemory::new(0, PAGE_SIZE as usize).unwrap();
 
         assert_eq!(
@@ -23038,10 +23047,7 @@ mod tests {
             output_alias(&state, reopened as libc::c_int),
             Some(OutputAlias::Stdout)
         ));
-        assert_eq!(
-            state.proc_files.get(&(reopened as libc::c_int)),
-            Some(&0x1234)
-        );
+        assert_eq!(state.proc_inode(reopened as libc::c_int), Some(0x1234));
         assert_eq!(
             syscall_result(
                 &mut memory,
@@ -25697,7 +25703,7 @@ mod tests {
                 state.carriers(),
                 state.cloexec_fds.clone(),
                 state.closed_standard_fds.clone(),
-                state.proc_files.clone(),
+                state.proc_files(),
             )
         };
         let old_metadata = metadata(&f.executor.state);
@@ -26316,15 +26322,9 @@ mod tests {
             libc::SYS_dup,
             [proc_fd as u64, 0, 0, 0, 0, 0],
         );
-        let inode = state.proc_files[&(proc_fd as libc::c_int)];
-        assert_eq!(
-            state.proc_files.get(&(fcntl_copy as libc::c_int)),
-            Some(&inode)
-        );
-        assert_eq!(
-            state.proc_files.get(&(dup_copy as libc::c_int)),
-            Some(&inode)
-        );
+        let inode = state.proc_inode(proc_fd as libc::c_int).unwrap();
+        assert_eq!(state.proc_inode(fcntl_copy as libc::c_int), Some(inode));
+        assert_eq!(state.proc_inode(dup_copy as libc::c_int), Some(inode));
     }
 
     /// Writes from a thread that does not block SIGPIPE, as a KVM guest
@@ -27956,7 +27956,7 @@ mod tests {
                 negative_errno(libc::EACCES),
                 "unregistered maps must refuse under either timestamp setting"
             );
-            assert!(state.proc_files.is_empty());
+            assert!(state.proc_files().is_empty());
         }
     }
 
@@ -27993,7 +27993,7 @@ mod tests {
                 );
                 assert!(fd >= 0, "{setting}: {what}: open failed: {fd}");
                 assert!(
-                    state.proc_files.contains_key(&(fd as libc::c_int)),
+                    state.proc_inode(fd as libc::c_int).is_some(),
                     "{setting}: {what} is a live process /proc file"
                 );
                 assert_eq!(
@@ -31056,7 +31056,7 @@ mod tests {
         let mut memory = read_zero_memory();
         let fd = open_readonly(&mut memory, &mut state, path);
         assert!(fd >= 0, "open {path}: {fd}");
-        assert!(state.proc_files.contains_key(&(fd as i32)));
+        assert!(state.proc_inode(fd as i32).is_some());
         // Process status is a live seq description with an empty metadata
         // carrier. Its independent literal prefix must come from the
         // description, never from that private host file.
@@ -39520,11 +39520,7 @@ mod tests {
             ],
         );
         assert_eq!(synthetic_proc_fd, 3);
-        assert!(
-            state
-                .proc_files
-                .contains_key(&(synthetic_proc_fd as libc::c_int))
-        );
+        assert!(state.proc_inode(synthetic_proc_fd as libc::c_int).is_some());
         assert_eq!(
             syscall_result(
                 &mut memory,

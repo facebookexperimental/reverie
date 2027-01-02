@@ -144,7 +144,7 @@ pub(super) fn truncate<M: GuestMemoryAccess<Error = crate::Error>>(
     };
     let held_file;
     let target_fd = if let Some(guest_fd) = crate::proc_mechanics::parse_fd_path(&path, state.pid) {
-        if state.proc_files.contains_key(&guest_fd) {
+        if state.proc_inode(guest_fd).is_some() {
             return negative_errno(libc::EACCES);
         }
         let Some(host_fd) = host_fd(state, guest_fd) else {
@@ -803,7 +803,7 @@ pub(super) fn open_guest_fd_path(
     let Some(source_host_fd) = host_fd(state, guest_fd) else {
         return negative_errno(libc::ENOENT);
     };
-    let source_proc_inode = state.proc_files.get(&guest_fd).copied();
+    let source_proc_inode = state.proc_inode(guest_fd);
     // Every synthetic /proc descriptor is a regular file.
     let regular_proc = source_proc_inode.is_some();
     let path_only = flags & libc::O_PATH as u64 != 0;
@@ -927,7 +927,9 @@ pub(super) fn open_guest_fd_path(
     if new_fd >= 0
         && let Some(inode) = source_proc_inode
     {
-        state.proc_files.insert(new_fd as libc::c_int, inode);
+        state
+            .set_proc_inode(new_fd as libc::c_int, Some(inode))
+            .expect("a proc inode is set on a descriptor the call just installed");
     }
     new_fd
 }
@@ -1288,7 +1290,7 @@ fn ensure_mutation_dirfd_not_synthetic_procfs(
     if path.starts_with(b"/") {
         return Ok(());
     }
-    if !state.proc_files.contains_key(&guest_dirfd) {
+    if !state.proc_inode(guest_dirfd).is_some() {
         return Ok(());
     }
     if path.is_empty() {
@@ -1548,7 +1550,7 @@ pub(super) fn fchmod(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
     if status & libc::O_PATH != 0 {
         return negative_errno(libc::EBADF);
     }
-    if state.proc_files.contains_key(&guest_fd) {
+    if state.proc_inode(guest_fd).is_some() {
         // A classified procfs object must retain the mode that protects its
         // private carrier, independent of the supervisor's DAC credentials.
         // The guest models uid 0, for which native procfs mutation results can
@@ -1604,8 +1606,7 @@ pub(super) fn fchmodat<M: GuestMemoryAccess<Error = crate::Error>>(
     // Linux refuses a mode change on a live process /proc file with EPERM, as
     // fchmod reports here; the empty-path check in read_path_at would report
     // EACCES. A run with the setting off keeps the EACCES it always had.
-    if allow_empty && state.host_metadata_timestamps && state.proc_files.contains_key(&guest_dirfd)
-    {
+    if allow_empty && state.host_metadata_timestamps && state.proc_inode(guest_dirfd).is_some() {
         match read_c_string(memory, path_address, 4096) {
             Ok(path) if path.is_empty() => return negative_errno(libc::EPERM),
             Ok(_) => {}
@@ -1619,7 +1620,7 @@ pub(super) fn fchmodat<M: GuestMemoryAccess<Error = crate::Error>>(
         };
     let nofollow = flags & libc::AT_SYMLINK_NOFOLLOW != 0;
     let opened_file = if path.to_bytes().is_empty() {
-        if state.proc_files.contains_key(&guest_dirfd) {
+        if state.proc_inode(guest_dirfd).is_some() {
             return negative_errno(libc::EACCES);
         }
         if mode_locked_carrier(state, guest_dirfd) {
@@ -2167,7 +2168,7 @@ pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>>(
 ) -> i64 {
     let guest_fd = args[0] as libc::c_int;
     let source_alias = output_alias(state, guest_fd);
-    let source_proc_inode = state.proc_files.get(&guest_fd).copied();
+    let source_proc_inode = state.proc_inode(guest_fd);
     let source_synthetic_proc_nofollow = state.synthetic_proc_nofollow_fds.contains(&guest_fd);
     let source_fdinfo = state.fdinfo_files.get(&guest_fd).cloned();
     let source_native_poll = native_poll_description(state, guest_fd);
@@ -2457,7 +2458,7 @@ pub(super) fn host_dirfd_and_path(
         // synthetic proc/fdinfo carriers fail closed with ENOENT.
         match crate::proc_mechanics::parse_fd_link(path, state.pid, state.tid) {
             Some(crate::proc_mechanics::FdLinkPath::Below { fd, rest }) => {
-                if state.proc_files.contains_key(&fd) || state.fdinfo_files.contains_key(&fd) {
+                if state.proc_inode(fd).is_some() || state.fdinfo_files.contains_key(&fd) {
                     // Synthetic carriers are regular-file descriptions:
                     // below one is ENOTDIR, as below any regular file.
                     return Err(negative_errno(libc::ENOTDIR));
@@ -2513,7 +2514,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         }
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
-        state.proc_files.remove(&fd);
         state.synthetic_proc_nofollow_fds.remove(&fd);
         state.fdinfo_files.remove(&fd);
         state.fd_object_inodes.remove(&fd);

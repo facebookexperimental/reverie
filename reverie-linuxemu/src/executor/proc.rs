@@ -28,9 +28,8 @@ pub(super) fn register_proc_transfer(
     host_fd: RawFd,
 ) -> Result<(libc::dev_t, libc::ino_t), i64> {
     let description = &state.fdinfo_files[&guest_fd];
-    let proc_inode = *state
-        .proc_files
-        .get(&guest_fd)
+    let proc_inode = state
+        .proc_inode(guest_fd)
         .ok_or_else(|| negative_errno(libc::ENOSYS))?;
     let key = host_file_key(host_fd)?;
     let mut table = state
@@ -668,7 +667,9 @@ pub(super) fn open_synthetic_proc(
     );
     if guest_fd >= 0 {
         let guest_fd = guest_fd as libc::c_int;
-        state.proc_files.insert(guest_fd, inode);
+        state
+            .set_proc_inode(guest_fd, Some(inode))
+            .expect("a proc inode is set on a descriptor the call just installed");
         if guest_status_flags & libc::O_NOFOLLOW != 0 {
             state.synthetic_proc_nofollow_fds.insert(guest_fd);
         } else {
@@ -713,7 +714,7 @@ pub(super) fn sanitize_guest_fd_stat(
     guest_fd: libc::c_int,
     stat: &mut libc::stat,
 ) {
-    if let Some(&inode) = state.proc_files.get(&guest_fd) {
+    if let Some(inode) = state.proc_inode(guest_fd) {
         crate::proc_mechanics::sanitize_synthetic_stat(
             stat,
             crate::proc_mechanics::synthetic_dev(SYNTHETIC_DEV_MAJOR, SYNTHETIC_PROC_DEV_MINOR),
@@ -735,7 +736,7 @@ pub(super) fn sanitize_guest_fd_statx(
     guest_fd: libc::c_int,
     stat: &mut libc::statx,
 ) {
-    if let Some(&inode) = state.proc_files.get(&guest_fd) {
+    if let Some(inode) = state.proc_inode(guest_fd) {
         *stat = crate::proc_mechanics::synthetic_statx(
             SYNTHETIC_DEV_MAJOR,
             SYNTHETIC_PROC_DEV_MINOR,

@@ -1483,6 +1483,7 @@ impl Default for SystemIdentity {
 pub(crate) struct SnapshotSlot {
     pub(crate) entry: std::sync::Arc<FdEntry>,
     pub(crate) carrier: crate::executor::Carrier,
+    pub proc_inode: Option<u64>,
 }
 
 /// A setter met a closed descriptor. Callers end the call with
@@ -1699,7 +1700,6 @@ pub struct LoadedStaticElf {
     // ordinary memfd, so read/lseek/close/dup/fork reuse the real-file paths;
     // this side table only marks which fds must report stable, synthesized
     // metadata instead of the memfd's per-run inode.
-    pub proc_files: std::collections::BTreeMap<i32, u64>,
     /// Synthetic proc descriptions opened with O_NOFOLLOW. The private carrier
     /// must be opened through a followed supervisor proc-fd link, so retain
     /// this guest-visible status bit independently of the host OFD.
@@ -1833,6 +1833,25 @@ impl LoadedStaticElf {
             .map(|s| s.carrier = carrier)
             .ok_or(ClosedDescriptor)
     }
+    pub fn proc_files(&self) -> std::collections::BTreeMap<i32, u64> {
+        self.slots
+            .iter()
+            .filter_map(|(&fd, s)| s.proc_inode.map(|i| (fd, i)))
+            .collect()
+    }
+    pub fn proc_inode(&self, fd: i32) -> Option<u64> {
+        self.slot(fd).and_then(|s| s.proc_inode)
+    }
+    pub(crate) fn set_proc_inode(
+        &mut self,
+        fd: i32,
+        inode: Option<u64>,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.proc_inode = inode)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
         if let Some(s) = self.slots.get_mut(&fd) {
             s.entry = entry;
@@ -1842,6 +1861,7 @@ impl LoadedStaticElf {
                 SnapshotSlot {
                     entry,
                     carrier: Default::default(),
+                    proc_inode: None,
                 },
             );
         }
@@ -2117,6 +2137,7 @@ impl LoadedStaticElf {
                         SnapshotSlot {
                             entry,
                             carrier: carriers.get(&fd).copied().unwrap_or_default(),
+                            proc_inode: proc_files.get(&fd).copied(),
                         },
                     )
                 })
@@ -2129,7 +2150,6 @@ impl LoadedStaticElf {
             closed_standard_fds,
             children: crate::executor::ChildWaitContext::default(),
             consumed_child_wait: None,
-            proc_files,
             synthetic_proc_nofollow_fds,
             regular_create_directory_policy: self.regular_create_directory_policy,
             host_vm_facts: self.host_vm_facts,
@@ -2237,11 +2257,6 @@ impl LoadedStaticElf {
             .collect();
         let guest_pidfds = previous
             .guest_pidfds
-            .into_iter()
-            .filter(|(fd, _)| files.contains_key(fd))
-            .collect();
-        let proc_files: std::collections::BTreeMap<_, _> = previous
-            .proc_files
             .into_iter()
             .filter(|(fd, _)| files.contains_key(fd))
             .collect();
@@ -2382,7 +2397,6 @@ impl LoadedStaticElf {
         self.cloexec_fds = std::collections::BTreeSet::new();
         self.closed_standard_fds = closed_standard_fds;
         self.children = previous.children;
-        self.proc_files = proc_files;
         self.synthetic_proc_nofollow_fds = synthetic_proc_nofollow_fds;
         self.regular_create_directory_policy = regular_create_directory_policy;
         self.host_vm_facts = host_vm_facts;
@@ -3286,7 +3300,6 @@ fn load_executable(
         closed_standard_fds: std::collections::BTreeSet::new(),
         children: crate::executor::ChildWaitContext::default(),
         consumed_child_wait: None,
-        proc_files: std::collections::BTreeMap::new(),
         synthetic_proc_nofollow_fds: std::collections::BTreeSet::new(),
         regular_create_directory_policy: initialize_regular_create_directory_policy()?,
         host_vm_facts: crate::executor::vm_flags::HostVmFacts::UNCAPTURED,

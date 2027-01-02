@@ -21,7 +21,7 @@ pub(super) fn sync_filesystem(state: &LoadedStaticElf, raw_fd: u64, capture_outp
     if flags & libc::O_PATH != 0 {
         return negative_errno(libc::EBADF);
     }
-    if state.proc_files.contains_key(&fd)
+    if state.proc_inode(fd).is_some()
         || state.fdinfo_files.contains_key(&fd)
         || signalfd_mask(state, fd).is_some()
         || (capture_output && output_alias(state, fd).is_some())

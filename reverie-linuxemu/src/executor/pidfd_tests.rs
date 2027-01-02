@@ -1044,12 +1044,12 @@ fn pidfd_getfd_duplicate_of_a_synthetic_proc_file_renders_its_content() {
     // The stable synthetic inode survives: the duplicate carries the
     // child's synthetic proc inode, not the backing memfd's.
     assert_eq!(
-        parent.state.proc_files.get(&(duplicate as i32)).copied(),
-        child.state.proc_files.get(&(status as i32)).copied(),
+        parent.state.proc_inode(duplicate as i32),
+        child.state.proc_inode(status as i32),
         "the duplicate carries the source's synthetic proc inode"
     );
     assert!(
-        child.state.proc_files.contains_key(&(status as i32)),
+        child.state.proc_inode(status as i32).is_some(),
         "the child's descriptor has a synthetic proc inode to carry"
     );
 }

@@ -242,7 +242,7 @@ fn fstatat_impl<M: GuestMemoryAccess<Error = crate::Error>>(
         // AT_EMPTY_PATH stat of a synthetic /proc descriptor.
         let empty_path_proc_inode = path
             .is_empty()
-            .then(|| state.proc_files.get(&guest_dirfd).copied())
+            .then(|| state.proc_inode(guest_dirfd))
             .flatten();
         if let Some(inode) = empty_path_proc_inode {
             crate::proc_mechanics::sanitize_synthetic_stat(
@@ -341,7 +341,7 @@ pub(super) fn statx<M: GuestMemoryAccess<Error = crate::Error>>(
             );
             return write_struct(memory, args[4], &stx);
         }
-    } else if let Some(&inode) = state.proc_files.get(&(args[0] as libc::c_int)) {
+    } else if let Some(inode) = state.proc_inode(args[0] as libc::c_int) {
         // AT_EMPTY_PATH statx of a synthetic /proc descriptor: report the memfd's
         // (deterministic) size with synthesized identity.
         let size = match host_fd(state, args[0] as libc::c_int) {

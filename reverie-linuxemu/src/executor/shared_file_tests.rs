@@ -772,10 +772,7 @@ mod shared_file_dispatch_tests {
                 let file = std::fs::File::open(&f.path).unwrap();
                 let fd = insert_file_with_flags(&mut f.state, file, false, None);
                 assert!(fd >= 3);
-                f.state.proc_files.insert(
-                    fd as i32,
-                    crate::proc_mechanics::path_inode(b"/proc/self/status"),
-                );
+                f.state.set_proc_inode(fd as i32, Some(crate::proc_mechanics::path_inode(b"/proc/self/status"))).unwrap();
                 fd
             };
             let before = layout(&f.memory, &f.state);
@@ -815,7 +812,7 @@ mod shared_file_dispatch_tests {
             let observer = file.try_clone().unwrap();
             let fd = insert_file_with_flags(&mut f.state, file, false, None);
             assert!(fd >= 3);
-            assert!(!f.state.proc_files.contains_key(&(fd as i32)));
+            assert!(!f.state.proc_inode(fd as i32).is_some());
             assert!(output_alias(&f.state, fd as i32).is_none());
             let before = layout(&f.memory, &f.state);
             let error = failure(execute_basic_syscall(

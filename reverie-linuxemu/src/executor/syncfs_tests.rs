@@ -210,7 +210,7 @@ fn syncfs_reserved_names_deny_without_authenticating_payload_or_seals() {
         let mut file = syncfs_memfd(name);
         file.write_all(b"not authenticated\n").unwrap();
         let fd = insert_file_with_flags(&mut state, file, false, None);
-        assert!(!state.proc_files.contains_key(&(fd as i32)));
+        assert!(!state.proc_inode(fd as i32).is_some());
         assert_eq!(
             syncfs_call(&mut memory, &mut state, fd as u64),
             negative_errno(libc::ENOSYS),

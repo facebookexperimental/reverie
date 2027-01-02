@@ -2638,13 +2638,17 @@ pub(super) fn install_received_rights(
         if let Some((description, inode, nofollow)) = transfer {
             // The received descriptor shares the sender's open description.
             state.fdinfo_files.insert(guest_fd, description);
-            state.proc_files.insert(guest_fd, inode);
+            state
+                .set_proc_inode(guest_fd, Some(inode))
+                .expect("a proc inode is set on a descriptor the call just installed");
             if nofollow {
                 state.synthetic_proc_nofollow_fds.insert(guest_fd);
             }
         } else {
             state.fdinfo_files.remove(&guest_fd);
-            state.proc_files.remove(&guest_fd);
+            state
+                .set_proc_inode(guest_fd, None)
+                .expect("a proc inode is set on a descriptor the call just installed");
         }
         if close_on_exec {
             state.cloexec_fds.insert(guest_fd);

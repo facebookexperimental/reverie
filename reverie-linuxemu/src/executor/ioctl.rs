@@ -278,7 +278,7 @@ fn ficlone(
         return negative_errno(libc::EBADF);
     };
     let synthetic = |fd: libc::c_int| {
-        state.proc_files.contains_key(&fd) || (capture_output && output_alias(state, fd).is_some())
+        state.proc_inode(fd).is_some() || (capture_output && output_alias(state, fd).is_some())
     };
     if synthetic(guest_fd) || synthetic(source) {
         return negative_errno(libc::EXDEV);

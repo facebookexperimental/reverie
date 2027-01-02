@@ -41,7 +41,7 @@ fn classify_shared_mmap_file(
     file: &std::fs::File,
     capture_output: bool,
 ) -> crate::Result<()> {
-    if state.proc_files.contains_key(&fd)
+    if state.proc_inode(fd).is_some()
         || state.fdinfo_files.contains_key(&fd)
         || (capture_output && output_alias(state, fd).is_some())
     {

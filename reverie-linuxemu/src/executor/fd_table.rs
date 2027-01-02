@@ -250,7 +250,7 @@ impl FileTableState {
                         .guest_pidfds
                         .get(&fd)
                         .and_then(std::sync::Weak::upgrade),
-                    proc_inode: state.proc_files.get(&fd).copied(),
+                    proc_inode: task.and_then(|s| s.proc_inode),
                     fdinfo: state.fdinfo_files.get(&fd).cloned(),
                     object_inode: state.fd_object_inodes.get(&fd).cloned(),
                 },
@@ -550,7 +550,6 @@ impl FileTableState {
                 .all(|fd| slots.contains_key(fd))
             && state.pipe_owners.keys().all(|fd| slots.contains_key(fd))
             && state.guest_pidfds.keys().all(|fd| slots.contains_key(fd))
-            && state.proc_files.keys().all(|fd| slots.contains_key(fd))
             && state.fdinfo_files.keys().all(|fd| slots.contains_key(fd))
             && state
                 .fd_object_inodes
@@ -566,7 +565,7 @@ impl FileTableState {
                         && slot.cloexec == state.cloexec_fds.contains(fd)
                         && synthetic_proc_nofollow_fds.contains(fd)
                             == state.synthetic_proc_nofollow_fds.contains(fd)
-                        && slot.proc_inode == state.proc_files.get(fd).copied()
+                        && slot.proc_inode == task.proc_inode
                         && Arc::ptr_eq(&slot.entry_id, &task.entry)
                         && same(slot.native_poll.as_ref(), state.native_poll_fds.get(fd))
                         && same(slot.pipe_owner.as_ref(), state.pipe_owners.get(fd))
@@ -669,6 +668,7 @@ impl FileTableState {
                     crate::elf::SnapshotSlot {
                         entry: slot.entry_id.clone(),
                         carrier: slot.carrier,
+                        proc_inode: slot.proc_inode,
                     },
                 )
             })
@@ -699,11 +699,6 @@ impl FileTableState {
             .collect();
         state.cloexec_fds = self.cloexec_fds();
         state.closed_standard_fds = self.closed_standard_fds();
-        state.proc_files = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.proc_inode.map(|ino| (fd, ino)))
-            .collect();
         state
             .synthetic_proc_nofollow_fds
             .clone_from(&self.synthetic_proc_nofollow_fds);
@@ -906,7 +901,7 @@ impl ForkDescriptors {
                 carriers: &state.carriers(),
                 cloexec_fds: &state.cloexec_fds,
                 closed_standard_fds: &state.closed_standard_fds,
-                proc_files: &state.proc_files,
+                proc_files: &state.proc_files(),
                 synthetic_proc_nofollow_fds: &state.synthetic_proc_nofollow_fds,
                 fdinfo_files: &state.fdinfo_files,
                 fd_object_inodes: &state.fd_object_inodes,
@@ -2501,7 +2496,9 @@ pub(super) fn duplicate_fd_at_or_above(
     }
     set_output_alias(state, fd, source.output_alias);
     if let Some(inode) = source.proc_inode {
-        state.proc_files.insert(fd, inode);
+        state
+            .set_proc_inode(fd, Some(inode))
+            .expect("a proc inode is set on a descriptor the call just installed");
     }
     if source.synthetic_proc_nofollow {
         state.synthetic_proc_nofollow_fds.insert(fd);
@@ -2539,7 +2536,7 @@ pub(super) fn duplicate_fd(
     }
     let old_fd = raw_old_fd as libc::c_int;
     let source_alias = output_alias(state, old_fd);
-    let source_proc_inode = state.proc_files.get(&old_fd).copied();
+    let source_proc_inode = state.proc_inode(old_fd);
     let source_synthetic_proc_nofollow = state.synthetic_proc_nofollow_fds.contains(&old_fd);
     let source_fdinfo = state.fdinfo_files.get(&old_fd).cloned();
     let source_native_poll = native_poll_description(state, old_fd);
@@ -2628,9 +2625,13 @@ pub(super) fn duplicate_fd(
         }
         set_output_alias(state, new_fd, source_alias);
         if let Some(inode) = source_proc_inode {
-            state.proc_files.insert(new_fd, inode);
+            state
+                .set_proc_inode(new_fd, Some(inode))
+                .expect("a proc inode is set on a descriptor the call just installed");
         } else {
-            state.proc_files.remove(&new_fd);
+            state
+                .set_proc_inode(new_fd, None)
+                .expect("a proc inode is set on a descriptor the call just installed");
         }
         if source_synthetic_proc_nofollow {
             state.synthetic_proc_nofollow_fds.insert(new_fd);
@@ -2682,7 +2683,9 @@ pub(super) fn duplicate_fd(
         if new_fd >= 0
             && let Some(inode) = source_proc_inode
         {
-            state.proc_files.insert(new_fd as libc::c_int, inode);
+            state
+                .set_proc_inode(new_fd as libc::c_int, Some(inode))
+                .expect("a proc inode is set on a descriptor the call just installed");
         }
         new_fd
     }

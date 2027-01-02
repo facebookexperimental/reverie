@@ -312,9 +312,7 @@ fn exec_lookup(state: &LoadedStaticElf, path: &[u8]) -> Result<ExecLookup, i64> 
                     return Err(negative_errno(libc::ENOENT));
                 }
             };
-            if state.proc_files.contains_key(&guest_fd)
-                || state.fdinfo_files.contains_key(&guest_fd)
-            {
+            if state.proc_inode(guest_fd).is_some() || state.fdinfo_files.contains_key(&guest_fd) {
                 // Synthetic carriers are regular-file descriptions: below one
                 // is ENOTDIR, as below any regular file.
                 return Err(negative_errno(libc::ENOTDIR));
@@ -1615,7 +1613,7 @@ pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>(
         return Ok(negative_errno(libc::EBADF));
     };
     if requested_length == 0
-        && !state.proc_files.contains_key(&fd)
+        && !state.proc_inode(fd).is_some()
         && signalfd_mask(state, fd).is_none()
     {
         // Only actual host endpoints decide zero-count error ordering here.
@@ -1801,7 +1799,7 @@ pub(super) fn pwrite64<M: GuestMemoryAccess<Error = crate::Error>>(
     let Some(file) = state.files.get(&fd) else {
         return negative_errno(libc::EBADF);
     };
-    if state.proc_files.contains_key(&fd) {
+    if state.proc_inode(fd).is_some() {
         // The synthetic regular procfs files are seq_files, which Linux opens
         // without FMODE_PWRITE (ESPIPE). After the global signed-offset
         // check, O_PATH access precedes that refusal.
@@ -2499,7 +2497,7 @@ pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>>(
     let captured_output = output.is_some() && output_destination.is_some();
     // Synthetic procfs descriptors have backend-owned content and must not be
     // forwarded to the supervisor's procfs.
-    if state.proc_files.contains_key(&guest_fd) {
+    if state.proc_inode(guest_fd).is_some() {
         return negative_errno(libc::ENOSYS);
     }
     let descriptor = (!captured_output)
