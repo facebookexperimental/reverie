@@ -1019,16 +1019,33 @@ impl ImageHeader {
         )
     }
 
+    /// The program headers in `table`, the bytes that
+    /// [`Self::program_header_table`] names, whatever machine the image is
+    /// for. [`Self::plan`] also checks that a provider can load them.
+    pub fn program_headers(&self, table: &[u8]) -> Result<Vec<ProgramHeader>> {
+        let headers = goblin::elf::program_header::ProgramHeader::parse(
+            table,
+            0,
+            usize::from(self.header.e_phnum),
+            self.context,
+        )?;
+        let copied = headers.iter().map(|header| ProgramHeader {
+            p_type: header.p_type,
+            p_flags: header.p_flags,
+            p_offset: header.p_offset,
+            p_vaddr: header.p_vaddr,
+            p_filesz: header.p_filesz,
+            p_memsz: header.p_memsz,
+            p_align: header.p_align,
+        });
+        Ok(copied.collect())
+    }
+
     /// Checks the header and `table`, the bytes that
     /// [`Self::program_header_table`] names, as an image of this `kind`.
     pub fn plan(&self, table: &[u8], kind: ImageKind) -> Result<ImagePlan> {
         let header = &self.header;
-        let program_headers = goblin::elf::program_header::ProgramHeader::parse(
-            table,
-            0,
-            usize::from(header.e_phnum),
-            self.context,
-        )?;
+        let program_headers = self.program_headers(table)?;
         if header.e_ident[EI_CLASS] != ELFCLASS64
             || header.e_ident[EI_DATA] != ELFDATA2LSB
             || header.e_machine != EM_X86_64
@@ -1056,18 +1073,7 @@ impl ImageHeader {
             entry: header.e_entry,
             program_header_offset: header.e_phoff,
             program_header_size: header.e_phentsize,
-            program_headers: program_headers
-                .iter()
-                .map(|header| ProgramHeader {
-                    p_type: header.p_type,
-                    p_flags: header.p_flags,
-                    p_offset: header.p_offset,
-                    p_vaddr: header.p_vaddr,
-                    p_filesz: header.p_filesz,
-                    p_memsz: header.p_memsz,
-                    p_align: header.p_align,
-                })
-                .collect(),
+            program_headers,
         })
     }
 }

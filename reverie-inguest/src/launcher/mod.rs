@@ -22,6 +22,7 @@ use std::future::Future;
 use std::io;
 use std::io::Read as _;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -42,6 +43,10 @@ use reverie::GlobalTool;
 use reverie::Tool;
 use reverie::process::Command;
 use reverie::process::Output as ReverieOutput;
+use reverie::provider::exec::ImageHeader;
+use reverie::provider::exec::ProgramHeader;
+use reverie::provider::exec::ScriptFailure;
+use reverie::provider::exec::follow_script_lines;
 use reverie_rpc_transport::ConnectionAdmission;
 use reverie_rpc_transport::ConnectionMonitor;
 use reverie_rpc_transport::ExitReporter;
@@ -754,154 +759,86 @@ fn read_prefix(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-/// Fixed-width native-endian reads at absolute offsets of an ELF file.
-fn read_at<const N: usize>(file: &mut std::fs::File, offset: u64) -> io::Result<[u8; N]> {
-    use std::io::Seek;
-    use std::io::SeekFrom;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = [0u8; N];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-fn read_u16(file: &mut std::fs::File, offset: u64) -> io::Result<u16> {
-    read_at(file, offset).map(u16::from_ne_bytes)
-}
-
-fn read_u32(file: &mut std::fs::File, offset: u64) -> io::Result<u32> {
-    read_at(file, offset).map(u32::from_ne_bytes)
-}
-
-fn read_u64(file: &mut std::fs::File, offset: u64) -> io::Result<u64> {
-    read_at(file, offset).map(u64::from_ne_bytes)
-}
-
-/// An opened ELF with its class and program-header table location.
-struct ElfProgramHeaders {
-    file: std::fs::File,
-    class: u8,
-    phoff: u64,
-    phentsize: u16,
-    phnum: u16,
-}
-
-/// An ELF's class and program-header table location (`e_phoff`,
-/// `e_phentsize`, `e_phnum`), or `None` for a file that is not an ELF:
-/// missing, not a regular file, shorter than the ident, or without ELF
-/// magic (a script). An unknown class is an error, not `None`: the
-/// kernel's ELF loader never reads `EI_CLASS` (`load_elf_binary` in
-/// fs/binfmt_elf.c checks the magic, `e_type` and `e_machine`), so such a
-/// file can run, and one whose headers cannot be read must not run
-/// unconfined. Classes 1 and 2 still choose the header layout from
-/// `EI_CLASS`, while the kernel chooses by `e_machine`, so this path is
-/// not kernel-faithful for a class/machine mismatch (dh-yv5oyh item 2).
-fn elf_program_headers(path: &Path) -> io::Result<Option<ElfProgramHeaders>> {
+/// The program headers of the ELF image at `path`, and its opened file, or
+/// `None` for a file that is not an ELF: missing, not a regular file, or
+/// without ELF magic (a script).
+///
+/// An image whose headers can't be read is an error, not `None`: it must not
+/// run unconfined. That includes a class byte (`EI_CLASS`) that no ELF has,
+/// because the kernel's ELF loader never reads it (`load_elf_binary` in
+/// fs/binfmt_elf.c checks the magic, `e_type` and `e_machine`), so such a file
+/// can run. A 32-bit image is refused by name: its loader can't load the
+/// runtime, which is 64-bit, and the program would run without it.
+fn elf_image(path: &Path) -> io::Result<Option<(std::fs::File, Vec<ProgramHeader>)>> {
+    use std::os::unix::fs::FileExt;
     let Some(mut file) = open_regular(path)? else {
         return Ok(None);
     };
-    let mut ident = [0u8; 20];
-    if read_prefix(&mut file, &mut ident)? < ident.len() || &ident[0..4] != b"\x7fELF" {
+    let mut head = [0u8; ImageHeader::BYTES];
+    let length = read_prefix(&mut file, &mut head)?;
+    if !head.starts_with(b"\x7fELF") {
         return Ok(None);
     }
-    let class = ident[4];
-    let (phoff, phentsize, phnum) = match class {
-        2 => (
-            read_u64(&mut file, 32)?,
-            read_u16(&mut file, 54)?,
-            read_u16(&mut file, 56)?,
-        ),
-        1 => (
-            read_u32(&mut file, 28).map(u64::from)?,
-            read_u16(&mut file, 42)?,
-            read_u16(&mut file, 44)?,
-        ),
-        _ => {
+    if length < head.len() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    match head[4] {
+        1 => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a 32-bit program can't load the in-guest runtime, which is 64-bit",
+            ));
+        }
+        2 => {}
+        class => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown ELF class {class} (EI_CLASS)"),
             ));
         }
-    };
-    Ok(Some(ElfProgramHeaders {
-        file,
-        class,
-        phoff,
-        phentsize,
-        phnum,
-    }))
+    }
+    let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+    let header = ImageHeader::parse(&head).map_err(invalid)?;
+    let (offset, length) = header.program_header_table();
+    let mut table = vec![0u8; length];
+    file.read_exact_at(&mut table, offset)?;
+    let headers = header.program_headers(&table).map_err(invalid)?;
+    Ok(Some((file, headers)))
 }
 
-const PT_INTERP: u32 = 3;
-
-/// Read the target ELF's program headers; true when PT_INTERP is
-/// absent (static executable). A file that is not an ELF (see
-/// [`elf_program_headers`]) is not a static ELF; a script's interpreter
-/// is checked by [`refuse_static_target`]. Read/parse failures AFTER a
-/// full ELF ident are errors: an uninspectable ELF must not run
-/// unconfined either.
-fn target_is_static(program: &Path) -> io::Result<bool> {
-    let Some(ElfProgramHeaders {
-        mut file,
-        phoff,
-        phentsize,
-        phnum,
-        ..
-    }) = elf_program_headers(program)?
-    else {
-        return Ok(false);
-    };
-    if phoff == 0 || phnum == 0 || phentsize < 4 {
-        return Ok(true);
-    }
-    for index in 0..u64::from(phnum) {
-        if read_u32(&mut file, phoff + index * u64::from(phentsize))? == PT_INTERP {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// Whether the ELF image at `path` names no program interpreter: a static
+/// executable. A file that is not an ELF (see [`elf_image`]) is not a static
+/// one; a script's interpreter is checked by [`refuse_static_target`].
+fn target_is_static(path: &Path) -> io::Result<bool> {
+    let image = elf_image(path)?;
+    Ok(image.is_some_and(|(_, headers)| interpreter_header(&headers).is_none()))
 }
 
-/// Read an ELF's PT_INTERP string, if any.
+/// The program header that names the image's program interpreter.
+fn interpreter_header(headers: &[ProgramHeader]) -> Option<&ProgramHeader> {
+    headers
+        .iter()
+        .find(|header| header.p_type == libc::PT_INTERP)
+}
+
+/// The program interpreter that the ELF image at `path` names, if any.
 fn elf_interp(path: &Path) -> io::Result<Option<String>> {
-    let Some(ElfProgramHeaders {
-        mut file,
-        class,
-        phoff,
-        phentsize,
-        phnum,
-    }) = elf_program_headers(path)?
-    else {
+    use std::os::unix::fs::FileExt;
+    let Some((file, headers)) = elf_image(path)? else {
         return Ok(None);
     };
-    for index in 0..u64::from(phnum) {
-        let base = phoff + index * u64::from(phentsize);
-        if read_u32(&mut file, base)? != PT_INTERP {
-            continue;
-        }
-        let (offset, filesz) = match class {
-            2 => (
-                read_u64(&mut file, base + 8)?,
-                read_u64(&mut file, base + 32)?,
-            ),
-            _ => (
-                read_u32(&mut file, base + 4).map(u64::from)?,
-                read_u32(&mut file, base + 16).map(u64::from)?,
-            ),
-        };
-        if filesz == 0 || filesz > 4096 {
-            return Ok(None);
-        }
-        use std::io::Seek;
-        use std::io::SeekFrom;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![0u8; filesz as usize];
-        file.read_exact(&mut bytes)?;
-        if bytes.last() == Some(&0) {
-            bytes.pop();
-        }
-        return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+    let Some(header) = interpreter_header(&headers) else {
+        return Ok(None);
+    };
+    if header.p_filesz == 0 || header.p_filesz > 4096 {
+        return Ok(None);
     }
-    Ok(None)
+    let mut bytes = vec![0u8; header.p_filesz as usize];
+    file.read_exact_at(&mut bytes, header.p_offset)?;
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// `path`, resolved the way the guest's exec resolves it: a relative
@@ -911,59 +848,6 @@ fn resolve_in(current_dir: Option<&Path>, path: &Path) -> PathBuf {
         Some(directory) if path.is_relative() => directory.join(path),
         _ => path.to_path_buf(),
     }
-}
-
-/// The interpreter a `#!` script names, parsed as the kernel's
-/// `load_script` (fs/binfmt_script.c) parses the first `BINPRM_BUF_SIZE`
-/// (256) bytes: after `#!`, skip spaces and tabs; the name ends at a
-/// space, tab, NUL, or the end of the first line. `None` when the file is
-/// not a script, or when the kernel would refuse it (`ENOEXEC`: no name,
-/// or a name that may be truncated because the buffer holds no newline
-/// and no terminator after it).
-fn shebang_interpreter(path: &Path, current_dir: Option<&Path>) -> io::Result<Option<PathBuf>> {
-    use std::os::unix::ffi::OsStrExt;
-    let Some(mut file) = open_regular(path)? else {
-        return Ok(None);
-    };
-    // Zero-filled: the kernel's buffer is NUL-padded past the end of a
-    // short file.
-    let mut buf = [0u8; 256];
-    let len = read_prefix(&mut file, &mut buf)?;
-    if len < 2 || &buf[..2] != b"#!" {
-        return Ok(None);
-    }
-    let spacetab = |byte: u8| byte == b' ' || byte == b'\t';
-    let terminator = |byte: u8| spacetab(byte) || byte == 0;
-    // The kernel's newline search (`strnchr`) stops at the first NUL;
-    // without a newline its terminator search runs through the last
-    // byte of the buffer (`next_terminator` up to `buf_end` inclusive).
-    let newline = buf
-        .iter()
-        .take_while(|&&byte| byte != 0)
-        .position(|&byte| byte == b'\n');
-    let line = match newline {
-        Some(newline) => &buf[2..newline],
-        None => &buf[2..],
-    };
-    let Some(start) = line.iter().position(|&byte| !spacetab(byte)) else {
-        return Ok(None);
-    };
-    let name = &line[start..];
-    let end = name.iter().position(|&byte| terminator(byte));
-    let name = match end {
-        Some(end) => &name[..end],
-        // Without a newline, a name running to the end of the buffer
-        // may be truncated; the kernel refuses rather than guess.
-        None if newline.is_none() => return Ok(None),
-        None => name,
-    };
-    if name.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(resolve_in(
-        current_dir,
-        Path::new(std::ffi::OsStr::from_bytes(name)),
-    )))
 }
 
 /// Precise linker recognition (musereview bar): `program` counts as
@@ -1032,11 +916,6 @@ fn linker_target(
     names_program.then_some(target)
 }
 
-/// Bound on the `#!` chain followed. The kernel itself stops earlier
-/// (`exec_binprm` in fs/exec.c fails with `ELOOP` after six binary
-/// handler passes), so a longer chain never runs at all.
-const MAX_SCRIPT_DEPTH: usize = 8;
-
 /// Refuse static targets before spawn unless the typed opt-out is in
 /// scope. A static guest has no interpreter to load the preload
 /// runtime, so launching it would run it unconfined.
@@ -1047,11 +926,10 @@ const MAX_SCRIPT_DEPTH: usize = 8;
 /// argument. Arguments of an ordinary dynamic program are never opened.
 ///
 /// Not covered: a file the kernel fails with `ENOEXEC` (a script without
-/// `#!`, a `#!` name that may be truncated, an ELF-magic file too short
-/// for its header) is admitted here, and the spawn's `ENOEXEC` fallback
-/// (`execvpe_zeroed_tail` in reverie-process) then runs it under
-/// `/bin/sh`, which this floor does not inspect. A static `/bin/sh` runs
-/// it unconfined (dh-yv5oyh).
+/// `#!`, or a `#!` name that may be truncated) is admitted here, and the
+/// spawn's `ENOEXEC` fallback (`execvpe_zeroed_tail` in reverie-process)
+/// then runs it under `/bin/sh`, which this floor does not inspect. A static
+/// `/bin/sh` runs it unconfined (dh-yv5oyh).
 fn refuse_static_target(
     program: &Path,
     args: &[std::ffi::OsString],
@@ -1090,20 +968,30 @@ fn refuse_static_target(
             None => Err(refusal(program)),
         };
     }
-    // A script runs its `#!` interpreter, which needs the same check.
-    // A static interpreter is refused even when it is the dynamic
-    // linker: the kernel passes it the script, not an ELF to load.
-    let mut script = program.to_path_buf();
-    for _ in 0..MAX_SCRIPT_DEPTH {
-        let Some(interpreter) = shebang_interpreter(&script, current_dir)? else {
-            return Ok(());
-        };
-        if inspect(&interpreter)? {
-            return Err(refusal(&interpreter));
-        }
-        script = interpreter;
+    // A script runs the interpreter its `#!` line names, which needs the same
+    // check, and can be a script in turn. A static interpreter is refused even
+    // when it is the dynamic linker: the kernel passes it the script, not an
+    // ELF to load.
+    let followed = follow_script_lines(
+        program.to_path_buf(),
+        |script, head| match open_regular(script)? {
+            Some(mut file) => read_prefix(&mut file, head),
+            None => Ok(0),
+        },
+        |line| {
+            let name = OsString::from_vec(line.interpreter);
+            let interpreter = resolve_in(current_dir, Path::new(&name));
+            if inspect(&interpreter)? {
+                return Err(refusal(&interpreter));
+            }
+            Ok(interpreter)
+        },
+    );
+    match followed {
+        // Scripts that break the kernel's rules are the kernel's to refuse.
+        Ok(_) | Err(ScriptFailure::Rule(_)) => Ok(()),
+        Err(ScriptFailure::Backend(error)) => Err(error),
     }
-    Ok(())
 }
 
 enum ChildWait {
@@ -3580,8 +3468,8 @@ ran_text: .ascii "ran"
 
     #[test]
     fn malformed_elf_after_ident_fails_closed() {
-        // The short/non-ELF tolerance ends at a complete ident:
-        // a file that claims ELF64/ELF32 and then truncates its
+        // The short/non-ELF tolerance ends at the ELF magic:
+        // a file that claims ELF64 and then truncates its
         // header or points its program headers past EOF is an
         // uninspectable ELF, and the launch must refuse rather
         // than classify it as not static.
@@ -3590,40 +3478,21 @@ ran_text: .ascii "ran"
         // instead of Err.
         fn elf64_header(phoff: u64) -> Vec<u8> {
             let mut bytes = vec![0u8; 64];
-            bytes[..4].copy_from_slice(b"\x7fELF");
-            bytes[4] = 2;
+            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
             bytes[32..40].copy_from_slice(&phoff.to_ne_bytes());
             bytes[54..56].copy_from_slice(&56u16.to_ne_bytes());
             bytes[56..58].copy_from_slice(&1u16.to_ne_bytes());
             bytes
         }
-        fn elf32_header(phoff: u32) -> Vec<u8> {
-            let mut bytes = vec![0u8; 52];
-            bytes[..4].copy_from_slice(b"\x7fELF");
-            bytes[4] = 1;
-            bytes[28..32].copy_from_slice(&phoff.to_ne_bytes());
-            bytes[42..44].copy_from_slice(&32u16.to_ne_bytes());
-            bytes[44..46].copy_from_slice(&1u16.to_ne_bytes());
-            bytes
-        }
-
         let dir = short_socket_tempdir();
         let elf64 = elf64_header(4096);
-        let mut cases: Vec<(&str, Vec<u8>)> = [20usize, 32, 63]
-            .into_iter()
-            .map(|len| {
-                (
-                    match len {
-                        20 => "truncated-elf64-20",
-                        32 => "truncated-elf64-32",
-                        _ => "truncated-elf64-63",
-                    },
-                    elf64[..len].to_vec(),
-                )
-            })
-            .collect();
-        cases.push(("elf64-phoff-past-eof", elf64));
-        cases.push(("elf32-phoff-past-eof", elf32_header(4096)));
+        let cases = [
+            ("truncated-elf64-4", elf64[..4].to_vec()),
+            ("truncated-elf64-20", elf64[..20].to_vec()),
+            ("truncated-elf64-32", elf64[..32].to_vec()),
+            ("truncated-elf64-63", elf64[..63].to_vec()),
+            ("elf64-phoff-past-eof", elf64),
+        ];
 
         for (name, bytes) in cases {
             let path = dir.path().join(name);
@@ -4028,26 +3897,25 @@ ran_text: .ascii "ran"
     }
 
     #[test]
-    fn elf32_phoff_reads_all_four_bytes() {
-        // ELF32 e_phoff is four bytes. Here it is 0x10034: the real
-        // table, past 64 KiB, holds only PT_LOAD, while a decoy
-        // PT_INTERP sits at 0x34, where a two-byte read would look.
-        // MUTATION ARM: reading e_phoff with read_u16 finds the decoy
-        // and admits this static file.
+    fn a_32_bit_program_is_refused_by_name() {
+        // The 32-bit loader skips the 64-bit runtime in LD_PRELOAD, so a
+        // dynamic 32-bit program would run outside the tool.
         let dir = short_socket_tempdir();
-        let mut bytes = vec![0u8; 0x10034 + 32];
-        bytes[..4].copy_from_slice(b"\x7fELF");
+        let marker = dir.path().join("marker");
+        let dynamic = build_fixture(dir.path(), "fx-dynamic16", &marker, false);
+        let mut bytes = std::fs::read(&dynamic).unwrap();
         bytes[4] = 1;
-        bytes[28..32].copy_from_slice(&0x10034u32.to_ne_bytes());
-        bytes[42..44].copy_from_slice(&32u16.to_ne_bytes());
-        bytes[44..46].copy_from_slice(&1u16.to_ne_bytes());
-        bytes[0x34..0x38].copy_from_slice(&PT_INTERP.to_ne_bytes());
-        bytes[0x10034..0x10038].copy_from_slice(&1u32.to_ne_bytes());
-        let path = dir.path().join("elf32-phoff-high-half");
+        let path = dir.path().join("class-32");
         std::fs::write(&path, bytes).unwrap();
-        assert!(target_is_static(&path).unwrap());
-        let error = refuse_static_target(&path, &[], None).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        let script = dir.path().join("script-32");
+        std::fs::write(&script, format!("#!{}\n", path.display())).unwrap();
+        for program in [&path, &script] {
+            let error = refuse_static_target(program, &[], None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+            let text = error.to_string();
+            assert!(text.contains("32-bit program"), "{text}");
+            assert!(text.contains("class-32"), "{text}");
+        }
     }
 
     #[test]
