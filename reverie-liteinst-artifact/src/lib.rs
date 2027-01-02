@@ -2061,8 +2061,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-inguest/src/guest/host.rs",
-        784117,
-        "c469b8dbb8a32e5fc3d6d1e913955a92e43f684d2006954cf3275677e56a2769",
+        789373,
+        "033dcc08a64d9a6f6e6f6993fa0b422d7e90b12cdd4842eacb475d7a3e54051d",
     ),
     (
         "reverie-inguest/src/guest/host_linux.rs",
@@ -2103,6 +2103,11 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
         "reverie-inguest/src/guest/pidfd_self.rs",
         4857,
         "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
+    ),
+    (
+        "reverie-inguest/src/guest/protect.rs",
+        263482,
+        "9157b52b9dbc2fdd58166aa44bf923804c1fac66d44fde55520828f850933f8e",
     ),
     (
         "reverie-inguest/src/guest/rpc.rs",
@@ -2169,6 +2174,11 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
         "a8eabdda0bac0d5cb1f7d26d13caab73416d36da75cc9573d2ce4c92a84dd2bf",
     ),
     (
+        "reverie-inguest/src/lifecycle_table.rs",
+        28591,
+        "3b4f8d599a3faad6d2c76b9519dea185c1984f00b9eb5d5befa8fcf5fa8831cc",
+    ),
+    (
         "reverie-inguest/src/signal.rs",
         16279,
         "2bda60c6e0f2e0056e2dd2fa193b572f8bba4282d076063533025cb5da1f5569",
@@ -2177,6 +2187,11 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
         "reverie-inguest/src/tool_host.rs",
         29756,
         "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
+    ),
+    (
+        "reverie-inguest/src/unsafe.rs",
+        34680,
+        "cf70ca7562e89a343e4fb57080b2b6f424b5e079bf4c045031fbb83e8552aa58",
     ),
     (
         "reverie-liteinst-artifact/Cargo.toml",
@@ -45207,6 +45222,11 @@ mod tests {
             "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            789373,
+            "033dcc08a64d9a6f6e6f6993fa0b422d7e90b12cdd4842eacb475d7a3e54051d",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25125,
             "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
@@ -45275,6 +45295,11 @@ mod tests {
             "reverie-inguest/src/guest/pidfd_self.rs",
             4857,
             "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
+        ),
+        (
+            "reverie-inguest/src/guest/protect.rs",
+            263482,
+            "9157b52b9dbc2fdd58166aa44bf923804c1fac66d44fde55520828f850933f8e",
         ),
         (
             "reverie-inguest/src/guest/rpc.rs",
@@ -45482,6 +45507,11 @@ mod tests {
             "a8eabdda0bac0d5cb1f7d26d13caab73416d36da75cc9573d2ce4c92a84dd2bf",
         ),
         (
+            "reverie-inguest/src/lifecycle_table.rs",
+            28591,
+            "3b4f8d599a3faad6d2c76b9519dea185c1984f00b9eb5d5befa8fcf5fa8831cc",
+        ),
+        (
             "reverie-inguest/src/signal.rs",
             13338,
             "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
@@ -45495,6 +45525,11 @@ mod tests {
             "reverie-inguest/src/tool_host.rs",
             29756,
             "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
+        ),
+        (
+            "reverie-inguest/src/unsafe.rs",
+            34680,
+            "cf70ca7562e89a343e4fb57080b2b6f424b5e079bf4c045031fbb83e8552aa58",
         ),
         (
             "reverie-liteinst-artifact/Cargo.toml",
@@ -46645,6 +46680,12 @@ mod tests {
             "248eb8585f05bd6997bb9562aadbf985020ffa3ff50242285ae9c6370da84ea9",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            789373,
+            "033dcc08a64d9a6f6e6f6993fa0b422d7e90b12cdd4842eacb475d7a3e54051d",
+            "bd9201554ff146daa19cf366ce5b975f07b86399e31860c5ecddbeb1ec88ca4b",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25125,
             "32716178d7f5dc17be65ebe23343b8e23706c3898f4acb9ed9501b8c4acb94ed",
@@ -46727,6 +46768,12 @@ mod tests {
             4857,
             "36533da10ec418ebe730221e74eb8f0a4e0cd46d1c1df9cfe8086aaa184c8dd7",
             "1addaf442dc89ec6ef4d704868f0cde6dd43977c17194e6915418817f2762a62",
+        ),
+        (
+            "reverie-inguest/src/guest/protect.rs",
+            263482,
+            "9157b52b9dbc2fdd58166aa44bf923804c1fac66d44fde55520828f850933f8e",
+            "89e3e4f309d850b2707f6824f578c129c2ce682d2bb9185454d5cc17eb5ee29d",
         ),
         (
             "reverie-inguest/src/guest/rpc.rs",
@@ -46975,6 +47022,12 @@ mod tests {
             "837b1b1c5ca8eb345461685b562d642ca11af23e887e0ff2ba6342c7e233f2af",
         ),
         (
+            "reverie-inguest/src/lifecycle_table.rs",
+            28591,
+            "3b4f8d599a3faad6d2c76b9519dea185c1984f00b9eb5d5befa8fcf5fa8831cc",
+            "31f9e8ddb4c13d97565b4286a9044a76527c626f9c8ebf7633829d7b534a714b",
+        ),
+        (
             "reverie-inguest/src/signal.rs",
             13338,
             "cbdd3081dd22b50fe833fa5b30cb9893c960f6754843b892955307879032520c",
@@ -46991,6 +47044,12 @@ mod tests {
             29756,
             "243cdd3d67ce1dbe4d539bbd85379983a2b293be582e36b6477e57661b7398ff",
             "19b1c867bf2db41e07c1a80013ca2072b2026b2d4b0838524be5ce4361d07713",
+        ),
+        (
+            "reverie-inguest/src/unsafe.rs",
+            34680,
+            "cf70ca7562e89a343e4fb57080b2b6f424b5e079bf4c045031fbb83e8552aa58",
+            "c6265fc69dd924100cf7f76dca755c52b7d77eab7003961295e3103c2858f7b6",
         ),
         (
             "reverie-liteinst-artifact/Cargo.toml",
@@ -49527,6 +49586,11 @@ mod tests {
             "d28eb8ac36e3f0a53e6e9f0f393c30b3194e319684b2f955a31bc04562f0f5c6",
         ),
         (
+            "reverie-inguest/src/guest/host.rs",
+            789373,
+            "033dcc08a64d9a6f6e6f6993fa0b422d7e90b12cdd4842eacb475d7a3e54051d",
+        ),
+        (
             "reverie-inguest/src/guest/host_linux.rs",
             25576,
             "fcab8070cf1cc8af6b45efad537ad74f8fc61e8e552362924a2313446e49353e",
@@ -49550,6 +49614,11 @@ mod tests {
             "reverie-inguest/src/guest/instruction.rs",
             26640,
             "10fd91ca3a2ccc6927952ac40e0fc18f0ce27751e6e6690e73410653c6b1ef0b",
+        ),
+        (
+            "reverie-inguest/src/guest/protect.rs",
+            263482,
+            "9157b52b9dbc2fdd58166aa44bf923804c1fac66d44fde55520828f850933f8e",
         ),
         (
             "reverie-inguest/src/guest/rpc.rs",
@@ -49657,9 +49726,19 @@ mod tests {
             "a8eabdda0bac0d5cb1f7d26d13caab73416d36da75cc9573d2ce4c92a84dd2bf",
         ),
         (
+            "reverie-inguest/src/lifecycle_table.rs",
+            28591,
+            "3b4f8d599a3faad6d2c76b9519dea185c1984f00b9eb5d5befa8fcf5fa8831cc",
+        ),
+        (
             "reverie-inguest/src/signal.rs",
             16279,
             "2bda60c6e0f2e0056e2dd2fa193b572f8bba4282d076063533025cb5da1f5569",
+        ),
+        (
+            "reverie-inguest/src/unsafe.rs",
+            34680,
+            "cf70ca7562e89a343e4fb57080b2b6f424b5e079bf4c045031fbb83e8552aa58",
         ),
         (
             "reverie-liteinst-artifact/src/private_static/selected_initializers/ordinary_gate.rs",
@@ -50907,7 +50986,7 @@ mod tests {
         let rv_two = cargo_two.join(suffix);
         // Current compiled bytes are inputs only. Each must independently match
         // the fixed reviewed length/digest catalog before any positive is earned.
-        let compiled_files: [(&str, &[u8]); 92] = [
+        let compiled_files: [(&str, &[u8]); 95] = [
             (
                 "reverie/src/tool_process.rs",
                 include_bytes!("../../reverie/src/tool_process.rs"),
@@ -50967,6 +51046,18 @@ mod tests {
             (
                 "reverie-inguest/src/guest/signal.rs",
                 include_bytes!("../../reverie-inguest/src/guest/signal.rs"),
+            ),
+            (
+                "reverie-inguest/src/guest/protect.rs",
+                include_bytes!("../../reverie-inguest/src/guest/protect.rs"),
+            ),
+            (
+                "reverie-inguest/src/lifecycle_table.rs",
+                include_bytes!("../../reverie-inguest/src/lifecycle_table.rs"),
+            ),
+            (
+                "reverie-inguest/src/unsafe.rs",
+                include_bytes!("../../reverie-inguest/src/unsafe.rs"),
             ),
             (
                 "reverie-inguest/src/guest/tool_install.rs",
@@ -51556,6 +51647,11 @@ mod tests {
                 "reverie-inguest/src/guest/host.rs",
                 775443,
                 "4158c9c03ef7486937ace1783ad1f2a92c87b7fc63c4feef060747e7716d3229",
+            ),
+            (
+                "reverie-inguest/src/guest/host.rs",
+                784117,
+                "c469b8dbb8a32e5fc3d6d1e913955a92e43f684d2006954cf3275677e56a2769",
             ),
             (
                 "reverie-inguest/src/guest/host.rs",
@@ -52882,11 +52978,11 @@ mod tests {
             }
         }
         let (rv_inventory, _) = content_reverie_inventory(&rv_one).unwrap();
-        // 90 reviewed sources plus the independently checked qualifier.
-        assert_eq!(rv_inventory.len(), 91);
+        // 93 reviewed sources plus the independently checked qualifier.
+        assert_eq!(rv_inventory.len(), 94);
         let (leaf_inventory, _) =
             content_reverie_inventory_for_image(&rv_one, FixedImageKind::Detcore).unwrap();
-        assert_eq!(leaf_inventory.len(), 92);
+        assert_eq!(leaf_inventory.len(), 95);
         for relative in [
             "reverie-inguest/src/guest/pidfd_self.rs",
             "reverie/src/pidfd_self.rs",

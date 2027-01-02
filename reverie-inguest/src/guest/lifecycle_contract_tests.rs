@@ -750,3 +750,161 @@ fn lifecycle_contract_inguest() {
 fn mode_from_name(name: &str) -> Option<Mode> {
     Mode::ALL.into_iter().find(|mode| mode.name() == name)
 }
+
+/// What the table shows for a fork and an exit driven through the real
+/// dispatch, in a subprocess because the scenario ends it. The table
+/// lives in shared memory, so the child claims its own slot.
+#[test]
+fn the_table_records_a_fork() {
+    use crate::fork::lifecycle_table::*;
+    const ENV: &str = "REVERIE_INGUEST_LIFECYCLE_TABLE";
+    if let Ok(path) = std::env::var(ENV) {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        // SAFETY: the parent sized this file for one table.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                std::mem::size_of::<LifecycleTable>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        install(unsafe { crate::r#unsafe::lifecycle_table_at(base.cast()) });
+        let table = table().unwrap();
+        let root = table.reserve_task(None).unwrap();
+        claimed(root, std::process::id() as i32);
+        if std::env::var("REVERIE_INGUEST_LIFECYCLE_THREAD").is_ok() {
+            // A live thread claims its own slot; its process's first
+            // task doesn't move.
+            let (slot, child, _) =
+                begin(reverie::provider::lifecycle::CallKind::Thread, true).unwrap();
+            table.issue_call(slot);
+            let child = child.unwrap();
+            let thread = std::thread::spawn(move || {
+                claimed_thread(child, std::process::id() as i32);
+                exiting(false, 5);
+            });
+            thread.join().unwrap();
+            table.close_call(
+                slot,
+                reverie::provider::lifecycle::CallClose::TookEffect(
+                    reverie::provider::lifecycle::ChildIdentity::Known(
+                        reverie::provider::lifecycle::TaskKey::Slot(child),
+                    ),
+                ),
+            );
+            std::process::exit(10);
+        }
+        run_scenario(Mode::Nothing, Scenario::Fork, false, "/bin/true");
+    }
+    let scratch = Scratch::new("inguest-table");
+    let path = scratch.0.join("table");
+    std::fs::write(&path, vec![0; std::mem::size_of::<LifecycleTable>()]).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("guest::host::lifecycle_contract_tests::the_table_records_a_fork")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(ENV, &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(10), "the guest's own exit code");
+    let file = std::fs::File::open(&path).unwrap();
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<LifecycleTable>(),
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    let table = unsafe { &*(base as *const LifecycleTable) };
+    println!(
+        "table used={:?} tasks={:?} {:?} calls={:?} {:?} {:?}",
+        table.used(),
+        table.task(0),
+        table.task(1),
+        table.call(0),
+        table.call(1),
+        table.call(2)
+    );
+    assert_eq!(table.used().0, 2, "root and child");
+    let (child, root) = (table.task(1).unwrap().1, table.task(0).unwrap().1);
+    assert!(child > 0 && child != root, "the child claimed its own slot");
+    assert_eq!(
+        table.call_close(0),
+        Some(reverie::provider::lifecycle::CallClose::TookEffect(
+            reverie::provider::lifecycle::ChildIdentity::Known(
+                reverie::provider::lifecycle::TaskKey::Slot(1)
+            )
+        ))
+    );
+}
+
+/// A thread claims its own slot and exits with its own status.
+#[test]
+fn the_table_records_a_thread() {
+    use crate::fork::lifecycle_table::*;
+    let scratch = Scratch::new("inguest-thread");
+    let path = scratch.0.join("table");
+    std::fs::write(&path, vec![0; std::mem::size_of::<LifecycleTable>()]).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("guest::host::lifecycle_contract_tests::the_table_records_a_fork")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("REVERIE_INGUEST_LIFECYCLE_TABLE", &path)
+        .env("REVERIE_INGUEST_LIFECYCLE_THREAD", "1")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(10));
+    let file = std::fs::File::open(&path).unwrap();
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<LifecycleTable>(),
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    let table = unsafe { &*(base as *const LifecycleTable) };
+    assert_eq!(
+        table.used().0,
+        2,
+        "root and thread: {:?} {:?}",
+        table.task(0),
+        table.task(1)
+    );
+    assert_eq!(
+        table.task_full(1).unwrap().4,
+        Some(reverie::provider::lifecycle::TaskClose::OwnExit(
+            reverie::ExitStatus::Exited(5)
+        )),
+        "{:?}",
+        table.task_full(1)
+    );
+    assert_eq!(
+        table.task_full(1).unwrap().3,
+        0,
+        "its first task didn't move"
+    );
+    assert!(
+        matches!(
+            table.call_close(0),
+            Some(reverie::provider::lifecycle::CallClose::TookEffect(_))
+        ),
+        "{:?}",
+        table.call(0)
+    );
+}

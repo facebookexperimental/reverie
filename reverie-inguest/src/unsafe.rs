@@ -672,6 +672,95 @@ unsafe extern "C" fn report_installation_trap(
     )
 }
 
+/// Initializes a lifecycle table in a shared mapping.
+///
+/// # Safety
+/// `base` must hold one table, be writable by every process in the run,
+/// and outlive them all.
+#[cfg(test)]
+pub(crate) unsafe fn lifecycle_table_at(
+    base: *mut crate::fork::lifecycle_table::LifecycleTable,
+) -> &'static crate::fork::lifecycle_table::LifecycleTable {
+    // SAFETY: as the caller promises.
+    unsafe {
+        std::ptr::write(
+            base,
+            crate::fork::lifecycle_table::LifecycleTable::new(256, 1024),
+        );
+        &*base
+    }
+}
+
+/// A fresh table in a shared file mapping, behind a safe API. Call it
+/// once per file: it sizes the file itself and initializes the table, and
+/// the mapping is leaked for the run.
+#[cfg(test)]
+pub(crate) fn lifecycle_table_file(
+    file: &std::fs::File,
+) -> &'static crate::fork::lifecycle_table::LifecycleTable {
+    use std::os::fd::AsRawFd;
+    file.set_len(std::mem::size_of::<crate::fork::lifecycle_table::LifecycleTable>() as u64)
+        .unwrap();
+    // SAFETY: the file now holds one table.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<crate::fork::lifecycle_table::LifecycleTable>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    // SAFETY: the mapping outlives the run.
+    unsafe { lifecycle_table_at(base.cast()) }
+}
+
+#[cfg(test)]
+/// Forks a child that claims `slot` and exits, answering its pid.
+pub(crate) fn fork_claiming(
+    table: &'static crate::fork::lifecycle_table::LifecycleTable,
+    slot: u64,
+) -> i32 {
+    // SAFETY: the child only claims its slot and calls _exit.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        table.claim_task(slot, unsafe { libc::getpid() });
+        unsafe { libc::_exit(0) };
+    }
+    let mut status = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    pid
+}
+
+/// This process's ID, which takes no pointers and can't fail.
+pub(crate) fn own_pid() -> i32 {
+    let pid = unsafe { crate::trap::raw_syscall6(libc::SYS_getpid, [0; 6]) };
+    pid as i32
+}
+
+/// The table a run installed, as an address only this module can set.
+static INSTALLED_TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the run's table. It outlives the run by its type, so no caller
+/// can name an address that isn't one.
+#[cfg(test)]
+pub(crate) fn install_table(table: &'static crate::fork::lifecycle_table::LifecycleTable) {
+    INSTALLED_TABLE.store(
+        std::ptr::from_ref(table) as usize,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// The installed table, where a run made one.
+pub(crate) fn installed_table() -> Option<&'static crate::fork::lifecycle_table::LifecycleTable> {
+    let base = INSTALLED_TABLE.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: only install_table writes this, and only from a table that
+    // outlives the run.
+    (base != 0).then(|| unsafe { &*(base as *const crate::fork::lifecycle_table::LifecycleTable) })
+}
+
 /// A sealed executable memfd holding each of `parts` at its offset. The
 /// descriptor never escapes before it is sealed.
 pub(crate) fn sealed_memfd(parts: &[(usize, &[u8])]) -> std::io::Result<std::os::fd::OwnedFd> {

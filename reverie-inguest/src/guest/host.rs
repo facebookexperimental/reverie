@@ -2088,6 +2088,10 @@ where
                     lease,
                     ToolExitContext::exit_syscall(tid, pid, number, args),
                 );
+                crate::fork::lifecycle_table::exiting(
+                    number == libc::SYS_exit_group,
+                    args[0] as i32,
+                );
                 event.result = unsafe { event.forward() };
                 return;
             } else if !guest_filter_admitted()
@@ -2832,6 +2836,7 @@ fn finish_ending_releasing<T: Tool + 'static, R: HostRuntime>(
                 ToolExitContext::exit_syscall(tid, pid, number, args),
             );
             release();
+            crate::fork::lifecycle_table::exiting(number == libc::SYS_exit_group, args[0] as i32);
             let _ = unsafe { raw_syscall6(number, args) };
             fatal(126)
         }
@@ -4585,6 +4590,7 @@ struct ThreadBirth<T: Tool, R: HostRuntime> {
     number: i64,
     args: [u64; 6],
     birth_stack: (usize, usize),
+    lifecycle_child: Option<u64>,
 }
 
 // SAFETY: the record crosses into the child by shared memory (the clone
@@ -5137,7 +5143,15 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
         number,
         args,
         birth_stack: (birth_base, BIRTH_STACK_BYTES),
+        lifecycle_child: None,
     });
+    let recorded =
+        crate::fork::lifecycle_table::begin(reverie::provider::lifecycle::CallKind::Thread, true);
+    if let (Some(table), Some((slot, child, _))) = (crate::fork::lifecycle_table::table(), recorded)
+    {
+        table.issue_call(slot);
+        birth.lifecycle_child = child;
+    }
     // Stamp the new thread's canary before the clone and restore it if the
     // clone fails (`stamp_clone_restore`). A failed stamp takes the
     // failed clone's cleanup below and is refused as unreadable TLS.
@@ -5160,11 +5174,34 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
                 [birth_base as u64, BIRTH_STACK_BYTES as u64, 0, 0, 0, 0],
             );
         }
+        if let (Some(table), Some((slot, child, _))) =
+            (crate::fork::lifecycle_table::table(), recorded)
+        {
+            table.close_call(
+                slot,
+                reverie::provider::lifecycle::CallClose::Failed(result),
+            );
+            if let Some(child) = child {
+                table.close_task(child, reverie::provider::lifecycle::TaskClose::Dropped);
+            }
+        }
         drop(birth);
         if stamped.is_err() {
             return record_birth_refusal(event, BirthTlsRefusal::Unreadable);
         }
         return result;
+    }
+    if let (Some(table), Some((slot, Some(child), _))) =
+        (crate::fork::lifecycle_table::table(), recorded)
+    {
+        table.close_call(
+            slot,
+            reverie::provider::lifecycle::CallClose::TookEffect(
+                reverie::provider::lifecycle::ChildIdentity::Known(
+                    reverie::provider::lifecycle::TaskKey::Slot(child),
+                ),
+            ),
+        );
     }
     // The child owns the record and the birth stack from here, and it
     // claims the promised stack slot in its own admission.
@@ -5256,6 +5293,9 @@ unsafe fn thread_birth_admit<T: Tool + 'static, R: HostRuntime>(
     let stamp = true;
     if stamp {
         TLS_IDENTITY_CANARY.with(|canary| canary.set(TLS_CANARY_SEEN));
+    }
+    if let Some(child) = birth.lifecycle_child {
+        crate::fork::lifecycle_table::claimed_thread(child, crate::r#unsafe::own_pid());
     }
     let host = unsafe { &*birth.host };
     let tid = raw_pid(libc::SYS_gettid);
@@ -5431,6 +5471,19 @@ fn forward_clone3_kernel_decides(args: [u64; 6], guest_pkru: Option<&mut Option<
 }
 
 fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Option<u32>>) -> i64 {
+    // The record and the child's slot come first, so the child can claim
+    // its slot from its copy of this memory.
+    let recorded = crate::fork::lifecycle_table::begin(
+        if Some(number) == crate::arch::SYS_VFORK {
+            reverie::provider::lifecycle::CallKind::Vfork
+        } else {
+            reverie::provider::lifecycle::CallKind::Fork
+        },
+        true,
+    );
+    if let (Some(table), Some((slot, _, _))) = (crate::fork::lifecycle_table::table(), recorded) {
+        table.issue_call(slot);
+    }
     let result = if let Some(hook) = CREATION_HOOK.get().copied() {
         reported_creation(hook, number, args, guest_pkru)
     } else {
@@ -5527,6 +5580,37 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
                 return waited;
             }
             break;
+        }
+    }
+    if let (Some(table), Some((slot, child, _))) = (crate::fork::lifecycle_table::table(), recorded)
+    {
+        use reverie::provider::lifecycle::CallClose;
+        use reverie::provider::lifecycle::ChildIdentity;
+        use reverie::provider::lifecycle::TaskClose;
+        use reverie::provider::lifecycle::TaskKey;
+        match result {
+            0 => {
+                if let Some(child) = child {
+                    // Vfork ran as a copy-on-write fork, so this writes the child's own copy.
+                    // Before the runtime rebinds itself, before any
+                    // callback and before guest code.
+                    crate::fork::lifecycle_table::claimed(child, crate::r#unsafe::own_pid());
+                }
+            }
+            result if result > 0 => {
+                if let Some(child) = child {
+                    table.close_call(
+                        slot,
+                        CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(child))),
+                    );
+                }
+            }
+            result => {
+                table.close_call(slot, CallClose::Failed(result));
+                if let Some(child) = child {
+                    table.close_task(child, TaskClose::Dropped);
+                }
+            }
         }
     }
     #[cfg(all(test, target_arch = "x86_64"))]
@@ -5740,6 +5824,20 @@ fn injected_syscall_guard(
             && !super::sigalrm::decides_action(number, args);
 
     if unsupported_process {
+        // The guard's own refusals. A Tool's injected refusals record where
+        // inject answers them, since they never reach here.
+        use reverie::provider::lifecycle::CallKind;
+        crate::fork::lifecycle_table::refused(
+            if matches!(number, libc::SYS_execve | libc::SYS_execveat) {
+                CallKind::Exec
+            } else if Some(number) == crate::arch::SYS_VFORK {
+                CallKind::Vfork
+            } else if number == libc::SYS_clone && args[0] & libc::CLONE_THREAD as u64 != 0 {
+                CallKind::Thread
+            } else {
+                CallKind::Fork
+            },
+        );
         Some(Errno::EOPNOTSUPP)
     } else if protected_signal {
         Some(Errno::EPERM)
@@ -5905,6 +6003,18 @@ pub(super) fn guard_lifecycle_injection(
     ) || (number == libc::SYS_prctl && args[0] == libc::PR_SET_SECCOMP as u64)
         || (number == libc::SYS_arch_prctl && args[0] == 0x1001)
     {
+        use reverie::provider::lifecycle::CallKind;
+        let kind = match number {
+            libc::SYS_execve | libc::SYS_execveat => Some(CallKind::Exec),
+            libc::SYS_vfork => Some(CallKind::Vfork),
+            libc::SYS_exit | libc::SYS_exit_group => Some(CallKind::Exit),
+            libc::SYS_clone if args[0] & libc::CLONE_THREAD as u64 != 0 => Some(CallKind::Thread),
+            libc::SYS_clone | libc::SYS_clone3 | libc::SYS_fork => Some(CallKind::Fork),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            crate::fork::lifecycle_table::refused(kind);
+        }
         return GuardedLifecycleInjection::Refused(Err(Errno::EOPNOTSUPP));
     }
     if !mapping_allowed() {
@@ -6459,6 +6569,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                  clone and clone3 that are not plain forks are refused at the \
                  final step",
             ));
+            crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Thread);
             return Err(Errno::EOPNOTSUPP);
         }
         // AUTONOMOUS-BOT-IMPLEMENTED
@@ -6490,6 +6601,11 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                     ],
                 );
             }
+            crate::fork::lifecycle_table::refused(if Some(number) == crate::arch::SYS_VFORK {
+                reverie::provider::lifecycle::CallKind::Vfork
+            } else {
+                reverie::provider::lifecycle::CallKind::Thread
+            });
             return Err(Errno::EOPNOTSUPP);
         }
         #[cfg(feature = "exec-native-injection")]
@@ -6524,6 +6640,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
             // past the admitted route.
             if let Some(refusal) = self.exec_native_priority_refusal() {
                 self.unsupported_refusal = Some(refusal);
+                crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Exec);
                 return Err(Errno::EOPNOTSUPP);
             }
             if !self.runtime.exec_watch_armed() {
@@ -6542,6 +6659,7 @@ impl<'a, T: Tool, R: HostRuntime> Guest<T> for InGuest<'a, T, R> {
                     "the in-guest backend cannot replace the process image: execve and execveat \
                  are not forwarded",
                 ));
+                crate::fork::lifecycle_table::refused(reverie::provider::lifecycle::CallKind::Exec);
                 return Err(Errno::EOPNOTSUPP);
             }
         }

@@ -27,6 +27,11 @@
 //! shared allocator, and do not touch locks the vanished parent threads may have
 //! held.
 
+/// The lifecycle table, beside the fork code that writes it. `lib.rs`
+/// is pinned, so it can't live there.
+#[path = "lifecycle_table.rs"]
+pub(crate) mod lifecycle_table;
+
 /// A child-side callback run once per fork-like syscall, in the child.
 #[derive(Clone, Copy)]
 pub struct ForkHook {
