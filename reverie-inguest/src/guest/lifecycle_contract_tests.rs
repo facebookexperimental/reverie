@@ -803,7 +803,9 @@ fn the_table_records_a_fork() {
                 slot,
                 reverie::provider::lifecycle::CallClose::TookEffect(
                     reverie::provider::lifecycle::ChildIdentity::Known(
-                        reverie::provider::lifecycle::TaskKey::Slot(child),
+                        reverie::provider::lifecycle::TaskKey::Slot(
+                            reverie::provider::lifecycle::TableSlot::new(child),
+                        ),
                     ),
                 ),
             );
@@ -863,7 +865,9 @@ fn the_table_records_a_fork() {
         table.call_close(0),
         Some(reverie::provider::lifecycle::CallClose::TookEffect(
             reverie::provider::lifecycle::ChildIdentity::Known(
-                reverie::provider::lifecycle::TaskKey::Slot(1)
+                reverie::provider::lifecycle::TaskKey::Slot(
+                    reverie::provider::lifecycle::TableSlot::new(1)
+                )
             )
         ))
     );

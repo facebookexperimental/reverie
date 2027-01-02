@@ -75,7 +75,7 @@ fn record_observer(
     };
     let task = |key: TaskKey| match key {
         TaskKey::Minted { tid, .. } => tid.as_raw(),
-        TaskKey::Slot(slot) => slot as i32,
+        TaskKey::Slot(slot) => slot.index() as i32,
     };
     // Synthetic task numbers repeat, so tasks keep the order this run
     // first saw them in. That keeps linkage without flaky numbers.
@@ -138,13 +138,15 @@ fn render_closed(
             format!(
                 "task {} call {} {kind:?} issued={issued}: {close}",
                 name(key.task),
-                key.call
+                key.call.index()
             )
         }
         ClosedRecord::Task { key, origin, close } => {
             let origin = match origin {
                 TaskOrigin::StartOfRun => "start of run".into(),
-                TaskOrigin::Call(call) => format!("task {} call {}", name(call.task), call.call),
+                TaskOrigin::Call(call) => {
+                    format!("task {} call {}", name(call.task), call.call.index())
+                }
                 TaskOrigin::FirstSeen => "first seen".into(),
             };
             format!("task {} from {origin}: {close:?}", name(key))

@@ -237,7 +237,7 @@ impl LifecycleTable {
             Some(CallKey {
                 task: TaskKey::Slot(task),
                 call,
-            }) => (task, call),
+            }) => (task.index(), call.index()),
             None => (NONE, NONE),
             Some(_) => panic!("lifecycle table keys are slots"),
         };
@@ -298,8 +298,8 @@ impl LifecycleTable {
         // The slot is private already, so its key goes in before the
         // mark: a writer that dies opening can't be reported as the
         // root's first call.
-        entry.task.store(task, Ordering::Relaxed);
-        entry.call.store(key.call, Ordering::Relaxed);
+        entry.task.store(task.index(), Ordering::Relaxed);
+        entry.call.store(key.call.index(), Ordering::Relaxed);
         entry
             .state
             .store(OPENING + kind_code(kind), Ordering::Release);
@@ -318,8 +318,10 @@ impl LifecycleTable {
             _ => return None,
         };
         let key = CallKey {
-            task: TaskKey::Slot(entry.task.load(Ordering::Relaxed)),
-            call: entry.call.load(Ordering::Relaxed),
+            task: TaskKey::Slot(reverie::provider::lifecycle::TableSlot::new(
+                entry.task.load(Ordering::Relaxed),
+            )),
+            call: reverie::provider::lifecycle::CallNumber::new(entry.call.load(Ordering::Relaxed)),
         };
         // The shared check decides, so a slot can't hold what a record
         // in another backend would have refused.
@@ -367,7 +369,9 @@ impl LifecycleTable {
             CallClose::Abandoned => (2, 0),
             CallClose::Failed(errno) => (3, errno),
             CallClose::BackedOut => (4, 0),
-            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(child))) => (5, child as i64),
+            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(child))) => {
+                (5, child.index() as i64)
+            }
             CallClose::TookEffect(ChildIdentity::Untracked(pid)) => (6, i64::from(pid.as_raw())),
             CallClose::TookEffect(_) => panic!("lifecycle table keys are slots"),
             CallClose::ImageReplaced => (7, 0),
@@ -472,8 +476,8 @@ mod tests {
     use super::*;
     fn key(task: u64, call: u64) -> CallKey {
         CallKey {
-            task: TaskKey::Slot(task),
-            call,
+            task: TaskKey::Slot(reverie::provider::lifecycle::TableSlot::new(task)),
+            call: reverie::provider::lifecycle::CallNumber::new(call),
         }
     }
 
@@ -494,13 +498,15 @@ mod tests {
         );
         assert!(t.close_call(
             call,
-            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(1)))
+            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(
+                reverie::provider::lifecycle::TableSlot::new(1)
+            )))
         ));
         assert!(!t.close_call(call, CallClose::CallerGone));
         assert_eq!(
             t.call_close(call),
             Some(CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(
-                1
+                reverie::provider::lifecycle::TableSlot::new(1)
             ))))
         );
     }
@@ -540,7 +546,9 @@ mod tests {
         t.issue_call(call);
         t.close_call(
             call,
-            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(1))),
+            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(
+                reverie::provider::lifecycle::TableSlot::new(1),
+            ))),
         );
     }
     #[test]
@@ -596,7 +604,9 @@ mod tests {
         t.issue_call(call);
         assert!(t.close_call(
             call,
-            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(thread)))
+            CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(
+                reverie::provider::lifecycle::TableSlot::new(thread)
+            )))
         ));
         assert_eq!(t.call_key(call), Some((key(0, 0), true)));
         let (_, maker, first, _) = t.task_record(thread).unwrap();
@@ -881,7 +891,9 @@ impl LifecycleTable {
             2 => CallClose::Abandoned,
             3 => CallClose::Failed(detail),
             4 => CallClose::BackedOut,
-            5 => CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(child?))),
+            5 => CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(
+                reverie::provider::lifecycle::TableSlot::new(child?),
+            ))),
             6 => CallClose::TookEffect(ChildIdentity::Untracked(Pid::from_raw(detail as i32))),
             7 => CallClose::ImageReplaced,
             8 => CallClose::Exited(detail_status(detail)),
@@ -899,8 +911,12 @@ impl LifecycleTable {
         matches!(state, ASKED | ISSUED | CLOSED | CLOSED_ISSUED).then(|| {
             (
                 CallKey {
-                    task: TaskKey::Slot(e.task.load(Ordering::Relaxed)),
-                    call: e.call.load(Ordering::Relaxed),
+                    task: TaskKey::Slot(reverie::provider::lifecycle::TableSlot::new(
+                        e.task.load(Ordering::Relaxed),
+                    )),
+                    call: reverie::provider::lifecycle::CallNumber::new(
+                        e.call.load(Ordering::Relaxed),
+                    ),
                 },
                 state == ISSUED || state == CLOSED_ISSUED,
             )
@@ -920,8 +936,12 @@ impl LifecycleTable {
             return None;
         }
         let maker = (e.origin.load(Ordering::Relaxed) == 2).then(|| CallKey {
-            task: TaskKey::Slot(e.maker_task.load(Ordering::Relaxed)),
-            call: e.maker_call.load(Ordering::Relaxed),
+            task: TaskKey::Slot(reverie::provider::lifecycle::TableSlot::new(
+                e.maker_task.load(Ordering::Relaxed),
+            )),
+            call: reverie::provider::lifecycle::CallNumber::new(
+                e.maker_call.load(Ordering::Relaxed),
+            ),
         });
         let detail = e.detail.load(Ordering::Relaxed);
         let close = match e.ending.load(Ordering::Relaxed) {
@@ -984,10 +1004,12 @@ pub fn begin(kind: CallKind, child: bool) -> Option<(u64, Option<u64>, CallKey)>
     let table = table()?;
     let task = task_slot()?;
     let key = CallKey {
-        task: TaskKey::Slot(task),
-        call: table.tasks[task as usize]
-            .calls
-            .fetch_add(1, Ordering::AcqRel),
+        task: TaskKey::Slot(reverie::provider::lifecycle::TableSlot::new(task)),
+        call: reverie::provider::lifecycle::CallNumber::new(
+            table.tasks[task as usize]
+                .calls
+                .fetch_add(1, Ordering::AcqRel),
+        ),
     };
     let child = child
         .then(|| {
@@ -1241,10 +1263,12 @@ mod root_tests {
         let (_, _, key) = super::begin(reverie::provider::lifecycle::CallKind::Fork, true).unwrap();
         assert_eq!(
             key.task,
-            reverie::provider::lifecycle::TaskKey::Slot(0),
+            reverie::provider::lifecycle::TaskKey::Slot(
+                reverie::provider::lifecycle::TableSlot::new(0)
+            ),
             "the root's first call names slot 0"
         );
-        assert_eq!(key.call, 0);
+        assert_eq!(key.call, reverie::provider::lifecycle::CallNumber::new(0));
         std::process::exit(10);
     }
 }

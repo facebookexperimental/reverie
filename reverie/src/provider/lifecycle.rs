@@ -48,6 +48,33 @@ impl TaskBirth {
     }
 }
 
+/// A slot in a run's shared lifecycle table.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TableSlot(u64);
+impl TableSlot {
+    /// Names a slot the table handed out.
+    pub fn new(slot: u64) -> Self {
+        Self(slot)
+    }
+    /// The table index.
+    pub fn index(self) -> u64 {
+        self.0
+    }
+}
+/// One task's lifecycle-call number.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CallNumber(u64);
+impl CallNumber {
+    /// Names a call a task counter handed out.
+    pub fn new(call: u64) -> Self {
+        Self(call)
+    }
+    /// The counter value.
+    pub fn index(self) -> u64 {
+        self.0
+    }
+}
+
 /// How a backend names one task for its whole life.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TaskKey {
@@ -60,7 +87,7 @@ pub enum TaskKey {
     },
     /// A slot in a run's shared table. Slots aren't reused, so a child knows
     /// its key when it starts, with no system call.
-    Slot(u64),
+    Slot(TableSlot),
 }
 
 /// One lifecycle call: its task and that task's numbered lifecycle call.
@@ -72,7 +99,7 @@ pub struct CallKey {
     /// The task that made the call.
     pub task: TaskKey,
     /// The task's lifecycle-call number, starting at zero.
-    pub call: u64,
+    pub call: CallNumber,
 }
 
 /// The kind of lifecycle call a record covers.
@@ -535,12 +562,12 @@ mod tests {
     }
     fn key() -> CallKey {
         CallKey {
-            task: TaskKey::Slot(1),
-            call: 0,
+            task: TaskKey::Slot(TableSlot::new(1)),
+            call: CallNumber::new(0),
         }
     }
     fn child() -> ChildIdentity {
-        ChildIdentity::Known(TaskKey::Slot(2))
+        ChildIdentity::Known(TaskKey::Slot(TableSlot::new(2)))
     }
 
     /// All 100 combinations of kind, asked or issued, and ending, against
@@ -639,7 +666,9 @@ mod tests {
                 key(),
                 Fork,
                 CallState::Issued,
-                CallStep::Close(TookEffect(ChildIdentity::Known(TaskKey::Slot(1))))
+                CallStep::Close(TookEffect(ChildIdentity::Known(TaskKey::Slot(
+                    TableSlot::new(1)
+                ))))
             ),
             Err(TransitionError::BadChild)
         );
@@ -681,16 +710,21 @@ mod tests {
         ];
         for close in endings {
             let (events, observer) = seen();
-            TaskRecord::open(TaskKey::Slot(1), TaskOrigin::StartOfRun, observer).close(close);
+            TaskRecord::open(
+                TaskKey::Slot(TableSlot::new(1)),
+                TaskOrigin::StartOfRun,
+                observer,
+            )
+            .close(close);
             assert_eq!(
                 *events.lock().unwrap(),
                 vec![
                     LifecycleEvent::TaskOpened {
-                        key: TaskKey::Slot(1),
+                        key: TaskKey::Slot(TableSlot::new(1)),
                         origin: TaskOrigin::StartOfRun
                     },
                     LifecycleEvent::Closed(ClosedRecord::Task {
-                        key: TaskKey::Slot(1),
+                        key: TaskKey::Slot(TableSlot::new(1)),
                         origin: TaskOrigin::StartOfRun,
                         close
                     }),
@@ -700,7 +734,7 @@ mod tests {
         let (events, observer) = seen();
         drop(CallRecord::open(key(), CallKind::Exec, observer.clone()));
         drop(TaskRecord::open(
-            TaskKey::Slot(1),
+            TaskKey::Slot(TableSlot::new(1)),
             TaskOrigin::StartOfRun,
             observer,
         ));
@@ -718,11 +752,11 @@ mod tests {
                     close: CallClose::BackendFailure
                 }),
                 LifecycleEvent::TaskOpened {
-                    key: TaskKey::Slot(1),
+                    key: TaskKey::Slot(TableSlot::new(1)),
                     origin: TaskOrigin::StartOfRun
                 },
                 LifecycleEvent::Closed(ClosedRecord::Task {
-                    key: TaskKey::Slot(1),
+                    key: TaskKey::Slot(TableSlot::new(1)),
                     origin: TaskOrigin::StartOfRun,
                     close: TaskClose::BackendFailure
                 }),
@@ -787,7 +821,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "own call")]
     fn a_task_cannot_make_itself() {
-        TaskRecord::open(TaskKey::Slot(1), TaskOrigin::Call(key()), None);
+        TaskRecord::open(
+            TaskKey::Slot(TableSlot::new(1)),
+            TaskOrigin::Call(key()),
+            None,
+        );
     }
     #[test]
     fn a_reused_tid_with_a_new_birth_is_a_new_task() {

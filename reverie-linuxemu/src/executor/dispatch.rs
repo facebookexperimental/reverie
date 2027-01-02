@@ -1235,7 +1235,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
         let cell = self.lifecycle_kind(request, memory).map(|kind| {
             let key = reverie::provider::lifecycle::CallKey {
                 task: self.lifecycle_task_key(),
-                call: self.lifecycle_calls,
+                call: reverie::provider::lifecycle::CallNumber::new(self.lifecycle_calls),
             };
             self.lifecycle_calls += 1;
             // Open first, so the observer never runs under the cell lock.
@@ -1333,7 +1333,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
             None => self.lifecycle_kind(request, memory).map(|kind| {
                 let key = reverie::provider::lifecycle::CallKey {
                     task: self.lifecycle_task_key(),
-                    call: self.lifecycle_calls,
+                    call: reverie::provider::lifecycle::CallNumber::new(self.lifecycle_calls),
                 };
                 self.lifecycle_calls += 1;
                 CallRecord::open(key, kind, self.lifecycle_observer.clone())

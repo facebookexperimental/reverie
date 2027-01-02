@@ -50,14 +50,20 @@ fn lifecycle_opened(task: TaskKey) -> LifecycleEvent {
 
 fn lifecycle_call(task: TaskKey, call: u64, kind: CallKind) -> LifecycleEvent {
     LifecycleEvent::CallOpened {
-        key: CallKey { task, call },
+        key: CallKey {
+            task,
+            call: reverie::provider::lifecycle::CallNumber::new(call),
+        },
         kind,
     }
 }
 
 fn lifecycle_closed(task: TaskKey, call: u64, kind: CallKind, close: CallClose) -> LifecycleEvent {
     LifecycleEvent::Closed(ClosedRecord::Call {
-        key: CallKey { task, call },
+        key: CallKey {
+            task,
+            call: reverie::provider::lifecycle::CallNumber::new(call),
+        },
         kind,
         issued: true,
         close,
@@ -446,13 +452,22 @@ fn lifecycle_completion_needs_the_key_of_the_call_that_staged_the_action() {
             > 0
     );
     let staged = executor.staged_call_key();
-    assert_eq!(staged, Some(CallKey { task, call: 0 }));
+    assert_eq!(
+        staged,
+        Some(CallKey {
+            task,
+            call: reverie::provider::lifecycle::CallNumber::new(0)
+        })
+    );
     // A missing key and a wrong one are both errors, and neither takes
     // the action or closes its record.
     assert!(executor.take_process_action_keyed(None).is_err());
     assert!(
         executor
-            .take_process_action_keyed(Some(CallKey { task, call: 1 }))
+            .take_process_action_keyed(Some(CallKey {
+                task,
+                call: reverie::provider::lifecycle::CallNumber::new(1)
+            }))
             .is_err()
     );
     assert!(executor.has_process_action());
@@ -503,7 +518,10 @@ fn lifecycle_a_call_that_never_runs_closes_with_its_named_ending() {
     drop(executor);
     let closed = |call, close| {
         LifecycleEvent::Closed(ClosedRecord::Call {
-            key: CallKey { task, call },
+            key: CallKey {
+                task,
+                call: reverie::provider::lifecycle::CallNumber::new(call),
+            },
             kind: CallKind::Fork,
             issued: false,
             close,
@@ -542,7 +560,13 @@ fn lifecycle_the_executor_issues_the_callbacks_record_rather_than_a_second() {
             lifecycle_call(task, 0, CallKind::Fork)
         ]
     );
-    assert_eq!(executor.staged_call_key(), Some(CallKey { task, call: 0 }));
+    assert_eq!(
+        executor.staged_call_key(),
+        Some(CallKey {
+            task,
+            call: reverie::provider::lifecycle::CallNumber::new(0)
+        })
+    );
 }
 
 /// A hook that injects while an outer call waits can't orphan it. The
@@ -574,7 +598,13 @@ fn lifecycle_a_hook_injection_keeps_the_outer_record() {
             lifecycle_call(task, 0, CallKind::Fork)
         ]
     );
-    assert_eq!(executor.staged_call_key(), Some(CallKey { task, call: 0 }));
+    assert_eq!(
+        executor.staged_call_key(),
+        Some(CallKey {
+            task,
+            call: reverie::provider::lifecycle::CallNumber::new(0)
+        })
+    );
 }
 
 /// An inner lifecycle call closes with its own ending, and the outer
@@ -597,7 +627,7 @@ fn lifecycle_inner_and_outer_endings_stay_apart() {
         .iter()
         .filter_map(|event| match event {
             LifecycleEvent::Closed(ClosedRecord::Call { key, close, .. }) => {
-                Some((key.call, *close))
+                Some((key.call.index(), *close))
             }
             _ => None,
         })

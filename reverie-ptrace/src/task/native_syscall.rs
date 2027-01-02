@@ -648,7 +648,9 @@ impl<L: Tool + 'static> TracedTask<L> {
         };
         let key = CallKey {
             task: self.lifecycle_key(),
-            call: self.lifecycle_calls.fetch_add(1, Ordering::Relaxed),
+            call: reverie::provider::lifecycle::CallNumber::new(
+                self.lifecycle_calls.fetch_add(1, Ordering::Relaxed),
+            ),
         };
         let asked = match nr {
             n if n == libc::SYS_exit as u64 => {

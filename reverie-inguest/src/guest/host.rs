@@ -5235,7 +5235,9 @@ unsafe fn forward_thread_creation<T: Tool + 'static, R: HostRuntime>(
             slot,
             reverie::provider::lifecycle::CallClose::TookEffect(
                 reverie::provider::lifecycle::ChildIdentity::Known(
-                    reverie::provider::lifecycle::TaskKey::Slot(child),
+                    reverie::provider::lifecycle::TaskKey::Slot(
+                        reverie::provider::lifecycle::TableSlot::new(child),
+                    ),
                 ),
             ),
         );
@@ -5638,7 +5640,9 @@ fn forward_plain_fork(number: i64, args: [u64; 6], guest_pkru: Option<&mut Optio
                 if let Some(child) = child {
                     table.close_call(
                         slot,
-                        CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(child))),
+                        CallClose::TookEffect(ChildIdentity::Known(TaskKey::Slot(
+                            reverie::provider::lifecycle::TableSlot::new(child),
+                        ))),
                     );
                 }
             }

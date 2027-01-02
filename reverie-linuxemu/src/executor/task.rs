@@ -904,10 +904,15 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     /// ([`LoadedStaticElf::install_extension_table`]). Composition
     /// does this before the state is handed to a backend; the table
     /// is then reached only through LinuxEmu state.
-    pub fn install_extension_table(&mut self, table: Arc<crate::extension::ExtensionTable>) -> crate::Result<()> {
+    pub fn install_extension_table(
+        &mut self,
+        table: Arc<crate::extension::ExtensionTable>,
+    ) -> crate::Result<()> {
         self.state.install_extension_table(table)
     }
-    pub fn extension_table(&self) -> &Arc<crate::extension::ExtensionTable> { self.state.extension_table() }
+    pub fn extension_table(&self) -> &Arc<crate::extension::ExtensionTable> {
+        self.state.extension_table()
+    }
 
     /// Opens this task's life record if it doesn't have one. The root's
     /// record opens when an observer is installed, because nothing could
@@ -2747,7 +2752,7 @@ impl<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemoryError>> ElfE
     ) {
         let key = reverie::provider::lifecycle::CallKey {
             task: self.lifecycle_task_key(),
-            call: self.lifecycle_calls,
+            call: reverie::provider::lifecycle::CallNumber::new(self.lifecycle_calls),
         };
         self.lifecycle_calls += 1;
         let mut record = CallRecord::open(key, kind, self.lifecycle_observer.clone());

@@ -513,8 +513,8 @@ mod lifecycle_outcome_tests {
                         assert!(
                             call_transition(
                                 CallKey {
-                                    task: TaskKey::Slot(1),
-                                    call: 0
+                                    task: TaskKey::Slot(TableSlot::new(1)),
+                                    call: CallNumber::new(0)
                                 },
                                 kind,
                                 state,
@@ -546,8 +546,8 @@ mod lifecycle_outcome_tests {
         ] {
             let mut record = sink.open(
                 CallKey {
-                    task: TaskKey::Slot(1),
-                    call: n,
+                    task: TaskKey::Slot(TableSlot::new(1)),
+                    call: CallNumber::new(n),
                 },
                 CallKind::Fork,
             );
