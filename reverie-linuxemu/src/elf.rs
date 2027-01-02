@@ -3297,7 +3297,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             }
         };
         // From the working directory, as any path: only a shell reads PATH.
-        let (image, file) = read_interpreter(&cwd.path().join(&interpreter))?;
+        // This is the program that runs, so it may be as large as any.
+        let (image, file) = read_interpreter(&cwd.path().join(&interpreter), None)?;
         // A run started from bytes still has no file of its own.
         executable_file = executable_file.take().map(|_| file.clone());
         script_interpreter = Some(file);
@@ -3352,7 +3353,8 @@ fn load_executable<S: reverie::provider::AddressSpaceOwner<Error: crate::RunMemo
             ));
         }
         (Some(path), InterpreterSource::HostPath) => {
-            let (image, file) = read_interpreter(&cwd.path().join(path))?;
+            let limit = Some(MAX_INTERPRETER_BYTES);
+            let (image, file) = read_interpreter(&cwd.path().join(path), limit)?;
             staged_interpreter = image;
             (Some(staged_interpreter.as_slice()), Some(file))
         }
@@ -3882,7 +3884,7 @@ fn interpreter_open_error(
 
 #[cfg(test)]
 fn read_interpreter_image(path: &str) -> Result<Vec<u8>> {
-    read_interpreter(Path::new(path)).map(|(image, _)| image)
+    read_interpreter(Path::new(path), Some(MAX_INTERPRETER_BYTES)).map(|(image, _)| image)
 }
 
 /// Opens the host's file at `path` for reading where Linux would exec it, and
@@ -3899,17 +3901,24 @@ fn open_program(path: &Path) -> std::io::Result<File> {
 }
 
 /// The image of the interpreter at `path`, a program's or a script's, and the
-/// file it was read from, which the interpreter's mappings map.
-fn read_interpreter(path: &Path) -> Result<(Vec<u8>, Arc<File>)> {
+/// file it was read from, which the interpreter's mappings map. An image of
+/// more than `limit` bytes is refused, as `read_opened_exec_file` refuses it
+/// for a guest's exec.
+fn read_interpreter(path: &Path, limit: Option<u64>) -> Result<(Vec<u8>, Arc<File>)> {
+    let limit = limit.unwrap_or(u64::MAX);
+    let check = |length: u64| {
+        if length > limit {
+            return Err(Error::UnsupportedElf(format!(
+                "interpreter {path:?} exceeds {limit} bytes",
+            )));
+        }
+        Ok(())
+    };
     let file = open_program(path).map_err(|error| interpreter_open_error(path, "open", error))?;
     let metadata = file
         .metadata()
         .map_err(|error| interpreter_open_error(path, "stat", error))?;
-    if metadata.len() > MAX_INTERPRETER_BYTES {
-        return Err(Error::UnsupportedElf(format!(
-            "interpreter {path:?} exceeds {MAX_INTERPRETER_BYTES} bytes",
-        )));
-    }
+    check(metadata.len())?;
 
     // A buffer this process cannot allocate is the host running out of
     // memory, not a defect of the image: report it as the host error it is.
@@ -3922,7 +3931,7 @@ fn read_interpreter(path: &Path) -> Result<(Vec<u8>, Arc<File>)> {
             bytes: length,
         })?;
     (&file)
-        .take(MAX_INTERPRETER_BYTES + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut image)
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::OutOfMemory {
@@ -3934,11 +3943,7 @@ fn read_interpreter(path: &Path) -> Result<(Vec<u8>, Arc<File>)> {
                 Error::UnsupportedElf(format!("cannot read interpreter {path:?}: {error}"))
             }
         })?;
-    if image.len() as u64 > MAX_INTERPRETER_BYTES {
-        return Err(Error::UnsupportedElf(format!(
-            "interpreter {path:?} exceeds {MAX_INTERPRETER_BYTES} bytes",
-        )));
-    }
+    check(image.len() as u64)?;
     Ok((image, Arc::new(file)))
 }
 
@@ -6830,6 +6835,10 @@ mod tests {
             // SAFETY: mkfifo only reads the NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o755) }, 0);
             std::fs::create_dir(path(&format!("{kind}-directory"))).unwrap();
+            let large = path(&format!("{kind}-large"));
+            write_program(&large, 0o755, image);
+            let large = OpenOptions::new().write(true).open(large).unwrap();
+            large.set_len(MAX_INTERPRETER_BYTES + 1).unwrap();
         }
         let search = format!("PATH={}", path("bin"));
         // The interpreter's name to argv[0] and the executable, or the error.
@@ -6847,8 +6856,13 @@ mod tests {
                 })
                 .map_err(|error| error.to_string())
         };
-        for name in ["script-good", "script-link", "./script-good"] {
-            let expected = (name.to_owned(), path("script-good"));
+        for (name, file) in [
+            ("script-good", "script-good"),
+            ("script-link", "script-good"),
+            ("./script-good", "script-good"),
+            ("script-large", "script-large"),
+        ] {
+            let expected = (name.to_owned(), path(file));
             assert_eq!(load("script", name), Ok(expected), "{name}");
         }
         let first = (path("first"), path("first"));
@@ -6867,6 +6881,10 @@ mod tests {
                 assert!(error.contains(&name) && error.contains(why), "{error}");
             }
         }
+        // The loader's own limit is for a program's interpreter alone. A
+        // script's is the program that runs.
+        let error = load("program", "program-large").unwrap_err();
+        assert!(error.contains("exceeds 16777216 bytes"), "{error}");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
