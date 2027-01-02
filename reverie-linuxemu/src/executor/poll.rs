@@ -395,7 +395,10 @@ fn take_epoll_transfer(
 
 /// Takes back one right of each epoll in `epolls`, whose send queued
 /// nothing.
-pub(super) fn release_epoll_transfers<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, epolls: &[Arc<EpollIdentity>]) {
+pub(super) fn release_epoll_transfers<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    epolls: &[Arc<EpollIdentity>],
+) {
     // Declared before the table's guard, so that the holds are dropped, and
     // their epolls released, once the guard is released.
     let _released: Vec<_>;
@@ -586,7 +589,9 @@ pub(crate) struct PeekWindow {
 }
 
 impl PeekWindow {
-    pub(crate) fn open<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Self {
+    pub(crate) fn open<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
+    ) -> Self {
         let mut table = state
             .file_identity_table
             .lock()
@@ -629,7 +634,9 @@ impl Drop for PeekWindow {
 
 /// How many epoll rights are in flight across the namespace.
 #[cfg(test)]
-pub(super) fn epoll_rights_in_flight<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> usize {
+pub(super) fn epoll_rights_in_flight<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> usize {
     state
         .file_identity_table
         .lock()
@@ -643,7 +650,9 @@ pub(super) fn epoll_rights_in_flight<S: reverie::provider::AddressSpaceOwner>(st
 /// The live epoll records, the open peek windows and the holds the windows
 /// keep, across the namespace.
 #[cfg(test)]
-pub(super) fn epoll_transfer_census<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> (usize, usize, usize) {
+pub(super) fn epoll_transfer_census<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> (usize, usize, usize) {
     let table = state.file_identity_table.lock().unwrap();
     let live = table
         .epoll_transfers
@@ -800,7 +809,10 @@ pub(super) fn install_native_poll_description<S: reverie::provider::AddressSpace
 }
 
 impl EpollProof {
-    fn admitted<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> bool {
+    fn admitted<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        state: &LoadedStaticElf<S>,
+    ) -> bool {
         !self.unsafe_history
             && !state.poll_table_id.unsafe_history.load(Ordering::SeqCst)
             && self.table.ptr_eq(&Arc::downgrade(&state.poll_table_id))
@@ -825,7 +837,9 @@ pub(super) struct Pselect6SigmaskArg {
 /// Queries the current guest signal generations without dequeuing, acquiring a
 /// delivery permit, or changing a mask. Keep the process-before-thread lock
 /// order shared with the ordinary return-to-user signal boundary.
-pub(super) fn has_eligible_pending_signal<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
+pub(super) fn has_eligible_pending_signal<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> bool {
     let process_signals = state
         .process_signals
         .lock()
@@ -843,7 +857,10 @@ pub(super) fn has_eligible_pending_signal<S: reverie::provider::AddressSpaceOwne
 /// without a temporary signal mask. Detcore owns retries and guest time. All
 /// other valid execution forms remain explicitly unsupported, after Linux's
 /// original argument-validation order.
-pub(super) fn pselect6<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn pselect6<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1035,7 +1052,10 @@ pub(super) fn pselect6<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review deterministic select readiness and timeout semantics.
-pub(super) fn select<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn select<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1182,7 +1202,10 @@ fn fd_set_insert(set: &mut [u64], fd: libc::c_int) {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review guest descriptor translation and deterministic nonblocking poll semantics.
-pub(super) fn poll<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn poll<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1200,7 +1223,10 @@ pub(super) fn poll<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provi
 }
 
 // TODO-HUMAN-REVIEW(PR-172): Review host-blocking KVM ppoll timeout and signal-mask semantics.
-pub(super) fn ppoll<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn ppoll<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1286,7 +1312,10 @@ pub(super) fn ppoll<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::prov
     poll_with_timeout(memory, state, args, timeout)
 }
 
-fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn poll_with_timeout<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1550,7 +1579,10 @@ impl<S: reverie::provider::AddressSpaceOwner> Drop for SignalFdWait<'_, S> {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-92): Review deterministic event-loop and AF_UNIX syscall boundaries.
-pub(super) fn epoll_create1<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, raw_flags: u64) -> i64 {
+pub(super) fn epoll_create1<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    raw_flags: u64,
+) -> i64 {
     let flags = raw_flags as libc::c_int;
     if flags & !libc::EPOLL_CLOEXEC != 0 {
         return negative_errno(libc::EINVAL);
@@ -1590,7 +1622,10 @@ pub(super) fn epoll_create1<S: reverie::provider::AddressSpaceOwner>(state: &mut
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn epoll_ctl<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn epoll_ctl<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1839,7 +1874,10 @@ fn epoll_pwait2_missing_fd(output: u64, raw_count: u64) -> i64 {
 /// Immediate, unmasked readiness for a proven native eventfd interest set.
 /// Unknown/imported/nested/escaped descriptions and changed registration
 /// bindings remain unsupported; this is not general epoll virtualization.
-pub(super) fn epoll_pwait2<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn epoll_pwait2<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1953,7 +1991,10 @@ pub(super) fn epoll_pwait2<M: GuestMemoryAccess<Error = crate::Error>, S: reveri
 }
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
-pub(super) fn epoll_wait<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn epoll_wait<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],

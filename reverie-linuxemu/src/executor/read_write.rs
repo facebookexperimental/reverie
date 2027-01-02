@@ -229,7 +229,10 @@ enum ExecBase {
 impl ExecBase {
     /// The descriptor a lookup below this base starts from; `None` for the
     /// root, which a lookup reaches by an absolute path.
-    fn host_dirfd<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> Option<RawFd> {
+    fn host_dirfd<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        state: &LoadedStaticElf<S>,
+    ) -> Option<RawFd> {
         match self {
             Self::Root => None,
             Self::Cwd => Some(state.fs_context.cwd_fd.as_raw_fd()),
@@ -283,7 +286,10 @@ struct ExecLookup {
 /// follow_dotdot). That holds while the guest's root is this process's root;
 /// an emulated chroot or pivot_root would have to make these lookups with
 /// RESOLVE_IN_ROOT from the guest's root.
-fn exec_lookup<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, path: &[u8]) -> Result<ExecLookup, i64> {
+fn exec_lookup<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    path: &[u8],
+) -> Result<ExecLookup, i64> {
     let (mut base, mut rest) = if path.starts_with(b"/") {
         (ExecBase::Root, exec_strip_leading_slashes(path).to_vec())
     } else {
@@ -403,7 +409,10 @@ fn exec_join(base_path: &[u8], rest: &[u8]) -> Vec<u8> {
 /// `None` for one that has been removed, or whose path is too long to read
 /// (ENAMETOOLONG). Neither can spell an fd link or the exe link, so a segment
 /// below either is only looked up physically.
-fn exec_base_path<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, base: &ExecBase) -> Result<Option<Vec<u8>>, i64> {
+fn exec_base_path<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    base: &ExecBase,
+) -> Result<Option<Vec<u8>>, i64> {
     let Some(host_dirfd) = base.host_dirfd(state) else {
         return Ok(Some(b"/".to_vec()));
     };
@@ -779,7 +788,10 @@ fn read_capability_probe(file: &std::fs::File) -> Result<(), i64> {
     }
 }
 
-pub(super) fn write<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn write<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -981,14 +993,20 @@ pub(super) fn private_pipe_owner<S: reverie::provider::AddressSpaceOwner>(
 /// write `suppress_host_sigpipe_reporting` contained; this queues the guest's
 /// copy for its next return to user, then returns the write's result.
 // TODO-HUMAN-REVIEW(PR-1018): Review guest SIGPIPE synthesis.
-fn with_guest_sigpipe<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, result: i64, sigpipe: bool) -> i64 {
+fn with_guest_sigpipe<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    result: i64,
+    sigpipe: bool,
+) -> i64 {
     if sigpipe && let Err(error) = raise_guest_sigpipe(state) {
         return error;
     }
     result
 }
 
-pub(super) fn raise_guest_sigpipe<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> Result<(), i64> {
+pub(super) fn raise_guest_sigpipe<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> Result<(), i64> {
     let signal = libc::SIGPIPE;
     let transaction = state.signal_transaction.clone();
     let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
@@ -1455,7 +1473,10 @@ pub(super) fn host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpac
 /// (`receive_discarding_rights`), whatever is in flight when it starts: a
 /// read can wait for a message that another process sends meanwhile
 /// (`is_unix_socket`).
-fn guest_host_read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+fn guest_host_read<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     fd: RawFd,
@@ -1543,7 +1564,10 @@ impl Drop for ReadEndpoint<'_> {
     }
 }
 
-pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn read<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
@@ -1700,7 +1724,10 @@ pub(super) fn read<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S:
     ))
 }
 
-pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn pread64<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1785,7 +1812,10 @@ pub(super) fn pread64<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
     }
 }
 
-pub(super) fn pwrite64<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn pwrite64<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2466,7 +2496,10 @@ fn capture_vectored_write<M: GuestMemoryAccess<Error = crate::Error>>(
 // mediation, including aggregate host calls, bounded staging, virtual signalfd
 // routing, direct-I/O alignment, partial guest-memory faults, captured output,
 // and SIGPIPE containment.
-pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn vectored_io<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2653,7 +2686,10 @@ pub(super) fn vectored_io<M: GuestMemoryAccess<Error = crate::Error>, S: reverie
     staged_vectored_transfer(memory, state, number, host_fd, &guest_iovecs, args, reading)
 }
 
-fn staged_vectored_transfer<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn staged_vectored_transfer<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     number: libc::c_long,
@@ -2993,7 +3029,10 @@ fn validate_sendfile_rejected_input<S: reverie::provider::AddressSpaceOwner>(
 // read-back. After preceding pointer, access, offset and output errors, procfs
 // and non-regular/non-memfd inputs retain the ENOSYS mediated fallback rather
 // than forwarding an unsupported transfer to the host.
-pub(super) fn sendfile<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn sendfile<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],

@@ -75,7 +75,11 @@ fn classify_shared_mmap_file<S: reverie::provider::AddressSpaceOwner>(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-911): Review ordinary-file publication.
 // https://github.com/rrnewton/reverie/issues/891
-pub(super) fn mmap_with_shared_files<'a, M: Mappings<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn mmap_with_shared_files<
+    'a,
+    M: Mappings<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &'a M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -405,7 +409,10 @@ pub(super) fn mmap_with_shared_files<'a, M: Mappings<Error = crate::Error> + Add
 
 /// Preserve legacy invalid-argument precedence before a valid file history
 /// reaches the explicit unsupported remap boundary. No read or copy occurs.
-pub(super) fn remap_requires_shared_capability<M: Mappings + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn remap_requires_shared_capability<
+    M: Mappings + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     _state: &LoadedStaticElf<S>,
     args: &[u64; 6],

@@ -14,7 +14,10 @@ use super::*;
 // descriptor registration. The anonymous file's contents are guest-controlled
 // and its guest fd is allocated deterministically, so the result carries no host
 // pid/address/time; the host kernel validates flags and the name length.
-pub(super) fn memfd_create<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn memfd_create<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -51,7 +54,11 @@ pub(super) fn memfd_create<M: GuestMemoryAccess<Error = crate::Error>, S: reveri
     insert_file_with_flags(state, file, close_on_exec, None)
 }
 
-pub(super) fn lseek<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6], capture_output: bool) -> i64 {
+pub(super) fn lseek<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+    capture_output: bool,
+) -> i64 {
     // Linux syscall `int` arguments consume only the low descriptor word.
     let fd = args[0] as libc::c_int;
     if let Some(description) = state.fdinfo(fd) {
@@ -97,7 +104,10 @@ pub(super) fn lseek<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStati
     }
 }
 
-pub(super) fn ftruncate<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn ftruncate<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     let length = args[1] as libc::off_t;
     if length < 0 {
         return negative_errno(libc::EINVAL);
@@ -128,7 +138,10 @@ pub(super) fn ftruncate<S: reverie::provider::AddressSpaceOwner>(state: &LoadedS
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review held-descriptor path truncate delegation.
-pub(super) fn truncate<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn truncate<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -173,7 +186,10 @@ pub(super) fn truncate<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review host fallocate delegation and flag bounds.
-pub(super) fn fallocate<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn fallocate<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.
     let fd = args[0] as libc::c_int;
     let Some(host_fd) = host_fd(state, fd) else {
@@ -203,7 +219,11 @@ pub(super) fn fallocate<S: reverie::provider::AddressSpaceOwner>(state: &LoadedS
     }
 }
 
-pub(super) fn sync_file<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, raw_fd: u64, data_only: bool) -> i64 {
+pub(super) fn sync_file<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    raw_fd: u64,
+    data_only: bool,
+) -> i64 {
     // Linux consumes only the low unsigned-int descriptor word.
     let fd = raw_fd as libc::c_int;
     let Some(host_fd) = host_fd(state, fd) else {
@@ -229,7 +249,10 @@ include!("inotify.rs");
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-227): Review translated host readahead semantics.
-pub(super) fn readahead<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn readahead<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.
     let fd = args[0] as libc::c_int;
     let Some(host_fd) = host_fd(state, fd) else {
@@ -258,7 +281,11 @@ pub(super) fn readahead<S: reverie::provider::AddressSpaceOwner>(state: &LoadedS
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(reverie-linuxemu): Review translated host fadvise64 semantics.
-pub(super) fn fadvise64<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6], capture_output: bool) -> i64 {
+pub(super) fn fadvise64<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+    capture_output: bool,
+) -> i64 {
     // Linux consumes only the low int descriptor word, and its filtered
     // descriptor lookup refuses a closed or O_PATH descriptor before the
     // file or the arguments are looked at (fs/fadvise.c).
@@ -312,7 +339,10 @@ pub(super) fn fadvise64<S: reverie::provider::AddressSpaceOwner>(state: &LoadedS
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-227): Review translated host range-sync semantics.
-pub(super) fn sync_file_range<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn sync_file_range<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // Linux consumes only the low int descriptor word from the syscall register.
     let fd = args[0] as libc::c_int;
     let Some(host_fd) = host_fd(state, fd) else {
@@ -341,7 +371,10 @@ pub(super) fn sync_file_range<S: reverie::provider::AddressSpaceOwner>(state: &L
     }
 }
 
-pub(super) fn open<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn open<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -349,7 +382,10 @@ pub(super) fn open<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provi
     open_file(memory, state, libc::AT_FDCWD, args[0], args[1], args[2])
 }
 
-pub(super) fn openat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn openat<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -372,7 +408,10 @@ pub(super) fn openat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::pro
 // previously fell through to `ENOSYS`. Delegating to `open_file` reuses the
 // existing create/procfs/umask handling so the behavior matches the equivalent
 // `open`/`openat` call exactly.
-pub(super) fn creat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn creat<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -381,7 +420,10 @@ pub(super) fn creat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::prov
     open_file(memory, state, libc::AT_FDCWD, args[0], flags, args[1])
 }
 
-fn open_file<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn open_file<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
@@ -1040,7 +1082,10 @@ impl PathObject {
 }
 
 /// Which [`PathObject`] the object `fd` is open on is.
-fn classify_path_object<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: RawFd) -> Result<PathObject, i64> {
+fn classify_path_object<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    fd: RawFd,
+) -> Result<PathObject, i64> {
     let filesystem = fd_filesystem_type(fd)?;
     if filesystem == PROC_SUPER_MAGIC {
         return Ok(PathObject::Procfs);
@@ -1321,7 +1366,10 @@ fn ensure_mutation_dirfd_not_synthetic_procfs<S: reverie::provider::AddressSpace
     Ok(())
 }
 
-pub(super) fn read_path_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn read_path_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
@@ -1338,7 +1386,10 @@ pub(super) fn read_path_at<M: GuestMemoryAccess<Error = crate::Error>, S: reveri
     Ok((host_dirfd, path))
 }
 
-pub(super) fn mkdir_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn mkdir_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
@@ -1360,7 +1411,10 @@ pub(super) fn mkdir_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review last-link identity downgrade semantics.
-pub(super) fn unlink_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn unlink_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
@@ -1402,7 +1456,10 @@ pub(super) fn unlink_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review rename-replacement identity downgrade semantics.
-pub(super) fn rename_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn rename_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     old_guest_dirfd: libc::c_int,
@@ -1475,7 +1532,10 @@ pub(super) fn rename_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::
     }
 }
 
-pub(super) fn link_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn link_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     old_guest_dirfd: libc::c_int,
@@ -1536,7 +1596,10 @@ pub(super) fn link_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::pr
     zero_or_errno(result)
 }
 
-pub(super) fn symlink_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn symlink_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     target_address: u64,
@@ -1559,7 +1622,10 @@ pub(super) fn symlink_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie:
     zero_or_errno(unsafe { libc::symlinkat(target.as_ptr(), new_host_dirfd, new_path.as_ptr()) })
 }
 
-pub(super) fn fchmod<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn fchmod<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // Linux syscall argument decoding consumes only the low descriptor word.
     let guest_fd = args[0] as libc::c_int;
     let Some(host_fd) = host_fd(state, guest_fd) else {
@@ -1598,14 +1664,20 @@ pub(super) fn fchmod<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStat
 /// prevent, and the carrier would then report its host timestamps. Linux
 /// refuses a mode change on a `/proc` file with EPERM. A received snapshot
 /// has no `proc_files` entry, so its identity answers here.
-fn mode_locked_carrier<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, guest_fd: libc::c_int) -> bool {
+fn mode_locked_carrier<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    guest_fd: libc::c_int,
+) -> bool {
     state.host_metadata_timestamps
         && state
             .object_inode(guest_fd)
             .is_some_and(|identity| identity.timestamps == IdentityTimestamps::ProcSnapshot)
 }
 
-pub(super) fn fchmodat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn fchmodat<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
@@ -1702,7 +1774,10 @@ pub(super) fn fchmodat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
     zero_or_errno(result as libc::c_int)
 }
 
-pub(super) fn mknod_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn mknod_at<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,
@@ -1735,7 +1810,10 @@ pub(super) fn mknod_at<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 // filesystems while remaining independent of host wall time.
 pub(super) const DETERMINISTIC_METADATA_SECONDS: libc::time_t = 1_640_995_199;
 
-pub(super) fn utimensat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn utimensat<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1867,7 +1945,10 @@ pub(super) fn utimensat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::
 /// same walk; it marks a removed directory, Linux's d_unlinked test, with a
 /// " (deleted)" suffix, and a zero link count tells that from a directory
 /// really named that way.
-pub(super) fn getcwd<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getcwd<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1918,7 +1999,10 @@ pub(super) fn getcwd<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::pro
 // `getcwd` walks that handle at each call; `state.fs_context.cwd` keeps the path at the
 // last change for the synthetic /proc/self/cwd. An exec looks up a relative name
 // through the handle, never by that path (read_write.rs `exec_lookup`).
-pub(super) fn chdir<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn chdir<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1941,7 +2025,10 @@ pub(super) fn chdir<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::prov
     set_cwd(state, directory)
 }
 
-pub(super) fn fchdir<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn fchdir<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     // Linux consumes the low descriptor word, ignoring the upper register bits.
     // Allocated guest fds are in 0..guest_nofile_limit(), so signed-negative low
     // words miss this table just like Linux's out-of-range unsigned descriptors.
@@ -2001,7 +2088,10 @@ fn open_cwd_directory<S: reverie::provider::AddressSpaceOwner>(
 
 /// Commit `directory` as the new working directory, recording its canonical
 /// path in `state.fs_context.cwd` for the callers that still read the string.
-fn set_cwd<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, directory: std::fs::File) -> i64 {
+fn set_cwd<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    directory: std::fs::File,
+) -> i64 {
     match canonical_fd_path(directory.as_raw_fd()) {
         Ok(path) => {
             state.fs_context.cwd = path;
@@ -2057,7 +2147,10 @@ pub(super) fn read_fd_link_into(fd: RawFd, buffer: &mut [u8]) -> Result<usize, i
     Ok(count as usize)
 }
 
-pub(super) fn getdents64<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getdents64<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2070,7 +2163,10 @@ pub(super) fn getdents64<M: GuestMemoryAccess<Error = crate::Error>, S: reverie:
 /// `d_type` in the record's last byte). Linux serves both calls from one
 /// directory iterator and one file position (fs/readdir.c), and so does this:
 /// only the host syscall that formats the records differs.
-pub(super) fn getdents<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getdents<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2081,7 +2177,10 @@ pub(super) fn getdents<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 /// Reads the guest's directory descriptor into guest memory through the host
 /// syscall `host_number` (`SYS_getdents64` or `SYS_getdents`), which formats
 /// the records.
-fn read_directory_entries<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn read_directory_entries<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     host_number: libc::c_long,
     memory: &mut M,
     state: &LoadedStaticElf<S>,
@@ -2129,7 +2228,10 @@ fn read_directory_entries<M: GuestMemoryAccess<Error = crate::Error>, S: reverie
     result
 }
 
-pub(super) fn is_open_standard<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, guest_fd: libc::c_int) -> bool {
+pub(super) fn is_open_standard<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    guest_fd: libc::c_int,
+) -> bool {
     (0..=2).contains(&guest_fd)
         && (guest_fd != libc::STDIN_FILENO || state.stdin_copy().is_some())
         && !state.closed_standard_fds.contains(&guest_fd)
@@ -2152,7 +2254,10 @@ pub(super) fn host_description<S: reverie::provider::AddressSpaceOwner>(
         .map(super::vfs_file::HostDescription::new)
 }
 
-pub(super) fn host_fd<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, guest_fd: libc::c_int) -> Option<RawFd> {
+pub(super) fn host_fd<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    guest_fd: libc::c_int,
+) -> Option<RawFd> {
     state
         .guest_file(guest_fd)
         .map(AsRawFd::as_raw_fd)
@@ -2181,7 +2286,10 @@ fn refuse_o_path_descriptor(host_fd: RawFd) -> Result<(), i64> {
     }
 }
 
-pub(super) fn fcntl<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn fcntl<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2520,7 +2628,10 @@ pub(super) fn host_dirfd_and_path<S: reverie::provider::AddressSpaceOwner>(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review descriptor object-identity cleanup.
-pub(super) fn close<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, raw_fd: u64) -> i64 {
+pub(super) fn close<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    raw_fd: u64,
+) -> i64 {
     let transaction = state.signal_transaction.clone();
     let _transaction = transaction.lock().unwrap_or_else(|p| p.into_inner());
     // Linux consumes the low unsigned-int descriptor word from the syscall
@@ -2564,7 +2675,10 @@ pub(super) fn close<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedS
 // The scan is bounded to the descriptors actually open (keys of `state.files`
 // plus any open standard fd), so a `last == U32::MAX` request never walks a
 // four-billion-wide interval.
-pub(super) fn close_range<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn close_range<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
     const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
@@ -2633,7 +2747,10 @@ pub(super) fn close_range<S: reverie::provider::AddressSpaceOwner>(state: &mut L
 /// still knows the concrete memory. Linux accepts any user address here;
 /// keeping today's narrower answer is deliberate, and widening it is its
 /// own fix with its own test.
-pub(super) fn arch_prctl<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn arch_prctl<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2663,7 +2780,10 @@ pub(super) fn arch_prctl<M: GuestMemoryAccess<Error = crate::Error> + AddressSpa
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review shared readlink guest path handling.
-pub(super) fn readlink<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn readlink<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2672,7 +2792,10 @@ pub(super) fn readlink<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review readlinkat guest-dirfd and procfd semantics.
-pub(super) fn readlinkat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn readlinkat<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2713,7 +2836,10 @@ pub(super) fn readlinkat<M: GuestMemoryAccess<Error = crate::Error>, S: reverie:
 // https://github.com/rrnewton/hermit/issues/4564). Following `/proc/self/exe`
 // (stat, and exec of the retained image, via
 // `crate::proc_mechanics::classify_exe_path`) is not a readlink and stays.
-pub(super) fn readlink_at_impl<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn readlink_at_impl<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     guest_dirfd: libc::c_int,

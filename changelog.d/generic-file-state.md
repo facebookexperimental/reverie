@@ -1,0 +1,1 @@
+- LinuxEmu's file, socket, signal, mapping and polling handlers accept loaded state for any address-space owner.

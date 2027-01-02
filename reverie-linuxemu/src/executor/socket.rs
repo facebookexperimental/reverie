@@ -12,7 +12,10 @@ use super::*;
 
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 // TODO-HUMAN-REVIEW(PR-213): Review host-backed AF_INET socket creation.
-pub(super) fn socket<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn socket<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     let domain = args[0] as libc::c_int;
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-235): Review host-backed AF_INET6 socket creation.
@@ -172,7 +175,10 @@ fn ensure_host_socket(host_fd: RawFd) -> Result<(), i64> {
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded guest socket-option translation.
-pub(super) fn setsockopt<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn setsockopt<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -214,7 +220,10 @@ pub(super) fn setsockopt<M: GuestMemoryAccess<Error = crate::Error>, S: reverie:
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-230): Review bounded SO_TYPE copy-out semantics.
-pub(super) fn getsockopt<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getsockopt<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -401,7 +410,10 @@ pub(super) fn getsockopt<M: GuestMemoryAccess<Error = crate::Error>, S: reverie:
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded host-backed AF_INET bind translation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX bind translation.
-pub(super) fn bind<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn bind<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -446,7 +458,10 @@ pub(super) fn bind<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provi
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review host-backed listen translation.
-pub(super) fn listen<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn listen<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -456,7 +471,10 @@ pub(super) fn listen<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStat
 }
 
 // TODO-HUMAN-REVIEW(PR-213): Review bounded getsockname copyback semantics.
-pub(super) fn getsockname<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getsockname<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -466,7 +484,10 @@ pub(super) fn getsockname<M: GuestMemoryAccess<Error = crate::Error>, S: reverie
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(kvm-socket-parity): Review peer-name error and copyout ordering.
-pub(super) fn getpeername<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn getpeername<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -480,7 +501,10 @@ pub(super) enum SocketNameOperation {
     Peer,
 }
 
-fn socket_name<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn socket_name<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -568,7 +592,10 @@ fn socket_name<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider:
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review blocking accept outside the shared descriptor-table lock.
-pub(super) fn accept_socket<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn accept_socket<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -648,7 +675,10 @@ pub(super) fn accept_socket<M: GuestMemoryAccess<Error = crate::Error>, S: rever
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review socketpair descriptor ownership.
-pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn socketpair<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -750,7 +780,10 @@ pub(super) fn socketpair<M: GuestMemoryAccess<Error = crate::Error>, S: reverie:
 /// objects `ends`, each with its own identity and its peer's
 /// (`sends_into_the_run`), and forgets the ends that no guest holds any
 /// longer.
-fn record_socket_pair<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, ends: [(libc::dev_t, libc::ino_t); 2]) {
+fn record_socket_pair<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    ends: [(libc::dev_t, libc::ino_t); 2],
+) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -894,7 +927,10 @@ impl Drop for RouteReliance {
 /// connect is then refused by name before any effect (`CONNECT_REFUSAL`).
 /// A stream or seqpacket socket pair's ends stay connected to each other:
 /// Linux refuses their connect.
-fn forget_pair_before_connect<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, fd: RawFd) -> Result<(), i64> {
+fn forget_pair_before_connect<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    fd: RawFd,
+) -> Result<(), i64> {
     if !is_datagram_socket(fd) {
         return Ok(());
     }
@@ -960,7 +996,10 @@ fn admit_socket_export<S: reverie::provider::AddressSpaceOwner>(
 // TODO-HUMAN-REVIEW(PR-92): Review this KVM compatibility implementation.
 // TODO-HUMAN-REVIEW(PR-217): Review filesystem-backed AF_UNIX connect translation.
 // TODO-HUMAN-REVIEW(PR-349): Review host-backed AF_INET/AF_INET6 connect translation.
-pub(super) fn connect<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn connect<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1025,7 +1064,10 @@ pub(super) fn connect<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::pr
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-205): Review host-backed AF_UNIX shutdown semantics.
-pub(super) fn shutdown<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, args: &[u64; 6]) -> i64 {
+pub(super) fn shutdown<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    args: &[u64; 6],
+) -> i64 {
     let Some(host_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
@@ -1039,7 +1081,10 @@ pub(super) fn shutdown<S: reverie::provider::AddressSpaceOwner>(state: &LoadedSt
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded guest sendto translation and SIGPIPE suppression.
-pub(super) fn sendto<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn sendto<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1101,7 +1146,10 @@ pub(super) fn sendto<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::pro
 }
 
 // TODO-HUMAN-REVIEW(PR-218): Review bounded recvfrom buffer and peer-address copyback semantics.
-pub(super) fn recvfrom<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn recvfrom<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -1649,7 +1697,10 @@ impl RightTransfers {
     }
 
     /// Takes the rights back, as the host queued none of them.
-    pub(super) fn release<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) {
+    pub(super) fn release<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        state: &LoadedStaticElf<S>,
+    ) {
         release_proc_transfers(state, &self.proc);
         release_epoll_transfers(state, &self.epolls);
         release_description_transfers(state, &self.descriptions);
@@ -1836,7 +1887,10 @@ fn check_outgoing_rights<S: reverie::provider::AddressSpaceOwner>(
 /// Marks each of the guest descriptors `exported` as exported, before host
 /// sendmsg: a pipe's owner record, and the provenance of a native poll
 /// description.
-fn mark_exported_rights<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, exported: &[libc::c_int]) -> Result<(), i64> {
+fn mark_exported_rights<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    exported: &[libc::c_int],
+) -> Result<(), i64> {
     for &guest_fd in exported {
         if let Some(owner) = state.pipe_owner(guest_fd) {
             owner.before_export()?;
@@ -2330,7 +2384,9 @@ std::thread_local! {
 /// epoll set (`epoll_rights_in_flight_in`) or a process proc description
 /// (`proc_rights_in_flight_in`) sent in the run, whose record only a receive
 /// that sees the right can release.
-fn tracked_rights_in_flight<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
+fn tracked_rights_in_flight<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> bool {
     let table = state
         .file_identity_table
         .lock()
@@ -2493,7 +2549,10 @@ pub(super) fn release_dropped_rights<'a, S: reverie::provider::AddressSpaceOwner
     release_dropped_epoll_transfers(state, files, peek);
 }
 
-fn rollback_received_rights<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, guest_fds: &[libc::c_int]) {
+fn rollback_received_rights<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    guest_fds: &[libc::c_int],
+) {
     for &fd in guest_fds.iter().rev() {
         let result = close(state, fd as u64);
         debug_assert_eq!(result, 0);
@@ -2690,7 +2749,10 @@ pub(super) fn install_received_rights<S: reverie::provider::AddressSpaceOwner>(
 // this executor arm only has to translate the guest `msghdr` — gathering the
 // iovec payload and name and mapping SCM_RIGHTS descriptors — before forwarding
 // it to the host socket.
-pub(super) fn sendmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn sendmsg<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2883,7 +2945,10 @@ fn is_stream_socket(fd: RawFd) -> bool {
 // detcore/src/syscalls/io.rs `handle_recvmsg` / `canonicalize_socket_timestamps`),
 // so the executor only faithfully performs the host receive and copies the
 // control/name bytes back into guest memory for Detcore to sanitize.
-pub(super) fn recvmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn recvmsg<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -3264,7 +3329,10 @@ fn write_back_received_header<M: GuestMemoryAccess<Error = crate::Error>>(
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-210): Review guest mmsghdr translation and nonblocking receive semantics.
-pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn recvmmsg<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -3681,7 +3749,10 @@ pub(super) fn recvmmsg<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::p
 // SCM_RIGHTS does not retain synthetic proc-file semantics. Only an actual host
 // pipe/FIFO can use this operation without that missing descriptor metadata, and
 // an actual host inotify instance, which ioctl serves with inotify_fionread.
-pub(super) fn pipe_fionread<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn pipe_fionread<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     guest_fd: libc::c_int,

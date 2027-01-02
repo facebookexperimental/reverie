@@ -197,7 +197,11 @@ impl MappingKind {
     /// The kind of a mapping of the guest's descriptor `fd` (not
     /// MAP_ANONYMOUS) at file `offset`: a regular file placed by its
     /// filesystem's rule, or anything else.
-    pub(crate) fn of_descriptor<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int, offset: u64) -> Self {
+    pub(crate) fn of_descriptor<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
+        fd: libc::c_int,
+        offset: u64,
+    ) -> Self {
         match state.files.get(&fd) {
             Some(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()) => {
                 Self::RegularFile {
@@ -1573,7 +1577,11 @@ pub(super) fn mincore<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace>
 /// refusing the shared views it may not touch and sending shared files to
 /// their own handlers. `rest` runs the ordinary handlers under that
 /// transaction.
-pub(super) fn execute_layout_syscall<'a, M: Mappings<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn execute_layout_syscall<
+    'a,
+    M: Mappings<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &'a M,
     state: &mut LoadedStaticElf<S>,
     number: u64,

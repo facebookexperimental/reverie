@@ -2762,7 +2762,10 @@ impl ElfExecutor {
     }
 }
 
-pub(super) fn rt_sigaction<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn rt_sigaction<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2880,7 +2883,10 @@ fn prospective_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>>(
     Ok(Some(next))
 }
 
-pub(super) fn rt_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn rt_sigprocmask<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -2900,7 +2906,10 @@ pub(super) fn rt_sigprocmask<M: GuestMemoryAccess<Error = crate::Error>, S: reve
 }
 
 // TODO-HUMAN-REVIEW(PR-543): Review shared/thread pending masks and bounded copyout.
-pub(super) fn rt_sigpending<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn rt_sigpending<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -3014,7 +3023,9 @@ impl SignalRefusal {
 /// Whether the Tool selects the thread that takes a signal a guest sends to
 /// another process, or to its own process while that has another thread
 /// (`ProcessSignalRegistry::cross_process_signals`).
-fn cross_process_signals<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
+fn cross_process_signals<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> bool {
     state
         .children
         .registry()
@@ -3114,7 +3125,10 @@ fn copy_siginfo_from_user<M: GuestMemoryAccess<Error = crate::Error>>(
 /// (`EPERM`). Every delivery `kill_signal` refuses (real-time queues,
 /// `SIGCHLD`, stop signals, and another process unless the Tool asked for it)
 /// stays refused.
-pub(super) fn sigqueueinfo<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn sigqueueinfo<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     number: u64,
@@ -3269,7 +3283,10 @@ pub(super) fn host_pidfd(fd: RawFd) -> bool {
 ///    been reaped drops the signal and answers 0. A live target takes the
 ///    send `kill` (thread-group scope) or `tgkill` (thread scope) makes, with
 ///    its refusals, signal 0 included.
-pub(super) fn pidfd_send_signal<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn pidfd_send_signal<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -3280,7 +3297,10 @@ pub(super) fn pidfd_send_signal<M: GuestMemoryAccess<Error = crate::Error>, S: r
     action
 }
 
-fn pidfd_send<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+fn pidfd_send<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -3997,7 +4017,10 @@ pub(crate) fn flush_for_generation(
 /// [`flush_for_generation`] for a signal the caller sends to its own process,
 /// then the refresh of the signalfd keepers it changed. The caller holds its
 /// process's transaction.
-fn flush_for_own_process<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, signal: libc::c_int) -> Result<(), i64> {
+fn flush_for_own_process<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    signal: libc::c_int,
+) -> Result<(), i64> {
     let flushed = {
         let lifecycle = state
             .task_lifecycle
@@ -4022,14 +4045,19 @@ fn flush_for_own_process<S: reverie::provider::AddressSpaceOwner>(state: &Loaded
 /// Refreshes the keepers of the caller's process's signalfds that cover a
 /// signal in `changed`, which left its shared queue. The caller holds its
 /// process's transaction and none of its signal locks.
-fn refresh_signalfd_keepers<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, changed: &[libc::c_int]) -> Result<(), i64> {
+fn refresh_signalfd_keepers<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    changed: &[libc::c_int],
+) -> Result<(), i64> {
     for &signal in changed {
         refresh_signalfd_readiness_from_carriers_locked(state, Some(signal))?;
     }
     Ok(())
 }
 
-pub(super) fn process_dumpable<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
+pub(super) fn process_dumpable<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> bool {
     state
         .task_lifecycle
         .lock()
@@ -4105,7 +4133,9 @@ pub(crate) fn signal_disposition_with_action(
 /// ignores SIGCHLD or installs SA_NOCLDWAIT. The default SIGCHLD disposition is
 /// also "ignore", but unlike an explicit SIG_IGN it still leaves a waitable
 /// zombie, so inspect the installed action rather than the effective disposition.
-pub(super) fn sigchld_auto_reaps<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> bool {
+pub(super) fn sigchld_auto_reaps<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) -> bool {
     installed_signal_action(state, libc::SIGCHLD).is_some_and(|action| {
         action.handler == libc::SIG_IGN as u64 || action.flags & libc::SA_NOCLDWAIT as u64 != 0
     })
@@ -4121,11 +4151,17 @@ pub(super) fn default_signal_disposition(signal: libc::c_int) -> SignalDispositi
 }
 
 /// Reports whether `signal` is currently blocked by the guest's signal mask.
-fn signal_is_blocked<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, signal: libc::c_int) -> bool {
+fn signal_is_blocked<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    signal: libc::c_int,
+) -> bool {
     state.thread_signals.lock().blocked.contains(signal)
 }
 
-pub(super) fn sigaltstack<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn sigaltstack<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     current_user_stack_pointer: Option<u64>,
@@ -4182,7 +4218,10 @@ pub(super) fn sigaltstack<M: GuestMemoryAccess<Error = crate::Error>, S: reverie
 /// `EAGAIN` for an empty zero-timeout wait). Selection within each pending
 /// domain is deterministic.
 // TODO-HUMAN-REVIEW(rrnewton/reverie#315): Review virtual rt_sigtimedwait dequeue semantics.
-pub(super) fn rt_sigtimedwait<M: GuestMemoryAccess<Error = crate::Error> + AddressSpace, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn rt_sigtimedwait<
+    M: GuestMemoryAccess<Error = crate::Error> + AddressSpace,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     args: &[u64; 6],
@@ -4289,7 +4328,10 @@ pub(super) fn temporary_mask_signal<S: reverie::provider::AddressSpaceOwner>(
 /// Installs `mask` as the thread's mask for a delivery at the coming return
 /// boundary and saves the thread's own mask for the signal frame (Linux's
 /// `set_restore_sigmask`). The caller holds `signal_transaction`.
-pub(super) fn install_temporary_mask_for_delivery<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, mut mask: KernelSigset) {
+pub(super) fn install_temporary_mask_for_delivery<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    mut mask: KernelSigset,
+) {
     mask.clear_unmaskable();
     let mut thread_signals = state.thread_signals.lock();
     if thread_signals.saved_sigmask.is_none() {
@@ -4315,7 +4357,10 @@ pub(super) fn install_temporary_mask_for_delivery<S: reverie::provider::AddressS
 /// so that form stays refused (ENOSYS) rather than parking the vCPU outside
 /// the schedule.
 // TODO-HUMAN-REVIEW(PR-1014)
-pub(super) fn rt_sigsuspend<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn rt_sigsuspend<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],

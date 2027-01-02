@@ -196,7 +196,10 @@ impl FileTableState {
     /// `kcmp` or `F_DUPFD_QUERY`; where neither answers a second
     /// publication mints again, while production entries match by
     /// identity and don't care.
-    fn rebuild_slots<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>, published: Option<&Self>) {
+    fn rebuild_slots<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &LoadedStaticElf<S>, published: Option<&Self>,
+    ) {
         let mut slots: std::collections::BTreeMap<i32, FdSlot> = Default::default();
         for (&fd, file) in &self.files {
             // Only the entry carries over, and only where the task
@@ -316,7 +319,9 @@ impl FileTableState {
         self.rebuild_slots(state, None);
     }
 
-    pub(super) fn try_from_elf<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> std::io::Result<Self> {
+    pub(super) fn try_from_elf<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
+    ) -> std::io::Result<Self> {
         // Open the placeholder now, while this process can spare a
         // descriptor: a retirement may run when it cannot.
         revoked_copy_placeholder()?;
@@ -326,7 +331,10 @@ impl FileTableState {
         Ok(table)
     }
 
-    fn same_stdin_entry<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> bool {
+    fn same_stdin_entry<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        state: &LoadedStaticElf<S>,
+    ) -> bool {
         self.stdin.is_some() == state.stdin.is_some()
             && Arc::ptr_eq(&self.stdin_entry_id, &state.stdin_entry_id)
     }
@@ -334,7 +342,10 @@ impl FileTableState {
     /// Publishes `state`'s descriptors as the table's, after a call of its
     /// task changed them. The change has already happened in the task, so a
     /// failure here cannot answer the guest: it is a run-ending refusal.
-    pub(super) fn update_from_elf<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) -> crate::Result<()> {
+    pub(super) fn update_from_elf<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &LoadedStaticElf<S>,
+    ) -> crate::Result<()> {
         let same_stdin = self.same_stdin_entry(state);
         // Stage every required clone before taking an authoritative handle.
         // A failed clone leaves the entire previous table intact. An entry
@@ -523,7 +534,10 @@ impl FileTableState {
     /// Whether `install` would leave `state`'s descriptor fields exactly as
     /// they are: the same entries by identity (so every host fd is kept) and
     /// the same descriptor facts. Reads only; allocates nothing.
-    pub(super) fn installed_matches<S: reverie::provider::AddressSpaceOwner>(&self, state: &LoadedStaticElf<S>) -> bool {
+    pub(super) fn installed_matches<S: reverie::provider::AddressSpaceOwner>(
+        &self,
+        state: &LoadedStaticElf<S>,
+    ) -> bool {
         fn same<T>(table: Option<&Arc<T>>, task: Option<&Arc<T>>) -> bool {
             match (table, task) {
                 (Some(table), Some(task)) => Arc::ptr_eq(table, task),
@@ -583,7 +597,10 @@ impl FileTableState {
     }
 
     // TODO-HUMAN-REVIEW(PR-235): Review stable host-fd preservation during table sync.
-    pub(super) fn install<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &mut LoadedStaticElf<S>) -> std::io::Result<()> {
+    pub(super) fn install<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &mut LoadedStaticElf<S>,
+    ) -> std::io::Result<()> {
         // Every guest syscall installs the shared table, and it almost never
         // changed. Installing over an equal state rebuilds every collection
         // to the same contents, keeps every host fd, and retires no file; its
@@ -855,7 +872,9 @@ impl ForkDescriptors {
 
     /// `state`'s own descriptors, as of its last install, for a thread it
     /// makes: the thread installs the table they share before it runs.
-    pub(crate) fn of_state<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) -> std::io::Result<Self> {
+    pub(crate) fn of_state<S: reverie::provider::AddressSpaceOwner>(
+        state: &LoadedStaticElf<S>,
+    ) -> std::io::Result<Self> {
         let guest_pidfds = state
             .guest_pidfds()
             .iter()
@@ -1045,7 +1064,10 @@ impl PrivateCopies {
     }
 
     /// Registers `state` unless its record is already this state's.
-    fn ensure_registered<S: reverie::provider::AddressSpaceOwner>(&mut self, state: &LoadedStaticElf<S>) {
+    fn ensure_registered<S: reverie::provider::AddressSpaceOwner>(
+        &mut self,
+        state: &LoadedStaticElf<S>,
+    ) {
         let current = self.tasks.get(&state.tid).is_some_and(|task| {
             std::ptr::eq(task.gate.as_ptr(), Arc::as_ptr(&state.private_copy_gate.0))
         });
@@ -2008,7 +2030,10 @@ pub(crate) enum OutputAlias {
     Stderr,
 }
 
-pub(super) fn output_alias<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, fd: libc::c_int) -> Option<OutputAlias> {
+pub(super) fn output_alias<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    fd: libc::c_int,
+) -> Option<OutputAlias> {
     match state.slot(fd).map(|s| &s.carrier) {
         Some(Carrier::Output(alias)) => Some(*alias),
         Some(_) => None,
@@ -2042,7 +2067,9 @@ pub(super) fn set_output_alias<S: reverie::provider::AddressSpaceOwner>(
 }
 
 // TODO-HUMAN-REVIEW(PR-136): Review shared descriptor-object identity allocation.
-pub(super) fn cleanup_fd_object_inodes<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>) {
+pub(super) fn cleanup_fd_object_inodes<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -2061,7 +2088,10 @@ pub(super) fn file_identity_stat(file: &std::fs::File) -> Option<libc::stat> {
     Some(unsafe { stat.assume_init() })
 }
 
-pub(super) fn downgrade_file_identity<S: reverie::provider::AddressSpaceOwner>(state: &LoadedStaticElf<S>, key: (libc::dev_t, libc::ino_t)) {
+pub(super) fn downgrade_file_identity<S: reverie::provider::AddressSpaceOwner>(
+    state: &LoadedStaticElf<S>,
+    key: (libc::dev_t, libc::ino_t),
+) {
     let mut table = state
         .file_identity_table
         .lock()
@@ -2706,7 +2736,10 @@ pub(super) fn duplicate_fd<S: reverie::provider::AddressSpaceOwner>(
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#54): Confirm guest-fd ownership and pipe2 flag boundaries.
 // TODO-HUMAN-REVIEW(PR-136): Review pipe object-identity allocation and cleanup.
-pub(super) fn pipe2<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn pipe2<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     address: u64,
@@ -2741,7 +2774,10 @@ pub(super) fn pipe2<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::prov
 }
 
 // TODO-HUMAN-REVIEW(PR-205): Review paired guest-descriptor rollback and identity cleanup.
-pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>, S: reverie::provider::AddressSpaceOwner>(
+pub(super) fn insert_file_pair<
+    M: GuestMemoryAccess<Error = crate::Error>,
+    S: reverie::provider::AddressSpaceOwner,
+>(
     memory: &mut M,
     state: &mut LoadedStaticElf<S>,
     address: u64,
@@ -2787,7 +2823,10 @@ pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>, S: re
     0
 }
 
-fn remove_inserted_file<S: reverie::provider::AddressSpaceOwner>(state: &mut LoadedStaticElf<S>, fd: libc::c_int) {
+fn remove_inserted_file<S: reverie::provider::AddressSpaceOwner>(
+    state: &mut LoadedStaticElf<S>,
+    fd: libc::c_int,
+) {
     let retired = state.remove_file(fd);
     state.file_retirement.retire(retired);
     cleanup_fd_object_inodes(state);
