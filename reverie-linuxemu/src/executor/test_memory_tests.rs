@@ -56,6 +56,7 @@ struct TestInner {
     declared: [Option<reverie::provider::DeclaredMapping>; TEST_PAGES],
     shared: [bool; TEST_PAGES],
     shared_file: [bool; TEST_PAGES],
+    sources: [Option<(Arc<OwnedFd>, u64, bool)>; TEST_PAGES],
     arena: std::collections::HashMap<u64, Vec<u8>>,
     kinds: std::collections::HashMap<u64, reverie::provider::Reserved>,
     access: std::collections::HashMap<u64, reverie::provider::Permissions>,
@@ -73,19 +74,69 @@ struct TestInner {
     notifications: usize,
 }
 
-/// Test-only guest memory that shares through an `Arc`, so two executors can
-/// hold the same space the way a sharing child will.
+/// Test-only guest memory. Every clone is the same handle, and a handle
+/// points at one space at a time, so an exec moves every clone and a vfork
+/// child gets a new handle on its parent's space.
 #[derive(Clone)]
 struct TestMemory {
-    inner: Arc<TestShared>,
+    handle: Arc<Mutex<TestHandle>>,
     base: u64,
     geometry: (u64, u64),
 }
 
+struct TestHandle {
+    space: Arc<TestShared>,
+    borrowed: bool,
+    shares_parent: bool,
+}
+
+/// A shared anonymous page in an object of its own, holding `host`'s page.
+fn shared_page_object(host: usize) -> Arc<OwnedFd> {
+    // SAFETY: a plain memfd with no name anyone else can reach.
+    let raw = unsafe { libc::memfd_create(c"reverie-shared-page".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(raw >= 0);
+    // SAFETY: the descriptor is fresh and owned here.
+    let file = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: the descriptor is live, and the caller's lock holds the page.
+    unsafe {
+        assert_eq!(
+            libc::ftruncate(file.as_raw_fd(), PAGE_SIZE as libc::off_t),
+            0
+        );
+        assert_eq!(
+            libc::pwrite(
+                file.as_raw_fd(),
+                host as *const libc::c_void,
+                PAGE_SIZE as usize,
+                0
+            ),
+            PAGE_SIZE as libc::ssize_t
+        );
+    }
+    Arc::new(file)
+}
+
 struct TestShared {
-    file: OwnedFd,
+    id: u64,
+    file: Arc<OwnedFd>,
     host: usize,
     state: Mutex<TestInner>,
+}
+
+struct TestGuard {
+    guard: MutexGuard<'static, TestInner>,
+    _space: Arc<TestShared>,
+}
+impl std::ops::Deref for TestGuard {
+    type Target = TestInner;
+    fn deref(&self) -> &TestInner {
+        &self.guard
+    }
+}
+impl std::ops::DerefMut for TestGuard {
+    fn deref_mut(&mut self) -> &mut TestInner {
+        &mut self.guard
+    }
 }
 
 // SAFETY: the host mapping is owned here and Rust copies run under the
@@ -145,8 +196,12 @@ impl TestMemory {
         };
         assert_ne!(host, libc::MAP_FAILED);
         Self {
-            inner: Arc::new(TestShared {
-                file,
+            handle: Arc::new(Mutex::new(TestHandle { borrowed: false, shares_parent: false, space: Arc::new(TestShared {
+                id: {
+                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
+                file: Arc::new(file),
                 host: host as usize,
                 state: Mutex::new(TestInner {
                     pages: [None; TEST_PAGES],
@@ -154,6 +209,7 @@ impl TestMemory {
                     declared: [None; TEST_PAGES],
                     shared: [false; TEST_PAGES],
                     shared_file: [false; TEST_PAGES],
+                    sources: std::array::from_fn(|_| None),
                     arena: Default::default(),
                     kinds: Default::default(),
                     access: Default::default(),
@@ -167,7 +223,7 @@ impl TestMemory {
                     queued_notifications: 0,
                     notifications: 0,
                 }),
-            }),
+            }) })),
             base,
             geometry: (128 * 1024 * 1024, 192 * 1024 * 1024),
         }
@@ -184,11 +240,36 @@ impl TestMemory {
         self.base + (TEST_PAGES as u64) * PAGE_SIZE
     }
 
-    fn lock(&self) -> MutexGuard<'_, TestInner> {
-        self.inner
-            .state
+    fn space(&self) -> Arc<TestShared> {
+        self.handle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
+            .space
+            .clone()
+    }
+    fn lock(&self) -> TestGuard {
+        let space = self.space();
+        let guard = space.state.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: the guard borrows the space the TestGuard keeps alive, and
+        // the guard is declared first, so it drops before that Arc.
+        let guard = unsafe {
+            std::mem::transmute::<MutexGuard<'_, TestInner>, MutexGuard<'static, TestInner>>(guard)
+        };
+        TestGuard {
+            guard,
+            _space: space,
+        }
+    }
+    fn handle_on(&self, space: Arc<TestShared>, borrowed: bool) -> Self {
+        Self {
+            handle: Arc::new(Mutex::new(TestHandle {
+                space,
+                borrowed,
+                shares_parent: borrowed,
+            })),
+            base: self.base,
+            geometry: self.geometry,
+        }
     }
 
     fn invalid(&self, address: u64, length: usize) -> TestMemoryError {
@@ -272,18 +353,18 @@ impl TestMemory {
     /// Raw bytes, bypassing protections, so a test can see what a faulting
     /// copy left behind.
     fn bytes(&self, address: u64, length: usize) -> Vec<u8> {
-        let _state = self.lock();
+        let state = self.lock();
         let offset = self.offset(address, length).unwrap();
         // SAFETY: the range lies in the owned mapping and the lock is held.
-        unsafe { std::slice::from_raw_parts((self.inner.host + offset) as *const u8, length) }
+        unsafe { std::slice::from_raw_parts((state._space.host + offset) as *const u8, length) }
             .to_vec()
     }
 
     fn fill(&self, address: u64, byte: u8, length: usize) {
-        let _state = self.lock();
+        let state = self.lock();
         let offset = self.offset(address, length).unwrap();
         // SAFETY: as above, and the mapping stays writable here.
-        unsafe { std::ptr::write_bytes((self.inner.host + offset) as *mut u8, byte, length) };
+        unsafe { std::ptr::write_bytes((state._space.host + offset) as *mut u8, byte, length) };
     }
 
     /// Longest prefix whose pages all allow `access`. A guard page allows
@@ -306,21 +387,21 @@ impl TestMemory {
         done
     }
 
-    fn copy_in(&self, address: u64, destination: &mut [u8]) {
+    fn copy_in(&self, state: &TestGuard, address: u64, destination: &mut [u8]) {
         let offset = (address - self.base) as usize;
         // SAFETY: the caller checked the range and holds the lock.
         destination.copy_from_slice(unsafe {
-            std::slice::from_raw_parts((self.inner.host + offset) as *const u8, destination.len())
+            std::slice::from_raw_parts((state._space.host + offset) as *const u8, destination.len())
         });
     }
 
-    fn copy_out(&self, address: u64, source: &[u8]) {
+    fn copy_out(&self, state: &TestGuard, address: u64, source: &[u8]) {
         let offset = (address - self.base) as usize;
         // SAFETY: as above.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 source.as_ptr(),
-                (self.inner.host + offset) as *mut u8,
+                (state._space.host + offset) as *mut u8,
                 source.len(),
             )
         };
@@ -332,14 +413,14 @@ impl TestMemory {
         if self.prefix(&state, address, source.len(), true) != source.len() {
             return Err(Self::denied(address, source.len()));
         }
-        self.copy_out(address, source);
+        self.copy_out(&state, address, source);
         Ok(())
     }
 }
 
 struct TestLent {
     address: usize,
-    _memory: TestMemory,
+    _space: Arc<TestShared>,
 }
 
 impl LentOperand for TestLent {
@@ -352,7 +433,8 @@ struct TestLentMut<'a> {
     mapping: usize,
     mapping_length: usize,
     offset: usize,
-    _guard: MutexGuard<'a, TestInner>,
+    _guard: TestGuard,
+    _life: std::marker::PhantomData<&'a ()>,
 }
 
 impl LentOperandMut for TestLentMut<'_> {
@@ -394,7 +476,7 @@ impl GuestMemoryAccess for TestMemory {
         if self.prefix(&state, address, destination.len(), false) != destination.len() {
             return Err(Self::denied(address, destination.len()));
         }
-        self.copy_in(address, destination);
+        self.copy_in(&state, address, destination);
         Ok(())
     }
 
@@ -412,7 +494,7 @@ impl GuestMemoryAccess for TestMemory {
             return Err(Self::denied(address, destination.len()));
         }
         let length = self.prefix(&state, address, destination.len(), false);
-        self.copy_in(address, &mut destination[..length]);
+        self.copy_in(&state, address, &mut destination[..length]);
         Ok(length)
     }
 
@@ -424,7 +506,7 @@ impl GuestMemoryAccess for TestMemory {
         if self.prefix(&state, address, source.len(), false) != source.len() {
             return Err(Self::denied(address, source.len()));
         }
-        self.copy_out(address, source);
+        self.copy_out(&state, address, source);
         Ok(())
     }
 
@@ -445,7 +527,7 @@ impl GuestMemoryAccess for TestMemory {
             return Err(Self::denied(address, source.len()));
         }
         let length = self.prefix(&state, address, source.len(), true);
-        self.copy_out(address, &source[..length]);
+        self.copy_out(&state, address, &source[..length]);
         drop(state);
         if length != 0 && self.pages_in(address, length as u64).iter().any(|&p| self.lock().shared_file[p]) {
             let mut state = self.lock();
@@ -513,18 +595,22 @@ impl GuestMemoryAccess for TestMemory {
         // SAFETY: an aligned word in the owned mapping, under the lock. The
         // guest's other threads don't exist here, so the lock is the whole
         // atomicity story; the atomic form keeps that true if they arrive.
-        let word = unsafe { &*((self.inner.host + offset) as *const std::sync::atomic::AtomicU32) };
+        let word =
+            unsafe { &*((state._space.host + offset) as *const std::sync::atomic::AtomicU32) };
         Ok(word
             .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
             .unwrap_or_else(|held| held))
     }
 
     fn lend(&self, address: u64, length: usize) -> Result<TestLent, TestMemoryError> {
-        let mut probe = vec![0; length];
-        self.read_exact(address, &mut probe)?;
+        let state = self.lock();
+        self.offset(address, length)?;
+        if self.prefix(&state, address, length, false) != length {
+            return Err(Self::denied(address, length));
+        }
         Ok(TestLent {
-            address: self.inner.host + (address - self.base) as usize,
-            _memory: self.clone(),
+            address: state._space.host + (address - self.base) as usize,
+            _space: state._space.clone(),
         })
     }
 
@@ -542,8 +628,8 @@ impl GuestMemoryAccess for TestMemory {
             return Err(Self::denied(address, 4));
         }
         Ok(TestLent {
-            address: self.inner.host + (address - self.base) as usize,
-            _memory: self.clone(),
+            address: state._space.host + (address - self.base) as usize,
+            _space: state._space.clone(),
         })
     }
 
@@ -559,6 +645,7 @@ impl GuestMemoryAccess for TestMemory {
                 mapping_length: 0,
                 offset,
                 _guard: guard,
+                _life: std::marker::PhantomData,
             });
         }
         let mapping_length = offset
@@ -583,6 +670,7 @@ impl GuestMemoryAccess for TestMemory {
             mapping_length,
             offset,
             _guard: guard,
+            _life: std::marker::PhantomData,
         };
         let first = address - offset as u64;
         for alias_offset in (0..mapping_length).step_by(PAGE_SIZE as usize) {
@@ -604,8 +692,8 @@ impl GuestMemoryAccess for TestMemory {
                     PAGE_SIZE as usize,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED | libc::MAP_FIXED,
-                    self.inner.file.as_raw_fd(),
-                    (page * PAGE_SIZE as usize) as libc::off_t,
+                    loan._guard.sources[page].as_ref().map_or_else(|| loan._guard._space.file.as_raw_fd(), |(f, _, _)| f.as_raw_fd()),
+                    loan._guard.sources[page].as_ref().map_or((page * PAGE_SIZE as usize) as libc::off_t, |(_, o, _)| *o as libc::off_t),
                 )
             };
             assert_ne!(mapped, libc::MAP_FAILED);
@@ -622,12 +710,59 @@ impl GuestMemoryAccess for TestMemory {
 }
 
 impl TestMemory {
-    fn zero_pages(&self, pages: &[usize]) {
-        for page in pages {
+    /// A page gets its own object when it becomes shared, so a fork moves
+    /// nothing a sleeping futex is keyed to. A page counts as shared from
+    /// its mapping on here, so mremap of one that was never forked is refused.
+    fn share_page(&self, state: &mut TestGuard, page: usize) {
+        if state.sources[page].is_none() {
+            let host = state._space.host + page * PAGE_SIZE as usize;
+            let file = shared_page_object(host);
+            // SAFETY: the object replaces this arena page, under the lock.
+            let mapped = unsafe {
+                libc::mmap(
+                    host as *mut libc::c_void,
+                    PAGE_SIZE as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(mapped, libc::MAP_FAILED);
+            state.sources[page] = Some((file, 0, true));
+        }
+        state.shared[page] = true;
+    }
+
+    /// Takes a page back: the arena returns, zeroed, and no object is left
+    /// for this space to reach. Other users keep the object they had.
+    fn reclaim_page(&self, state: &mut TestGuard, page: usize) {
+        let host = state._space.host + page * PAGE_SIZE as usize;
+        // SAFETY: fixed over this space's own page, under its lock.
+        let mapped = unsafe {
+            libc::mmap(
+                host as *mut libc::c_void,
+                PAGE_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                state._space.file.as_raw_fd(),
+                page as libc::off_t * PAGE_SIZE as libc::off_t,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        // SAFETY: the arena page just mapped.
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, PAGE_SIZE as usize) };
+        state.shared[page] = false;
+        state.shared_file[page] = false;
+        state.sources[page] = None;
+    }
+
+    fn zero_pages(&self, state: &TestGuard, pages: &[usize]) {
+        for page in pages.iter().filter(|page| !state.shared[**page]) {
             // SAFETY: an owned page, under the caller's lock.
             unsafe {
                 std::ptr::write_bytes(
-                    (self.inner.host + page * PAGE_SIZE as usize) as *mut u8,
+                    (state._space.host + page * PAGE_SIZE as usize) as *mut u8,
                     0,
                     PAGE_SIZE as usize,
                 )
@@ -651,7 +786,7 @@ impl TestMemory {
             .collect();
         if install {
             // A guard discards contents, as Linux's does.
-            self.zero_pages(&mapped);
+            self.zero_pages(&state, &mapped);
         }
         for page in mapped {
             if let Some(page) = &mut state.pages[page] {
@@ -730,8 +865,8 @@ impl AddressSpace for TestMemory {
         }
         let mut state = self.lock();
         let pages = self.pages_in(address, length);
-        self.zero_pages(&pages);
         for page in pages {
+            self.reclaim_page(&mut state, page);
             state.pages[page] = None;
         }
         Ok(())
@@ -746,7 +881,7 @@ impl AddressSpace for TestMemory {
             .into_iter()
             .filter(|page| state.pages[*page].is_some())
             .collect();
-        self.zero_pages(&mapped);
+        self.zero_pages(&state, &mapped);
         Ok(Discarded { had_holes })
     }
 
@@ -1228,7 +1363,12 @@ impl reverie::provider::MappingRecords for TestMemory {
     }
     fn set_stack_lineage(&self, _a: u64, _l: u64, _n: u32) {}
     fn shares_parent_address_space(&self) -> bool {
-        false
+        // True from the vfork until an exec replaces the space, as it is on
+        // the copying memory: ending the borrow doesn't end the sharing.
+        self.handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shares_parent
     }
     fn user_address_end(&self) -> u64 {
         crate::memory::USER_ADDRESS_END
@@ -1334,16 +1474,16 @@ impl reverie::provider::Mappings for TestMemory {
             return backing
                 .is_some_and(|s| reverie::provider::Arena::write_storage(self, s, b).is_ok());
         }
-        let _s = self.lock();
-        self.copy_out(a.get(), b);
+        let s = self.lock();
+        self.copy_out(&s, a.get(), b);
         true
     }
     fn read_backed(&self, a: reverie::provider::UserAddress, b: &mut [u8]) -> bool {
         if self.offset(a.get(), b.len()).is_err() {
             return false;
         }
-        let _s = self.lock();
-        self.copy_in(a.get(), b);
+        let s = self.lock();
+        self.copy_in(&s, a.get(), b);
         true
     }
     fn map_protection(&self, a: reverie::provider::UserAddress, l: u64, prot: u8) -> bool {
@@ -1365,11 +1505,18 @@ impl reverie::provider::Mappings for TestMemory {
     }
     fn record_backing(
         &self,
-        _a: reverie::provider::UserAddress,
-        _l: u64,
+        a: reverie::provider::UserAddress,
+        l: u64,
         _o: Option<u64>,
-        _s: bool,
+        shared_anonymous: bool,
     ) {
+        if !shared_anonymous {
+            return;
+        }
+        let mut state = self.lock();
+        for page in self.pages_in(a.get(), l) {
+            self.share_page(&mut state, page);
+        }
     }
     fn describe_backed(
         &self,
@@ -1395,10 +1542,9 @@ impl reverie::provider::Mappings for TestMemory {
         }
         let mut s = self.lock();
         for p in self.pages_in(a.get(), l) {
+            self.reclaim_page(&mut s, p);
             s.pages[p] = None;
             s.declared[p] = None;
-            s.shared[p] = false;
-            s.shared_file[p] = false;
         }
         true
     }
@@ -1480,7 +1626,8 @@ impl reverie::provider::Mappings for TestMemory {
         }
         // A real view: the file replaces the memfd in this range, so guest
         // writes reach the file and msync has something to sync.
-        let host = self.inner.host + (plan.address.get() - self.base) as usize;
+        let space = self.space();
+        let host = space.host + (plan.address.get() - self.base) as usize;
         // SAFETY: fixed over this memory's own range, under the caller.
         let mapped = unsafe {
             libc::mmap(
@@ -1512,9 +1659,15 @@ impl reverie::provider::Mappings for TestMemory {
         );
         {
             let mut s = self.lock();
+            let file = Arc::new(plan.file);
             for p in self.pages_in(plan.address.get(), plan.length as u64) {
                 s.shared[p] = true;
                 s.shared_file[p] = true;
+                s.sources[p] = Some((
+                    file.clone(),
+                    plan.offset + (p as u64 * PAGE_SIZE + self.base - plan.address.get()),
+                    plan.writable,
+                ));
             }
         }
         if let Some(c) = plan.cursors {
@@ -1530,27 +1683,10 @@ impl reverie::provider::Mappings for TestMemory {
         if !self.backs(plan.address, plan.length as u64) {
             return Err(self.invalid(plan.address.get(), plan.length));
         }
-        // The memfd returns where a file view was.
-        let host = self.inner.host + (plan.address.get() - self.base) as usize;
-        // SAFETY: fixed over this memory's own range.
-        let mapped = unsafe {
-            libc::mmap(
-                host as *mut libc::c_void,
-                plan.length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                self.inner.file.as_raw_fd(),
-                (plan.address.get() - self.base) as libc::off_t,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(TestMemoryError(crate::Error::HostIo(std::io::Error::last_os_error())));
-        }
         {
             let mut s = self.lock();
             for p in self.pages_in(plan.address.get(), plan.length as u64) {
-                s.shared[p] = false;
-                s.shared_file[p] = false;
+                self.reclaim_page(&mut s, p);
             }
         }
         match plan.permissions {
@@ -1575,6 +1711,14 @@ impl reverie::provider::Mappings for TestMemory {
                 self.unmap_backed(plan.address, plan.length as u64);
             }
         }
+        if let Some(p) = &plan.provenance {
+            self.record_backing(
+                plan.address,
+                plan.length as u64,
+                p.file_offset,
+                p.shared_anonymous,
+            );
+        }
         if let Some(c) = plan.cursors {
             self.set_cursors(&(), c);
         }
@@ -1589,7 +1733,8 @@ impl reverie::provider::Mappings for TestMemory {
         if !self.backs(a, l as u64) {
             return Err(self.invalid(a.get(), l));
         }
-        let host = self.inner.host + (a.get() - self.base) as usize;
+        let space = self.space();
+        let host = space.host + (a.get() - self.base) as usize;
         // SAFETY: this memory's own range.
         Ok(unsafe { libc::msync(host as *mut libc::c_void, l, f) } as i64)
     }
@@ -2213,8 +2358,8 @@ fn memory_independent_facts_answer_over_the_second_memory() {
 
 impl reverie::provider::AddressSpaceOwner for TestMemory {
     const VFORK: reverie::provider::VforkLimits = reverie::provider::VforkLimits {
-        may_move_break: false,
-        may_create_threads: false,
+        may_move_break: true,
+        may_create_threads: true,
     };
     type Error = TestMemoryError;
     type View<'a> = Self;
@@ -2223,35 +2368,157 @@ impl reverie::provider::AddressSpaceOwner for TestMemory {
         self.clone()
     }
     fn space_id(&self) -> reverie::provider::SpaceId {
-        reverie::provider::SpaceId::new(Arc::as_ptr(&self.inner) as u64)
+        reverie::provider::SpaceId::new(self.space().id)
     }
     fn downgrade(&self) -> Self::Weak {
-        (Arc::downgrade(&self.inner), self.base, self.geometry)
+        (Arc::downgrade(&self.space()), self.base, self.geometry)
     }
     type Deferred<'a> = TestDeferred;
     fn rebind_from(&mut self, other: &Self) {
         *self = other.clone();
     }
-    fn defer_notifications(&self) -> TestDeferred { self.lock().deferred += 1; TestDeferred(self.clone()) }
+    fn defer_notifications(&self) -> TestDeferred {
+        let mut state = self.lock();
+        state.deferred += 1;
+        TestDeferred(state._space.clone())
+    }
+    fn empty_like(&self) -> Result<Self, TestMemoryError> {
+        let mut m = Self::new();
+        m.base = self.base;
+        m.geometry = self.geometry;
+        Ok(m)
+    }
     fn capture_failure(&self, error: TestMemoryError) -> TestMemoryError {
         if let Some(failure) = error.memory_failure().filter(|f| !f.is_guest_fault()) {
             self.lock().pending.get_or_insert(failure);
         }
         error
     }
-    fn is_borrowed(&self) -> bool {
-        false
+    fn fork(&self) -> Result<Self, TestMemoryError> {
+        let child = self.empty_like()?;
+        let state = self.lock();
+        let parent = state._space.clone();
+        let mut copied = child.lock();
+        let own = copied._space.clone();
+        copied.pages = state.pages;
+        copied.cursors = state.cursors;
+        copied.declared = state.declared;
+        copied.shared = state.shared;
+        copied.shared_file = state.shared_file;
+        copied.arena = state.arena.clone();
+        copied.kinds = state.kinds.clone();
+        copied.access = state.access.clone();
+        copied.files = state.files.clone();
+        copied.windows = state.windows.clone();
+        copied.watched = state.watched;
+        copied.described = state.described.clone();
+        copied.identity_end = state.identity_end;
+        for page in 0..TEST_PAGES {
+            if state.shared[page] {
+                copied.sources[page] = state.sources[page].clone();
+            }
+        }
+        // Private pages copy eagerly under the parent's lock, so the fork
+        // never waits for a loan: a read loan holds no lock, and a sleeping
+        // futex keeps the original page at its address.
+        for (page, &shared) in state.shared.iter().enumerate() {
+            if shared {
+                continue;
+            }
+            // SAFETY: both owned mappings, one page each, locks held.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (parent.host + page * PAGE_SIZE as usize) as *const u8,
+                    (own.host + page * PAGE_SIZE as usize) as *mut u8,
+                    PAGE_SIZE as usize,
+                )
+            };
+        }
+        for (page, source) in copied.sources.iter().enumerate() {
+            let Some((file, offset, writable)) = source else {
+                continue;
+            };
+            // The host mapping stays writable wherever the object allows it,
+            // whatever the guest protection says, as it is everywhere else
+            // here. Only a read-only file view stays read-only, as in the parent.
+            let writable = *writable;
+            // SAFETY: the same shared object, fixed over the child's own page.
+            let mapped = unsafe {
+                libc::mmap(
+                    (own.host + page * PAGE_SIZE as usize) as *mut libc::c_void,
+                    PAGE_SIZE as usize,
+                    if writable {
+                        libc::PROT_READ | libc::PROT_WRITE
+                    } else {
+                        libc::PROT_READ
+                    },
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    file.as_raw_fd(),
+                    *offset as libc::off_t,
+                )
+            };
+            assert_ne!(
+                mapped,
+                libc::MAP_FAILED,
+                "shared fork page: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        drop((copied, state));
+        Ok(child)
     }
-    fn abandon_vfork(&self) {}
+    fn vfork(&self, _parent_has_other_threads: bool) -> Result<Self, TestMemoryError> {
+        // A new handle on the same space. Nothing to baseline, because
+        // another thread's stores are this space's stores either way.
+        Ok(self.handle_on(self.space(), true))
+    }
+    fn replace_with_empty(&self) -> Result<(), TestMemoryError> {
+        let empty = self.empty_like()?;
+        let mut handle = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        handle.space = empty.space();
+        handle.borrowed = false;
+        handle.shares_parent = false;
+        Ok(())
+    }
+    fn is_borrowed(&self) -> bool {
+        self.handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .borrowed
+    }
+    fn abandon_vfork(&self) {
+        self.handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .borrowed = false;
+    }
     fn end_borrow(&self) -> Result<Option<Self>, TestMemoryError> {
-        Ok(None)
+        let mut handle = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        if !handle.borrowed {
+            return Ok(None);
+        }
+        handle.borrowed = false;
+        let space = handle.space.clone();
+        drop(handle);
+        // A new handle on the borrowed space, so it stays there when this
+        // handle execs away, and a waiter in any other user wakes through it.
+        Ok(Some(self.handle_on(space, false)))
     }
     fn pending_failure(&self) -> Option<TestMemoryError> {
-        self.lock().pending.map(|_| TestMemoryError(crate::Error::SharedFileCapability { operation: "pending", reason: "the second memory captured a refusal" }))
+        self.lock().pending.map(|_| {
+            TestMemoryError(crate::Error::SharedFileCapability {
+                operation: "pending",
+                reason: "the second memory captured a refusal",
+            })
+        })
     }
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         Some(Self {
-            inner: weak.0.upgrade()?,
+            handle: Arc::new(Mutex::new(TestHandle {
+                space: weak.0.upgrade()?,
+                borrowed: false,
+                shares_parent: false,
+            })),
             base: weak.1,
             geometry: weak.2,
         })
@@ -2319,7 +2586,7 @@ fn forking_works_over_the_second_memory() {
 }
 
 #[test]
-fn the_second_memory_has_no_vfork_parent() {
+fn a_fresh_second_memory_isnt_borrowed() {
     let memory = TestMemory::new();
     assert!(!memory.is_borrowed());
     let parent = GuestMemory::new(0, 1024 * 1024).unwrap();
@@ -2388,10 +2655,10 @@ fn checked_dispatch_runs_on_the_loaded_second_memory() {
     );
 }
 
-struct TestDeferred(TestMemory);
+struct TestDeferred(Arc<TestShared>);
 impl Drop for TestDeferred {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state.deferred -= 1;
         if state.deferred == 0 {
             state.notifications += state.queued_notifications;
@@ -2460,4 +2727,349 @@ fn the_second_memory_suite_runs_its_named_dispatch_table() {
             "{name} didn't continue on the second memory"
         );
     }
+}
+
+#[test]
+fn a_vfork_child_really_shares_its_parents_space() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    let child = parent.vfork(true).unwrap();
+    assert!(child.is_borrowed() && !parent.is_borrowed());
+    assert!(reverie::provider::MappingRecords::shares_parent_address_space(&child));
+    assert_eq!(child.space_id(), parent.space_id());
+    // During the window, not at its end: each side sees the other's stores,
+    // and the parent sees the child's new mapping and moved break. A copy
+    // that writes back fails every one of these.
+    child.write_exact(TEST_BASE, b"child").unwrap();
+    assert_eq!(parent.bytes(TEST_BASE, 5), b"child");
+    parent.write_exact(TEST_BASE + 16, b"parent").unwrap();
+    assert_eq!(child.bytes(TEST_BASE + 16, 6), b"parent");
+    child.map(
+        TEST_BASE + PAGE_SIZE,
+        PAGE_SIZE,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    assert!(parent.lock().pages[1].is_some());
+    let cursors = reverie::provider::Cursors {
+        program_break: reverie::provider::UserAddress::new(TEST_BASE + PAGE_SIZE),
+        mmap_base: reverie::provider::UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+        mmap_next: reverie::provider::UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+        mmap_limit: reverie::provider::UserAddress::new(parent.end()),
+    };
+    child.set_cursors(&(), cursors);
+    assert_eq!(parent.cursors(), Some(cursors));
+    const { assert!(TestMemory::VFORK.may_move_break && TestMemory::VFORK.may_create_threads) };
+    // A fork or an empty space from a borrowed handle isn't borrowed.
+    assert!(!child.fork().unwrap().is_borrowed());
+    assert!(!child.empty_like().unwrap().is_borrowed());
+    let wake = child
+        .end_borrow()
+        .unwrap()
+        .expect("a handle to wake through");
+    assert_eq!(wake.space_id(), parent.space_id());
+    assert!(!child.is_borrowed());
+    assert!(
+        child.end_borrow().unwrap().is_none(),
+        "at most once per borrow"
+    );
+}
+
+#[test]
+fn a_fork_isolates_private_pages_and_keeps_shared_ones() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, 3 * PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    parent.record_backing(
+        reverie::provider::UserAddress::new(TEST_BASE + PAGE_SIZE),
+        PAGE_SIZE,
+        None,
+        true,
+    );
+    parent.map(TEST_BASE + 3 * PAGE_SIZE, PAGE_SIZE, libc::PROT_READ);
+    parent.record_backing(
+        reverie::provider::UserAddress::new(TEST_BASE + 3 * PAGE_SIZE),
+        PAGE_SIZE,
+        None,
+        true,
+    );
+    parent.lock().pages[2] = Some(TestPage {
+        protection: libc::PROT_NONE,
+        guard: true,
+    });
+    parent.fill(TEST_BASE, 1, 4);
+    parent.fill(TEST_BASE + PAGE_SIZE, 2, 4);
+    let child = parent.fork().unwrap();
+    assert_ne!(child.space_id(), parent.space_id());
+    assert_eq!(child.bytes(TEST_BASE, 4), [1; 4]);
+    child.fill(TEST_BASE, 9, 4);
+    parent.fill(TEST_BASE + 8, 8, 4);
+    assert_eq!(
+        parent.bytes(TEST_BASE, 4),
+        [1; 4],
+        "private, child to parent"
+    );
+    assert_eq!(
+        child.bytes(TEST_BASE + 8, 4),
+        [0; 4],
+        "private, parent to child"
+    );
+    child.fill(TEST_BASE + PAGE_SIZE, 7, 4);
+    assert_eq!(
+        parent.bytes(TEST_BASE + PAGE_SIZE, 4),
+        [7; 4],
+        "shared stays the same object"
+    );
+    assert!(
+        child.lock().pages[2].is_some_and(|p| p.guard),
+        "guards survive"
+    );
+    // A shared page the guest can't write still sits in a writable host
+    // mapping, so a host-side store in the child doesn't fault.
+    child.fill(TEST_BASE + 3 * PAGE_SIZE, 5, 4);
+    assert_eq!(parent.bytes(TEST_BASE + 3 * PAGE_SIZE, 4), [5; 4]);
+}
+
+#[test]
+fn an_exec_moves_every_clone_and_no_other_handle() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    parent.fill(TEST_BASE, 3, 4);
+    let child = parent.vfork(false).unwrap();
+    let clone = child.clone();
+    child.end_borrow().unwrap();
+    child.replace_with_empty().unwrap();
+    assert_eq!(clone.space_id(), child.space_id());
+    assert_ne!(child.space_id(), parent.space_id());
+    assert!(clone.lock().pages.iter().all(Option::is_none));
+    assert_eq!(
+        parent.bytes(TEST_BASE, 4),
+        [3; 4],
+        "the parent's image isn't touched"
+    );
+    assert!(!child.is_borrowed());
+    assert!(!reverie::provider::MappingRecords::shares_parent_address_space(&child));
+}
+
+#[test]
+fn a_wait_through_the_parent_wakes_through_the_child() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    let child = parent.vfork(false).unwrap();
+    let waiter = parent.clone();
+    let thread = std::thread::spawn(move || {
+        futex(&waiter, &[TEST_BASE, libc::FUTEX_WAIT as u64, 0, 0, 0, 0])
+    });
+    // One address per word, so the child's wake finds the parent's waiter.
+    // A copy, or an alias rebuilt per loan, never wakes it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !thread.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the waiter never woke"
+        );
+        futex(&child, &[TEST_BASE, libc::FUTEX_WAKE as u64, 1, 0, 0, 0]);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(thread.join().unwrap(), 0);
+}
+
+#[test]
+fn a_loan_keeps_its_space_over_an_exec() {
+    let memory = TestMemory::new();
+    memory.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    let loan = memory.lend(TEST_BASE, 4).unwrap();
+    memory.replace_with_empty().unwrap();
+    let mut resident = 0_u8;
+    // SAFETY: mincore only asks about the address.
+    let asked = unsafe {
+        libc::mincore(
+            (loan.host_address() & !4095) as *mut libc::c_void,
+            4096,
+            &mut resident,
+        )
+    };
+    assert_eq!(
+        asked,
+        0,
+        "the lent page is unmapped: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+#[test]
+fn a_wake_handle_stays_on_the_borrowed_space() {
+    let parent = TestMemory::new();
+    let child = parent.vfork(false).unwrap();
+    let wake = child.end_borrow().unwrap().unwrap();
+    child.replace_with_empty().unwrap();
+    assert_eq!(wake.space_id(), parent.space_id());
+}
+
+#[test]
+fn a_parent_that_reuses_a_shared_page_leaves_the_childs_alone() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    parent.record_backing(
+        reverie::provider::UserAddress::new(TEST_BASE),
+        PAGE_SIZE,
+        None,
+        true,
+    );
+    parent.fill(TEST_BASE, 2, 4);
+    let child = parent.fork().unwrap();
+    parent
+        .publish_private(
+            (),
+            reverie::provider::PrivatePlan {
+                address: reverie::provider::UserAddress::new(TEST_BASE),
+                length: PAGE_SIZE as usize,
+                permissions: Some(reverie::provider::Permissions {
+                    readable: true,
+                    writable: true,
+                }),
+                contents: None,
+                cursors: None,
+                provenance: None,
+            },
+        )
+        .unwrap();
+    parent.fill(TEST_BASE, 9, 4);
+    assert_eq!(child.bytes(TEST_BASE, 4), [2; 4]);
+}
+
+#[test]
+fn borrowing_from_a_borrowed_handle_borrows_from_it() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    let child = parent.vfork(false).unwrap();
+    let grandchild = child.vfork(false).unwrap();
+    assert!(grandchild.is_borrowed());
+    assert_eq!(grandchild.space_id(), parent.space_id());
+    grandchild.write_exact(TEST_BASE, b"deep").unwrap();
+    assert_eq!(parent.bytes(TEST_BASE, 4), b"deep");
+    let wake = grandchild.end_borrow().unwrap().unwrap();
+    grandchild.replace_with_empty().unwrap();
+    assert_eq!(wake.space_id(), parent.space_id());
+    assert!(child.is_borrowed(), "the middle borrow is still open");
+}
+
+#[test]
+fn unmapping_a_shared_page_leaves_the_childs_bytes() {
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, 4 * PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    parent.record_backing(
+        reverie::provider::UserAddress::new(TEST_BASE),
+        3 * PAGE_SIZE,
+        None,
+        true,
+    );
+    parent.fill(TEST_BASE, 7, 4);
+    parent.fill(TEST_BASE + PAGE_SIZE, 8, 4);
+    parent.fill(TEST_BASE + 2 * PAGE_SIZE, 9, 4);
+    let child = parent.fork().unwrap();
+    parent.unmap(TEST_BASE, PAGE_SIZE).unwrap();
+    parent.discard(TEST_BASE + PAGE_SIZE, PAGE_SIZE).unwrap();
+    parent
+        .guard_install(TEST_BASE + 2 * PAGE_SIZE, PAGE_SIZE)
+        .unwrap();
+    assert_eq!(child.bytes(TEST_BASE, 4), [7; 4]);
+    assert_eq!(child.bytes(TEST_BASE + PAGE_SIZE, 4), [8; 4]);
+    assert_eq!(child.bytes(TEST_BASE + 2 * PAGE_SIZE, 4), [9; 4]);
+}
+
+#[test]
+fn a_shared_futex_wait_survives_a_fork() {
+    use reverie::provider::LentOperand as _;
+    let parent = TestMemory::new();
+    parent.map(TEST_BASE, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE);
+    parent.record_backing(
+        reverie::provider::UserAddress::new(TEST_BASE),
+        PAGE_SIZE,
+        None,
+        true,
+    );
+    parent.write_exact(TEST_BASE, &1_u32.to_ne_bytes()).unwrap();
+    let waiter = parent.clone();
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let word = waiter
+            .lend_futex_word(TEST_BASE, reverie::provider::FutexWord::Reads)
+            .unwrap();
+        // SAFETY: the loan keeps the word's page mapped for the wait.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word.host_address() as *mut libc::c_void,
+                libc::FUTEX_WAIT,
+                1,
+                std::ptr::null::<libc::c_void>(),
+            )
+        };
+        let _ = done.send(());
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _child = parent.fork().unwrap();
+    parent.write_exact(TEST_BASE, &0_u32.to_ne_bytes()).unwrap();
+    let word = parent
+        .lend_futex_word(TEST_BASE, reverie::provider::FutexWord::Reads)
+        .unwrap();
+    // SAFETY: the loan keeps the word's page mapped for the wake.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.host_address() as *mut libc::c_void,
+            libc::FUTEX_WAKE,
+            1,
+            std::ptr::null::<libc::c_void>(),
+        );
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the waiter never woke after the fork");
+}
+
+#[test]
+fn two_shared_anonymous_mmaps_both_stay_shared_after_a_fork() {
+    use reverie::provider::Mappings;
+    use reverie::provider::UserAddress;
+    let root = TestDir::new();
+    let mut state = test_state(&root.0);
+    state.mm.min_break = TEST_BASE;
+    state.mm.heap_base = TEST_BASE;
+    state.mm.brk_limit = TEST_BASE + 2 * PAGE_SIZE;
+    let memory = TestMemory::new();
+    memory.set_cursors(
+        &(),
+        reverie::provider::Cursors {
+            program_break: UserAddress::new(TEST_BASE),
+            mmap_base: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_next: UserAddress::new(TEST_BASE + 2 * PAGE_SIZE),
+            mmap_limit: UserAddress::new(memory.end()),
+        },
+    );
+    let flags = (libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED) as u64;
+    let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+    for (at, length) in [
+        (TEST_BASE + 4 * PAGE_SIZE, PAGE_SIZE),
+        (TEST_BASE + 4 * PAGE_SIZE, 2 * PAGE_SIZE),
+    ] {
+        let args = [at, length, rw, flags, u64::MAX, 0];
+        let action = super::mm::execute_layout_syscall(
+            &memory,
+            &mut state,
+            libc::SYS_mmap as u64,
+            &args,
+            false,
+            |_| false,
+            |state, edit| continue_with(super::mm::mmap(&memory, edit, state, &args)),
+        );
+        assert!(matches!(action, SyscallAction::Continue { result, .. } if result == at as i64));
+    }
+    assert_eq!(
+        memory.lock().shared,
+        [false, false, false, false, true, true, false, false]
+    );
+    let child = memory.fork().unwrap();
+    memory.write_exact(TEST_BASE + 4 * PAGE_SIZE, b"one!").unwrap();
+    memory.write_exact(TEST_BASE + 5 * PAGE_SIZE, b"two!").unwrap();
+    assert_eq!(child.bytes(TEST_BASE + 4 * PAGE_SIZE, 4), b"one!");
+    assert_eq!(child.bytes(TEST_BASE + 5 * PAGE_SIZE, 4), b"two!");
 }

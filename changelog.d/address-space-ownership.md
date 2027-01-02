@@ -1,0 +1,1 @@
+- The address-space owner now forks, vforks and replaces a space for an exec, so a backend doesn't reach past the trait for its own snapshot calls. The test memory really shares across vfork.

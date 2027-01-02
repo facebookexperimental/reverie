@@ -1169,9 +1169,9 @@ fn syscall_names(text: &str) -> BTreeSet<String> {
 /// Those syscalls must be exactly [`LAYOUT_SYSCALLS`], for which dispatch
 /// calls the spread, once, before any path that edits. Calls are read by
 /// name, so a method whose name another method of the two crates shares is
-/// not followed; the one such page-editing method is
-/// `GuestMemory::snapshot`, which copies the address space into a new one
-/// and edits none of the caller's pages. A new one fails here, to be looked
+/// not followed; the page-editing methods of that kind are `GuestMemory::snapshot`
+/// and the owner's `vfork` over it, which copy the address space into a new
+/// one and edit none of the caller's pages. A new one fails here, to be looked
 /// at, as does a dispatch arm in another form than `_ if <guard> =>` or a
 /// page edit in the dispatch before its match.
 ///
@@ -1234,7 +1234,7 @@ fn the_guard_spread_runs_for_every_syscall_whose_dispatch_edits_the_layout() {
         .collect();
     assert_eq!(
         unfollowed,
-        ["snapshot"],
+        ["snapshot", "vfork"],
         "page-editing methods not told apart by name"
     );
     let editing = callers_closure(&emu, editing_methods, &ambiguous);

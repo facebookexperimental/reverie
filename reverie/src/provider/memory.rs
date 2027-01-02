@@ -1026,11 +1026,37 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn defer_notifications(&self) -> Self::Deferred<'_>;
     /// Rebinds this handle to another owner's space.
     fn rebind_from(&mut self, other: &Self);
+    /// Makes an empty space with this one's geometry. The handle it returns
+    /// isn't borrowed, even from a borrowed one, and it's the only ownership
+    /// call whose failure may become an errno, because it runs before an
+    /// exec commits.
+    fn empty_like(&self) -> Result<Self, Self::Error>;
+    /// A fork child's space: private pages independent in both directions,
+    /// shared mappings still the same objects, and protections, boundaries,
+    /// guards and cursors copied. The handle isn't borrowed. It never waits
+    /// for a loan a live thread holds, since a sleeping futex holds one and
+    /// Linux doesn't wait either; a memory that can't copy while other
+    /// threads run refuses by name. `Err` ends the run or refuses by name,
+    /// never a fault errno.
+    fn fork(&self) -> Result<Self, Self::Error>;
+    /// A vfork child's handle. A memory that really shares gives it this
+    /// space, so each side sees the other's stores during the window; one
+    /// that runs the child on a copy keeps a baseline when
+    /// `parent_has_other_threads`, so only the child's own changes can go
+    /// back. Borrowing from a borrowed handle borrows from that one.
+    fn vfork(&self, parent_has_other_threads: bool) -> Result<Self, Self::Error>;
+    /// Points this handle at a new, empty space, or clears the arena it owns,
+    /// retiring shared files first. Every clone sees the move, no other
+    /// handle does, and nothing is loaded here. From `end_borrow` on an exec
+    /// can't fail with an errno, so `Err` ends the run by name.
+    fn replace_with_empty(&self) -> Result<(), Self::Error>;
     /// Whether a vfork borrow is open.
     fn is_borrowed(&self) -> bool;
     /// Drops a vfork copy's changes because its parent exited.
     fn abandon_vfork(&self);
-    /// Ends the borrow and returns the handle to wake through, if any. An error ends the run, never a fault errno.
+    /// Ends the borrow and returns the handle to wake through, if any. That
+    /// handle stays on the borrowed space when this one execs away. An error
+    /// ends the run, never a fault errno.
     fn end_borrow(&self) -> Result<Option<Self>, Self::Error>;
     /// Lets a memory observe a dispatch, for its own tests.
     fn observe_dispatch(&self, _number: u64, _args: &[u64; 6]) {}

@@ -96,6 +96,31 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn rebind_from(&mut self, other: &Self) {
         GuestMemory::rebind_from(self, other);
     }
+    fn empty_like(&self) -> Result<Self> {
+        GuestMemory::empty_like(self)
+    }
+    fn fork(&self) -> Result<Self> {
+        self.snapshot()
+    }
+    fn vfork(&self, parent_has_other_threads: bool) -> Result<Self> {
+        let child = self.snapshot_sharing_address_space()?;
+        if parent_has_other_threads {
+            // Another thread may change the parent during the window, so
+            // only the child's own changes may go back. The scratch pages
+            // the backend hides next sit below the user range the write-back
+            // compares, so taking the baseline here sees the same user memory.
+            child.keep_vfork_baseline()?;
+        }
+        Ok(child)
+    }
+    fn replace_with_empty(&self) -> Result<()> {
+        // Replace file-backed pages before discarding the new private image:
+        // clearing the outgoing file mapping would corrupt its file.
+        self.retire_shared_files_for_exec()?;
+        let user_length = usize::try_from(self.guest_end() - crate::layout::BOOT_RESERVED_END)
+            .expect("guest memory length must fit usize");
+        self.discard_pages(crate::layout::BOOT_RESERVED_END, user_length)
+    }
     fn is_borrowed(&self) -> bool {
         self.has_vfork_parent()
     }

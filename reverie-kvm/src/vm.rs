@@ -3569,13 +3569,18 @@ impl KvmBackend {
     /// shares the stack window's record with the parent's memory
     /// (`GuestMemory::snapshot_sharing_address_space`) until the child's exec
     /// gives it a record of its own.
-    fn snapshot_process(&self, share_address_space: bool) -> Result<KvmProcessSnapshot> {
+    fn snapshot_process(
+        &self,
+        share_address_space: bool,
+        parent_has_other_threads: bool,
+    ) -> Result<KvmProcessSnapshot> {
         #[cfg(test)]
         tests::entry_action_tests::observe("snapshot");
+        use reverie::provider::AddressSpaceOwner as _;
         let mut memory = if share_address_space {
-            self.memory.snapshot_sharing_address_space()?
+            self.memory.vfork(parent_has_other_threads)?
         } else {
-            self.memory.snapshot()?
+            self.memory.fork()?
         };
         #[cfg(test)]
         tests::entry_action_tests::observe_fork_memory(&memory.entry_gate());
@@ -3720,8 +3725,6 @@ impl KvmBackend {
             argv,
             envp,
         } = image;
-        let user_length = usize::try_from(self.memory.guest_end() - BOOT_RESERVED_END)
-            .expect("guest memory length must fit usize");
         // A vfork child's window ends at its exec, at Linux's
         // exec_mm_release(): its changes to private memory go back to the
         // parent before the new image replaces them, with what the provider
@@ -3730,10 +3733,7 @@ impl KvmBackend {
         // the run fails, and the parent's wait sees that failure before it
         // returns.
         self.end_vfork_window(executor)?;
-        // Replace file-backed HVA pages before discarding the new private
-        // image. Clearing the outgoing file mapping would corrupt its file.
-        self.memory.retire_shared_files_for_exec()?;
-        self.memory.discard_pages(BOOT_RESERVED_END, user_length)?;
+        reverie::provider::AddressSpaceOwner::replace_with_empty(&self.memory)?;
 
         let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let envp = envp.iter().map(String::as_str).collect::<Vec<_>>();
@@ -4199,12 +4199,10 @@ impl KvmBackend {
             !share_address_space || (parent_tid.is_none() && child_tid.is_none()),
             "a vfork-style child with a TID store would make its write-back inexact"
         );
-        let child_snapshot = self.snapshot_process(share_address_space)?;
-        if share_address_space && executor.has_live_sibling_thread() {
-            // Another thread of the parent may change the parent's memory
-            // during the window: only the child's own changes may go back.
-            child_snapshot.memory.keep_vfork_baseline()?;
-        }
+        let child_snapshot = self.snapshot_process(
+            share_address_space,
+            share_address_space && executor.has_live_sibling_thread(),
+        )?;
         if !shared_file_snapshot {
             write_tid_best_effort(&mut self.memory, parent_tid, child_pid);
         }
@@ -13454,8 +13452,10 @@ mod tests {
         match mode {
             "fork" => {
                 let child =
-                    KvmBackend::from_process_snapshot(parent.snapshot_process(false).unwrap())
-                        .unwrap();
+                    KvmBackend::from_process_snapshot(
+                        parent.snapshot_process(false, false).unwrap(),
+                    )
+                    .unwrap();
                 let mut after = [0_u8; PAGE_SIZE as usize];
                 parent.memory.read_raw(0, &mut after).unwrap();
                 assert_eq!(after, before);
