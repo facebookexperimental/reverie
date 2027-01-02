@@ -1,0 +1,1 @@
+- `AddressSpaceOwner` reports pending memory failures and attaches memory context to run failures, so dispatch no longer reaches into KVM's entry gate.

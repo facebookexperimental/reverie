@@ -79,6 +79,12 @@ impl reverie::provider::AddressSpaceOwner for GuestMemory {
     fn upgrade(weak: &Self::Weak) -> Option<Self> {
         weak.upgrade()
     }
+    fn capture_failure(&self, error: crate::Error) -> crate::Error {
+        self.capture_shared_file_error(error)
+    }
+    fn pending_failure(&self) -> Option<crate::Error> {
+        self.entry_gate().pending_failure().map(|f| f.error())
+    }
 }
 
 /// Today's implementation over the KVM guest arena. Each method delegates to

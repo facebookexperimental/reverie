@@ -909,6 +909,18 @@ pub trait AddressSpaceOwner: Clone + Send + Sync + 'static {
     fn downgrade(&self) -> Self::Weak;
     /// Recovers the owner while something holds it.
     fn upgrade(weak: &Self::Weak) -> Option<Self>;
+    /// Attaches this space's context to a run failure. A memory with no
+    /// deferred shared-file state returns it unchanged.
+    fn capture_failure(
+        &self,
+        error: Self::Error,
+    ) -> Self::Error {
+        error
+    }
+    /// A failure recorded outside the current call, if any.
+    fn pending_failure(&self) -> Option<Self::Error> {
+        None
+    }
 }
 
 /// What a loader reserves backing for.

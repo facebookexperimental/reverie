@@ -170,16 +170,16 @@ pub(super) fn execute_basic_syscall_with_read_context(
         None => action,
     };
     let action = match action {
-        SyscallAction::Failure(error) => {
-            SyscallAction::Failure(memory.capture_shared_file_error(error))
-        }
+        SyscallAction::Failure(error) => SyscallAction::Failure(
+            reverie::provider::AddressSpaceOwner::capture_failure(memory, error),
+        ),
         action => action,
     };
     // Direct dispatch has released its allocation and copy guards. Checked
     // dispatch separately defers notifications only while its actual shared
     // descriptor-table guard remains held.
-    if let Some(failure) = memory.entry_gate().pending_failure() {
-        return SyscallAction::Failure(failure.error());
+    if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(memory) {
+        return SyscallAction::Failure(failure);
     }
     action
 }
@@ -541,8 +541,8 @@ fn execute_basic_syscall_inner(
             // Alias infrastructure failure is terminal, even after successful
             // kernel I/O. Forward the already-published cause without poisoning a
             // second time or presenting its transport errno as a guest result.
-            if let Some(failure) = memory.entry_gate().pending_failure() {
-                return SyscallAction::Failure(failure.error());
+            if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(memory) {
+                return SyscallAction::Failure(failure);
             }
             result
         }
@@ -1441,7 +1441,7 @@ impl ElfExecutor {
         let staged_before = self.process_action.is_some();
         let result = self
             .execute_checked_dispatch(request, memory, terminal_read)
-            .map_err(|error| memory.capture_shared_file_error(error));
+            .map_err(|error| reverie::provider::AddressSpaceOwner::capture_failure(memory, error));
         // After the call, so a mapping it made counts even where the
         // guest exits next. Only a standalone run pays for it, since
         // a tool answers its own accounting. Mapped bytes aren't
@@ -1461,10 +1461,10 @@ impl ElfExecutor {
         // its own, so the entries' ownership goes now, with no lock held
         // (`LoadedStaticElf::retired_epolls`).
         self.state.retired_epolls.clear();
-        if let Some(failure) = memory.entry_gate().pending_failure() {
+        if let Some(failure) = reverie::provider::AddressSpaceOwner::pending_failure(memory) {
             // The local record drops here, so a run error found after
             // dispatch can't leave a staged record open.
-            return Err(failure.error());
+            return Err(failure);
         }
         let value = result?;
         ended?;
