@@ -309,10 +309,7 @@ fn install_unpatched<T: Tool + 'static>(path: &Path) -> std::io::Result<()> {
 fn inherited_lying_filter(path: &Path, number: libc::c_long, action: u32) {
     reverie_liteinst::r#unsafe::guest_fixed_gates::refuse_core_dumps();
     install_foreign_filter(&[(number, action)]);
-    unsafe {
-        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
-        let _ = reverie_liteinst::install_tool::<FixedGateTool>(path);
-    }
+    let _ = install_unpatched::<FixedGateTool>(path);
     panic!("installation under a filter that lies about it returned");
 }
 
@@ -363,11 +360,7 @@ impl Tool for ExactClockTool {
 pub fn inherited_exact_clock(path: &Path) {
     let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     install_foreign_filter(&[(libc::SYS_mkdir, eperm)]);
-    let error = unsafe {
-        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
-        reverie_liteinst::install_tool::<ExactClockTool>(path)
-    }
-    .unwrap_err();
+    let error = install_unpatched::<ExactClockTool>(path).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{error}");
     assert_eq!(
         error.to_string(),
@@ -535,10 +528,7 @@ pub fn connect_failure(path: &Path) {
 }
 
 pub fn run(path: &Path) {
-    unsafe {
-        std::env::set_var(reverie_liteinst::SITE_PATCHING_ENV, "0");
-        reverie_liteinst::install_tool::<FixedGateTool>(path).unwrap();
-    }
+    install_unpatched::<FixedGateTool>(path).unwrap();
     fixed_addresses();
     let private = unsafe { raw_syscall6(libc::SYS_getpid, [0; 6]) };
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);

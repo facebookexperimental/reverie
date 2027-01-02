@@ -1637,7 +1637,14 @@ pub trait Tool: Send + Sync + Default {
     ///   backend reads each tracer thread's filter state once, and a filter
     ///   that comes later goes unseen.
     ///
-    /// The backend trusts the declaration and does not check it. The ptrace
+    /// The backend trusts the declaration and does not check it, so answer
+    /// `true` only where no guest thread can run guest code beside another,
+    /// across processes as well as within one. A child process running
+    /// while its parent runs counts as parallel, however the Tool schedules
+    /// threads inside each process, and so does any configuration that
+    /// leaves threads to run at once.
+    ///
+    /// The ptrace
     /// backend keeps the guest's SIGTRAP action and mask across its own
     /// single-steps only for such a Tool, on x86-64: that repair injects
     /// `rt_sigaction` into a stopped thread, which a guest thread running

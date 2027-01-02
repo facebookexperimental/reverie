@@ -394,7 +394,7 @@ reverie-liteinst/src/bin/real_bodies/lifecycle_guest.rs 189
 reverie-liteinst/src/bin/real_bodies/rpc_tool_guest.rs 266
 reverie-liteinst/src/bin/real_bodies/trap_count_guest.rs 16
 reverie-liteinst/src/bin/rpc_tool_guest/facility_admission.rs 5
-reverie-liteinst/src/bin/rpc_tool_guest/fixed_gates.rs 39
+reverie-liteinst/src/bin/rpc_tool_guest/fixed_gates.rs 36
 reverie-liteinst/src/bin/rpc_tool_guest/late_code.rs 58
 reverie-liteinst/src/bin/rpc_tool_guest/memory_access.rs 37
 reverie-liteinst/src/bin/rpc_tool_guest/owned_frame.rs 38
@@ -419,7 +419,7 @@ reverie-liteinst/src/runtime.rs 164
 reverie-liteinst/src/stack_fixture.rs 10
 reverie-liteinst/src/standalone_fixture.rs 10
 reverie-liteinst/src/syscall_fallback.rs 7
-reverie-liteinst/src/tool_host.rs 69
+reverie-liteinst/src/tool_host.rs 71
 reverie-liteinst/src/unsafe.rs 35
 reverie-memory/src/addr.rs 19
 reverie-memory/src/lib.rs 17
@@ -603,7 +603,7 @@ outside reverie-inguest 2057
 outside reverie-kvm 103
 outside reverie-kvm-core 87
 outside reverie-linuxemu 767
-outside reverie-liteinst 1337
+outside reverie-liteinst 1336
 outside reverie-liteinst-artifact 13
 outside reverie-liteinst-preload 40
 outside reverie-liteinst/extract-harness 44

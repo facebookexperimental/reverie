@@ -2369,8 +2369,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-liteinst/src/lib.rs",
-        41039,
-        "a8dce09f81a8f73ec487df8fc2b8fdae9c68026d33047d29f94478b3492bbf7f",
+        41236,
+        "1b61826614ced9af37f3cd6fd31506856b60e054be9024f1287a1f9d992558ea",
     ),
     (
         "reverie-liteinst/src/patch_alloc.rs",
@@ -2379,8 +2379,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie-liteinst/src/tool_host.rs",
-        86652,
-        "adc4d0857f13ffd022c24f4be91849a6ed3686ef798a906b4a36f51f0d5cd27a",
+        88296,
+        "bb400023f908ae31424c238b7ac525ade8106282451e205b09684329acb59c32",
     ),
     (
         "reverie-loader/src/mapped_inputs.rs",
@@ -2499,8 +2499,8 @@ const CONTENT_REVERIE_CATALOG: &[(&str, u64, &str)] = &[
     ),
     (
         "reverie/src/tool.rs",
-        96849,
-        "44863f3ddd3e8489f29f44d059892cae39049e73779404d5c34e8734ba8e9274",
+        97212,
+        "1ea156406192c46f2bd4bfada1bf87b7c250b4a0feed51145c100bec68bfd425",
     ),
     (
         "reverie/src/tool_configuration.rs",
@@ -46140,6 +46140,11 @@ mod tests {
             "87812b7b05ba30a0dccc4412676a59194632e9f846fad5f06c47635eab030b1b",
         ),
         (
+            "reverie-liteinst/src/lib.rs",
+            41236,
+            "1b61826614ced9af37f3cd6fd31506856b60e054be9024f1287a1f9d992558ea",
+        ),
+        (
             "reverie-liteinst/src/patch_alloc.rs",
             26591,
             "62646a8519771eabf5a43c6dcb351d49d0ba6b8c8bde2e5d6defeda7fd79bbd0",
@@ -46163,6 +46168,11 @@ mod tests {
             "reverie-liteinst/src/tool_host.rs",
             86819,
             "3c0edf0e8e0717124d34160c9f4e0bad268430c23dfafbfe1945352504aecdd3",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            88296,
+            "bb400023f908ae31424c238b7ac525ade8106282451e205b09684329acb59c32",
         ),
         (
             "reverie-loader/src/mapped_inputs.rs",
@@ -46538,6 +46548,11 @@ mod tests {
             "reverie/src/tool.rs",
             96849,
             "44863f3ddd3e8489f29f44d059892cae39049e73779404d5c34e8734ba8e9274",
+        ),
+        (
+            "reverie/src/tool.rs",
+            97212,
+            "1ea156406192c46f2bd4bfada1bf87b7c250b4a0feed51145c100bec68bfd425",
         ),
         (
             "reverie/src/tool_configuration.rs",
@@ -47941,6 +47956,12 @@ mod tests {
             "29e07a7bfadd04ba8e7c67f8c79b558efbad9dde57506056f6a68968a482b2d8",
         ),
         (
+            "reverie-liteinst/src/lib.rs",
+            41236,
+            "1b61826614ced9af37f3cd6fd31506856b60e054be9024f1287a1f9d992558ea",
+            "7b219798b3cc41a6080a293ff1c34af9aa4e5a5d99d3bf3cb7808c302c62810d",
+        ),
+        (
             "reverie-liteinst/src/patch_alloc.rs",
             26591,
             "62646a8519771eabf5a43c6dcb351d49d0ba6b8c8bde2e5d6defeda7fd79bbd0",
@@ -47969,6 +47990,12 @@ mod tests {
             86819,
             "3c0edf0e8e0717124d34160c9f4e0bad268430c23dfafbfe1945352504aecdd3",
             "cac37fc0c6656c238d6734e0b5b4b459365510b7e79839b717b31e3bf3ce6d79",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            88296,
+            "bb400023f908ae31424c238b7ac525ade8106282451e205b09684329acb59c32",
+            "bb9057f112c496e2d21e2595ebfa3261830de7ec44c0f11e02a8ce87f4890726",
         ),
         (
             "reverie-loader/src/mapped_inputs.rs",
@@ -48419,6 +48446,12 @@ mod tests {
             96849,
             "44863f3ddd3e8489f29f44d059892cae39049e73779404d5c34e8734ba8e9274",
             "c2604f4b34d728e7dc073b917db94abb817402d29a845c5553b156fd18fa1ed4",
+        ),
+        (
+            "reverie/src/tool.rs",
+            97212,
+            "1ea156406192c46f2bd4bfada1bf87b7c250b4a0feed51145c100bec68bfd425",
+            "03402b89ebcfbbe5ece567ea9b2b5f46ed37e2676b5abc7a504f06b13f4f9f98",
         ),
         (
             "reverie/src/tool_configuration.rs",
@@ -50346,9 +50379,19 @@ mod tests {
             "87812b7b05ba30a0dccc4412676a59194632e9f846fad5f06c47635eab030b1b",
         ),
         (
+            "reverie-liteinst/src/lib.rs",
+            41236,
+            "1b61826614ced9af37f3cd6fd31506856b60e054be9024f1287a1f9d992558ea",
+        ),
+        (
             "reverie-liteinst/src/tool_host.rs",
             86652,
             "adc4d0857f13ffd022c24f4be91849a6ed3686ef798a906b4a36f51f0d5cd27a",
+        ),
+        (
+            "reverie-liteinst/src/tool_host.rs",
+            88296,
+            "bb400023f908ae31424c238b7ac525ade8106282451e205b09684329acb59c32",
         ),
         (
             "reverie-rpc-transport/src/server.rs",
@@ -50499,6 +50542,11 @@ mod tests {
             "reverie/src/tool.rs",
             96849,
             "44863f3ddd3e8489f29f44d059892cae39049e73779404d5c34e8734ba8e9274",
+        ),
+        (
+            "reverie/src/tool.rs",
+            97212,
+            "1ea156406192c46f2bd4bfada1bf87b7c250b4a0feed51145c100bec68bfd425",
         ),
         (
             "reverie/src/tool_configuration.rs",
@@ -53210,6 +53258,11 @@ mod tests {
             ),
             (
                 "reverie-liteinst/src/lib.rs",
+                41039,
+                "a8dce09f81a8f73ec487df8fc2b8fdae9c68026d33047d29f94478b3492bbf7f",
+            ),
+            (
+                "reverie-liteinst/src/lib.rs",
                 41040,
                 "87812b7b05ba30a0dccc4412676a59194632e9f846fad5f06c47635eab030b1b",
             ),
@@ -53272,6 +53325,11 @@ mod tests {
                 "reverie-liteinst/src/tool_host.rs",
                 85990,
                 "a6115c160ec28cd2959509c96ab2e64606c8ab26317066d0afbdb5cdd96999d9",
+            ),
+            (
+                "reverie-liteinst/src/tool_host.rs",
+                86652,
+                "adc4d0857f13ffd022c24f4be91849a6ed3686ef798a906b4a36f51f0d5cd27a",
             ),
             (
                 "reverie-liteinst/src/tool_host.rs",
@@ -53587,6 +53645,11 @@ mod tests {
                 "reverie/src/tool.rs",
                 96807,
                 "dc781244cbe5f4cf022631b73c8b00dd034eac31efbeca872e442d7f8326ca2e",
+            ),
+            (
+                "reverie/src/tool.rs",
+                96849,
+                "44863f3ddd3e8489f29f44d059892cae39049e73779404d5c34e8734ba8e9274",
             ),
             (
                 "reverie/src/tool_configuration.rs",

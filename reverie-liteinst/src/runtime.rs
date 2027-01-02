@@ -928,11 +928,14 @@ pub(crate) struct LiteinstPatchHost {
     selectors: OnceLock<EnvSelectors>,
 }
 
-/// Environment selector values validated once in preflight, before the
-/// fixed gate page is published, and reused by the later selector steps.
+/// Selector values validated once in preflight, before the fixed gate page is
+/// published, and reused by the later selector steps. The first image takes
+/// them from its environment and bootstrap. An image a guest process executed
+/// takes them from its successor record ([`Self::decode`]) and from nowhere
+/// else, since the guest chose that image's environment.
 #[cfg(feature = "fixed-syscall-gates")]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EnvSelectors {
     site_patching: bool,
     stage_stream: bool,
@@ -940,6 +943,91 @@ struct EnvSelectors {
     sigalrm_handlers: bool,
     use_alt_stack: bool,
     straddler_staleness: Option<StalenessBudget>,
+}
+
+/// The encoding's own version, so that a snapshot of another shape is refused
+/// rather than read as this one.
+#[cfg(feature = "fixed-syscall-gates")]
+const SELECTORS_VERSION: u8 = 1;
+
+#[cfg(feature = "fixed-syscall-gates")]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+impl EnvSelectors {
+    /// The version, the five switches as 0 or 1, then the straddler delay as
+    /// a little-endian tick count, 0 for none.
+    const BYTES: usize = 14;
+
+    fn from_environment() -> io::Result<Self> {
+        Ok(Self {
+            site_patching: match reverie_inguest::bootstrap::bootstrap_site_patching() {
+                Some(site_patching) => validate_site_patching(site_patching)?,
+                None => {
+                    site_patching_from_env_value(std::env::var_os(SITE_PATCHING_ENV).as_deref())?
+                }
+            },
+            stage_stream: stage_stream_from_env()?,
+            process_forks_allowed: process_forks_from_env()?,
+            sigalrm_handlers: sigalrm_handlers_from_env_value(
+                std::env::var_os(SIGALRM_HANDLERS_ENV).as_deref(),
+            )?,
+            use_alt_stack: alt_stack_from_env_value(std::env::var_os(ALT_STACK_ENV).as_deref())?,
+            #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+            straddler_staleness: crate::straddler::straddler_staleness_from_env_value(
+                std::env::var_os(crate::straddler::STRADDLER_STALENESS_TICKS_ENV).as_deref(),
+            )?,
+            #[cfg(not(all(feature = "liteinst", target_arch = "x86_64")))]
+            straddler_staleness: Some(()),
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+        let ticks = self.straddler_staleness.map_or(0, StalenessBudget::cycles);
+        #[cfg(not(all(feature = "liteinst", target_arch = "x86_64")))]
+        let ticks = 0_u64;
+        let mut bytes = vec![
+            SELECTORS_VERSION,
+            self.site_patching.into(),
+            self.stage_stream.into(),
+            self.process_forks_allowed.into(),
+            self.sigalrm_handlers.into(),
+            self.use_alt_stack.into(),
+        ];
+        bytes.extend_from_slice(&ticks.to_le_bytes());
+        bytes
+    }
+
+    /// The settings of [`Self::encode`]'s `bytes`; any others are refused,
+    /// none at all included.
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let malformed = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the runtime settings handed to this image are missing or malformed",
+            )
+        };
+        let bytes: &[u8; Self::BYTES] = bytes.try_into().map_err(|_| malformed())?;
+        if bytes[0] != SELECTORS_VERSION || bytes[1..6].iter().any(|switch| *switch > 1) {
+            return Err(malformed());
+        }
+        let ticks = u64::from_le_bytes(bytes[6..].try_into().map_err(|_| malformed())?);
+        #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+        let straddler_staleness = StalenessBudget::new(ticks);
+        #[cfg(not(all(feature = "liteinst", target_arch = "x86_64")))]
+        let straddler_staleness = if ticks == 0 {
+            Some(())
+        } else {
+            return Err(malformed());
+        };
+        Ok(Self {
+            site_patching: validate_site_patching(bytes[1] == 1)?,
+            stage_stream: bytes[2] == 1,
+            process_forks_allowed: bytes[3] == 1,
+            sigalrm_handlers: bytes[4] == 1,
+            use_alt_stack: bytes[5] == 1,
+            straddler_staleness,
+        })
+    }
 }
 
 impl LiteinstPatchHost {
@@ -982,27 +1070,9 @@ unsafe impl PatchHost for LiteinstPatchHost {
         // construction, which may mutate the env.
         #[cfg(feature = "fixed-syscall-gates")]
         {
-            let selectors = EnvSelectors {
-                site_patching: match reverie_inguest::bootstrap::bootstrap_site_patching() {
-                    Some(site_patching) => validate_site_patching(site_patching)?,
-                    None => site_patching_from_env_value(
-                        std::env::var_os(SITE_PATCHING_ENV).as_deref(),
-                    )?,
-                },
-                stage_stream: stage_stream_from_env()?,
-                process_forks_allowed: process_forks_from_env()?,
-                sigalrm_handlers: sigalrm_handlers_from_env_value(
-                    std::env::var_os(SIGALRM_HANDLERS_ENV).as_deref(),
-                )?,
-                use_alt_stack: alt_stack_from_env_value(
-                    std::env::var_os(ALT_STACK_ENV).as_deref(),
-                )?,
-                #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
-                straddler_staleness: crate::straddler::straddler_staleness_from_env_value(
-                    std::env::var_os(crate::straddler::STRADDLER_STALENESS_TICKS_ENV).as_deref(),
-                )?,
-                #[cfg(not(all(feature = "liteinst", target_arch = "x86_64")))]
-                straddler_staleness: Some(()),
+            let selectors = match reverie_inguest::bootstrap::bootstrap_successor() {
+                Some(record) => EnvSelectors::decode(&record.selectors)?,
+                None => EnvSelectors::from_environment()?,
             };
             let _ = self.selectors.set(selectors);
         }
@@ -1064,6 +1134,15 @@ unsafe impl PatchHost for LiteinstPatchHost {
             return Ok(selectors.process_forks_allowed);
         }
         process_forks_from_env()
+    }
+
+    #[cfg(feature = "fixed-syscall-gates")]
+    fn successor_selectors(&self) -> Vec<u8> {
+        // Without a snapshot there is nothing to hand on, and the new image
+        // refuses that by name.
+        self.selectors()
+            .map(|selectors| selectors.encode())
+            .unwrap_or_default()
     }
 
     fn sigalrm_handlers(&self) -> io::Result<bool> {
@@ -5722,6 +5801,56 @@ mod tests {
             let error = super::initialize_from_selected_value(Some(OsStr::new(mode))).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{mode}");
             assert!(!reverie_inguest::trap::fixed_gates_published());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "fixed-syscall-gates", target_arch = "x86_64"))]
+mod successor_selectors_tests {
+    use super::*;
+
+    #[test]
+    fn settings_reach_the_next_image_whole_or_not_at_all() {
+        for bits in 0..32_u8 {
+            let on = |bit: u8| bits & (1 << bit) != 0;
+            // Patching can be asked for only where this build has it.
+            if on(0) && !site_patching_requestable() {
+                continue;
+            }
+            #[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+            let delays = [
+                None,
+                StalenessBudget::new(1),
+                StalenessBudget::new(u64::MAX),
+            ];
+            #[cfg(not(all(feature = "liteinst", target_arch = "x86_64")))]
+            let delays = [Some(())];
+            for straddler_staleness in delays {
+                let selectors = EnvSelectors {
+                    site_patching: on(0),
+                    stage_stream: on(1),
+                    process_forks_allowed: on(2),
+                    sigalrm_handlers: on(3),
+                    use_alt_stack: on(4),
+                    straddler_staleness,
+                };
+                let bytes = selectors.encode();
+                assert_eq!(EnvSelectors::decode(&bytes).unwrap(), selectors);
+            }
+        }
+        let good = [SELECTORS_VERSION, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(EnvSelectors::decode(&good).is_ok());
+        let refused = |bytes: &[u8]| {
+            let error = EnvSelectors::decode(bytes).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{bytes:?}");
+        };
+        refused(&[]);
+        refused(&good[..13]);
+        refused(&[&good[..], &[0]].concat());
+        for at in 0..6 {
+            let mut other = good;
+            other[at] = 2;
+            refused(&other);
         }
     }
 }

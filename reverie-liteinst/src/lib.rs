@@ -64,6 +64,8 @@ mod syscall_fallback;
 pub mod r#unsafe;
 
 pub use backend::COORDINATOR_ENV;
+pub use backend::ExecAttachFailure;
+pub use backend::ExecAttachFailureKind;
 #[cfg(feature = "exec-private-init")]
 pub use backend::InitialImageStatsCollector;
 #[cfg(feature = "exec-private-init")]
@@ -71,8 +73,10 @@ pub use backend::InitialImageStatsServer;
 pub use backend::LiteinstBackend;
 pub use backend::PreConnectExit;
 pub use backend::PreloadBootstrap;
+pub use backend::RearmPlan;
 pub use backend::STATS_COORDINATOR_ENV;
 pub use backend::TOOL_PRELOAD_ENV;
+pub use backend::exec_attach_failure;
 pub use backend::pre_connect_exit;
 pub use backend::take_preload_bootstrap;
 pub use stats::InheritedEntries;
@@ -158,6 +162,7 @@ pub use tool_host::initialize_initial_image_lifecycle;
 pub use tool_host::install_tool;
 pub use tool_host::install_tool_from_bootstrap;
 pub use tool_host::install_tool_from_bootstrap_with_runtime;
+pub use tool_host::install_tool_with_root_initializer;
 
 /// Checks that this linked root's allocator uses the runtime's selected Tool
 /// backing. Call during installation, while a dispatch allocation scope is live,
