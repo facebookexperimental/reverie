@@ -59,6 +59,7 @@ use crate::exec_attach_abi::REPLY_BOOTSTRAP_REFUSED;
 use crate::exec_attach_abi::REPLY_SEIZE_REFUSED;
 use crate::exec_attach_abi::image::ImageRefusal;
 use crate::exec_attach_abi::image::check_image;
+use crate::exec_attach_abi::image::reserve;
 use crate::sync::SpinMutex;
 use crate::r#unsafe::ExecCall;
 use crate::r#unsafe::GateFd;
@@ -408,7 +409,7 @@ pub(crate) fn forward(call: ExecCall, args: [u64; 6], guest_mask: u64) -> ExecRo
         ExecCall::Execveat => 3,
     };
     let mut args = args;
-    let environment = match environment_with_runtime(args[envp_index], runtime) {
+    let environment = match environment_with_runtime(args[envp_index], runtime, exec_room()) {
         Rewrite::Done(environment) => {
             args[envp_index] = environment.pointers.as_ptr() as u64;
             Some(environment)
@@ -625,7 +626,8 @@ fn hold(socket: &GateFd, guest_mask: u64, bootstrap: &GateFd) -> Result<(), &'st
 /// within those bytes of it fails with E2BIG.
 struct Environment {
     pointers: Vec<u64>,
-    _strings: Vec<Vec<u8>>,
+    /// The entries that aren't the guest's own, one after the other.
+    _strings: Vec<u8>,
 }
 
 /// What became of the guest's environment.
@@ -640,56 +642,136 @@ enum Rewrite {
     Refused(&'static str),
 }
 
-fn environment_with_runtime(envp: u64, runtime: &Path) -> Rewrite {
-    const PRELOAD: &[u8] = b"LD_PRELOAD=";
+/// What every entry that the loader reads its preloads from starts with.
+const PRELOAD: &[u8] = b"LD_PRELOAD=";
+
+/// `room` is what the kernel gives the exec for all of its strings and
+/// pointers together ([`StringRoom::total`]).
+///
+/// The kernel's own way: everything is counted first, and copied only if it
+/// fits. So the copy is made once, at its size, and is never larger than
+/// `room`. The runtime's memory is fixed, and several threads of the guest can
+/// be here at once; where it has no such piece left, the exec is refused.
+///
+/// An entry becomes `LD_PRELOAD=`, the runtime's name and, behind a colon, the
+/// guest's own value, unless that already starts with the runtime's name. The
+/// first place is the runtime's, so the runtime is always loaded. Naming it
+/// first doesn't run it first, since glibc runs the first preloaded library's
+/// constructor last; constructors of the program's and the guest's preloaded
+/// libraries run before it. A loader splits the value at colons and spaces, and
+/// loads a library named twice once, so the guest's own value stays whole.
+fn environment_with_runtime(envp: u64, runtime: &Path, room: usize) -> Rewrite {
+    const NO_MEMORY: Rewrite =
+        Rewrite::Refused("the runtime has no memory left for the new image's environment");
+    const NO_ROOM: Rewrite = Rewrite::Refused(
+        "LD_PRELOAD has no room left for the runtime within the kernel's limits on one entry and \
+         on all of them",
+    );
+    const CHANGED: Rewrite =
+        Rewrite::Refused("another thread changed the environment while the exec copied it");
     let runtime = runtime.as_os_str().as_bytes();
-    // Past this many, the pointers alone leave no room for any string.
-    let most = StringRoom::total(u64::MAX) / 8;
-    let mut pointers = Vec::new();
-    let mut strings = Vec::new();
-    let mut seen_preload = false;
-    if envp != 0 {
-        loop {
-            let mut word = [0_u8; 8];
-            let read = envp
-                .checked_add(8 * pointers.len() as u64)
-                .map_or(0, |at| crate::r#unsafe::read_own_memory(at, &mut word));
-            if read != word.len() {
+    let mut lead = Vec::new();
+    if reserve(&mut lead, PRELOAD.len() + runtime.len()).is_err() {
+        return NO_MEMORY;
+    }
+    lead.extend_from_slice(PRELOAD);
+    lead.extend_from_slice(runtime);
+
+    let mut entries = PointerVector::new(envp);
+    let mut count = 0;
+    let mut has_preload = false;
+    // What the kernel needs at least for the guest's own environment and for
+    // the new one, and what of the new one is copied here. An entry takes its
+    // pointer and its string with the NUL, and an entry that stays as it is
+    // isn't read to its end: the kernel does that.
+    let (mut own, mut new, mut copied) = (0, 0, 0);
+    loop {
+        let entry = match entries.next() {
+            None => return Rewrite::KernelFails,
+            Some(0) => break,
+            Some(entry) => entry,
+        };
+        count += 1;
+        let (mut now, mut then) = (1, 1);
+        if starts_with(entry, PRELOAD) {
+            has_preload = true;
+            let Some(length) = read_entry(entry, |_| ()) else {
                 return Rewrite::KernelFails;
-            }
-            let entry = u64::from_ne_bytes(word);
-            if entry == 0 {
-                break;
-            }
-            if pointers.len() == most {
-                return Rewrite::KernelFails;
-            }
-            let mut prefix = [0_u8; PRELOAD.len()];
-            if crate::r#unsafe::read_own_memory(entry, &mut prefix) == prefix.len()
-                && prefix == PRELOAD
-            {
-                seen_preload = true;
-                let Some(own) = read_entry(entry) else {
-                    return Rewrite::KernelFails;
-                };
-                if let Some(merged) = preload_with_runtime_first(&own[PRELOAD.len()..], runtime) {
-                    if merged.len() > StringRoom::LONGEST {
-                        return Rewrite::Refused(
-                            "LD_PRELOAD has no room left for the runtime within the kernel's \
-                             limit on one entry",
-                        );
-                    }
-                    pointers.push(merged.as_ptr() as u64);
-                    strings.push(merged);
-                    continue;
+            };
+            (now, then) = (length + 1, length + 1);
+            if !names_runtime_first(entry, &lead) {
+                let value = length - PRELOAD.len();
+                then = lead.len() + usize::from(value > 0) + value + 1;
+                copied += then;
+                if then > StringRoom::LONGEST {
+                    return NO_ROOM;
                 }
             }
-            pointers.push(entry);
+        }
+        own += 8 + now;
+        new += 8 + then;
+        if own > room {
+            return Rewrite::KernelFails;
         }
     }
-    if !seen_preload && let Some(entry) = preload_with_runtime_first(b"", runtime) {
-        pointers.push(entry.as_ptr() as u64);
-        strings.push(entry);
+    if !has_preload {
+        copied = lead.len() + 1;
+        new += 8 + copied;
+    }
+    if new > room {
+        return NO_ROOM;
+    }
+
+    let mut pointers = Vec::new();
+    let mut strings = Vec::new();
+    // The pointers with an added entry's and the null pointer at the end.
+    if reserve(&mut pointers, count + 2).is_err() || reserve(&mut strings, copied).is_err() {
+        return NO_MEMORY;
+    }
+    // Another thread can change all of it between the count and the copy. What
+    // no longer fits the count, or can no longer be read, is refused: the
+    // kernel hasn't counted yet, and could take the guest's own as it is now.
+    let mut fits = true;
+    let mut add = |part: &[u8]| {
+        fits &= part.len() <= strings.capacity() - strings.len();
+        if fits {
+            strings.extend_from_slice(part);
+        }
+        strings.as_ptr() as u64 + strings.len() as u64
+    };
+    let mut has_preload = false;
+    let mut entries = PointerVector::new(envp);
+    for _ in 0..count {
+        let entry = match entries.next() {
+            None | Some(0) => return CHANGED,
+            Some(entry) => entry,
+        };
+        let preload = starts_with(entry, PRELOAD);
+        has_preload |= preload;
+        if !preload || names_runtime_first(entry, &lead) {
+            pointers.push(entry);
+            continue;
+        }
+        pointers.push(add(b""));
+        add(&lead);
+        let mut separator: &[u8] = b":";
+        let value = read_entry(entry + PRELOAD.len() as u64, |part| {
+            add(separator);
+            separator = b"";
+            add(part);
+        });
+        if value.is_none() {
+            return CHANGED;
+        }
+        add(b"\0");
+    }
+    if !has_preload {
+        pointers.push(add(b""));
+        add(&lead);
+        add(b"\0");
+    }
+    if !fits {
+        return CHANGED;
     }
     pointers.push(0);
     Rewrite::Done(Environment {
@@ -698,44 +780,94 @@ fn environment_with_runtime(envp: u64, runtime: &Path) -> Rewrite {
     })
 }
 
-/// The `LD_PRELOAD` entry, its NUL included, that names `runtime` before all
-/// of the guest's own `value`, or `None` when `value` already does. The first
-/// place is the runtime's, so the runtime is always loaded. Naming it first
-/// doesn't run it first, since glibc runs the first preloaded library's
-/// constructor last; constructors of the program's and the guest's preloaded
-/// libraries run before it. A loader splits the value at colons and spaces, and
-/// loads a library named twice once, so the guest's own value stays whole.
-fn preload_with_runtime_first(value: &[u8], runtime: &[u8]) -> Option<Vec<u8>> {
-    if value.split(|b| matches!(b, b':' | b' ')).next() == Some(runtime) {
-        return None;
-    }
-    let mut entry = b"LD_PRELOAD=".to_vec();
-    entry.extend_from_slice(runtime);
-    if !value.is_empty() {
-        entry.push(b':');
-        entry.extend_from_slice(value);
-    }
-    entry.push(0);
-    Some(entry)
+/// What the kernel gives an exec of this process for all of its strings and
+/// pointers together, or the most it gives any where the limit can't be read.
+fn exec_room() -> usize {
+    StringRoom::total(crate::r#unsafe::stack_limit().unwrap_or(u64::MAX))
 }
 
-/// The NUL-terminated environment entry at `address`, without its NUL; `None`
-/// where the kernel fails an exec given it: part of it can't be read, or it is
-/// longer than [`StringRoom::LONGEST`].
-fn read_entry(address: u64) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 256];
-    while bytes.len() < StringRoom::LONGEST {
-        let at = address.checked_add(bytes.len() as u64)?;
-        let read = crate::r#unsafe::read_own_memory(at, &mut chunk);
+/// Bytes at an address that the guest named, as many as can be read.
+fn read_guest_memory(address: u64, out: &mut [u8]) -> usize {
+    crate::r#unsafe::read_own_memory(address, out)
+}
+
+/// A vector of pointers in the guest's memory, read in blocks.
+struct PointerVector {
+    /// Where the next block starts, or 0 for a null vector, which is empty.
+    at: u64,
+    block: [[u8; 8]; 32],
+    /// The pointers of `block` that were read and not yet taken.
+    left: core::ops::Range<usize>,
+}
+
+impl PointerVector {
+    fn new(at: u64) -> Self {
+        Self {
+            at,
+            block: [[0; 8]; 32],
+            left: 0..0,
+        }
+    }
+
+    /// The next pointer, or `None` where the kernel can't read it.
+    fn next(&mut self) -> Option<u64> {
+        if self.at == 0 {
+            return Some(0);
+        }
+        if self.left.is_empty() {
+            let mut read = read_guest_memory(self.at, self.block.as_flattened_mut()) / 8;
+            if read == 0 {
+                // The block runs past the end of what can be read.
+                read = read_guest_memory(self.at, &mut self.block[0]) / 8;
+            }
+            self.at = self.at.checked_add(8 * read as u64)?;
+            self.left = 0..read;
+        }
+        self.left.next().map(|i| u64::from_ne_bytes(self.block[i]))
+    }
+}
+
+/// Whether the memory at `address` can be read and starts with `expected`.
+fn starts_with(address: u64, expected: &[u8]) -> bool {
+    let mut block = [0_u8; 256];
+    expected.chunks(block.len()).enumerate().all(|(i, part)| {
+        let read = address
+            .checked_add((i * block.len()) as u64)
+            .map_or(0, |at| read_guest_memory(at, &mut block[..part.len()]));
+        block[..read] == *part
+    })
+}
+
+/// Whether the entry at `address` is `lead`, which ends in the runtime's name,
+/// alone or before further names.
+fn names_runtime_first(address: u64, lead: &[u8]) -> bool {
+    let mut next = [0_u8];
+    starts_with(address, lead)
+        && read_guest_memory(address + lead.len() as u64, &mut next) == 1
+        && matches!(next, [0 | b':' | b' '])
+}
+
+/// Hands the NUL-terminated string at `address` to `each`, in parts and
+/// without its NUL, and returns its length; `None` where the kernel fails an
+/// exec given it: part of it can't be read, or it is longer than
+/// [`StringRoom::LONGEST`].
+fn read_entry(address: u64, mut each: impl FnMut(&[u8])) -> Option<usize> {
+    let mut length = 0;
+    let mut block = [0_u8; 256];
+    while length < StringRoom::LONGEST {
+        let read = read_guest_memory(address.checked_add(length as u64)?, &mut block);
         if read == 0 {
             return None;
         }
-        if let Some(end) = chunk[..read].iter().position(|b| *b == 0) {
-            bytes.extend_from_slice(&chunk[..end]);
-            return (bytes.len() < StringRoom::LONGEST).then_some(bytes);
+        let end = block[..read].iter().position(|b| *b == 0);
+        let part = &block[..end.unwrap_or(read)];
+        length += part.len();
+        if !part.is_empty() {
+            each(part);
         }
-        bytes.extend_from_slice(&chunk[..read]);
+        if end.is_some() {
+            return (length < StringRoom::LONGEST).then_some(length);
+        }
     }
     None
 }
@@ -809,24 +941,44 @@ fn test_successor_bootstrap(
 
 #[cfg(test)]
 mod environment_tests {
+    use core::sync::atomic::AtomicU64;
+
     use super::*;
+    use crate::exec_attach_abi::image::full_memory;
 
     const RUNTIME: &str = "/r/lib.so";
+    /// What a rewritten entry takes besides the guest's own value.
+    const ADDED: usize = "LD_PRELOAD=/r/lib.so:".len() + 1;
+
+    /// The most room that any exec has, and the least.
+    const MOST_ROOM: usize = 6 << 20;
+    const LEAST_ROOM: usize = 128 << 10;
+
+    /// What `environment_with_runtime` does with `entries` and a null pointer.
+    fn rewrite_all(entries: &[*const u8], room: usize) -> Rewrite {
+        let envp = [entries, &[core::ptr::null()]].concat();
+        environment_with_runtime(envp.as_ptr() as u64, Path::new(RUNTIME), room)
+    }
+
+    fn text(entry: u64) -> Vec<u8> {
+        let mut text = Vec::new();
+        read_entry(entry, |part| text.extend_from_slice(part)).unwrap();
+        text
+    }
+
+    /// The entries that the new image gets.
+    fn texts(environment: &Environment) -> Vec<Vec<u8>> {
+        let (last, entries) = environment.pointers.split_last().unwrap();
+        assert_eq!(*last, 0);
+        entries.iter().map(|entry| text(*entry)).collect()
+    }
 
     /// The entries a new image would get for `entries`, or what stops it.
     fn rewrite(entries: &[&[u8]]) -> Result<Vec<Vec<u8>>, &'static str> {
         let owned: Vec<Vec<u8>> = entries.iter().map(|e| [*e, b"\0"].concat()).collect();
-        let mut envp: Vec<u64> = owned.iter().map(|e| e.as_ptr() as u64).collect();
-        envp.push(0);
-        match environment_with_runtime(envp.as_ptr() as u64, Path::new(RUNTIME)) {
-            Rewrite::Done(environment) => {
-                let (last, entries) = environment.pointers.split_last().unwrap();
-                assert_eq!(*last, 0);
-                Ok(entries
-                    .iter()
-                    .map(|entry| read_entry(*entry).unwrap())
-                    .collect())
-            }
+        let pointers: Vec<*const u8> = owned.iter().map(|e| e.as_ptr()).collect();
+        match rewrite_all(&pointers, MOST_ROOM) {
+            Rewrite::Done(environment) => Ok(texts(&environment)),
             Rewrite::KernelFails => Err("the kernel"),
             Rewrite::Refused(reason) => Err(reason),
         }
@@ -867,43 +1019,208 @@ mod environment_tests {
         }
     }
 
+    /// An entry `LD_PRELOAD=ggg...` of `length` bytes, NUL included.
+    fn preload(length: usize) -> Vec<u8> {
+        let mut entry = b"LD_PRELOAD=".to_vec();
+        entry.resize(length - 1, b'g');
+        entry.push(0);
+        entry
+    }
+
     #[test]
-    fn an_environment_past_the_route_is_refused_and_past_the_kernel_is_not_ours() {
-        // 6 MiB of pointers leave no room for a string, whatever the stack.
-        let most = 6 << 17;
-        let entry = c"A=1".as_ptr() as u64;
-        for (entries, fits) in [(most - 1, true), (most, true), (most + 1, false)] {
-            let mut envp = vec![entry; entries];
-            envp.push(0);
-            match environment_with_runtime(envp.as_ptr() as u64, Path::new(RUNTIME)) {
-                Rewrite::Done(environment) => {
-                    assert!(fits);
-                    assert_eq!(environment.pointers.len(), entries + 2);
-                }
-                Rewrite::KernelFails => assert!(!fits),
-                Rewrite::Refused(reason) => panic!("{entries}: {reason}"),
+    fn one_entry_is_bounded_as_the_kernel_bounds_it() {
+        let longest = StringRoom::LONGEST;
+        let bounded = |length: usize| rewrite(&[&preload(length)[..length - 1]]);
+        // The last length that fits with the runtime, and the last that does
+        // without it.
+        let fits = longest - (ADDED - "LD_PRELOAD=".len() - 1);
+        assert_eq!(bounded(fits).unwrap()[0].len(), longest - 1);
+        for length in [fits + 1, longest] {
+            assert!(bounded(length).unwrap_err().contains("no room left"));
+        }
+        assert_eq!(bounded(longest + 1), Err("the kernel"));
+        let unreadable = environment_with_runtime(8, Path::new(RUNTIME), MOST_ROOM);
+        assert!(matches!(unreadable, Rewrite::KernelFails));
+    }
+
+    /// Each takes at least its pointer and a NUL. Past that the kernel fails
+    /// the guest's own environment.
+    #[test]
+    fn a_vector_is_bounded_by_the_room() {
+        let entry = c"".as_ptr().cast();
+        for room in [LEAST_ROOM, 2 << 20] {
+            let most = room / 9;
+            let with_runtime = (room - 8 - (ADDED - 1)) / 9;
+            for (entries, expected) in [
+                (with_runtime, "done"),
+                (with_runtime + 1, "no room"),
+                (most, "no room"),
+                (most + 1, "the kernel"),
+                (most * 3, "the kernel"),
+            ] {
+                let got = match rewrite_all(&vec![entry; entries], room) {
+                    Rewrite::Done(environment) => {
+                        assert_eq!(environment.pointers.len(), entries + 2);
+                        "done"
+                    }
+                    Rewrite::KernelFails => "the kernel",
+                    Rewrite::Refused(reason) => {
+                        assert!(reason.contains("no room left"));
+                        "no room"
+                    }
+                };
+                assert_eq!(got, expected, "{entries} entries in {room}");
             }
         }
+    }
 
-        let preload = |bytes: usize| {
-            let mut entry = b"LD_PRELOAD=/g".to_vec();
-            entry.resize(bytes, b'g');
-            entry
-        };
-        let added = RUNTIME.len() + 1;
-        // With its NUL, each bound is the last length that fits.
-        let fits = preload(StringRoom::LONGEST - 1 - added);
-        assert_eq!(rewrite(&[&fits]).unwrap()[0].len(), StringRoom::LONGEST - 1);
-        for bytes in [StringRoom::LONGEST - added, StringRoom::LONGEST - 1] {
-            assert!(
-                rewrite(&[&preload(bytes)])
-                    .unwrap_err()
-                    .contains("no room left")
-            );
+    /// The guest can name one string many times, so what its entries would
+    /// take together has nothing to do with what it has in memory.
+    #[test]
+    fn what_is_copied_is_bounded_by_the_room() {
+        for (length, room) in [(1000, LEAST_ROOM), (12, 2 << 20), (100_000, MOST_ROOM)] {
+            let entry = preload(length);
+            let added = if length == 12 {
+                ADDED - 1
+            } else {
+                ADDED + length - 12
+            };
+            let (most, with_runtime) = (room / (8 + length), room / (8 + added));
+            assert!(with_runtime < most || length == 100_000);
+            for (entries, done, fails) in [
+                (with_runtime, true, false),
+                (most, most == with_runtime, false),
+                (most + 1, false, true),
+                (most * 4, false, true),
+            ] {
+                let named = vec![entry.as_ptr(); entries];
+                match rewrite_all(&named, room) {
+                    Rewrite::Done(environment) => {
+                        assert!(done, "{entries} of {length}");
+                        // Made once, at its size.
+                        let strings = &environment._strings;
+                        assert_eq!(strings.len(), entries * added);
+                        assert_eq!(strings.capacity(), strings.len());
+                        assert_eq!(environment.pointers.capacity(), entries + 2);
+                        let last = text(environment.pointers[entries - 1]);
+                        assert_eq!(last.len(), added - 1);
+                    }
+                    Rewrite::KernelFails => assert!(fails, "{entries} of {length}"),
+                    Rewrite::Refused(_) => assert!(!done && !fails, "{entries} of {length}"),
+                }
+            }
         }
-        assert_eq!(rewrite(&[&preload(StringRoom::LONGEST)]), Err("the kernel"));
-        let unreadable = environment_with_runtime(8, Path::new(RUNTIME));
-        assert!(matches!(unreadable, Rewrite::KernelFails));
+        // Behind the runtime's name already, an entry isn't copied.
+        let kept = [b"LD_PRELOAD=/r/lib.so:", &[b'g'; 1000][..], b"\0"].concat();
+        let most = LEAST_ROOM / (8 + kept.len());
+        match rewrite_all(&vec![kept.as_ptr(); most], LEAST_ROOM) {
+            Rewrite::Done(environment) => assert!(environment._strings.is_empty()),
+            _ => panic!("{most} entries that stay as they are"),
+        }
+    }
+
+    /// A vector that ends at the end of a mapping, or lies off a pointer's
+    /// alignment, is read to its null pointer and no further.
+    #[test]
+    fn a_vector_is_read_wherever_it_lies() {
+        let entry = c"A=1".as_ptr() as u64;
+        let rewrite = |at| environment_with_runtime(at, Path::new(RUNTIME), MOST_ROOM);
+        for entries in [0, 1, 31, 32, 33, 64, 511, 512] {
+            let pointers = vec![entry; entries];
+            let whole: Vec<u8> = pointers.iter().flat_map(|e| e.to_ne_bytes()).collect();
+            let ended = [&whole[..], &[0; 8]].concat();
+            for before in [0, 3] {
+                let bytes = [&vec![7; before][..], &ended[..]].concat();
+                let at = crate::r#unsafe::copy_before_a_hole(&bytes) + before as u64;
+                let Rewrite::Done(environment) = rewrite(at) else {
+                    panic!("{entries} entries behind {before} bytes");
+                };
+                let (own, added) = environment.pointers.split_at(entries);
+                assert!(own == pointers && added.len() == 2 && added[1] == 0);
+            }
+            // Without the null pointer it runs into the hole.
+            for cut in [1, 8] {
+                let at = crate::r#unsafe::copy_before_a_hole(&ended[..ended.len() - cut]);
+                assert!(
+                    matches!(rewrite(at), Rewrite::KernelFails),
+                    "{entries} {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_memory_refuses_the_exec_and_leaves_the_next_one() {
+        let entries = [c"A=1".as_ptr().cast(), c"LD_PRELOAD=/g.so".as_ptr().cast()];
+        let rewrite = || rewrite_all(&entries, LEAST_ROOM);
+        // The runtime's name, the pointers and the strings.
+        for reservation in 0..3 {
+            let (answer, failed) = full_memory::at(reservation, rewrite);
+            assert!(failed, "{reservation}");
+            match answer {
+                Rewrite::Refused(reason) => assert!(reason.contains("no memory left")),
+                _ => panic!("reservation {reservation} failed"),
+            }
+            assert!(matches!(rewrite(), Rewrite::Done(_)));
+        }
+        assert!(!full_memory::at(3, rewrite).1);
+    }
+
+    /// While another thread changes an entry all the time, the new image gets
+    /// the runtime first in every preload entry, in a copy that never outgrew
+    /// what was counted, or there is no exec.
+    #[test]
+    fn a_change_during_the_copy_never_leaves_the_runtime_out() {
+        let long = preload(3000);
+        let choices = [
+            c"A=1".as_ptr() as u64,
+            c"LD_PRELOAD=".as_ptr() as u64,
+            c"LD_PRELOAD=/r/lib.so:/g.so".as_ptr() as u64,
+            long.as_ptr() as u64,
+            0,
+        ];
+        let first = c"B=2".as_ptr() as u64;
+        let envp = [first, choices[0], 0].map(AtomicU64::new);
+        let done = AtomicBool::new(false);
+        /// Ends the other thread, also where an assertion fails.
+        struct Ended<'a>(&'a AtomicBool);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (mut made, mut refused) = (0, 0);
+        std::thread::scope(|scope| {
+            let _ended = Ended(&done);
+            scope.spawn(|| {
+                for choice in choices.iter().cycle() {
+                    envp[1].store(*choice, Ordering::Relaxed);
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            while made + refused < 20_000 {
+                let at = envp.as_ptr() as u64;
+                match environment_with_runtime(at, Path::new(RUNTIME), LEAST_ROOM) {
+                    Rewrite::Done(environment) => {
+                        made += 1;
+                        // One or two entries, an added one and the null pointer.
+                        assert!(environment.pointers.capacity() <= 4);
+                        let new = texts(&environment);
+                        let mut preloads = new.iter().filter(|e| e.starts_with(PRELOAD)).peekable();
+                        assert!(preloads.peek().is_some(), "{new:?}");
+                        for preload in preloads {
+                            assert!(preload.starts_with(b"LD_PRELOAD=/r/lib.so"), "{new:?}");
+                        }
+                    }
+                    Rewrite::Refused(_) => refused += 1,
+                    // Every form of it is one that the kernel takes.
+                    Rewrite::KernelFails => panic!("the kernel would get the guest's own"),
+                }
+            }
+        });
+        assert!(made > 0 && refused > 0, "{made} made, {refused} refused");
     }
 }
 

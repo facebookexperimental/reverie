@@ -21,6 +21,12 @@ fn only_an_image_whose_loader_loads_the_runtime_is_admitted() {
     const PLAIN: &[u64] = &[1, 0];
     const AUDIT: &[u64] = &[1, 0x6fff_fefc, 0];
     let long = vec![1; (MAX_DYNAMIC_BYTES / 16) as usize + 1];
+    // The last two entries of the longest section that is checked, with an
+    // audit library before its end, and after it.
+    let mut late_audit = vec![1; (MAX_DYNAMIC_BYTES / 16) as usize - 2];
+    let mut no_audit = late_audit.clone();
+    late_audit.extend([0x6fff_fefb, 0]);
+    no_audit.extend([0, 0x6fff_fefb]);
     let dynamic = [PT_LOAD, PT_INTERP, PT_DYNAMIC];
     let mut entry_size = elf(AMD64, &dynamic, PLAIN);
     entry_size[54] = 64;
@@ -34,6 +40,8 @@ fn only_an_image_whose_loader_loads_the_runtime_is_admitted() {
         (elf(AMD64, &[PT_LOAD, PT_DYNAMIC], PLAIN), Some("PT_INTERP")),
         (elf(AMD64, &[PT_LOAD], PLAIN), Some("PT_INTERP")),
         (elf(AMD64, &dynamic, AUDIT), Some("audit library")),
+        (elf(AMD64, &dynamic, &late_audit), Some("audit library")),
+        (elf(AMD64, &dynamic, &no_audit), None),
         (elf(AMD64, &dynamic, &long), Some("too large to check")),
         (elf(3, &dynamic, PLAIN), Some("not 64-bit x86-64")),
         (class_32, Some("not 64-bit x86-64")),
@@ -57,4 +65,23 @@ fn only_an_image_whose_loader_loads_the_runtime_is_admitted() {
             }
         }
     }
+}
+
+/// In the guest, a full memory leaves the image to the launcher's check.
+#[test]
+fn an_image_that_no_memory_is_left_for_counts_as_unchecked() {
+    let image = elf(62, &[libc::PT_LOAD, libc::PT_INTERP], &[]);
+    let check = || {
+        image::check_image(|bytes, offset| {
+            bytes.copy_from_slice(&image[offset as usize..][..bytes.len()]);
+            Ok(())
+        })
+    };
+    let (answer, failed) = image::full_memory::at(0, check);
+    assert!(failed);
+    assert!(
+        matches!(answer, Err(image::ImageRefusal::Unchecked(why)) if why.contains("no memory"))
+    );
+    let (answer, failed) = image::full_memory::at(1, check);
+    assert!(answer.is_ok() && !failed);
 }

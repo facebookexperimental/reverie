@@ -13,6 +13,7 @@
 //! The launcher asks again of the image Linux started, and its answer decides,
 //! because the file can change in between.
 
+use std::collections::TryReserveError;
 use std::io;
 
 use reverie::provider::exec::ExecImageError;
@@ -72,7 +73,10 @@ pub(crate) fn check_image(
     };
     let header = ImageHeader::parse(&head).map_err(unsupported)?;
     let (offset, length) = header.program_header_table();
-    let mut table = vec![0_u8; length];
+    let mut table = Vec::new();
+    reserve(&mut table, length)
+        .map_err(|_| ImageRefusal::Unchecked("no memory is left to check the new image".into()))?;
+    table.resize(length, 0);
     read(&mut table, offset)?;
     let plan = header.plan(&table, ImageKind::Main).map_err(unsupported)?;
     let segment = |kind: u32| {
@@ -94,10 +98,19 @@ pub(crate) fn check_image(
                 "the new image's dynamic section is too large to check",
             ));
         }
-        let mut entries = vec![0_u8; dynamic.p_filesz as usize];
-        read(&mut entries, dynamic.p_offset)?;
-        if names_audit_library(&entries) {
-            return Err(ImageRefusal::Unserved(AUDIT_REFUSED));
+        // In blocks: the section can be large, and in the guest this runs in
+        // the runtime's fixed memory.
+        let mut block = [0_u8; 1024];
+        let mut at = 0;
+        while at < dynamic.p_filesz {
+            let length = (dynamic.p_filesz - at).min(block.len() as u64);
+            let entries = &mut block[..length as usize];
+            read(entries, dynamic.p_offset.wrapping_add(at))?;
+            match names_audit_library(entries) {
+                Some(true) => return Err(ImageRefusal::Unserved(AUDIT_REFUSED)),
+                Some(false) => break,
+                None => at += length,
+            }
         }
     }
     Ok(())
@@ -108,8 +121,10 @@ pub(crate) const MAX_DYNAMIC_BYTES: u64 = 1 << 20;
 pub(crate) const AUDIT_REFUSED: &str = "the new image asks its loader for an audit library (LD_AUDIT, or its own DT_AUDIT or \
      DT_DEPAUDIT), whose code would run before the runtime";
 
-/// Whether a dynamic section has a DT_AUDIT or DT_DEPAUDIT entry (elf.h).
-pub(crate) fn names_audit_library(dynamic: &[u8]) -> bool {
+/// Whether the loader finds an audit library (DT_AUDIT or DT_DEPAUDIT, elf.h)
+/// in these entries of a dynamic section, or `None` where the section goes on
+/// after them.
+pub(crate) fn names_audit_library(dynamic: &[u8]) -> Option<bool> {
     const DT_AUDIT: u64 = 0x6fff_fefc;
     const DT_DEPAUDIT: u64 = 0x6fff_fefb;
     dynamic
@@ -117,8 +132,49 @@ pub(crate) fn names_audit_library(dynamic: &[u8]) -> bool {
         .0
         .iter()
         .map(|entry| u64::from_le_bytes(entry[..8].try_into().expect("8 bytes")))
-        .take_while(|tag| *tag != 0)
-        .any(|tag| tag == DT_AUDIT || tag == DT_DEPAUDIT)
+        .find_map(|tag| match tag {
+            0 => Some(false),
+            DT_AUDIT | DT_DEPAUDIT => Some(true),
+            _ => None,
+        })
+}
+
+/// Makes room for exactly `more` items, or fails where there is none left. In
+/// the guest all memory comes from a fixed arena, and an allocation that can't
+/// fail ends the guest's process where the arena is full. So what an exec
+/// allocates at a size that the guest chooses goes through here.
+pub(crate) fn reserve<T>(items: &mut Vec<T>, more: usize) -> Result<(), TryReserveError> {
+    #[cfg(test)]
+    let more = if full_memory::refuses() {
+        usize::MAX
+    } else {
+        more
+    };
+    items.try_reserve_exact(more)
+}
+
+/// Lets a test fail one of its thread's reservations.
+#[cfg(test)]
+pub(crate) mod full_memory {
+    use std::cell::Cell;
+
+    thread_local! {
+        static UNTIL: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Runs `body` with its reservation number `failing`, counted from 0,
+    /// failing. Returns whether it came to that one.
+    pub(crate) fn at<T>(failing: usize, body: impl FnOnce() -> T) -> (T, bool) {
+        UNTIL.set(Some(failing));
+        let result = body();
+        (result, UNTIL.take().is_none())
+    }
+
+    pub(super) fn refuses() -> bool {
+        let until = UNTIL.get();
+        UNTIL.set(until.and_then(|until| until.checked_sub(1)));
+        until == Some(0)
+    }
 }
 
 /// For tests: the start of an ELF file for `machine`, its program headers at 128 and

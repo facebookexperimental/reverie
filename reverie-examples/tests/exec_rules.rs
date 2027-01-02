@@ -19,6 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use exec_rules::ExecTool;
+use exec_rules::FULL_MEMORY;
 use exec_rules::Gap;
 use exec_rules::Mode;
 use exec_rules::Programs;
@@ -69,6 +70,11 @@ const GAPS: &[Gap] = &[
         why: NO_THREADS,
     },
     Gap {
+        rule: "failed-many-preloads",
+        answer: "errno=-95 changed=none",
+        why: RUNTIME_NAME,
+    },
+    Gap {
         rule: "failed-fullest-arguments",
         answer: "errno=-7 changed=none",
         why: RUNTIME_NAME,
@@ -109,15 +115,16 @@ async fn run(
     programs: &Programs,
     (backend, patching): (&str, &str),
     mode: Mode,
+    memory: u8,
 ) -> (String, Option<i32>, Vec<u8>) {
-    let name = format!("{backend} {mode:?}");
+    let name = format!("{backend} {mode:?} {memory:#x}");
     let arguments = programs.arguments();
     let mut command = Command::new(&arguments[0]);
     command.args(&arguments[1..]);
     command.env(SITE_PATCHING_ENV, patching);
     let run = LiteinstBackend::run_with_output_and_preload_data::<ExecTool>(
         command,
-        mode as u8,
+        mode as u8 | memory,
         preload(),
         Vec::new(),
     );
@@ -136,8 +143,26 @@ async fn an_in_guest_program_keeps_and_loses_over_an_exec_what_linux_says() {
     let programs = Programs::new("in-guest", Start::Loader);
     for backend in BACKENDS {
         for mode in Mode::ALL {
-            let (name, code, stdout) = run(&programs, backend, mode).await;
+            let (name, code, stdout) = run(&programs, backend, mode, 0).await;
             programs.check(&name, code, &stdout, GAPS);
         }
+    }
+}
+
+/// Where the tool has left the runtime little memory, an exec that needs more
+/// is refused, and the program and its other execs go on. Linux starts looking
+/// at that exec's file, whose loader is missing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_memory_refuses_only_the_execs_that_need_more() {
+    let programs = Programs::new("in-guest-full", Start::Loader);
+    let mut gaps = GAPS.to_vec();
+    gaps.push(Gap {
+        rule: "failed-many-environment-strings",
+        answer: "errno=-95 changed=none",
+        why: "the copy of 70,000 pointers doesn't fit the memory that is left",
+    });
+    for backend in BACKENDS {
+        let (name, code, stdout) = run(&programs, backend, Mode::Tail, FULL_MEMORY).await;
+        programs.check(&name, code, &stdout, &gaps);
     }
 }

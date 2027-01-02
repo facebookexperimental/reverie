@@ -243,13 +243,23 @@ static void wait_forever(void) {
 
 /* One byte too long for an argument; from its second byte on, the longest. */
 static char long_argument[131073];
-static char *many[70001];
+static char long_preload[100000] = "LD_PRELOAD=";
+static char *many[100001];
 
 /* `many`, as `count` arguments of which the first `longest` are the longest. */
 static char **arguments(int count, int longest) {
     int i;
     for (i = 0; i < count; i++)
         many[i] = i < longest ? long_argument + 1 : (char *)"a";
+    many[count] = 0;
+    return many;
+}
+
+/* `many`, as `count` times the same string. */
+static char **repeated(char *string, int count) {
+    int i;
+    for (i = 0; i < count; i++)
+        many[i] = string;
     many[count] = 0;
     return many;
 }
@@ -476,6 +486,13 @@ void entry(long *stack) {
      * pointers and the strings. KVM's stack is always 8 MiB, and it refuses
      * the call that says so. */
     CALL(SYS_prlimit64, 0, 3, stack_limit, 0);
+    /* One string named again and again: Linux counts it each time. An in-guest
+     * runtime adds its own name to each such entry, and must neither run out
+     * of memory for that nor start the program without itself. */
+    for (r = 11; r + 1 < (i64)sizeof long_preload; r++)
+        long_preload[r] = 'a';
+    failing("much-preload-text", "lost-loader", 0, repeated(long_preload, 200));
+    failing("many-preloads", "lost-loader", 0, repeated((char *)"LD_PRELOAD=", 100000));
     room = (2 << 20) - 12 - 6000 * 8;
     failing("fullest-arguments", "lost-loader", filling(room), 0);
     failing("one-byte-over", "lost-loader", filling(room + 1), 0);

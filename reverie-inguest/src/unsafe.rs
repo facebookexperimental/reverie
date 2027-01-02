@@ -1516,6 +1516,52 @@ pub(crate) fn tsc_faulting() -> bool {
     }
 }
 
+/// This process's soft `RLIMIT_STACK`, or `None` where it can't be read.
+#[cfg(feature = "coordinator-rpc")]
+pub(crate) fn stack_limit() -> Option<u64> {
+    let mut limit = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let args = [
+        0,
+        libc::RLIMIT_STACK as u64,
+        0,
+        (&raw mut limit) as u64,
+        0,
+        0,
+    ];
+    // SAFETY: the kernel writes only `limit`, which outlives the call.
+    let result = unsafe { crate::trap::raw_syscall6(libc::SYS_prlimit64, args) };
+    (result == 0).then_some(limit.rlim_cur)
+}
+
+/// The address of a copy of `bytes` whose end is the end of what can be read
+/// there. It stays for the rest of the test process.
+#[cfg(all(test, feature = "coordinator-rpc"))]
+pub(crate) fn copy_before_a_hole(bytes: &[u8]) -> u64 {
+    const PAGE: usize = 4096;
+    let length = bytes.len().next_multiple_of(PAGE);
+    // SAFETY: a new mapping at an address the kernel chooses; the copy goes to
+    // its readable part, and the page after that is closed before it is used.
+    unsafe {
+        let start = libc::mmap(
+            core::ptr::null_mut(),
+            length + PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(start, libc::MAP_FAILED);
+        let hole = start.cast::<u8>().add(length);
+        assert_eq!(libc::mprotect(hole.cast(), PAGE, libc::PROT_NONE), 0);
+        let copy = hole.sub(bytes.len());
+        copy.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        copy as u64
+    }
+}
+
 /// Duplicate a runtime descriptor without close-on-exec, at or above 3, or the
 /// kernel's errno.
 #[cfg(feature = "coordinator-rpc")]

@@ -1771,11 +1771,24 @@ mod tests {
                 .flat_map(|tag| [tag.to_le_bytes(), 9_u64.to_le_bytes()].concat())
                 .collect()
         };
-        assert!(names_audit_library(&dynamic(&[1, 0x6fff_fefc, 0])));
-        assert!(names_audit_library(&dynamic(&[1, 0x6fff_fefb, 0])));
-        assert!(!names_audit_library(&dynamic(&[1, 0x6fff_fffb, 0])));
+        assert_eq!(
+            names_audit_library(&dynamic(&[1, 0x6fff_fefc, 0])),
+            Some(true)
+        );
+        assert_eq!(
+            names_audit_library(&dynamic(&[1, 0x6fff_fefb, 0])),
+            Some(true)
+        );
+        assert_eq!(
+            names_audit_library(&dynamic(&[1, 0x6fff_fffb, 0])),
+            Some(false)
+        );
+        assert_eq!(names_audit_library(&dynamic(&[1, 0x6fff_fffb])), None);
         // The section ends at its first null entry.
-        assert!(!names_audit_library(&dynamic(&[1, 0, 0x6fff_fefc])));
+        assert_eq!(
+            names_audit_library(&dynamic(&[1, 0, 0x6fff_fefc])),
+            Some(false)
+        );
     }
 
     /// What a connection has said, when its other end wrote `bytes` and closed.

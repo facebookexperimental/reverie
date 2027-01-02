@@ -10,7 +10,7 @@
 //! backend: a guest under a backend gets the answers that Linux gives.
 //!
 //! The guest (`exec_rules.c`) writes one answer per rule. It covers the errno
-//! of 19 execs that fail, and the state that each of them changed, which must
+//! of 34 execs that fail, and the state that each of them changed, which must
 //! be none. It covers the same state in the new image
 //! after an exec that succeeds, and after one by a thread that isn't the
 //! first. The expected answers are not written down here. They come from a
@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use reverie::Error;
 use reverie::Guest;
@@ -48,6 +49,18 @@ impl Mode {
     pub const ALL: [Mode; 3] = [Mode::Nothing, Mode::Inject, Mode::Tail];
 }
 
+/// Set in the tool's configuration beside the mode: the tool takes all of its
+/// memory for itself but [`MEMORY_LEFT`].
+pub const FULL_MEMORY: u8 = 0x80;
+/// Enough for the runtime, and for every exec of the guest whose environment
+/// has fewer pointers than this has bytes / 8.
+const MEMORY_LEFT: usize = 384 << 10;
+
+/// The mode in a configuration.
+fn mode(config: u8) -> Mode {
+    Mode::ALL[usize::from(config & !FULL_MEMORY)]
+}
+
 #[derive(Debug, Default)]
 pub struct Modes;
 
@@ -55,14 +68,36 @@ pub struct Modes;
 impl reverie::GlobalTool for Modes {
     type Request = ();
     type Response = ();
-    /// The index of a mode in `Mode::ALL`.
+    /// The index of a mode in `Mode::ALL`, and [`FULL_MEMORY`].
     type Config = u8;
 
     async fn receive_rpc(&self, _from: reverie::Pid, _message: ()) {}
 }
 
 #[derive(Debug, Default)]
-pub struct ExecTool;
+pub struct ExecTool {
+    /// The memory that [`FULL_MEMORY`] takes, at the first event.
+    taken: OnceLock<Vec<Vec<u8>>>,
+}
+
+/// All of the tool's memory but [`MEMORY_LEFT`].
+fn take_memory() -> Vec<Vec<u8>> {
+    const PIECE: usize = 32 << 10;
+    let mut taken = Vec::new();
+    loop {
+        let mut piece = Vec::new();
+        if piece.try_reserve_exact(PIECE).is_err() {
+            break;
+        }
+        taken.push(piece);
+        assert!(
+            taken.len() < (1 << 30) / PIECE,
+            "the tool's memory has no end"
+        );
+    }
+    taken.truncate(taken.len() - MEMORY_LEFT / PIECE);
+    taken
+}
 
 #[reverie::tool]
 impl Tool for ExecTool {
@@ -70,7 +105,7 @@ impl Tool for ExecTool {
     type ThreadState = ();
 
     fn subscriptions(config: &u8) -> Subscription {
-        match Mode::ALL[usize::from(*config)] {
+        match mode(*config) {
             Mode::Nothing => Subscription::none(),
             Mode::Inject | Mode::Tail => Subscription::all_syscalls(),
         }
@@ -81,7 +116,10 @@ impl Tool for ExecTool {
         guest: &mut G,
         syscall: Syscall,
     ) -> Result<i64, Error> {
-        match Mode::ALL[usize::from(*guest.config())] {
+        if guest.config() & FULL_MEMORY != 0 {
+            self.taken.get_or_init(take_memory);
+        }
+        match mode(*guest.config()) {
             Mode::Inject => Ok(guest.inject(syscall).await?),
             Mode::Nothing | Mode::Tail => guest.tail_inject(syscall).await,
         }
@@ -92,7 +130,7 @@ impl Tool for ExecTool {
 type Answers = BTreeMap<String, String>;
 
 /// A rule on which a backend differs from Linux today.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Gap {
     pub rule: &'static str,
     /// What the guest gets instead of Linux's answer.
