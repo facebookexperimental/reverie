@@ -2103,3 +2103,14 @@ fn an_executor_can_own_the_second_memory() {
     // Drop released the executor's handle, not the test's own memory.
     assert_eq!(memory.backing_base(), 128 * 1024 * 1024);
 }
+
+#[test]
+fn memory_independent_facts_answer_over_the_second_memory() {
+    let executor =
+        ElfExecutor::<TestMemory>::new(test_state(&std::env::temp_dir()), false);
+    assert!(executor.signal_sets(executor.state.tid).is_ok());
+    assert!(executor.descriptor_status(-1).is_err());
+    assert!(executor
+        .link_path(executor.state.tid, reverie::PathLink::Descriptor(-1))
+        .is_err());
+}

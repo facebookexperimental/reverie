@@ -103,7 +103,7 @@ pub(crate) struct AddressSpaces(
 );
 
 
-impl ElfExecutor {
+impl<S> ElfExecutor<S> {
     /// Read the file creation mask of a live thread in this run. A pending
     /// exit can still answer until the lifecycle table retires the task.
     pub fn task_umask(&self, tid: libc::pid_t) -> std::result::Result<u16, reverie::FactError> {
@@ -249,7 +249,7 @@ fn read_own_fdinfo(host: RawFd) -> std::io::Result<Option<Vec<u8>>> {
     Ok((text.len() as u64 <= FDINFO_LIMIT).then_some(text))
 }
 
-impl ElfExecutor {
+impl<S> ElfExecutor<S> {
     /// `reverie::Guest::signal_sets` for thread `tid`, a live task of this
     /// run in any process, from the signal state the executor delivers from,
     /// in the shape of Linux's `task_sig` (fs/proc/array.c):
@@ -356,7 +356,7 @@ enum LinkOwner {
     Sibling,
 }
 
-impl ElfExecutor {
+impl<S> ElfExecutor<S> {
     /// `reverie::Guest::link_path` for link `link` of thread `tid`: the name
     /// Linux's `readlink(2)` gives for it, from the state the executor keeps.
     ///

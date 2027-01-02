@@ -1,0 +1,1 @@
+- LinuxEmu answers descriptor, signal and link facts for any address-space owner; memory maps remain KVM-concrete.
