@@ -273,10 +273,18 @@ impl Drop for Processor {
 /// The processor's exception behind `fault`, as the kernel noted it in the
 /// guest's state.
 fn exception(registers: &Sigcontext, fault: Fault) -> Result<Stop> {
-    // Linux also sends SIGBUS for other exceptions, like a misaligned access.
+    const BUS_ADRERR: i32 = 2;
+    // Only BUS_ADRERR is the guest's own: its page has nothing behind it.
+    // Broken host memory still ends the run as an error.
     if fault.signal == libc::SIGBUS && registers.trapno == PAGE_FAULT {
+        if fault.code == BUS_ADRERR {
+            return Ok(Stop::NothingBehind {
+                error_code: registers.err,
+                address: fault.address,
+            });
+        }
         return Err(Error::Unsupported(format!(
-            "a guest's access to {:#x}, where its memory has nothing behind it",
+            "a memory error of this host at {:#x}, where a guest read or wrote",
             fault.address
         )));
     }

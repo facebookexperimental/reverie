@@ -461,6 +461,96 @@ std::arch::global_asm!(
     "mov eax, 231",
     "syscall",
     "guest_stray_end:",
+    // Maps the two-byte file its argument names, shared, then reads and
+    // writes its second page. The handler writes down what Linux gave it
+    // for each and moves past the access; without its second argument it
+    // only dies of the read.
+    "guest_bus:",
+    "cmp qword ptr [rsp], 3",
+    "je 2f",
+    "mov rdi, [rsp + 16]",
+    "xor esi, esi",
+    "mov eax, 2",
+    "syscall",
+    "mov r8, rax",
+    "xor edi, edi",
+    "mov esi, 8192",
+    "mov edx, 1",
+    "mov r10d, 1",
+    "xor r9d, r9d",
+    "mov eax, 9",
+    "syscall",
+    "movzx eax, byte ptr [rax + 4096]",
+    "xor edi, edi",
+    "mov eax, 231",
+    "syscall",
+    "2: xor edi, edi",
+    "mov esi, 0x1000",
+    "mov edx, 3",
+    "mov r10d, 0x21",
+    "mov r8, -1",
+    "xor r9d, r9d",
+    "mov eax, 9",
+    "syscall",
+    "mov r12, rax",
+    "sub rsp, 32",
+    "lea rax, [rip + 7f]",
+    "mov [rsp], rax",
+    "mov qword ptr [rsp + 8], 0x04000004",
+    "lea rax, [rip + 9f]",
+    "mov [rsp + 16], rax",
+    "mov qword ptr [rsp + 24], 0",
+    "mov edi, 7",
+    "mov rsi, rsp",
+    "xor edx, edx",
+    "mov r10d, 8",
+    "mov eax, 13",
+    "syscall",
+    "mov rdi, [rsp + 48]",
+    "mov esi, 2",
+    "mov eax, 2",
+    "syscall",
+    "mov r8, rax",
+    "xor edi, edi",
+    "mov esi, 8192",
+    "mov edx, 3",
+    "mov r10d, 1",
+    "xor r9d, r9d",
+    "mov eax, 9",
+    "syscall",
+    "mov r13, rax",
+    "movzx eax, byte ptr [r13 + 4096]",
+    "mov byte ptr [r13 + 4096], 1",
+    "mov rsi, r12",
+    "mov edx, 80",
+    "mov edi, 1",
+    "mov eax, 1",
+    "syscall",
+    "xor edi, edi",
+    "mov eax, 231",
+    "syscall",
+    // Both accesses are eight bytes, so the handler moves the frame past
+    // the faulting one.
+    "7: mov rax, [r12 + 80]",
+    "lea rbx, [r12 + rax*8]",
+    "mov eax, [rsi + 8]",
+    "mov [rbx], rax",
+    "mov rax, [rsi + 16]",
+    "sub rax, r13",
+    "mov [rbx + 8], rax",
+    "mov rax, [rdx + 200]",
+    "mov [rbx + 16], rax",
+    "mov rax, [rdx + 192]",
+    "mov [rbx + 24], rax",
+    "mov rax, [rdx + 216]",
+    "sub rax, r13",
+    "mov [rbx + 32], rax",
+    "add qword ptr [r12 + 80], 5",
+    "add qword ptr [rdx + 168], 8",
+    "ret",
+    "9: mov eax, 15",
+    "syscall",
+    "guest_bus_end:",
     ".text",
 );
 
@@ -493,6 +583,7 @@ guests! {
     uses_much_stack: guest_stack..guest_stack_end;
     exits_while_threads_compute: guest_crowd..guest_crowd_end;
     writes_past_its_stack: guest_stray..guest_stray_end;
+    reads_past_a_file: guest_bus..guest_bus_end;
 }
 
 /// A static program whose only segment is `code`, which also is where it
@@ -666,9 +757,23 @@ static NATIVE: LazyLock<Output> = LazyLock::new(|| {
         .expect("run a guest natively")
 });
 
+/// How the guest that touches a page behind the end of a file runs natively:
+/// without its handler, then with it. Before the window, as [`NATIVE`].
+static NATIVE_PAST_A_FILE: LazyLock<[Output; 2]> = LazyLock::new(|| {
+    let guest = Installed::new("bus-native", &reads_past_a_file());
+    let file = Installed::new("bus-native-data", b"ho");
+    [1, 2].map(|arguments| {
+        Command::new(&guest.0)
+            .args(std::iter::repeat_n(&file.0, arguments))
+            .output()
+            .expect("run a guest natively")
+    })
+});
+
 /// This process's one window.
 static PROCESSORS: LazyLock<Arc<Processors>> = LazyLock::new(|| {
     LazyLock::force(&NATIVE);
+    LazyLock::force(&NATIVE_PAST_A_FILE);
     Arc::new(Processors::new().expect("reserve the window"))
 });
 
@@ -1008,4 +1113,38 @@ fn a_guest_that_reads_a_guard_page() {
     let shown = run_in_the_window(&has_a_thread_that_computes(), &arguments);
     assert_eq!(shown.code, 0, "{shown:?}");
     assert_eq!(shown.stdout, said_by_both_threads([1, 1]), "{shown:?}");
+}
+
+/// A file with nothing behind its second page isn't KVM's to compare,
+/// since its loop backs every mapped page, so Linux itself is the
+/// reference: the same program dies of SIGBUS natively and in the window.
+#[test]
+#[cfg_attr(
+    reverie_asan,
+    ignore = "AddressSanitizer's shadow memory is where the guests run"
+)]
+fn a_guest_that_reads_past_the_end_of_a_mapped_file() {
+    let file = Installed::new("bus-data", b"ho");
+    let path = file.0.to_str().unwrap();
+    let shown = run_in_the_window(&reads_past_a_file(), &["bus", path]);
+    assert_eq!(count(&shown, "signal SIGBUS"), 1, "{shown:?}");
+    assert_eq!(shown.code, 128 + Signal::SIGBUS as i32);
+    let [dies, handles] = &*NATIVE_PAST_A_FILE;
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&dies.status),
+        Some(Signal::SIGBUS as i32),
+        "Linux: {dies:?}"
+    );
+    assert!(handles.status.success(), "Linux: {handles:?}");
+    // A handler sees the code and the frame, for a read and then a write.
+    let shown = run_in_the_window(&reads_past_a_file(), &["bus", path, path]);
+    let words: Vec<u64> = shown
+        .stdout
+        .as_chunks()
+        .0
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    assert_eq!(words, [2, 4096, 14, 4, 4096, 2, 4096, 14, 6, 4096]);
+    assert_eq!((shown.code, &shown.stdout), (0, &handles.stdout));
 }

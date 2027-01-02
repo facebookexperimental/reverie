@@ -6219,8 +6219,16 @@ impl KvmBackend {
     /// of this backend's has a say, so every page fault is the guest's own.
     fn hosted_page_fault(&self, vector: u8, address: u64) -> Option<UserTrapSignal> {
         const SEGV_ACCERR: i32 = 2;
+        const BUS_ADRERR: i32 = 2;
         if vector != 14 || matches!(self.machine, Machine::Kvm) {
             return None;
+        }
+        if self.vcpu.nothing_behind() == Some(address) {
+            return Some(UserTrapSignal {
+                signal: libc::SIGBUS,
+                code: BUS_ADRERR,
+                address,
+            });
         }
         Some(UserTrapSignal {
             signal: libc::SIGSEGV,

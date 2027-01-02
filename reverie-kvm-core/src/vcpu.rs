@@ -67,6 +67,14 @@ impl Vcpu {
         self.kvm().map(AsRawFd::as_raw_fd)
     }
 
+    /// The address with nothing behind it that stopped a hosted guest.
+    pub fn nothing_behind(&self) -> Option<u64> {
+        match self {
+            Self::Kvm(_) => None,
+            Self::Hosted(vcpu) => vcpu.nothing_behind(),
+        }
+    }
+
     /// `KVM_GET_REGS`.
     pub fn get_regs(&self) -> KvmResult<kvm_regs> {
         match self {

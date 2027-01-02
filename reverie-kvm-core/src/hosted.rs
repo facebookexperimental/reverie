@@ -133,6 +133,13 @@ pub enum Stop {
         /// The address that a page fault names, or zero.
         address: u64,
     },
+    /// The guest touched a page it has mapped, with nothing behind it.
+    NothingBehind {
+        /// The page fault's error code, present bit clear.
+        error_code: u64,
+        /// The address it touched.
+        address: u64,
+    },
     /// The host wanted the thread back. The state is that of an instruction
     /// boundary, and the guest goes on from it.
     Interrupted,
@@ -192,6 +199,7 @@ struct Processor {
     misc_features: u64,
     traps_cpuid: bool,
     user: Box<dyn UserCpu>,
+    nothing_behind: Option<u64>,
 }
 
 /// Where ring 0 left the processor.
@@ -217,6 +225,7 @@ impl HostedVcpu {
                 misc_features: 0,
                 traps_cpuid: cpus.traps_cpuid(),
                 user: cpus.user_cpu(memory, immediate_exit.clone())?,
+                nothing_behind: None,
             }),
             immediate_exit,
             hypercall_result: Box::default(),
@@ -231,6 +240,7 @@ impl HostedVcpu {
             .processor
             .get_mut()
             .expect("a hosted processor's state after a panic");
+        processor.nothing_behind = None;
         // KVM_RUN begins with the result of the hypercall that ended the one
         // before. Then it returns if the guest is to exit at once. Not even
         // ring 0 goes on in that case.
@@ -266,6 +276,14 @@ impl HostedVcpu {
                 processor.take_exception(&self.memory, vector, error_code, address)?;
                 Ok(VcpuExit::Hlt)
             }
+            Stop::NothingBehind {
+                error_code,
+                address,
+            } => {
+                processor.nothing_behind = Some(address);
+                processor.take_exception(&self.memory, PAGE_FAULT, error_code, address)?;
+                Ok(VcpuExit::Hlt)
+            }
             Stop::Interrupted => Err(Error::Kvm(kvm_ioctls::Error::new(libc::EINTR))),
         }
     }
@@ -278,6 +296,10 @@ impl HostedVcpu {
         self.processor
             .lock()
             .expect("a hosted processor's state after a panic")
+    }
+
+    pub(crate) fn nothing_behind(&self) -> Option<u64> {
+        self.processor().nothing_behind
     }
 
     pub(crate) fn registers(&self) -> kvm_regs {
@@ -535,6 +557,7 @@ impl Processor {
         // doesn't depend on that.
         let has_access = |access| access != libc::PROT_NONE;
         let error_code = match vector {
+            PAGE_FAULT if self.nothing_behind == Some(address) => error_code & !PAGE_PRESENT,
             PAGE_FAULT if memory.user_access_at(address).is_some_and(has_access) => {
                 error_code | PAGE_PRESENT
             }
