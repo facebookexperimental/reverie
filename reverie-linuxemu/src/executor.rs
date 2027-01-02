@@ -866,7 +866,6 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             .expect("test KVM state requires a supported host open policy"),
         host_vm_facts: vm_flags::HostVmFacts::UNCAPTURED,
         system_identity: crate::elf::SystemIdentity::default(),
-        fd_object_inodes: std::collections::BTreeMap::new(),
         file_identity_table: Arc::new(std::sync::Mutex::new(crate::elf::GuestFileIdentityTable {
             next_inode: 0x2100_0000,
             next_ofd_id: 1,
@@ -1489,7 +1488,7 @@ mod tests {
             assert!(state.files.is_empty());
             assert!(state.proc_files().is_empty());
             assert!(state.cloexec_fds.is_empty());
-            assert!(state.fd_object_inodes.is_empty());
+            assert!(state.fd_object_inodes().is_empty());
             let mut retry = [0_u8; 4];
             let installed = install_received_rights(
                 &mut state,
@@ -1536,7 +1535,7 @@ mod tests {
         assert!(state.files.is_empty());
         assert!(state.proc_files().is_empty());
         assert!(state.cloexec_fds.is_empty());
-        assert!(state.fd_object_inodes.is_empty());
+        assert!(state.fd_object_inodes().is_empty());
     }
 
     #[test]
@@ -1628,7 +1627,7 @@ mod tests {
             assert!(state.proc_files().is_empty());
             assert!(state.cloexec_fds.is_empty());
             assert_eq!(
-                state.fd_object_inodes.keys().copied().collect::<Vec<_>>(),
+                state.fd_object_inodes().keys().copied().collect::<Vec<_>>(),
                 vec![3]
             );
             assert_eq!(
@@ -5755,7 +5754,7 @@ mod tests {
             assert!(fd >= 0, "{path}: {fd}");
             let fd = fd as libc::c_int;
             assert_eq!(
-                state.fd_object_inodes[&fd].timestamps,
+                state.object_inode(fd).unwrap().timestamps,
                 IdentityTimestamps::Host,
                 "{path}"
             );
@@ -22754,13 +22753,10 @@ mod tests {
             [pipe_fds[0] as u64, 0, 0, 0, 0, 0],
         );
         assert_eq!(duplicate, 5);
-        let private_inode = state.fd_object_inodes[&pipe_fds[0]].inode;
+        let private_inode = state.object_inode(pipe_fds[0]).unwrap().inode;
         for fd in [pipe_fds[0], pipe_fds[1], duplicate as libc::c_int] {
             assert_eq!(
-                state
-                    .fd_object_inodes
-                    .get(&fd)
-                    .map(|identity| identity.inode),
+                state.object_inode(fd).map(|identity| identity.inode),
                 Some(private_inode)
             );
         }
@@ -22819,14 +22815,12 @@ mod tests {
         let second_pipe_fds: [libc::c_int; 2] = read_struct(&memory, PIPE_FDS);
         assert_eq!(second_pipe_fds, [3, 6]);
         let new_private_inode = state
-            .fd_object_inodes
-            .get(&second_pipe_fds[0])
+            .object_inode(second_pipe_fds[0])
             .map(|identity| identity.inode)
             .unwrap();
         assert_eq!(
             state
-                .fd_object_inodes
-                .get(&second_pipe_fds[1])
+                .object_inode(second_pipe_fds[1])
                 .map(|identity| identity.inode),
             Some(new_private_inode)
         );
@@ -22836,10 +22830,7 @@ mod tests {
         );
         for fd in [pipe_fds[1], duplicate as libc::c_int] {
             assert_eq!(
-                state
-                    .fd_object_inodes
-                    .get(&fd)
-                    .map(|identity| identity.inode),
+                state.object_inode(fd).map(|identity| identity.inode),
                 Some(private_inode)
             );
             write_c_string(&mut memory, PATH, &format!("/proc/self/fd/{fd}"));
@@ -25693,7 +25684,7 @@ mod tests {
             .map(|(&fd, &raw)| (fd, flags(raw)))
             .collect();
         let old_entries = f.executor.state.entries();
-        let old_objects = f.executor.state.fd_object_inodes.clone();
+        let old_objects = f.executor.state.fd_object_inodes();
         let metadata = |state: &LoadedStaticElf| {
             (
                 state.carriers(),
@@ -25795,10 +25786,10 @@ mod tests {
         for (&fd, identity) in &old_entries {
             assert!(Arc::ptr_eq(&f.executor.state.slots[&fd].entry, identity));
         }
-        assert_eq!(f.executor.state.fd_object_inodes.len(), old_objects.len());
+        assert_eq!(f.executor.state.fd_object_inodes().len(), old_objects.len());
         for (&fd, identity) in &old_objects {
             assert!(Arc::ptr_eq(
-                &f.executor.state.fd_object_inodes[&fd],
+                &f.executor.state.object_inode(fd).unwrap(),
                 identity
             ));
         }
@@ -27142,7 +27133,7 @@ mod tests {
         assert!(carrier >= 0, "carrier open failed: {carrier}");
         let carrier = carrier as libc::c_int;
         assert_eq!(
-            state.fd_object_inodes[&carrier].timestamps,
+            state.object_inode(carrier).unwrap().timestamps,
             IdentityTimestamps::ProcSnapshot
         );
 
@@ -27311,7 +27302,7 @@ mod tests {
         let received = control_rights(&received_control);
         assert_eq!(received.len(), 1);
         assert_eq!(
-            state.fd_object_inodes[&received[0]].timestamps,
+            state.object_inode(received[0]).unwrap().timestamps,
             IdentityTimestamps::ProcSnapshot
         );
         assert_fixed_descriptor_timestamps(
@@ -28373,7 +28364,7 @@ mod tests {
         assert!(fd >= 0, "open failed: {fd}");
         let fd = fd as libc::c_int;
         let class = IdentityTimestamps::ProcSnapshot;
-        assert_eq!(state.fd_object_inodes[&fd].timestamps, class);
+        assert_eq!(state.object_inode(fd).unwrap().timestamps, class);
         let path_only = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH)
@@ -45275,7 +45266,7 @@ mod tests {
 
         let next_pid_before = executor.next_pid.load(Ordering::SeqCst);
         let files_before = executor.state.files.len();
-        let identities_before = executor.state.fd_object_inodes.len();
+        let identities_before = executor.state.fd_object_inodes().len();
         assert!(
             executor
                 .state
@@ -45292,7 +45283,7 @@ mod tests {
         assert!(executor.process_action.is_none());
         assert_eq!(executor.next_pid.load(Ordering::SeqCst), next_pid_before);
         assert_eq!(executor.state.files.len(), files_before);
-        assert_eq!(executor.state.fd_object_inodes.len(), identities_before);
+        assert_eq!(executor.state.fd_object_inodes().len(), identities_before);
         assert!(executor.has_shared_pending_signal());
         assert!(
             executor

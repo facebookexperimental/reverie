@@ -2626,7 +2626,9 @@ pub(super) fn install_received_rights(
                 NativePollDescription::Epoll(identity),
             );
         }
-        state.fd_object_inodes.insert(guest_fd, object_inode);
+        state
+            .set_object_inode(guest_fd, Some(object_inode))
+            .expect("an object identity is set on a descriptor the call just installed");
         state.synthetic_proc_nofollow_fds.remove(&guest_fd);
         if let Some((description, inode, nofollow)) = transfer {
             // The received descriptor shares the sender's open description.

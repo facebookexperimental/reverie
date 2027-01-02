@@ -61,7 +61,7 @@ impl ReadZeroEntry {
             status_flags,
             descriptor_flags,
             entry: state.slots[&fd].entry.clone(),
-            object: state.fd_object_inodes.get(&fd).cloned(),
+            object: state.object_inode(fd),
             cloexec: state.cloexec_fds.contains(&fd),
             closed_standard: state.closed_standard_fds.contains(&fd),
         }
@@ -94,7 +94,7 @@ impl ReadZeroEntry {
             self.descriptor_flags
         );
         assert!(Arc::ptr_eq(&state.slots[&fd].entry, &self.entry));
-        match (&self.object, state.fd_object_inodes.get(&fd)) {
+        match (&self.object, state.object_inode(fd).as_ref()) {
             (Some(before), Some(after)) => assert!(Arc::ptr_eq(before, after)),
             (None, None) => {}
             _ => panic!("zero read changed descriptor object metadata"),

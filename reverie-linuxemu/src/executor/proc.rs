@@ -693,16 +693,12 @@ pub(super) fn guest_fd_object_identity(
     state: &LoadedStaticElf,
     guest_fd: libc::c_int,
 ) -> Arc<GuestFileIdentity> {
-    state
-        .fd_object_inodes
-        .get(&guest_fd)
-        .cloned()
-        .unwrap_or_else(|| {
-            Arc::new(GuestFileIdentity {
-                inode: synthetic_guest_fd_inode(guest_fd, false),
-                timestamps: IdentityTimestamps::Host,
-            })
+    state.object_inode(guest_fd).unwrap_or_else(|| {
+        Arc::new(GuestFileIdentity {
+            inode: synthetic_guest_fd_inode(guest_fd, false),
+            timestamps: IdentityTimestamps::Host,
         })
+    })
 }
 
 #[cfg(test)]
@@ -782,8 +778,7 @@ fn synthetic_descriptor_seconds(
         return None;
     }
     match state
-        .fd_object_inodes
-        .get(&guest_fd)
+        .object_inode(guest_fd)
         .map(|identity| identity.timestamps)
     {
         Some(IdentityTimestamps::ProcSnapshot) => Some(0),

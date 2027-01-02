@@ -921,8 +921,8 @@ pub(super) fn open_guest_fd_path(
     }
     if new_fd >= 0 {
         state
-            .fd_object_inodes
-            .insert(new_fd as libc::c_int, source_object_inode);
+            .set_object_inode(new_fd as libc::c_int, Some(source_object_inode))
+            .expect("an object identity is set on a descriptor the call just installed");
     }
     if new_fd >= 0
         && let Some(inode) = source_proc_inode
@@ -1579,8 +1579,7 @@ pub(super) fn fchmod(state: &LoadedStaticElf, args: &[u64; 6]) -> i64 {
 fn mode_locked_carrier(state: &LoadedStaticElf, guest_fd: libc::c_int) -> bool {
     state.host_metadata_timestamps
         && state
-            .fd_object_inodes
-            .get(&guest_fd)
+            .object_inode(guest_fd)
             .is_some_and(|identity| identity.timestamps == IdentityTimestamps::ProcSnapshot)
 }
 
@@ -2515,7 +2514,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
         state.synthetic_proc_nofollow_fds.remove(&fd);
-        state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
         drop(_transaction);
         state.file_retirement.retire([retired]);
@@ -2531,7 +2529,6 @@ pub(super) fn close(state: &mut LoadedStaticElf, raw_fd: u64) -> i64 {
         state.slots.remove(&fd);
         state.cloexec_fds.remove(&fd);
         replace_signalfd_mask(state, fd, None, None);
-        state.fd_object_inodes.remove(&fd);
         cleanup_fd_object_inodes(state);
         drop(_transaction);
         state.file_retirement.retire(retired);

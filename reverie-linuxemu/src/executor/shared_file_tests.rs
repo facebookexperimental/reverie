@@ -314,7 +314,7 @@ mod shared_file_dispatch_tests {
             })
             .unwrap();
         let original_keys = executor.state.files.keys().copied().collect::<Vec<_>>();
-        let original_identities = executor.state.fd_object_inodes.clone();
+        let original_identities = executor.state.fd_object_inodes();
         let original_cloexec = executor.state.cloexec_fds.clone();
         let cursors = f.memory.allocation_cursors();
         let hva = f.memory.host_address();
@@ -379,12 +379,12 @@ mod shared_file_dispatch_tests {
         );
         assert_eq!(executor.state.cloexec_fds, original_cloexec);
         assert_eq!(
-            executor.state.fd_object_inodes.len(),
+            executor.state.fd_object_inodes().len(),
             original_identities.len()
         );
         for (fd, identity) in original_identities {
             assert!(Arc::ptr_eq(
-                &executor.state.fd_object_inodes[&fd],
+                &executor.state.object_inode(fd).unwrap(),
                 &identity
             ));
         }

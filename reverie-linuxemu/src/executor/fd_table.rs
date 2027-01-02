@@ -251,7 +251,7 @@ impl FileTableState {
                         .and_then(std::sync::Weak::upgrade),
                     proc_inode: task.and_then(|s| s.proc_inode),
                     fdinfo: task.and_then(|s| s.fdinfo.clone()),
-                    object_inode: state.fd_object_inodes.get(&fd).cloned(),
+                    object_inode: task.and_then(|s| s.object_inode.clone()),
                 },
             );
         }
@@ -543,10 +543,6 @@ impl FileTableState {
                 .all(|fd| slots.contains_key(fd))
             && state.cloexec_fds.iter().all(|fd| slots.contains_key(fd))
             && state.host_ptys.keys().all(|fd| slots.contains_key(fd))
-            && state
-                .fd_object_inodes
-                .keys()
-                .all(|fd| slots.contains_key(fd))
             && slots.len() == state.slots.len()
             && slots
                 .iter()
@@ -563,7 +559,7 @@ impl FileTableState {
                         && same(slot.pipe_owner.as_ref(), task.pipe_owner.as_ref())
                         && same(slot.host_pty.as_ref(), state.host_ptys.get(fd))
                         && same(slot.fdinfo.as_ref(), task.fdinfo.as_ref())
-                        && same(slot.object_inode.as_ref(), state.fd_object_inodes.get(fd))
+                        && same(slot.object_inode.as_ref(), task.object_inode.as_ref())
                         && match (&slot.guest_pidfd, task.guest_pidfd.as_ref()) {
                             (Some(table), Some(task)) => {
                                 std::ptr::eq(Arc::as_ptr(table), task.as_ptr())
@@ -665,6 +661,7 @@ impl FileTableState {
                         guest_pidfd: slot.guest_pidfd.as_ref().map(Arc::downgrade),
                         pipe_owner: slot.pipe_owner.clone(),
                         fdinfo: slot.fdinfo.clone(),
+                        object_inode: slot.object_inode.clone(),
                     },
                 )
             })
@@ -681,11 +678,6 @@ impl FileTableState {
         state
             .synthetic_proc_nofollow_fds
             .clone_from(&self.synthetic_proc_nofollow_fds);
-        state.fd_object_inodes = self
-            .slots
-            .iter()
-            .filter_map(|(&fd, slot)| slot.object_inode.clone().map(|id| (fd, id)))
-            .collect();
         self.private_copies.register(state);
         state.private_copy_gate.installed(&revoked);
         Ok(())
@@ -878,7 +870,7 @@ impl ForkDescriptors {
                 proc_files: &state.proc_files(),
                 synthetic_proc_nofollow_fds: &state.synthetic_proc_nofollow_fds,
                 fdinfo_files: &state.fdinfo_files(),
-                fd_object_inodes: &state.fd_object_inodes,
+                fd_object_inodes: &state.fd_object_inodes(),
             },
         )
     }
@@ -2209,7 +2201,9 @@ pub(super) fn insert_file_with_identity(
     // including when the caller holds signal_transaction.
     let retired = state.insert_file(fd, file);
     state.file_retirement.retire(retired);
-    state.fd_object_inodes.insert(fd, object_inode);
+    state
+        .set_object_inode(fd, Some(object_inode))
+        .expect("an object identity is set on a descriptor the call just installed");
     if close_on_exec {
         state.cloexec_fds.insert(fd);
     } else {
@@ -2455,7 +2449,9 @@ pub(super) fn duplicate_fd_at_or_above(
     if let Some(description) = source.native_poll {
         install_native_poll_description(state, fd, description);
     }
-    state.fd_object_inodes.insert(fd, source.object_inode);
+    state
+        .set_object_inode(fd, Some(source.object_inode))
+        .expect("an object identity is set on a descriptor the call just installed");
     // A signalfd reinstalled after its last alias closed was absent
     // from the maps its readiness is refreshed from; a signal
     // published in that window never marked its keeper, so refresh
@@ -2584,7 +2580,9 @@ pub(super) fn duplicate_fd(
         if let Some(description) = source_native_poll {
             install_native_poll_description(state, new_fd, description);
         }
-        state.fd_object_inodes.insert(new_fd, source_object_inode);
+        state
+            .set_object_inode(new_fd, Some(source_object_inode))
+            .expect("an object identity is set on a descriptor the call just installed");
         replace_signalfd_mask(
             state,
             new_fd,
@@ -2653,8 +2651,8 @@ pub(super) fn duplicate_fd(
                 install_native_poll_description(state, new_fd as i32, description);
             }
             state
-                .fd_object_inodes
-                .insert(new_fd as libc::c_int, source_object_inode);
+                .set_object_inode(new_fd as libc::c_int, Some(source_object_inode))
+                .expect("an object identity is set on a descriptor the call just installed");
             replace_signalfd_mask(
                 state,
                 new_fd as libc::c_int,
@@ -2770,7 +2768,6 @@ pub(super) fn insert_file_pair<M: GuestMemoryAccess<Error = crate::Error>>(
 fn remove_inserted_file(state: &mut LoadedStaticElf, fd: libc::c_int) {
     let retired = state.remove_file(fd);
     state.file_retirement.retire(retired);
-    state.fd_object_inodes.remove(&fd);
     state.cloexec_fds.remove(&fd);
     cleanup_fd_object_inodes(state);
 }

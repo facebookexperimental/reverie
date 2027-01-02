@@ -1488,6 +1488,7 @@ pub(crate) struct SnapshotSlot {
     pub guest_pidfd: Option<std::sync::Weak<crate::executor::GuestPidfd>>,
     pub pipe_owner: Option<std::sync::Arc<crate::executor::pipe_owner::PipeOwner>>,
     pub fdinfo: Option<std::sync::Arc<crate::executor::FdinfoDescription>>,
+    pub object_inode: Option<std::sync::Arc<GuestFileIdentity>>,
 }
 
 /// A setter met a closed descriptor. Callers end the call with
@@ -1719,7 +1720,6 @@ pub struct LoadedStaticElf {
     // TODO-HUMAN-REVIEW(PR-136): Review descriptor identity and fork inheritance.
     // Every live descriptor strongly holds its identity; the process-shared
     // registry contains only weak references keyed by unexposed host identity.
-    pub fd_object_inodes: std::collections::BTreeMap<i32, std::sync::Arc<GuestFileIdentity>>,
     pub file_identity_table: std::sync::Arc<std::sync::Mutex<GuestFileIdentityTable>>,
     /// Why the signal syscall just executed was refused with ENOSYS, if it
     /// was. Set by the signal-sending path and taken by the executor at the
@@ -1942,6 +1942,27 @@ impl LoadedStaticElf {
             .map(|s| s.fdinfo = d)
             .ok_or(ClosedDescriptor)
     }
+    pub fn fd_object_inodes(
+        &self,
+    ) -> std::collections::BTreeMap<i32, std::sync::Arc<GuestFileIdentity>> {
+        self.slots
+            .iter()
+            .filter_map(|(&fd, s)| s.object_inode.clone().map(|i| (fd, i)))
+            .collect()
+    }
+    pub fn object_inode(&self, fd: i32) -> Option<std::sync::Arc<GuestFileIdentity>> {
+        self.slot(fd).and_then(|s| s.object_inode.clone())
+    }
+    pub(crate) fn set_object_inode(
+        &mut self,
+        fd: i32,
+        i: Option<std::sync::Arc<GuestFileIdentity>>,
+    ) -> std::result::Result<(), ClosedDescriptor> {
+        self.slots
+            .get_mut(&fd)
+            .map(|s| s.object_inode = i)
+            .ok_or(ClosedDescriptor)
+    }
     pub fn set_entry(&mut self, fd: i32, entry: std::sync::Arc<FdEntry>) {
         if let Some(s) = self.slots.get_mut(&fd) {
             s.entry = entry;
@@ -1956,6 +1977,7 @@ impl LoadedStaticElf {
                     guest_pidfd: None,
                     pipe_owner: None,
                     fdinfo: None,
+                    object_inode: None,
                 },
             );
         }
@@ -2230,6 +2252,7 @@ impl LoadedStaticElf {
                             guest_pidfd: pidfd_names.get(&fd).cloned(),
                             pipe_owner: pipe_owners.get(&fd).cloned(),
                             fdinfo: fdinfo_files.get(&fd).cloned(),
+                            object_inode: fd_object_inodes.get(&fd).cloned(),
                         },
                     )
                 })
@@ -2245,7 +2268,6 @@ impl LoadedStaticElf {
             regular_create_directory_policy: self.regular_create_directory_policy,
             host_vm_facts: self.host_vm_facts,
             system_identity: self.system_identity.clone(),
-            fd_object_inodes,
             file_identity_table: self.file_identity_table.clone(),
         })
     }
@@ -2338,11 +2360,6 @@ impl LoadedStaticElf {
             .synthetic_proc_nofollow_fds
             .into_iter()
             .filter(|fd| files.contains_key(fd))
-            .collect();
-        let fd_object_inodes: std::collections::BTreeMap<_, _> = previous
-            .fd_object_inodes
-            .into_iter()
-            .filter(|(fd, _)| files.contains_key(fd))
             .collect();
         let task_lifecycle = previous.task_lifecycle.clone();
         let file_identity_table = previous.file_identity_table.clone();
@@ -2467,7 +2484,6 @@ impl LoadedStaticElf {
         self.regular_create_directory_policy = regular_create_directory_policy;
         self.host_vm_facts = host_vm_facts;
         self.system_identity = system_identity;
-        self.fd_object_inodes = fd_object_inodes;
         self.file_identity_table = file_identity_table;
         // The caller releases both descriptor and transaction guards before close.
         retired
@@ -3366,7 +3382,6 @@ fn load_executable(
         regular_create_directory_policy: initialize_regular_create_directory_policy()?,
         host_vm_facts: crate::executor::vm_flags::HostVmFacts::UNCAPTURED,
         system_identity: SystemIdentity::default(),
-        fd_object_inodes: std::collections::BTreeMap::new(),
         file_identity_table: std::sync::Arc::new(std::sync::Mutex::new(GuestFileIdentityTable {
             next_inode: 0x2100_0000,
             next_ofd_id: 1,
