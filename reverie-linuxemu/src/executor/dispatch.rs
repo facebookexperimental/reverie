@@ -345,7 +345,7 @@ fn execute_basic_syscall_inner<
     state: &mut LoadedStaticElf<S>,
     request: &SyscallRequest,
     current_user_stack_pointer: Option<u64>,
-    output: Option<&mut CapturedOutput>,
+    mut output: Option<&mut CapturedOutput>,
     terminal_read: Option<(
         &mut crate::terminal_read::ReadContext,
         reverie::SignalTaskIdentity,
@@ -422,7 +422,9 @@ fn execute_basic_syscall_inner<
         _ if number == libc::SYS_splice as u64 => splice(&mut view, state, args, output),
         _ if number == libc::SYS_copy_file_range as u64 => copy_file_range(&mut view, state, args),
         _ if number == libc::SYS_tee as u64 => tee(state, args, output),
-        _ if number == libc::SYS_vmsplice as u64 => vmsplice(&mut view, state, args),
+        _ if number == libc::SYS_vmsplice as u64 => {
+            vmsplice(&mut view, state, args, output.as_deref_mut())
+        }
         _ if number == libc::SYS_lseek as u64 => lseek(state, args, capture_output),
         _ if number == libc::SYS_ftruncate as u64 => ftruncate(state, args),
         _ if number == libc::SYS_truncate as u64 => {

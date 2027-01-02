@@ -3291,12 +3291,16 @@ pub(super) fn splice<
     let Some(in_host) = host_fd(state, crate::elf::GuestFd(in_fd)) else {
         return negative_errno(libc::EBADF);
     };
+    let captured = output_alias(state, out_fd).filter(|_| output.is_some());
+    if captured.is_none() && host_fd(state, crate::elf::GuestFd(out_fd)).is_none() {
+        return negative_errno(libc::EBADF);
+    }
     // A socket input would discard descriptors in flight without the
-    // accounting reads do, so it falls back through EINVAL.
+    // accounting reads do, so it falls back through EINVAL. A closed
+    // output outranks it, as Linux judges descriptors before types.
     if fd_mode(in_host.raw()).is_ok_and(|mode| mode & libc::S_IFMT == libc::S_IFSOCK) {
         return negative_errno(libc::EINVAL);
     }
-    let captured = output_alias(state, out_fd).filter(|_| output.is_some());
     let mut temporary = None;
     let out_host = if captured.is_some() {
         match std::io::pipe() {
@@ -3531,6 +3535,7 @@ pub(super) fn vmsplice<
     memory: &mut M,
     state: &LoadedStaticElf<S>,
     args: &[u64; 6],
+    output: Option<&mut CapturedOutput>,
 ) -> i64 {
     if args[3] as libc::c_uint & !0x0f != 0 {
         return negative_errno(libc::EINVAL);
@@ -3539,11 +3544,24 @@ pub(super) fn vmsplice<
     if synthetic_descriptor(state, fd) {
         return negative_errno(libc::EBADF);
     }
-    if output_alias(state, fd).is_some() {
-        return negative_errno(libc::EINVAL);
-    }
-    let Some(host) = host_fd(state, crate::elf::GuestFd(fd)) else {
-        return negative_errno(libc::EBADF);
+    // Captured output is a pipe in the guest model, as tee treats it:
+    // the bytes go through a temporary pipe and land in the capture.
+    let captured = output_alias(state, fd).filter(|_| output.is_some());
+    let mut temporary = None;
+    let host = if captured.is_some() {
+        match std::io::pipe() {
+            Ok(pipe) => {
+                let host = crate::elf::HostFd(pipe.1.as_raw_fd());
+                temporary = Some(pipe);
+                host
+            }
+            Err(error) => return io_error(error),
+        }
+    } else {
+        let Some(host) = host_fd(state, crate::elf::GuestFd(fd)) else {
+            return negative_errno(libc::EBADF);
+        };
+        host
     };
     if fd_mode(host.raw()).map(|mode| mode & libc::S_IFMT) != Ok(libc::S_IFIFO) {
         return negative_errno(libc::EBADF);
@@ -3615,6 +3633,15 @@ pub(super) fn vmsplice<
             return io_error(std::io::Error::last_os_error());
         }
         let total: usize = buffers.iter().map(Vec::len).sum();
+        let total = match (captured, output.as_deref()) {
+            (Some(alias), Some(output)) => {
+                output.reserve(matches!(alias, OutputAlias::Stderr), total)
+            }
+            _ => total,
+        };
+        if total == 0 && captured.is_some() && buffers.iter().any(|b| !b.is_empty()) {
+            return negative_errno(libc::EFBIG);
+        }
         let (moved, sigpipe) = suppress_host_sigpipe_reporting(None, || {
             crate::r#unsafe::host_splice(
                 staged.as_raw_fd(),
@@ -3625,6 +3652,21 @@ pub(super) fn vmsplice<
                 args[3] as libc::c_uint,
             )
         });
+        if let (Some((mut reader, _writer)), Some(alias), Some(output)) =
+            (temporary, captured, output)
+        {
+            if moved < 0 {
+                output.release(matches!(alias, OutputAlias::Stderr), total);
+                return moved;
+            }
+            let mut bytes = vec![0u8; moved as usize];
+            if std::io::Read::read_exact(&mut reader, &mut bytes).is_err() {
+                output.release(matches!(alias, OutputAlias::Stderr), total);
+                return negative_errno(libc::EIO);
+            }
+            output.append_reserved(matches!(alias, OutputAlias::Stderr), total, &bytes);
+            return bytes.len() as i64;
+        }
         return with_guest_sigpipe(state, moved, sigpipe);
     }
     let moved =

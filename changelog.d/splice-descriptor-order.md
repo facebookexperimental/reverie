@@ -1,0 +1,1 @@
+- reverie-linuxemu: `splice` judges a closed output before the input's type, and `vmsplice` into captured output works as it does into any pipe.
