@@ -2893,27 +2893,25 @@ impl GuestMemory {
         if state.pages.certain_watch() != Some((first, last)) {
             return None;
         }
+        let page = PAGE_SIZE as u64;
+        let pages: Vec<WindowPage> = state
+            .pages
+            .range(first..=last)
+            .map(|(&number, page_state)| WindowPage {
+                user_address: window.user_start + number * page - window.physical_start,
+                declared: page_state.declared(),
+                stack: state.reservations.get(&number) == Some(&RegionKind::Stack),
+            })
+            .collect();
         // A walk of the window's pages, which no query of the mapping runs
         // makes (they read the window from the index): a test build counts
         // each page it reads as a page fact, so a query that walked them
         // again would fail a test that holds it to its runs.
         #[cfg(any(test, feature = "test-support"))]
         {
-            state.query_log.borrow_mut().page_facts += last - first + 1;
+            state.query_log.borrow_mut().page_facts += pages.len() as u64;
         }
-        let page = PAGE_SIZE as u64;
-        Some(
-            (first..=last)
-                .filter_map(|number| {
-                    let page_state = state.pages.get(&number)?;
-                    Some(WindowPage {
-                        user_address: window.user_start + number * page - window.physical_start,
-                        declared: page_state.declared(),
-                        stack: state.reservations.get(&number) == Some(&RegionKind::Stack),
-                    })
-                })
-                .collect(),
-        )
+        Some(pages)
     }
 
     /// Records that the guest changed something about the mappings of the

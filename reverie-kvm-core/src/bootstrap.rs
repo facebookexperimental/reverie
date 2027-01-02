@@ -18,6 +18,7 @@ use crate::Error;
 use crate::GuestMemory;
 use crate::Result;
 pub use crate::layout::*;
+use crate::memory::Placement;
 use crate::syscall::FRAME_SIZE;
 use crate::syscall::FULL_RETURN_WORD;
 use crate::syscall::IRET_FRAME_WORD;
@@ -803,8 +804,9 @@ pub fn write_page_tables(memory: &mut GuestMemory) -> Result<()> {
 
 /// Places the top `length` bytes of guest memory at the top of the user address
 /// space, where Linux puts the initial stack, and maps every window in the
-/// page tables (`install_user_windows`). Returns the window's first user
-/// address. `length` must be whole pages and leave the first large page alone.
+/// page tables (`install_user_windows`), if a virtual machine runs the guest.
+/// Returns the window's first user address. `length` must be whole pages and
+/// leave the first large page alone.
 pub fn map_user_stack_window(memory: &mut GuestMemory, length: u64) -> Result<u64> {
     if memory
         .guest_end()
@@ -814,7 +816,11 @@ pub fn map_user_stack_window(memory: &mut GuestMemory, length: u64) -> Result<u6
         return Err(Error::LongModeMemoryTooSmall);
     }
     let user_start = memory.establish_user_stack_window(length)?;
-    install_user_windows(memory)?;
+    // Nothing else reads page tables. A process that runs the guest itself
+    // maps the pages at the guest's addresses (`GuestMemory::host_ranges`).
+    if memory.placement() == Placement::Machine {
+        install_user_windows(memory)?;
+    }
     Ok(user_start)
 }
 
@@ -1177,6 +1183,25 @@ mod tests {
                     && message.contains("not the fixed 0x7")
                     && message.contains("--backend=ptrace"),
                 "{message}"
+            );
+        }
+    }
+
+    /// A memory gets the same stack window wherever its pages run, and page
+    /// tables only for a virtual machine.
+    #[test]
+    fn only_a_virtual_machine_gets_page_tables_for_its_windows() {
+        let host = Placement::host(Placement::LOWEST_HOST_END).unwrap();
+        for (placement, has_tables) in [(Placement::Machine, true), (host, false)] {
+            let mut memory = GuestMemory::placed(0, 16 << 20, placement).unwrap();
+            let start = map_user_stack_window(&mut memory, 4 * PAGE_SIZE).unwrap();
+            assert_eq!(start, placement.user_end() - 4 * PAGE_SIZE);
+            let mut tables = vec![0; BOOT_RESERVED_END as usize];
+            memory.read_raw(0, &mut tables).unwrap();
+            assert_eq!(
+                tables.iter().any(|byte| *byte != 0),
+                has_tables,
+                "{placement:?}"
             );
         }
     }
