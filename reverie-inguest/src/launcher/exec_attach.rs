@@ -125,6 +125,9 @@ pub(super) struct ExecAttachService {
     runtime: PathBuf,
     vdso_syscall_offset: u64,
     on_failure: OnFailure,
+    /// The run's lifecycle table. Only a test makes one: a production run
+    /// records nothing.
+    lifecycle: Option<&'static crate::fork::lifecycle_table::LifecycleTable>,
 }
 
 /// A new image the service prepared, until its runtime adopts it.
@@ -211,6 +214,7 @@ impl ExecAttachService {
             runtime: runtime.to_owned(),
             vdso_syscall_offset: own_vdso_syscall_offset()?,
             on_failure,
+            lifecycle: None,
         })
     }
 
@@ -1103,6 +1107,13 @@ impl Window {
                     Phase::Stepping { bootstrap, .. } => self.phase = Phase::Executed { bootstrap },
                     _ => return Err(Outcome::Killed("it executed out of turn".to_owned())),
                 }
+                // This service is the only witness that the exec succeeded,
+                // since the thread that asked for it never came back.
+                if let Some(table) = service.lifecycle
+                    && let Some(pid) = innermost_id(Path::new(&format!("/proc/{}", self.tgid)))
+                {
+                    crate::fork::lifecycle_table::image_replaced_by_pid(table, pid);
+                }
                 self.resume(0)?;
             }
             Stop::Syscall => {
@@ -1415,9 +1426,19 @@ fn is_exec(number: i64) -> bool {
     number == libc::SYS_execve || number == libc::SYS_execveat
 }
 
-/// The thread of process `tgid` whose ID in its own PID namespace is `tid`:
-/// the innermost entry of its `NSpid` line, which holds in every namespace
-/// arrangement between the launcher and the guest.
+/// The ID a task has in its own PID namespace: the innermost entry of the
+/// `NSpid` line under its `/proc` directory `task`, which holds in every
+/// namespace arrangement between the launcher and the guest.
+fn innermost_id(task: &Path) -> Option<i32> {
+    std::fs::read_to_string(task.join("status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .and_then(|ids| ids.split_whitespace().last())
+        .and_then(|id| id.parse().ok())
+}
+
+/// The thread of process `tgid` whose ID in its own PID namespace is `tid`.
 fn caller_thread(tgid: libc::pid_t, tid: i32) -> io::Result<libc::pid_t> {
     for entry in std::fs::read_dir(format!("/proc/{tgid}/task"))? {
         let entry = entry?;
@@ -1428,15 +1449,7 @@ fn caller_thread(tgid: libc::pid_t, tid: i32) -> io::Result<libc::pid_t> {
         else {
             continue;
         };
-        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
-            continue;
-        };
-        let innermost = status
-            .lines()
-            .find_map(|line| line.strip_prefix("NSpid:"))
-            .and_then(|ids| ids.split_whitespace().last())
-            .and_then(|id| id.parse::<i32>().ok());
-        if innermost == Some(tid) {
+        if innermost_id(&entry.path()) == Some(tid) {
             return Ok(thread);
         }
     }

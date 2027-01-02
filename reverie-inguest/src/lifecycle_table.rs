@@ -718,6 +718,32 @@ mod tests {
             Some(TaskClose::GroupExit(ExitStatus::Exited(42)))
         );
     }
+    /// The program can write the table. A call that names a slot the table
+    /// doesn't have belongs to no process, one of an unknown kind is no exec,
+    /// and the launcher goes on.
+    #[test]
+    #[cfg(feature = "launcher")]
+    fn an_exec_skips_a_call_that_names_no_slot() {
+        let t = LifecycleTable::new(4, 4);
+        t.reserve_task(None);
+        t.claim_task(0, 100);
+        let [forged, kindless, own] = [0, 1, 2].map(|n| {
+            let call = t.open_call(key(0, n), CallKind::Exec, None).unwrap();
+            t.issue_call(call);
+            call
+        });
+        t.calls[forged as usize]
+            .task
+            .store(u64::MAX, Ordering::Relaxed);
+        t.calls[kindless as usize]
+            .kind
+            .store(u64::MAX, Ordering::Relaxed);
+        super::image_replaced_by_pid(&t, 100);
+        let left = t.calls[kindless as usize].state.load(Ordering::Relaxed);
+        assert_eq!(left, super::ISSUED);
+        assert_eq!(t.call_close(forged), None);
+        assert_eq!(t.call_close(own), Some(CallClose::ImageReplaced));
+    }
     #[test]
     fn a_refused_call_closes_unissued_with_its_reason() {
         let t = LifecycleTable::new(4, 4);
@@ -780,10 +806,6 @@ impl LifecycleTable {
     #[cfg(test)]
     pub fn reserve_first_seen(&self, first: u64) -> Option<u64> {
         self.reserve_origin(None, Some(first), Some(3))
-    }
-    /// Marks a process, in its first task's slot: 1 group exit, 2 replaced.
-    pub fn mark_process(&self, first_task: u64, mark: u64) {
-        self.mark_with(first_task, mark, None)
     }
 
     /// A process's mark and the status its peers take.
@@ -855,26 +877,6 @@ impl LifecycleTable {
                 (child != NONE).then_some(child),
             )
         })
-    }
-    /// A task slot's state, pid and ending.
-    pub fn task(&self, slot: u64) -> Option<(u64, i64, u64, i64)> {
-        let e = self.tasks.get(slot as usize)?;
-        let state = e.state.load(Ordering::Acquire);
-        matches!(state, RESERVED | CLAIMED | CLOSED | NEVER_CLAIMED).then(|| {
-            (
-                state,
-                e.pid.load(Ordering::Relaxed),
-                e.ending.load(Ordering::Relaxed),
-                e.detail.load(Ordering::Relaxed),
-            )
-        })
-    }
-    /// How many slots each kind has handed out.
-    pub fn used(&self) -> (u64, u64) {
-        (
-            self.next_task.load(Ordering::Acquire),
-            self.next_call.load(Ordering::Acquire),
-        )
     }
     /// Decodes a closed call's ending.
     #[cfg(test)]
@@ -975,6 +977,36 @@ impl LifecycleTable {
     }
 }
 
+// What a launcher reads and marks where it holds a process through its exec
+// (`image_replaced_by_pid`). Both launchers do, so the gate is theirs.
+#[cfg(any(test, feature = "launcher"))]
+impl LifecycleTable {
+    /// Marks a process, in its first task's slot: 1 group exit, 2 replaced.
+    pub fn mark_process(&self, first_task: u64, mark: u64) {
+        self.mark_with(first_task, mark, None)
+    }
+    /// A task slot's state, pid and ending.
+    pub fn task(&self, slot: u64) -> Option<(u64, i64, u64, i64)> {
+        let e = self.tasks.get(slot as usize)?;
+        let state = e.state.load(Ordering::Acquire);
+        matches!(state, RESERVED | CLAIMED | CLOSED | NEVER_CLAIMED).then(|| {
+            (
+                state,
+                e.pid.load(Ordering::Relaxed),
+                e.ending.load(Ordering::Relaxed),
+                e.detail.load(Ordering::Relaxed),
+            )
+        })
+    }
+    /// How many slots each kind has handed out.
+    pub fn used(&self) -> (u64, u64) {
+        (
+            self.next_task.load(Ordering::Acquire),
+            self.next_call.load(Ordering::Acquire),
+        )
+    }
+}
+
 // This thread's task slot plus one, or zero before it has one. A nonzero
 // initial value would sit in the image's initialized thread-local data and
 // move every zero-initialized cell, one of which the artifact qualifier pins.
@@ -1031,6 +1063,32 @@ pub fn begin(kind: CallKind, child: bool) -> Option<(u64, Option<u64>, CallKey)>
         }
     }
 }
+/// One call of this task from its opening to its answer, or nothing where
+/// no table is installed: every method then does nothing.
+#[derive(Clone, Copy)]
+pub struct PendingCall(Option<(u64, Option<u64>)>);
+impl PendingCall {
+    /// Opens a call the kernel is asked for next, and a slot for the child
+    /// where it makes one.
+    pub fn issued(kind: CallKind, child: bool) -> Self {
+        let opened = begin(kind, child).map(|(slot, child, _)| (slot, child));
+        if let (Some(table), Some((slot, _))) = (table(), opened) {
+            table.issue_call(slot);
+        }
+        Self(opened)
+    }
+    /// The call came back with a negated errno and made nothing, so the
+    /// child's slot isn't a task.
+    pub fn failed(&self, result: i64) {
+        if let (Some(table), Some((slot, child))) = (table(), self.0) {
+            table.close_call(slot, CallClose::Failed(result));
+            if let Some(child) = child {
+                table.close_task(child, TaskClose::Dropped);
+            }
+        }
+    }
+}
+
 /// A child claims its slot and makes it this process's first.
 pub fn claimed(slot: u64, pid: i32) {
     if let Some(table) = table() {
@@ -1158,33 +1216,41 @@ pub fn exec_finished(number: i64, result: i64) {
         }
     }
 }
-/// The supervisor caught this pid's exec. Its pending exec call is the
-/// open one on its claimed slot, so no address has to cross the exec.
-#[cfg(all(
-    feature = "exec-stop",
-    feature = "loader-private-runtime",
-    feature = "coordinator-rpc"
-))]
+/// Whoever holds this process through its exec saw it succeed: the
+/// supervisor, or the launcher's attach service. Any of the process's threads
+/// can have made the call, each in a slot of its own, and the exec ended the
+/// others, so the one that is open on any of them is the one that succeeded.
+/// No address has to cross the exec. `pid` is the process's own, in its PID
+/// namespace, as its first task claimed its slot; that task may have ended
+/// since. Of two processes that had the same ID, the later one is meant.
+#[cfg(feature = "launcher")]
 pub fn image_replaced_by_pid(table: &LifecycleTable, pid: i32) {
-    for slot in 0..table.used().0.min(256) {
-        if let Some((CLAIMED, claimed, _, _)) = table.task(slot)
-            && claimed == i64::from(pid)
+    // The program can write the table, so a slot's number may name none, and a
+    // call's kind may be no kind.
+    let first_of = |slot: u64| {
+        let first = table
+            .tasks
+            .get(slot as usize)?
+            .first_task
+            .load(Ordering::Relaxed);
+        Some(if first == 0 { slot } else { first - 1 })
+    };
+    let (tasks, calls) = table.used();
+    let Some(process) = (0..tasks.min(table.task_room)).rev().find(|&slot| {
+        first_of(slot) == Some(slot)
+            && matches!(table.task(slot), Some((CLAIMED | CLOSED, claimed, _, _))
+                if claimed == i64::from(pid))
+    }) else {
+        return;
+    };
+    table.mark_process(process, 2);
+    for call in 0..calls.min(table.call_room) {
+        let entry = &table.calls[call as usize];
+        if entry.state.load(Ordering::Acquire) == ISSUED
+            && entry.kind.load(Ordering::Relaxed) == kind_code(CallKind::Exec)
+            && first_of(entry.task.load(Ordering::Relaxed)) == Some(process)
         {
-            let first = table.tasks[slot as usize]
-                .first_task
-                .load(Ordering::Relaxed);
-            table.mark_process(if first == 0 { slot } else { first - 1 }, 2);
-            let mut closed = false;
-            for call in 0..table.used().1.min(1024) {
-                let entry = &table.calls[call as usize];
-                if entry.state.load(Ordering::Acquire) == ISSUED
-                    && entry.task.load(Ordering::Relaxed) == slot
-                    && code_kind(entry.kind.load(Ordering::Relaxed)) == CallKind::Exec
-                {
-                    closed = table.close_call(call, CallClose::ImageReplaced) || closed;
-                }
-            }
-            let _ = closed;
+            table.close_call(call, CallClose::ImageReplaced);
         }
     }
 }
