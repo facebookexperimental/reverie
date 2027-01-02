@@ -1436,7 +1436,31 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
     type Plan = crate::executor::StagedProcessAction;
     type Error = crate::Error;
 
+    fn try_execute_sync(
+        &mut self,
+        task: reverie::Tid,
+        request: &ProviderRequest,
+        memory: &mut GuestMemory,
+    ) -> reverie::provider::SyncStep<crate::executor::StagedProcessAction, crate::Error> {
+        reverie::provider::SyncStep::Ready(self.execute_sync(task, request, memory))
+    }
+
     async fn execute(
+        &mut self,
+        task: reverie::Tid,
+        request: &ProviderRequest,
+        memory: &mut GuestMemory,
+    ) -> Result<ProviderOutcome> {
+        self.execute_sync(task, request, memory)
+    }
+
+    fn take_unsupported_refusal(&mut self) -> Option<reverie::UnsupportedRefusal> {
+        self.executor.take_unsupported_refusal()
+    }
+}
+
+impl StaticElfSyscallExecutor<'_> {
+    fn execute_sync(
         &mut self,
         task: reverie::Tid,
         request: &ProviderRequest,
@@ -1608,10 +1632,6 @@ impl LinuxProvider for StaticElfSyscallExecutor<'_> {
             });
         }
         Ok(ProviderOutcome::Return(result))
-    }
-
-    fn take_unsupported_refusal(&mut self) -> Option<reverie::UnsupportedRefusal> {
-        self.executor.take_unsupported_refusal()
     }
 }
 
@@ -5862,7 +5882,7 @@ impl KvmBackend {
     /// callback uses. The loops keep taking process actions and exits from
     /// the executor, so this only translates the outcome back to their
     /// raw result and dispositional errors.
-    pub(crate) async fn execute_guest_syscall(
+    pub(crate) fn execute_guest_syscall(
         &mut self,
         executor: &mut ElfExecutor,
         request: &SyscallRequest,
@@ -5884,9 +5904,12 @@ impl KvmBackend {
                 process_completed: &mut process_completed,
             };
             let task = Pid::from_raw(adapter.executor.task_tid());
-            <StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
+            match <StaticElfSyscallExecutor<'_> as LinuxProvider>::try_execute_sync(
                 &mut adapter, task, request.as_provider(), &mut memory,
-            ).await?
+            ) {
+                reverie::provider::SyncStep::Ready(outcome) => outcome?,
+                reverie::provider::SyncStep::Unstarted => unreachable!("KVM always runs synchronously"),
+            }
         };
         match outcome {
             ProviderOutcome::Return(raw) | ProviderOutcome::Process { result: raw, .. } => Ok(raw),
@@ -9224,7 +9247,7 @@ impl KvmBackend {
                     executor.reserve_signal_effects(64).map_err(|errno| {
                         executor.with_signal_effects(Error::Reverie(errno.into()), None)
                     })?;
-                    let raw = match self.execute_guest_syscall(executor, &request, &memory).await {
+                    let raw = match self.execute_guest_syscall(executor, &request, &memory) {
                         Ok(raw) => raw,
                         Err(Error::ChildWaitGroupExit { status }) => {
                             return self.wait_group_exit_status(executor, status);

@@ -7364,7 +7364,7 @@ impl KvmBackend {
                         executor.set_current_user_stack_pointer(userspace.rsp);
                         self.grow_user_stack_for_call(executor, userspace.rsp)?;
                         let result =
-                            match self.execute_guest_syscall(executor, &request, &self.memory.clone()).await
+                            match self.execute_guest_syscall(executor, &request, &self.memory.clone())
                             {
                                 Ok(result) => result,
                                 Err(Error::ChildWaitGroupExit { status }) => {

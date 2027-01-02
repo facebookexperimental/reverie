@@ -641,7 +641,12 @@ fn guest_syscall_stages_a_process_action() {
     let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
     let mut executor = native_executor();
     let memory = GuestMemory::new(0, 4096).unwrap();
-    assert!(futures::executor::block_on(backend.execute_guest_syscall(&mut executor, &fork(), &memory)).unwrap() > 0);
+    assert!(
+        backend
+            .execute_guest_syscall(&mut executor, &fork(), &memory)
+            .unwrap()
+            > 0
+    );
     assert!(executor.has_process_action());
 }
 
@@ -653,15 +658,62 @@ fn exit_outcome_carries_the_committed_status() {
     let task = Pid::from_raw(executor.task_tid());
     let mut completed = false;
     let mut e = StaticElfSyscallExecutor {
-        backend: &mut backend, executor: &mut executor, memory: memory.clone(),
+        backend: &mut backend,
+        executor: &mut executor,
+        memory: memory.clone(),
         process_context: ProcessExecutionContext::GuestSyscall,
-        callback_site: None, original_syscall: None,
+        callback_site: None,
+        original_syscall: None,
         signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
-        last_result: None, polled_read_attempt: None, process_completed: &mut completed,
+        last_result: None,
+        polled_read_attempt: None,
+        process_completed: &mut completed,
     };
-    let outcome = futures::executor::block_on(<StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
-        &mut e, task, SyscallRequest::new(libc::SYS_exit_group as u64, [7,0,0,0,0,0]).as_provider(), &mut memory)).unwrap();
-    assert!(matches!(outcome, ProviderOutcome::Exited { group: true, status } if status == ExitStatus::Exited(7)), "{outcome:?}");
-    assert_eq!(e.executor.take_exit().unwrap().status, ExitStatus::Exited(7));
+    let outcome =
+        futures::executor::block_on(<StaticElfSyscallExecutor<'_> as LinuxProvider>::execute(
+            &mut e,
+            task,
+            SyscallRequest::new(libc::SYS_exit_group as u64, [7, 0, 0, 0, 0, 0]).as_provider(),
+            &mut memory,
+        ))
+        .unwrap();
+    assert!(
+        matches!(outcome, ProviderOutcome::Exited { group: true, status } if status == ExitStatus::Exited(7)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        e.executor.take_exit().unwrap().status,
+        ExitStatus::Exited(7)
+    );
     assert!(e.executor.take_exit().is_none());
+}
+
+#[test]
+fn synchronous_entry_runs_the_call_it_answers() {
+    let mut backend = KvmBackend::new(0x10000).expect("process plan tests require /dev/kvm");
+    let mut executor = native_executor();
+    let mut memory = GuestMemory::new(0, 4096).unwrap();
+    let task = Pid::from_raw(executor.task_tid());
+    let mut completed = false;
+    let mut e = StaticElfSyscallExecutor {
+        backend: &mut backend,
+        executor: &mut executor,
+        memory: memory.clone(),
+        process_context: ProcessExecutionContext::GuestSyscall,
+        callback_site: None,
+        original_syscall: None,
+        signal_guard: Arc::new(Mutex::new(SignalGuard::Ordinary)),
+        last_result: None,
+        polled_read_attempt: None,
+        process_completed: &mut completed,
+    };
+    let step = <StaticElfSyscallExecutor<'_> as LinuxProvider>::try_execute_sync(
+        &mut e,
+        task,
+        SyscallRequest::new(libc::SYS_getpid as u64, [0; 6]).as_provider(),
+        &mut memory,
+    );
+    assert!(
+        matches!(step, reverie::provider::SyncStep::Ready(Ok(ProviderOutcome::Return(raw))) if raw > 0)
+    );
 }

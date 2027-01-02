@@ -253,6 +253,14 @@ pub fn lifecycle_close<Plan>(
     })
 }
 
+/// A synchronous entry's answer: the call ran, or it didn't start.
+pub enum SyncStep<Plan, Error> {
+    /// The call ran.
+    Ready(Result<ProviderOutcome<Plan>, Error>),
+    /// Nothing ran or consumed anything.
+    Unstarted,
+}
+
 /// A segment register whose base a task can set
 /// ([`ProviderOutcome::SegmentBase`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +331,18 @@ pub trait LinuxProvider: Send + Sync {
     type Plan: Send;
     /// A broken backend or provider invariant that ends the run.
     type Error;
+
+    /// Tries the call without a future. `Unstarted` means nothing ran,
+    /// published or consumed anything, so only then may the caller use
+    /// `execute`. A real EAGAIN is a Ready return, never a decline.
+    fn try_execute_sync(
+        &mut self,
+        _task: crate::Tid,
+        _request: &SyscallRequest,
+        _cx: &mut Self::Context,
+    ) -> SyncStep<Self::Plan, Self::Error> {
+        SyncStep::Unstarted
+    }
 
     /// Executes `request` as the issuing task and returns its outcome.
     ///
